@@ -7,7 +7,6 @@
 
 use crate::game::cmd::source::Source;
 use crate::game::cmd::{feedback, lit, select, Commands, Ctx};
-use crate::game::entity::Kind;
 use crate::stack::Stack;
 use crate::game::Game;
 use rine_command::args::misc::IdOrInline;
@@ -177,28 +176,7 @@ pub fn entity_nbt(g: &Game, eid: i32) -> Tag {
         put(&mut out, "UUID", uuid_tag(p.uuid));
         common_meta(&mut out, meta);
     } else if let Some(e) = g.entities.get(eid) {
-        put(&mut out, "Pos", dlist(&e.pos));
-        put(&mut out, "Motion", dlist(&e.vel));
-        put(&mut out, "Rotation", flist(&meta.map(|m| m.rot).unwrap_or([0.0, 0.0])));
-        put(&mut out, "OnGround", byte(e.on_ground));
-        put(&mut out, "UUID", uuid_tag(e.uuid));
-        common_meta(&mut out, meta);
-        match &e.kind {
-            Kind::Item { stack, pickup_delay } => {
-                put(&mut out, "Age", Tag::Short(e.age as i16));
-                put(&mut out, "PickupDelay", Tag::Short(*pickup_delay as i16));
-                put(&mut out, "Health", Tag::Short(5));
-                put(&mut out, "Item", stack_tag(*stack));
-            }
-            Kind::Tnt { fuse } => {
-                put(&mut out, "fuse", Tag::Short(*fuse as i16));
-            }
-            Kind::Falling { state } => {
-                put(&mut out, "Time", Tag::Int(e.age));
-                put(&mut out, "DropItem", byte(true));
-                put(&mut out, "BlockState", block_state_tag(*state));
-            }
-        }
+        return crate::game::entity_data::save(e, meta);
     }
     if let Some(Tag::Compound(extra)) = meta.and_then(|m| m.extra.as_ref()) {
         for (k, v) in extra {
@@ -210,20 +188,21 @@ pub fn entity_nbt(g: &Game, eid: i32) -> Tag {
     Tag::Compound(out)
 }
 
-/// Fields every command-visible entity has (`Entity.addAdditionalSaveData`).
+/// Optional base fields of `Entity.saveWithoutId` for players: written only
+/// when set, as vanilla does.
 fn common_meta(out: &mut Vec<(String, Tag)>, meta: Option<&crate::game::cmd::EntMeta>) {
     let Some(m) = meta else { return };
+    if let Some(name) = &m.custom_name {
+        put(out, "CustomName", name.to_nbt());
+    }
+    for (k, on) in [("CustomNameVisible", m.custom_name_visible), ("Silent", m.silent), ("Glowing", m.glowing)] {
+        if on {
+            put(out, k, byte(true));
+        }
+    }
     if !m.tags.is_empty() {
         put(out, "Tags", Tag::List(m.tags.iter().map(|t| Tag::String(t.clone())).collect()));
     }
-    if let Some(name) = &m.custom_name {
-        put(out, "CustomName", name.to_nbt());
-        put(out, "CustomNameVisible", byte(m.custom_name_visible));
-    }
-    put(out, "NoGravity", byte(m.no_gravity));
-    put(out, "Silent", byte(m.silent));
-    put(out, "Glowing", byte(m.glowing));
-    put(out, "Invulnerable", byte(m.invulnerable));
 }
 
 /// `NbtUtils.compareNbt`.
@@ -715,10 +694,9 @@ fn uuid_tag(u: uuid::Uuid) -> Tag {
     Tag::IntArray(vec![(v >> 96) as i32, (v >> 64) as i32, (v >> 32) as i32, v as i32])
 }
 
-/// `ItemStack.save`: `{id, count}`.
+/// `ItemStack.save`: `{id, count, components}`.
 fn stack_tag(s: Stack) -> Tag {
-    let name = crate::game::items::info(s.item).map(|i| i.name.clone()).unwrap_or_else(|| "minecraft:air".into());
-    Tag::Compound(vec![("id".into(), Tag::String(name)), ("count".into(), Tag::Int(s.count))])
+    s.to_nbt()
 }
 
 /// `Inventory.save`: main slots by vanilla index, armor at 100-103, offhand at 150.
@@ -745,107 +723,28 @@ fn inventory_tag(slots: &[Stack; 46]) -> Tag {
     Tag::List(list)
 }
 
-/// `BlockState` of a falling block: `{Name}`.
-fn block_state_tag(state: u16) -> Tag {
-    let name = rine_data::get().blocks.block_of(state).name.as_str();
-    let full = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
-    Tag::Compound(vec![("Name".into(), Tag::String(full))])
-}
-
-/// `EntityDataAccessor.setData`: players are refused, other entities take the
-/// fields Rine models and keep the rest in `EntMeta.extra`.
+/// `EntityDataAccessor.setData`: players are refused; other entities run
+/// `Entity.load` on the merged tag and keep their UUID.
 fn set_entity(g: &mut Game, eid: i32, tag: Tag) -> CmdResult<()> {
     if g.by_eid.contains_key(&eid) {
         return Err(CmdError::key("commands.data.entity.invalid"));
     }
-    let Tag::Compound(fields) = tag else { return Ok(()) };
     let Some(i) = g.entities.slot_of(eid) else { return Ok(()) };
     let meta = g.ent_meta.entry(eid).or_default();
     let ent = &mut g.entities.list[i];
-
-    // Absent fields take their defaults, as `Entity.load` does.
-    ent.vel = [0.0; 3];
-    ent.on_ground = false;
-    meta.tags.clear();
-    meta.custom_name = None;
-    meta.custom_name_visible = false;
-    meta.no_gravity = false;
-    meta.silent = false;
-    meta.glowing = false;
-    meta.invulnerable = false;
-    match &mut ent.kind {
-        Kind::Item { pickup_delay, .. } => {
-            ent.age = 0;
-            *pickup_delay = 0;
-        }
-        Kind::Tnt { fuse } => *fuse = 80,
-        Kind::Falling { .. } => {}
-    }
-
-    let mut extra = Vec::new();
-    for (k, v) in fields {
-        match k.as_str() {
-            "Pos" => {
-                if let Some(p) = nums(&v, 3) {
-                    ent.pos = [p[0], p[1], p[2]];
-                }
-            }
-            "Motion" => {
-                if let Some(p) = nums(&v, 3) {
-                    ent.vel = [p[0], p[1], p[2]];
-                }
-            }
-            "Rotation" => {
-                if let Some(r) = nums(&v, 2) {
-                    meta.rot = [r[0] as f32, r[1] as f32];
-                }
-            }
-            "OnGround" => ent.on_ground = as_bool(&v),
-            "Tags" => {
-                if let Tag::List(l) = &v {
-                    meta.tags = l.iter().filter_map(|t| if let Tag::String(s) = t { Some(s.clone()) } else { None }).collect();
-                }
-            }
-            "CustomName" => meta.custom_name = Some(select::text_from_tag(&v)),
-            "CustomNameVisible" => meta.custom_name_visible = as_bool(&v),
-            "NoGravity" => meta.no_gravity = as_bool(&v),
-            "Silent" => meta.silent = as_bool(&v),
-            "Glowing" => meta.glowing = as_bool(&v),
-            "Invulnerable" => meta.invulnerable = as_bool(&v),
-            "Age" => {
-                if let Some(a) = as_int(&v) {
-                    if matches!(ent.kind, Kind::Item { .. }) {
-                        ent.age = a;
-                    }
-                }
-            }
-            "Time" => {
-                if let (Kind::Falling { .. }, Some(a)) = (&ent.kind, as_int(&v)) {
-                    ent.age = a;
-                }
-            }
-            "PickupDelay" => {
-                if let (Kind::Item { pickup_delay, .. }, Some(a)) = (&mut ent.kind, as_int(&v)) {
-                    *pickup_delay = a;
-                }
-            }
-            "Item" => {
-                if let Kind::Item { stack, .. } = &mut ent.kind {
-                    if let Some(s) = stack_from_tag(&v) {
-                        *stack = s;
-                    }
-                }
-            }
-            "fuse" => {
-                if let (Kind::Tnt { fuse }, Some(a)) = (&mut ent.kind, as_int(&v)) {
-                    *fuse = a;
-                }
-            }
-            "UUID" => {}
-            _ => extra.push((k.clone(), v)),
+    let old_meta = ent.spawn_meta.clone();
+    crate::game::entity_data::load(ent, meta, &tag);
+    ent.sent_pos = [f64::NAN; 3]; // resync position and rotation to viewers
+    if ent.spawn_meta != old_meta {
+        // reset what changed back to defaults first, then the new values
+        let reset = crate::out::frame(
+            crate::out::Meta::new(eid).byte(0, 0).varint(1, 300).opt_text(2, None).boolean(3, false).boolean(4, false).boolean(5, false).varint(7, 0).finish(),
+        );
+        g.entities.extra.push((eid, reset));
+        if let Some(f) = g.entities.list[i].spawn_meta.clone() {
+            g.entities.extra.push((eid, f));
         }
     }
-    meta.extra = if extra.is_empty() { None } else { Some(Tag::Compound(extra)) };
     Ok(())
 }
 
@@ -884,31 +783,3 @@ fn set_block(g: &mut Game, pos: [i32; 3], tag: Tag) {
     g.broadcast.push(crate::out::frame(pkt));
 }
 
-fn nums(t: &Tag, n: usize) -> Option<Vec<f64>> {
-    let Tag::List(l) = t else { return None };
-    if l.len() != n {
-        return None;
-    }
-    l.iter().map(numeric).collect()
-}
-
-fn as_bool(t: &Tag) -> bool {
-    matches!(t, Tag::Byte(v) if *v != 0)
-}
-
-fn as_int(t: &Tag) -> Option<i32> {
-    match t {
-        Tag::Byte(v) => Some(i32::from(*v)),
-        Tag::Short(v) => Some(i32::from(*v)),
-        Tag::Int(v) => Some(*v),
-        Tag::Long(v) => Some(*v as i32),
-        _ => None,
-    }
-}
-
-fn stack_from_tag(t: &Tag) -> Option<Stack> {
-    let Some(Tag::String(id)) = t.get("id") else { return None };
-    let item = rine_data::get().items.by_name(id)?.id;
-    let count = as_int(t.get("count")?)?;
-    Some(Stack::new(item, count))
-}

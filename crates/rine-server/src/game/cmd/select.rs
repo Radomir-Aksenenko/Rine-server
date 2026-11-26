@@ -7,7 +7,6 @@
 //! entities entirely; `@p`/`@a` never touch the entity list.
 
 use super::source::Source;
-use crate::game::entity::Kind;
 use crate::game::Game;
 use rine_command::args::coords::SourcePose;
 use rine_command::args::selector::{EntitySelector, Filter, MessageArg, ProfileArg, Sort};
@@ -46,7 +45,7 @@ pub fn entity_rot(g: &Game, eid: i32) -> [f32; 2] {
             return [p.pitch, p.yaw];
         }
     }
-    g.ent_meta.get(&eid).map(|m| m.rot).unwrap_or([0.0, 0.0])
+    g.entities.get(eid).map(|e| [e.rot[1], e.rot[0]]).unwrap_or([0.0, 0.0])
 }
 
 pub fn eye_height(g: &Game, eid: i32) -> f64 {
@@ -54,12 +53,7 @@ pub fn eye_height(g: &Game, eid: i32) -> f64 {
         let sneaking = g.players[slot].as_ref().is_some_and(|p| p.sneaking);
         return if sneaking { 1.27 } else { 1.62 };
     }
-    match g.entities.get(eid).map(|e| &e.kind) {
-        Some(Kind::Item { .. }) => 0.2125,
-        Some(Kind::Tnt { .. }) => 0.15,
-        Some(Kind::Falling { .. }) => 0.833,
-        None => 0.0,
-    }
+    g.entities.get(eid).map_or(0.0, |e| e.info().eye_height as f64)
 }
 
 /// (width, height) of the bounding box.
@@ -68,10 +62,7 @@ pub fn entity_size(g: &Game, eid: i32) -> (f64, f64) {
         let sneaking = g.players[slot].as_ref().is_some_and(|p| p.sneaking);
         return (0.6, if sneaking { 1.5 } else { 1.8 });
     }
-    match g.entities.get(eid).map(|e| &e.kind) {
-        Some(Kind::Item { .. }) => (0.25, 0.25),
-        _ => (0.98, 0.98),
-    }
+    g.entities.get(eid).map_or((0.0, 0.0), |e| e.size())
 }
 
 fn is_alive(g: &Game, eid: i32) -> bool {

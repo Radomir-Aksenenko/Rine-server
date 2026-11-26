@@ -145,7 +145,8 @@ dump("recipes.json", recipes)
 
 # merge datadump outputs if present
 DUMP = os.path.join(ROOT, "vanilla-data", "dump")
-for f in ("blocks_ext.json", "items.json", "entities.json"):
+# entity types come from tools/entity_types.py (entity_types.json)
+for f in ("blocks_ext.json", "items.json"):
     p = os.path.join(DUMP, f)
     if os.path.exists(p):
         data = json.load(open(p, encoding="utf-8"))

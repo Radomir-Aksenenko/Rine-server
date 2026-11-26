@@ -71,7 +71,7 @@ pub fn spawn_fresh(g: &mut Game) {
             continue;
         }
         let c = e.chunk();
-        let range = e.kind.track_range();
+        let range = e.track_range();
         for p in players.iter_mut().flatten() {
             if p.tracked.contains(&eid) || p.tracked.len() >= MAX_TRACKED || p.spawned_tick >= SPAWN_PER_TICK || lagging(p) {
                 continue;
@@ -239,7 +239,7 @@ pub fn tick(g: &mut Game) {
                     Some(&pc) => Some((pc, PLAYER_RANGE)),
                     None => ents.slot_of(e).map(|i| {
                         let en = &ents.list[i];
-                        (en.chunk(), en.kind.track_range())
+                        (en.chunk(), en.track_range())
                     }),
                 };
                 let keep = matches!(at, Some((q, r)) if in_view(q, c, view, r) && loaded.contains(&q));
@@ -284,7 +284,7 @@ pub fn tick(g: &mut Game) {
                                 continue;
                             }
                             let ca = en.chunk();
-                            if !in_view(ca, c, view, en.kind.track_range()) || !p.loaded.contains(&ca) {
+                            if !in_view(ca, c, view, en.track_range()) || !p.loaded.contains(&ca) {
                                 continue;
                             }
                             entity::spawn_frames(en, &mut p.out);
@@ -311,7 +311,7 @@ pub fn tick(g: &mut Game) {
 
 /// Frames that spawn player `p` on another client.
 pub fn player_spawn_frames(p: &super::player::Player) -> Vec<Bytes> {
-    let ty = rine_data::get().items.entity("player");
+    let ty = super::entity_data::ids().player as u32;
     let mut v = Vec::with_capacity(4);
     v.push(out::frame(out::add_entity(p.eid, p.uuid, ty, p.pos[0], p.pos[1], p.pos[2], (0.0, 0.0, 0.0), p.pitch, p.yaw, p.yaw, 0)));
     v.push(out::frame(meta_for(p)));

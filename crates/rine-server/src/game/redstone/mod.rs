@@ -396,10 +396,7 @@ fn player_box(p: &super::player::Player) -> ([f64; 3], [f64; 3]) {
 }
 
 fn entity_box(e: &entity::Ent) -> ([f64; 3], [f64; 3]) {
-    let (w, h) = match e.kind {
-        entity::Kind::Item { .. } => (0.25, 0.25),
-        _ => (0.98, 0.98),
-    };
+    let (w, h) = e.size();
     ([e.pos[0] - w / 2.0, e.pos[1], e.pos[2] - w / 2.0], [e.pos[0] + w / 2.0, e.pos[1] + h, e.pos[2] + w / 2.0])
 }
 

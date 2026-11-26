@@ -286,6 +286,16 @@ impl Meta {
         self.0.w_bool(v);
         self
     }
+    /// `OPTIONAL_COMPONENT` (serializer 6).
+    pub fn opt_text(mut self, idx: u8, t: Option<&rine_protocol::text::Text>) -> Self {
+        self.0.w_u8(idx);
+        self.0.w_varint(6);
+        self.0.w_bool(t.is_some());
+        if let Some(t) = t {
+            t.to_nbt().write_network(&mut self.0);
+        }
+        self
+    }
     pub fn pose(mut self, idx: u8, v: i32) -> Self {
         self.0.w_u8(idx);
         self.0.w_varint(20);

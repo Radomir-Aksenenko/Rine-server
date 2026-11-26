@@ -1,0 +1,443 @@
+//! What every entity shares: the base NBT of `Entity.saveWithoutId` /
+//! `Entity.load`, the base synched data (`Entity.defineSynchedData`), and
+//! vanilla per-type defaults for the types Rine does not simulate yet.
+//!
+//! Per-type defaults come from the vanilla 26.3 server itself
+//! (`tools/entity_defaults.py`: `/summon <type> <pos> {}` then `/data get`).
+//! Saving an entity writes the live base fields, then the type's own fields,
+//! then fields set by NBT that Rine keeps as data, then the remaining vanilla
+//! defaults, so `/data get` and saved files carry the same keys and values a
+//! vanilla server would write for an entity in that state.
+
+use super::cmd::EntMeta;
+use super::entity::{Ent, Kind};
+use crate::stack::Stack;
+use bytes::Bytes;
+use rine_protocol::nbt::{uuid_tag, Tag};
+use std::sync::OnceLock;
+
+/// Type ids Rine refers to by name, resolved once.
+pub struct Ids {
+    pub item: u16,
+    pub tnt: u16,
+    pub falling_block: u16,
+    pub player: u16,
+}
+
+pub fn ids() -> &'static Ids {
+    static IDS: OnceLock<Ids> = OnceLock::new();
+    IDS.get_or_init(|| {
+        let t = &rine_data::get().entities;
+        let id = |n: &str| t.id(n).map_or(0, |v| v as u16);
+        Ids { item: id("item"), tnt: id("tnt"), falling_block: id("falling_block"), player: id("player") }
+    })
+}
+
+/// Keys `Entity.load` reads itself (plus `id` and `Passengers`, which belong
+/// to `EntityType.loadEntityRecursive`). Anything else is type data.
+const BASE: &[&str] = &[
+    "Pos", "Motion", "Rotation", "fall_distance", "Fire", "Air", "OnGround", "Invulnerable", "invulnerable_time", "PortalCooldown", "UUID",
+    "CustomName", "CustomNameVisible", "Silent", "NoGravity", "Glowing", "TicksFrozen", "HasVisualFire", "data", "Tags", "Team", "id",
+    "Passengers",
+];
+
+struct TypeDefaults {
+    tag: Tag,
+    living: bool,
+    gravity: bool,
+}
+
+fn defaults_table() -> &'static [Option<TypeDefaults>] {
+    static T: OnceLock<Vec<Option<TypeDefaults>>> = OnceLock::new();
+    T.get_or_init(|| {
+        let types = &rine_data::get().entities;
+        types
+            .defaults_snbt
+            .iter()
+            .enumerate()
+            .map(|(id, snbt)| {
+                let mut tag = rine_command::args::snbt::parse_str((*snbt)?).ok()?;
+                if let Tag::Compound(c) = &mut tag {
+                    // base fields always come from the live entity
+                    c.retain(|(k, _)| !BASE.contains(&k.as_str()));
+                }
+                let name = types.list[id].name.as_str();
+                // LivingEntity saves `attributes`; it is the one marker every living type has.
+                let living = tag.get("attributes").is_some();
+                Some(TypeDefaults { tag, living, gravity: !NO_GRAVITY_TRAVEL.contains(&name) })
+            })
+            .collect()
+    })
+}
+
+/// Living types whose own `travel` does not apply gravity: flying movers
+/// (`travelFlying`), no-physics bodies, and the attached shulker.
+const NO_GRAVITY_TRAVEL: &[&str] = &["ender_dragon", "wither", "ghast", "happy_ghast", "phantom", "vex", "shulker"];
+
+/// The vanilla NBT of a fresh entity of this type, without the live keys.
+pub fn defaults(ty: u16) -> Option<&'static Tag> {
+    defaults_table().get(ty as usize)?.as_ref().map(|d| &d.tag)
+}
+
+/// `Kind` for a type Rine has no dedicated simulation for.
+pub fn other_kind(ty: u16) -> Kind {
+    let living = defaults_table().get(ty as usize).and_then(|d| d.as_ref()).is_some_and(|d| d.living);
+    Kind::Other { living }
+}
+
+/// `Block.getFriction` by block id: 0.6 except the slippery blocks.
+fn friction_of(block: u16) -> f32 {
+    static T: OnceLock<Vec<f32>> = OnceLock::new();
+    let t = T.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        let mut v = vec![0.6f32; b.blocks.len()];
+        for (name, f) in [("ice", 0.98), ("packed_ice", 0.98), ("frosted_ice", 0.98), ("blue_ice", 0.989), ("slime_block", 0.8)] {
+            if let Some(info) = b.block(name) {
+                v[info.id as usize] = f;
+            }
+        }
+        v
+    });
+    t.get(block as usize).copied().unwrap_or(0.6)
+}
+
+/// `LivingEntity.aiStep` + `travelInAir` with no input, as for a mob whose AI
+/// does not run: tiny speeds snap to zero, move, then gravity and drag.
+/// Fluids, effects and attribute modifiers are not applied yet.
+pub fn travel_no_ai(w: &super::world::World, e: &mut Ent) {
+    for v in &mut e.vel {
+        if v.abs() < 0.003 {
+            *v = 0.0;
+        }
+    }
+    let gravity = !e.no_gravity && defaults_table().get(e.ty as usize).and_then(|d| d.as_ref()).is_some_and(|d| d.gravity);
+    let block_friction = if e.on_ground {
+        // getBlockPosBelowThatAffectsMyMovement: 0.500001 below the feet
+        let st = w.get_block(e.pos[0].floor() as i32, (e.pos[1] - 0.500001).floor() as i32, e.pos[2].floor() as i32);
+        friction_of(rine_data::get().blocks.state(st).block)
+    } else {
+        1.0
+    };
+    super::entity::move_ent(w, e);
+    let f = (block_friction * 0.91) as f64;
+    let vy = if gravity { e.vel[1] - 0.08 } else { e.vel[1] };
+    e.vel = [e.vel[0] * f, vy * 0.98f32 as f64, e.vel[2] * f];
+}
+
+/// `BlockState.CODEC`: the block id for a default state, else
+/// `{id, properties}` with every property of the state.
+pub fn block_state_tag(state: u16) -> Tag {
+    let b = &rine_data::get().blocks;
+    let info = b.block_of(state);
+    let id = if info.name.contains(':') { info.name.clone() } else { format!("minecraft:{}", info.name) };
+    if state as u32 == info.default_state || info.props.is_empty() {
+        return Tag::String(id);
+    }
+    let rel = state as u32 - info.min_state;
+    let props = info
+        .props
+        .iter()
+        .map(|p| {
+            let i = (rel / p.stride.max(1)) as usize % p.values.len().max(1);
+            (p.name.clone(), Tag::String(p.values.get(i).cloned().unwrap_or_default()))
+        })
+        .collect();
+    Tag::compound().with("id", Tag::String(id)).with("properties", Tag::Compound(props))
+}
+
+/// `BlockState.CODEC` decode: a block id, or `{id, properties}` where missing
+/// or unknown properties keep their default value.
+pub fn block_state_from_tag(t: &Tag) -> Option<u16> {
+    let b = &rine_data::get().blocks;
+    let (id, props) = match t {
+        Tag::String(s) => (s.as_str(), None),
+        Tag::Compound(_) => (t.get_str("id")?, t.get_compound("properties")),
+        _ => return None,
+    };
+    let info = b.block(id.strip_prefix("minecraft:").unwrap_or(id))?;
+    let mut state = info.default_state;
+    if let Some(props) = props {
+        for (k, v) in props.entries() {
+            let Some(p) = info.props.iter().find(|p| p.name == *k) else { continue };
+            let Some(want) = v.as_str().and_then(|v| p.values.iter().position(|x| x == v)) else { continue };
+            let cur = ((state - info.min_state) / p.stride.max(1)) as usize % p.values.len().max(1);
+            state = state - cur as u32 * p.stride + want as u32 * p.stride;
+        }
+    }
+    Some(state as u16)
+}
+
+fn put(c: &mut Vec<(String, Tag)>, k: &str, v: Tag) {
+    c.push((k.to_string(), v));
+}
+
+static DEFAULT_META: OnceLock<EntMeta> = OnceLock::new();
+
+/// `Entity.saveWithoutId` for a non-player entity.
+pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
+    let m = meta.unwrap_or_else(|| DEFAULT_META.get_or_init(EntMeta::default));
+    let mut c: Vec<(String, Tag)> = Vec::with_capacity(40);
+    put(&mut c, "Pos", Tag::doubles(&e.pos));
+    put(&mut c, "Motion", Tag::doubles(&e.vel));
+    put(&mut c, "Rotation", Tag::floats(&e.rot));
+    put(&mut c, "fall_distance", Tag::Double(m.fall_distance));
+    put(&mut c, "Fire", Tag::Short(m.fire));
+    put(&mut c, "Air", Tag::Short(m.air));
+    put(&mut c, "OnGround", Tag::bool(e.on_ground));
+    put(&mut c, "Invulnerable", Tag::bool(m.invulnerable));
+    put(&mut c, "PortalCooldown", Tag::Int(m.portal_cooldown));
+    if m.invulnerable_time > 0 {
+        put(&mut c, "invulnerable_time", Tag::Int(m.invulnerable_time));
+    }
+    put(&mut c, "UUID", uuid_tag(e.uuid));
+    if let Some(name) = &m.custom_name {
+        put(&mut c, "CustomName", name.to_nbt());
+    }
+    if m.custom_name_visible {
+        put(&mut c, "CustomNameVisible", Tag::bool(true));
+    }
+    if m.silent {
+        put(&mut c, "Silent", Tag::bool(true));
+    }
+    if e.no_gravity {
+        put(&mut c, "NoGravity", Tag::bool(true));
+    }
+    if m.glowing {
+        put(&mut c, "Glowing", Tag::bool(true));
+    }
+    if m.ticks_frozen > 0 {
+        put(&mut c, "TicksFrozen", Tag::Int(m.ticks_frozen));
+    }
+    if m.visual_fire {
+        put(&mut c, "HasVisualFire", Tag::bool(true));
+    }
+    if !m.tags.is_empty() {
+        put(&mut c, "Tags", Tag::List(m.tags.iter().map(|t| Tag::String(t.clone())).collect()));
+    }
+    if let Some(d) = m.data.as_ref().filter(|d| !d.entries().is_empty()) {
+        put(&mut c, "data", d.clone());
+    }
+    // addAdditionalSaveData of the simulated types
+    match &e.kind {
+        Kind::Item { stack, pickup_delay } => {
+            put(&mut c, "Age", Tag::Short(e.age as i16));
+            put(&mut c, "PickupDelay", Tag::Short(*pickup_delay as i16));
+            put(&mut c, "Item", stack.to_nbt());
+        }
+        Kind::Tnt { fuse } => put(&mut c, "fuse", Tag::Short(*fuse as i16)),
+        Kind::Falling { state } => {
+            put(&mut c, "BlockState", block_state_tag(*state));
+            put(&mut c, "Time", Tag::Int(e.age));
+        }
+        Kind::Other { .. } => {}
+    }
+    let mut out = Tag::Compound(c);
+    for (k, v) in m.extra.iter().flat_map(Tag::entries) {
+        if out.get(k).is_none() {
+            out.put(k, v.clone());
+        }
+    }
+    for (k, v) in defaults(e.ty).iter().flat_map(|d| d.entries()) {
+        if out.get(k).is_none() {
+            out.put(k, v.clone());
+        }
+    }
+    out
+}
+
+/// Bring an NBT value to the type the vanilla default has, the way the typed
+/// getters of `ValueInput` do: numbers convert, other mismatches are dropped
+/// (vanilla falls back to the default value).
+fn coerce(v: &Tag, like: Option<&Tag>) -> Option<Tag> {
+    let Some(like) = like else { return Some(v.clone()) };
+    if like.id() == v.id() {
+        return Some(v.clone());
+    }
+    Some(match like {
+        Tag::Byte(_) => Tag::Byte(v.as_byte()?),
+        Tag::Short(_) => Tag::Short(v.as_short()?),
+        Tag::Int(_) => Tag::Int(v.as_int()?),
+        Tag::Long(_) => Tag::Long(v.as_long()?),
+        Tag::Float(_) => Tag::Float(v.as_float()?),
+        Tag::Double(_) => Tag::Double(v.as_double()?),
+        _ => return None,
+    })
+}
+
+/// `Entity.load` (and the `readAdditionalSaveData` of the simulated types)
+/// into an entity and its side data. The UUID is the caller's business:
+/// `/summon` checks it for duplicates, `/data` keeps the old one.
+pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
+    let pos = t.get_doubles::<3>("Pos").unwrap_or([0.0; 3]);
+    e.pos = [pos[0].clamp(-3.0000512E7, 3.0000512E7), pos[1].clamp(-2.0E7, 2.0E7), pos[2].clamp(-3.0000512E7, 3.0000512E7)];
+    let vel = t.get_doubles::<3>("Motion").unwrap_or([0.0; 3]);
+    e.vel = vel.map(|v| if v.abs() > 10.0 { 0.0 } else { v });
+    e.rot = t.get_floats::<2>("Rotation").unwrap_or([0.0; 2]);
+    m.fall_distance = t.get_double_or("fall_distance", 0.0);
+    m.fire = t.get_short_or("Fire", 0);
+    m.air = t.get_int_or("Air", 300) as i16;
+    e.on_ground = t.get_bool_or("OnGround", false);
+    m.invulnerable = t.get_bool_or("Invulnerable", false);
+    m.invulnerable_time = t.get_int_or("invulnerable_time", 0);
+    m.portal_cooldown = t.get_int_or("PortalCooldown", 0);
+    m.custom_name = t.get("CustomName").map(super::cmd::select::text_from_tag);
+    m.custom_name_visible = t.get_bool_or("CustomNameVisible", false);
+    m.silent = t.get_bool_or("Silent", false);
+    e.no_gravity = t.get_bool_or("NoGravity", false);
+    m.glowing = t.get_bool_or("Glowing", false);
+    m.ticks_frozen = t.get_int_or("TicksFrozen", 0);
+    m.visual_fire = t.get_bool_or("HasVisualFire", false);
+    m.data = t.get_compound("data").filter(|d| !d.entries().is_empty()).cloned();
+    m.tags.clear();
+    for s in t.get_list("Tags").iter().filter_map(Tag::as_str) {
+        if m.tags.len() < 1024 && !m.tags.iter().any(|x| x == s) {
+            m.tags.push(s.to_string());
+        }
+    }
+
+    // readAdditionalSaveData: the fields Rine simulates for its own types
+    let mut own: &[&str] = &[];
+    match &mut e.kind {
+        Kind::Item { stack, pickup_delay } => {
+            own = &["Age", "PickupDelay", "Item"];
+            e.age = t.get_short_or("Age", 0) as i32;
+            *pickup_delay = t.get_short_or("PickupDelay", 0) as i32;
+            // an item without a valid stack is discarded
+            *stack = t.get("Item").and_then(Stack::from_nbt).unwrap_or(Stack::EMPTY);
+            if stack.is_empty() {
+                e.removed = true;
+            }
+        }
+        Kind::Tnt { fuse } => {
+            own = &["fuse"];
+            *fuse = t.get_short_or("fuse", 80) as i32;
+        }
+        Kind::Falling { state } => {
+            own = &["BlockState", "Time"];
+            *state = t.get("BlockState").and_then(block_state_from_tag).unwrap_or_else(|| rine_data::get().blocks.default_state("sand"));
+            e.age = t.get_int_or("Time", 0);
+        }
+        Kind::Other { .. } => {}
+    }
+
+    let def = defaults(e.ty);
+    let mut extra: Vec<(String, Tag)> = Vec::new();
+    for (k, v) in t.entries() {
+        if BASE.contains(&k.as_str()) || own.contains(&k.as_str()) {
+            continue;
+        }
+        if let Some(v) = coerce(v, def.and_then(|d| d.get(k))) {
+            extra.push((k.clone(), v));
+        }
+    }
+    m.extra = (!extra.is_empty()).then_some(Tag::Compound(extra));
+    e.spawn_meta = meta_frame(e, m);
+}
+
+/// Base synched data that differs from the defaults (`Entity.defineSynchedData`):
+/// 0 shared flags (glowing), 1 air, 2 custom name, 3 name visible, 4 silent,
+/// 5 no gravity, 7 ticks frozen. Encoded once; `None` when all are default.
+pub fn meta_frame(e: &Ent, m: &EntMeta) -> Option<Bytes> {
+    let default = !m.glowing && m.air == 300 && m.custom_name.is_none() && !m.custom_name_visible && !m.silent && !e.no_gravity && m.ticks_frozen == 0;
+    if default {
+        return None;
+    }
+    let mut b = crate::out::Meta::new(e.eid);
+    if m.glowing {
+        b = b.byte(0, 0x40);
+    }
+    if m.air != 300 {
+        b = b.varint(1, i32::from(m.air));
+    }
+    if m.custom_name.is_some() {
+        b = b.opt_text(2, m.custom_name.as_ref());
+    }
+    if m.custom_name_visible {
+        b = b.boolean(3, true);
+    }
+    if m.silent {
+        b = b.boolean(4, true);
+    }
+    if e.no_gravity {
+        b = b.boolean(5, true);
+    }
+    if m.ticks_frozen > 0 {
+        b = b.varint(7, m.ticks_frozen);
+    }
+    Some(crate::out::frame(b.finish()))
+}
+
+/// Translation key of the type's name (`EntityType.getDescriptionId`).
+pub fn name_key(ty: u16) -> &'static str {
+    &keys().get(ty as usize).map_or("", |k| k.1.as_str())
+}
+
+/// Registry key of the type (`minecraft:zombie`).
+pub fn type_key(ty: u16) -> &'static str {
+    &keys().get(ty as usize).map_or("minecraft:marker", |k| k.0.as_str())
+}
+
+fn keys() -> &'static [(String, String)] {
+    static K: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    K.get_or_init(|| {
+        rine_data::get().entities.list.iter().map(|t| (format!("minecraft:{}", t.name), format!("entity.minecraft.{}", t.name))).collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init() {
+        rine_data::init();
+    }
+
+    #[test]
+    fn block_state_codec_round_trips_default_and_non_default_states() {
+        init();
+        let b = &rine_data::get().blocks;
+        let sand = b.default_state("sand");
+        assert_eq!(block_state_tag(sand), Tag::String("minecraft:sand".into()));
+        assert_eq!(block_state_from_tag(&Tag::String("minecraft:sand".into())), Some(sand));
+        let lever = b.parse_state("lever[face=wall,facing=east,powered=true]").unwrap();
+        let t = block_state_tag(lever);
+        assert_eq!(t.get_str("id"), Some("minecraft:lever"));
+        assert_eq!(block_state_from_tag(&t), Some(lever));
+    }
+
+    #[test]
+    fn every_summonable_type_has_parsed_defaults() {
+        init();
+        let types = &rine_data::get().entities;
+        // gone in the tick they are summoned, so vanilla cannot be read
+        let short_lived = ["firework_rocket", "ominous_item_spawner"];
+        for t in &types.list {
+            let want = t.summon && !short_lived.contains(&t.name.as_str());
+            assert_eq!(defaults(t.id as u16).is_some(), want, "{}", t.name);
+            if let Some(d) = defaults(t.id as u16) {
+                assert!(d.get("Tags").is_none() && d.get("NoGravity").is_none(), "{}", t.name);
+            }
+        }
+        assert!(matches!(other_kind(types.id("zombie").unwrap() as u16), Kind::Other { living: true }));
+        assert!(matches!(other_kind(types.id("marker").unwrap() as u16), Kind::Other { living: false }));
+    }
+
+    #[test]
+    fn zombie_saves_vanilla_keys_and_coerces_merged_values() {
+        init();
+        let zombie = rine_data::get().entities.id("zombie").unwrap() as u16;
+        let mut e = Ent::new(1, uuid::Uuid::nil(), zombie, other_kind(zombie), [0.0; 3], [0.0; 3]);
+        let mut m = EntMeta::default();
+        let input = rine_command::args::snbt::parse_str("{Health:5,IsBaby:1,NoGravity:1b,Tags:[a,a,b],Unknown:\"x\"}").unwrap();
+        load(&mut e, &mut m, &input);
+        let out = save(&e, Some(&m));
+        assert_eq!(out.get("Health"), Some(&Tag::Float(5.0)));
+        assert_eq!(out.get("IsBaby"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("NoGravity"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get_list("Tags").len(), 2);
+        assert_eq!(out.get("CanBreakDoors"), Some(&Tag::Byte(0)));
+        assert_eq!(out.get("Air"), Some(&Tag::Short(300)));
+        assert!(out.get("Silent").is_none(), "Silent is only written when set");
+        assert!(e.spawn_meta.is_some());
+    }
+}

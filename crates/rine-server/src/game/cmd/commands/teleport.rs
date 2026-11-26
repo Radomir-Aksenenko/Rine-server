@@ -299,9 +299,9 @@ pub fn teleport_to(g: &mut Game, eid: i32, change: [f64; 3], rel: u32, y_rot: f3
             let e = &mut g.entities.list[i];
             e.pos = abs;
             e.sent_pos = abs;
+            e.rot = [yaw, pitch];
             e.on_ground
         };
-        g.ent_meta.entry(eid).or_default().rot = [pitch, yaw];
         let f = out::frame(out::position_sync(eid, abs[0], abs[1], abs[2], yaw, pitch, on_ground));
         crate::game::track::send_to_trackers(g, eid, &f);
     }
@@ -323,7 +323,10 @@ fn set_rot(g: &mut Game, eid: i32, rot: [f32; 2]) {
             p.yaw = rot[1];
         }
     } else {
-        g.ent_meta.entry(eid).or_default().rot = rot;
+        // rot is [xRot, yRot]; entities keep [yRot, xRot]
+        if let Some(i) = g.entities.slot_of(eid) {
+            g.entities.list[i].rot = [rot[1], rot[0]];
+        }
     }
 }
 
@@ -398,7 +401,7 @@ fn spectate(x: &mut Ctx, target: Option<i32>, slot: usize) -> CmdResult<i32> {
     }
     if let Some(t) = target {
         // every entity kind Rine has tracks at range > 0; the check is kept for parity
-        let zero_range = !x.g.by_eid.contains_key(&t) && x.g.entities.get(t).is_some_and(|e| e.kind.track_range() == 0);
+        let zero_range = !x.g.by_eid.contains_key(&t) && x.g.entities.get(t).is_some_and(|e| e.track_range() == 0);
         if zero_range {
             return Err(CmdError::tr("commands.spectate.cannot_spectate", vec![x.name_of(t)]));
         }

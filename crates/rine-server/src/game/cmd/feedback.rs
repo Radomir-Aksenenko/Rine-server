@@ -34,8 +34,13 @@ pub fn entity_plain_name(g: &Game, eid: i32) -> Text {
             let name = items.get(stack.item).map(|i| i.name.as_str()).unwrap_or("air");
             Text::key(item_description_id(name))
         }
-        Kind::Tnt { .. } => Text::key("entity.minecraft.tnt"),
-        Kind::Falling { .. } => Text::key("entity.minecraft.falling_block"),
+        // FallingBlockEntity.getTypeName: "Falling %s"
+        Kind::Falling { state } => {
+            let block = &rine_data::get().blocks.block_of(*state).name;
+            let block = block.strip_prefix("minecraft:").unwrap_or(block);
+            Text::tr("entity.minecraft.falling_block_type", vec![Text::key(format!("block.minecraft.{block}"))])
+        }
+        _ => Text::key(crate::game::entity_data::name_key(e.ty)),
     }
 }
 
@@ -54,12 +59,7 @@ pub fn entity_type_id(g: &Game, eid: i32) -> &'static str {
     if g.by_eid.contains_key(&eid) {
         return "minecraft:player";
     }
-    match g.entities.get(eid).map(|e| &e.kind) {
-        Some(Kind::Item { .. }) => "minecraft:item",
-        Some(Kind::Tnt { .. }) => "minecraft:tnt",
-        Some(Kind::Falling { .. }) => "minecraft:falling_block",
-        None => "minecraft:marker",
-    }
+    g.entities.get(eid).map_or("minecraft:marker", |e| crate::game::entity_data::type_key(e.ty))
 }
 
 /// (`getScoreboardName`-like text name, `getDisplayName()`).

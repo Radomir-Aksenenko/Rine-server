@@ -51,21 +51,52 @@ pub enum Modifier {
 
 const CACHE_MAX: usize = 16384;
 
-/// Command-visible entity state not stored in the entity arrays.
-#[derive(Debug, Clone, Default)]
+/// Entity state that is rarely touched and stays out of the entity arrays:
+/// the cold part of `Entity`'s base data (`entity_data::save`/`load`).
+#[derive(Debug, Clone)]
 pub struct EntMeta {
     /// Scoreboard tags (`/tag`, `Tags`).
     pub tags: Vec<String>,
     pub custom_name: Option<Text>,
     pub custom_name_visible: bool,
-    /// Rotation for entity kinds that do not track one.
-    pub rot: [f32; 2],
-    pub no_gravity: bool,
     pub silent: bool,
     pub glowing: bool,
     pub invulnerable: bool,
-    /// Remaining NBT not modelled elsewhere (merged by `/data`).
+    pub fall_distance: f64,
+    /// `remainingFireTicks` (`Fire`).
+    pub fire: i16,
+    /// Air supply (`Air`), 300 by default.
+    pub air: i16,
+    pub portal_cooldown: i32,
+    pub invulnerable_time: i32,
+    pub ticks_frozen: i32,
+    pub visual_fire: bool,
+    /// Custom data (`data`).
+    pub data: Option<Tag>,
+    /// Type data Rine does not simulate, kept as NBT (`entity_data::load`).
     pub extra: Option<Tag>,
+}
+
+impl Default for EntMeta {
+    fn default() -> Self {
+        EntMeta {
+            tags: Vec::new(),
+            custom_name: None,
+            custom_name_visible: false,
+            silent: false,
+            glowing: false,
+            invulnerable: false,
+            fall_distance: 0.0,
+            fire: 0,
+            air: 300,
+            portal_cooldown: 0,
+            invulnerable_time: 0,
+            ticks_frozen: 0,
+            visual_fire: false,
+            data: None,
+            extra: None,
+        }
+    }
 }
 
 pub struct Commands {

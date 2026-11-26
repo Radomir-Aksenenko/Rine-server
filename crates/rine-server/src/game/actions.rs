@@ -134,13 +134,27 @@ pub fn pick_entity(g: &mut Game, slot: usize, eid: i32, _include_data: bool) {
     apply_pick(g, slot, stack);
 }
 
-/// Vanilla `Entity.getPickResult`. The base class returns null, and none of
-/// rine's entity kinds (item, TNT, falling block) override it, so nothing is
-/// picked yet. Players and mobs do not exist in rine's entity list.
+/// Vanilla `Entity.getPickResult`: null for the base class (items, TNT,
+/// falling blocks, projectiles), a spawn egg for mobs (`Mob.getPickResult`),
+/// the placing item for armor stands, boats, minecarts, frames, paintings and
+/// end crystals.
 fn entity_pick_result(e: &Ent) -> Option<Stack> {
-    match e.kind {
-        Kind::Item { .. } | Kind::Tnt { .. } | Kind::Falling { .. } => None,
-    }
+    let Kind::Other { living } = e.kind else { return None };
+    let name = e.info().name.as_str();
+    let items = &rine_data::get().items;
+    let item = if living && name != "armor_stand" {
+        items.by_name(&format!("{name}_spawn_egg"))
+    } else if name == "armor_stand"
+        || name.ends_with("boat")
+        || name.ends_with("raft")
+        || name.ends_with("minecart")
+        || matches!(name, "item_frame" | "glow_item_frame" | "painting" | "end_crystal")
+    {
+        items.by_name(name)
+    } else {
+        None
+    };
+    item.map(|i| Stack::new(i.id, 1))
 }
 
 /// Squared distance from `eye` to the closest point of the unit block cube at `pos`.

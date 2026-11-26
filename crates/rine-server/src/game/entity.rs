@@ -1,4 +1,6 @@
-//! Non-player entities: dropped items, primed TNT, falling blocks.
+//! Non-player entities. Items, primed TNT and falling blocks are simulated;
+//! every other type (`Kind::Other`) exists with its vanilla type data, NBT and
+//! base physics (see `entity_data`), without type-specific behaviour yet.
 //!
 //! Physics runs data-parallel (rayon) against an immutable world view;
 //! side effects (explosions, pickups, block placement) are collected and
@@ -22,30 +24,20 @@ pub enum Kind {
     Item { stack: Stack, pickup_delay: i32 },
     Tnt { fuse: i32 },
     Falling { state: u16 },
-}
-
-impl Kind {
-    /// Tracking range in chunks.
-    pub fn track_range(&self) -> i32 {
-        match self {
-            Kind::Item { .. } => 6,
-            Kind::Tnt { .. } => 10,
-            Kind::Falling { .. } => 10,
-        }
-    }
-    fn size(&self) -> (f64, f64) {
-        match self {
-            Kind::Item { .. } => (0.25, 0.25),
-            _ => (0.98, 0.98),
-        }
-    }
+    /// Any other type. Living types fall and slow down like a mob without AI.
+    Other { living: bool },
 }
 
 #[derive(Clone, Debug)]
 pub struct Ent {
     pub eid: i32,
     pub uuid: Uuid,
+    /// Entity type id (registry order, `rine_data::entities`).
+    pub ty: u16,
     pub kind: Kind,
+    /// `[yRot, xRot]` in degrees.
+    pub rot: [f32; 2],
+    pub no_gravity: bool,
     pub pos: [f64; 3],
     pub vel: [f64; 3],
     pub on_ground: bool,
@@ -56,20 +48,35 @@ pub struct Ent {
     /// Resting TNT: physics is skipped until a block under it changes or a blast
     /// pushes it. Its fuse still counts down.
     pub asleep: bool,
+    /// Base synched data that differs from the defaults (custom name, flags),
+    /// encoded once for every new viewer. See `entity_data::refresh_meta`.
+    pub spawn_meta: Option<Bytes>,
 }
 
 const NO_SLOT: u32 = u32::MAX;
 
 impl Ent {
+    pub fn new(eid: i32, uuid: Uuid, ty: u16, kind: Kind, pos: [f64; 3], vel: [f64; 3]) -> Self {
+        Ent { eid, uuid, ty, kind, rot: [0.0; 2], no_gravity: false, pos, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, asleep: false, spawn_meta: None }
+    }
+    pub fn info(&self) -> &'static rine_data::entities::EntityType {
+        &rine_data::get().entities.list[self.ty as usize]
+    }
+    /// `clientTrackingRange`, in chunks.
+    pub fn track_range(&self) -> i32 {
+        self.info().track_range
+    }
+    /// `(width, height)` of the bounding box.
+    pub fn size(&self) -> (f64, f64) {
+        let t = self.info();
+        (t.width as f64, t.height as f64)
+    }
     pub fn chunk(&self) -> ChunkPos {
         ChunkPos::new((self.pos[0].floor() as i32) >> 4, (self.pos[2].floor() as i32) >> 4)
     }
     /// Approximate visual center (used for explosion exposure and knockback).
     pub fn mid(&self) -> [f64; 3] {
-        let h = match &self.kind {
-            Kind::Item { .. } => 0.125,
-            _ => 0.49,
-        };
+        let h = self.size().1 * 0.5;
         [self.pos[0], self.pos[1] + h, self.pos[2]]
     }
 }
@@ -130,23 +137,24 @@ impl Entities {
 }
 
 pub fn spawn_frames(e: &Ent, outv: &mut Vec<Bytes>) {
-    let items = &rine_data::get().items;
+    let v = (e.vel[0], e.vel[1], e.vel[2]);
+    // `getAddEntityPacket`: falling blocks carry their state in `data`
+    let data = match e.kind {
+        Kind::Falling { state } => state as i32,
+        _ => 0,
+    };
+    let (yaw, pitch) = (e.rot[0], e.rot[1]);
+    outv.push(out::frame(out::add_entity(e.eid, e.uuid, e.ty as u32, e.pos[0], e.pos[1], e.pos[2], v, pitch, yaw, yaw, data)));
     match &e.kind {
-        Kind::Item { stack, .. } => {
-            let ty = items.entity("item");
-            outv.push(out::frame(out::add_entity(e.eid, e.uuid, ty, e.pos[0], e.pos[1], e.pos[2], (e.vel[0], e.vel[1], e.vel[2]), 0.0, 0.0, 0.0, 0)));
-            outv.push(out::frame(out::Meta::new(e.eid).item(8, stack).finish()));
-        }
+        Kind::Item { stack, .. } => outv.push(out::frame(out::Meta::new(e.eid).item(8, stack).finish())),
         Kind::Tnt { fuse } => {
-            let ty = items.entity("tnt");
-            outv.push(out::frame(out::add_entity(e.eid, e.uuid, ty, e.pos[0], e.pos[1], e.pos[2], (e.vel[0], e.vel[1], e.vel[2]), 0.0, 0.0, 0.0, 0)));
             let tnt = rine_data::get().blocks.default_state("tnt");
             outv.push(out::frame(out::Meta::new(e.eid).varint(8, *fuse).block_state(9, tnt).finish()));
         }
-        Kind::Falling { state } => {
-            let ty = items.entity("falling_block");
-            outv.push(out::frame(out::add_entity(e.eid, e.uuid, ty, e.pos[0], e.pos[1], e.pos[2], (e.vel[0], e.vel[1], e.vel[2]), 0.0, 0.0, 0.0, *state as i32)));
-        }
+        Kind::Falling { .. } | Kind::Other { .. } => {}
+    }
+    if let Some(m) = &e.spawn_meta {
+        outv.push(m.clone());
     }
 }
 
@@ -155,19 +163,19 @@ pub fn spawn_item(g: &mut Game, pos: [f64; 3], vel: [f64; 3], stack: Stack, pick
         return;
     }
     let eid = g.alloc_eid();
-    g.entities.spawn(Ent { eid, uuid: Uuid::new_v4(), kind: Kind::Item { stack, pickup_delay }, pos, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, asleep: false });
+    g.entities.spawn(Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().item, Kind::Item { stack, pickup_delay }, pos, vel));
 }
 
 pub fn spawn_tnt(g: &mut Game, pos: [f64; 3], fuse: i32) {
     let eid = g.alloc_eid();
     let a = rand_f64(eid as u64) * std::f64::consts::TAU;
     let vel = [-a.sin() * 0.02, 0.2, -a.cos() * 0.02];
-    g.entities.spawn(Ent { eid, uuid: Uuid::new_v4(), kind: Kind::Tnt { fuse }, pos, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, asleep: false });
+    g.entities.spawn(Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().tnt, Kind::Tnt { fuse }, pos, vel));
 }
 
 pub fn spawn_falling(g: &mut Game, pos: [f64; 3], state: u16) {
     let eid = g.alloc_eid();
-    g.entities.spawn(Ent { eid, uuid: Uuid::new_v4(), kind: Kind::Falling { state }, pos, vel: [0.0; 3], on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: [0.0; 3], asleep: false });
+    g.entities.spawn(Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().falling_block, Kind::Falling { state }, pos, [0.0; 3]));
 }
 
 /// Drop an item from a player's view direction (Q key / creative drop).
@@ -232,7 +240,7 @@ fn clip(boxes: &[[f64; 6]], bb: &[f64; 6], axis: usize, mut d: f64) -> f64 {
 }
 
 fn bbox(e: &Ent) -> [f64; 6] {
-    let (w, h) = e.kind.size();
+    let (w, h) = e.size();
     let hw = w / 2.0;
     [e.pos[0] - hw, e.pos[1], e.pos[2] - hw, e.pos[0] + hw, e.pos[1] + h, e.pos[2] + hw]
 }
@@ -245,12 +253,22 @@ fn inside(boxes: &[[f64; 6]], bb: &[f64; 6]) -> bool {
 /// Swept AABB movement against real block collision shapes. Y first, then
 /// the larger of X/Z, as vanilla `Entity.collide`. An entity stuck inside a
 /// block is nudged toward the nearest open neighbor (`moveTowardsClosestSpace`).
-fn move_ent(w: &super::world::World, e: &mut Ent) {
+pub(super) fn move_ent(w: &super::world::World, e: &mut Ent) {
+    // one collision buffer per worker thread: no allocation per entity
+    thread_local! {
+        static BOXES: std::cell::RefCell<Vec<[f64; 6]>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BOXES.with(|b| match b.try_borrow_mut() {
+        Ok(mut boxes) => move_with(w, e, &mut boxes),
+        Err(_) => move_with(w, e, &mut Vec::new()),
+    })
+}
+
+fn move_with(w: &super::world::World, e: &mut Ent, boxes: &mut Vec<[f64; 6]>) {
     let mut bb = bbox(e);
     let v = e.vel;
-    let mut boxes = Vec::new();
-    boxes_in(w, bb, &mut boxes);
-    if inside(&boxes, &bb) {
+    boxes_in(w, bb, boxes);
+    if inside(boxes, &bb) {
         let (cx, cy, cz) = (e.pos[0].floor() as i32, (bb[1] + bb[4]) * 0.5, e.pos[2].floor() as i32);
         let cy = cy.floor() as i32;
         let free = |x: i32, y: i32, z: i32| {
@@ -284,14 +302,14 @@ fn move_ent(w: &super::world::World, e: &mut Ent) {
         return;
     }
     let reach = [bb[0] + v[0].min(0.0), bb[1] + v[1].min(0.0), bb[2] + v[2].min(0.0), bb[3] + v[0].max(0.0), bb[4] + v[1].max(0.0), bb[5] + v[2].max(0.0)];
-    boxes_in(w, reach, &mut boxes);
-    let dy = clip(&boxes, &bb, 1, v[1]);
+    boxes_in(w, reach, boxes);
+    let dy = clip(boxes, &bb, 1, v[1]);
     bb[1] += dy;
     bb[4] += dy;
     let order = if v[0].abs() < v[2].abs() { [2usize, 0] } else { [0, 2] };
     let mut d = [0.0, dy, 0.0];
     for axis in order {
-        let m = clip(&boxes, &bb, axis, v[axis]);
+        let m = clip(boxes, &bb, axis, v[axis]);
         bb[axis] += m;
         bb[axis + 3] += m;
         d[axis] = m;
@@ -348,7 +366,10 @@ pub fn tick(g: &mut Game) {
             if !world.is_loaded(e.pos[0].floor() as i32, e.pos[2].floor() as i32) || !near(c) {
                 return fx; // frozen outside simulation distance
             }
-            e.age += 1;
+            // ItemEntity.tick: Age -32768 never ages (and never despawns)
+            if !(e.age == -32768 && matches!(e.kind, Kind::Item { .. })) {
+                e.age += 1;
+            }
             if e.asleep && !wakes.is_empty() {
                 let k = cell(e.pos);
                 if wakes.contains(&k) || wakes.contains(&[k[0], k[1] - 1, k[2]]) {
@@ -367,13 +388,22 @@ pub fn tick(g: &mut Game) {
                 return fx;
             }
             if let Kind::Item { pickup_delay, .. } = &mut e.kind {
-                if *pickup_delay > 0 {
+                // 32767 means never: it does not count down
+                if *pickup_delay > 0 && *pickup_delay != 32767 {
                     *pickup_delay -= 1;
                 }
             }
+            if let Kind::Other { living } = e.kind {
+                if living {
+                    super::entity_data::travel_no_ai(world, e);
+                }
+                return fx;
+            }
             // All kinds gravity + collide first; the kind-specific tail runs after
             // (kept out of the match so `move_ent(e)` never overlaps a kind borrow).
-            e.vel[1] -= 0.04;
+            if !e.no_gravity {
+                e.vel[1] -= 0.04;
+            }
             move_ent(world, e);
             match &mut e.kind {
                 Kind::Item { .. } => {
@@ -384,7 +414,7 @@ pub fn tick(g: &mut Game) {
                     if e.on_ground {
                         e.vel[1] *= -0.5;
                     }
-                    if e.age > 6000 {
+                    if e.age >= 6000 {
                         e.removed = true;
                     }
                 }
@@ -414,6 +444,7 @@ pub fn tick(g: &mut Game) {
                         fx.land.push((BlockPos::new(cell.x, y, cell.z), *state, e.eid));
                     }
                 }
+                Kind::Other { .. } => {}
             }
             // TNT on the ground with no velocity is at rest: sleep it
             if matches!(e.kind, Kind::Tnt { .. }) && !e.removed && e.on_ground && e.vel == [0.0; 3] {
@@ -485,10 +516,8 @@ pub fn tick(g: &mut Game) {
             // Vanilla update intervals (EntityType.updateInterval): the client
             // simulates these entities itself between syncs. A sudden impulse
             // (explosion knockback) is sent immediately.
-            let interval = match e.kind {
-                Kind::Tnt { .. } => 10,
-                Kind::Item { .. } | Kind::Falling { .. } => 20,
-            };
+            let info = e.info();
+            let interval = info.update_interval.clamp(1, 1 << 20);
             let dv = (0..3).map(|i| (e.vel[i] - e.sent_vel[i]).abs()).fold(0.0, f64::max);
             let impulse = dv > 0.3;
             if !impulse && (e.age + e.eid) % interval != 0 {
@@ -498,9 +527,9 @@ pub fn tick(g: &mut Game) {
             let old = (e.sent_pos[0], e.sent_pos[1], e.sent_pos[2]);
             let new = (e.pos[0], e.pos[1], e.pos[2]);
             let mv = if ((e.age + e.eid) / interval) % 6 == 0 { None } else { out::move_entity(e.eid, old, new, None, e.on_ground) };
-            let mv = mv.unwrap_or_else(|| out::position_sync(e.eid, new.0, new.1, new.2, 0.0, 0.0, e.on_ground));
+            let mv = mv.unwrap_or_else(|| out::position_sync(e.eid, new.0, new.1, new.2, e.rot[0], e.rot[1], e.on_ground));
             buf.extend_from_slice(&out::frame(mv));
-            if vel_changed && matches!(e.kind, Kind::Tnt { .. } | Kind::Falling { .. }) {
+            if vel_changed && info.track_deltas && !matches!(e.kind, Kind::Item { .. }) {
                 buf.extend_from_slice(&out::frame(out::entity_motion(e.eid, e.vel[0], e.vel[1], e.vel[2])));
                 e.sent_vel = e.vel;
             }
@@ -700,19 +729,7 @@ mod tests {
     use super::*;
 
     fn item(eid: i32, kind_item: u32, count: i32, damage: u16, x: f64) -> Ent {
-        Ent {
-            eid,
-            uuid: Uuid::nil(),
-            kind: Kind::Item { stack: Stack::damaged(kind_item, count, damage), pickup_delay: 0 },
-            pos: [x, 0.0, 0.0],
-            vel: [0.0; 3],
-            on_ground: false,
-            age: 0,
-            removed: false,
-            sent_pos: [x, 0.0, 0.0],
-            sent_vel: [0.0; 3],
-            asleep: false,
-        }
+        Ent::new(eid, Uuid::nil(), 0, Kind::Item { stack: Stack::damaged(kind_item, count, damage), pickup_delay: 0 }, [x, 0.0, 0.0], [0.0; 3])
     }
 
     #[test]

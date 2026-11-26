@@ -8,6 +8,7 @@ pub mod items;
 pub mod handle;
 pub mod track;
 pub mod entity;
+pub mod entity_data;
 pub mod commands;
 pub mod cmd;
 pub mod neighbors;

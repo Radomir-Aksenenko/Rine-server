@@ -5,6 +5,7 @@
 pub mod registry;
 pub mod blocks;
 pub mod items;
+pub mod entities;
 
 use std::sync::OnceLock;
 
@@ -14,6 +15,7 @@ pub struct Data {
     pub registries: Registries,
     pub blocks: blocks::Blocks,
     pub items: items::Items,
+    pub entities: entities::EntityTypes,
 }
 
 static DATA: OnceLock<Data> = OnceLock::new();
@@ -23,7 +25,8 @@ pub fn init() -> &'static Data {
         let registries = Registries::load();
         let blocks = blocks::Blocks::load(&registries);
         let items = items::Items::load(&blocks);
-        Data { registries, blocks, items }
+        let entities = entities::EntityTypes::load();
+        Data { registries, blocks, items, entities }
     })
 }
 
