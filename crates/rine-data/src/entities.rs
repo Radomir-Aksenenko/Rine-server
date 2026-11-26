@@ -36,6 +36,10 @@ pub struct EntityTypes {
     /// NBT the vanilla server saves for `/summon <type> <pos> {}`, as SNBT,
     /// by type id (`assets/entity_defaults.snbt`, tools/entity_defaults.py).
     pub defaults_snbt: Vec<Option<&'static str>>,
+    /// Keys the type's `readAdditionalSaveData`/`addAdditionalSaveData`
+    /// know, sorted, by type id (`assets/entity_keys.json`,
+    /// tools/entity_keys.py). Vanilla drops every other key on load.
+    known_keys: Vec<Vec<String>>,
 }
 
 impl EntityTypes {
@@ -53,7 +57,16 @@ impl EntityTypes {
                 }
             }
         }
-        Self { list, by_name, defaults_snbt }
+        let keys: std::collections::HashMap<String, Vec<String>> = serde_json::from_str(include_str!("../assets/entity_keys.json")).expect("entity_keys.json");
+        let known_keys = list
+            .iter()
+            .map(|t| {
+                let mut k = keys.get(&t.name).cloned().unwrap_or_default();
+                k.sort_unstable();
+                k
+            })
+            .collect();
+        Self { list, by_name, defaults_snbt, known_keys }
     }
 
     /// Type id by name, with or without the `minecraft:` namespace.
@@ -71,6 +84,11 @@ impl EntityTypes {
 
     pub fn by_name(&self, name: &str) -> Option<&EntityType> {
         self.id(name).and_then(|id| self.get(id))
+    }
+
+    /// Whether the type's own save code reads or writes `key`.
+    pub fn knows_key(&self, id: u32, key: &str) -> bool {
+        self.known_keys.get(id as usize).is_some_and(|k| k.binary_search_by(|s| s.as_str().cmp(key)).is_ok())
     }
 }
 
@@ -91,5 +109,8 @@ mod tests {
         assert_eq!((item.track_range, item.update_interval), (6, 20));
         assert!(!t.by_name("player").unwrap().summon);
         assert_eq!(t.id("minecraft:nope"), None);
+        let zombie = t.id("zombie").unwrap();
+        assert!(t.knows_key(zombie, "equipment") && t.knows_key(zombie, "leash"));
+        assert!(!t.knows_key(zombie, "Bogus") && !t.knows_key(t.id("oak_boat").unwrap(), "Health"));
     }
 }

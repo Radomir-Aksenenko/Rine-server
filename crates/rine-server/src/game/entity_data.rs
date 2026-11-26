@@ -345,13 +345,19 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
         Kind::Other { .. } => {}
     }
 
+    // Keys the type does not know are dropped, as vanilla drops them.
     let def = defaults(e.ty);
+    let types = &rine_data::get().entities;
     let mut extra: Vec<(String, Tag)> = Vec::new();
     for (k, v) in t.entries() {
         if BASE.contains(&k.as_str()) || own.contains(&k.as_str()) {
             continue;
         }
-        if let Some(v) = coerce(v, def.and_then(|d| d.get(k))) {
+        let like = def.and_then(|d| d.get(k));
+        if like.is_none() && !types.knows_key(e.ty as u32, k) {
+            continue;
+        }
+        if let Some(v) = coerce(v, like) {
             extra.push((k.clone(), v));
         }
     }
@@ -451,13 +457,21 @@ mod tests {
         let types = &rine_data::get().entities;
         // gone in the tick they are summoned, so vanilla cannot be read
         let short_lived = ["firework_rocket", "ominous_item_spawner"];
+        let mut missing = Vec::new();
         for t in &types.list {
             let want = t.summon && !short_lived.contains(&t.name.as_str());
             assert_eq!(defaults(t.id as u16).is_some(), want, "{}", t.name);
             if let Some(d) = defaults(t.id as u16) {
                 assert!(d.get("Tags").is_none() && d.get("NoGravity").is_none(), "{}", t.name);
+                // the key table read from the source covers what vanilla saved
+                for (k, _) in d.entries() {
+                    if !types.knows_key(t.id, k) {
+                        missing.push(format!("{} {}", t.name, k));
+                    }
+                }
             }
         }
+        assert!(missing.is_empty(), "{missing:?}");
         assert!(matches!(other_kind(types.id("zombie").unwrap() as u16), Kind::Other { living: true }));
         assert!(matches!(other_kind(types.id("marker").unwrap() as u16), Kind::Other { living: false }));
     }
@@ -480,7 +494,7 @@ mod tests {
         let zombie = rine_data::get().entities.id("zombie").unwrap() as u16;
         let mut e = Ent::new(1, uuid::Uuid::nil(), zombie, other_kind(zombie), [0.0; 3], [0.0; 3]);
         let mut m = EntMeta::default();
-        let input = rine_command::args::snbt::parse_str("{Health:5,IsBaby:1,NoGravity:1b,Tags:[a,a,b],Unknown:\"x\"}").unwrap();
+        let input = rine_command::args::snbt::parse_str("{Health:5,IsBaby:1,NoGravity:1b,Tags:[a,a,b],Unknown:\"x\",equipment:{head:{id:\"minecraft:diamond_helmet\",count:1}}}").unwrap();
         load(&mut e, &mut m, &input);
         let out = save(&e, Some(&m));
         assert_eq!(out.get("Health"), Some(&Tag::Float(5.0)));
@@ -490,6 +504,8 @@ mod tests {
         assert_eq!(out.get("CanBreakDoors"), Some(&Tag::Byte(0)));
         assert_eq!(out.get("Air"), Some(&Tag::Short(300)));
         assert!(out.get("Silent").is_none(), "Silent is only written when set");
+        assert!(out.get("Unknown").is_none(), "vanilla drops keys the type does not know");
+        assert!(out.get("equipment").is_some_and(|q| q.get("head").is_some()), "optional known keys are kept");
         assert!(e.spawn_meta.is_some());
     }
 }
