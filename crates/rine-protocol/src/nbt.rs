@@ -85,6 +85,16 @@ impl Tag {
     }
 
     pub fn write_payload<W: Writer + ?Sized>(&self, w: &mut W) {
+        self.payload_to(w, false)
+    }
+
+    /// Disk form of the payload: compound entries in the iteration order of
+    /// the Java `HashMap` behind `CompoundTag`, so files match vanilla bytes.
+    pub fn write_payload_disk<W: Writer + ?Sized>(&self, w: &mut W) {
+        self.payload_to(w, true)
+    }
+
+    fn payload_to<W: Writer + ?Sized>(&self, w: &mut W, disk: bool) {
         match self {
             Tag::Byte(v) => w.w_i8(*v),
             Tag::Short(v) => w.w_i16(*v),
@@ -112,18 +122,27 @@ impl Tag {
                     if ty == COMPOUND && (!matches!(t, Tag::Compound(_)) || wrapper) {
                         w.w_u8(t.id());
                         write_mutf8(w, "");
-                        t.write_payload(w);
+                        t.payload_to(w, disk);
                         w.w_u8(END);
                     } else {
-                        t.write_payload(w);
+                        t.payload_to(w, disk);
                     }
                 }
             }
             Tag::Compound(c) => {
-                for (k, v) in c {
+                let mut put = |k: &str, v: &Tag| {
                     w.w_u8(v.id());
                     write_mutf8(w, k);
-                    v.write_payload(w);
+                    v.payload_to(w, disk);
+                };
+                if disk && c.len() > 1 {
+                    for i in java_hash_order(c) {
+                        put(&c[i].0, &c[i].1);
+                    }
+                } else {
+                    for (k, v) in c {
+                        put(k, v);
+                    }
                 }
                 w.w_u8(END);
             }
@@ -169,26 +188,103 @@ pub fn write_mutf8<W: Writer + ?Sized>(w: &mut W, s: &str) {
     w.w_slice(&out);
 }
 
-/// Reader for NBT (network or disk). Used for loading saved data & plugin input.
+
+/// Iteration order of a `CompoundTag` (a Java `HashMap` filled one key at a
+/// time): by bucket of `String.hashCode` in the table the map grew to, keys
+/// of one bucket in insertion order.
+pub fn java_hash_order(c: &[(String, Tag)]) -> Vec<usize> {
+    let mut cap: usize = 16;
+    while c.len() * 4 > cap * 3 {
+        cap *= 2;
+    }
+    let bucket = |k: &str| {
+        let h = k.encode_utf16().fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(u as i32)) as u32;
+        ((h ^ (h >> 16)) as usize) & (cap - 1)
+    };
+    let mut idx: Vec<usize> = (0..c.len()).collect();
+    idx.sort_by_key(|&i| bucket(&c[i].0));
+    idx
+}
+
+/// `NbtAccounter`: byte quota and nesting limit applied while reading, with
+/// the per-tag sizes vanilla charges. Bounds what a hostile packet or file can
+/// make us allocate.
+pub struct Accounter {
+    quota: u64,
+    usage: u64,
+    depth: u32,
+}
+
+impl Accounter {
+    pub const MAX_DEPTH: u32 = 512;
+    /// `NbtAccounter.DEFAULT_NBT_QUOTA` (network NBT).
+    pub const DEFAULT_QUOTA: u64 = 2_097_152;
+    /// `NbtAccounter.UNCOMPRESSED_NBT_QUOTA`.
+    pub const UNCOMPRESSED_QUOTA: u64 = 104_857_600;
+
+    pub fn new(quota: u64) -> Self {
+        Self { quota, usage: 0, depth: 0 }
+    }
+    pub fn default_quota() -> Self {
+        Self::new(Self::DEFAULT_QUOTA)
+    }
+    pub fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+    pub fn usage(&self) -> u64 {
+        self.usage
+    }
+    fn account(&mut self, size: u64) -> Result<(), crate::buf::ProtoError> {
+        match self.usage.checked_add(size) {
+            Some(u) if u <= self.quota => {
+                self.usage = u;
+                Ok(())
+            }
+            _ => Err(crate::buf::ProtoError::Invalid("nbt tag too big")),
+        }
+    }
+    fn push(&mut self) -> Result<(), crate::buf::ProtoError> {
+        if self.depth >= Self::MAX_DEPTH {
+            return Err(crate::buf::ProtoError::Invalid("nbt too deep"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+    fn pop(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+/// Reader for NBT (network or disk), with `NbtAccounter` limits.
 pub mod read {
     use super::*;
     use crate::buf::{ProtoError, Reader};
 
+    /// `FriendlyByteBuf.readNbt`: nameless root, default 2 MiB quota.
     pub fn read_network(r: &mut Reader) -> Result<Option<Tag>, ProtoError> {
+        read_network_with(r, &mut Accounter::default_quota())
+    }
+
+    pub fn read_network_with(r: &mut Reader, acc: &mut Accounter) -> Result<Option<Tag>, ProtoError> {
         let ty = r.u8()?;
         if ty == END {
             return Ok(None);
         }
-        Ok(Some(payload(r, ty, 0)?))
+        Ok(Some(payload(r, ty, acc)?))
     }
 
+    /// Named root (disk form), unlimited heap like `NbtIo.read(DataInput)`.
     pub fn read_named(r: &mut Reader) -> Result<Option<(String, Tag)>, ProtoError> {
+        read_named_with(r, &mut Accounter::unlimited())
+    }
+
+    pub fn read_named_with(r: &mut Reader, acc: &mut Accounter) -> Result<Option<(String, Tag)>, ProtoError> {
         let ty = r.u8()?;
         if ty == END {
             return Ok(None);
         }
         let name = mutf8(r)?;
-        Ok(Some((name, payload(r, ty, 0)?)))
+        Ok(Some((name, payload(r, ty, acc)?)))
     }
 
     fn mutf8(r: &mut Reader) -> Result<String, ProtoError> {
@@ -220,45 +316,83 @@ pub mod read {
         Ok(String::from_utf16_lossy(&units))
     }
 
-    fn payload(r: &mut Reader, ty: u8, depth: u32) -> Result<Tag, ProtoError> {
-        if depth > 512 {
-            return Err(ProtoError::Invalid("nbt depth"));
+    /// Java `String.length()` (UTF-16 units) for the accounter.
+    fn jlen(s: &str) -> u64 {
+        if s.is_ascii() {
+            s.len() as u64
+        } else {
+            s.encode_utf16().count() as u64
         }
+    }
+
+    /// Array length, refusing negative counts and counts the input cannot hold,
+    /// so a forged length never turns into a giant allocation.
+    fn count(r: &mut Reader, elem: usize) -> Result<usize, ProtoError> {
+        let n = r.i32()?;
+        if n < 0 {
+            return Err(ProtoError::Invalid("nbt negative length"));
+        }
+        let n = n as usize;
+        if n > r.remaining() / elem {
+            return Err(ProtoError::Invalid("nbt length past end"));
+        }
+        Ok(n)
+    }
+
+    fn payload(r: &mut Reader, ty: u8, acc: &mut Accounter) -> Result<Tag, ProtoError> {
         Ok(match ty {
-            BYTE => Tag::Byte(r.i8()?),
-            SHORT => Tag::Short(r.i16()?),
-            INT => Tag::Int(r.i32()?),
-            LONG => Tag::Long(r.i64()?),
-            FLOAT => Tag::Float(r.f32()?),
-            DOUBLE => Tag::Double(r.f64()?),
+            BYTE => {
+                acc.account(9)?;
+                Tag::Byte(r.i8()?)
+            }
+            SHORT => {
+                acc.account(10)?;
+                Tag::Short(r.i16()?)
+            }
+            INT => {
+                acc.account(12)?;
+                Tag::Int(r.i32()?)
+            }
+            LONG => {
+                acc.account(16)?;
+                Tag::Long(r.i64()?)
+            }
+            FLOAT => {
+                acc.account(12)?;
+                Tag::Float(r.f32()?)
+            }
+            DOUBLE => {
+                acc.account(16)?;
+                Tag::Double(r.f64()?)
+            }
             BYTE_ARRAY => {
-                let n = r.i32()?.max(0) as usize;
+                acc.account(24)?;
+                let n = count(r, 1)?;
+                acc.account(n as u64)?;
                 Tag::ByteArray(r.bytes(n)?.iter().map(|b| *b as i8).collect())
             }
-            STRING => Tag::String(mutf8(r)?),
+            STRING => {
+                acc.account(36)?;
+                let s = mutf8(r)?;
+                acc.account(2 * jlen(&s))?;
+                Tag::String(s)
+            }
             LIST => {
-                let et = r.u8()?;
-                let n = r.i32()?.max(0) as usize;
-                let mut v = Vec::with_capacity(n.min(65536));
-                for _ in 0..n {
-                    v.push(payload(r, et, depth + 1)?);
-                }
-                Tag::List(v)
+                acc.push()?;
+                let out = list(r, acc);
+                acc.pop();
+                out?
             }
             COMPOUND => {
-                let mut c = Vec::new();
-                loop {
-                    let t = r.u8()?;
-                    if t == END {
-                        break;
-                    }
-                    let k = mutf8(r)?;
-                    c.push((k, payload(r, t, depth + 1)?));
-                }
-                Tag::Compound(c)
+                acc.push()?;
+                let out = compound(r, acc);
+                acc.pop();
+                out?
             }
             INT_ARRAY => {
-                let n = r.i32()?.max(0) as usize;
+                acc.account(24)?;
+                let n = count(r, 4)?;
+                acc.account(4 * n as u64)?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
                     v.push(r.i32()?);
@@ -266,7 +400,9 @@ pub mod read {
                 Tag::IntArray(v)
             }
             LONG_ARRAY => {
-                let n = r.i32()?.max(0) as usize;
+                acc.account(24)?;
+                let n = count(r, 8)?;
+                acc.account(8 * n as u64)?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
                     v.push(r.i64()?);
@@ -275,5 +411,425 @@ pub mod read {
             }
             _ => return Err(ProtoError::Invalid("nbt tag type")),
         })
+    }
+
+    /// `ListTag.loadList`: elements of a compound list written as `{"": tag}`
+    /// are unwrapped again (`addAndUnwrap`).
+    fn list(r: &mut Reader, acc: &mut Accounter) -> Result<Tag, ProtoError> {
+        acc.account(36)?;
+        let et = r.u8()?;
+        let n = r.i32()?.max(0) as usize;
+        if et == END && n > 0 {
+            return Err(ProtoError::Invalid("nbt list without type"));
+        }
+        acc.account(4 * n as u64)?;
+        // every element takes at least one input byte
+        if n > r.remaining() {
+            return Err(ProtoError::Invalid("nbt length past end"));
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(match payload(r, et, acc)? {
+                Tag::Compound(mut c) if c.len() == 1 && c[0].0.is_empty() => match c.pop() {
+                    Some((_, inner)) => inner,
+                    None => Tag::Compound(c),
+                },
+                t => t,
+            });
+        }
+        Ok(Tag::List(v))
+    }
+
+    /// `CompoundTag.loadCompound`: a repeated key replaces the earlier value
+    /// in place (`HashMap.put`) and is charged once.
+    fn compound(r: &mut Reader, acc: &mut Accounter) -> Result<Tag, ProtoError> {
+        acc.account(48)?;
+        let mut c: Vec<(String, Tag)> = Vec::new();
+        loop {
+            let t = r.u8()?;
+            if t == END {
+                break;
+            }
+            let k = mutf8(r)?;
+            acc.account(28 + 2 * jlen(&k))?;
+            let v = payload(r, t, acc)?;
+            match c.iter_mut().find(|(n, _)| *n == k) {
+                Some(slot) => slot.1 = v,
+                None => {
+                    acc.account(36)?;
+                    c.push((k, v));
+                }
+            }
+        }
+        Ok(Tag::Compound(c))
+    }
+}
+
+/// `NbtIo`: whole files. The root is a compound with an empty name.
+pub mod io {
+    use super::*;
+    use crate::buf::{ProtoError, Reader};
+    use std::io::{Read, Write};
+
+    /// `NbtIo.write(CompoundTag, DataOutput)`, uncompressed.
+    pub fn write(root: &Tag) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(256);
+        out.w_u8(root.id());
+        write_mutf8(&mut out, "");
+        root.write_payload_disk(&mut out);
+        out
+    }
+
+    /// `NbtIo.writeCompressed`: gzip around `write`.
+    pub fn write_compressed(root: &Tag) -> std::io::Result<Vec<u8>> {
+        let raw = write(root);
+        let mut gz = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 2 + 64), flate2::Compression::default());
+        gz.write_all(&raw)?;
+        gz.finish()
+    }
+
+    /// `NbtIo.read(DataInput)`: the root must be a compound.
+    pub fn read(bytes: &[u8], acc: &mut Accounter) -> Result<Tag, ProtoError> {
+        let mut r = Reader::new(bytes);
+        match read::read_named_with(&mut r, acc)? {
+            Some((_, t @ Tag::Compound(_))) => Ok(t),
+            _ => Err(ProtoError::Invalid("root tag must be a named compound tag")),
+        }
+    }
+
+    /// `NbtIo.readCompressed` (vanilla passes `NbtAccounter.unlimitedHeap()`
+    /// for player and level data).
+    pub fn read_compressed(bytes: &[u8], acc: &mut Accounter) -> Result<Tag, ProtoError> {
+        let mut raw = Vec::with_capacity(bytes.len() * 4);
+        flate2::read::MultiGzDecoder::new(bytes)
+            .read_to_end(&mut raw)
+            .map_err(|_| ProtoError::Invalid("nbt gzip"))?;
+        read(&raw, acc)
+    }
+
+    /// Write to `path` safely: temp file next to it, then rename over the old one.
+    pub fn write_file_compressed(path: &std::path::Path, root: &Tag) -> std::io::Result<()> {
+        let data = write_compressed(root)?;
+        let tmp = path.with_extension("dat_tmp");
+        std::fs::write(&tmp, &data)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn read_file_compressed(path: &std::path::Path) -> std::io::Result<Tag> {
+        let bytes = std::fs::read(path)?;
+        read_compressed(&bytes, &mut Accounter::unlimited()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{e:?}")))
+    }
+}
+
+/// Typed access with the leniency of `CompoundTag.get*Or` / `TagValueInput`:
+/// any numeric tag converts with `NumericTag` rules (floats floor to ints,
+/// wider ints wrap), anything else gives the default.
+impl Tag {
+    pub fn get_mut(&mut self, k: &str) -> Option<&mut Tag> {
+        match self {
+            Tag::Compound(c) => c.iter_mut().find(|(n, _)| n == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// `CompoundTag.put`: replace in place, or append.
+    pub fn put(&mut self, k: &str, v: Tag) {
+        if let Tag::Compound(c) = self {
+            match c.iter_mut().find(|(n, _)| n == k) {
+                Some(slot) => slot.1 = v,
+                None => c.push((k.to_string(), v)),
+            }
+        }
+    }
+
+    pub fn remove(&mut self, k: &str) -> Option<Tag> {
+        match self {
+            Tag::Compound(c) => c.iter().position(|(n, _)| n == k).map(|i| c.remove(i).1),
+            _ => None,
+        }
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_) | Tag::Float(_) | Tag::Double(_))
+    }
+
+    /// `NumericTag.intValue`.
+    pub fn as_int(&self) -> Option<i32> {
+        Some(match *self {
+            Tag::Byte(v) => v as i32,
+            Tag::Short(v) => v as i32,
+            Tag::Int(v) => v,
+            Tag::Long(v) => v as i32,
+            Tag::Float(v) => floor_i32(v as f64),
+            Tag::Double(v) => floor_i32(v),
+            _ => return None,
+        })
+    }
+    /// `NumericTag.longValue`: floats truncate (`(long) value`), doubles floor.
+    pub fn as_long(&self) -> Option<i64> {
+        Some(match *self {
+            Tag::Byte(v) => v as i64,
+            Tag::Short(v) => v as i64,
+            Tag::Int(v) => v as i64,
+            Tag::Long(v) => v,
+            Tag::Float(v) => v as i64,
+            Tag::Double(v) => v.floor() as i64,
+            _ => return None,
+        })
+    }
+    /// `NumericTag.shortValue`: ints wrap, floats floor then wrap.
+    pub fn as_short(&self) -> Option<i16> {
+        self.as_int_bits().map(|v| v as i16)
+    }
+    /// `NumericTag.byteValue`.
+    pub fn as_byte(&self) -> Option<i8> {
+        self.as_int_bits().map(|v| v as i8)
+    }
+    fn as_int_bits(&self) -> Option<i64> {
+        Some(match *self {
+            Tag::Long(v) => v,
+            _ => self.as_int()? as i64,
+        })
+    }
+    pub fn as_float(&self) -> Option<f32> {
+        self.as_double().map(|v| match *self {
+            Tag::Float(f) => f,
+            _ => v as f32,
+        })
+    }
+    pub fn as_double(&self) -> Option<f64> {
+        Some(match *self {
+            Tag::Byte(v) => v as f64,
+            Tag::Short(v) => v as f64,
+            Tag::Int(v) => v as f64,
+            Tag::Long(v) => v as f64,
+            Tag::Float(v) => v as f64,
+            Tag::Double(v) => v,
+            _ => return None,
+        })
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Tag::String(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_list(&self) -> &[Tag] {
+        match self {
+            Tag::List(l) => l,
+            _ => &[],
+        }
+    }
+    pub fn entries(&self) -> &[(String, Tag)] {
+        match self {
+            Tag::Compound(c) => c,
+            _ => &[],
+        }
+    }
+
+    pub fn get_int(&self, k: &str) -> Option<i32> {
+        self.get(k).and_then(Tag::as_int)
+    }
+    pub fn get_int_or(&self, k: &str, d: i32) -> i32 {
+        self.get_int(k).unwrap_or(d)
+    }
+    pub fn get_long_or(&self, k: &str, d: i64) -> i64 {
+        self.get(k).and_then(Tag::as_long).unwrap_or(d)
+    }
+    pub fn get_short_or(&self, k: &str, d: i16) -> i16 {
+        self.get(k).and_then(Tag::as_short).unwrap_or(d)
+    }
+    pub fn get_byte_or(&self, k: &str, d: i8) -> i8 {
+        self.get(k).and_then(Tag::as_byte).unwrap_or(d)
+    }
+    /// `getBooleanOr`: `getByteOr(name, default) != 0`.
+    pub fn get_bool_or(&self, k: &str, d: bool) -> bool {
+        self.get_byte_or(k, d as i8) != 0
+    }
+    pub fn get_float_or(&self, k: &str, d: f32) -> f32 {
+        self.get(k).and_then(Tag::as_float).unwrap_or(d)
+    }
+    pub fn get_double_or(&self, k: &str, d: f64) -> f64 {
+        self.get(k).and_then(Tag::as_double).unwrap_or(d)
+    }
+    pub fn get_str(&self, k: &str) -> Option<&str> {
+        self.get(k).and_then(Tag::as_str)
+    }
+    pub fn get_list(&self, k: &str) -> &[Tag] {
+        self.get(k).map(Tag::as_list).unwrap_or(&[])
+    }
+    pub fn get_compound(&self, k: &str) -> Option<&Tag> {
+        self.get(k).filter(|t| matches!(t, Tag::Compound(_)))
+    }
+
+    /// A list of exactly `N` numbers read as doubles (`Pos`, `Motion`).
+    pub fn get_doubles<const N: usize>(&self, k: &str) -> Option<[f64; N]> {
+        let l = self.get_list(k);
+        if l.len() != N {
+            return None;
+        }
+        let mut out = [0.0; N];
+        for (o, t) in out.iter_mut().zip(l) {
+            *o = t.as_double()?;
+        }
+        Some(out)
+    }
+    pub fn get_floats<const N: usize>(&self, k: &str) -> Option<[f32; N]> {
+        let l = self.get_list(k);
+        if l.len() != N {
+            return None;
+        }
+        let mut out = [0.0; N];
+        for (o, t) in out.iter_mut().zip(l) {
+            *o = t.as_float()?;
+        }
+        Some(out)
+    }
+
+    /// `UUIDUtil.CODEC` field.
+    pub fn get_uuid(&self, k: &str) -> Option<uuid::Uuid> {
+        self.get(k).and_then(uuid_from_tag)
+    }
+
+    pub fn doubles(v: &[f64]) -> Tag {
+        Tag::List(v.iter().map(|x| Tag::Double(*x)).collect())
+    }
+    pub fn floats(v: &[f32]) -> Tag {
+        Tag::List(v.iter().map(|x| Tag::Float(*x)).collect())
+    }
+    pub fn bool(v: bool) -> Tag {
+        Tag::Byte(v as i8)
+    }
+}
+
+/// `Mth.floor` as used by the float-to-int conversions (Java `(int)` saturates).
+fn floor_i32(v: f64) -> i32 {
+    let f = v.floor();
+    if f.is_nan() {
+        0
+    } else if f >= i32::MAX as f64 {
+        i32::MAX
+    } else if f <= i32::MIN as f64 {
+        i32::MIN
+    } else {
+        f as i32
+    }
+}
+
+/// `UUIDUtil.uuidToIntArray`: four ints, most significant first.
+pub fn uuid_tag(u: uuid::Uuid) -> Tag {
+    let v = u.as_u128();
+    Tag::IntArray(vec![(v >> 96) as i32, (v >> 64) as i32, (v >> 32) as i32, v as i32])
+}
+
+/// `UUIDUtil.CODEC` decode: an int stream of exactly four values (an int
+/// array, or a list of numbers through `NbtOps.getIntStream`).
+pub fn uuid_from_tag(t: &Tag) -> Option<uuid::Uuid> {
+    let mut w = [0u32; 4];
+    match t {
+        Tag::IntArray(v) if v.len() == 4 => {
+            for (o, x) in w.iter_mut().zip(v) {
+                *o = *x as u32;
+            }
+        }
+        Tag::List(l) if l.len() == 4 => {
+            for (o, x) in w.iter_mut().zip(l) {
+                *o = x.as_int()? as u32;
+            }
+        }
+        _ => return None,
+    }
+    let w = |i: usize| w[i] as u128;
+    Some(uuid::Uuid::from_u128((w(0) << 96) | (w(1) << 64) | (w(2) << 32) | w(3)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buf::Reader;
+
+    fn sample() -> Tag {
+        Tag::compound()
+            .with("Pos", Tag::doubles(&[1.5, -2.0, 3.25]))
+            .with("name", Tag::String("Ünïcode \u{1F600}".into()))
+            .with("ints", Tag::IntArray(vec![1, -2, 3]))
+            .with("mixed", Tag::List(vec![Tag::Int(1), Tag::String("a".into())]))
+            .with("nested", Tag::compound().with("b", Tag::Byte(-1)))
+    }
+
+    #[test]
+    fn disk_round_trip_through_gzip() {
+        let t = sample();
+        let gz = io::write_compressed(&t).unwrap();
+        let back = io::read_compressed(&gz, &mut Accounter::unlimited()).unwrap();
+        // the disk writer reorders keys, so compare by key
+        for (k, v) in t.entries() {
+            assert_eq!(back.get(k), Some(v), "{k}");
+        }
+        assert_eq!(back.entries().len(), t.entries().len());
+    }
+
+    #[test]
+    fn network_round_trip_keeps_order_and_unwraps_mixed_lists() {
+        let t = sample();
+        let mut b: Vec<u8> = Vec::new();
+        t.write_network(&mut b);
+        let back = read::read_network(&mut Reader::new(&b)).unwrap().unwrap();
+        assert_eq!(back, t);
+    }
+
+    #[test]
+    fn forged_lengths_and_depth_are_refused_without_allocating() {
+        let mut huge: Vec<u8> = vec![INT_ARRAY];
+        huge.extend_from_slice(&i32::MAX.to_be_bytes());
+        assert!(read::read_network(&mut Reader::new(&huge)).is_err());
+        let mut deep: Vec<u8> = vec![LIST];
+        for _ in 0..600 {
+            deep.push(LIST);
+            deep.extend_from_slice(&1i32.to_be_bytes());
+        }
+        assert!(read::read_network(&mut Reader::new(&deep)).is_err());
+        // 2 MiB network quota: 24 + 8 * 300000 bytes is over it
+        let big = Tag::LongArray(vec![0; 300_000]);
+        let mut b: Vec<u8> = Vec::new();
+        big.write_network(&mut b);
+        assert!(read::read_network(&mut Reader::new(&b)).is_err());
+        assert!(read::read_network_with(&mut Reader::new(&b), &mut Accounter::unlimited()).is_ok());
+    }
+
+    #[test]
+    fn duplicate_keys_replace_in_place() {
+        let mut b: Vec<u8> = vec![COMPOUND];
+        for v in [1i32, 2] {
+            b.push(INT);
+            write_mutf8(&mut b, "k");
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        b.push(END);
+        let t = read::read_network(&mut Reader::new(&b)).unwrap().unwrap();
+        assert_eq!(t, Tag::compound().with("k", Tag::Int(2)));
+    }
+
+    #[test]
+    fn numeric_conversions_follow_numeric_tag() {
+        let t = Tag::compound()
+            .with("f", Tag::Float(-1.5))
+            .with("d", Tag::Double(-0.5))
+            .with("l", Tag::Long(0x1_0000_0005))
+            .with("s", Tag::String("x".into()));
+        assert_eq!(t.get_int_or("f", 9), -2);
+        assert_eq!(t.get_int_or("d", 9), -1);
+        assert_eq!(t.get_int_or("l", 9), 5);
+        assert_eq!(t.get_int_or("s", 9), 9);
+        assert_eq!(t.get_long_or("f", 9), -1);
+        assert!(!t.get_bool_or("missing", false));
+        assert!(t.get_bool_or("l", false));
+    }
+
+    #[test]
+    fn uuid_codec_round_trips() {
+        let u = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+        assert_eq!(uuid_from_tag(&uuid_tag(u)), Some(u));
+        assert_eq!(uuid_from_tag(&Tag::IntArray(vec![1, 2, 3])), None);
     }
 }

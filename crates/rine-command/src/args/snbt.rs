@@ -1567,22 +1567,7 @@ fn pretty(t: &Tag, depth: u32, out: &mut Vec<Text>) {
     }
 }
 
-/// Iteration order of a `CompoundTag` (a Java `HashMap` filled one key at a
-/// time): by bucket of `String.hashCode` in the table the map grew to, keys
-/// of one bucket in insertion order.
-pub fn java_hash_order(c: &[(String, Tag)]) -> Vec<usize> {
-    let mut cap: usize = 16;
-    while c.len() * 4 > cap * 3 {
-        cap *= 2;
-    }
-    let bucket = |k: &str| {
-        let h = k.encode_utf16().fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(u as i32)) as u32;
-        ((h ^ (h >> 16)) as usize) & (cap - 1)
-    };
-    let mut idx: Vec<usize> = (0..c.len()).collect();
-    idx.sort_by_key(|&i| bucket(&c[i].0));
-    idx
-}
+pub use rine_protocol::nbt::java_hash_order;
 
 fn array_open(out: &mut Vec<Text>, prefix: &'static str) {
     out.push(Text::plain("["));
