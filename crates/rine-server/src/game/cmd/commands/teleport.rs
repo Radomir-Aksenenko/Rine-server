@@ -300,6 +300,7 @@ pub fn teleport_to(g: &mut Game, eid: i32, change: [f64; 3], rel: u32, y_rot: f3
             e.pos = abs;
             e.sent_pos = abs;
             e.rot = [yaw, pitch];
+            e.asleep = false;
             e.on_ground
         };
         let f = out::frame(out::position_sync(eid, abs[0], abs[1], abs[2], yaw, pitch, on_ground));

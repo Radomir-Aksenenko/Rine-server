@@ -51,13 +51,15 @@ pub struct Ent {
     /// Base synched data that differs from the defaults (custom name, flags),
     /// encoded once for every new viewer. See `entity_data::refresh_meta`.
     pub spawn_meta: Option<Bytes>,
+    /// `data` of the spawn packet for types other than falling blocks.
+    pub spawn_data: i32,
 }
 
 const NO_SLOT: u32 = u32::MAX;
 
 impl Ent {
     pub fn new(eid: i32, uuid: Uuid, ty: u16, kind: Kind, pos: [f64; 3], vel: [f64; 3]) -> Self {
-        Ent { eid, uuid, ty, kind, rot: [0.0; 2], no_gravity: false, pos, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, asleep: false, spawn_meta: None }
+        Ent { eid, uuid, ty, kind, rot: [0.0; 2], no_gravity: false, pos, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, asleep: false, spawn_meta: None, spawn_data: 0 }
     }
     pub fn info(&self) -> &'static rine_data::entities::EntityType {
         &rine_data::get().entities.list[self.ty as usize]
@@ -141,7 +143,7 @@ pub fn spawn_frames(e: &Ent, outv: &mut Vec<Bytes>) {
     // `getAddEntityPacket`: falling blocks carry their state in `data`
     let data = match e.kind {
         Kind::Falling { state } => state as i32,
-        _ => 0,
+        _ => e.spawn_data,
     };
     let (yaw, pitch) = (e.rot[0], e.rot[1]);
     outv.push(out::frame(out::add_entity(e.eid, e.uuid, e.ty as u32, e.pos[0], e.pos[1], e.pos[2], v, pitch, yaw, yaw, data)));
@@ -539,7 +541,11 @@ pub fn tick(g: &mut Game) {
         .collect();
     g.entities.moves.extend(moves);
     pf.push(("moves", lap_ms(&mut pt)));
+    let gone = g.entities.removed.len();
     g.entities.compact();
+    for eid in &g.entities.removed[gone..] {
+        g.ent_meta.remove(eid);
+    }
     pf.push(("compact", lap_ms(&mut pt)));
     let total: f64 = pf.iter().map(|x| x.1).sum();
     if total > 30.0 && std::env::var_os("RINE_PROFILE").is_some() {

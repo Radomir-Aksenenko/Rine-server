@@ -144,11 +144,16 @@ pub fn entity_nbt(g: &Game, eid: i32) -> Tag {
     let meta = g.ent_meta.get(&eid);
     if let Some(p) = g.by_eid.get(&eid).and_then(|&s| g.players.get(s)).and_then(|p| p.as_ref()) {
         let gm = p.gamemode;
-        put(&mut out, "Pos", dlist(&p.pos));
-        put(&mut out, "Motion", dlist(&p.vel));
-        put(&mut out, "Rotation", flist(&[p.yaw, p.pitch]));
-        put(&mut out, "FallDistance", Tag::Float(p.fall_distance as f32));
-        put(&mut out, "OnGround", byte(p.on_ground));
+        let live = crate::game::entity_data::BaseLive {
+            pos: p.pos,
+            vel: p.vel,
+            rot: [p.yaw, p.pitch],
+            fall_distance: p.fall_distance,
+            on_ground: p.on_ground,
+            uuid: p.uuid,
+            no_gravity: false,
+        };
+        crate::game::entity_data::save_base(&mut out, &live, meta);
         put(&mut out, "Health", Tag::Float(p.health));
         put(&mut out, "foodLevel", Tag::Int(p.food));
         put(&mut out, "XpLevel", Tag::Int(super::experience::level_of(g, eid)));
@@ -173,8 +178,6 @@ pub fn entity_nbt(g: &Game, eid: i32) -> Tag {
             ]),
         );
         put(&mut out, "Dimension", Tag::String("minecraft:overworld".into()));
-        put(&mut out, "UUID", uuid_tag(p.uuid));
-        common_meta(&mut out, meta);
     } else if let Some(e) = g.entities.get(eid) {
         return crate::game::entity_data::save(e, meta);
     }
@@ -186,23 +189,6 @@ pub fn entity_nbt(g: &Game, eid: i32) -> Tag {
         }
     }
     Tag::Compound(out)
-}
-
-/// Optional base fields of `Entity.saveWithoutId` for players: written only
-/// when set, as vanilla does.
-fn common_meta(out: &mut Vec<(String, Tag)>, meta: Option<&crate::game::cmd::EntMeta>) {
-    let Some(m) = meta else { return };
-    if let Some(name) = &m.custom_name {
-        put(out, "CustomName", name.to_nbt());
-    }
-    for (k, on) in [("CustomNameVisible", m.custom_name_visible), ("Silent", m.silent), ("Glowing", m.glowing)] {
-        if on {
-            put(out, k, byte(true));
-        }
-    }
-    if !m.tags.is_empty() {
-        put(out, "Tags", Tag::List(m.tags.iter().map(|t| Tag::String(t.clone())).collect()));
-    }
 }
 
 /// `NbtUtils.compareNbt`.
@@ -680,20 +666,6 @@ fn byte(v: bool) -> Tag {
     Tag::Byte(i8::from(v))
 }
 
-fn dlist(v: &[f64]) -> Tag {
-    Tag::List(v.iter().map(|d| Tag::Double(*d)).collect())
-}
-
-fn flist(v: &[f32]) -> Tag {
-    Tag::List(v.iter().map(|f| Tag::Float(*f)).collect())
-}
-
-/// `UUIDUtil.uuidToIntArray`.
-fn uuid_tag(u: uuid::Uuid) -> Tag {
-    let v = u.as_u128();
-    Tag::IntArray(vec![(v >> 96) as i32, (v >> 64) as i32, (v >> 32) as i32, v as i32])
-}
-
 /// `ItemStack.save`: `{id, count, components}`.
 fn stack_tag(s: Stack) -> Tag {
     s.to_nbt()
@@ -734,7 +706,22 @@ fn set_entity(g: &mut Game, eid: i32, tag: Tag) -> CmdResult<()> {
     let ent = &mut g.entities.list[i];
     let old_meta = ent.spawn_meta.clone();
     crate::game::entity_data::load(ent, meta, &tag);
-    ent.sent_pos = [f64::NAN; 3]; // resync position and rotation to viewers
+    // like a teleport: viewers get the loaded position and rotation now
+    ent.sent_pos = ent.pos;
+    let sync = crate::out::frame(crate::out::position_sync(eid, ent.pos[0], ent.pos[1], ent.pos[2], ent.rot[0], ent.rot[1], ent.on_ground));
+    // type synched data that load can change (item stack, TNT fuse); a falling
+    // block's state lives only in the spawn packet, as in vanilla
+    let typed = match &ent.kind {
+        crate::game::entity::Kind::Item { stack, .. } => Some(crate::out::Meta::new(eid).item(8, stack).finish()),
+        crate::game::entity::Kind::Tnt { fuse } => Some(crate::out::Meta::new(eid).varint(8, *fuse).finish()),
+        _ => None,
+    };
+    crate::game::track::send_to_trackers(g, eid, &sync);
+    if let Some(t) = typed {
+        crate::game::track::send_to_trackers(g, eid, &crate::out::frame(t));
+    }
+    let Some(i) = g.entities.slot_of(eid) else { return Ok(()) };
+    let ent = &g.entities.list[i];
     if ent.spawn_meta != old_meta {
         // reset what changed back to defaults first, then the new values
         let reset = crate::out::frame(

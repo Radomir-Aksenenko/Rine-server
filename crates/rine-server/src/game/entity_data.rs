@@ -122,6 +122,11 @@ pub fn travel_no_ai(w: &super::world::World, e: &mut Ent) {
     let f = (block_friction * 0.91) as f64;
     let vy = if gravity { e.vel[1] - 0.08 } else { e.vel[1] };
     e.vel = [e.vel[0] * f, vy * 0.98f32 as f64, e.vel[2] * f];
+    // At rest on the ground every further tick repeats the same state
+    // (vy settles at -0.0784): sleep until the block below changes.
+    if e.on_ground && e.vel[0] == 0.0 && e.vel[2] == 0.0 {
+        e.asleep = true;
+    }
 }
 
 /// `BlockState.CODEC`: the block id for a default state, else
@@ -173,50 +178,70 @@ fn put(c: &mut Vec<(String, Tag)>, k: &str, v: Tag) {
 
 static DEFAULT_META: OnceLock<EntMeta> = OnceLock::new();
 
+/// Live fields of `Entity.saveWithoutId` that are not in `EntMeta`.
+pub struct BaseLive {
+    pub pos: [f64; 3],
+    pub vel: [f64; 3],
+    /// `[yRot, xRot]`
+    pub rot: [f32; 2],
+    pub fall_distance: f64,
+    pub on_ground: bool,
+    pub uuid: uuid::Uuid,
+    pub no_gravity: bool,
+}
+
+/// The base part of `Entity.saveWithoutId`, shared by players and other
+/// entities, in vanilla write order.
+pub fn save_base(c: &mut Vec<(String, Tag)>, b: &BaseLive, meta: Option<&EntMeta>) {
+    let m = meta.unwrap_or_else(|| DEFAULT_META.get_or_init(EntMeta::default));
+    put(c, "Pos", Tag::doubles(&b.pos));
+    put(c, "Motion", Tag::doubles(&b.vel));
+    put(c, "Rotation", Tag::floats(&b.rot));
+    put(c, "fall_distance", Tag::Double(b.fall_distance));
+    put(c, "Fire", Tag::Short(m.fire));
+    put(c, "Air", Tag::Short(m.air));
+    put(c, "OnGround", Tag::bool(b.on_ground));
+    put(c, "Invulnerable", Tag::bool(m.invulnerable));
+    put(c, "PortalCooldown", Tag::Int(m.portal_cooldown));
+    if m.invulnerable_time > 0 {
+        put(c, "invulnerable_time", Tag::Int(m.invulnerable_time));
+    }
+    put(c, "UUID", uuid_tag(b.uuid));
+    if let Some(name) = &m.custom_name {
+        put(c, "CustomName", name.to_nbt());
+    }
+    if m.custom_name_visible {
+        put(c, "CustomNameVisible", Tag::bool(true));
+    }
+    if m.silent {
+        put(c, "Silent", Tag::bool(true));
+    }
+    if b.no_gravity {
+        put(c, "NoGravity", Tag::bool(true));
+    }
+    if m.glowing {
+        put(c, "Glowing", Tag::bool(true));
+    }
+    if m.ticks_frozen > 0 {
+        put(c, "TicksFrozen", Tag::Int(m.ticks_frozen));
+    }
+    if m.visual_fire {
+        put(c, "HasVisualFire", Tag::bool(true));
+    }
+    if !m.tags.is_empty() {
+        put(c, "Tags", Tag::List(m.tags.iter().map(|t| Tag::String(t.clone())).collect()));
+    }
+    if let Some(d) = m.data.as_ref().filter(|d| !d.entries().is_empty()) {
+        put(c, "data", d.clone());
+    }
+}
+
 /// `Entity.saveWithoutId` for a non-player entity.
 pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
     let m = meta.unwrap_or_else(|| DEFAULT_META.get_or_init(EntMeta::default));
     let mut c: Vec<(String, Tag)> = Vec::with_capacity(40);
-    put(&mut c, "Pos", Tag::doubles(&e.pos));
-    put(&mut c, "Motion", Tag::doubles(&e.vel));
-    put(&mut c, "Rotation", Tag::floats(&e.rot));
-    put(&mut c, "fall_distance", Tag::Double(m.fall_distance));
-    put(&mut c, "Fire", Tag::Short(m.fire));
-    put(&mut c, "Air", Tag::Short(m.air));
-    put(&mut c, "OnGround", Tag::bool(e.on_ground));
-    put(&mut c, "Invulnerable", Tag::bool(m.invulnerable));
-    put(&mut c, "PortalCooldown", Tag::Int(m.portal_cooldown));
-    if m.invulnerable_time > 0 {
-        put(&mut c, "invulnerable_time", Tag::Int(m.invulnerable_time));
-    }
-    put(&mut c, "UUID", uuid_tag(e.uuid));
-    if let Some(name) = &m.custom_name {
-        put(&mut c, "CustomName", name.to_nbt());
-    }
-    if m.custom_name_visible {
-        put(&mut c, "CustomNameVisible", Tag::bool(true));
-    }
-    if m.silent {
-        put(&mut c, "Silent", Tag::bool(true));
-    }
-    if e.no_gravity {
-        put(&mut c, "NoGravity", Tag::bool(true));
-    }
-    if m.glowing {
-        put(&mut c, "Glowing", Tag::bool(true));
-    }
-    if m.ticks_frozen > 0 {
-        put(&mut c, "TicksFrozen", Tag::Int(m.ticks_frozen));
-    }
-    if m.visual_fire {
-        put(&mut c, "HasVisualFire", Tag::bool(true));
-    }
-    if !m.tags.is_empty() {
-        put(&mut c, "Tags", Tag::List(m.tags.iter().map(|t| Tag::String(t.clone())).collect()));
-    }
-    if let Some(d) = m.data.as_ref().filter(|d| !d.entries().is_empty()) {
-        put(&mut c, "data", d.clone());
-    }
+    let live = BaseLive { pos: e.pos, vel: e.vel, rot: e.rot, fall_distance: m.fall_distance, on_ground: e.on_ground, uuid: e.uuid, no_gravity: e.no_gravity };
+    save_base(&mut c, &live, Some(m));
     // addAdditionalSaveData of the simulated types
     match &e.kind {
         Kind::Item { stack, pickup_delay } => {
@@ -331,7 +356,22 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
         }
     }
     m.extra = (!extra.is_empty()).then_some(Tag::Compound(extra));
+    e.spawn_data = spawn_data(e.ty, m.extra.as_ref());
     e.spawn_meta = meta_frame(e, m);
+    e.asleep = false;
+}
+
+/// `data` of `ClientboundAddEntityPacket` from `getAddEntityPacket`: the 3D
+/// direction for item frames (`Facing`) and paintings (`facing`, 2D).
+fn spawn_data(ty: u16, extra: Option<&Tag>) -> i32 {
+    let name = rine_data::get().entities.list[ty as usize].name.as_str();
+    let get = |k: &str| extra.and_then(|t| t.get(k)).and_then(Tag::as_int);
+    match name {
+        "item_frame" | "glow_item_frame" => get("Facing").filter(|d| (0..6).contains(d)).unwrap_or(0),
+        // Direction.from2DDataValue: south, west, north, east -> 3, 4, 2, 5
+        "painting" => [3, 4, 2, 5][get("facing").unwrap_or(0).rem_euclid(4) as usize],
+        _ => 0,
+    }
 }
 
 /// Base synched data that differs from the defaults (`Entity.defineSynchedData`):
@@ -420,6 +460,18 @@ mod tests {
         }
         assert!(matches!(other_kind(types.id("zombie").unwrap() as u16), Kind::Other { living: true }));
         assert!(matches!(other_kind(types.id("marker").unwrap() as u16), Kind::Other { living: false }));
+    }
+
+    #[test]
+    fn hanging_entities_send_their_direction_in_the_spawn_packet() {
+        init();
+        let types = &rine_data::get().entities;
+        for (name, snbt, want) in [("item_frame", "{Facing:5b}", 5), ("painting", "{facing:1b}", 4), ("painting", "{}", 3), ("zombie", "{}", 0)] {
+            let ty = types.id(name).unwrap() as u16;
+            let mut e = Ent::new(1, uuid::Uuid::nil(), ty, other_kind(ty), [0.0; 3], [0.0; 3]);
+            load(&mut e, &mut EntMeta::default(), &rine_command::args::snbt::parse_str(snbt).unwrap());
+            assert_eq!(e.spawn_data, want, "{name} {snbt}");
+        }
     }
 
     #[test]
