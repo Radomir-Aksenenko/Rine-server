@@ -176,9 +176,7 @@ impl World {
                 }
             };
             let rs_scan = super::redstone::load_scan(&chunk);
-            let mut b = BytesMut::with_capacity(16 * 1024);
-            rine_world::encode::encode_chunk_packet(&chunk, &mut b);
-            let frame = out::frame(b);
+            let frame = encode_chunk_frame(&chunk);
             let _ = tx.send(Loaded { chunk: Box::new(chunk), frame, rs_scan, block_ticks });
         });
     }
@@ -216,9 +214,7 @@ impl World {
             _ => {
                 // A pending lighting job applies later and re-sends light to
                 // the viewers; encode the current light now.
-                let mut b = BytesMut::with_capacity(16 * 1024);
-                rine_world::encode::encode_chunk_packet(&slot.chunk, &mut b);
-                let f = out::frame(b);
+                let f = encode_chunk_frame(&slot.chunk);
                 slot.frame = Some((slot.chunk.version, f.clone()));
                 Some(f)
             }
@@ -258,21 +254,22 @@ impl World {
                 self.rs_events.push(super::redstone::RsEvent::Set(p, old, state));
             }
             let b = &rine_data::get().blocks;
+            let (so, sn) = (b.state(old), b.state(state));
             // `LevelChunk.setBlockState`: a different block drops the old
             // block entity (same block, other properties, keeps it)
-            if !slot.chunk.block_entities.is_empty() && b.block_of(old).id != b.block_of(state).id {
-                let (lx, lz) = ((p.x & 15) as u8, (p.z & 15) as u8);
-                let before = slot.chunk.block_entities.len();
-                slot.chunk.block_entities.retain(|e| !(e.x == lx && e.z == lz && e.y as i32 == p.y));
-                if slot.chunk.block_entities.len() != before {
-                    slot.chunk.dirty = true;
-                    self.be_removed.push(p);
+            if so.block != sn.block {
+                if !slot.chunk.block_entities.is_empty() {
+                    let (lx, lz) = ((p.x & 15) as u8, (p.z & 15) as u8);
+                    let before = slot.chunk.block_entities.len();
+                    slot.chunk.block_entities.retain(|e| !(e.x == lx && e.z == lz && e.y as i32 == p.y));
+                    if slot.chunk.block_entities.len() != before {
+                        slot.chunk.dirty = true;
+                        self.be_removed.push(p);
+                    }
                 }
-            }
-            // a block with a block entity gets an empty one (its system
-            // fills in the data); same-block property changes keep the old one
-            if b.block_of(old).id != b.block_of(state).id {
-                if let Some(ty) = super::blockent::type_of_block(b.block_of(state).id) {
+                // a block with a block entity gets an empty one (its system
+                // fills in the data); same-block property changes keep the old one
+                if let Some(ty) = super::blockent::type_of_block(sn.block as u32) {
                     slot.chunk.block_entities.push(rine_world::chunk::BlockEntity {
                         x: (p.x & 15) as u8,
                         y: p.y as i16,
@@ -284,7 +281,6 @@ impl World {
                     self.be_added.push(p);
                 }
             }
-            let (so, sn) = (b.state(old), b.state(state));
             if so.light_emit != sn.light_emit || so.light_block != sn.light_block {
                 self.relight.insert(cp);
             }
@@ -292,15 +288,15 @@ impl World {
         old
     }
 
-    /// Encode this tick's block changes: one frame per section, plus who
-    /// should receive it. Also refreshes lighting of changed chunks.
-    pub fn drain_changes(&mut self) -> Vec<(Bytes, Vec<usize>)> {
+    /// Encode this tick's block changes: one frame per section with target chunk.
+    /// Also refreshes lighting of changed chunks.
+    pub fn drain_changes(&mut self) -> Vec<(Bytes, ChunkPos)> {
         let mut outv = Vec::with_capacity(self.changes.len());
         for ((cx, sy, cz), mut list) in self.changes.drain() {
-            let viewers = match self.chunks.get(&ChunkPos::new(cx, cz)) {
-                Some(s) if !s.viewers.is_empty() => s.viewers.clone(),
-                _ => continue,
-            };
+            let cp = ChunkPos::new(cx, cz);
+            if !self.chunks.get(&cp).is_some_and(|s| !s.viewers.is_empty()) {
+                continue;
+            }
             if list.len() > 1 {
                 // keep the last write per position
                 let mut seen = AHashSet::with_capacity(list.len());
@@ -316,11 +312,12 @@ impl World {
             } else {
                 out::section_blocks(cx, sy, cz, &list)
             };
-            outv.push((out::frame(p), viewers));
+            outv.push((out::frame(p), cp));
         }
         // Lighting runs on the background pool from a snapshot of each changed
         // chunk. Blocks go out now; the light arrives a tick or more later, and
         // is applied only if the chunk is still the same instance and version.
+        let mut light_buf = BytesMut::new();
         while let Ok(done) = self.light_rx.try_recv() {
             self.light_jobs.remove(&done.pos);
             let Some(slot) = self.chunks.get_mut(&done.pos) else { continue };
@@ -340,9 +337,14 @@ impl World {
             slot.chunk.dirty = true;
             slot.frame = None;
             if !slot.viewers.is_empty() {
-                let mut b = BytesMut::new();
-                b_light_update(&mut b, &slot.chunk);
-                outv.push((out::frame(b), slot.viewers.clone()));
+                if light_buf.capacity() == 0 {
+                    light_buf.reserve(8 * 1024);
+                } else {
+                    light_buf.clear();
+                }
+                b_light_update(&mut light_buf, &slot.chunk);
+                let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+                outv.push((rine_protocol::frame::encode_frame(&light_buf, th).0, done.pos));
             }
         }
         if !self.relight.is_empty() {
@@ -466,6 +468,28 @@ fn b_light_update(b: &mut BytesMut, c: &Chunk) {
     b.w_varint(c.pos.x);
     b.w_varint(c.pos.z);
     rine_world::encode::write_light(c, b);
+}
+
+fn encode_chunk_frame(chunk: &Chunk) -> Bytes {
+    thread_local! {
+        static PKT_BUF: std::cell::RefCell<BytesMut> = std::cell::RefCell::new(BytesMut::with_capacity(64 * 1024));
+    }
+    PKT_BUF.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut b) => {
+            b.clear();
+            rine_world::encode::encode_chunk_packet(chunk, &mut b);
+            let f = rine_protocol::frame::encode_frame(&b, out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed)).0;
+            if b.capacity() > 512 * 1024 {
+                *b = BytesMut::with_capacity(64 * 1024);
+            }
+            f
+        }
+        Err(_) => {
+            let mut b = BytesMut::with_capacity(16 * 1024);
+            rine_world::encode::encode_chunk_packet(chunk, &mut b);
+            out::frame(b)
+        }
+    })
 }
 
 #[cfg(test)]

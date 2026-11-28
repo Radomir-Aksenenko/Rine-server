@@ -399,12 +399,8 @@ impl Game {
         if t.elapsed().as_millis() > 20 {
             tracing::info!("block changes + relight took {:?}", t.elapsed());
         }
-        for (frame, viewers) in changes {
-            for v in viewers {
-                if let Some(p) = self.players.get_mut(v).and_then(|p| p.as_mut()) {
-                    p.out.push(frame.clone());
-                }
-            }
+        for (frame, cp) in changes {
+            self.send_chunk_viewers(cp, &frame);
         }
         // block_changed_ack goes after the block updates (vanilla sends it from
         // the connection tick, after the level tick): an ack that arrives first
@@ -449,13 +445,13 @@ impl Game {
         let ids = self.clock_ids.clone();
         let time = out::frame(out::set_time(self.tick as i64, self.day_time, &ids, 1.0));
         let ka_id = self.tick as i64;
+        let ka_frame = if self.tick % 200 == 0 { Some(out::frame(out::keep_alive(ka_id))) } else { None };
         for p in self.players.iter_mut().flatten() {
             p.out.push(time.clone());
-            if p.ka_sent.is_none() && self.tick % 200 == 0 {
+            if let (None, Some(f)) = (p.ka_sent, &ka_frame) {
                 p.ka_id = ka_id;
                 p.ka_sent = Some(Instant::now());
-                let pk = out::keep_alive(ka_id);
-                p.send(pk);
+                p.out.push(f.clone());
             }
             if p.last_ka_reply.elapsed() > Duration::from_secs(30) {
                 p.kick = Some("Тайм-аут соединения".into());
@@ -487,7 +483,7 @@ impl Game {
         }
         // unload chunks nobody watches
         let spawn = ChunkPos::of_block(self.spawn[0] as i32, self.spawn[2] as i32);
-        let forced = self.cs.world.forced.clone();
+        let forced = &self.cs.world.forced;
         self.world.unload_idle(self.tick, |p| ((p.x - spawn.x).abs() <= 4 && (p.z - spawn.z).abs() <= 4) || forced.contains(&p.pack()));
     }
 
@@ -638,7 +634,9 @@ impl Game {
         cmd::commands::effect::on_quit(self, p.eid);
         for c in &p.loaded {
             if let Some(s) = self.world.chunks.get_mut(c) {
-                s.viewers.retain(|v| *v != slot);
+                if let Some(i) = s.viewers.iter().position(|v| *v == slot) {
+                    s.viewers.swap_remove(i);
+                }
                 if s.viewers.is_empty() {
                     s.idle_since = self.tick;
                 }
@@ -659,6 +657,8 @@ impl Game {
 
     /// Per-player chunk streaming with vanilla's batch/ack flow control.
     fn stream(&mut self, slot: usize) {
+        let tick = self.tick;
+        let world = &mut self.world;
         let Some(p) = self.players.get_mut(slot).and_then(|p| p.as_mut()) else { return };
         let c = p.chunk();
         if c != p.center {
@@ -669,32 +669,31 @@ impl Game {
         if p.stream_dirty {
             p.stream_dirty = false;
             let r = p.view;
-            // forget chunks out of range
-            let gone: Vec<ChunkPos> = p.loaded.iter().copied().filter(|q| (q.x - c.x).abs() > r + 1 || (q.z - c.z).abs() > r + 1).collect();
-            for q in &gone {
-                p.loaded.remove(q);
-                p.send(out::forget_chunk(q.x, q.z));
-                if let Some(s) = self.world.chunks.get_mut(q) {
-                    s.viewers.retain(|v| *v != slot);
-                    if s.viewers.is_empty() {
-                        s.idle_since = self.tick;
+            // forget chunks out of range in-place
+            p.loaded.retain(|&q| {
+                if (q.x - c.x).abs() > r + 1 || (q.z - c.z).abs() > r + 1 {
+                    p.out.push(out::frame(out::forget_chunk(q.x, q.z)));
+                    if let Some(s) = world.chunks.get_mut(&q) {
+                        if let Some(i) = s.viewers.iter().position(|&v| v == slot) {
+                            s.viewers.swap_remove(i);
+                        }
+                        if s.viewers.is_empty() {
+                            s.idle_since = tick;
+                        }
                     }
+                    false
+                } else {
+                    true
                 }
-            }
-            let mut want = Vec::new();
-            for dx in -r..=r {
-                for dz in -r..=r {
-                    let q = ChunkPos::new(c.x + dx, c.z + dz);
-                    if !p.loaded.contains(&q) {
-                        want.push(q);
+            });
+            p.queue.clear();
+            for &(dx, dz) in spiral_offsets(r).iter() {
+                let q = ChunkPos::new(c.x + dx, c.z + dz);
+                if !p.loaded.contains(&q) {
+                    p.queue.push_back(q);
+                    if !world.chunks.contains_key(&q) {
+                        world.request(q);
                     }
-                }
-            }
-            want.sort_by_key(|q| q.dist2(c));
-            p.queue = want.into();
-            for q in p.queue.iter() {
-                if !self.world.chunks.contains_key(q) {
-                    self.world.request(*q);
                 }
             }
         }
@@ -707,48 +706,43 @@ impl Game {
             return;
         }
         let mut batch = Vec::with_capacity(n);
-        let mut skipped = std::collections::VecDeque::new();
+        let mut skipped = Vec::new();
         while batch.len() < n {
             let Some(q) = p.queue.pop_front() else { break };
             if p.loaded.contains(&q) {
                 continue;
             }
-            if self.world.chunks.contains_key(&q) {
+            if world.chunks.contains_key(&q) {
                 batch.push(q);
             } else {
-                if !self.world.is_pending(&q) {
-                    self.world.request(q);
+                if !world.is_pending(&q) {
+                    world.request(q);
                 }
-                skipped.push_back(q);
+                skipped.push(q);
                 if skipped.len() > 64 {
                     break;
                 }
             }
         }
-        while let Some(q) = skipped.pop_back() {
+        for q in skipped.into_iter().rev() {
             p.queue.push_front(q);
         }
         if batch.is_empty() {
             return;
         }
-        let p = self.players[slot].as_mut().unwrap();
-        p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_START, |_| {}));
+        p.out.push(chunk_batch_start_frame());
         let count = batch.len();
         for q in batch {
-            if let Some(f) = self.world.chunk_frame(q) {
-                let p = self.players[slot].as_mut().unwrap();
+            if let Some(f) = world.chunk_frame(q) {
                 p.out.push(f);
-                p.loaded.insert(q);
-                if let Some(s) = self.world.chunks.get_mut(&q) {
-                    s.viewers.push(slot);
+                if p.loaded.insert(q) {
+                    if let Some(s) = world.chunks.get_mut(&q) {
+                        s.viewers.push(slot);
+                    }
                 }
             }
         }
-        let p = self.players[slot].as_mut().unwrap();
-        p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_FINISHED, |b| {
-            use rine_protocol::Writer;
-            b.w_varint(count as i32);
-        }));
+        p.out.push(chunk_batch_finished_frame(count));
         p.quota -= count as f32;
         p.unacked += 1;
         // entities in newly loaded chunks become visible through tracking
@@ -790,5 +784,71 @@ impl Game {
     pub fn broadcast_msg(&mut self, t: &Text) {
         self.broadcast.push(out::frame(out::system_chat(t, false)));
     }
+}
+
+fn spiral_offsets(r: i32) -> std::borrow::Cow<'static, [(i32, i32)]> {
+    const MAX_CACHED_R: usize = 32;
+    static TABLE: std::sync::OnceLock<Vec<Vec<(i32, i32)>>> = std::sync::OnceLock::new();
+    let make = |rad: i32| -> Vec<(i32, i32)> {
+        let side = (rad * 2 + 1) as usize;
+        let mut v = Vec::with_capacity(side * side);
+        for dx in -rad..=rad {
+            for dz in -rad..=rad {
+                v.push((dx, dz));
+            }
+        }
+        v.sort_by_key(|&(dx, dz)| (dx * dx + dz * dz, dx, dz));
+        v
+    };
+    if r >= 0 && (r as usize) <= MAX_CACHED_R {
+        let tbl = TABLE.get_or_init(|| (0..=MAX_CACHED_R).map(|rad| make(rad as i32)).collect());
+        std::borrow::Cow::Borrowed(&tbl[r as usize])
+    } else {
+        std::borrow::Cow::Owned(make(r.max(0)))
+    }
+}
+
+fn chunk_batch_start_frame() -> Bytes {
+    static CACHE: std::sync::OnceLock<[Bytes; 2]> = std::sync::OnceLock::new();
+    let pair = CACHE.get_or_init(|| {
+        let p = rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_START, |_| {});
+        [rine_protocol::frame::encode_frame(&p, -1).0, rine_protocol::frame::encode_frame(&p, 256).0]
+    });
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if th < 0 {
+        pair[0].clone()
+    } else if th >= 16 {
+        pair[1].clone()
+    } else {
+        out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_START, |_| {}))
+    }
+}
+
+fn chunk_batch_finished_frame(count: usize) -> Bytes {
+    const MAX_CACHED: usize = 64;
+    static CACHE: std::sync::OnceLock<[Vec<Bytes>; 2]> = std::sync::OnceLock::new();
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if count <= MAX_CACHED && (th < 0 || th >= 16) {
+        let pair = CACHE.get_or_init(|| {
+            let build = |mode_th: i32| -> Vec<Bytes> {
+                (0..=MAX_CACHED)
+                    .map(|n| {
+                        let p = rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_FINISHED, |b| {
+                            use rine_protocol::Writer;
+                            b.w_varint(n as i32);
+                        });
+                        rine_protocol::frame::encode_frame(&p, mode_th).0
+                    })
+                    .collect()
+            };
+            [build(-1), build(256)]
+        });
+        let idx = usize::from(th >= 0);
+        return pair[idx][count].clone();
+    }
+    out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_FINISHED, |b| {
+        use rine_protocol::Writer;
+        b.w_varint(count as i32);
+    }))
 }
 

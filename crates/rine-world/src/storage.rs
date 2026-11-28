@@ -1,31 +1,254 @@
-//! Chunk persistence. Each chunk is stored as an LZ4-compressed blob with a
-//! palette per section, grouped in a folder per 32x32 region. Writes go to a
-//! temp file and are renamed, so a crash never leaves a torn chunk.
-//! (Anvil import/export is a planned separate tool.)
+//! Chunk persistence. Each 32x32 region is stored in a crash-safe sector-packed
+//! region file (`r.<rx>.<rz>.rrg`), while transparently reading legacy per-chunk
+//! `r.<rx>.<rz>/c.<cx>.<cz>.bin` files on fallback. Writes write LZ4-compressed
+//! blobs to freshly allocated free sectors before updating the header index slot.
 
 use crate::chunk::{Chunk, ChunkPos, Section, SECTIONS};
-use std::path::PathBuf;
+use ahash::AHashMap;
+use parking_lot::{Mutex, RwLock};
+use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"RIN1";
+const REGION_MAGIC: &[u8; 8] = b"RINR0001";
+const SECTOR: usize = 4096;
+const HEADER_SECTORS: u32 = 3;
+const HEADER_BYTES: usize = HEADER_SECTORS as usize * SECTOR;
+const MAX_OPEN_REGIONS: usize = 64;
+const MAX_RAW_CHUNK: usize = 16 * 1024 * 1024;
+static ZERO_SECTOR: [u8; SECTOR] = [0u8; SECTOR];
+
+struct IoScratch {
+    raw: Vec<u8>,
+    comp: Vec<u8>,
+}
+
+impl IoScratch {
+    fn new() -> Self {
+        Self { raw: Vec::with_capacity(32 * 1024), comp: Vec::with_capacity(16 * 1024) }
+    }
+}
+
+fn with_scratch<R>(f: impl FnOnce(&mut IoScratch) -> R) -> R {
+    thread_local! {
+        static IO_SCRATCH: RefCell<IoScratch> = RefCell::new(IoScratch::new());
+    }
+    IO_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut s) => f(&mut s),
+        Err(_) => {
+            let mut s = IoScratch::new();
+            f(&mut s)
+        }
+    })
+}
+
+struct RegionFile {
+    file: File,
+    entries: [(u32, u32); 1024],
+    used: Vec<bool>,
+    last_touch: u64,
+}
+
+impl RegionFile {
+    fn open_existing(path: &Path) -> Option<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        let file_len = file.metadata().ok()?.len();
+        if file_len < HEADER_BYTES as u64 {
+            return None;
+        }
+        let mut hdr = vec![0u8; HEADER_BYTES];
+        file.read_exact(&mut hdr).ok()?;
+        if &hdr[..8] != REGION_MAGIC {
+            return None;
+        }
+        let total_sectors = ((file_len as usize).div_ceil(SECTOR) as u32).max(HEADER_SECTORS);
+        let mut used = vec![false; total_sectors as usize];
+        used[..HEADER_SECTORS as usize].fill(true);
+        let mut entries = [(0u32, 0u32); 1024];
+        for (i, slot) in entries.iter_mut().enumerate() {
+            let base = 16 + i * 8;
+            let off = u32::from_le_bytes([hdr[base], hdr[base + 1], hdr[base + 2], hdr[base + 3]]);
+            let len = u32::from_le_bytes([hdr[base + 4], hdr[base + 5], hdr[base + 6], hdr[base + 7]]);
+            if off >= HEADER_SECTORS && len > 0 && (len as usize) <= MAX_RAW_CHUNK + 64 {
+                let need = len.div_ceil(SECTOR as u32);
+                if off.checked_add(need).is_some_and(|end| end <= total_sectors) {
+                    used[off as usize..(off + need) as usize].fill(true);
+                    *slot = (off, len);
+                }
+            }
+        }
+        Some(Self { file, entries, used, last_touch: 0 })
+    }
+
+    fn open_or_create(path: &Path) -> Option<Self> {
+        if path.exists() {
+            if let Some(rf) = Self::open_existing(path) {
+                return Some(rf);
+            }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path).ok()?;
+        let mut hdr = vec![0u8; HEADER_BYTES];
+        hdr[..8].copy_from_slice(REGION_MAGIC);
+        file.write_all(&hdr).ok()?;
+        Some(Self { file, entries: [(0, 0); 1024], used: vec![true; HEADER_SECTORS as usize], last_touch: 0 })
+    }
+
+    fn read_chunk(&mut self, slot: usize, out: &mut Vec<u8>) -> bool {
+        let (off, len) = self.entries[slot];
+        if off < HEADER_SECTORS || len == 0 || (len as usize) > MAX_RAW_CHUNK + 64 {
+            return false;
+        }
+        out.resize(len as usize, 0);
+        if self.file.seek(SeekFrom::Start(off as u64 * SECTOR as u64)).is_err() {
+            return false;
+        }
+        self.file.read_exact(out).is_ok()
+    }
+
+    fn write_chunk(&mut self, slot: usize, payload: &[u8]) -> std::io::Result<()> {
+        let need = payload.len().div_ceil(SECTOR).max(1) as u32;
+        let mut run = 0usize;
+        let mut free_off = None;
+        for i in HEADER_SECTORS as usize..self.used.len() {
+            if !self.used[i] {
+                run += 1;
+                if run == need as usize {
+                    free_off = Some((i + 1 - run) as u32);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        let off = match free_off {
+            Some(o) => o,
+            None => {
+                let o = self.used.len() as u32;
+                self.used.resize(self.used.len() + need as usize, false);
+                o
+            }
+        };
+        // Write payload + padding into free sectors BEFORE updating the header slot.
+        self.file.seek(SeekFrom::Start(off as u64 * SECTOR as u64))?;
+        self.file.write_all(payload)?;
+        let rem = payload.len() % SECTOR;
+        if rem != 0 {
+            self.file.write_all(&ZERO_SECTOR[..SECTOR - rem])?;
+        }
+        let mut rec = [0u8; 8];
+        rec[..4].copy_from_slice(&off.to_le_bytes());
+        rec[4..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.file.seek(SeekFrom::Start(16 + (slot as u64) * 8))?;
+        self.file.write_all(&rec)?;
+
+        self.used[off as usize..(off + need) as usize].fill(true);
+        let (old_off, old_len) = self.entries[slot];
+        if old_off >= HEADER_SECTORS && old_len > 0 {
+            let old_need = old_len.div_ceil(SECTOR as u32) as usize;
+            let s = old_off as usize;
+            let e = (s + old_need).min(self.used.len());
+            self.used[s..e].fill(false);
+        }
+        self.entries[slot] = (off, payload.len() as u32);
+        Ok(())
+    }
+}
 
 pub struct RegionStore {
     root: PathBuf,
-    dirs: parking_lot::RwLock<ahash::AHashSet<(i32, i32)>>,
+    regions: RwLock<AHashMap<(i32, i32), Arc<Mutex<RegionFile>>>>,
+    clock: AtomicU64,
 }
 
 impl RegionStore {
     pub fn open(dir: &str) -> Self {
         let root = PathBuf::from(dir).join("chunks");
         let _ = std::fs::create_dir_all(&root);
-        Self { root, dirs: parking_lot::RwLock::new(ahash::AHashSet::new()) }
+        Self { root, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
     }
 
-    fn path(&self, p: ChunkPos) -> PathBuf {
+    #[inline]
+    fn region_key(p: ChunkPos) -> (i32, i32) {
+        (p.x >> 5, p.z >> 5)
+    }
+
+    #[inline]
+    fn slot_of(p: ChunkPos) -> usize {
+        ((p.x & 31) as usize) | (((p.z & 31) as usize) << 5)
+    }
+
+    fn region_path(&self, (rx, rz): (i32, i32)) -> PathBuf {
+        self.root.join(format!("r.{rx}.{rz}.rrg"))
+    }
+
+    fn legacy_path(&self, p: ChunkPos) -> PathBuf {
         self.root.join(format!("r.{}.{}", p.x >> 5, p.z >> 5)).join(format!("c.{}.{}.bin", p.x, p.z))
     }
 
+    fn get_region(&self, key: (i32, i32), create: bool) -> Option<Arc<Mutex<RegionFile>>> {
+        if let Some(rf) = self.regions.read().get(&key).cloned() {
+            return Some(rf);
+        }
+        let path = self.region_path(key);
+        if !create && !path.exists() {
+            return None;
+        }
+        let mut map = self.regions.write();
+        if let Some(rf) = map.get(&key).cloned() {
+            return Some(rf);
+        }
+        if map.len() >= MAX_OPEN_REGIONS {
+            let victim = map
+                .iter()
+                .filter(|(_, v)| Arc::strong_count(v) == 1)
+                .min_by_key(|(_, v)| v.try_lock().map_or(u64::MAX, |r| r.last_touch))
+                .map(|(k, _)| *k);
+            if let Some(k) = victim {
+                map.remove(&k);
+            }
+        }
+        let rf = if create { RegionFile::open_or_create(&path)? } else { RegionFile::open_existing(&path)? };
+        let arc = Arc::new(Mutex::new(rf));
+        map.insert(key, arc.clone());
+        Some(arc)
+    }
+
     pub fn load(&self, p: ChunkPos) -> Option<Chunk> {
-        let data = std::fs::read(self.path(p)).ok()?;
+        let key = Self::region_key(p);
+        if let Some(rf) = self.get_region(key, false) {
+            let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            let loaded = with_scratch(|sc| {
+                let ok = {
+                    let mut g = rf.lock();
+                    g.last_touch = touch;
+                    g.read_chunk(Self::slot_of(p), &mut sc.comp)
+                };
+                if !ok || sc.comp.len() < 8 || &sc.comp[..4] != MAGIC {
+                    return None;
+                }
+                let raw_len = u32::from_le_bytes([sc.comp[4], sc.comp[5], sc.comp[6], sc.comp[7]]) as usize;
+                if raw_len > MAX_RAW_CHUNK {
+                    return None;
+                }
+                sc.raw.resize(raw_len, 0);
+                let n = lz4_flex::block::decompress_into(&sc.comp[8..], &mut sc.raw).ok()?;
+                if n != raw_len {
+                    return None;
+                }
+                decode(p, &sc.raw)
+            });
+            if loaded.is_some() {
+                return loaded;
+            }
+        }
+        let data = std::fs::read(self.legacy_path(p)).ok()?;
         if data.len() < 8 || &data[..4] != MAGIC {
             return None;
         }
@@ -34,43 +257,33 @@ impl RegionStore {
     }
 
     pub fn save(&self, c: &Chunk) {
-        thread_local! {
-            static RAW_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(16 * 1024));
-        }
-        let out = RAW_BUF.with(|cell| match cell.try_borrow_mut() {
-            Ok(mut raw) => {
-                raw.clear();
-                encode_into(c, &mut raw);
-                let mut out = Vec::with_capacity(raw.len() / 2 + 8);
-                out.extend_from_slice(MAGIC);
-                out.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
-                out
-            }
-            Err(_) => {
-                let raw = encode(c);
-                let mut out = Vec::with_capacity(raw.len() / 2 + 8);
-                out.extend_from_slice(MAGIC);
-                out.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
-                out
-            }
+        let Some(rf) = self.get_region(Self::region_key(c.pos), true) else { return };
+        let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        with_scratch(|sc| {
+            sc.raw.clear();
+            encode_into(c, &mut sc.raw);
+            let raw_len = sc.raw.len();
+            let max_comp = lz4_flex::block::get_maximum_output_size(raw_len);
+            sc.comp.resize(8 + max_comp, 0);
+            sc.comp[..4].copy_from_slice(MAGIC);
+            sc.comp[4..8].copy_from_slice(&(raw_len as u32).to_le_bytes());
+            let Ok(written) = lz4_flex::block::compress_into(&sc.raw, &mut sc.comp[8..]) else { return };
+            sc.comp.truncate(8 + written);
+            let mut g = rf.lock();
+            g.last_touch = touch;
+            let _ = g.write_chunk(Self::slot_of(c.pos), &sc.comp);
         });
-        let path = self.path(c.pos);
-        let dir_key = (c.pos.x >> 5, c.pos.z >> 5);
-        if !self.dirs.read().contains(&dir_key) {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            self.dirs.write().insert(dir_key);
-        }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &out).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
     }
 
-    pub fn flush(&self) {}
+    pub fn flush(&self) {
+        let open: Vec<Arc<Mutex<RegionFile>>> = self.regions.read().values().cloned().collect();
+        for rf in open {
+            let _ = rf.lock().file.sync_data();
+        }
+    }
 }
 
+#[cfg(test)]
 fn encode(c: &Chunk) -> Vec<u8> {
     let mut o = Vec::with_capacity(16 * 1024);
     encode_into(c, &mut o);
@@ -382,5 +595,108 @@ mod be_tests {
         let legacy = decode(c.pos, &raw[..lght_pos]).unwrap();
         assert!(legacy.sections[5].sky.as_ref().unwrap().iter().all(|&b| b == 0xFF));
         assert!(legacy.sections[5].block_light.is_none());
+    }
+
+    #[test]
+    fn region_store_round_trips_overwrites_and_reuses_sectors() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-rrg-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let stone = rine_data::get().blocks.parse_state("minecraft:stone").unwrap();
+        let oak = rine_data::get().blocks.parse_state("minecraft:oak_planks").unwrap();
+        let p0 = ChunkPos::new(1, 2);
+        let p1 = ChunkPos::new(31, 31);
+        let mut last_state = stone;
+        {
+            let store = RegionStore::open(&dir_s);
+            let mut c0 = Chunk::new(p0);
+            for i in 0..20u16 {
+                let st = if i % 2 == 0 { stone + (i % 3) } else { oak };
+                for y in 0..((i as i32 % 5) + 1) * 8 {
+                    c0.set((i as i32) & 15, y, 0, st);
+                }
+                crate::light::light_chunk(&mut c0);
+                store.save(&c0);
+                last_state = st;
+            }
+            let mut c1 = Chunk::new(p1);
+            c1.set(4, 12, 7, oak);
+            crate::light::light_chunk(&mut c1);
+            store.save(&c1);
+            store.flush();
+        }
+        let rrg_path = dir.join("chunks").join("r.0.0.rrg");
+        let meta = std::fs::metadata(&rrg_path).unwrap();
+        assert!(meta.len() >= HEADER_BYTES as u64 && meta.len() < 256 * 1024, "unexpected region size {}", meta.len());
+
+        let store = RegionStore::open(&dir_s);
+        let b0 = store.load(p0).unwrap();
+        let b1 = store.load(p1).unwrap();
+        assert_eq!(b0.get(19 & 15, 0, 0), last_state);
+        assert_eq!(b1.get(4, 12, 7), oak);
+        assert!(store.load(ChunkPos::new(-5, -5)).is_none());
+        assert!(!dir.join("chunks").join("r.-1.-1.rrg").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn region_store_falls_back_to_legacy_bin_file() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-rrg-leg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let stone = rine_data::get().blocks.parse_state("minecraft:stone").unwrap();
+        let pos = ChunkPos::new(2, 3);
+        let mut c = Chunk::new(pos);
+        c.set(5, 64, 9, stone);
+        crate::light::light_chunk(&mut c);
+
+        let legacy_path = dir.join("chunks").join("r.0.0").join("c.2.3.bin");
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let raw = encode(&c);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(MAGIC);
+        blob.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
+        std::fs::write(&legacy_path, blob).unwrap();
+
+        let store = RegionStore::open(&dir_s);
+        let back = store.load(pos).expect("legacy fallback loads");
+        assert_eq!(back.get(5, 64, 9), stone);
+
+        // Saving writes into r.0.0.rrg while removing legacy read dependence.
+        store.save(&back);
+        drop(store);
+        std::fs::remove_file(&legacy_path).unwrap();
+        let store2 = RegionStore::open(&dir_s);
+        assert_eq!(store2.load(pos).unwrap().get(5, 64, 9), stone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn region_store_concurrent_saves_and_loads() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-rrg-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let store = Arc::new(RegionStore::open(&dir_s));
+        let stone = rine_data::get().blocks.parse_state("minecraft:stone").unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8i32 {
+                let st = store.clone();
+                s.spawn(move || {
+                    for j in 0..8i32 {
+                        let pos = ChunkPos::new((t % 4) * 16 + j, t / 4);
+                        let mut c = Chunk::new(pos);
+                        c.set(1, 10 + t, 2, stone + j as u16);
+                        st.save(&c);
+                        let got = st.load(pos).unwrap();
+                        assert_eq!(got.get(1, 10 + t, 2), stone + j as u16);
+                    }
+                });
+            }
+        });
+        store.flush();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

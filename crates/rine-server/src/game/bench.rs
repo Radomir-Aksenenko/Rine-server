@@ -408,3 +408,90 @@ fn bench_100_players_stream() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore]
+fn bench_1000_players_tick_and_move() {
+    let dir = temp_world("1000p");
+    let mut game = setup(&dir);
+    let n = 1000usize;
+    let mut rx_list = Vec::with_capacity(n);
+    let mut backlogs = Vec::with_capacity(n);
+    let mut keep_in = Vec::with_capacity(n);
+    for i in 0..n {
+        let (in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let np = NewPlayer {
+            uuid: offline_uuid(&format!("m{i:04}")),
+            name: format!("m{i:04}"),
+            properties: Vec::new(),
+            info: ClientInfo { view_distance: 10, ..Default::default() },
+            addr: "127.0.0.1:1".parse().unwrap(),
+            inbound: in_rx,
+            outbound: out_tx,
+            alive,
+            backlog: backlog.clone(),
+            saved: None,
+        };
+        keep_in.push(in_tx);
+        rx_list.push(out_rx);
+        backlogs.push(backlog);
+        game.shared.new_players.send(np).expect("join queue");
+    }
+    let drain_all = |rx_list: &mut [tokio::sync::mpsc::UnboundedReceiver<Out>], backlogs: &[Arc<AtomicUsize>]| {
+        for (rx, bl) in rx_list.iter_mut().zip(backlogs.iter()) {
+            while let Ok(o) = rx.try_recv() {
+                if let Out::Batch(v) = o {
+                    let sum: usize = v.iter().map(|b| b.len()).sum();
+                    bl.fetch_sub(sum, AO::Relaxed);
+                }
+            }
+        }
+    };
+
+    let t_join = Instant::now();
+    for _ in 0..250 {
+        ack_all(&mut game);
+        game.do_tick();
+        drain_all(&mut rx_list, &backlogs);
+        let settled = game.players.iter().flatten().all(|p| p.queue.is_empty() && !p.loaded.is_empty());
+        if settled && game.players.iter().flatten().count() == n {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let join_ms = t_join.elapsed().as_secs_f64() * 1000.0;
+
+    // Cross chunk boundary (+16 blocks X) for all 1000 players simultaneously.
+    for p in game.players.iter_mut().flatten() {
+        p.pos[0] += 16.0;
+    }
+    ack_all(&mut game);
+    let t_move = Instant::now();
+    game.do_tick();
+    let move_ms = t_move.elapsed().as_secs_f64() * 1000.0;
+    drain_all(&mut rx_list, &backlogs);
+
+    let mut steady_ms = Vec::with_capacity(50);
+    for _ in 0..50 {
+        ack_all(&mut game);
+        let t = Instant::now();
+        game.do_tick();
+        steady_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        drain_all(&mut rx_list, &backlogs);
+    }
+    steady_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "1000P_MOVE join_wall={:.1}ms move_tick={:.2}ms steady p50={:.2}ms p90={:.2}ms p99={:.2}ms max={:.2}ms",
+        join_ms,
+        move_ms,
+        percentile(&steady_ms, 0.5),
+        percentile(&steady_ms, 0.9),
+        percentile(&steady_ms, 0.99),
+        steady_ms.last().copied().unwrap_or(0.0),
+    );
+    drop(keep_in);
+    let _ = std::fs::remove_dir_all(&dir);
+}

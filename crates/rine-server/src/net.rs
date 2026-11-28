@@ -74,7 +74,7 @@ pub fn offline_uuid(name: &str) -> Uuid {
 
 pub fn build_config_frames(threshold: i32) -> Vec<Bytes> {
     let data = rine_data::get();
-    let mut frames = Vec::new();
+    let mut blob = BytesMut::with_capacity(64 * 1024);
     for reg in &data.registries.synced {
         let p = packet(cfg::C_REGISTRY_DATA, |b| {
             b.w_str(&reg.name);
@@ -84,12 +84,12 @@ pub fn build_config_frames(threshold: i32) -> Vec<Bytes> {
                 b.w_bool(false); // data comes from the client's built-in core pack
             }
         });
-        frames.push(encode_frame(&p, threshold).0);
+        blob.extend_from_slice(&encode_frame(&p, threshold).0);
     }
     let tags = data.registries.tags_payload();
     let p = packet(cfg::C_UPDATE_TAGS, |b| b.w_slice(&tags));
-    frames.push(encode_frame(&p, threshold).0);
-    frames
+    blob.extend_from_slice(&encode_frame(&p, threshold).0);
+    vec![blob.freeze()]
 }
 
 pub async fn listen(shared: Arc<Shared>) -> anyhow::Result<()> {
@@ -137,7 +137,7 @@ impl Conn {
 
 async fn handle(sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -> anyhow::Result<()> {
     let (rd, wr) = sock.into_split();
-    let mut c = Conn { rd, wr, dec: FrameDecoder::default(), threshold: -1, buf: vec![0u8; 16384] };
+    let mut c = Conn { rd, wr, dec: FrameDecoder::default(), threshold: -1, buf: vec![0u8; 8192] };
 
     // ---- handshake
     let p = c.read_packet().await?;
@@ -252,11 +252,15 @@ async fn handle(sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -> anyho
                 }
                 if !sent_registries {
                     sent_registries = true;
-                    let mut all = BytesMut::new();
-                    for f in &shared.config_frames {
-                        all.extend_from_slice(f);
+                    if shared.config_frames.len() == 1 {
+                        c.wr.write_all(&shared.config_frames[0]).await?;
+                    } else {
+                        let mut all = BytesMut::new();
+                        for f in &shared.config_frames {
+                            all.extend_from_slice(f);
+                        }
+                        c.wr.write_all(&all).await?;
                     }
-                    c.wr.write_all(&all).await?;
                     c.send(packet(cfg::C_FINISH, |_| {})).await?;
                 }
             }
@@ -311,24 +315,62 @@ async fn handle(sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -> anyho
 }
 
 async fn writer_task(mut wr: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Out>, backlog: Arc<AtomicUsize>) {
-    let mut scratch = BytesMut::with_capacity(64 * 1024);
-    while let Some(first) = rx.recv().await {
-        let mut close = false;
-        let push = |o: Out, scratch: &mut BytesMut| match o {
-            Out::Batch(v) => {
-                for f in v {
-                    scratch.extend_from_slice(&f);
-                }
-                false
+    let mut scratch = BytesMut::with_capacity(32 * 1024);
+    let push = |o: Out, scratch: &mut BytesMut| match o {
+        Out::Batch(v) => {
+            for f in v {
+                scratch.extend_from_slice(&f);
             }
-            Out::Close => true,
-        };
-        close |= push(first, &mut scratch);
+            false
+        }
+        Out::Close => true,
+    };
+    while let Some(first) = rx.recv().await {
+        let mut pending = Some(first);
+        if let Some(Out::Batch(v)) = &pending {
+            if v.len() == 1 {
+                if let Ok(second) = rx.try_recv() {
+                    let first = pending.take().unwrap();
+                    let mut close = push(first, &mut scratch) | push(second, &mut scratch);
+                    while scratch.len() <= (1 << 20) {
+                        match rx.try_recv() {
+                            Ok(o) => close |= push(o, &mut scratch),
+                            Err(_) => break,
+                        }
+                    }
+                    if !scratch.is_empty() {
+                        let n = scratch.len();
+                        if wr.write_all(&scratch).await.is_err() {
+                            return;
+                        }
+                        let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
+                        if scratch.capacity() > 128 * 1024 {
+                            scratch = BytesMut::with_capacity(32 * 1024);
+                        } else {
+                            scratch.clear();
+                        }
+                    }
+                    if close {
+                        let _ = wr.shutdown().await;
+                        return;
+                    }
+                    continue;
+                } else if let Some(Out::Batch(v)) = pending.take() {
+                    let n = v[0].len();
+                    if wr.write_all(&v[0]).await.is_err() {
+                        return;
+                    }
+                    let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
+                    continue;
+                }
+            }
+        }
+        let mut close = pending.take().is_some_and(|f| push(f, &mut scratch));
         // coalesce everything already queued into one write
-        while let Ok(o) = rx.try_recv() {
-            close |= push(o, &mut scratch);
-            if scratch.len() > 1 << 20 {
-                break;
+        while scratch.len() <= (1 << 20) {
+            match rx.try_recv() {
+                Ok(o) => close |= push(o, &mut scratch),
+                Err(_) => break,
             }
         }
         if !scratch.is_empty() {
@@ -338,7 +380,11 @@ async fn writer_task(mut wr: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Out
             }
             // saturating: a batch that was never counted must not wrap the counter
             let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
-            scratch.clear();
+            if scratch.capacity() > 128 * 1024 {
+                scratch = BytesMut::with_capacity(32 * 1024);
+            } else {
+                scratch.clear();
+            }
         }
         if close {
             let _ = wr.shutdown().await;
