@@ -1,9 +1,9 @@
-//! Chunk persistence. Each 32x32 region is stored in a crash-safe sector-packed
-//! region file (`r.<rx>.<rz>.rrg`), while transparently reading legacy per-chunk
-//! `r.<rx>.<rz>/c.<cx>.<cz>.bin` files on fallback. Writes write LZ4-compressed
-//! blobs to freshly allocated free sectors before updating the header index slot.
+//! Chunk and worldgen-slot persistence. Each 32x32 region is stored in a crash-safe
+//! sector-packed region file (`r.<rx>.<rz>.rrg` / `.rwg`), while transparently reading
+//! legacy per-chunk `.bin` files on fallback. Writes write LZ4-compressed blobs into free
+//! sectors before updating the header index slot.
 
-use crate::chunk::{Chunk, ChunkPos, Section, SECTIONS};
+use crate::chunk::{full_sky_arc, is_full_sky_arc, Chunk, ChunkPos, Section, SECTIONS};
 use ahash::AHashMap;
 use parking_lot::{Mutex, RwLock};
 use std::cell::RefCell;
@@ -14,17 +14,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"RIN1";
-const REGION_MAGIC: &[u8; 8] = b"RINR0001";
+const REGION_MAGIC: [u8; 8] = *b"RINR0001";
 const SECTOR: usize = 4096;
 const HEADER_SECTORS: u32 = 3;
 const HEADER_BYTES: usize = HEADER_SECTORS as usize * SECTOR;
 const MAX_OPEN_REGIONS: usize = 64;
 const MAX_RAW_CHUNK: usize = 16 * 1024 * 1024;
+const FLAG_BIT: u32 = 1u32 << 31;
+const LEN_MASK: u32 = !FLAG_BIT;
 static ZERO_SECTOR: [u8; SECTOR] = [0u8; SECTOR];
 
-struct IoScratch {
-    raw: Vec<u8>,
-    comp: Vec<u8>,
+pub(crate) struct IoScratch {
+    pub raw: Vec<u8>,
+    pub comp: Vec<u8>,
 }
 
 impl IoScratch {
@@ -33,7 +35,7 @@ impl IoScratch {
     }
 }
 
-fn with_scratch<R>(f: impl FnOnce(&mut IoScratch) -> R) -> R {
+pub(crate) fn with_scratch<R>(f: impl FnOnce(&mut IoScratch) -> R) -> R {
     thread_local! {
         static IO_SCRATCH: RefCell<IoScratch> = RefCell::new(IoScratch::new());
     }
@@ -54,7 +56,7 @@ struct RegionFile {
 }
 
 impl RegionFile {
-    fn open_existing(path: &Path) -> Option<Self> {
+    fn open_existing(path: &Path, magic: &[u8; 8]) -> Option<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
         let file_len = file.metadata().ok()?.len();
         if file_len < HEADER_BYTES as u64 {
@@ -62,7 +64,7 @@ impl RegionFile {
         }
         let mut hdr = vec![0u8; HEADER_BYTES];
         file.read_exact(&mut hdr).ok()?;
-        if &hdr[..8] != REGION_MAGIC {
+        if &hdr[..8] != magic {
             return None;
         }
         let total_sectors = ((file_len as usize).div_ceil(SECTOR) as u32).max(HEADER_SECTORS);
@@ -72,21 +74,22 @@ impl RegionFile {
         for (i, slot) in entries.iter_mut().enumerate() {
             let base = 16 + i * 8;
             let off = u32::from_le_bytes([hdr[base], hdr[base + 1], hdr[base + 2], hdr[base + 3]]);
-            let len = u32::from_le_bytes([hdr[base + 4], hdr[base + 5], hdr[base + 6], hdr[base + 7]]);
+            let word = u32::from_le_bytes([hdr[base + 4], hdr[base + 5], hdr[base + 6], hdr[base + 7]]);
+            let len = word & LEN_MASK;
             if off >= HEADER_SECTORS && len > 0 && (len as usize) <= MAX_RAW_CHUNK + 64 {
                 let need = len.div_ceil(SECTOR as u32);
                 if off.checked_add(need).is_some_and(|end| end <= total_sectors) {
                     used[off as usize..(off + need) as usize].fill(true);
-                    *slot = (off, len);
+                    *slot = (off, word);
                 }
             }
         }
         Some(Self { file, entries, used, last_touch: 0 })
     }
 
-    fn open_or_create(path: &Path) -> Option<Self> {
+    fn open_or_create(path: &Path, magic: &[u8; 8]) -> Option<Self> {
         if path.exists() {
-            if let Some(rf) = Self::open_existing(path) {
+            if let Some(rf) = Self::open_existing(path, magic) {
                 return Some(rf);
             }
         }
@@ -95,13 +98,14 @@ impl RegionFile {
         }
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path).ok()?;
         let mut hdr = vec![0u8; HEADER_BYTES];
-        hdr[..8].copy_from_slice(REGION_MAGIC);
+        hdr[..8].copy_from_slice(magic);
         file.write_all(&hdr).ok()?;
         Some(Self { file, entries: [(0, 0); 1024], used: vec![true; HEADER_SECTORS as usize], last_touch: 0 })
     }
 
     fn read_chunk(&mut self, slot: usize, out: &mut Vec<u8>) -> bool {
-        let (off, len) = self.entries[slot];
+        let (off, word) = self.entries[slot];
+        let len = word & LEN_MASK;
         if off < HEADER_SECTORS || len == 0 || (len as usize) > MAX_RAW_CHUNK + 64 {
             return false;
         }
@@ -112,7 +116,7 @@ impl RegionFile {
         self.file.read_exact(out).is_ok()
     }
 
-    fn write_chunk(&mut self, slot: usize, payload: &[u8]) -> std::io::Result<()> {
+    fn write_chunk(&mut self, slot: usize, payload: &[u8], flag: bool) -> std::io::Result<()> {
         let need = payload.len().div_ceil(SECTOR).max(1) as u32;
         let mut run = 0usize;
         let mut free_off = None;
@@ -142,61 +146,77 @@ impl RegionFile {
         if rem != 0 {
             self.file.write_all(&ZERO_SECTOR[..SECTOR - rem])?;
         }
+        let word = ((payload.len() as u32) & LEN_MASK) | if flag { FLAG_BIT } else { 0 };
         let mut rec = [0u8; 8];
         rec[..4].copy_from_slice(&off.to_le_bytes());
-        rec[4..].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        rec[4..].copy_from_slice(&word.to_le_bytes());
         self.file.seek(SeekFrom::Start(16 + (slot as u64) * 8))?;
         self.file.write_all(&rec)?;
 
         self.used[off as usize..(off + need) as usize].fill(true);
-        let (old_off, old_len) = self.entries[slot];
+        let (old_off, old_word) = self.entries[slot];
+        let old_len = old_word & LEN_MASK;
         if old_off >= HEADER_SECTORS && old_len > 0 {
             let old_need = old_len.div_ceil(SECTOR as u32) as usize;
             let s = old_off as usize;
             let e = (s + old_need).min(self.used.len());
             self.used[s..e].fill(false);
         }
-        self.entries[slot] = (off, payload.len() as u32);
+        self.entries[slot] = (off, word);
         Ok(())
+    }
+
+    fn clear_slot(&mut self, slot: usize) {
+        let (old_off, old_word) = self.entries[slot];
+        if old_off == 0 && old_word == 0 {
+            return;
+        }
+        if self.file.seek(SeekFrom::Start(16 + (slot as u64) * 8)).is_ok() {
+            let _ = self.file.write_all(&[0u8; 8]);
+        }
+        let old_len = old_word & LEN_MASK;
+        if old_off >= HEADER_SECTORS && old_len > 0 {
+            let old_need = old_len.div_ceil(SECTOR as u32) as usize;
+            let s = old_off as usize;
+            let e = (s + old_need).min(self.used.len());
+            self.used[s..e].fill(false);
+        }
+        self.entries[slot] = (0, 0);
     }
 }
 
-pub struct RegionStore {
+pub(crate) struct RegionPool {
     root: PathBuf,
+    ext: &'static str,
+    magic: [u8; 8],
     regions: RwLock<AHashMap<(i32, i32), Arc<Mutex<RegionFile>>>>,
     clock: AtomicU64,
 }
 
-impl RegionStore {
-    pub fn open(dir: &str) -> Self {
-        let root = PathBuf::from(dir).join("chunks");
-        let _ = std::fs::create_dir_all(&root);
-        Self { root, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+impl RegionPool {
+    pub(crate) fn new(root: PathBuf, ext: &'static str, magic: [u8; 8]) -> Self {
+        Self { root, ext, magic, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
     }
 
     #[inline]
-    fn region_key(p: ChunkPos) -> (i32, i32) {
+    fn key(p: ChunkPos) -> (i32, i32) {
         (p.x >> 5, p.z >> 5)
     }
 
     #[inline]
-    fn slot_of(p: ChunkPos) -> usize {
+    fn slot(p: ChunkPos) -> usize {
         ((p.x & 31) as usize) | (((p.z & 31) as usize) << 5)
     }
 
-    fn region_path(&self, (rx, rz): (i32, i32)) -> PathBuf {
-        self.root.join(format!("r.{rx}.{rz}.rrg"))
-    }
-
-    fn legacy_path(&self, p: ChunkPos) -> PathBuf {
-        self.root.join(format!("r.{}.{}", p.x >> 5, p.z >> 5)).join(format!("c.{}.{}.bin", p.x, p.z))
+    fn path(&self, (rx, rz): (i32, i32)) -> PathBuf {
+        self.root.join(format!("r.{rx}.{rz}.{}", self.ext))
     }
 
     fn get_region(&self, key: (i32, i32), create: bool) -> Option<Arc<Mutex<RegionFile>>> {
         if let Some(rf) = self.regions.read().get(&key).cloned() {
             return Some(rf);
         }
-        let path = self.region_path(key);
+        let path = self.path(key);
         if !create && !path.exists() {
             return None;
         }
@@ -214,39 +234,94 @@ impl RegionStore {
                 map.remove(&k);
             }
         }
-        let rf = if create { RegionFile::open_or_create(&path)? } else { RegionFile::open_existing(&path)? };
+        let rf = if create { RegionFile::open_or_create(&path, &self.magic)? } else { RegionFile::open_existing(&path, &self.magic)? };
         let arc = Arc::new(Mutex::new(rf));
         map.insert(key, arc.clone());
         Some(arc)
     }
 
+    pub(crate) fn load_slot(&self, p: ChunkPos, out: &mut Vec<u8>) -> bool {
+        let Some(rf) = self.get_region(Self::key(p), false) else { return false };
+        let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = rf.lock();
+        g.last_touch = touch;
+        g.read_chunk(Self::slot(p), out)
+    }
+
+    pub(crate) fn save_slot(&self, p: ChunkPos, payload: &[u8], flag: bool) {
+        let Some(rf) = self.get_region(Self::key(p), true) else { return };
+        let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = rf.lock();
+        g.last_touch = touch;
+        let _ = g.write_chunk(Self::slot(p), payload, flag);
+    }
+
+    pub(crate) fn slot_flag(&self, p: ChunkPos) -> Option<bool> {
+        let rf = self.get_region(Self::key(p), false)?;
+        let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = rf.lock();
+        g.last_touch = touch;
+        let (off, word) = g.entries[Self::slot(p)];
+        if off >= HEADER_SECTORS && (word & LEN_MASK) > 0 {
+            Some((word & FLAG_BIT) != 0)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn clear_slot(&self, p: ChunkPos) {
+        let Some(rf) = self.get_region(Self::key(p), false) else { return };
+        let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = rf.lock();
+        g.last_touch = touch;
+        g.clear_slot(Self::slot(p));
+    }
+
+    pub(crate) fn flush(&self) {
+        let open: Vec<Arc<Mutex<RegionFile>>> = self.regions.read().values().cloned().collect();
+        for rf in open {
+            let _ = rf.lock().file.sync_data();
+        }
+    }
+}
+
+pub struct RegionStore {
+    root: PathBuf,
+    pool: RegionPool,
+}
+
+impl RegionStore {
+    pub fn open(dir: &str) -> Self {
+        let root = PathBuf::from(dir).join("chunks");
+        let _ = std::fs::create_dir_all(&root);
+        Self { root: root.clone(), pool: RegionPool::new(root, "rrg", REGION_MAGIC) }
+    }
+
+    fn legacy_path(&self, p: ChunkPos) -> PathBuf {
+        self.root.join(format!("r.{}.{}", p.x >> 5, p.z >> 5)).join(format!("c.{}.{}.bin", p.x, p.z))
+    }
+
     pub fn load(&self, p: ChunkPos) -> Option<Chunk> {
-        let key = Self::region_key(p);
-        if let Some(rf) = self.get_region(key, false) {
-            let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            let loaded = with_scratch(|sc| {
-                let ok = {
-                    let mut g = rf.lock();
-                    g.last_touch = touch;
-                    g.read_chunk(Self::slot_of(p), &mut sc.comp)
-                };
-                if !ok || sc.comp.len() < 8 || &sc.comp[..4] != MAGIC {
-                    return None;
-                }
-                let raw_len = u32::from_le_bytes([sc.comp[4], sc.comp[5], sc.comp[6], sc.comp[7]]) as usize;
-                if raw_len > MAX_RAW_CHUNK {
-                    return None;
-                }
-                sc.raw.resize(raw_len, 0);
-                let n = lz4_flex::block::decompress_into(&sc.comp[8..], &mut sc.raw).ok()?;
-                if n != raw_len {
-                    return None;
-                }
-                decode(p, &sc.raw)
-            });
-            if loaded.is_some() {
-                return loaded;
+        let loaded = with_scratch(|sc| {
+            if !self.pool.load_slot(p, &mut sc.comp) {
+                return None;
             }
+            if sc.comp.len() < 8 || &sc.comp[..4] != MAGIC {
+                return None;
+            }
+            let raw_len = u32::from_le_bytes([sc.comp[4], sc.comp[5], sc.comp[6], sc.comp[7]]) as usize;
+            if raw_len > MAX_RAW_CHUNK {
+                return None;
+            }
+            sc.raw.resize(raw_len, 0);
+            let n = lz4_flex::block::decompress_into(&sc.comp[8..], &mut sc.raw).ok()?;
+            if n != raw_len {
+                return None;
+            }
+            decode(p, &sc.raw)
+        });
+        if loaded.is_some() {
+            return loaded;
         }
         let data = std::fs::read(self.legacy_path(p)).ok()?;
         if data.len() < 8 || &data[..4] != MAGIC {
@@ -257,8 +332,6 @@ impl RegionStore {
     }
 
     pub fn save(&self, c: &Chunk) {
-        let Some(rf) = self.get_region(Self::region_key(c.pos), true) else { return };
-        let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         with_scratch(|sc| {
             sc.raw.clear();
             encode_into(c, &mut sc.raw);
@@ -269,17 +342,12 @@ impl RegionStore {
             sc.comp[4..8].copy_from_slice(&(raw_len as u32).to_le_bytes());
             let Ok(written) = lz4_flex::block::compress_into(&sc.raw, &mut sc.comp[8..]) else { return };
             sc.comp.truncate(8 + written);
-            let mut g = rf.lock();
-            g.last_touch = touch;
-            let _ = g.write_chunk(Self::slot_of(c.pos), &sc.comp);
+            self.pool.save_slot(c.pos, &sc.comp, false);
         });
     }
 
     pub fn flush(&self) {
-        let open: Vec<Arc<Mutex<RegionFile>>> = self.regions.read().values().cloned().collect();
-        for rf in open {
-            let _ = rf.lock().file.sync_data();
-        }
+        self.pool.flush();
     }
 }
 
@@ -372,18 +440,26 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
             None => o.push(0),
         }
     }
-    // precomputed light trailer (optional; chunks written before it recompute on decode)
+    // precomputed light trailer (`LGT2` deduplicates full-15 sky sections; legacy `LGHT` still decodes)
+    let mut full_sky_mask = 0u32;
     let mut sky_mask = 0u32;
     let mut block_mask = 0u32;
     for (sy, s) in c.sections.iter().enumerate() {
-        if s.sky.is_some() {
-            sky_mask |= 1u32 << sy;
+        if let Some(sky) = &s.sky {
+            let full = is_full_sky_arc(sky)
+                || sky.chunks_exact(8).all(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) == u64::MAX);
+            if full {
+                full_sky_mask |= 1u32 << sy;
+            } else {
+                sky_mask |= 1u32 << sy;
+            }
         }
         if s.block_light.is_some() {
             block_mask |= 1u32 << sy;
         }
     }
-    o.extend_from_slice(LIGHT_MARK);
+    o.extend_from_slice(LIGHT2_MARK);
+    o.extend_from_slice(&full_sky_mask.to_le_bytes());
     o.extend_from_slice(&sky_mask.to_le_bytes());
     o.extend_from_slice(&block_mask.to_le_bytes());
     for (sy, s) in c.sections.iter().enumerate() {
@@ -416,6 +492,7 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
 
 const BE_MARK: &[u8; 4] = b"BENT";
 const LIGHT_MARK: &[u8; 4] = b"LGHT";
+const LIGHT2_MARK: &[u8; 4] = b"LGT2";
 const META_MARK: &[u8; 4] = b"META";
 const META_BYTES: usize = 4 + SECTIONS * 6 + 3 * 256 * 2;
 
@@ -437,7 +514,40 @@ fn decode_block_entities(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     Some(8 + r.pos)
 }
 
+fn alloc_nibble_arc(src: &[u8]) -> Arc<[u8; 2048]> {
+    let mut arc = Arc::new([0u8; 2048]);
+    if let Some(dst) = Arc::get_mut(&mut arc) {
+        dst.copy_from_slice(src);
+    }
+    arc
+}
+
 fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
+    if d.len() >= 16 && &d[..4] == LIGHT2_MARK {
+        let full_sky_mask = u32::from_le_bytes(d[4..8].try_into().ok()?);
+        let sky_mask = u32::from_le_bytes(d[8..12].try_into().ok()?);
+        let block_mask = u32::from_le_bytes(d[12..16].try_into().ok()?);
+        let need = 16 + (sky_mask.count_ones() + block_mask.count_ones()) as usize * 2048;
+        if d.len() < need {
+            return None;
+        }
+        let mut pos = 16usize;
+        for sy in 0..SECTIONS {
+            if (full_sky_mask & (1u32 << sy)) != 0 {
+                c.sections[sy].sky = Some(full_sky_arc());
+            } else if (sky_mask & (1u32 << sy)) != 0 {
+                c.sections[sy].sky = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
+                pos += 2048;
+            }
+        }
+        for sy in 0..SECTIONS {
+            if (block_mask & (1u32 << sy)) != 0 {
+                c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
+                pos += 2048;
+            }
+        }
+        return Some(need);
+    }
     if d.len() < 12 || &d[..4] != LIGHT_MARK {
         return None;
     }
@@ -450,17 +560,13 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     let mut pos = 12usize;
     for sy in 0..SECTIONS {
         if (sky_mask & (1u32 << sy)) != 0 {
-            let mut arr = Box::new([0u8; 2048]);
-            arr.copy_from_slice(&d[pos..pos + 2048]);
-            c.sections[sy].sky = Some(arr);
+            c.sections[sy].sky = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
             pos += 2048;
         }
     }
     for sy in 0..SECTIONS {
         if (block_mask & (1u32 << sy)) != 0 {
-            let mut arr = Box::new([0u8; 2048]);
-            arr.copy_from_slice(&d[pos..pos + 2048]);
-            c.sections[sy].block_light = Some(arr);
+            c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
             pos += 2048;
         }
     }
@@ -523,22 +629,26 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
                 }
                 let idx = d.get(i..i + 4096)?;
                 i += 4096;
-                let mut arr = Box::new([0u16; 4096]);
-                for (k, &b) in idx.iter().enumerate() {
-                    let bi = b as usize;
-                    if bi >= pl {
-                        return None;
+                let mut arc = Arc::new([0u16; 4096]);
+                if let Some(arr) = Arc::get_mut(&mut arc) {
+                    for (k, &b) in idx.iter().enumerate() {
+                        let bi = b as usize;
+                        if bi >= pl {
+                            return None;
+                        }
+                        arr[k] = pal[bi];
                     }
-                    arr[k] = pal[bi];
                 }
-                s.blocks = Some(arr);
+                s.blocks = Some(arc);
             }
             _ => {
-                let mut arr = Box::new([0u16; 4096]);
-                for v in arr.iter_mut() {
-                    *v = rd16(d, &mut i)?;
+                let mut arc = Arc::new([0u16; 4096]);
+                if let Some(arr) = Arc::get_mut(&mut arc) {
+                    for v in arr.iter_mut() {
+                        *v = rd16(d, &mut i)?;
+                    }
                 }
-                s.blocks = Some(arr);
+                s.blocks = Some(arc);
             }
         }
         s.biomes.copy_from_slice(d.get(i..i + 64)?);
@@ -633,22 +743,37 @@ mod be_tests {
         rine_data::init();
         let mut c = Chunk::new(ChunkPos::new(1, -2));
         // Put a custom synthetic sky/block_light array that differs from light_chunk's output
-        // to prove decode restores LGHT directly instead of running light_chunk.
-        let mut custom_sky = Box::new([0u8; 2048]);
-        custom_sky[0] = 0x5A;
-        let mut custom_blk = Box::new([0u8; 2048]);
-        custom_blk[7] = 0x3C;
+        // to prove decode restores LGT2 directly instead of running light_chunk.
+        let mut sky_buf = [0u8; 2048];
+        sky_buf[0] = 0x5A;
+        let custom_sky = Arc::new(sky_buf);
+        let mut blk_buf = [0u8; 2048];
+        blk_buf[7] = 0x3C;
+        let custom_blk = Arc::new(blk_buf);
         c.sections[5].sky = Some(custom_sky.clone());
         c.sections[5].block_light = Some(custom_blk.clone());
+        c.sections[20].sky = Some(full_sky_arc());
 
         let raw = encode(&c);
         let back = decode(c.pos, &raw).unwrap();
         assert_eq!(back.sections[5].sky.as_deref(), Some(&*custom_sky));
         assert_eq!(back.sections[5].block_light.as_deref(), Some(&*custom_blk));
+        assert!(back.sections[20].sky.as_ref().is_some_and(is_full_sky_arc));
 
-        // Truncate LGHT trailer (keep BENT) -> fallback computes full open sky (0xFF)
-        let lght_pos = raw.windows(4).rposition(|w| w == LIGHT_MARK).unwrap();
-        let legacy = decode(c.pos, &raw[..lght_pos]).unwrap();
+        // Legacy LGHT trailer (12-byte header) must also decode cleanly.
+        let lgt2_pos = raw.windows(4).rposition(|w| w == LIGHT2_MARK).unwrap();
+        let mut with_legacy_lght = raw[..lgt2_pos].to_vec();
+        with_legacy_lght.extend_from_slice(LIGHT_MARK);
+        with_legacy_lght.extend_from_slice(&(1u32 << 5).to_le_bytes());
+        with_legacy_lght.extend_from_slice(&(1u32 << 5).to_le_bytes());
+        with_legacy_lght.extend_from_slice(&custom_sky[..]);
+        with_legacy_lght.extend_from_slice(&custom_blk[..]);
+        let back_legacy_lght = decode(c.pos, &with_legacy_lght).unwrap();
+        assert_eq!(back_legacy_lght.sections[5].sky.as_deref(), Some(&*custom_sky));
+        assert_eq!(back_legacy_lght.sections[5].block_light.as_deref(), Some(&*custom_blk));
+
+        // Truncate LGT2 trailer (keep BENT) -> fallback computes full open sky (0xFF)
+        let legacy = decode(c.pos, &raw[..lgt2_pos]).unwrap();
         assert!(legacy.sections[5].sky.as_ref().unwrap().iter().all(|&b| b == 0xFF));
         assert!(legacy.sections[5].block_light.is_none());
     }

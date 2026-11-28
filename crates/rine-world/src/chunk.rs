@@ -8,6 +8,23 @@ pub const HEIGHT: i32 = 384;
 pub const MAX_Y: i32 = MIN_Y + HEIGHT - 1; // 319
 pub const SECTIONS: usize = (HEIGHT / 16) as usize; // 24
 
+use std::sync::{Arc, OnceLock};
+
+pub fn full_sky_ref() -> &'static Arc<[u8; 2048]> {
+    static FULL: OnceLock<Arc<[u8; 2048]>> = OnceLock::new();
+    FULL.get_or_init(|| Arc::new([0xFF; 2048]))
+}
+
+#[inline]
+pub fn full_sky_arc() -> Arc<[u8; 2048]> {
+    Arc::clone(full_sky_ref())
+}
+
+#[inline]
+pub fn is_full_sky_arc(a: &Arc<[u8; 2048]>) -> bool {
+    Arc::ptr_eq(a, full_sky_ref())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ChunkPos {
     pub x: i32,
@@ -35,7 +52,7 @@ impl ChunkPos {
 #[derive(Clone)]
 pub struct Section {
     /// None => every block equals `single`.
-    pub blocks: Option<Box<[u16; 4096]>>,
+    pub blocks: Option<Arc<[u16; 4096]>>,
     pub single: u16,
     /// Count of non-air blocks (vanilla nonEmptyBlockCount).
     pub non_air: u16,
@@ -48,8 +65,8 @@ pub struct Section {
     /// index `(qy << 4) | (qz << 2) | qx`.
     pub biomes: [u8; 64],
     /// Nibble arrays, vanilla layout (index = block index, low nibble first).
-    pub sky: Option<Box<[u8; 2048]>>,
-    pub block_light: Option<Box<[u8; 2048]>>,
+    pub sky: Option<Arc<[u8; 2048]>>,
+    pub block_light: Option<Arc<[u8; 2048]>>,
 }
 
 impl Default for Section {
@@ -78,10 +95,8 @@ impl Section {
         if old == state {
             return old;
         }
-        if self.blocks.is_none() {
-            self.blocks = Some(Box::new([self.single; 4096]));
-        }
-        self.blocks.as_mut().unwrap()[i] = state;
+        let arr = self.blocks.get_or_insert_with(|| Arc::new([self.single; 4096]));
+        Arc::make_mut(arr)[i] = state;
         let b = &rine_data::get().blocks;
         if !b.is_air(old) {
             self.non_air -= 1;
@@ -233,13 +248,11 @@ impl Chunk {
         let sy = ((y - MIN_Y) >> 4) as usize;
         let s = &mut self.sections[sy];
         let i = idx(x as usize & 15, (y & 15) as usize, z as usize & 15);
-        if s.blocks.is_none() {
-            if s.single == state {
-                return;
-            }
-            s.blocks = Some(Box::new([s.single; 4096]));
+        if s.blocks.is_none() && s.single == state {
+            return;
         }
-        s.blocks.as_mut().unwrap()[i] = state;
+        let arr = s.blocks.get_or_insert_with(|| Arc::new([s.single; 4096]));
+        Arc::make_mut(arr)[i] = state;
     }
 
     pub fn finish_bulk(&mut self) {
@@ -354,7 +367,7 @@ impl Chunk {
                     }
                 }
             }
-            let (blocks, single) = if uniform { (None, first) } else { (Some(Box::new(buf)), 0) };
+            let (blocks, single) = if uniform { (None, first) } else { (Some(Arc::new(buf)), 0) };
             sections.push(Section { blocks, single, non_air: na, fluids: fc, ticking: tc, biomes, sky: None, block_light: None });
         }
         let mut chunk = Self {

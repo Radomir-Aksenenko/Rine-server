@@ -1,23 +1,27 @@
-//! Disk store of the decoration frontier (`rine_worldgen::pipeline::SlotStore`): one LZ4 file per partial
-//! chunk under `<world>/worldgen`, grouped by 32x32 region like the chunk store. A handed-over chunk keeps a
-//! tiny final marker so its decoration never runs again after a restart. Writes go to a temp file and are
-//! renamed, so a crash never leaves a torn record.
+//! Disk store of the decoration frontier (`rine_worldgen::pipeline::SlotStore`):
+//! stores 32x32 regions in crash-safe sector-packed `.rwg` files (`RegionPool`),
+//! with fallback reads for legacy `s.<cx>.<cz>.bin` files. Bit 31 of the header
+//! word stores `final_chunk` so `is_final()` completes from memory without file open.
 
+use crate::chunk::ChunkPos;
+use crate::storage::{with_scratch, RegionPool};
 use rine_worldgen::pipeline::{slot_codec, SavedSlot, SlotStore};
 use std::path::PathBuf;
 
 /// Magic, then one uncompressed byte (1 = final marker), then the LZ4 payload.
 const MAGIC: &[u8; 4] = b"RWG1";
+const SLOT_REGION_MAGIC: [u8; 8] = *b"RWG20001";
 
 pub struct DiskSlots {
     root: PathBuf,
+    pool: RegionPool,
 }
 
 impl DiskSlots {
     pub fn open(world_dir: &str) -> Self {
         let root = PathBuf::from(world_dir).join("worldgen");
         let _ = std::fs::create_dir_all(&root);
-        Self { root }
+        Self { root: root.clone(), pool: RegionPool::new(root, "rwg", SLOT_REGION_MAGIC) }
     }
 
     fn path(&self, cx: i32, cz: i32) -> PathBuf {
@@ -27,6 +31,28 @@ impl DiskSlots {
 
 impl SlotStore for DiskSlots {
     fn load(&self, cx: i32, cz: i32) -> Option<SavedSlot> {
+        let cp = ChunkPos::new(cx, cz);
+        let loaded = with_scratch(|sc| {
+            if !self.pool.load_slot(cp, &mut sc.comp) {
+                return None;
+            }
+            if sc.comp.len() < 9 || &sc.comp[..4] != MAGIC {
+                return None;
+            }
+            let raw_len = u32::from_le_bytes([sc.comp[5], sc.comp[6], sc.comp[7], sc.comp[8]]) as usize;
+            if raw_len > 16 * 1024 * 1024 {
+                return None;
+            }
+            sc.raw.resize(raw_len, 0);
+            let n = lz4_flex::block::decompress_into(&sc.comp[9..], &mut sc.raw).ok()?;
+            if n != raw_len {
+                return None;
+            }
+            decode(&sc.raw)
+        });
+        if loaded.is_some() {
+            return loaded;
+        }
         let data = std::fs::read(self.path(cx, cz)).ok()?;
         if data.len() < 9 || &data[..4] != MAGIC {
             return None;
@@ -36,6 +62,9 @@ impl SlotStore for DiskSlots {
     }
 
     fn is_final(&self, cx: i32, cz: i32) -> bool {
+        if let Some(f) = self.pool.slot_flag(ChunkPos::new(cx, cz)) {
+            return f;
+        }
         use std::io::Read;
         let mut head = [0u8; 5];
         std::fs::File::open(self.path(cx, cz)).and_then(|mut f| f.read_exact(&mut head)).is_ok()
@@ -45,21 +74,21 @@ impl SlotStore for DiskSlots {
 
     fn save(&self, cx: i32, cz: i32, slot: &SavedSlot) {
         let raw = encode(slot);
-        let mut out = Vec::with_capacity(raw.len() / 3 + 8);
-        out.extend_from_slice(MAGIC);
-        out.push(slot.final_chunk as u8);
-        out.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
-        let path = self.path(cx, cz);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &out).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let cp = ChunkPos::new(cx, cz);
+        with_scratch(|sc| {
+            let max_comp = lz4_flex::block::get_maximum_output_size(raw.len());
+            sc.comp.resize(9 + max_comp, 0);
+            sc.comp[..4].copy_from_slice(MAGIC);
+            sc.comp[4] = slot.final_chunk as u8;
+            sc.comp[5..9].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+            let Ok(written) = lz4_flex::block::compress_into(&raw, &mut sc.comp[9..]) else { return };
+            sc.comp.truncate(9 + written);
+            self.pool.save_slot(cp, &sc.comp, slot.final_chunk);
+        });
     }
 
     fn delete(&self, cx: i32, cz: i32) {
+        self.pool.clear_slot(ChunkPos::new(cx, cz));
         let _ = std::fs::remove_file(self.path(cx, cz));
     }
 }
@@ -169,6 +198,54 @@ mod tests {
         store.save(-1, 0, &marker);
         assert!(store.load(-1, 0).expect("marker").final_chunk);
         assert!(store.is_final(-1, 0) && !store.is_final(5, 5));
+        store.delete(-1, 0);
+        assert!(!store.is_final(-1, 0));
+        assert!(store.load(-1, 0).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn region_slots_legacy_fallback_and_concurrency() {
+        let dir = std::env::temp_dir().join(format!("rine-slots-rwg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let slot = SavedSlot {
+            final_chunk: true,
+            decorated: true,
+            palette: vec!["minecraft:stone".into()],
+            blocks: vec![0, 0],
+            biome_palette: vec!["minecraft:plains".into()],
+            biomes: vec![0],
+            wg: [Vec::new(), Vec::new()],
+            heights: vec![64],
+            ticks: Vec::new(),
+            block_entities: Vec::new(),
+        };
+        let legacy_path = dir.join("worldgen").join("r.0.0").join("s.4.5.bin");
+        std::fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        let raw = encode(&slot);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(MAGIC);
+        blob.push(1);
+        blob.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
+        std::fs::write(&legacy_path, blob).unwrap();
+
+        let store = std::sync::Arc::new(DiskSlots::open(dir.to_str().unwrap()));
+        assert!(store.is_final(4, 5));
+        assert!(store.load(4, 5).expect("legacy loads").final_chunk);
+
+        std::thread::scope(|s| {
+            for t in 0..4i32 {
+                let st = store.clone();
+                let sl = slot.clone();
+                s.spawn(move || {
+                    for k in 0..8i32 {
+                        st.save(t * 8 + k, t, &sl);
+                        assert!(st.is_final(t * 8 + k, t));
+                        assert!(st.load(t * 8 + k, t).is_some());
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

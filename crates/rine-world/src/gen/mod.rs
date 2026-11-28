@@ -370,9 +370,11 @@ impl Generator {
             if slice.iter().all(|&v| v == first) {
                 sec.fill(first);
             } else {
-                let mut arr = Box::new([0u16; 4096]);
-                arr.copy_from_slice(slice);
-                sec.blocks = Some(arr);
+                let mut arc = std::sync::Arc::new([0u16; 4096]);
+                if let Some(arr) = std::sync::Arc::get_mut(&mut arc) {
+                    arr.copy_from_slice(slice);
+                }
+                sec.blocks = Some(arc);
             }
             for qy in 0..4usize {
                 for qz in 0..4usize {
@@ -665,10 +667,9 @@ mod tests {
             for (i, &raw) in slice.iter().enumerate() {
                 let st = g.vanilla_pal[raw as usize];
                 if st != 0 {
-                    if legacy.sections[sy].blocks.is_none() {
-                        legacy.sections[sy].blocks = Some(Box::new([legacy.sections[sy].single; 4096]));
-                    }
-                    legacy.sections[sy].blocks.as_mut().unwrap()[i] = st;
+                    let single = legacy.sections[sy].single;
+                    let arc = legacy.sections[sy].blocks.get_or_insert_with(|| std::sync::Arc::new([single; 4096]));
+                    std::sync::Arc::get_mut(arc).unwrap()[i] = st;
                 }
             }
             for qy in 0..4usize {

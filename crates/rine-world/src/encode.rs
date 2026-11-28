@@ -333,7 +333,13 @@ pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
         let sky: Option<&[u8]> = if i == N - 1 {
             Some(&FULL[..])
         } else if inside {
-            sec.and_then(|s| s.sky.as_deref()).map(|a| &a[..]).filter(nonzero)
+            sec.and_then(|s| s.sky.as_ref()).and_then(|a| {
+                if crate::chunk::is_full_sky_arc(a) {
+                    Some(&a[..])
+                } else {
+                    Some(&a[..]).filter(nonzero)
+                }
+            })
         } else {
             None
         };

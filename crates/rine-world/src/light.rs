@@ -5,7 +5,8 @@
 //! is the section index (0 = bottom). This is the section-local index shifted by
 //! the section base, so `g >> 8` is the global row `sy * 16 + (y & 15)`.
 
-use crate::chunk::{Chunk, Section, SECTIONS};
+use crate::chunk::{full_sky_arc, Chunk, Section, SECTIONS};
+use std::sync::Arc;
 
 const SECTION_CELLS: usize = 4096;
 const VOL: usize = SECTIONS * SECTION_CELLS;
@@ -64,7 +65,7 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
     }
     if top == 0 {
         for s in &mut chunk.sections {
-            s.sky = Some(Box::new([0xFF; 2048]));
+            s.sky = Some(full_sky_arc());
             s.block_light = None;
         }
         return;
@@ -90,14 +91,30 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
         sc.absorb[sky_vol..block_vol].fill(0);
     }
 
-    // Sky light: row-sequential top-down column sweep with early zero-extinction break.
+    // Sky light: uniform-air section skip + row-sequential top-down column sweep with early zero-extinction break.
     let mut col_sky = [15u8; 256];
+    let mut all_15 = true;
     let mut sky_min_row = top * 16;
     'sky_sweep: for sy in (0..top).rev() {
+        let s = &chunk.sections[sy];
+        let sbase = sy * SECTION_CELLS;
+        if s.blocks.is_none() && sc.absorb[sbase] == 0 {
+            if all_15 {
+                sc.sky[sbase..sbase + SECTION_CELLS].fill(15);
+            } else {
+                for y in 0..16 {
+                    let rbase = sbase + y * 256;
+                    sc.sky[rbase..rbase + 256].copy_from_slice(&col_sky);
+                }
+            }
+            sky_min_row = sy * 16;
+            continue;
+        }
         for y in (0..16).rev() {
             let row = sy * 16 + y;
             let base = row * 256;
             let mut row_or = 0u8;
+            let mut row_and = 0xFFu8;
             for xz in 0..256 {
                 let a = sc.absorb[base + xz];
                 if a > 0 {
@@ -106,6 +123,10 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
                 let l = col_sky[xz];
                 sc.sky[base + xz] = l;
                 row_or |= l;
+                row_and &= l;
+            }
+            if row_and != 15 {
+                all_15 = false;
             }
             if row_or != 0 {
                 sky_min_row = row;
@@ -116,23 +137,34 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
         }
     }
 
-    // Frontier-only seeding into Dial's 15-bucket queue.
+    // Frontier-only seeding into Dial's 15-bucket queue using inlined 5-dir checks (skipping y + 1 since col_sky is non-increasing downward).
     let sky_top_row = top * 16 - 1;
     for b in &mut sc.buckets[2..] {
         b.clear();
+    }
+    #[inline(always)]
+    fn can_spread(l: u8, nb: usize, sky: &[u8], absorb: &[u8]) -> bool {
+        if sky[nb] + 1 >= l {
+            return false;
+        }
+        let cost = absorb[nb].max(1);
+        l > cost && (l - cost) > sky[nb]
     }
     for g in (sky_min_row * 256)..sky_vol {
         let l = sc.sky[g];
         if l <= 1 {
             continue;
         }
-        let (nbs, n) = neighbors_bounded(g, sky_top_row);
-        for &nb in &nbs[..n] {
-            let cost = sc.absorb[nb].max(1);
-            if l > cost && (l - cost) > sc.sky[nb] {
-                sc.buckets[l as usize].push(g as u32);
-                break;
-            }
+        let x = g & 15;
+        let z = (g >> 4) & 15;
+        let y = g >> 8;
+        let seed = (x > 0 && can_spread(l, g - 1, &sc.sky[..], &sc.absorb[..]))
+            || (x < 15 && can_spread(l, g + 1, &sc.sky[..], &sc.absorb[..]))
+            || (z > 0 && can_spread(l, g - 16, &sc.sky[..], &sc.absorb[..]))
+            || (z < 15 && can_spread(l, g + 16, &sc.sky[..], &sc.absorb[..]))
+            || (y > 0 && can_spread(l, g - 256, &sc.sky[..], &sc.absorb[..]));
+        if seed {
+            sc.buckets[l as usize].push(g as u32);
         }
     }
     spread_dial(&mut sc.sky[..], &sc.absorb[..], &mut sc.buckets, sky_top_row);
@@ -154,7 +186,7 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
 
     for (sy, s) in chunk.sections.iter_mut().enumerate() {
         let base = sy * SECTION_CELLS;
-        s.sky = if sy < top { pack_nibbles(&sc.sky[base..base + SECTION_CELLS]) } else { Some(Box::new([0xFF; 2048])) };
+        s.sky = if sy < top { pack_nibbles(&sc.sky[base..base + SECTION_CELLS]) } else { Some(full_sky_arc()) };
         s.block_light = if any_emit && sy < block_sections { pack_nibbles(&sc.block[base..base + SECTION_CELLS]) } else { None };
     }
 }
@@ -183,6 +215,7 @@ fn fill_props(s: &Section, lut: &[u8], emit: &mut [u8], absorb: &mut [u8]) -> bo
 }
 
 /// Neighbours of flat cell `g` inside `[0, top_row]` (6 directions).
+#[cfg(test)]
 #[inline]
 fn neighbors_bounded(g: usize, top_row: usize) -> ([usize; 6], usize) {
     let mut out = [0usize; 6];
@@ -266,15 +299,28 @@ fn spread_dial(light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16], to
 }
 
 /// Pack 4096 values (0..15) into the vanilla nibble layout. None when all zero.
-fn pack_nibbles(vals: &[u8]) -> Option<Box<[u8; 2048]>> {
-    if vals.chunks_exact(8).all(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) == 0) {
+/// Shares the static `FULL_SKY` singleton when every cell is 15.
+fn pack_nibbles(vals: &[u8]) -> Option<Arc<[u8; 2048]>> {
+    let mut or_acc = 0u64;
+    let mut and_acc = u64::MAX;
+    for c in vals.chunks_exact(8) {
+        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        or_acc |= w;
+        and_acc &= w;
+    }
+    if or_acc == 0 {
         return None;
     }
-    let mut out = Box::new([0u8; 2048]);
-    for i in 0..2048 {
-        out[i] = (vals[2 * i] & 15) | ((vals[2 * i + 1] & 15) << 4);
+    if and_acc == 0x0F0F_0F0F_0F0F_0F0F {
+        return Some(full_sky_arc());
     }
-    Some(out)
+    let mut arc = Arc::new([0u8; 2048]);
+    if let Some(out) = Arc::get_mut(&mut arc) {
+        for i in 0..2048 {
+            out[i] = (vals[2 * i] & 15) | ((vals[2 * i + 1] & 15) << 4);
+        }
+    }
+    Some(arc)
 }
 
 #[cfg(test)]

@@ -27,7 +27,7 @@ struct LightDone {
     pos: ChunkPos,
     uid: u64,
     version: u64,
-    sections: Vec<(Option<Box<[u8; 2048]>>, Option<Box<[u8; 2048]>>)>,
+    sections: Vec<(Option<Arc<[u8; 2048]>>, Option<Arc<[u8; 2048]>>)>,
 }
 
 pub struct Loaded {
