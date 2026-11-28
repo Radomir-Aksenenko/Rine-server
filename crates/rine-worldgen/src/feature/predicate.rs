@@ -18,7 +18,8 @@ pub enum BlockPredicate {
     Replaceable([i32; 3]),
     InsideBuildHeight(i32),
     SturdyFace { offset: [i32; 3], face: usize },
-    /// `matching_blocks`: the state's block is one of `blocks` (block indices).
+    /// `matching_blocks`: single block fast path or list of block indices.
+    MatchingBlock { offset: [i32; 3], block: u16 },
     MatchingBlocks { offset: [i32; 3], blocks: Vec<u16> },
     /// `matching_block_tag`: the state's block is in the tag (tag id).
     MatchingTag { offset: [i32; 3], tag: u16 },
@@ -100,7 +101,12 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<Block
             for name in names_of(&v["blocks"])? {
                 blocks.push(pal.block(name));
             }
-            Ok(BlockPredicate::MatchingBlocks { offset: offset_of(v)?, blocks })
+            let offset = offset_of(v)?;
+            if blocks.len() == 1 {
+                Ok(BlockPredicate::MatchingBlock { offset, block: blocks[0] })
+            } else {
+                Ok(BlockPredicate::MatchingBlocks { offset, blocks })
+            }
         }
         "minecraft:matching_block_tag" => {
             let name = v["tag"].as_str().ok_or("tag")?;
@@ -177,7 +183,24 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<Block
 }
 
 impl BlockPredicate {
+    /// Evaluates a zero-offset state predicate directly on a known block state without another region lookup.
+    #[inline]
+    pub(crate) fn test_state_at_origin(&self, tags: &super::region::Tags, state: u16) -> Option<bool> {
+        match self {
+            BlockPredicate::True => Some(true),
+            BlockPredicate::Solid([0, 0, 0]) => Some(tags.solid(state)),
+            BlockPredicate::Replaceable([0, 0, 0]) => Some(tags.replaceable(state)),
+            BlockPredicate::SturdyFace { offset: [0, 0, 0], face } => Some(tags.sturdy(state, *face)),
+            BlockPredicate::MatchingBlock { offset: [0, 0, 0], block } => Some(tags.block_of(state) == *block),
+            BlockPredicate::MatchingBlocks { offset: [0, 0, 0], blocks } => Some(blocks.contains(&tags.block_of(state))),
+            BlockPredicate::MatchingTag { offset: [0, 0, 0], tag } => Some(tags.has(state, *tag)),
+            BlockPredicate::MatchingFluids { offset: [0, 0, 0], fluids } => Some(fluids.contains(&tags.fluid(state))),
+            _ => None,
+        }
+    }
+
     /// `BlockPredicate.test(level, origin)`. Reads only; draws no random numbers.
+    #[inline]
     pub fn test(&self, region: &Region, x: i32, y: i32, z: i32) -> bool {
         match self {
             BlockPredicate::True => true,
@@ -186,6 +209,10 @@ impl BlockPredicate {
             BlockPredicate::Replaceable([dx, dy, dz]) => region.tags.replaceable(region.get_block(x + dx, y + dy, z + dz)),
             BlockPredicate::SturdyFace { offset: [dx, dy, dz], face } => {
                 region.tags.sturdy(region.get_block(x + dx, y + dy, z + dz), *face)
+            }
+            BlockPredicate::MatchingBlock { offset, block } => {
+                let s = region.get_block(x + offset[0], y + offset[1], z + offset[2]);
+                region.tags.block_of(s) == *block
             }
             BlockPredicate::MatchingBlocks { offset, blocks } => {
                 let s = region.get_block(x + offset[0], y + offset[1], z + offset[2]);

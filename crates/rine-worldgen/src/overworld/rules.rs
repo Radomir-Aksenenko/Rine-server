@@ -286,8 +286,18 @@ pub struct RuleMeta {
     pub has_biome_req: bool,
     pub needs_above_prelim: bool,
     pub needs_stone_below: bool,
+    pub needs_stone_state: bool,
     pub ore_slot: Option<u8>,
     pub uncond_below: Option<(i32, Blk)>,
+}
+
+fn cond_needs_stone(conds: &[Cond], cid: u32) -> (bool, bool) {
+    match &conds[cid as usize] {
+        Cond::StoneDepth { ceiling, .. } => (*ceiling, true),
+        Cond::Water { .. } | Cond::YAbove { add_stone_depth: true, .. } => (false, true),
+        Cond::Not(inner) => cond_needs_stone(conds, *inner),
+        _ => (false, false),
+    }
 }
 
 pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
@@ -308,6 +318,7 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                 has_biome_req: false,
                 needs_above_prelim: false,
                 needs_stone_below: false,
+                needs_stone_state: false,
                 ore_slot: None,
                 uncond_below: None,
             },
@@ -318,6 +329,7 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                 has_biome_req: false,
                 needs_above_prelim: false,
                 needs_stone_below: false,
+                needs_stone_state: false,
                 ore_slot: Some(v.slot),
                 uncond_below: None,
             },
@@ -328,8 +340,8 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                 let mut c_has_biome = false;
                 let mut c_mask = 0u128;
                 let mut c_prelim = false;
-                let mut c_ceil = false;
                 let mut c_uncond: Option<i32> = None;
+                let (c_ceil, c_stone_state) = cond_needs_stone(conds, *cond);
                 match &conds[*cond as usize] {
                     Cond::Biome(set) if set.is_empty_extra() => {
                         c_has_biome = true;
@@ -348,7 +360,6 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                         }
                     }
                     Cond::AbovePreliminary => c_prelim = true,
-                    Cond::StoneDepth { ceiling: true, .. } => c_ceil = true,
                     _ => {}
                 }
                 t.y_min = t.y_min.max(c_ymin);
@@ -365,6 +376,7 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                 }
                 t.needs_above_prelim |= c_prelim;
                 t.needs_stone_below |= c_ceil;
+                t.needs_stone_state |= c_stone_state;
                 t.uncond_below = match (c_uncond, &rules[*then as usize]) {
                     (Some(ty), Rule::Block(b)) => Some((ty, *b)),
                     _ => None,
@@ -380,6 +392,7 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                         has_biome_req: true,
                         needs_above_prelim: false,
                         needs_stone_below: false,
+                        needs_stone_state: false,
                         ore_slot: None,
                         uncond_below: None,
                     }
@@ -390,6 +403,7 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                     let mut biome_mask = 0u128;
                     let mut needs_above_prelim = true;
                     let mut needs_stone_below = false;
+                    let mut needs_stone_state = false;
                     let mut ore_slot: Option<u8> = None;
                     let mut first_slot_set = false;
                     for &k in kids {
@@ -400,6 +414,7 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                         biome_mask |= km.biome_mask;
                         needs_above_prelim &= km.needs_above_prelim;
                         needs_stone_below |= km.needs_stone_below;
+                        needs_stone_state |= km.needs_stone_state;
                         if !first_slot_set {
                             ore_slot = km.ore_slot;
                             first_slot_set = true;
@@ -419,6 +434,7 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                         has_biome_req,
                         needs_above_prelim,
                         needs_stone_below,
+                        needs_stone_state,
                         ore_slot,
                         uncond_below,
                     }

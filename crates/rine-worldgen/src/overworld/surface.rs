@@ -51,6 +51,7 @@ struct Eval<'a, 'b> {
     narrow: Vol,
     prelim_vol: Vol,
     prelim: &'b mut Option<Vec<f32>>,
+    surf_noise: Option<&'b [f32; 256]>,
     ore: [OreState; MAX_ORE_VEINS],
     empty_ore_mask: u8,
     col_biomes: (&'b [u16], &'b [u16], &'b [u16], &'b [u16]),
@@ -125,7 +126,21 @@ impl<'a, 'b> Eval<'a, 'b> {
             self.noise2d_memo.2 = bx;
             self.noise2d_memo.3 = bz;
         }
-        let v = self.noise(idx, bx as f64, 0.0, bz as f64);
+        let v = if idx == self.o.noises.surface {
+            if let Some(buf) = self.surf_noise {
+                let lx = bx - self.cx * 16;
+                let lz = bz - self.cz * 16;
+                if (lx as u32) < 16 && (lz as u32) < 16 {
+                    buf[self.prelim_vol.index(lx, 0, lz)] as f64
+                } else {
+                    self.noise(idx, bx as f64, 0.0, bz as f64)
+                }
+            } else {
+                self.noise(idx, bx as f64, 0.0, bz as f64)
+            }
+        } else {
+            self.noise(idx, bx as f64, 0.0, bz as f64)
+        };
         if self.noise2d_memo.1 < self.noise2d_memo.0.len() {
             let len = self.noise2d_memo.1;
             self.noise2d_memo.0[len] = (idx, v);
@@ -494,6 +509,30 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     #[inline]
+    fn eff_underground_range(&self, r: u32) -> Option<(i32, i32)> {
+        let m = &self.o.rule_meta[r as usize];
+        if m.needs_above_prelim {
+            return None;
+        }
+        if m.has_biome_req && self.col_biomes_mask != 0 && (self.col_biomes_mask & m.biome_mask) == 0 {
+            return None;
+        }
+        let mut lo = m.y_min;
+        let mut hi = m.y_max;
+        if let Some(slot) = m.ore_slot {
+            match &self.ore[slot as usize] {
+                OreState::Empty => return None,
+                OreState::Active { active_y_min, active_y_max, .. } => {
+                    lo = lo.max(*active_y_min);
+                    hi = hi.min(*active_y_max - 1);
+                }
+                OreState::Uninit => {}
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    #[inline]
     fn rule_pruned(&self, r: u32, by: i32) -> bool {
         let m = &self.o.rule_meta[r as usize];
         if by < m.y_min || by > m.y_max {
@@ -506,8 +545,14 @@ impl<'a, 'b> Eval<'a, 'b> {
             return true;
         }
         if let Some(slot) = m.ore_slot {
-            if (self.empty_ore_mask & (1u8 << slot)) != 0 {
-                return true;
+            match &self.ore[slot as usize] {
+                OreState::Empty => return true,
+                OreState::Active { active_y_min, active_y_max, .. } => {
+                    if by < *active_y_min || by >= *active_y_max {
+                        return true;
+                    }
+                }
+                OreState::Uninit => {}
             }
         }
         false
@@ -687,6 +732,9 @@ pub(crate) fn build<'a>(
         }
     }
 
+    let mut surf_noise = [0.0f32; 256];
+    o.tree().noises[o.noises.surface].add_to_volume(&mut surf_noise, &prelim_vol, 1.0, 1.0, 1.0);
+
     let mut e = Eval {
         o,
         s,
@@ -700,6 +748,7 @@ pub(crate) fn build<'a>(
         narrow,
         prelim_vol,
         prelim,
+        surf_noise: Some(&surf_noise),
         ore: [const { OreState::Uninit }; MAX_ORE_VEINS],
         empty_ore_mask: 0,
         col_biomes: (&[], &[], &[], &[]),
@@ -723,12 +772,23 @@ pub(crate) fn build<'a>(
     let root = o.root_rule;
     let frozen = o.frozen_ocean_ids();
     let eroded = o.eroded_badlands_id();
-    let non_prelim_needs_stone_below = match &o.rules[root as usize] {
-        Rule::Sequence(kids) => kids.iter().any(|&k| {
-            let km = &o.rule_meta[k as usize];
-            !km.needs_above_prelim && km.needs_stone_below
-        }),
-        _ => o.rule_meta[root as usize].needs_stone_below,
+    let (non_prelim_needs_stone_below, non_prelim_needs_stone_state) = match &o.rules[root as usize] {
+        Rule::Sequence(kids) => {
+            let mut sb = false;
+            let mut ss = false;
+            for &k in kids {
+                let km = &o.rule_meta[k as usize];
+                if !km.needs_above_prelim {
+                    sb |= km.needs_stone_below;
+                    ss |= km.needs_stone_state;
+                }
+            }
+            (sb, ss)
+        }
+        _ => {
+            let rm = &o.rule_meta[root as usize];
+            (rm.needs_stone_below, rm.needs_stone_state)
+        }
     };
 
     for lx in 0..16 {
@@ -839,6 +899,87 @@ pub(crate) fn build<'a>(
                     }
                 }
                 y -= 1;
+                if !non_prelim_needs_stone_state && e.min_surface.is_some_and(|ms| y < ms) {
+                    if let Rule::Sequence(kids) = &o.rules[root as usize] {
+                        let mut uy = y.min(max_y);
+                        while uy >= min_y {
+                            let mut max_act = i32::MIN;
+                            for &k in kids {
+                                if let Some((lo, hi)) = e.eff_underground_range(k) {
+                                    if lo <= uy {
+                                        max_act = max_act.max(hi.min(uy));
+                                    }
+                                }
+                            }
+                            if max_act < min_y {
+                                break;
+                            }
+                            if max_act < uy {
+                                uy = max_act;
+                            }
+                            let mut earliest_wakeup = min_y;
+                            let mut uncond_band: Option<(i32, Blk)> = None;
+                            for &k in kids {
+                                let Some((lo, hi)) = e.eff_underground_range(k) else { continue };
+                                if lo > uy {
+                                    continue;
+                                }
+                                if hi < uy {
+                                    earliest_wakeup = earliest_wakeup.max(hi + 1);
+                                    continue;
+                                }
+                                if let Some((ty, blk)) = o.rule_meta[k as usize].uncond_below {
+                                    if uy <= ty && blk != AIR {
+                                        uncond_band = Some((earliest_wakeup.max(lo).max(min_y), blk));
+                                    }
+                                    break;
+                                }
+                                if let Rule::Sequence(sub) = &o.rules[k as usize] {
+                                    let mut sub_wakeup = earliest_wakeup.max(lo).max(min_y);
+                                    for &sk in sub {
+                                        let Some((slo, shi)) = e.eff_underground_range(sk) else { continue };
+                                        if slo > uy {
+                                            continue;
+                                        }
+                                        if shi < uy {
+                                            sub_wakeup = sub_wakeup.max(shi + 1);
+                                            continue;
+                                        }
+                                        if let Some((ty, blk)) = o.rule_meta[sk as usize].uncond_below {
+                                            if uy <= ty && blk != AIR {
+                                                uncond_band = Some((sub_wakeup.max(slo), blk));
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            if let Some((band_lo, blk)) = uncond_band {
+                                let mut idx = (uy - min_y) as usize * 256 + xz_off;
+                                let count = (uy - band_lo + 1) as usize;
+                                for _ in 0..count {
+                                    let old = Blk(e.blocks[idx]);
+                                    if old != AIR && !o.interner().is_fluid(old) {
+                                        e.blocks[idx] = blk.0;
+                                    }
+                                    idx = idx.wrapping_sub(256);
+                                }
+                                uy = band_lo - 1;
+                                continue;
+                            }
+                            let old = Blk(e.blocks[(uy - min_y) as usize * 256 + xz_off]);
+                            if old != AIR && !o.interner().is_fluid(old) {
+                                e.update_y(0, 0, i32::MIN, uy);
+                                if let Some(st) = e.eval_rule(root, bx, uy, bz) {
+                                    e.set(bx, uy, bz, st);
+                                }
+                            }
+                            uy -= 1;
+                        }
+                        break;
+                    }
+                }
             }
 
             if Some(surface_biome) == frozen[0] || Some(surface_biome) == frozen[1] {
@@ -891,6 +1032,7 @@ pub(crate) fn top_material<'a>(
         narrow: Vol::new(1, 1, 1, bx, by, bz),
         prelim_vol: Vol::new(16, 1, 16, cx * 16, 0, cz * 16),
         prelim,
+        surf_noise: None,
         ore: [const { OreState::Uninit }; MAX_ORE_VEINS],
         empty_ore_mask: 0,
         col_biomes: (&[], &[], &[], &[]),

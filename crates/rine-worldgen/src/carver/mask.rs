@@ -6,6 +6,7 @@ pub struct CarvingMask {
     max_y: i32,
     height: i32,
     words: Vec<u64>,
+    any_set: bool,
 }
 
 impl CarvingMask {
@@ -18,7 +19,23 @@ impl CarvingMask {
             max_y,
             height,
             words: vec![0; bits.div_ceil(64)],
+            any_set: false,
         }
+    }
+
+    pub(crate) fn reset(&mut self, min_y: i32, max_y: i32) {
+        let height = max_y - min_y + 1;
+        let words_needed = (256 * height as usize).div_ceil(64);
+        if self.words.len() != words_needed {
+            self.words.resize(words_needed, 0);
+        }
+        if self.any_set {
+            self.words.fill(0);
+            self.any_set = false;
+        }
+        self.min_y = min_y;
+        self.max_y = max_y;
+        self.height = height;
     }
 
     pub fn min_y(&self) -> i32 {
@@ -45,6 +62,7 @@ impl CarvingMask {
     pub fn carve_in_col(&mut self, col_base: usize, y: i32) {
         let i = col_base + (y - self.min_y) as usize;
         self.words[i >> 6] |= 1u64 << (i & 63);
+        self.any_set = true;
     }
 
     /// `CarvingMask.carve(x, y, z)` with chunk-local `x`, `z`.
@@ -52,11 +70,13 @@ impl CarvingMask {
     pub fn carve(&mut self, x: i32, y: i32, z: i32) {
         let i = self.index(x, y, z);
         self.words[i >> 6] |= 1u64 << (i & 63);
+        self.any_set = true;
     }
 
     /// `isEmpty()`.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.words.iter().all(|&w| w == 0)
+        !self.any_set
     }
 
     /// Whether the bit of `(x, y, z)` is set (chunk-local `x`, `z`).

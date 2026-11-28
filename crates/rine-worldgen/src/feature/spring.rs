@@ -24,34 +24,71 @@ impl Spring {
     /// Returns whether the source was placed.
     pub fn place(&self, region: &mut Region, origin: (i32, i32, i32)) -> bool {
         let (x, y, z) = origin;
-        let valid = |region: &Region, dx: i32, dy: i32, dz: i32| self.valid.test(region, x + dx, y + dy, z + dz);
-        if !valid(region, 0, 1, 0) {
+        if !self.valid.test(region, x, y + 1, z) {
             return false;
         }
-        if self.requires_block_below && !valid(region, 0, -1, 0) {
+        let mut rock = 0;
+        let mut hole = 0;
+        let tags = region.tags;
+        if !region.is_live() {
+            if let Some((c, idx)) = region.interior_slot(x, y, z) {
+                if let (Some(below_v), Some(center_v)) = (
+                    self.valid.test_state_at_origin(tags, region.block_at_slot(c, idx - 256)),
+                    self.valid.test_state_at_origin(tags, region.block_at_slot(c, idx)),
+                ) {
+                    if self.requires_block_below && !below_v {
+                        return false;
+                    }
+                    let center_state = region.block_at_slot(c, idx);
+                    if !tags.is_air(center_state) && !center_v {
+                        return false;
+                    }
+                    let below_state = region.block_at_slot(c, idx - 256);
+                    if below_v {
+                        rock += 1;
+                    }
+                    if tags.is_air(below_state) {
+                        hole += 1;
+                    }
+                    for n_idx in [idx - 1, idx + 1, idx - 16, idx + 16] {
+                        let s = region.block_at_slot(c, n_idx);
+                        if self.valid.test_state_at_origin(tags, s).unwrap_or(false) {
+                            rock += 1;
+                        }
+                        if tags.is_air(s) {
+                            hole += 1;
+                        }
+                    }
+                    if rock == self.rock_count && hole == self.hole_count {
+                        region.set_block(x, y, z, self.state);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        let valid = |region: &Region, dx: i32, dy: i32, dz: i32| self.valid.test(region, x + dx, y + dy, z + dz);
+        let below_valid = valid(region, 0, -1, 0);
+        if self.requires_block_below && !below_valid {
             return false;
         }
         if !region.is_air(x, y, z) && !valid(region, 0, 0, 0) {
             return false;
         }
-        let mut rock = 0;
-        let mut hole = 0;
-        // West, east, north, south, below: the same order as the Java checks (only counts are used).
-        for &(dx, dy, dz) in &FACES[..4] {
-            if valid(region, dx, dy, dz) {
-                rock += 1;
-            }
-        }
-        if valid(region, 0, -1, 0) {
+        if below_valid {
             rock += 1;
-        }
-        for &(dx, dy, dz) in &FACES[..4] {
-            if region.is_air(x + dx, y + dy, z + dz) {
-                hole += 1;
-            }
         }
         if region.is_air(x, y - 1, z) {
             hole += 1;
+        }
+        for &(dx, dy, dz) in &FACES[..4] {
+            let ns = region.get_block(x + dx, y + dy, z + dz);
+            if self.valid.test_state_at_origin(tags, ns).unwrap_or_else(|| valid(region, dx, dy, dz)) {
+                rock += 1;
+            }
+            if tags.is_air(ns) {
+                hole += 1;
+            }
         }
         if rock == self.rock_count && hole == self.hole_count {
             region.set_block(x, y, z, self.state);

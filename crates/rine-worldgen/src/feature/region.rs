@@ -230,8 +230,9 @@ pub struct Region<'a> {
     cx: i32,
     cz: i32,
     /// Nine chunks in raster order: index `(dz + 1) * 3 + (dx + 1)`.
-    blocks: Vec<Vec<u16>>,
+    blocks: [Vec<u16>; 9],
     heights: Option<ChunkHeights>,
+    max_ocean_floor_wg: i32,
     /// Ordered writes since `start_log`. A missing flag uses the caller's update flags.
     log: Option<Vec<BlockWrite>>,
     pub(crate) run_stack: Vec<((i32, i32, i32), usize)>,
@@ -242,8 +243,8 @@ impl<'a> Region<'a> {
     pub fn live(tags: &'a Tags, min_y: i32, height: i32, live: &'a mut dyn LiveRegion) -> Self {
         Self {
             tags, live: Some(live), level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(), min_y, height, cx: 0, cz: 0,
-            placed_in_biome: &[], placed_biome_mask: &[], present_biomes: [0; 2], present_biomes_complete: false, uniform_biome: None, biomes: None, blocks: Vec::new(),
-            heights: None, log: None, run_stack: Vec::new(), run_out: Vec::new(),
+            placed_in_biome: &[], placed_biome_mask: &[], present_biomes: [0; 2], present_biomes_complete: false, uniform_biome: None, biomes: None, blocks: std::array::from_fn(|_| Vec::new()),
+            heights: None, max_ocean_floor_wg: i32::MAX, log: None, run_stack: Vec::new(), run_out: Vec::new(),
         }
     }
 
@@ -338,6 +339,7 @@ impl<'a> Region<'a> {
         assert!(blocks.iter().all(|b| b.len() == n), "chunk arrays must be full height");
         static ZERO_WG: std::sync::OnceLock<Arc<[i32; 512]>> = std::sync::OnceLock::new();
         let zero_wg = ZERO_WG.get_or_init(|| Arc::new([0i32; 512]));
+        let blocks: [Vec<u16>; 9] = blocks.try_into().map_err(|_| ()).expect("region needs the 3x3 chunks");
         Region {
             tags,
             live: None,
@@ -359,6 +361,7 @@ impl<'a> Region<'a> {
                 wg: std::array::from_fn(|_| Arc::clone(zero_wg)),
                 fin: std::array::from_fn(|_| Box::new([0i32; 1024])),
             }),
+            max_ocean_floor_wg: i32::MAX,
             log: None,
             run_stack: Vec::new(),
             run_out: Vec::new(),
@@ -405,7 +408,7 @@ impl<'a> Region<'a> {
                 arr
             }))
         };
-        Self::new_packed(tags, placed_in_biome, &[], [0; 2], false, overworld, min_y, height, cx, cz, chunks, wg_packed, fin_packed)
+        Self::new_packed(tags, placed_in_biome, &[], [0; 2], false, i32::MAX, overworld, min_y, height, cx, cz, chunks, wg_packed, fin_packed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,6 +418,7 @@ impl<'a> Region<'a> {
         placed_biome_mask: &'a [[u128; 2]],
         present_biomes: [u128; 2],
         all_biomes_in_mask: bool,
+        max_ocean_floor_wg: i32,
         overworld: &'a Overworld,
         min_y: i32,
         height: i32,
@@ -425,7 +429,7 @@ impl<'a> Region<'a> {
         fin: Option<[Box<[i32; 1024]>; 9]>,
     ) -> Self {
         assert_eq!(chunks.len(), 9, "region needs the 3x3 chunks");
-        let blocks: Vec<Vec<u16>> = chunks.iter_mut().map(|c| std::mem::take(&mut c.blocks)).collect();
+        let blocks: [Vec<u16>; 9] = std::array::from_fn(|i| std::mem::take(&mut chunks[i].blocks));
         let fin = fin.unwrap_or_else(|| {
             std::array::from_fn(|i| heightmap::prime_final_heights(&blocks[i], tags, min_y, height))
         });
@@ -458,6 +462,7 @@ impl<'a> Region<'a> {
             cz,
             blocks,
             heights: Some(ChunkHeights { wg, fin }),
+            max_ocean_floor_wg,
             log: None,
             run_stack: Vec::new(),
             run_out: Vec::new(),
@@ -480,6 +485,10 @@ impl<'a> Region<'a> {
 
     /// Consumes the region and returns the nine (mutated) block arrays in raster order.
     pub fn into_blocks(self) -> Vec<Vec<u16>> {
+        self.blocks.into_iter().collect()
+    }
+
+    pub(crate) fn into_blocks_array(self) -> [Vec<u16>; 9] {
         self.blocks
     }
 
@@ -583,16 +592,32 @@ impl<'a> Region<'a> {
     }
 
     #[inline]
+    pub(crate) fn max_ocean_floor_wg(&self) -> i32 {
+        self.max_ocean_floor_wg
+    }
+
+    #[inline]
+    pub(crate) fn interior_slot(&self, x: i32, y: i32, z: i32) -> Option<(usize, usize)> {
+        let lx = x & 15;
+        let lz = z & 15;
+        if (1..=14).contains(&lx) && (1..=14).contains(&lz) && y > self.min_y && y < self.min_y + self.height - 1 {
+            self.slot(x, y, z)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn ensure_can_write(&self, x: i32, _y: i32, z: i32) -> bool {
         self.live.is_some() || self.chunk_index(x, z).is_some()
     }
 
     #[inline]
     fn chunk_index(&self, x: i32, z: i32) -> Option<usize> {
-        let dx = (x >> 4) - self.cx;
-        let dz = (z >> 4) - self.cz;
-        if dx.abs() <= 1 && dz.abs() <= 1 {
-            Some(((dz + 1) * 3 + (dx + 1)) as usize)
+        let dx = ((x >> 4) - self.cx + 1) as u32;
+        let dz = ((z >> 4) - self.cz + 1) as u32;
+        if dx < 3 && dz < 3 {
+            Some((dz * 3 + dx) as usize)
         } else {
             None
         }
@@ -601,11 +626,12 @@ impl<'a> Region<'a> {
     #[inline]
     fn slot(&self, x: i32, y: i32, z: i32) -> Option<(usize, usize)> {
         let c = self.chunk_index(x, z)?;
-        let rel_y = y - self.min_y;
-        if rel_y < 0 || rel_y >= self.height {
-            return None;
+        let rel_y = (y - self.min_y) as u32;
+        if rel_y < self.height as u32 {
+            Some((c, ((rel_y as usize) * 16 + (z & 15) as usize) * 16 + (x & 15) as usize))
+        } else {
+            None
         }
-        Some((c, ((rel_y as usize) * 16 + (z & 15) as usize) * 16 + (x & 15) as usize))
     }
 
     /// Block palette index at a position inside the region. Outside the build height vanilla returns

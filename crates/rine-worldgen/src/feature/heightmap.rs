@@ -107,21 +107,59 @@ pub fn wg_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> WgHei
     [surface, ocean]
 }
 
+#[inline]
+fn layer_all_zero(layer: &[u16]) -> bool {
+    let mut acc = 0u16;
+    for chunk in layer.chunks_exact(8) {
+        acc |= chunk[0] | chunk[1] | chunk[2] | chunk[3] | chunk[4] | chunk[5] | chunk[6] | chunk[7];
+    }
+    for &b in layer.chunks_exact(8).remainder() {
+        acc |= b;
+    }
+    acc == 0
+}
+
+#[inline]
+pub(crate) fn wg_ocean_floor_max(wg: &[i32; 512]) -> i32 {
+    wg[256..512].iter().copied().max().unwrap_or(i32::MIN)
+}
+
 /// Primes both worldgen heightmaps (`wg_heights`) and all four `FINAL` heightmaps in a single top-down pass.
 pub(crate) fn prime_proto_heights_packed(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> (Arc<[i32; 512]>, Box<[i32; 1024]>) {
+    let (wg, finals, _) = prime_proto_heights_packed_from(blocks, tags, min_y, height, height as usize);
+    (wg, finals)
+}
+
+pub(crate) fn prime_proto_heights_packed_from(
+    blocks: &[u16],
+    tags: &Tags,
+    min_y: i32,
+    height: i32,
+    start_rel_exclusive: usize,
+) -> (Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
     let mut wg = [min_y; 512];
     let mut finals = Box::new([min_y; 1024]);
     let mut done = [0u8; 256];
-    let mut remaining = 256u16;
+    let mut active: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let mut active_len = 256usize;
     let air_opaque = tags.opaque_mask(0);
+    let start = if air_opaque == 0 {
+        start_rel_exclusive.min(height as usize)
+    } else {
+        height as usize
+    };
+    let mut max_ocean = min_y;
+    let mut seen_ocean = false;
 
-    for rel in (0..height as usize).rev() {
+    for rel in (0..start).rev() {
         let layer = &blocks[rel * 256..(rel + 1) * 256];
-        if air_opaque == 0 && layer.iter().all(|&b| b == 0) {
+        if air_opaque == 0 && layer_all_zero(layer) {
             continue;
         }
         let y1 = min_y + rel as i32 + 1;
-        for col in 0..256 {
+        let mut k = 0usize;
+        while k < active_len {
+            let col = active[k] as usize;
             let new_bits = tags.opaque_mask(layer[col]) & !done[col] & 0x3F;
             if new_bits != 0 {
                 if new_bits & 1 != 0 {
@@ -129,6 +167,10 @@ pub(crate) fn prime_proto_heights_packed(blocks: &[u16], tags: &Tags, min_y: i32
                 }
                 if new_bits & 2 != 0 {
                     wg[256 + col] = y1;
+                    if !seen_ocean {
+                        max_ocean = y1;
+                        seen_ocean = true;
+                    }
                 }
                 if new_bits & 4 != 0 {
                     finals[col] = y1;
@@ -144,32 +186,38 @@ pub(crate) fn prime_proto_heights_packed(blocks: &[u16], tags: &Tags, min_y: i32
                 }
                 done[col] |= new_bits;
                 if done[col] == 0x3F {
-                    remaining -= 1;
+                    active_len -= 1;
+                    active[k] = active[active_len];
+                    continue;
                 }
             }
+            k += 1;
         }
-        if remaining == 0 {
+        if active_len == 0 {
             break;
         }
     }
 
-    (Arc::new(wg), finals)
+    (Arc::new(wg), finals, max_ocean)
 }
 
 /// Primes the four `FINAL` heightmaps in a single top-down pass.
 pub(crate) fn prime_final_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> Box<[i32; 1024]> {
     let mut finals = Box::new([min_y; 1024]);
     let mut done = [0u8; 256];
-    let mut remaining = 256u16;
+    let mut active: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let mut active_len = 256usize;
     let air_opaque = tags.opaque_mask(0);
 
     for rel in (0..height as usize).rev() {
         let layer = &blocks[rel * 256..(rel + 1) * 256];
-        if air_opaque == 0 && layer.iter().all(|&b| b == 0) {
+        if air_opaque == 0 && layer_all_zero(layer) {
             continue;
         }
         let y1 = min_y + rel as i32 + 1;
-        for col in 0..256 {
+        let mut k = 0usize;
+        while k < active_len {
+            let col = active[k] as usize;
             let new_bits = tags.opaque_mask(layer[col]) & !done[col] & 0x3C;
             if new_bits != 0 {
                 if new_bits & 4 != 0 {
@@ -186,11 +234,14 @@ pub(crate) fn prime_final_heights(blocks: &[u16], tags: &Tags, min_y: i32, heigh
                 }
                 done[col] |= new_bits;
                 if done[col] == 0x3C {
-                    remaining -= 1;
+                    active_len -= 1;
+                    active[k] = active[active_len];
+                    continue;
                 }
             }
+            k += 1;
         }
-        if remaining == 0 {
+        if active_len == 0 {
             break;
         }
     }

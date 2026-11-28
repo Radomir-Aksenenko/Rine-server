@@ -3668,6 +3668,13 @@ fn fill_cell(
         return;
     }
     if info.cell_xz == 4 && info.cell_y == 8 && x0 == 0 && x1 == 3 && y0 == 0 && y1 == 7 && z0 == 0 && z1 == 3 {
+        #[cfg(target_arch = "x86_64")]
+        if crate::noise::has_avx2() {
+            unsafe {
+                fill_cell_4x8_avx2(out, ovol, cell_out_x, cell_out_y, cell_out_z, v);
+            }
+            return;
+        }
         for z in 0..4 {
             let output_z = cell_out_z + z;
             let alpha_z = z as f32 * 0.25;
@@ -3710,6 +3717,94 @@ fn fill_cell(
                 out[idx] = value;
                 idx += 1;
                 value += value_step;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_cell_4x8_avx2(
+    out: &mut [f32],
+    ovol: &Vol,
+    cell_out_x: i32,
+    cell_out_y: i32,
+    cell_out_z: i32,
+    v: [f32; 8],
+) {
+    use std::arch::x86_64::*;
+    let [v000, v100, v010, v110, v001, v101, v011, v111] = v;
+    let c000 = _mm256_set1_ps(v000);
+    let d00 = _mm256_set1_ps(v001 - v000);
+    let c010 = _mm256_set1_ps(v010);
+    let d01 = _mm256_set1_ps(v011 - v010);
+    let c100 = _mm256_set1_ps(v100);
+    let d10 = _mm256_set1_ps(v101 - v100);
+    let c110 = _mm256_set1_ps(v110);
+    let d11 = _mm256_set1_ps(v111 - v110);
+    let alpha_x = _mm256_set_ps(0.75, 0.5, 0.25, 0.0, 0.75, 0.5, 0.25, 0.0);
+    let inv8 = _mm256_set1_ps(0.125);
+    let zero = _mm256_setzero_ps();
+
+    for half in 0..2 {
+        let z_base = half * 2;
+        let az_lo = (z_base as f32) * 0.25;
+        let az_hi = ((z_base + 1) as f32) * 0.25;
+        let alpha_z = _mm256_set_ps(az_hi, az_hi, az_hi, az_hi, az_lo, az_lo, az_lo, az_lo);
+
+        let v00_ = _mm256_add_ps(c000, _mm256_mul_ps(alpha_z, d00));
+        let v01_ = _mm256_add_ps(c010, _mm256_mul_ps(alpha_z, d01));
+        let v10_ = _mm256_add_ps(c100, _mm256_mul_ps(alpha_z, d10));
+        let v11_ = _mm256_add_ps(c110, _mm256_mul_ps(alpha_z, d11));
+
+        let v_0_ = _mm256_add_ps(v00_, _mm256_mul_ps(alpha_x, _mm256_sub_ps(v10_, v00_)));
+        let v_1_ = _mm256_add_ps(v01_, _mm256_mul_ps(alpha_x, _mm256_sub_ps(v11_, v01_)));
+        let step = _mm256_mul_ps(_mm256_sub_ps(v_1_, v_0_), inv8);
+
+        let r0 = _mm256_add_ps(v_0_, _mm256_mul_ps(step, zero));
+        let r1 = _mm256_add_ps(r0, step);
+        let r2 = _mm256_add_ps(r1, step);
+        let r3 = _mm256_add_ps(r2, step);
+        let r4 = _mm256_add_ps(r3, step);
+        let r5 = _mm256_add_ps(r4, step);
+        let r6 = _mm256_add_ps(r5, step);
+        let r7 = _mm256_add_ps(r6, step);
+
+        let t0 = _mm256_unpacklo_ps(r0, r1);
+        let t1 = _mm256_unpackhi_ps(r0, r1);
+        let t2 = _mm256_unpacklo_ps(r2, r3);
+        let t3 = _mm256_unpackhi_ps(r2, r3);
+        let t4 = _mm256_unpacklo_ps(r4, r5);
+        let t5 = _mm256_unpackhi_ps(r4, r5);
+        let t6 = _mm256_unpacklo_ps(r6, r7);
+        let t7 = _mm256_unpackhi_ps(r6, r7);
+
+        let u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+        let u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+        let u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+        let u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+        let u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+        let u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+        let u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+        let u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+
+        let cols = [
+            _mm256_permute2f128_ps(u0, u4, 0x20),
+            _mm256_permute2f128_ps(u1, u5, 0x20),
+            _mm256_permute2f128_ps(u2, u6, 0x20),
+            _mm256_permute2f128_ps(u3, u7, 0x20),
+            _mm256_permute2f128_ps(u0, u4, 0x31),
+            _mm256_permute2f128_ps(u1, u5, 0x31),
+            _mm256_permute2f128_ps(u2, u6, 0x31),
+            _mm256_permute2f128_ps(u3, u7, 0x31),
+        ];
+        for (i, &col_vec) in cols.iter().enumerate() {
+            let dz = (i >> 2) as i32;
+            let dx = (i & 3) as i32;
+            let idx = ovol.index(cell_out_x + dx, cell_out_y, cell_out_z + z_base + dz);
+            let dst = &mut out[idx..idx + 8];
+            unsafe {
+                _mm256_storeu_ps(dst.as_mut_ptr(), col_vec);
             }
         }
     }

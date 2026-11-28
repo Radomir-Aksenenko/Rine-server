@@ -74,6 +74,9 @@ impl OreFeature {
         let y1 = oy as f64 + rng.next_int_bound(3) as f64 - 2.0;
         let x_start = ox - ceil_f(spread_xy) - max_radius;
         let y_start = oy - 2 - max_radius;
+        if y_start > region.max_ocean_floor_wg() {
+            return false;
+        }
         let z_start = oz - ceil_f(spread_xy) - max_radius;
         let size_xz = 2 * (ceil_f(spread_xy) + max_radius);
         let size_y = 2 * (2 + max_radius);
@@ -155,6 +158,7 @@ impl OreFeature {
                                 data[i2][3] = -1.0;
                             } else {
                                 data[i1][3] = -1.0;
+                                break;
                             }
                         }
                     }

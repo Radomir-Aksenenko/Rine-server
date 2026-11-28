@@ -125,6 +125,7 @@ pub struct Overworld {
     interner: Interner,
     ids: Ids,
     carver_flags: Vec<u8>,
+    carver_seeds: Vec<(i64, i64, i64)>,
     eroded_badlands: Option<u16>,
     frozen_ocean: Option<u16>,
     deep_frozen_ocean: Option<u16>,
@@ -577,6 +578,18 @@ impl Overworld {
         let eroded_badlands = biome_of("minecraft:eroded_badlands");
         let frozen_ocean = biome_of("minecraft:frozen_ocean");
         let deep_frozen_ocean = biome_of("minecraft:deep_frozen_ocean");
+        let carver_count = crate::carver::overworld_carvers().len();
+        let mut carver_rng = crate::random::Legacy::new(0);
+        let carver_seeds: Vec<(i64, i64, i64)> = (0..carver_count)
+            .map(|index| {
+                use crate::random::Rng as _;
+                let feature_seed = seed.wrapping_add(index as i64);
+                carver_rng.set_seed(feature_seed);
+                let x_scale = carver_rng.next_long();
+                let z_scale = carver_rng.next_long();
+                (feature_seed, x_scale, z_scale)
+            })
+            .collect();
         Overworld {
             seed,
             tree,
@@ -600,6 +613,7 @@ impl Overworld {
             interner,
             ids,
             carver_flags,
+            carver_seeds,
             eroded_badlands,
             frozen_ocean,
             deep_frozen_ocean,
@@ -746,24 +760,36 @@ impl Overworld {
         [self.frozen_ocean, self.deep_frozen_ocean]
     }
 
+    pub(crate) fn carver_seeds(&self) -> &[(i64, i64, i64)] {
+        &self.carver_seeds
+    }
+
     /// Generates chunk `(cx, cz)`.
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkBlocks {
-        self.generate_stages(cx, cz, false, true).0
+        self.generate_stages(cx, cz, false, false, true).0
     }
 
     /// `generate` plus `applyCarvers` (see `crate::carver`). Returns the carved chunk and its carving mask.
     pub fn generate_carved(&self, cx: i32, cz: i32) -> (ChunkBlocks, CarvingMask) {
-        let (chunk, mask) = self.generate_stages(cx, cz, true, true);
+        let (chunk, mask, _) = self.generate_stages(cx, cz, true, true, true);
         (chunk, mask.expect("carving mask"))
     }
 
-    pub(crate) fn generate_carved_raw(&self, cx: i32, cz: i32) -> ChunkBlocks {
-        self.generate_stages(cx, cz, true, false).0
+    pub(crate) fn generate_carved_raw_with_max_y(&self, cx: i32, cz: i32) -> (ChunkBlocks, i32) {
+        let (chunk, _, max_y) = self.generate_stages(cx, cz, true, false, false);
+        (chunk, max_y)
     }
 
     /// Shared body of `generate` and `generate_carved`. With `carve`, the carver step runs after the
     /// surface step, on the same blocks and heights (`ChunkGenerator.applyCarvers`).
-    pub(crate) fn generate_stages(&self, cx: i32, cz: i32, carve: bool, include_palettes: bool) -> (ChunkBlocks, Option<CarvingMask>) {
+    pub(crate) fn generate_stages(
+        &self,
+        cx: i32,
+        cz: i32,
+        carve: bool,
+        keep_mask: bool,
+        include_palettes: bool,
+    ) -> (ChunkBlocks, Option<CarvingMask>, i32) {
         let mut samplers = self.take_samplers();
         let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
         let column_count = (self.height as usize) * 256;
@@ -777,18 +803,13 @@ impl Overworld {
         let mut blocks = vec![AIR.0; column_count];
         // WORLD_SURFACE_WG first-available heights, indexed x * 16 + z.
         let mut heights = [self.min_y; 256];
-        let sky_y = aq.skip_sampling_above_y().max(self.sea_level - 1);
         let lava_y = (-54).min(self.sea_level);
         let min_y = self.min_y;
         let max_y = min_y + self.height - 1;
         let stone = self.ids.stone.0;
+        let water = self.global_fluid.sea.state.0;
         let lava = self.ids.lava.0;
         let h_usize = self.height as usize;
-
-        let sky_start = (sky_y + 1).max(min_y);
-        let mid_top = sky_y.min(max_y);
-        let mid_bot = lava_y.max(min_y);
-        let bot_top = (lava_y - 1).min(sky_y).min(max_y);
 
         for z in 0..16 {
             for x in 0..16 {
@@ -796,22 +817,55 @@ impl Overworld {
                 let col_base = full.index(x, 0, z);
                 let col_dens = &density[col_base..col_base + h_usize];
                 let xz_off = z as usize * 16 + x as usize;
+                let wx = cx * 16 + x;
+                let wz = cz * 16 + z;
+                let col_skip = aq.column_skip_y(wx, wz);
                 let mut top_y = min_y;
 
-                if max_y >= sky_start {
-                    for y in (sky_start..=max_y).rev() {
-                        let rel = (y - min_y) as usize;
-                        if col_dens[rel] > 0.0 {
-                            blocks[rel * 256 + xz_off] = stone;
-                            if y >= top_y {
-                                top_y = y + 1;
+                let sky_start = (col_skip.max(self.sea_level - 1) + 1).max(min_y);
+                let mut y = max_y;
+                while y >= sky_start + 7 {
+                    let rel = (y - min_y) as usize;
+                    let s = &col_dens[rel - 7..=rel];
+                    if s[0] > 0.0 || s[1] > 0.0 || s[2] > 0.0 || s[3] > 0.0 || s[4] > 0.0 || s[5] > 0.0 || s[6] > 0.0 || s[7] > 0.0 {
+                        for k in 0..8 {
+                            if s[7 - k] > 0.0 {
+                                let yy = y - k as i32;
+                                blocks[(rel - k) * 256 + xz_off] = stone;
+                                if yy >= top_y {
+                                    top_y = yy + 1;
+                                }
                             }
                         }
                     }
+                    y -= 8;
                 }
+                while y >= sky_start {
+                    let rel = (y - min_y) as usize;
+                    if col_dens[rel] > 0.0 {
+                        blocks[rel * 256 + xz_off] = stone;
+                        if y >= top_y {
+                            top_y = y + 1;
+                        }
+                    }
+                    y -= 1;
+                }
+
+                let water_top = (self.sea_level - 1).min(max_y);
+                let water_bot = (col_skip + 1).max(lava_y).max(min_y);
+                if water_top >= water_bot {
+                    if water_top >= top_y {
+                        top_y = water_top + 1;
+                    }
+                    for y in (water_bot..=water_top).rev() {
+                        let rel = (y - min_y) as usize;
+                        blocks[rel * 256 + xz_off] = if col_dens[rel] > 0.0 { stone } else { water };
+                    }
+                }
+
+                let mid_top = col_skip.min(max_y);
+                let mid_bot = lava_y.max(min_y);
                 if mid_top >= mid_bot {
-                    let wx = cx * 16 + x;
-                    let wz = cz * 16 + z;
                     for y in (mid_bot..=mid_top).rev() {
                         let rel = (y - min_y) as usize;
                         let d = col_dens[rel];
@@ -835,13 +889,15 @@ impl Overworld {
                         }
                     }
                 }
+
+                let bot_top = (lava_y - 1).min(max_y);
                 if bot_top >= min_y {
+                    if bot_top >= top_y {
+                        top_y = bot_top + 1;
+                    }
                     for y in (min_y..=bot_top).rev() {
                         let rel = (y - min_y) as usize;
                         blocks[rel * 256 + xz_off] = if col_dens[rel] > 0.0 { stone } else { lava };
-                        if y >= top_y {
-                            top_y = y + 1;
-                        }
                     }
                 }
                 heights[col] = top_y;
@@ -854,10 +910,16 @@ impl Overworld {
         surface::build(self, &mut samplers, &biome_map, cx, cz, &mut blocks, &mut heights, &mut prelim);
 
         let mask = if carve {
-            Some(crate::carver::apply_carvers(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut blocks, &mut heights, &biome_map))
+            if keep_mask {
+                Some(crate::carver::apply_carvers(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut blocks, &mut heights, &biome_map))
+            } else {
+                crate::carver::apply_carvers_discard_mask(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut blocks, &mut heights, &biome_map);
+                None
+            }
         } else {
             None
         };
+        let max_surface_y = heights.iter().copied().max().unwrap_or(min_y);
         if let Some(buf) = prelim {
             samplers.ctx.put_buf(buf);
         }
@@ -884,7 +946,7 @@ impl Overworld {
             biome_palette: if include_palettes { self.biomes.names.clone() } else { Vec::new() },
             biomes,
         };
-        (chunk, mask)
+        (chunk, mask, max_surface_y)
     }
 }
 

@@ -15,16 +15,21 @@
 pub mod carvers;
 pub mod mask;
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use crate::overworld::aquifer::Aquifer;
 use crate::overworld::blocks::{Blk, AIR};
 use crate::overworld::{top_material, BiomeMap, Overworld, Samplers};
-use crate::random::{Legacy, Rng};
+use crate::random::Legacy;
 
 pub use mask::CarvingMask;
 
 use carvers::{Carver, Env, CANYON, CAVE, CAVE_EXTRA_UNDERGROUND};
+
+thread_local! {
+    static CARVING_MASK_POOL: RefCell<Vec<CarvingMask>> = const { RefCell::new(Vec::new()) };
+}
 
 /// `overworld_carvers.txt`: carvers of every overworld biome, bundled from the 26.3 biome json.
 const CARVERS_TXT: &str = include_str!("../../assets/worldgen/overworld_carvers.txt");
@@ -32,7 +37,7 @@ const CARVERS_TXT: &str = include_str!("../../assets/worldgen/overworld_carvers.
 /// Carver list shared by every overworld biome. The bundled table has one list for all biomes (checked
 /// here): then the list does not depend on the source biome, and the biome lookups of `generateCarvers`
 /// are not needed. A table with different lists panics, since the per-source biome lookup is not ported.
-fn overworld_carvers() -> &'static [Carver] {
+pub(crate) fn overworld_carvers() -> &'static [Carver] {
     static LIST: OnceLock<Vec<Carver>> = OnceLock::new();
     LIST.get_or_init(|| {
         let mut common: Option<Vec<Carver>> = None;
@@ -106,6 +111,47 @@ fn set_block(blocks: &mut [u16], heights: &mut [i32; 256], min_y: i32, x: i32, y
 /// `NoiseBasedChunkGenerator.generateCarvers` + `applyCarvingMask` for chunk `(cx, cz)`. `blocks` and
 /// `heights` are the surface-stage result and are updated in place. Returns the carving mask.
 #[allow(clippy::too_many_arguments)]
+fn apply_carvers_into<'a>(
+    o: &'a Overworld,
+    aquifer: &mut Aquifer<'a>,
+    samplers: &mut Samplers<'a>,
+    prelim: &mut Option<Vec<f32>>,
+    cx: i32,
+    cz: i32,
+    blocks: &mut [u16],
+    heights: &mut [i32; 256],
+    biomes: &BiomeMap<'a>,
+    mask: &mut CarvingMask,
+) {
+    let min_gen_y = o.min_y();
+    let gen_depth = o.height();
+    let env = Env { cx, cz, min_gen_y, gen_depth };
+    let carvers = overworld_carvers();
+    let carver_seeds = o.carver_seeds();
+    let mut rng = Legacy::new(0);
+
+    for dx in -8..=8 {
+        let sx = cx + dx;
+        for dz in -8..=8 {
+            let sz = cz + dz;
+            for (carver, &(feature_seed, x_scale, z_scale)) in carvers.iter().zip(carver_seeds.iter()) {
+                // random.setLargeFeatureSeed(seed + index, sourcePos.x(), sourcePos.z())
+                rng.set_seed(((sx as i64).wrapping_mul(x_scale)) ^ ((sz as i64).wrapping_mul(z_scale)) ^ feature_seed);
+                if carver.is_start_chunk(&mut rng) {
+                    carver.carve(&env, &mut rng, (sx, sz), mask);
+                }
+            }
+        }
+    }
+
+    if !mask.is_empty() {
+        apply_mask(o, aquifer, samplers, prelim, cx, cz, blocks, heights, biomes, mask);
+    }
+}
+
+/// `NoiseBasedChunkGenerator.generateCarvers` + `applyCarvingMask` for chunk `(cx, cz)`. `blocks` and
+/// `heights` are the surface-stage result and are updated in place. Returns the carving mask.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_carvers<'a>(
     o: &'a Overworld,
     aquifer: &mut Aquifer<'a>,
@@ -121,44 +167,38 @@ pub(crate) fn apply_carvers<'a>(
     let gen_depth = o.height();
     // `new CarvingMask(minGenY + 1, maxY)`, maxY = minGenY + genDepth - 1 - 7 (protected blocks on top).
     let mut mask = CarvingMask::new(min_gen_y + 1, min_gen_y + gen_depth - 1 - 7);
-    let env = Env { cx, cz, min_gen_y, gen_depth };
-    let carvers = overworld_carvers();
-    let seed = o.seed();
-    let mut rng = Legacy::new(0);
-    let mut scales_stack = [(0i64, 0i64, 0i64); 8];
-    let mut scales_heap = Vec::new();
-    let carver_seeds: &mut [(i64, i64, i64)] = if carvers.len() <= 8 {
-        &mut scales_stack[..carvers.len()]
-    } else {
-        scales_heap.resize(carvers.len(), (0, 0, 0));
-        &mut scales_heap
-    };
-    for (index, slot) in carver_seeds.iter_mut().enumerate() {
-        let feature_seed = seed.wrapping_add(index as i64);
-        rng.set_seed(feature_seed);
-        let x_scale = rng.next_long();
-        let z_scale = rng.next_long();
-        *slot = (feature_seed, x_scale, z_scale);
-    }
-
-    for dx in -8..=8 {
-        let sx = cx + dx;
-        for dz in -8..=8 {
-            let sz = cz + dz;
-            for (carver, &(feature_seed, x_scale, z_scale)) in carvers.iter().zip(carver_seeds.iter()) {
-                // random.setLargeFeatureSeed(seed + index, sourcePos.x(), sourcePos.z())
-                rng.set_seed(((sx as i64).wrapping_mul(x_scale)) ^ ((sz as i64).wrapping_mul(z_scale)) ^ feature_seed);
-                if carver.is_start_chunk(&mut rng) {
-                    carver.carve(&env, &mut rng, (sx, sz), &mut mask);
-                }
-            }
-        }
-    }
-
-    if !mask.is_empty() {
-        apply_mask(o, aquifer, samplers, prelim, cx, cz, blocks, heights, biomes, &mask);
-    }
+    apply_carvers_into(o, aquifer, samplers, prelim, cx, cz, blocks, heights, biomes, &mut mask);
     mask
+}
+
+/// Same as `apply_carvers`, pooling the `CarvingMask` allocation when the caller discards it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_carvers_discard_mask<'a>(
+    o: &'a Overworld,
+    aquifer: &mut Aquifer<'a>,
+    samplers: &mut Samplers<'a>,
+    prelim: &mut Option<Vec<f32>>,
+    cx: i32,
+    cz: i32,
+    blocks: &mut [u16],
+    heights: &mut [i32; 256],
+    biomes: &BiomeMap<'a>,
+) {
+    let min_y = o.min_y() + 1;
+    let max_y = o.min_y() + o.height() - 1 - 7;
+    let mut mask = CARVING_MASK_POOL
+        .try_with(|p| p.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| CarvingMask::new(min_y, max_y));
+    mask.reset(min_y, max_y);
+    apply_carvers_into(o, aquifer, samplers, prelim, cx, cz, blocks, heights, biomes, &mut mask);
+    let _ = CARVING_MASK_POOL.try_with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < 4 {
+            p.push(mask);
+        }
+    });
 }
 
 const FLAG_BEDROCK: u8 = 1;

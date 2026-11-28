@@ -89,9 +89,12 @@ pub struct Aquifer<'a> {
     surf_sz: i32,
     surf_grid: Vec<i32>,
     skip_sampling_above_y: i32,
+    quad_skip_y: [i32; 4],
     cached_x: i32,
     cached_z: i32,
     cached_y_anchor: i32,
+    cached_y_lo: i32,
+    cached_y_hi: i32,
     cell_idx: [usize; 12],
     cell_y: [i32; 12],
     cell_xz_sq: [i32; 12],
@@ -216,9 +219,12 @@ impl<'a> Aquifer<'a> {
             surf_sz: 0,
             surf_grid: bufs.surf_grid,
             skip_sampling_above_y: 0,
+            quad_skip_y: [0; 4],
             cached_x: i32::MIN,
             cached_z: i32::MIN,
             cached_y_anchor: i32::MIN,
+            cached_y_lo: i32::MAX,
+            cached_y_hi: i32::MIN,
             cell_idx: [0; 12],
             cell_y: [0; 12],
             cell_xz_sq: [0; 12],
@@ -231,13 +237,58 @@ impl<'a> Aquifer<'a> {
             from_grid_z(max_grid_z, 9),
         ));
         let skip_grid_y = grid_y(max_adjusted + 12) + 1;
-        aq.skip_sampling_above_y = from_grid_y(skip_grid_y, 11) - 1;
+        let global_skip = from_grid_y(skip_grid_y, 11) - 1;
+        aq.skip_sampling_above_y = global_skip;
+        let lava_y = (-54).min(global.sea_level);
+        let sea_level = global.sea.level;
+        let has_sea = global.sea.state != AIR && global.sea.state != global.lava.state;
+        for qz in 0..2 {
+            let az = min_grid_z + qz as i32;
+            let qz0 = (from_grid_z(az, 0) >> 2).max(aq.surf_min_qz);
+            let qz1 = (from_grid_z(az + 1, 9) >> 2).min(aq.surf_min_qz + aq.surf_sz - 1);
+            for qx in 0..2 {
+                let ax = min_grid_x + qx as i32;
+                let qx0 = (from_grid_x(ax, 0) >> 2).max(aq.surf_min_qx);
+                let qx1 = (from_grid_x(ax + 1, 9) >> 2).min(aq.surf_min_qx + aq.surf_sx - 1);
+                let mut qmin = i32::MAX;
+                let mut qmax = i32::MIN;
+                for rz in qz0..=qz1 {
+                    let row = ((rz - aq.surf_min_qz) * aq.surf_sx) as usize;
+                    for rx in qx0..=qx1 {
+                        let v = aq.surf_grid[row + (rx - aq.surf_min_qx) as usize];
+                        qmin = qmin.min(v);
+                        qmax = qmax.max(v);
+                    }
+                }
+                let qskip = if qmax < qmin {
+                    global_skip
+                } else {
+                    let min_adj = adjust_surface_level(qmin);
+                    let max_adj = adjust_surface_level(qmax);
+                    let branch_b = has_sea && max_adj < sea_level && min_adj >= lava_y;
+                    let safe_cell_y = if branch_b {
+                        (max_adj - 11).max(lava_y)
+                    } else {
+                        (max_adj + 13).max(lava_y)
+                    };
+                    let min_safe_anchor = (safe_cell_y + 11).div_euclid(12) + 1;
+                    (min_safe_anchor * 12 - 2).min(global_skip)
+                };
+                aq.quad_skip_y[qz * 2 + qx] = qskip;
+            }
+        }
         aq
     }
 
     #[inline]
-    pub(crate) fn skip_sampling_above_y(&self) -> i32 {
-        self.skip_sampling_above_y
+    pub(crate) fn column_skip_y(&self, block_x: i32, block_z: i32) -> i32 {
+        let qx = (grid_x(block_x - 5) - self.min_grid_x) as u32;
+        let qz = (grid_z(block_z - 5) - self.min_grid_z) as u32;
+        if qx < 2 && qz < 2 {
+            self.quad_skip_y[(qz * 2 + qx) as usize]
+        } else {
+            self.skip_sampling_above_y
+        }
     }
 
     fn surface_level(&self, o: &Overworld, block_x: i32, block_z: i32) -> i32 {
@@ -301,15 +352,15 @@ impl<'a> Aquifer<'a> {
             return None;
         }
         let global_fluid = self.global.compute(y);
-        if y > self.skip_sampling_above_y {
+        if y > self.column_skip_y(x, z) {
             return Some(global_fluid.at(y));
         }
         if global_fluid.at(y) == self.lava_state {
             return Some(self.lava_state);
         }
 
-        let y_anchor = grid_y(y + 1);
-        if self.cached_x != x || self.cached_z != z || self.cached_y_anchor != y_anchor {
+        if self.cached_x != x || self.cached_z != z || y < self.cached_y_lo || y > self.cached_y_hi {
+            let y_anchor = grid_y(y + 1);
             let x_anchor = grid_x(x - 5);
             let z_anchor = grid_z(z - 5);
             let mut slot = 0usize;
@@ -344,6 +395,8 @@ impl<'a> Aquifer<'a> {
             self.cached_x = x;
             self.cached_z = z;
             self.cached_y_anchor = y_anchor;
+            self.cached_y_lo = y_anchor * 12 - 1;
+            self.cached_y_hi = y_anchor * 12 + 10;
         }
 
         let mut dists = [0i32; 12];

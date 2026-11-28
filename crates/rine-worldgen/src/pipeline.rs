@@ -47,7 +47,9 @@ pub struct Proto {
 
 struct RawProto {
     chunk: ChunkBlocks,
+    biome_mask: [u128; 2],
     wg: Arc<[i32; 512]>,
+    max_ocean_floor_wg: i32,
     heights: Box<[i32; 1024]>,
 }
 
@@ -109,7 +111,9 @@ struct Slot {
     /// `None` while a decoration holds this chunk.
     blocks: Option<Vec<u16>>,
     biomes: Vec<u16>,
+    biome_mask: [u128; 2],
     wg: Arc<[i32; 512]>,
+    max_ocean_floor_wg: i32,
     heights: Option<Box<[i32; 1024]>>,
     decorated: bool,
     /// A decoration wrote through this chunk's window: the state is no longer a function of the seed.
@@ -233,9 +237,10 @@ impl Pipeline {
     }
 
     fn proto_raw(&self, cx: i32, cz: i32) -> RawProto {
-        let chunk = self.overworld.generate_carved_raw(cx, cz);
-        let (wg, heights) = self.decorator.proto_heights_packed(&chunk);
-        RawProto { chunk, wg, heights }
+        let (chunk, max_y) = self.overworld.generate_carved_raw_with_max_y(cx, cz);
+        let (wg, heights, max_ocean_floor_wg) = self.decorator.proto_heights_packed_from(&chunk, max_y);
+        let biome_mask = crate::feature::chunk_biome_mask(&chunk.biomes);
+        RawProto { chunk, biome_mask, wg, max_ocean_floor_wg, heights }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -295,21 +300,7 @@ impl Pipeline {
             }
         }
         while !pending.is_empty() {
-            let mut made_progress = false;
-            let mut i = 0;
-            while i < pending.len() {
-                let (nx, nz) = pending[i];
-                if self.try_decorate_once(nx, nz) {
-                    pending.remove(i);
-                    made_progress = true;
-                } else {
-                    i += 1;
-                }
-            }
-            if !made_progress {
-                let (nx, nz) = pending.remove(0);
-                self.decorate_once(nx, nz);
-            }
+            self.decorate_next_pending(&mut pending);
         }
         let chunk = Arc::new(self.take(cx, cz, &pinned));
         let mut f = self.finals.lock();
@@ -415,7 +406,9 @@ impl Pipeline {
         Some(Slot {
             blocks: Some(p.chunk.blocks),
             biomes: p.chunk.biomes,
+            biome_mask: p.biome_mask,
             wg: p.wg,
+            max_ocean_floor_wg: p.max_ocean_floor_wg,
             heights: Some(p.heights),
             decorated: false,
             touched: false,
@@ -427,143 +420,132 @@ impl Pipeline {
         })
     }
 
-    /// Non-blocking attempt to run `decorate_once(cx, cz)` if all 9 window slots are resident and free.
-    fn try_decorate_once(&self, cx: i32, cz: i32) -> bool {
-        let window: [(i32, i32); 9] = std::array::from_fn(|i| (cx + (i % 3) as i32 - 1, cz + (i / 3) as i32 - 1));
-        let mut g = self.lock();
-        if g.finals.contains_key(&(cx, cz)) || g.slots[&(cx, cz)].decorated {
-            return true;
-        }
-        if !window.iter().all(|p| g.slots.get(p).is_some_and(|s| s.blocks.is_some())) {
-            return false;
-        }
-        let mut chunks = Vec::with_capacity(9);
-        let mut block_entities = WindowBlockEntities::default();
-        let wg: [Arc<[i32; 512]>; 9] = std::array::from_fn(|j| Arc::clone(&g.slots[&window[j]].wg));
-        let fin_arr: [Box<[i32; 1024]>; 9] = std::array::from_fn(|j| {
-            g.slots.get_mut(&window[j]).expect("pinned").heights.take().expect("free")
-        });
-        for (j, p) in window.iter().enumerate() {
-            let s = g.slots.get_mut(p).expect("pinned");
-            block_entities[j] = std::mem::take(&mut s.block_entities);
-            chunks.push(ChunkBlocks {
-                min_y: self.overworld_min_y(),
-                height: self.overworld_height(),
-                palette: Vec::new(),
-                blocks: s.blocks.take().expect("free"),
-                biome_palette: Vec::new(),
-                biomes: std::mem::take(&mut s.biomes),
-            });
-        }
-        #[cfg(test)]
-        {
-            *g.decorations.entry((cx, cz)).or_default() += 1;
-        }
-        drop(g);
-        let mut fin = Some(fin_arr);
-        let scheduled = self.decorator.decorate_window_packed(&self.overworld, self.seed, cx, cz, &mut chunks, wg, &mut fin, &mut block_entities);
-        let fin = fin.expect("returned packed heights");
-        let mut g = self.lock();
-        for ((p, chunk), (entities, h)) in window.iter().zip(chunks).zip(block_entities.into_iter().zip(fin)) {
-            let s = g.slots.get_mut(p).expect("pinned");
-            s.blocks = Some(chunk.blocks);
-            s.biomes = chunk.biomes;
-            s.heights = Some(h);
-            if !s.ghost {
-                s.block_entities = entities;
-                s.touched = true;
-                s.dirty = true;
-            }
-        }
-        for (pos, state) in scheduled {
-            if let Some(s) = g.slots.get_mut(&(pos.0 >> 4, pos.2 >> 4)).filter(|s| !s.ghost) {
-                s.ticks.push((pos, state));
-            }
-        }
-        g.slots.get_mut(&(cx, cz)).expect("pinned").decorated = true;
-        self.changed.notify_all();
-        true
-    }
-
-    /// `ChunkGenerator.applyBiomeDecoration` for chunk `(cx, cz)` if it has not run yet. The nine chunks
-    /// around it are resident and pinned by the caller.
-    fn decorate_once(&self, cx: i32, cz: i32) {
-        let window: [(i32, i32); 9] = std::array::from_fn(|i| (cx + (i % 3) as i32 - 1, cz + (i / 3) as i32 - 1));
-        let mut g = self.lock();
-        let mut ghosts: Vec<(i32, i32)> = Vec::new();
-        loop {
-            // A handed-over chunk was decorated before it became final.
-            if g.finals.contains_key(&(cx, cz)) || g.slots[&(cx, cz)].decorated {
-                for p in &ghosts {
-                    if let Some(s) = g.slots.get_mut(p) {
-                        s.pins -= 1;
+    /// Decorates the first ready window from `pending`, avoiding head-of-line blocking under parallel contention.
+    fn decorate_next_pending(&self, pending: &mut Vec<(i32, i32)>) {
+        let (cx, cz, mut chunks, wg, mut fin, mut block_entities, presence, max_ocean_floor_wg, ghosts) = {
+            let mut g = self.lock();
+            let mut ghosts: Vec<(i32, i32)> = Vec::new();
+            loop {
+                pending.retain(|p| !g.finals.contains_key(p) && g.slots.get(p).is_some_and(|s| !s.decorated));
+                if pending.is_empty() {
+                    for p in &ghosts {
+                        if let Some(s) = g.slots.get_mut(p) {
+                            s.pins -= 1;
+                        }
+                    }
+                    return;
+                }
+                let mut chosen = None;
+                let mut missing_target = None;
+                for (idx, &(nx, nz)) in pending.iter().enumerate() {
+                    let mut all_present = true;
+                    let mut all_free = true;
+                    for i in 0..9 {
+                        let p = (nx + (i % 3) as i32 - 1, nz + (i / 3) as i32 - 1);
+                        match g.slots.get(&p) {
+                            None => {
+                                all_present = false;
+                                all_free = false;
+                                if missing_target.is_none() {
+                                    missing_target = Some((nx, nz));
+                                }
+                                break;
+                            }
+                            Some(s) if s.blocks.is_none() => {
+                                all_free = false;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    if all_present && all_free {
+                        chosen = Some(idx);
+                        break;
                     }
                 }
-                return;
-            }
-            // A final's neighbours are all decorated, so a final in the window means a hard stop lost the
-            // frontier. Decorate against stand-in protos of those finals rather than fail.
-            let missing: Vec<(i32, i32)> = window.iter().copied().filter(|p| !g.slots.contains_key(p)).collect();
-            if !missing.is_empty() {
-                drop(g);
-                eprintln!("worldgen: chunk {cx},{cz} decorates next to handed-over chunks {missing:?}; their part of its features is lost");
-                let built: Vec<Slot> = missing
-                    .iter()
-                    .map(|&(x, z)| {
-                        let p = self.proto_raw(x, z);
-                        Slot {
-                            blocks: Some(p.chunk.blocks),
-                            biomes: p.chunk.biomes,
-                            wg: p.wg,
-                            heights: Some(p.heights),
-                            decorated: true,
-                            touched: false,
-                            dirty: false,
-                            pins: 0,
-                            ticks: Vec::new(),
-                            block_entities: Default::default(),
-                            ghost: true,
+                if let Some(idx) = chosen {
+                    let (nx, nz) = pending.remove(idx);
+                    let window: [(i32, i32); 9] = std::array::from_fn(|i| (nx + (i % 3) as i32 - 1, nz + (i / 3) as i32 - 1));
+                    let mut presence = [0u128; 2];
+                    let mut max_ocean = i32::MIN;
+                    let mut block_entities = WindowBlockEntities::default();
+                    let wg: [Arc<[i32; 512]>; 9] = std::array::from_fn(|j| Arc::clone(&g.slots[&window[j]].wg));
+                    let fin: [Box<[i32; 1024]>; 9] = std::array::from_fn(|j| {
+                        g.slots.get_mut(&window[j]).expect("pinned").heights.take().expect("free")
+                    });
+                    let chunks: [ChunkBlocks; 9] = std::array::from_fn(|j| {
+                        let s = g.slots.get_mut(&window[j]).expect("pinned");
+                        presence[0] |= s.biome_mask[0];
+                        presence[1] |= s.biome_mask[1];
+                        max_ocean = max_ocean.max(s.max_ocean_floor_wg);
+                        block_entities[j] = std::mem::take(&mut s.block_entities);
+                        ChunkBlocks {
+                            min_y: self.overworld_min_y(),
+                            height: self.overworld_height(),
+                            palette: Vec::new(),
+                            blocks: s.blocks.take().expect("free"),
+                            biome_palette: Vec::new(),
+                            biomes: std::mem::take(&mut s.biomes),
                         }
-                    })
-                    .collect();
-                g = self.lock();
-                for (p, slot) in missing.into_iter().zip(built) {
-                    let s = g.slots.entry(p).or_insert(slot);
-                    s.pins += 1;
-                    ghosts.push(p);
+                    });
+                    #[cfg(test)]
+                    {
+                        *g.decorations.entry((nx, nz)).or_default() += 1;
+                    }
+                    break (nx, nz, chunks, wg, Some(fin), block_entities, presence, max_ocean, ghosts);
                 }
-                continue;
+                if let Some((nx, nz)) = missing_target {
+                    let window: [(i32, i32); 9] = std::array::from_fn(|i| (nx + (i % 3) as i32 - 1, nz + (i / 3) as i32 - 1));
+                    let missing: Vec<(i32, i32)> = window.iter().copied().filter(|p| !g.slots.contains_key(p)).collect();
+                    if !missing.is_empty() {
+                        drop(g);
+                        eprintln!("worldgen: chunk {nx},{nz} decorates next to handed-over chunks {missing:?}; their part of its features is lost");
+                        let built: Vec<Slot> = missing
+                            .iter()
+                            .map(|&(x, z)| {
+                                let p = self.proto_raw(x, z);
+                                Slot {
+                                    blocks: Some(p.chunk.blocks),
+                                    biomes: p.chunk.biomes,
+                                    biome_mask: p.biome_mask,
+                                    wg: p.wg,
+                                    max_ocean_floor_wg: p.max_ocean_floor_wg,
+                                    heights: Some(p.heights),
+                                    decorated: true,
+                                    touched: false,
+                                    dirty: false,
+                                    pins: 0,
+                                    ticks: Vec::new(),
+                                    block_entities: Default::default(),
+                                    ghost: true,
+                                }
+                            })
+                            .collect();
+                        g = self.lock();
+                        for (p, slot) in missing.into_iter().zip(built) {
+                            let s = g.slots.entry(p).or_insert(slot);
+                            s.pins += 1;
+                            ghosts.push(p);
+                        }
+                        continue;
+                    }
+                }
+                self.changed.wait(&mut g);
             }
-            if window.iter().all(|p| g.slots[p].blocks.is_some()) {
-                break;
-            }
-            self.changed.wait(&mut g);
-        }
-        let mut chunks = Vec::with_capacity(9);
-        let mut block_entities = WindowBlockEntities::default();
-        let wg: [Arc<[i32; 512]>; 9] = std::array::from_fn(|j| Arc::clone(&g.slots[&window[j]].wg));
-        let fin_arr: [Box<[i32; 1024]>; 9] = std::array::from_fn(|j| {
-            g.slots.get_mut(&window[j]).expect("pinned").heights.take().expect("free")
-        });
-        for (j, p) in window.iter().enumerate() {
-            let s = g.slots.get_mut(p).expect("pinned");
-            block_entities[j] = std::mem::take(&mut s.block_entities);
-            chunks.push(ChunkBlocks {
-                min_y: self.overworld_min_y(),
-                height: self.overworld_height(),
-                palette: Vec::new(),
-                blocks: s.blocks.take().expect("free"),
-                biome_palette: Vec::new(),
-                biomes: std::mem::take(&mut s.biomes),
-            });
-        }
-        #[cfg(test)]
-        {
-            *g.decorations.entry((cx, cz)).or_default() += 1;
-        }
-        drop(g);
-        let mut fin = Some(fin_arr);
-        let scheduled = self.decorator.decorate_window_packed(&self.overworld, self.seed, cx, cz, &mut chunks, wg, &mut fin, &mut block_entities);
+        };
+
+        let window: [(i32, i32); 9] = std::array::from_fn(|i| (cx + (i % 3) as i32 - 1, cz + (i / 3) as i32 - 1));
+        let scheduled = self.decorator.decorate_window_packed(
+            &self.overworld,
+            self.seed,
+            cx,
+            cz,
+            &mut chunks,
+            wg,
+            &mut fin,
+            &mut block_entities,
+            Some(presence),
+            max_ocean_floor_wg,
+        );
         let fin = fin.expect("returned packed heights");
         let mut g = self.lock();
         for ((p, chunk), (entities, h)) in window.iter().zip(chunks).zip(block_entities.into_iter().zip(fin)) {
@@ -777,10 +759,15 @@ impl Pipeline {
         let mut h_box = Box::new([0i32; 1024]);
         let copy_len = saved.heights.len().min(1024);
         h_box[..copy_len].copy_from_slice(&saved.heights[..copy_len]);
+        let biomes: Vec<u16> = saved.biomes.iter().map(|&v| map(v, &biome_remap)).collect();
+        let biome_mask = crate::feature::chunk_biome_mask(&biomes);
+        let max_ocean_floor_wg = crate::feature::heightmap::wg_ocean_floor_max(&wg_arr);
         Slot {
             blocks: Some(saved.blocks.iter().map(|&v| map(v, &remap)).collect()),
-            biomes: saved.biomes.iter().map(|&v| map(v, &biome_remap)).collect(),
+            biomes,
+            biome_mask,
             wg: Arc::new(wg_arr),
+            max_ocean_floor_wg,
             heights: Some(h_box),
             decorated: saved.decorated,
             touched: true,

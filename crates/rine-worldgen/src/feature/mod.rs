@@ -892,6 +892,15 @@ impl Decorator {
         heightmap::prime_proto_heights_packed(&chunk.blocks, &self.tags, self.min_y, self.height)
     }
 
+    pub(crate) fn proto_heights_packed_from(
+        &self,
+        chunk: &ChunkBlocks,
+        max_surface_y: i32,
+    ) -> (Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
+        let start_rel = (max_surface_y - self.min_y).clamp(0, self.height) as usize;
+        heightmap::prime_proto_heights_packed_from(&chunk.blocks, &self.tags, self.min_y, self.height, start_rel)
+    }
+
     /// Decorates the centre chunk of the 3x3 `chunks` (raster order, centre at index 4). Writes
     /// from the centre may land in all nine chunks; the nine are updated in place. `wg` holds the
     /// terrain-end worldgen heights of the nine chunks (`wg_heights` of their protos).
@@ -923,8 +932,10 @@ impl Decorator {
         wg: [Arc<[i32; 512]>; 9],
         final_heights: &mut Option<[Box<[i32; 1024]>; 9]>,
         block_entities: &mut region::WindowBlockEntities,
+        presence: Option<[u128; 2]>,
+        max_ocean_floor_wg: i32,
     ) -> Vec<(region::Pos, u16)> {
-        self.decorate_window_with_effects_packed(o, seed, cx, cz, chunks, wg, final_heights, block_entities).block_ticks
+        self.decorate_window_with_effects_packed(o, seed, cx, cz, chunks, wg, final_heights, block_entities, presence, max_ocean_floor_wg).block_ticks
     }
 
     fn decorate_window_with_effects(
@@ -963,6 +974,8 @@ impl Decorator {
             wg_packed,
             &mut fin_packed,
             block_entities,
+            None,
+            i32::MAX,
         );
         if let Some(fin) = fin_packed {
             if final_heights.len() == 9 * 1024 {
@@ -991,14 +1004,17 @@ impl Decorator {
         wg: [Arc<[i32; 512]>; 9],
         final_heights: &mut Option<[Box<[i32; 1024]>; 9]>,
         block_entities: &mut region::WindowBlockEntities,
+        presence: Option<[u128; 2]>,
+        max_ocean_floor_wg: i32,
     ) -> region::DecorationEffects {
-        let presence = present_biomes_mask(chunks);
+        let presence = presence.unwrap_or_else(|| present_biomes_mask(chunks));
         let mut region = Region::new_packed(
             &self.tags,
             &self.placed_in_biome,
             &self.placed_biome_mask,
             presence,
             self.all_biomes_in_mask,
+            max_ocean_floor_wg,
             o,
             self.min_y,
             self.height,
@@ -1038,7 +1054,7 @@ impl Decorator {
         let effects = region.take_effects();
         *block_entities = std::mem::take(&mut region.block_entities);
         *final_heights = region.take_final_heights_packed();
-        let out = region.into_blocks();
+        let out = region.into_blocks_array();
         for (dst, src) in chunks.iter_mut().zip(out) {
             dst.blocks = src;
         }
@@ -1296,16 +1312,26 @@ fn finish(
     })
 }
 
+/// 256-bit mask of biomes present in a single chunk's quart grid.
+#[inline]
+pub(crate) fn chunk_biome_mask(biomes: &[u16]) -> [u128; 2] {
+    let mut mask = [0u128; 2];
+    for &b in biomes {
+        let idx = b as usize;
+        if idx < 256 {
+            mask[idx >> 7] |= 1u128 << (idx & 127);
+        }
+    }
+    mask
+}
+
 /// 256-bit mask of biomes present in the 3x3 chunks (`addVanillaDecorations`).
 fn present_biomes_mask(chunks: &[ChunkBlocks]) -> [u128; 2] {
     let mut mask = [0u128; 2];
     for c in chunks {
-        for &b in &c.biomes {
-            let idx = b as usize;
-            if idx < 256 {
-                mask[idx >> 7] |= 1u128 << (idx & 127);
-            }
-        }
+        let m = chunk_biome_mask(&c.biomes);
+        mask[0] |= m[0];
+        mask[1] |= m[1];
     }
     mask
 }
