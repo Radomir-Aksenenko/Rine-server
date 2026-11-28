@@ -5,7 +5,8 @@
 //! translatable key with arguments, keybind, or any other content passed
 //! through as raw NBT fields), a style, and `extra` siblings.
 
-use crate::nbt::Tag;
+use crate::buf::Writer;
+use crate::nbt::{self, Tag};
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +147,116 @@ impl Text {
             || self.shadow_color.is_some()
             || self.click.is_some()
             || self.hover.is_some()
+    }
+
+    #[inline]
+    fn is_plain_string(&self) -> bool {
+        matches!(self.content, Content::Text) && !self.has_style() && self.extra.is_empty()
+    }
+
+    #[inline]
+    fn is_raw_empty_key_wrapper(&self) -> bool {
+        matches!(&self.content, Content::Raw(fields) if fields.len() == 1 && fields[0].0.is_empty())
+            && !self.has_style()
+            && self.extra.is_empty()
+    }
+
+    /// Streams network-format NBT directly into `w` without building an intermediate `Tag` tree.
+    pub fn write_network_nbt<W: Writer + ?Sized>(&self, w: &mut W) {
+        if self.is_plain_string() {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, &self.text);
+        } else {
+            w.w_u8(nbt::COMPOUND);
+            self.write_compound_payload(w);
+        }
+    }
+
+    fn write_compound_payload<W: Writer + ?Sized>(&self, w: &mut W) {
+        match &self.content {
+            Content::Text => {
+                w.w_u8(nbt::STRING);
+                nbt::write_mutf8(w, "text");
+                nbt::write_mutf8(w, &self.text);
+            }
+            Content::Translate { key, fallback, with } => {
+                w.w_u8(nbt::STRING);
+                nbt::write_mutf8(w, "translate");
+                nbt::write_mutf8(w, key);
+                if let Some(f) = fallback {
+                    w.w_u8(nbt::STRING);
+                    nbt::write_mutf8(w, "fallback");
+                    nbt::write_mutf8(w, f);
+                }
+                if !with.is_empty() {
+                    w.w_u8(nbt::LIST);
+                    nbt::write_mutf8(w, "with");
+                    write_component_list_payload(w, with);
+                }
+            }
+            Content::Keybind(k) => {
+                w.w_u8(nbt::STRING);
+                nbt::write_mutf8(w, "keybind");
+                nbt::write_mutf8(w, k);
+            }
+            Content::Raw(fields) => {
+                for (k, v) in fields {
+                    w.w_u8(v.id());
+                    nbt::write_mutf8(w, k);
+                    v.write_payload(w);
+                }
+            }
+        }
+        if let Some(col) = &self.color {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, "color");
+            nbt::write_mutf8(w, col);
+        }
+        let flags = [
+            ("bold", self.bold),
+            ("italic", self.italic),
+            ("underlined", self.underlined),
+            ("strikethrough", self.strikethrough),
+            ("obfuscated", self.obfuscated),
+        ];
+        for (k, v) in flags {
+            if let Some(v) = v {
+                w.w_u8(nbt::BYTE);
+                nbt::write_mutf8(w, k);
+                w.w_i8(v as i8);
+            }
+        }
+        if let Some(f) = &self.font {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, "font");
+            nbt::write_mutf8(w, f);
+        }
+        if let Some(i) = &self.insertion {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, "insertion");
+            nbt::write_mutf8(w, i);
+        }
+        if let Some(s) = self.shadow_color {
+            w.w_u8(nbt::INT);
+            nbt::write_mutf8(w, "shadow_color");
+            w.w_i32(s);
+        }
+        if let Some(cl) = &self.click {
+            w.w_u8(cl.id());
+            nbt::write_mutf8(w, "click_event");
+            cl.write_payload(w);
+        }
+        if let Some(h) = &self.hover {
+            w.w_u8(h.id());
+            nbt::write_mutf8(w, "hover_event");
+            h.write_payload(w);
+        }
+        if !self.extra.is_empty() {
+            w.w_u8(nbt::LIST);
+            nbt::write_mutf8(w, "extra");
+            write_component_list_payload(w, &self.extra);
+        }
+        w.w_u8(nbt::END);
     }
 
     pub fn to_nbt(&self) -> Tag {
@@ -325,4 +436,136 @@ pub fn json_str(s: &str) -> String {
 /// non-compound elements as `{"": value}`, like vanilla's NbtOps.
 fn component_list(items: &[Text]) -> Tag {
     Tag::List(items.iter().map(Text::to_nbt).collect())
+}
+
+fn write_component_list_payload<W: Writer + ?Sized>(w: &mut W, items: &[Text]) {
+    let first = items.first().map(|it| if it.is_plain_string() { nbt::STRING } else { nbt::COMPOUND }).unwrap_or(nbt::END);
+    let ty = if items.iter().all(|it| (if it.is_plain_string() { nbt::STRING } else { nbt::COMPOUND }) == first) {
+        first
+    } else {
+        nbt::COMPOUND
+    };
+    w.w_u8(ty);
+    w.w_i32(items.len() as i32);
+    for it in items {
+        if ty == nbt::STRING {
+            nbt::write_mutf8(w, &it.text);
+        } else if it.is_plain_string() {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, "");
+            nbt::write_mutf8(w, &it.text);
+            w.w_u8(nbt::END);
+        } else if it.is_raw_empty_key_wrapper() {
+            w.w_u8(nbt::COMPOUND);
+            nbt::write_mutf8(w, "");
+            it.write_compound_payload(w);
+            w.w_u8(nbt::END);
+        } else {
+            it.write_compound_payload(w);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    fn assert_matches_to_nbt(t: &Text) {
+        let mut expected = BytesMut::new();
+        t.to_nbt().write_network(&mut expected);
+        let mut actual = BytesMut::new();
+        t.write_network_nbt(&mut actual);
+        assert_eq!(&actual[..], &expected[..], "mismatch for {t:?}");
+    }
+
+    #[test]
+    fn write_network_nbt_matches_to_nbt_all_variants() {
+        assert_matches_to_nbt(&Text::plain("hello world"));
+        assert_matches_to_nbt(&Text::plain("Привет 😀\0!"));
+        assert_matches_to_nbt(&Text::empty());
+
+        let mut styled = Text::plain("Styled")
+            .color("gold")
+            .bold()
+            .italic()
+            .underlined()
+            .insertion("/give")
+            .on_click(click_run("/say hi"))
+            .on_hover(hover_text(&Text::plain("tip").color("gray")));
+        styled.strikethrough = Some(false);
+        styled.obfuscated = Some(true);
+        styled.font = Some("minecraft:uniform".into());
+        styled.shadow_color = Some(0x11223344);
+        assert_matches_to_nbt(&styled);
+
+        let mut tr = Text::tr("chat.type.text", vec![Text::plain("Alice"), Text::plain("Hi").color("green")]);
+        if let Content::Translate { ref mut fallback, .. } = tr.content {
+            *fallback = Some("<%s> %s".into());
+        }
+        assert_matches_to_nbt(&tr);
+
+        assert_matches_to_nbt(&Text { content: Content::Keybind("key.jump".into()), ..Default::default() }.color("aqua"));
+
+        // Plain-only extra list, compound-only extra list, mixed extra list, and empty-key wrapper.
+        assert_matches_to_nbt(&Text::plain("root").push(Text::plain("a")).push(Text::plain("b")));
+        assert_matches_to_nbt(&Text::plain("root").push(Text::plain("a").bold()).push(Text::plain("b").italic()));
+        assert_matches_to_nbt(&Text::plain("root").push(Text::plain("a")).push(Text::plain("b").color("red")));
+
+        let raw_single = Text { content: Content::Raw(vec![("".into(), Tag::Int(7))]), ..Default::default() };
+        assert_matches_to_nbt(&raw_single);
+        assert_matches_to_nbt(&Text::plain("wrap").push(raw_single.clone()).push(Text::plain("tail")));
+        assert_matches_to_nbt(&Text {
+            content: Content::Raw(vec![("score".into(), Tag::compound().with("name", Tag::String("Steve".into())))]),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_text_write_network_nbt_50k() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let samples = [
+            Text::plain("Player1 joined the game").color("yellow"),
+            Text::tr(
+                "chat.type.text",
+                vec![
+                    Text::plain("Steve").on_hover(hover_entity("minecraft:player", [1, 2, 3, 4], Some(&Text::plain("Steve")))),
+                    Text::plain("Hello server! ").push(Text::plain("[Item]").color("aqua").bold()),
+                ],
+            ),
+            Text::plain("Plain actionbar status"),
+            Text::plain("Warning: TPS check")
+                .color("red")
+                .bold()
+                .on_click(click_suggest("/tps"))
+                .on_hover(hover_text(&Text::plain("Click to run /tps"))),
+        ];
+
+        let mut buf = BytesMut::with_capacity(512);
+        let t0 = Instant::now();
+        let mut bytes_old = 0usize;
+        for i in 0..50_000usize {
+            buf.clear();
+            black_box(&samples[i & 3]).to_nbt().write_network(&mut buf);
+            bytes_old += buf.len();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut bytes_new = 0usize;
+        for i in 0..50_000usize {
+            buf.clear();
+            black_box(&samples[i & 3]).write_network_nbt(&mut buf);
+            bytes_new += buf.len();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(bytes_old, bytes_new);
+        println!(
+            "bench_text_write_network_nbt_50k: old={old_ms:.3}ms new={new_ms:.3}ms speedup={:.2}x (bytes={bytes_new})",
+            old_ms / new_ms.max(1e-6)
+        );
+    }
 }

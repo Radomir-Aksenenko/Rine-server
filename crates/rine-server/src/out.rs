@@ -2,7 +2,7 @@
 //! payload; callers frame it once (`frame()`) and fan the Frame out.
 
 use bytes::{Bytes, BytesMut};
-use rine_protocol::frame::{encode_frame, packet};
+use rine_protocol::frame::{encode_frame, encode_packet, packet};
 use rine_protocol::ids::play::*;
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
@@ -19,8 +19,13 @@ pub fn frame(p: BytesMut) -> Bytes {
     encode_frame(&p, THRESHOLD.load(Ordering::Relaxed)).0
 }
 
+#[inline]
+pub fn frame_packet(id: i32, f: impl FnOnce(&mut BytesMut)) -> Bytes {
+    encode_packet(id, THRESHOLD.load(Ordering::Relaxed), f).0
+}
+
 pub fn write_text(b: &mut BytesMut, t: &Text) {
-    t.to_nbt().write_network(b);
+    t.write_network_nbt(b);
 }
 
 /// LpVec3 velocity encoding (docs/spec/03 section 1.6).
@@ -229,8 +234,8 @@ pub fn entity_motion(eid: i32, vx: f64, vy: f64, vz: f64) -> BytesMut {
     })
 }
 
-pub fn swing(eid: i32, hand: i32) -> BytesMut {
-    packet(C_SWING_ANIMATION, |b| {
+pub fn frame_swing(eid: i32, hand: i32) -> Bytes {
+    frame_packet(C_SWING_ANIMATION, |b| {
         b.w_varint(eid);
         b.w_varint(hand);
         b.w_varint(1); // WHACK
@@ -292,7 +297,7 @@ impl Meta {
         self.0.w_varint(6);
         self.0.w_bool(t.is_some());
         if let Some(t) = t {
-            t.to_nbt().write_network(&mut self.0);
+            t.write_network_nbt(&mut self.0);
         }
         self
     }
@@ -475,14 +480,15 @@ pub fn set_held_slot(slot: i32) -> BytesMut {
 }
 
 pub fn container_content(window: i32, state_id: i32, items: &[Stack], cursor: &Stack) -> BytesMut {
+    let dmg = damage_component_id();
     packet(C_CONTAINER_SET_CONTENT, |b| {
         b.w_varint(window);
         b.w_varint(state_id);
         b.w_varint(items.len() as i32);
         for s in items {
-            write_stack(b, s);
+            write_stack_with(b, s, dmg);
         }
-        write_stack(b, cursor);
+        write_stack_with(b, cursor, dmg);
     })
 }
 

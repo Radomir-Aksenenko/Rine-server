@@ -233,14 +233,15 @@ pub enum Beh {
 }
 
 struct Table {
-    beh: Vec<Beh>,
+    state_beh: Vec<Beh>,
+    state_top_full: Vec<bool>,
 }
 
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| {
         let b = &rine_data::get().blocks;
-        let beh = b
+        let beh_by_block: Vec<Beh> = b
             .blocks
             .iter()
             .map(|blk| {
@@ -248,7 +249,21 @@ fn table() -> &'static Table {
                 classify(n)
             })
             .collect();
-        Table { beh }
+        let shape_top_full: Vec<bool> = b
+            .shapes
+            .iter()
+            .map(|boxes| {
+                (0..16).all(|i| {
+                    (0..16).all(|j| {
+                        let (x, z) = ((i as f32 + 0.5) / 16.0, (j as f32 + 0.5) / 16.0);
+                        boxes.iter().any(|bx| bx[4] >= 1.0 - 1e-6 && bx[0] <= x && x <= bx[3] && bx[2] <= z && z <= bx[5])
+                    })
+                })
+            })
+            .collect();
+        let state_beh = b.states.iter().map(|s| beh_by_block[s.block as usize]).collect();
+        let state_top_full = b.states.iter().map(|s| shape_top_full[s.shape as usize]).collect();
+        Table { state_beh, state_top_full }
     })
 }
 
@@ -314,8 +329,7 @@ fn classify(n: &str) -> Beh {
 /// Behaviour of the block of a state.
 #[inline]
 pub fn beh(st: u16) -> Beh {
-    let blk = rine_data::get().blocks.states[st as usize].block as usize;
-    table().beh[blk]
+    table().state_beh[st as usize]
 }
 
 /// Block id by name, for families' init-time tables ("wheat").
@@ -343,33 +357,17 @@ pub fn block_tag(tag: &str) -> Vec<bool> {
 }
 
 /// Item id by name ("wheat_seeds"); 0 if unknown.
+#[inline]
 pub fn item_id(name: &str) -> u32 {
-    let n = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
-    rine_data::get().registries.id("minecraft:item", &n).unwrap_or(0)
+    rine_data::get().registries.reg("minecraft:item").id_with_default_ns(name).unwrap_or(0)
 }
 
 /// `Block.isFaceFull(state.getCollisionShape(..), Direction.UP)`: the top
 /// face of the collision shape covers the whole block. Precomputed per
-/// collision shape; exact for boxes on the 1/16 grid.
+/// state; exact for boxes on the 1/16 grid.
 #[inline]
 pub fn collision_top_full(st: u16) -> bool {
-    static T: OnceLock<Vec<bool>> = OnceLock::new();
-    let t = T.get_or_init(|| {
-        rine_data::get()
-            .blocks
-            .shapes
-            .iter()
-            .map(|boxes| {
-                (0..16).all(|i| {
-                    (0..16).all(|j| {
-                        let (x, z) = ((i as f32 + 0.5) / 16.0, (j as f32 + 0.5) / 16.0);
-                        boxes.iter().any(|b| b[4] >= 1.0 - 1e-6 && b[0] <= x && x <= b[3] && b[2] <= z && z <= b[5])
-                    })
-                })
-            })
-            .collect()
-    });
-    t[rine_data::get().blocks.state(st).shape as usize]
+    table().state_top_full[st as usize]
 }
 
 #[inline]

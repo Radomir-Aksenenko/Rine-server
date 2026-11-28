@@ -153,13 +153,28 @@ struct Ph {
     min_state: u32,
     stride: u32,
     n: u32,
-    /// Integer value of each index (numbers parsed; true=1, false=0; enums: index).
+    stride_recip: u64,
+    n_recip: u64,
+    int_table_complete: bool,
+    int_idx: [u8; MAXV],
+    /// Integer value of each index (numbers as written, true=1, false=0, enums by index).
     ints: [i16; MAXV],
     /// Interned value id of each index.
     vids: [u8; MAXV],
 }
 
+#[inline]
+fn recip(d: u32) -> u64 {
+    ((1u64 << 32) + d as u64 - 1) / d as u64
+}
+
+#[inline]
+fn fast_div(x: u32, r: u64) -> u32 {
+    ((x as u64 * r) >> 32) as u32
+}
+
 struct Tables {
+    state_block: Vec<u16>,
     handles: Vec<[u16; NPR]>,
     ph: Vec<Ph>,
     values: Vec<String>,
@@ -173,8 +188,9 @@ fn tables() -> &'static Tables {
 fn build() -> Tables {
     debug_assert_eq!(NAMES.len(), NPR);
     let b = &rine_data::get().blocks;
+    let state_block = b.states.iter().map(|s| s.block).collect();
     let mut values: Vec<String> = Vec::new();
-    let mut intern = |v: &str, values: &mut Vec<String>| -> u8 {
+    let intern = |v: &str, values: &mut Vec<String>| -> u8 {
         match values.iter().position(|x| x == v) {
             Some(i) => i as u8,
             None => {
@@ -193,26 +209,47 @@ fn build() -> Tables {
             assert!(p.values.len() <= MAXV);
             let mut ints = [0i16; MAXV];
             let mut vids = [0u8; MAXV];
+            let mut int_idx = [255u8; MAXV];
+            let mut int_table_complete = true;
             for (i, v) in p.values.iter().enumerate() {
-                ints[i] = match v.as_str() {
+                let iv = match v.as_str() {
                     "true" => 1,
                     "false" => 0,
                     s => s.parse::<i16>().unwrap_or(i as i16),
                 };
+                ints[i] = iv;
+                if iv >= 0 && (iv as usize) < MAXV {
+                    if int_idx[iv as usize] == 255 {
+                        int_idx[iv as usize] = i as u8;
+                    }
+                } else {
+                    int_table_complete = false;
+                }
                 vids[i] = intern(v, &mut values);
             }
+            let n = p.values.len() as u32;
             h[pi] = ph.len() as u16;
-            ph.push(Ph { min_state: blk.min_state, stride: p.stride, n: p.values.len() as u32, ints, vids });
+            ph.push(Ph {
+                min_state: blk.min_state,
+                stride: p.stride,
+                n,
+                stride_recip: recip(p.stride),
+                n_recip: recip(n),
+                int_table_complete,
+                int_idx,
+                ints,
+                vids,
+            });
         }
         handles.push(h);
     }
-    Tables { handles, ph, values }
+    Tables { state_block, handles, ph, values }
 }
 
 #[inline]
 fn handle(st: u16, p: Pr) -> Option<&'static Ph> {
     let t = tables();
-    let b = rine_data::get().blocks.states[st as usize].block as usize;
+    let b = t.state_block[st as usize] as usize;
     let h = t.handles[b][p as usize];
     if h == u16::MAX {
         None
@@ -223,7 +260,8 @@ fn handle(st: u16, p: Pr) -> Option<&'static Ph> {
 
 #[inline]
 fn index_of(ph: &Ph, st: u16) -> u32 {
-    ((st as u32 - ph.min_state) / ph.stride) % ph.n
+    let q = fast_div(st as u32 - ph.min_state, ph.stride_recip);
+    q - fast_div(q, ph.n_recip) * ph.n
 }
 
 #[inline]
@@ -256,10 +294,16 @@ pub fn geti(st: u16, p: Pr) -> i32 {
 #[inline]
 pub fn seti(st: u16, p: Pr, v: i32) -> u16 {
     let Some(ph) = handle(st, p) else { return st };
-    match ph.ints[..ph.n as usize].iter().position(|&x| x as i32 == v) {
-        Some(i) => with_index(ph, st, i as u32),
-        None => st,
-    }
+    let idx = if ph.int_table_complete {
+        if (v as u32) < MAXV as u32 {
+            ph.int_idx[v as usize]
+        } else {
+            255
+        }
+    } else {
+        ph.ints[..ph.n as usize].iter().position(|&x| x as i32 == v).map(|i| i as u8).unwrap_or(255)
+    };
+    if idx == 255 { st } else { with_index(ph, st, idx as u32) }
 }
 
 #[inline]
@@ -327,5 +371,68 @@ mod tests {
         assert_eq!(getv(s, Pr::Shape), vid("outer_left"));
         assert!(!has(wheat, Pr::Shape));
         assert_eq!(seti(wheat, Pr::Age, 99), wheat);
+    }
+
+    #[test]
+    fn props_fast_div_and_setters_match_exact_all_states() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let t = tables();
+        for st_u32 in 0..b.states.len() {
+            let st = st_u32 as u16;
+            let blk = t.state_block[st_u32] as usize;
+            let row = t.handles[blk];
+            for &h in &row {
+                if h == u16::MAX {
+                    continue;
+                }
+                let ph = &t.ph[h as usize];
+                let exact_idx = ((st as u32 - ph.min_state) / ph.stride) % ph.n;
+                assert_eq!(index_of(ph, st), exact_idx, "st={st}");
+                assert_eq!(with_index(ph, st, exact_idx), st);
+            }
+            for p_idx in 0..NPR {
+                // SAFETY: NPR == 66 matches the Pr #[repr(u8)] enum range 0..66.
+                let pr: Pr = unsafe { std::mem::transmute(p_idx as u8) };
+                if let Some(ph) = handle(st, pr) {
+                    for &v in &ph.ints[..ph.n as usize] {
+                        let expected_idx = ph.ints[..ph.n as usize].iter().position(|&x| x == v).unwrap() as u32;
+                        let expected = with_index(ph, st, expected_idx);
+                        assert_eq!(seti(st, pr, v as i32), expected, "st={st} pr={pr:?} v={v}");
+                    }
+                    assert_eq!(seti(st, pr, -1), st);
+                    assert_eq!(seti(st, pr, 99), st);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_props_10m() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let samples = [
+            b.default_state("wheat"),
+            b.default_state("oak_leaves"),
+            b.default_state("oak_stairs"),
+            b.default_state("fire"),
+            b.default_state("farmland"),
+        ];
+        let shape_vid = vid("outer_left");
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..10_000_000u32 {
+            let st = black_box(samples[(i & 3) as usize]);
+            let a = seti(st, Pr::Age, (i & 7) as i32);
+            let s = setv(samples[2], Pr::Shape, shape_vid);
+            let l = setb(a, Pr::Waterlogged, (i & 1) != 0);
+            acc += geti(l, Pr::Age) as u64 + getv(s, Pr::Shape) as u64 + getb(samples[1], Pr::Persistent) as u64;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("bench_props_10m: {ms:.3}ms (acc={acc})");
     }
 }

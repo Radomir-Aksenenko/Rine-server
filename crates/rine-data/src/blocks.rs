@@ -66,6 +66,7 @@ pub struct Blocks {
     pub blocks: Vec<BlockInfo>,
     pub states: Vec<StateInfo>,
     pub by_name: AHashMap<String, u32>,
+    by_short: AHashMap<String, u32>,
     /// Distinct collision shapes, each a list of AABBs in block-local coords.
     pub shapes: Vec<Vec<[f32; 6]>>,
 }
@@ -75,6 +76,7 @@ impl Blocks {
         let raw: Vec<RawBlock> = serde_json::from_str(include_str!("../assets/blocks.json")).unwrap();
         let mut blocks = Vec::with_capacity(raw.len());
         let mut by_name = AHashMap::with_capacity(raw.len());
+        let mut by_short = AHashMap::with_capacity(raw.len());
         let mut total = 0;
         for (i, b) in raw.into_iter().enumerate() {
             let mut props: Vec<Property> =
@@ -86,6 +88,9 @@ impl Blocks {
             }
             total = total.max(b.min + acc);
             by_name.insert(b.n.clone(), i as u32);
+            if let Some(short) = b.n.strip_prefix("minecraft:") {
+                by_short.insert(short.to_string(), i as u32);
+            }
             blocks.push(BlockInfo { id: i as u32, name: b.n, props, min_state: b.min, state_count: acc, default_state: b.d });
         }
         let mut states = vec![StateInfo::default(); total as usize];
@@ -94,7 +99,7 @@ impl Blocks {
                 states[s as usize].block = b.id as u16;
             }
         }
-        let mut me = Self { blocks, states, by_name, shapes: vec![Vec::new(), vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]] };
+        let mut me = Self { blocks, states, by_name, by_short, shapes: vec![Vec::new(), vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]] };
         me.load_ext(regs);
         me
     }
@@ -178,9 +183,10 @@ impl Blocks {
     pub fn block_of(&self, state: u16) -> &BlockInfo {
         &self.blocks[self.states[state as usize].block as usize]
     }
+    #[inline]
     pub fn block(&self, name: &str) -> Option<&BlockInfo> {
-        let n = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
-        self.by_name.get(&n).map(|i| &self.blocks[*i as usize])
+        let id = if name.contains(':') { self.by_name.get(name) } else { self.by_short.get(name) };
+        id.map(|&i| &self.blocks[i as usize])
     }
     /// Default state of a block by name ("stone" or "minecraft:stone").
     pub fn default_state(&self, name: &str) -> u16 {
@@ -226,5 +232,82 @@ impl Blocks {
     #[inline]
     pub fn has(&self, state: u16, f: u16) -> bool {
         self.states[state as usize].flags & f != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn block_lookup_matches_full_and_short_names() {
+        let d = crate::init();
+        for blk in &d.blocks.blocks {
+            assert_eq!(d.blocks.block(&blk.name).map(|b| b.id), Some(blk.id));
+            if let Some(short) = blk.name.strip_prefix("minecraft:") {
+                assert_eq!(d.blocks.block(short).map(|b| b.id), Some(blk.id));
+            }
+        }
+        assert!(d.blocks.block("nope").is_none());
+        assert!(d.blocks.block("custom:stone").is_none());
+        assert!(d.blocks.block("minecraft:nope").is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_data_lookups_1m() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let d = crate::init();
+        let block_names = ["stone", "minecraft:oak_planks", "oak_leaves", "redstone_wire", "wheat", "minecraft:air"];
+        let item_names = ["diamond", "minecraft:apple", "iron_pickaxe", "dried_kelp", "wheat_seeds", "minecraft:stick"];
+        let tag_queries = [
+            ("minecraft:block", "leaves", "oak_leaves"),
+            ("minecraft:block", "minecraft:logs", "minecraft:oak_log"),
+            ("minecraft:block", "planks", "stone"),
+            ("minecraft:block", "infiniburn_overworld", "netherrack"),
+        ];
+
+        // Naive baseline replicating the old format! + linear scan paths.
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..1_000_000usize {
+            let bn = block_names[i % block_names.len()];
+            let full_b = if bn.contains(':') { bn.to_string() } else { format!("minecraft:{bn}") };
+            acc += d.blocks.by_name.get(&full_b).map(|x| *x as u64).unwrap_or(0);
+
+            let iname = item_names[i % item_names.len()];
+            let full_i = if iname.contains(':') { iname.to_string() } else { format!("minecraft:{iname}") };
+            acc += d.items.items.iter().find(|it| it.name == full_i).map(|it| it.id as u64).unwrap_or(0);
+
+            let (reg, tag, entry) = tag_queries[i % tag_queries.len()];
+            let full_e = if entry.contains(':') { entry.to_string() } else { format!("minecraft:{entry}") };
+            let hit = d
+                .registries
+                .tags
+                .get(reg)
+                .and_then(|t| t.get(tag).or_else(|| t.get(&format!("minecraft:{tag}"))).or_else(|| tag.strip_prefix("minecraft:").and_then(|x| t.get(x))))
+                .is_some_and(|v| v.iter().any(|e| *e == full_e || e == entry));
+            acc += hit as u64;
+        }
+        let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut acc2 = 0u64;
+        for i in 0..1_000_000usize {
+            let bn = black_box(block_names[i % block_names.len()]);
+            acc2 += d.blocks.block(bn).map(|b| b.id as u64).unwrap_or(0);
+
+            let iname = black_box(item_names[i % item_names.len()]);
+            acc2 += d.items.by_name(iname).map(|it| it.id as u64).unwrap_or(0);
+
+            let (reg, tag, entry) = black_box(tag_queries[i % tag_queries.len()]);
+            acc2 += d.registries.tag_contains(reg, tag, entry) as u64;
+        }
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(acc, acc2);
+        println!(
+            "bench_data_lookups_1m: baseline={baseline_ms:.3}ms fast={fast_ms:.3}ms speedup={:.2}x (acc={acc2})",
+            baseline_ms / fast_ms.max(1e-6)
+        );
     }
 }

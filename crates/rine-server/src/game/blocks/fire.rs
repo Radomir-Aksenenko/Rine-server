@@ -245,22 +245,23 @@ struct BiomeInfo {
 /// Biome ids outside the table (should not happen): rain, plains-like warmth.
 const NO_BIOME: BiomeInfo = BiomeInfo { precip: true, temp: 0.5, incr_burnout: false };
 
+const F_IGNITED_BY_LAVA: u8 = 1;
+const F_LAVA_SPREAD: u8 = 2;
+const F_INFINIBURN: u8 = 4;
+const F_SOUL_BASE: u8 = 8;
+const F_FIRE: u8 = 16;
+const F_TNT: u8 = 32;
+
 struct T {
-    /// `FireBlock.igniteOdds` by block id (0: not flammable).
-    ignite: Vec<u8>,
-    /// `FireBlock.burnOdds` by block id.
-    burn: Vec<u8>,
-    ignited_by_lava: Vec<bool>,
-    /// `BlockTags.BLOCKS_LAVA_FIRE_SPREAD`.
-    lava_spread: Vec<bool>,
-    /// `BlockTags.INFINIBURN_OVERWORLD`.
-    infiniburn: Vec<bool>,
-    /// `BlockTags.SOUL_FIRE_BASE_BLOCKS`.
-    soul_base: Vec<bool>,
+    /// `FireBlock.igniteOdds` by state id (0 for waterlogged or non-flammable).
+    ignite_state: Vec<u8>,
+    /// `FireBlock.burnOdds` by state id (0 for waterlogged or non-flammable).
+    burn_state: Vec<u8>,
+    /// Per-state fire/lava/tag bitmask (`F_*`).
+    flags_state: Vec<u8>,
     /// By synced biome registry id.
     biomes: Vec<BiomeInfo>,
     fire: u16,
-    tnt: u16,
     fire_default: u16,
     soul_default: u16,
     air: u16,
@@ -272,7 +273,8 @@ fn t() -> &'static T {
 }
 
 fn build() -> T {
-    let n = rine_data::get().blocks.blocks.len();
+    let blocks = &rine_data::get().blocks;
+    let n = blocks.blocks.len();
     let id = |name: &str| -> Option<usize> {
         let i = block_id(name) as usize;
         (i < n).then_some(i)
@@ -321,16 +323,38 @@ fn build() -> T {
             biomes[i] = BiomeInfo { precip, temp, incr_burnout: incr };
         }
     }
+    let lava_spread = block_tag("blocks_lava_fire_spread");
+    let infiniburn = block_tag("infiniburn_overworld");
+    let soul_base = block_tag("soul_fire_base_blocks");
+    let fire = block_id("fire");
+    let tnt = block_id("tnt");
+
+    let ns = blocks.states.len();
+    let mut ignite_state = Vec::with_capacity(ns);
+    let mut burn_state = Vec::with_capacity(ns);
+    let mut flags_state = Vec::with_capacity(ns);
+    for (st_u, sinfo) in blocks.states.iter().enumerate() {
+        let st = st_u as u16;
+        let blk = sinfo.block as usize;
+        let wl = getb(st, Pr::Waterlogged);
+        ignite_state.push(if wl { 0 } else { ignite[blk] });
+        burn_state.push(if wl { 0 } else { burn[blk] });
+        let mut f = 0u8;
+        if ignited_by_lava[blk] { f |= F_IGNITED_BY_LAVA; }
+        if lava_spread[blk] { f |= F_LAVA_SPREAD; }
+        if infiniburn[blk] { f |= F_INFINIBURN; }
+        if soul_base[blk] { f |= F_SOUL_BASE; }
+        if blk == fire as usize { f |= F_FIRE; }
+        if blk == tnt as usize { f |= F_TNT; }
+        flags_state.push(f);
+    }
+
     T {
-        ignite,
-        burn,
-        ignited_by_lava,
-        lava_spread: block_tag("blocks_lava_fire_spread"),
-        infiniburn: block_tag("infiniburn_overworld"),
-        soul_base: block_tag("soul_fire_base_blocks"),
+        ignite_state,
+        burn_state,
+        flags_state,
         biomes,
-        fire: block_id("fire"),
-        tnt: block_id("tnt"),
+        fire,
         fire_default: default_state("fire"),
         soul_default: default_state("soul_fire"),
         air: default_state("air"),
@@ -360,20 +384,12 @@ fn below(p: BlockPos) -> BlockPos {
 /// `FireBlock.igniteOdds` of a state (waterlogged blocks never catch).
 #[inline]
 fn ignite_of(st: u16) -> u8 {
-    if getb(st, Pr::Waterlogged) {
-        0
-    } else {
-        t().ignite[block_of(st) as usize]
-    }
+    t().ignite_state[st as usize]
 }
 
 #[inline]
 fn burn_of(st: u16) -> u8 {
-    if getb(st, Pr::Waterlogged) {
-        0
-    } else {
-        t().burn[block_of(st) as usize]
-    }
+    t().burn_state[st as usize]
 }
 
 /// `FireBlock.canBurn`.
@@ -387,19 +403,11 @@ fn valid_fire_location<L: Lvl>(l: &L, p: BlockPos) -> bool {
     ALL6.iter().any(|&d| can_burn(l.get(rel(p, d))))
 }
 
-/// `FireBlock.getIgniteOdds(level, pos)`: the best neighbour odds of an empty spot.
-fn ignite_odds_at<L: Lvl>(l: &L, p: BlockPos) -> u8 {
-    if !is_air(l.get(p)) {
-        return 0;
-    }
-    ALL6.iter().map(|&d| ignite_of(l.get(rel(p, d)))).max().unwrap_or(0)
-}
-
 /// `canSurvive` of fire (`FireBlock`) or soul fire (`SoulFireBlock`).
 fn can_survive<L: Lvl>(l: &L, st: u16, p: BlockPos) -> bool {
     let b = l.get(below(p));
     if beh(st) == Beh::SoulFire {
-        return t().soul_base[block_of(b) as usize];
+        return t().flags_state[b as usize] & F_SOUL_BASE != 0;
     }
     data::sturdy(b, UP) || valid_fire_location(l, p)
 }
@@ -407,17 +415,17 @@ fn can_survive<L: Lvl>(l: &L, st: u16, p: BlockPos) -> bool {
 /// `BaseFireBlock.getState`: soul fire on soul base blocks, else fire.
 pub fn fire_state_at<L: Lvl>(l: &L, p: BlockPos) -> u16 {
     let t = t();
-    if t.soul_base[block_of(l.get(below(p))) as usize] {
+    let b = l.get(below(p));
+    if t.flags_state[b as usize] & F_SOUL_BASE != 0 {
         return t.soul_default;
     }
     // `FireBlock.getStateForPlacement`
-    let b = l.get(below(p));
-    if can_burn(b) || data::sturdy(b, UP) {
+    if t.ignite_state[b as usize] > 0 || data::sturdy(b, UP) {
         return t.fire_default;
     }
     let mut st = t.fire_default;
     for (d, pr) in SIDES {
-        st = setb(st, pr, can_burn(l.get(rel(p, d))));
+        st = setb(st, pr, t.ignite_state[l.get(rel(p, d)) as usize] > 0);
     }
     st
 }
@@ -425,7 +433,7 @@ pub fn fire_state_at<L: Lvl>(l: &L, p: BlockPos) -> u16 {
 /// `FireBlock.getStateWithAge`.
 fn state_with_age<L: Lvl>(l: &L, p: BlockPos, age: i32) -> u16 {
     let st = fire_state_at(l, p);
-    if block_of(st) == t().fire {
+    if t().flags_state[st as usize] & F_FIRE != 0 {
         seti(st, Pr::Age, age)
     } else {
         st
@@ -553,7 +561,7 @@ pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, p: BlockPos, old: u16) 
     }
     if beh(st) == Beh::Fire {
         let delay = fire_tick_delay(rs);
-        engine::schedule(rs, l, p, block_of(st), delay, engine::prio::NORMAL);
+        engine::schedule(rs, l, p, t().fire, delay, engine::prio::NORMAL);
     }
 }
 
@@ -563,7 +571,7 @@ pub fn tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, p: BlockPos) {
         return;
     }
     let delay = fire_tick_delay(rs);
-    engine::schedule(rs, l, p, block_of(st), delay, engine::prio::NORMAL);
+    engine::schedule(rs, l, p, t().fire, delay, engine::prio::NORMAL);
     if !can_spread(l, p) {
         return;
     }
@@ -571,7 +579,8 @@ pub fn tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, p: BlockPos) {
         extinguish(rs, l, p);
     }
     let below_p = below(p);
-    let infini = t().infiniburn[block_of(l.get(below_p)) as usize];
+    let below_st = l.get(below_p);
+    let infini = t().flags_state[below_st as usize] & F_INFINIBURN != 0;
     let age = geti(st, Pr::Age);
     if !infini && l.raining() && is_near_rain(l, p) && rs.rng.next_float() < 0.2 + age as f32 * 0.03 {
         extinguish(rs, l, p);
@@ -583,17 +592,69 @@ pub fn tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, p: BlockPos) {
     }
     if !infini {
         if !valid_fire_location(l, p) {
-            if !data::sturdy(l.get(below_p), UP) || age > 3 {
+            if !data::sturdy(below_st, UP) || age > 3 {
                 extinguish(rs, l, p);
             }
             return;
         }
-        if age == 15 && rs.rng.next_int(4) == 0 && !can_burn(l.get(below_p)) {
+        if age == 15 && rs.rng.next_int(4) == 0 && !can_burn(below_st) {
             extinguish(rs, l, p);
             return;
         }
     }
     spread(rs, l, p, age);
+}
+
+struct SpreadCache {
+    cells: [u16; 200],
+}
+
+impl SpreadCache {
+    #[inline]
+    fn new() -> Self {
+        Self { cells: [u16::MAX; 200] }
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.cells.fill(u16::MAX);
+    }
+    #[inline]
+    fn get<L: Lvl>(&mut self, l: &L, origin: BlockPos, dx: i32, dy: i32, dz: i32) -> u16 {
+        let idx = ((dy + 2) * 25 + (dz + 2) * 5 + (dx + 2)) as usize;
+        let cached = self.cells[idx];
+        if cached != u16::MAX {
+            return cached;
+        }
+        let st = l.get(origin.offset(dx, dy, dz));
+        self.cells[idx] = st;
+        st
+    }
+}
+
+#[inline]
+fn ignite_odds_cached<L: Lvl>(
+    cache: &mut SpreadCache,
+    l: &L,
+    t: &T,
+    blocks: &rine_data::blocks::Blocks,
+    origin: BlockPos,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+) -> u8 {
+    let center = cache.get(l, origin, dx, dy, dz);
+    if !blocks.is_air(center) {
+        return 0;
+    }
+    let mut best = 0u8;
+    for (ox, oy, oz) in [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)] {
+        let nst = cache.get(l, origin, dx + ox, dy + oy, dz + oz);
+        let ig = t.ignite_state[nst as usize];
+        if ig > best {
+            best = ig;
+        }
+    }
+    best
 }
 
 /// The burnout checks and the spread of `FireBlock.tick`.
@@ -608,6 +669,10 @@ fn spread<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos, age: i32) {
     check_burn_out(rs, l, p.offset(0, 0, 1), 300 + extra, age);
 
     let diff = difficulty(l);
+    let t = t();
+    let blocks = &rine_data::get().blocks;
+    let raining = l.raining();
+    let mut cache = SpreadCache::new();
     for xx in -1..=1 {
         for zz in -1..=1 {
             for yy in -1..=4 {
@@ -618,8 +683,7 @@ fn spread<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos, age: i32) {
                 if yy > 1 {
                     rate += (yy - 1) * 100;
                 }
-                let tp = p.offset(xx, yy, zz);
-                let ig = ignite_odds_at(l, tp) as i32;
+                let ig = ignite_odds_cached(&mut cache, l, t, blocks, p, xx, yy, zz) as i32;
                 if ig <= 0 {
                     continue;
                 }
@@ -627,10 +691,14 @@ fn spread<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos, age: i32) {
                 if incr {
                     odds /= 2;
                 }
-                if odds > 0 && rs.rng.next_int(rate) <= odds && (!l.raining() || !is_near_rain(l, tp)) {
-                    let spread_age = (age + rs.rng.next_int(5) / 4).min(15);
-                    let st = state_with_age(l, tp, spread_age);
-                    engine::set_block(rs, l, tp, st, fl::ALL, UPDATE_LIMIT);
+                if odds > 0 && rs.rng.next_int(rate) <= odds {
+                    let tp = p.offset(xx, yy, zz);
+                    if !raining || !is_near_rain(l, tp) {
+                        let spread_age = (age + rs.rng.next_int(5) / 4).min(15);
+                        let st = state_with_age(l, tp, spread_age);
+                        engine::set_block(rs, l, tp, st, fl::ALL, UPDATE_LIMIT);
+                        cache.clear();
+                    }
                 }
             }
         }
@@ -641,9 +709,10 @@ fn spread<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos, age: i32) {
 /// removed in every case where it burns.
 fn check_burn_out<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos, chance: i32, age: i32) {
     let old = l.get(p);
-    let odds = burn_of(old) as i32;
+    let t = t();
+    let odds = t.burn_state[old as usize] as i32;
     if rs.rng.next_int(chance) < odds {
-        let tnt = block_of(old) == t().tnt;
+        let tnt = t.flags_state[old as usize] & F_TNT != 0;
         if rs.rng.next_int(age + 10) < 5 && !raining_at(l, p) {
             let new_age = (age + rs.rng.next_int(5) / 4).min(15);
             let st = state_with_age(l, p, new_age);
@@ -663,6 +732,7 @@ pub fn lava_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos, rng: &mut R
     if !can_spread(l, p) {
         return;
     }
+    let t = t();
     let passes = rng.next_int(3);
     if passes > 0 {
         let mut tp = p;
@@ -680,7 +750,7 @@ pub fn lava_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos, rng: &mut R
                     engine::set_block(rs, l, tp, f, fl::ALL, UPDATE_LIMIT);
                     return;
                 }
-            } else if t().lava_spread[block_of(s) as usize] {
+            } else if t.flags_state[s as usize] & F_LAVA_SPREAD != 0 {
                 return;
             }
         }
@@ -708,7 +778,7 @@ fn has_flammable_neighbours<L: Lvl>(l: &L, p: BlockPos) -> bool {
 
 /// `LavaFluid.isFlammable`: loaded and `ignitedByLava`.
 fn is_flammable<L: Lvl>(l: &L, p: BlockPos) -> bool {
-    l.loaded(p) && t().ignited_by_lava[block_of(l.get(p)) as usize]
+    l.loaded(p) && t().flags_state[l.get(p) as usize] & F_IGNITED_BY_LAVA != 0
 }
 
 // ------------------------------------------------------------------ tests
@@ -840,10 +910,24 @@ mod tests {
                 assert_ne!(block_id(&format!("{c}_{sfx}")), u16::MAX, "{c} {sfx}");
             }
         }
-        assert_eq!(t().ignite[block_of(s("oak_planks")) as usize], 5);
-        assert_eq!(t().burn[block_of(s("oak_planks")) as usize], 20);
-        assert_eq!(t().ignite[block_of(s("netherrack")) as usize], 0);
-        assert_eq!(t().burn[block_of(s("tnt")) as usize], 100);
+        assert_eq!(t().ignite_state[s("oak_planks") as usize], 5);
+        assert_eq!(t().burn_state[s("oak_planks") as usize], 20);
+        assert_eq!(t().ignite_state[s("netherrack") as usize], 0);
+        assert_eq!(t().burn_state[s("tnt") as usize], 100);
+    }
+
+    #[test]
+    fn fire_state_luts_match_waterlogged_and_tags() {
+        rine_data::init();
+        let stairs = s("oak_stairs");
+        assert_eq!(ignite_of(stairs), 5);
+        assert_eq!(burn_of(stairs), 20);
+        let stairs_wl = setb(stairs, Pr::Waterlogged, true);
+        assert_eq!(ignite_of(stairs_wl), 0);
+        assert_eq!(burn_of(stairs_wl), 0);
+        assert_ne!(t().flags_state[s("netherrack") as usize] & F_INFINIBURN, 0);
+        assert_ne!(t().flags_state[s("soul_sand") as usize] & F_SOUL_BASE, 0);
+        assert_ne!(t().flags_state[s("tnt") as usize] & F_TNT, 0);
     }
 
     #[test]
@@ -1027,5 +1111,36 @@ mod tests {
         assert!(can_be_lit(&w, p, UP));
         w.w.put(p, s("stone"));
         assert!(!can_be_lit(&w, p, UP), "not air");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fire_ticks_10k() {
+        use std::time::Instant;
+
+        rine_data::init();
+        let mut w = Rec::new();
+        let mut rs = Rs::default();
+        let planks = s("oak_planks");
+        let netherrack = s("netherrack");
+        let fire = s("fire");
+        for i in 0..20i32 {
+            let bx = i * 8;
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    w.w.put(BlockPos::new(bx + dx, 63, dz), netherrack);
+                }
+            }
+            w.w.put(BlockPos::new(bx + 1, 64, 0), planks);
+            w.w.put(BlockPos::new(bx - 1, 64, 0), planks);
+            w.w.put(BlockPos::new(bx, 65, 1), planks);
+            engine::set_block(&mut rs, &mut w, BlockPos::new(bx, 64, 0), fire, fl::ALL, UPDATE_LIMIT);
+        }
+        let t0 = Instant::now();
+        for _ in 0..500 {
+            step(&mut rs, &mut w);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("bench_fire_ticks_10k: 500x20={ms:.3}ms (time={})", w.w.time);
     }
 }

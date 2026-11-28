@@ -163,15 +163,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         S_PUNCH => {
             let Some(p) = g.player(slot) else { return Ok(()) };
             let eid = p.eid;
-            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
-            let f = rine_protocol::frame::encode_packet(C_SWING_ANIMATION, th, |b| {
-                use rine_protocol::Writer;
-                b.w_varint(eid);
-                b.w_varint(0);
-                b.w_varint(1);
-                b.w_varint(6);
-            })
-            .0;
+            let f = out::frame_swing(eid, 0);
             super::track::send_to_trackers(g, eid, &f);
         }
         S_ATTACK => {
@@ -257,15 +249,11 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_PING_REQUEST => {
             let t = r.i64()?;
-            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
             let Some(p) = g.player(slot) else { return Ok(()) };
-            p.send_frame(
-                rine_protocol::frame::encode_packet(63, th, |b| {
-                    use rine_protocol::Writer;
-                    b.w_i64(t);
-                })
-                .0,
-            );
+            p.send_frame(out::frame_packet(63, |b| {
+                use rine_protocol::Writer;
+                b.w_i64(t);
+            }));
         }
         _ => {} // chat_ack, session update, tick end, loaded, custom payload...
     }
