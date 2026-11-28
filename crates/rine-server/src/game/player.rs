@@ -117,6 +117,7 @@ pub struct Player {
 
     pub view: i32,
     pub center: ChunkPos,
+    pub stream_prev: Option<(ChunkPos, i32)>,
     pub loaded: AHashSet<ChunkPos>,
     pub queue: VecDeque<ChunkPos>,
     pub unacked: u32,
@@ -198,6 +199,7 @@ impl Player {
             last_ka_reply: Instant::now(),
             view,
             center: ChunkPos::new((spawn[0].floor() as i32) >> 4, (spawn[2].floor() as i32) >> 4),
+            stream_prev: None,
             loaded: AHashSet::new(),
             queue: VecDeque::new(),
             unacked: 0,

@@ -94,6 +94,8 @@ pub struct Game {
     pub console_rx: Option<crossbeam_channel::Receiver<String>>,
     /// Block behaviour state (random ticks).
     pub blocks: blocks::State,
+    pub world_seed: i64,
+    center_cache: Option<(ChunkPos, i32, Bytes)>,
     stream_batch: Vec<ChunkPos>,
     stream_skipped: Vec<ChunkPos>,
 }
@@ -106,8 +108,11 @@ impl Game {
         running: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         let cfg = &shared.config;
-        let world = World::new(cfg.seed, &cfg.world_dir, cfg.vanilla_vegetation);
-        let (sx, sy, sz) = world.find_spawn();
+        let level_meta = rine_world::level::LevelMeta::load(&cfg.world_dir);
+        let world_seed = level_meta.as_ref().and_then(|m| m.seed).unwrap_or(cfg.seed);
+        let world = World::new(world_seed, &cfg.world_dir, cfg.vanilla_vegetation);
+        let (sx, sy, sz) = level_meta.as_ref().and_then(|m| m.spawn).unwrap_or_else(|| world.find_spawn());
+        let day_time = level_meta.as_ref().and_then(|m| m.day_time).unwrap_or(1000);
         let regs = &rine_data::get().registries;
         let dim_type_id = regs.synced("minecraft:dimension_type").id("minecraft:overworld").unwrap_or(0);
         let clock_ids = regs.synced("minecraft:world_clock").id("minecraft:overworld").into_iter().collect();
@@ -134,7 +139,7 @@ impl Game {
             by_eid: AHashMap::new(),
             next_eid: 1,
             tick: 0,
-            day_time: 1000,
+            day_time,
             sleep: Default::default(),
             spawn: [sx as f64 + 0.5, sy as f64, sz as f64 + 0.5],
             new_rx,
@@ -159,6 +164,8 @@ impl Game {
             default_gamemode,
             console_rx: None,
             blocks: Default::default(),
+            world_seed,
+            center_cache: None,
             stream_batch: Vec::new(),
             stream_skipped: Vec::new(),
         }
@@ -270,9 +277,17 @@ impl Game {
             blockinv::chunk_loaded(self, cp);
         }
 
-        // 2. joins
+        // 2. joins (batch simultaneous arrivals so tab-list/shared frames encode once)
+        let mut joining = Vec::new();
         while let Ok(np) = self.new_rx.try_recv() {
-            self.join(np);
+            joining.push(np);
+        }
+        if joining.len() == 1 {
+            if let Some(np) = joining.pop() {
+                self.join(np);
+            }
+        } else if joining.len() >= 2 {
+            self.join_batch(joining);
         }
 
         // 3. inbound packets
@@ -511,7 +526,7 @@ impl Game {
         let max_players = self.shared.config.max_players as i32;
         let view_dist = self.shared.config.view_distance as i32;
         let sim_dist = self.shared.config.simulation_distance as i32;
-        let seed = self.shared.config.seed;
+        let seed = self.world_seed;
         let online_mode = self.shared.config.online_mode;
         let gm = self.default_gamemode;
         // Disk read already ran on a blocking worker in `net::handle`; only check pending async saves here.
@@ -624,6 +639,261 @@ impl Game {
         self.stream(slot);
     }
 
+    fn join_batch(&mut self, batch: Vec<NewPlayer>) {
+        let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+        let max_players = self.shared.config.max_players as i32;
+        let view_dist = self.shared.config.view_distance as i32;
+        let sim_dist = self.shared.config.simulation_distance as i32;
+        let seed = self.world_seed;
+        let hashed_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64);
+        let online_mode = self.shared.config.online_mode;
+        let default_gm = self.default_gamemode;
+        let dim = self.dim_type_id;
+        let spawn = self.spawn;
+        let spawn_chunk = ChunkPos::of_block(spawn[0].floor() as i32, spawn[2].floor() as i32);
+
+        let f_diff = cmd::commands::world::difficulty_frame(self);
+        let f_time = out::frame(out::set_time(self.tick as i64, self.day_time, &self.clock_ids, 1.0));
+        let f_spawn = cmd::commands::world::default_spawn_frame(self);
+        let f_ge = game_event_chunks_frame();
+        let f_tick_state = cmd::commands::world::ticking_state_frame(self);
+        let f_tick_step = ticking_step_zero_frame();
+        let f_sim = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_SET_SIMULATION_DISTANCE, th, |b| {
+            use rine_protocol::Writer;
+            b.w_varint(sim_dist);
+        })
+        .0;
+        let f_welcome = welcome_frame();
+        let f_center_spawn = cached_chunk_center(&mut self.center_cache, spawn_chunk, th);
+        let f_held0 = out::frame(out::set_held_slot(0));
+        let f_health_default = out::frame(out::set_health(20.0, 20, 5.0));
+        let f_tp_default = out::frame(out::player_position(1, spawn[0], spawn[1], spawn[2], 0.0, 0.0));
+        let f_view_default = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_RADIUS, th, |b| {
+            use rine_protocol::Writer;
+            b.w_varint(view_dist);
+        })
+        .0;
+        let mut f_abilities_default: Option<(u8, Bytes)> = None;
+        let mut f_starter_inv: Option<Bytes> = None;
+
+        let prev_slots: Vec<usize> = self.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|_| i)).collect();
+        let mut accepted: Vec<(usize, i32, Option<f32>)> = Vec::with_capacity(batch.len());
+        let mut joined_frames: Vec<Bytes> = Vec::with_capacity(batch.len());
+        let mut slot_cursor = 0usize;
+
+        for mut np in batch {
+            if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &np.addr.ip().to_string()) {
+                tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
+                let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))]));
+                let _ = np.outbound.send(crate::net::Out::Close);
+                continue;
+            }
+            let slot = match self.players[slot_cursor..].iter().position(|p| p.is_none()) {
+                Some(rel) => {
+                    let s = slot_cursor + rel;
+                    slot_cursor = s + 1;
+                    s
+                }
+                None => {
+                    self.players.push(None);
+                    let s = self.players.len() - 1;
+                    slot_cursor = self.players.len();
+                    s
+                }
+            };
+            let eid = self.alloc_eid();
+            let saved = playerdata::read_pending(np.uuid).or_else(|| np.saved.take());
+            let gm = saved.as_ref().map_or(default_gm, |d| d.gamemode);
+            let mut p = Player::new(np, slot, eid, spawn, gm, view_dist);
+            if let Some(d) = &saved {
+                playerdata::apply(&mut p, d);
+            }
+            p.joined_tick = self.tick;
+            tracing::info!("{} joined ({}), eid {}", p.name, p.uuid, eid);
+
+            let p_view = p.view;
+            let login = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_LOGIN, th, |b| {
+                use rine_protocol::Writer;
+                b.w_i32(eid);
+                b.w_bool(false);
+                b.w_varint(1);
+                b.w_str("minecraft:overworld");
+                b.w_varint(max_players);
+                b.w_varint(p_view);
+                b.w_varint(sim_dist);
+                b.w_bool(false);
+                b.w_bool(true);
+                b.w_bool(false);
+                b.w_varint(dim as i32);
+                b.w_str("minecraft:overworld");
+                b.w_i64(hashed_seed);
+                b.w_varint(gm as i32);
+                b.w_varint(0);
+                b.w_bool(false);
+                b.w_bool(false);
+                b.w_bool(false);
+                b.w_varint(0);
+                b.w_varint(63);
+                b.w_bool(online_mode);
+                b.w_bool(false);
+            })
+            .0;
+            p.send_frame(login);
+            p.send_frame(f_diff.clone());
+            if saved.is_none() && !p.flying {
+                let cached = match &f_abilities_default {
+                    Some((cgm, f)) if *cgm == gm => f.clone(),
+                    _ => {
+                        let f = out::frame(p.abilities_packet());
+                        f_abilities_default = Some((gm, f.clone()));
+                        f
+                    }
+                };
+                p.send_frame(cached);
+                p.send_frame(f_held0.clone());
+                p.tp_id += 1;
+                p.tp_pending = true;
+                p.stream_dirty = true;
+                p.send_frame(f_tp_default.clone());
+            } else {
+                let ab = p.abilities_packet();
+                p.send(ab);
+                p.send(out::set_held_slot(p.held as i32));
+                let [px, py, pz] = p.pos;
+                p.teleport(px, py, pz, p.yaw, p.pitch);
+            }
+
+            p.send_frame(f_time.clone());
+            p.send_frame(f_spawn.clone());
+            p.send_frame(f_ge.clone());
+            p.send_frame(f_tick_state.clone());
+            p.send_frame(f_tick_step.clone());
+            if p_view == view_dist {
+                p.send_frame(f_view_default.clone());
+            } else {
+                p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_RADIUS, |b| {
+                    use rine_protocol::Writer;
+                    b.w_varint(p_view);
+                }));
+            }
+            p.send_frame(f_sim.clone());
+
+            let c = p.chunk();
+            p.center = c;
+            if c == spawn_chunk {
+                p.send_frame(f_center_spawn.clone());
+            } else {
+                let cf = cached_chunk_center(&mut self.center_cache, c, th);
+                p.send_frame(cf);
+            }
+
+            if gm == 0 && saved.is_none() {
+                let starter = [("minecraft:stone_pickaxe", 1), ("minecraft:torch", 32), ("minecraft:bread", 8)];
+                for (n, cnt) in starter {
+                    if let Some(id) = items::id(n) {
+                        p.inv.add(crate::stack::Stack::new(id, cnt));
+                    }
+                }
+                let inv_f = match &f_starter_inv {
+                    Some(f) => {
+                        p.inv.state_id = p.inv.state_id.wrapping_add(1) & 0x7FFF;
+                        f.clone()
+                    }
+                    None => {
+                        let f = out::frame(p.inventory_packet());
+                        f_starter_inv = Some(f.clone());
+                        f
+                    }
+                };
+                p.send_frame(inv_f);
+                p.send_frame(f_health_default.clone());
+            } else {
+                let inv = p.inventory_packet();
+                p.send(inv);
+                p.send(out::set_health(p.health, p.food, p.saturation));
+            }
+
+            p.op = self.is_op(&p.name);
+            let level = self.op_level_of(&p.name);
+            p.send(out::entity_event(eid, 24 + level as i8));
+            let tree = self.cmds.packet(level);
+            p.out.push(tree);
+
+            joined_frames.push(out::frame(out::system_chat(
+                &Text::tr("multiplayer.player.joined", vec![Text::plain(p.name.clone()).insertion(p.name.clone())]).color("yellow"),
+                false,
+            )));
+            accepted.push((slot, eid, saved.as_ref().map(|d| d.exhaustion)));
+            self.by_eid.insert(eid, slot);
+            self.players[slot] = Some(p);
+        }
+
+        if accepted.is_empty() {
+            return;
+        }
+
+        let entries_all: Vec<out::InfoEntry> = prev_slots
+            .iter()
+            .chain(accepted.iter().map(|(s, _, _)| s))
+            .filter_map(|&s| {
+                self.players[s].as_ref().map(|o| out::InfoEntry {
+                    uuid: o.uuid,
+                    name: &o.name,
+                    props: &o.props,
+                    gamemode: o.gamemode as i32,
+                    ping: o.ping_ms,
+                })
+            })
+            .collect();
+        let all_info = out::frame(out::info_add(&entries_all));
+        drop(entries_all);
+
+        let entries_new: Vec<out::InfoEntry> = accepted
+            .iter()
+            .filter_map(|&(s, _, _)| {
+                self.players[s].as_ref().map(|o| out::InfoEntry {
+                    uuid: o.uuid,
+                    name: &o.name,
+                    props: &o.props,
+                    gamemode: o.gamemode as i32,
+                    ping: 0,
+                })
+            })
+            .collect();
+        let newcomers_info = out::frame(out::info_add(&entries_new));
+        drop(entries_new);
+
+        for &pslot in &prev_slots {
+            if let Some(o) = self.players[pslot].as_mut() {
+                o.out.push(newcomers_info.clone());
+                o.out.extend(joined_frames.iter().cloned());
+            }
+        }
+        for (idx, &(slot, _, _)) in accepted.iter().enumerate() {
+            if let Some(p) = self.players[slot].as_mut() {
+                p.out.push(all_info.clone());
+                p.out.push(f_welcome.clone());
+                if idx + 1 < joined_frames.len() {
+                    p.out.extend(joined_frames[idx + 1..].iter().cloned());
+                }
+            }
+        }
+
+        sleep::update_status(self);
+        for &(slot, eid, exhaustion) in &accepted {
+            if let Some(p) = self.players[slot].as_ref() {
+                plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
+            }
+            if let Some(ex) = exhaustion {
+                survival::set_exhaustion(slot, eid, ex);
+            }
+            cmd::commands::world::on_join(self, slot);
+            cmd::commands::scoreboard::on_join(self, slot);
+            cmd::commands::bossbar::on_join(self, slot);
+            self.stream(slot);
+        }
+    }
+
     pub fn leave(&mut self, slot: usize) {
         if self.players.get(slot).is_some_and(|p| p.is_some()) {
             containers::player_left(self, slot);
@@ -637,14 +907,7 @@ impl Game {
         self.by_eid.remove(&p.eid);
         cmd::commands::effect::on_quit(self, p.eid);
         for c in &p.loaded {
-            if let Some(s) = self.world.chunks.get_mut(c) {
-                if let Some(i) = s.viewers.iter().position(|v| *v == slot) {
-                    s.viewers.swap_remove(i);
-                }
-                if s.viewers.is_empty() {
-                    s.idle_since = self.tick;
-                }
-            }
+            self.world.remove_viewer(*c, slot, self.tick);
         }
         let rm = out::frame(out::info_remove(&[p.uuid]));
         let despawn = out::frame(out::remove_entities(&[p.eid]));
@@ -662,53 +925,104 @@ impl Game {
     /// Per-player chunk streaming with vanilla's batch/ack flow control.
     fn stream(&mut self, slot: usize) {
         let tick = self.tick;
-        let (world, players, batch, skipped) = (
+        let (world, players, center_cache, batch, skipped) = (
             &mut self.world,
             &mut self.players,
+            &mut self.center_cache,
             &mut self.stream_batch,
             &mut self.stream_skipped,
         );
         let Some(p) = players.get_mut(slot).and_then(|p| p.as_mut()) else { return };
+        let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
         let c = p.chunk();
         if c != p.center {
             p.center = c;
-            p.send(out::chunk_center(c.x, c.z));
+            p.send_frame(cached_chunk_center(center_cache, c, th));
             p.stream_dirty = true;
         }
         if p.stream_dirty {
             p.stream_dirty = false;
             let r = p.view;
-            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
-            // forget chunks out of range in-place
-            p.loaded.retain(|&q| {
-                if (q.x - c.x).abs() > r + 1 || (q.z - c.z).abs() > r + 1 {
-                    let frame = if let Some(s) = world.chunks.get_mut(&q) {
-                        if let Some(i) = s.viewers.iter().position(|&v| v == slot) {
-                            s.viewers.swap_remove(i);
+            let inc_ok = matches!(p.stream_prev, Some((old_c, old_r)) if old_r == r && old_c != c && (c.x - old_c.x).abs() <= 1 && (c.z - old_c.z).abs() <= 1 && !p.loaded.is_empty() && p.queue.is_empty());
+            if let (true, Some((old_c, _))) = (inc_ok, p.stream_prev) {
+                let dcx = c.x - old_c.x;
+                let dcz = c.z - old_c.z;
+                if dcx != 0 {
+                    let ux = c.x - dcx * (r + 2);
+                    for uz in (old_c.z - (r + 1))..=(old_c.z + (r + 1)) {
+                        let q = ChunkPos::new(ux, uz);
+                        if p.loaded.remove(&q) {
+                            let frame = world
+                                .remove_viewer(q, slot, tick)
+                                .map_or_else(|| world::encode_forget_frame(q, th), |s| s.forget_frame(q, th));
+                            p.out.push(frame);
                         }
-                        if s.viewers.is_empty() {
-                            s.idle_since = tick;
-                        }
-                        s.forget_frame(q, th)
-                    } else {
-                        world::encode_forget_frame(q, th)
-                    };
-                    p.out.push(frame);
-                    false
-                } else {
-                    true
+                    }
                 }
-            });
-            p.queue.clear();
-            for &(dx, dz) in spiral_offsets(r).iter() {
-                let q = ChunkPos::new(c.x + dx, c.z + dz);
-                if !p.loaded.contains(&q) {
-                    p.queue.push_back(q);
-                    if !world.chunks.contains_key(&q) {
-                        world.request(q);
+                if dcz != 0 {
+                    let uz = c.z - dcz * (r + 2);
+                    for ux in (old_c.x - (r + 1))..=(old_c.x + (r + 1)) {
+                        let q = ChunkPos::new(ux, uz);
+                        if p.loaded.remove(&q) {
+                            let frame = world
+                                .remove_viewer(q, slot, tick)
+                                .map_or_else(|| world::encode_forget_frame(q, th), |s| s.forget_frame(q, th));
+                            p.out.push(frame);
+                        }
+                    }
+                }
+                batch.clear();
+                if dcx != 0 {
+                    let dx = dcx * r;
+                    for dz in -r..=r {
+                        batch.push(ChunkPos::new(dx, dz));
+                    }
+                }
+                if dcz != 0 {
+                    let dz = dcz * r;
+                    let skip_x = if dcx != 0 { Some(dcx * r) } else { None };
+                    for dx in -r..=r {
+                        if Some(dx) == skip_x {
+                            continue;
+                        }
+                        batch.push(ChunkPos::new(dx, dz));
+                    }
+                }
+                batch.sort_by_key(|q| (q.x * q.x + q.z * q.z, q.x, q.z));
+                for d in batch.drain(..) {
+                    let q = ChunkPos::new(c.x + d.x, c.z + d.z);
+                    if !p.loaded.contains(&q) {
+                        p.queue.push_back(q);
+                        if !world.chunks.contains_key(&q) {
+                            world.request(q);
+                        }
+                    }
+                }
+            } else {
+                // forget chunks out of range in-place
+                p.loaded.retain(|&q| {
+                    if (q.x - c.x).abs() > r + 1 || (q.z - c.z).abs() > r + 1 {
+                        let frame = world
+                            .remove_viewer(q, slot, tick)
+                            .map_or_else(|| world::encode_forget_frame(q, th), |s| s.forget_frame(q, th));
+                        p.out.push(frame);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                p.queue.clear();
+                for &(dx, dz) in spiral_offsets(r).iter() {
+                    let q = ChunkPos::new(c.x + dx, c.z + dz);
+                    if !p.loaded.contains(&q) {
+                        p.queue.push_back(q);
+                        if !world.chunks.contains_key(&q) {
+                            world.request(q);
+                        }
                     }
                 }
             }
+            p.stream_prev = Some((c, r));
         }
         if p.queue.is_empty() || p.unacked >= p.max_unacked {
             return;
@@ -749,9 +1063,7 @@ impl Game {
             if let Some(f) = world.chunk_frame(q) {
                 p.out.push(f);
                 if p.loaded.insert(q) {
-                    if let Some(s) = world.chunks.get_mut(&q) {
-                        s.viewers.push(slot);
-                    }
+                    world.add_viewer(q, slot);
                 }
             }
         }
@@ -797,6 +1109,22 @@ impl Game {
     pub fn broadcast_msg(&mut self, t: &Text) {
         self.broadcast.push(out::frame(out::system_chat(t, false)));
     }
+}
+
+fn cached_chunk_center(cache: &mut Option<(ChunkPos, i32, Bytes)>, c: ChunkPos, th: i32) -> Bytes {
+    if let Some((cc, cth, f)) = cache {
+        if *cc == c && *cth == th {
+            return f.clone();
+        }
+    }
+    let f = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_CENTER, th, |b| {
+        use rine_protocol::Writer;
+        b.w_varint(c.x);
+        b.w_varint(c.z);
+    })
+    .0;
+    *cache = Some((c, th, f.clone()));
+    f
 }
 
 fn spiral_offsets(r: i32) -> std::borrow::Cow<'static, [(i32, i32)]> {

@@ -57,6 +57,7 @@ pub struct Loaded {
 
 pub struct World {
     pub chunks: AHashMap<ChunkPos, ChunkSlot>,
+    viewer_idx: AHashMap<ChunkPos, AHashMap<usize, usize>>,
     pending: AHashSet<ChunkPos>,
     /// Unloaded chunks whose background save has not finished: a request in that window reads them from
     /// here, since a generated chunk cannot be generated again (vanilla decoration).
@@ -126,6 +127,7 @@ impl World {
         let (light_tx, light_rx) = crossbeam_channel::unbounded();
         Self {
             chunks: AHashMap::with_capacity(16384),
+            viewer_idx: AHashMap::new(),
             pending: AHashSet::new(),
             saving: Default::default(),
             persisting: Default::default(),
@@ -223,6 +225,57 @@ impl World {
         self.pending.contains(pos)
     }
 
+    /// Record `player_slot` as a viewer of chunk `pos`, maintaining an O(1) index for crowded chunks.
+    #[inline]
+    pub fn add_viewer(&mut self, pos: ChunkPos, player_slot: usize) {
+        let Some(s) = self.chunks.get_mut(&pos) else { return };
+        let idx = s.viewers.len();
+        s.viewers.push(player_slot);
+        if let Some(m) = self.viewer_idx.get_mut(&pos) {
+            m.insert(player_slot, idx);
+        } else if idx >= 32 {
+            let mut m = AHashMap::with_capacity(s.viewers.len() * 2);
+            for (i, &v) in s.viewers.iter().enumerate() {
+                m.insert(v, i);
+            }
+            self.viewer_idx.insert(pos, m);
+        }
+    }
+
+    /// Remove `player_slot` from chunk `pos` viewers in O(1) for crowded chunks, returning the slot.
+    #[inline]
+    pub fn remove_viewer(&mut self, pos: ChunkPos, player_slot: usize, tick: u64) -> Option<&mut ChunkSlot> {
+        let s = self.chunks.get_mut(&pos)?;
+        let (pos_in_vec, stale) = if let Some(m) = self.viewer_idx.get(&pos) {
+            match m.get(&player_slot).copied() {
+                Some(i) if s.viewers.get(i) == Some(&player_slot) => (Some(i), false),
+                _ => (s.viewers.iter().position(|&v| v == player_slot), true),
+            }
+        } else {
+            (s.viewers.iter().position(|&v| v == player_slot), false)
+        };
+        if stale {
+            self.viewer_idx.remove(&pos);
+        }
+        if let Some(i) = pos_in_vec {
+            let last_slot = *s.viewers.last().unwrap_or(&player_slot);
+            s.viewers.swap_remove(i);
+            if let Some(m) = self.viewer_idx.get_mut(&pos) {
+                m.remove(&player_slot);
+                if i < s.viewers.len() {
+                    m.insert(last_slot, i);
+                }
+                if s.viewers.len() <= 16 {
+                    self.viewer_idx.remove(&pos);
+                }
+            }
+        }
+        if s.viewers.is_empty() {
+            s.idle_since = tick;
+        }
+        Some(s)
+    }
+
     /// Framed chunk packet, re-encoding if the chunk changed since caching.
     pub fn chunk_frame(&mut self, pos: ChunkPos) -> Option<Bytes> {
         let slot = self.chunks.get_mut(&pos)?;
@@ -301,6 +354,22 @@ impl World {
             }
             if so.light_emit != sn.light_emit || so.light_block != sn.light_block {
                 self.relight.insert(cp);
+                let max_reach = if so.light_block != sn.light_block {
+                    14
+                } else {
+                    (so.light_emit.max(sn.light_emit) as i32).saturating_sub(1)
+                };
+                let (lx, lz) = (p.x & 15, p.z & 15);
+                for (dx, dz) in rine_world::light::NB_OFFSETS {
+                    let dist_x = if dx < 0 { lx + 1 } else if dx > 0 { 16 - lx } else { 0 };
+                    let dist_z = if dz < 0 { lz + 1 } else if dz > 0 { 16 - lz } else { 0 };
+                    if dist_x + dist_z <= max_reach {
+                        let ncp = ChunkPos::new(cp.x + dx, cp.z + dz);
+                        if self.chunks.contains_key(&ncp) {
+                            self.relight.insert(ncp);
+                        }
+                    }
+                }
             }
         }
         old
@@ -372,17 +441,17 @@ impl World {
                     self.relight.insert(cp);
                     continue;
                 }
-                let mut tmp = Chunk::new(cp);
-                for (dst, src) in tmp.sections.iter_mut().zip(&slot.chunk.sections) {
-                    dst.blocks = src.blocks.clone();
-                    dst.single = src.single;
-                    dst.non_air = src.non_air;
-                }
+                let mut tmp = light_snapshot(&slot.chunk);
+                let nb_snaps: [Option<Chunk>; 8] = std::array::from_fn(|i| {
+                    let (dx, dz) = rine_world::light::NB_OFFSETS[i];
+                    self.chunks.get(&ChunkPos::new(cp.x + dx, cp.z + dz)).map(|s| light_snapshot(&s.chunk))
+                });
                 let (uid, version) = (slot.uid, slot.chunk.version);
                 self.light_jobs.insert(cp);
                 let tx = self.light_tx.clone();
                 spawn_background(move || {
-                    rine_world::light::light_chunk(&mut tmp);
+                    let nb_refs: [Option<&Chunk>; 8] = std::array::from_fn(|i| nb_snaps[i].as_ref());
+                    rine_world::light::light_chunk_with_neighbors(&mut tmp, &nb_refs);
                     let sections = tmp.sections.into_iter().map(|s| (s.sky, s.block_light)).collect();
                     let _ = tx.send(LightDone { pos: cp, uid, version, sections });
                 });
@@ -400,6 +469,7 @@ impl World {
         }
         for p in victims {
             super::blockinv::chunk_unloading(self, p);
+            self.viewer_idx.remove(&p);
             if let Some(mut s) = self.chunks.remove(&p) {
                 self.redstone.chunk_unloaded(p.x, p.z, &mut s.chunk);
                 if s.chunk.dirty {
@@ -485,6 +555,17 @@ impl World {
             || !self.relight.is_empty()
             || !self.light_jobs.is_empty()
     }
+}
+
+#[inline]
+fn light_snapshot(c: &Chunk) -> Chunk {
+    let mut tmp = Chunk::new(c.pos);
+    for (dst, src) in tmp.sections.iter_mut().zip(&c.sections) {
+        dst.blocks = src.blocks.clone();
+        dst.single = src.single;
+        dst.non_air = src.non_air;
+    }
+    tmp
 }
 
 pub fn encode_forget_frame(pos: ChunkPos, th: i32) -> Bytes {
@@ -586,6 +667,54 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(w.store.load(pos).expect("saved").get(0, 0, 0), 50);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_chunk_relight_updates_neighbor_chunk() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-relight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = World::new(1, &dir.to_string_lossy(), false);
+        let c00 = ChunkPos::new(0, 0);
+        let c10 = ChunkPos::new(1, 0);
+        load(&mut w, c00);
+        load(&mut w, c10);
+
+        let glow = rine_data::get().blocks.default_state("minecraft:glowstone");
+        w.set_block(BlockPos::new(15, 70, 8), glow);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let _ = w.drain_changes();
+            if !w.relight.is_empty() || !w.light_jobs.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "relight timed out");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            } else {
+                break;
+            }
+        }
+        let sy = ((70 - MIN_Y) >> 4) as usize;
+        let ly = ((70 - MIN_Y) & 15) as usize;
+        let bl = w.chunks[&c10].chunk.sections[sy].block_light.as_ref().expect("neighbor (1,0) receives block light");
+        let cell = (ly << 8) | (8 << 4);
+        assert_eq!(bl[cell >> 1] & 15, 14);
+
+        w.set_block(BlockPos::new(15, 70, 8), 0);
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let _ = w.drain_changes();
+            if !w.relight.is_empty() || !w.light_jobs.is_empty() {
+                assert!(std::time::Instant::now() < deadline2, "clear relight timed out");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            } else {
+                break;
+            }
+        }
+        let cleared = w.chunks[&c10].chunk.sections[sy]
+            .block_light
+            .as_ref()
+            .map_or(0, |arr| arr[cell >> 1] & 15);
+        assert!(cleared < 14, "removing glowstone clears neighbor light (got {cleared})");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

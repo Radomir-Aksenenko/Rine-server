@@ -2,6 +2,7 @@
 
 pub mod chunk;
 pub mod anvil;
+pub mod level;
 pub mod encode;
 pub mod light;
 pub mod gen;

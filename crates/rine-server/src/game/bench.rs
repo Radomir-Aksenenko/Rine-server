@@ -549,3 +549,60 @@ fn bench_save_1000_dirty_chunks() {
     println!("SAVE_1000_DIRTY snap_ms={snap_ms:.2}ms total_flush_ms={flush_ms:.2}ms chunks={count}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn incremental_stream_matches_full_scan_on_cardinal_and_diagonal_steps() {
+    let dir = temp_world("inc-stream");
+    let mut game = setup(&dir);
+    let _v = queue_join(&game, "inc0");
+
+    let wait_settled = |g: &mut Game| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while Instant::now() < deadline {
+            ack_all(g);
+            g.do_tick();
+            if g.players[0].as_ref().is_some_and(|p| p.queue.is_empty() && !p.loaded.is_empty()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("streaming did not settle in time");
+    };
+
+    let check_invariants = |g: &Game, expected_min_side: usize| {
+        let p = g.players[0].as_ref().unwrap();
+        let c = p.center;
+        let r = p.view;
+        assert!(p.loaded.len() >= expected_min_side, "loaded len {}", p.loaded.len());
+        for dx in -r..=r {
+            for dz in -r..=r {
+                let q = rine_world::ChunkPos::new(c.x + dx, c.z + dz);
+                assert!(p.loaded.contains(&q), "missing expected chunk {q:?} around {c:?}");
+            }
+        }
+        for &q in &p.loaded {
+            assert!((q.x - c.x).abs() <= r + 1 && (q.z - c.z).abs() <= r + 1, "unforgotten chunk {q:?} around {c:?}");
+            assert!(g.world.chunks[&q].viewers.contains(&0), "missing viewer on {q:?}");
+        }
+        for (q, slot) in &g.world.chunks {
+            let is_loaded = p.loaded.contains(q);
+            assert_eq!(slot.viewers.contains(&0), is_loaded, "viewer mismatch on {q:?}");
+        }
+    };
+
+    wait_settled(&mut game);
+    let r = game.players[0].as_ref().unwrap().view;
+    let side = (2 * r + 1) as usize;
+    check_invariants(&game, side * side);
+
+    // Step +1 chunk X, then +1 chunk Z, then diagonal (-1, -1), then teleport +6 chunks.
+    for (dcx, dcz) in [(1, 0), (0, 1), (-1, -1), (6, -4)] {
+        if let Some(p) = game.players[0].as_mut() {
+            p.pos[0] += (dcx * 16) as f64;
+            p.pos[2] += (dcz * 16) as f64;
+        }
+        wait_settled(&mut game);
+        check_invariants(&game, side * side);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
