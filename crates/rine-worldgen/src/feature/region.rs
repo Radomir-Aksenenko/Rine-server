@@ -87,6 +87,12 @@ impl Tags {
         self.opaque[blk as usize] & kind.bit() != 0
     }
 
+    /// Combined `Kind::bit()` mask for `blk`.
+    #[inline]
+    pub fn opaque_mask(&self, blk: u16) -> u8 {
+        self.opaque[blk as usize]
+    }
+
     /// `BlockState.is(block)` for a block index (`Palette::block`).
     #[inline]
     pub fn is_block(&self, blk: u16, block: u16) -> bool {

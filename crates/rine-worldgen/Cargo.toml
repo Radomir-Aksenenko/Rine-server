@@ -9,6 +9,8 @@ path = "src/lib.rs"
 
 [dependencies]
 rine-data = { path = "../rine-data" }
+ahash = { workspace = true }
 md-5 = { workspace = true }
+parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

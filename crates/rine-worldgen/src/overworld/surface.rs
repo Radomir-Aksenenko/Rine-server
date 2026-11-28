@@ -3,7 +3,6 @@
 //! frozen-ocean extensions. Heights follow the WORLD_SURFACE_WG heightmap, updated by every placed block.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 
 use crate::volume::Vol;
 use crate::overworld::blocks::{Blk, AIR};
@@ -33,7 +32,7 @@ fn map_d(value: f64, from_min: f64, from_max: f64, to_min: f64, to_max: f64) -> 
 
 struct Eval<'a, 'b> {
     o: &'a Overworld,
-    s: Samplers<'a>,
+    s: &'b mut Samplers<'a>,
     biomes: &'b BiomeMap<'a>,
     cx: i32,
     cz: i32,
@@ -44,7 +43,7 @@ struct Eval<'a, 'b> {
     narrow: Vol,
     prelim_vol: Vol,
     prelim: Option<Vec<f32>>,
-    ore: HashMap<u32, (Vec<f32>, Vec<f32>)>,
+    ore: Vec<(u32, Vec<f32>, Vec<f32>)>,
     // MaterialRuleContext state.
     block_x: i32,
     block_z: i32,
@@ -59,7 +58,7 @@ struct Eval<'a, 'b> {
     /// `MaterialRuleContext` memoizes the biome per block (`biome` supplier reset by `updateY`) and the
     /// column values per `updateXZ`; the rule tree asks for them many times per block.
     biome_memo: Cell<(i32, i32, i32, u16)>,
-    noise2d_memo: RefCell<Vec<(usize, i32, i32, f64)>>,
+    noise2d_memo: RefCell<([(usize, f64); 16], usize, i32, i32)>,
 }
 
 impl<'a, 'b> Eval<'a, 'b> {
@@ -98,15 +97,27 @@ impl<'a, 'b> Eval<'a, 'b> {
 
     /// A 2D noise (y = 0) at a column, memoized for the current column.
     fn noise2d(&self, idx: usize, bx: i32, bz: i32) -> f64 {
-        let mut memo = self.noise2d_memo.borrow_mut();
-        if let Some(&(_, _, _, v)) = memo.iter().find(|m| m.0 == idx && m.1 == bx && m.2 == bz) {
-            return v;
+        {
+            let mut memo = self.noise2d_memo.borrow_mut();
+            if memo.2 == bx && memo.3 == bz {
+                for &(k, v) in &memo.0[..memo.1] {
+                    if k == idx {
+                        return v;
+                    }
+                }
+            } else {
+                memo.1 = 0;
+                memo.2 = bx;
+                memo.3 = bz;
+            }
         }
         let v = self.noise(idx, bx as f64, 0.0, bz as f64);
-        if memo.first().is_some_and(|m| m.1 != bx || m.2 != bz) {
-            memo.clear();
+        let mut memo = self.noise2d_memo.borrow_mut();
+        if memo.1 < memo.0.len() {
+            let len = memo.1;
+            memo.0[len] = (idx, v);
+            memo.1 = len + 1;
         }
-        memo.push((idx, bx, bz, v));
         v
     }
 
@@ -150,7 +161,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             return v;
         }
         if self.prelim.is_none() {
-            let mut buf = vec![0f32; self.prelim_vol.size()];
+            let mut buf = self.s.ctx.take_buf(self.prelim_vol.size());
             self.s.volume(self.o.router.preliminary_surface, &self.prelim_vol, &mut buf);
             self.prelim = Some(buf);
         }
@@ -181,23 +192,24 @@ impl<'a, 'b> Eval<'a, 'b> {
             .warm_enough_to_rain(biome, bx, by, bz, self.o.sea_level())
     }
 
-    fn ore_buffers(&mut self, rule: u32, v: &OreVein) {
-        if self.ore.contains_key(&rule) {
-            return;
+    fn ore_buffers(&mut self, rule: u32, v: &OreVein) -> usize {
+        if let Some(pos) = self.ore.iter().position(|e| e.0 == rule) {
+            return pos;
         }
         let size = self.narrow.size();
-        let mut density = vec![0f32; size];
+        let mut density = self.s.ctx.take_buf(size);
         self.s.volume(v.density, &self.narrow, &mut density);
-        let mut richness = vec![0f32; size];
+        let mut richness = self.s.ctx.take_buf(size);
         self.s.volume(v.richness, &self.narrow, &mut richness);
-        self.ore.insert(rule, (density, richness));
+        self.ore.push((rule, density, richness));
+        self.ore.len() - 1
     }
 
     fn ore_vein(&mut self, rule: u32, v: &OreVein, bx: i32, by: i32, bz: i32) -> Option<Blk> {
-        self.ore_buffers(rule, v);
+        let ore_idx = self.ore_buffers(rule, v);
         let index = self.narrow.index_of_block(bx, by, bz);
         let density = match index {
-            Some(i) => self.ore[&rule].0[i],
+            Some(i) => self.ore[ore_idx].1[i],
             None => self.s.value(v.density, bx, by, bz),
         };
         if density <= 0.0 {
@@ -208,7 +220,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             return None;
         }
         let richness = match index {
-            Some(i) => self.ore[&rule].1[i],
+            Some(i) => self.ore[ore_idx].2[i],
             None => self.s.value(v.richness, bx, by, bz),
         };
         if random.next_float() < richness && self.s.value(v.filler_gap, bx, by, bz) < 0.0 {
@@ -225,9 +237,9 @@ impl<'a, 'b> Eval<'a, 'b> {
     fn eval_cond(&mut self, c: u32, bx: i32, by: i32, bz: i32) -> bool {
         let o = self.o;
         match &o.conds[c as usize] {
-            Cond::Biome(list) => {
+            Cond::Biome(set) => {
                 let biome = self.biome(bx, by, bz);
-                list.contains(&biome)
+                set.contains(biome)
             }
             Cond::NoiseThreshold { noise, min, max, is_3d } => {
                 let value = if *is_3d { self.noise(*noise, bx as f64, by as f64, bz as f64) } else { self.noise2d(*noise, bx, bz) };
@@ -334,10 +346,10 @@ impl<'a, 'b> Eval<'a, 'b> {
             let mut y = start_y;
             while y >= self.min_y {
                 let old = self.get(bx, y, bz);
-                if self.o.interner().is_block(old, "minecraft:stone") {
+                if old == self.o.ids().stone {
                     break;
                 }
-                if self.o.interner().is_block(old, "minecraft:water") {
+                if old == self.o.ids().water {
                     return;
                 }
                 y -= 1;
@@ -385,7 +397,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         while y >= min_surface {
             let cond1 = self.get(bx, y, bz) == AIR && (y as f64) < extension_top && random.next_double() > 0.01;
             let cond2 = !cond1
-                && self.o.interner().is_block(self.get(bx, y, bz), "minecraft:water")
+                && self.get(bx, y, bz) == self.o.ids().water
                 && (y as f64) > extension_bottom
                 && y < sea
                 && random.next_double() > 0.15;
@@ -407,7 +419,7 @@ impl<'a, 'b> Eval<'a, 'b> {
 /// Runs the surface step over a chunk whose noise fill is already in `blocks` / `heights`.
 pub(crate) fn build<'a>(
     o: &'a Overworld,
-    s: Samplers<'a>,
+    s: &mut Samplers<'a>,
     biomes: &BiomeMap<'a>,
     cx: i32,
     cz: i32,
@@ -444,7 +456,7 @@ pub(crate) fn build<'a>(
         narrow,
         prelim_vol,
         prelim: None,
-        ore: HashMap::new(),
+        ore: Vec::new(),
         block_x: 0,
         block_z: 0,
         grad_x: 0,
@@ -456,7 +468,7 @@ pub(crate) fn build<'a>(
         stone_below: 0,
         water_height: i32::MIN,
         biome_memo: Cell::new((i32::MIN, i32::MIN, i32::MIN, 0)),
-        noise2d_memo: RefCell::new(Vec::new()),
+        noise2d_memo: RefCell::new(([(0, 0.0); 16], 0, i32::MIN, i32::MIN)),
     };
     let root = o.root_rule;
     let frozen = [biome_id(o, "minecraft:frozen_ocean"), biome_id(o, "minecraft:deep_frozen_ocean")];
@@ -521,6 +533,13 @@ pub(crate) fn build<'a>(
             }
         }
     }
+    if let Some(buf) = e.prelim.take() {
+        e.s.ctx.put_buf(buf);
+    }
+    for (_, d, r) in e.ore.drain(..) {
+        e.s.ctx.put_buf(d);
+        e.s.ctx.put_buf(r);
+    }
 }
 
 /// `MaterialSystem.topMaterial` (vanilla 26.3): the surface rule evaluated at one block `(bx, by, bz)` of
@@ -529,7 +548,7 @@ pub(crate) fn build<'a>(
 /// fresh (one-block volume), like the `MaterialRuleContext` built by the call.
 pub(crate) fn top_material<'a>(
     o: &'a Overworld,
-    s: Samplers<'a>,
+    s: &mut Samplers<'a>,
     biomes: &BiomeMap<'a>,
     cx: i32,
     cz: i32,
@@ -555,7 +574,7 @@ pub(crate) fn top_material<'a>(
         narrow: Vol::new(1, 1, 1, bx, by, bz),
         prelim_vol: Vol::new(16, 1, 16, cx * 16, 0, cz * 16),
         prelim: None,
-        ore: HashMap::new(),
+        ore: Vec::new(),
         block_x: 0,
         block_z: 0,
         grad_x: 0,
@@ -567,7 +586,7 @@ pub(crate) fn top_material<'a>(
         stone_below: 0,
         water_height: i32::MIN,
         biome_memo: Cell::new((i32::MIN, i32::MIN, i32::MIN, 0)),
-        noise2d_memo: RefCell::new(Vec::new()),
+        noise2d_memo: RefCell::new(([(0, 0.0); 16], 0, i32::MIN, i32::MIN)),
     };
     let lx = bx - cx * 16;
     let lz = bz - cz * 16;
@@ -575,5 +594,13 @@ pub(crate) fn top_material<'a>(
     let gz = e.height(lx, (lz + 1).min(15)) - e.height(lx, (lz - 1).max(0));
     e.update_xz(bx, bz, gx, gz);
     e.update_y(1, 1, if under_fluid { by + 1 } else { i32::MIN }, by);
-    e.eval_rule(o.root_rule, bx, by, bz)
+    let out = e.eval_rule(o.root_rule, bx, by, bz);
+    if let Some(buf) = e.prelim.take() {
+        e.s.ctx.put_buf(buf);
+    }
+    for (_, d, r) in e.ore.drain(..) {
+        e.s.ctx.put_buf(d);
+        e.s.ctx.put_buf(r);
+    }
+    out
 }

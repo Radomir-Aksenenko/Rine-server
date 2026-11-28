@@ -153,8 +153,8 @@ pub struct Decorator {
     steps: Vec<Vec<usize>>,
     /// `placed_in_biome[biome][placed]`: `Biome.hasFeature` (any step).
     placed_in_biome: Vec<Vec<bool>>,
-    /// `in_step[biome][step][placed]`: the feature is in that biome's list for that step.
-    in_step: Vec<Vec<Vec<bool>>>,
+    /// `step_biome_mask[step][placed]`: 256-bit mask of biomes that have `placed` at `step`.
+    step_biome_mask: Vec<Vec<[u128; 2]>>,
     min_y: i32,
     height: i32,
     /// Block states, tags and special ids of the tree port; `Some` when a tree was compiled.
@@ -690,18 +690,22 @@ impl Decorator {
 
         // Biome membership tables.
         let placed_count = c.placed.len();
+        let num_steps = DECORATION_STEPS.max(steps.len());
+        assert!(biome_names.len() <= 256, "biome count {} exceeds 256-bit step mask", biome_names.len());
         let mut placed_in_biome = vec![vec![false; placed_count]; biome_names.len()];
-        let mut in_step = vec![vec![vec![false; placed_count]; DECORATION_STEPS.max(steps.len())]; biome_names.len()];
+        let mut step_biome_mask = vec![vec![[0u128; 2]; placed_count]; num_steps];
         for (b, lists) in biome_lists.iter().enumerate() {
+            let word = b >> 7;
+            let bit = 1u128 << (b & 127);
             for (s, ids) in lists.iter().enumerate() {
                 for &p in ids {
                     placed_in_biome[b][p] = true;
-                    in_step[b][s][p] = true;
+                    step_biome_mask[s][p][word] |= bit;
                 }
             }
         }
 
-        let mut dec = finish(c, &block_tags, o.min_y(), o.height(), steps, placed_in_biome, in_step, HashMap::new())?;
+        let mut dec = finish(c, &block_tags, o.min_y(), o.height(), steps, placed_in_biome, step_biome_mask, HashMap::new())?;
         dec.level_random = Some(o.root_random().from_hash_of("minecraft:worldgen_region_random").fork_positional());
         dec.skipped = failed.into_iter().map(|(name, e)| format!("{name}: {e}")).collect();
         Ok(dec)
@@ -849,12 +853,8 @@ impl Decorator {
         heightmap::wg_heights(&chunk.blocks, &self.tags, self.min_y, self.height)
     }
 
-    pub(crate) fn final_heights(&self, chunk: &ChunkBlocks) -> Vec<i32> {
-        heightmap::FINAL.into_iter().flat_map(|kind| {
-            (0..256).map(move |column| heightmap::prime_column(
-                &chunk.blocks, &self.tags, kind, self.min_y, self.height, column,
-            ))
-        }).collect()
+    pub(crate) fn proto_heights(&self, chunk: &ChunkBlocks) -> (WgHeights, Vec<i32>) {
+        heightmap::prime_proto_heights(&chunk.blocks, &self.tags, self.min_y, self.height)
     }
 
     /// Decorates the centre chunk of the 3x3 `chunks` (raster order, centre at index 4). Writes
@@ -882,7 +882,7 @@ impl Decorator {
         final_heights: &mut Vec<i32>,
         block_entities: &mut region::WindowBlockEntities,
     ) -> region::DecorationEffects {
-        let presence = present_biomes(chunks);
+        let presence = present_biomes_mask(chunks);
         let mut region = Region::new(
             &self.tags, &self.placed_in_biome, o, self.min_y, self.height, cx, cz, chunks, wg,
             std::mem::take(final_heights),
@@ -903,8 +903,8 @@ impl Decorator {
                 if matches!(self.placed[p].feature, Configured::Unported) {
                     continue;
                 }
-                let present_here = presence.iter().enumerate().any(|(b, &here)| here && self.in_step[b][step][p]);
-                if !present_here {
+                let mask = self.step_biome_mask[step][p];
+                if ((presence[0] & mask[0]) | (presence[1] & mask[1])) == 0 {
                     continue;
                 }
                 rng.set_feature_seed(decoration_seed, index as i32, step as i32);
@@ -1079,7 +1079,7 @@ fn finish(
     height: i32,
     steps: Vec<Vec<usize>>,
     placed_in_biome: Vec<Vec<bool>>,
-    in_step: Vec<Vec<Vec<bool>>>,
+    step_biome_mask: Vec<Vec<[u128; 2]>>,
     grower_ids: HashMap<String, usize>,
 ) -> Result<Decorator, String> {
     // Vegetation survival tables read the final palette (both half variants of the double plants included).
@@ -1108,7 +1108,7 @@ fn finish(
         placed: c.placed,
         steps,
         placed_in_biome,
-        in_step,
+        step_biome_mask,
         min_y,
         height,
         tree_env,
@@ -1121,13 +1121,16 @@ fn finish(
     })
 }
 
-/// Biomes present in the 3x3 chunks: the biome palettes that `addVanillaDecorations` collects.
-fn present_biomes(chunks: &[ChunkBlocks]) -> Vec<bool> {
-    let mut out = vec![false; chunks.first().map_or(0, |c| c.biome_palette.len())];
+/// 256-bit mask of biomes present in the 3x3 chunks (`addVanillaDecorations`).
+fn present_biomes_mask(chunks: &[ChunkBlocks]) -> [u128; 2] {
+    let mut mask = [0u128; 2];
     for c in chunks {
         for &b in &c.biomes {
-            out[b as usize] = true;
+            let idx = b as usize;
+            if idx < 256 {
+                mask[idx >> 7] |= 1u128 << (idx & 127);
+            }
         }
     }
-    out
+    mask
 }

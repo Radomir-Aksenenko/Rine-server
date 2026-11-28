@@ -16,8 +16,11 @@
 
 pub mod slot_codec;
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
+
+use ahash::{AHashMap, AHashSet};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::feature::allow::generation;
 use crate::feature::heightmap::WgHeights;
@@ -117,21 +120,21 @@ struct Slot {
 
 #[derive(Default)]
 struct State {
-    slots: HashMap<(i32, i32), Slot>,
+    slots: AHashMap<(i32, i32), Slot>,
     /// Positions a thread is building (proto or store load); others wait for them.
-    loading: HashSet<(i32, i32)>,
+    loading: AHashSet<(i32, i32)>,
     /// Records being written by a spill, readable until the write is done.
-    spilling: HashMap<(i32, i32), Arc<SavedSlot>>,
+    spilling: AHashMap<(i32, i32), Arc<SavedSlot>>,
     /// Insertion order, for choosing spill victims (stale entries are skipped).
     order: VecDeque<(i32, i32)>,
     /// Handed-over finals: their decoration ran, they are never resident again. `true` once the final
     /// marker is in the store (with the server's own chunk save, at `persist`).
-    finals: HashMap<(i32, i32), bool>,
+    finals: AHashMap<(i32, i32), bool>,
     final_order: VecDeque<(i32, i32)>,
     /// Finals being built by a `full_chunk` call; a second request for the same chunk waits for it.
-    requests: HashSet<(i32, i32)>,
+    requests: AHashSet<(i32, i32)>,
     #[cfg(test)]
-    decorations: HashMap<(i32, i32), u32>,
+    decorations: AHashMap<(i32, i32), u32>,
 }
 
 /// The overworld generator with its compiled decoration and the decoration scheduler.
@@ -141,11 +144,11 @@ pub struct Pipeline {
     decorator: Decorator,
     state: Mutex<State>,
     changed: Condvar,
-    finals: Mutex<(HashMap<(i32, i32), Arc<FullChunk>>, VecDeque<(i32, i32)>)>,
+    finals: Mutex<(AHashMap<(i32, i32), Arc<FullChunk>>, VecDeque<(i32, i32)>)>,
     store: Option<Box<dyn SlotStore>>,
     capacity: usize,
     /// Decorator palette name -> index, for importing store records.
-    palette_index: OnceLock<HashMap<String, u16>>,
+    palette_index: OnceLock<AHashMap<String, u16>>,
     biome_names: Vec<String>,
 }
 
@@ -181,7 +184,7 @@ impl Pipeline {
             decorator,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            finals: Mutex::new((HashMap::new(), VecDeque::new())),
+            finals: Mutex::new((AHashMap::new(), VecDeque::new())),
             store: None,
             capacity: SLOT_CAPACITY,
             palette_index: OnceLock::new(),
@@ -210,27 +213,26 @@ impl Pipeline {
     /// The carved proto chunk and its worldgen heights. Not cached: the scheduler keeps each chunk once.
     pub fn proto(&self, cx: i32, cz: i32) -> Proto {
         let (chunk, _mask) = self.overworld.generate_carved(cx, cz);
-        let wg = self.decorator.wg_heights(&chunk);
-        let heights = self.decorator.final_heights(&chunk);
+        let (wg, heights) = self.decorator.proto_heights(&chunk);
         Proto { chunk, wg, heights }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock()
     }
 
     /// The final (carved and decorated) chunk `(cx, cz)`. Decorates the chunks around it that are not
     /// decorated yet. The chunk is handed over once: it leaves the scheduler, and a request after it left the
     /// `finals` cache would rebuild it from the proto without its neighbours' features, so the caller saves it.
     pub fn full_chunk(&self, cx: i32, cz: i32) -> Arc<FullChunk> {
-        let cached = || self.finals.lock().unwrap_or_else(|e| e.into_inner()).0.get(&(cx, cz)).cloned();
+        let cached = || self.finals.lock().0.get(&(cx, cz)).cloned();
         if let Some(c) = cached() {
             return c;
         }
         {
             let mut g = self.lock();
             while g.requests.contains(&(cx, cz)) {
-                g = self.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+                self.changed.wait(&mut g);
             }
             // The request that just finished cached its result before releasing the chunk.
             if let Some(c) = cached() {
@@ -256,7 +258,14 @@ impl Pipeline {
             blocks.palette = self.decorator.palette().to_vec();
             return Arc::new(FullChunk { cx, cz, blocks, block_ticks: Vec::new(), block_entities: Vec::new() });
         }
-        let area: Vec<(i32, i32)> = (-2..=2).flat_map(|dz| (-2..=2).map(move |dx| (cx + dx, cz + dz))).collect();
+        let mut area = [(0i32, 0i32); 25];
+        let mut idx = 0;
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                area[idx] = (cx + dx, cz + dz);
+                idx += 1;
+            }
+        }
         let pinned = self.ensure(&area);
         for dz in -1..=1 {
             for dx in -1..=1 {
@@ -264,7 +273,7 @@ impl Pipeline {
             }
         }
         let chunk = Arc::new(self.take(cx, cz, &pinned));
-        let mut f = self.finals.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = self.finals.lock();
         if let Some(existing) = f.0.get(&(cx, cz)) {
             return Arc::clone(existing);
         }
@@ -339,7 +348,7 @@ impl Pipeline {
                 return pinned;
             }
             if claimed.is_empty() {
-                g = self.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+                self.changed.wait(&mut g);
                 continue;
             }
             drop(g);
@@ -437,7 +446,7 @@ impl Pipeline {
             if window.iter().all(|p| g.slots[p].blocks.is_some()) {
                 break;
             }
-            g = self.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+            self.changed.wait(&mut g);
         }
         let mut chunks = Vec::with_capacity(9);
         let mut wg = Vec::with_capacity(9);
@@ -462,8 +471,6 @@ impl Pipeline {
             *g.decorations.entry((cx, cz)).or_default() += 1;
         }
         drop(g);
-        // `present_biomes` reads the biome list length from the first chunk.
-        chunks[0].biome_palette = self.biome_names.clone();
         let scheduled = self.decorator.decorate_window(&self.overworld, self.seed, cx, cz, &mut chunks, &wg, &mut heights, &mut block_entities);
         let mut g = self.lock();
         for (j, ((p, chunk), entities)) in window.iter().zip(chunks).zip(block_entities).enumerate() {
@@ -728,17 +735,17 @@ mod tests {
 
     /// Store in memory, shared between pipelines to model a restart.
     #[derive(Default, Clone)]
-    struct MemStore(Arc<Mutex<HashMap<(i32, i32), SavedSlot>>>);
+    struct MemStore(Arc<Mutex<AHashMap<(i32, i32), SavedSlot>>>);
 
     impl SlotStore for MemStore {
         fn load(&self, cx: i32, cz: i32) -> Option<SavedSlot> {
-            self.0.lock().unwrap().get(&(cx, cz)).cloned()
+            self.0.lock().get(&(cx, cz)).cloned()
         }
         fn save(&self, cx: i32, cz: i32, slot: &SavedSlot) {
-            self.0.lock().unwrap().insert((cx, cz), slot.clone());
+            self.0.lock().insert((cx, cz), slot.clone());
         }
         fn delete(&self, cx: i32, cz: i32) {
-            self.0.lock().unwrap().remove(&(cx, cz));
+            self.0.lock().remove(&(cx, cz));
         }
     }
 
@@ -813,9 +820,9 @@ mod tests {
         let finals: Vec<_> = REQUESTS.iter().map(|&(x, z)| p.full_chunk(x, z)).collect();
 
         let r = pipe(77);
-        let mut world: HashMap<(i32, i32), (ChunkBlocks, WgHeights, Vec<i32>, bool, Vec<(Pos, u16)>)> = HashMap::new();
+        let mut world: AHashMap<(i32, i32), (ChunkBlocks, WgHeights, Vec<i32>, bool, Vec<(Pos, u16)>)> = AHashMap::new();
         let mut out = Vec::new();
-        let mut taken = HashSet::new();
+        let mut taken = AHashSet::new();
         for &(cx, cz) in &REQUESTS {
             for dz in -2..=2 {
                 for dx in -2..=2 {
@@ -871,7 +878,7 @@ mod tests {
         let a = pipe(5).with_store(Box::new(store.clone()));
         let mut got: Vec<_> = REQUESTS[..3].iter().map(|&(x, z)| a.full_chunk(x, z)).collect();
         a.persist();
-        assert!(store.0.lock().unwrap()[&REQUESTS[0]].final_chunk, "a handed-over final leaves a marker");
+        assert!(store.0.lock()[&REQUESTS[0]].final_chunk, "a handed-over final leaves a marker");
         drop(a);
         let b = pipe(5).with_store(Box::new(store.clone()));
         got.extend(REQUESTS[3..].iter().map(|&(x, z)| b.full_chunk(x, z)));
@@ -906,7 +913,7 @@ mod tests {
         let small = pipe(9).with_store(Box::new(store.clone())).with_capacity(30);
         let got: Vec<_> = REQUESTS.iter().map(|&(x, z)| small.full_chunk(x, z)).collect();
         assert!(small.lock().slots.len() <= 40);
-        assert!(!store.0.lock().unwrap().is_empty(), "something spilled");
+        assert!(!store.0.lock().is_empty(), "something spilled");
         for (e, g) in expect.iter().zip(&got) {
             assert!(e.blocks.blocks == g.blocks.blocks, "blocks of {},{}", e.cx, e.cz);
         }

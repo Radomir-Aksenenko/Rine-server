@@ -16,8 +16,12 @@ mod surface;
 
 pub(crate) use surface::top_material;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use ahash::AHashMap;
+use parking_lot::RwLock;
 
 use serde_json::Value;
 
@@ -121,9 +125,13 @@ pub struct Overworld {
     /// Stored chunk biomes by chunk position. A chunk's biomes are a pure function of the seed, so the
     /// 3x3 neighbourhoods of the surface step and the decoration share them instead of recomputing the
     /// climate of nine chunks per chunk. FIFO-evicted.
-    biome_grids: Mutex<(HashMap<(i32, i32), Arc<[u16]>>, VecDeque<(i32, i32)>)>,
+    biome_grids: RwLock<(AHashMap<(i32, i32), Arc<[u16]>>, VecDeque<(i32, i32)>)>,
     /// `Tree::y_free` of the six climate roots, in `compute_grid` order.
     climate_y_free: [bool; 6],
+}
+
+thread_local! {
+    static CTX_POOL: RefCell<Vec<(usize, Ctx)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Chunk biome grids kept in memory (3 KiB each).
@@ -155,11 +163,11 @@ impl Overworld {
     /// Stored biomes of chunk `(gx, gz)`, indexed by `grid_index`: `noise_biome` of every quart of its climate
     /// volume. Cached; two threads may compute the same grid, the result is the same.
     pub(crate) fn chunk_biomes(&self, gx: i32, gz: i32) -> Arc<[u16]> {
-        if let Some(g) = self.biome_grids.lock().unwrap_or_else(|e| e.into_inner()).0.get(&(gx, gz)) {
+        if let Some(g) = self.biome_grids.read().0.get(&(gx, gz)) {
             return Arc::clone(g);
         }
         let grid = compute_grid(self, gx, gz);
-        let mut c = self.biome_grids.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.biome_grids.write();
         let (map, order) = &mut *c;
         if let Some(g) = map.get(&(gx, gz)) {
             return Arc::clone(g);
@@ -182,12 +190,8 @@ impl Overworld {
 fn compute_grid(o: &Overworld, gx: i32, gz: i32) -> Arc<[u16]> {
     let qy_count = o.height / 4;
     let vol = Vol::with_step(QUARTS, qy_count, QUARTS, gx * 16, o.min_y, gz * 16, 4, 4, 4);
-    let mut ctx = Samplers {
-        tree: &o.tree,
-        ctx: Ctx::cached(o.tree.cache_count),
-    };
+    let mut ctx = o.take_samplers();
     let size = vol.size();
-    let mut fields = [vec![0f32; size], vec![0f32; size], vec![0f32; size], vec![0f32; size], vec![0f32; size], vec![0f32; size]];
     let roots = [
         o.router.temperature,
         o.router.vegetation,
@@ -196,32 +200,44 @@ fn compute_grid(o: &Overworld, gx: i32, gz: i32) -> Arc<[u16]> {
         o.router.depth,
         o.router.ridges,
     ];
-    // Climate fields that do not vary with y (all but depth) are sampled on one quart layer and copied
-    // up the column: same values, 1/96 of the noise work.
+    // Climate fields that do not vary with y (all but depth) are sampled on one quart layer and read
+    // directly up the column: same values, 1/96 of the noise work and zero large temporary buffers.
     let flat = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, o.min_y, gz * 16, 4, 4, 4);
-    let mut layer = vec![0f32; flat.size()];
-    for ((root, buf), &y_free) in roots.iter().zip(fields.iter_mut()).zip(&o.climate_y_free) {
-        if !y_free {
-            ctx.volume(*root, &vol, buf);
-            continue;
-        }
-        ctx.volume(*root, &flat, &mut layer);
-        for lz in 0..QUARTS {
-            for lx in 0..QUARTS {
-                let v = layer[flat.index(lx, 0, lz)];
-                for ly in 0..qy_count {
-                    buf[vol.index(lx, ly, lz)] = v;
-                }
-            }
+    let mut flat_vals = [[0f32; 16]; 6];
+    let mut vol_bufs: [Option<Vec<f32>>; 6] = [None, None, None, None, None, None];
+    for i in 0..6 {
+        if o.climate_y_free[i] {
+            ctx.volume(roots[i], &flat, &mut flat_vals[i]);
+        } else {
+            let mut b = ctx.ctx.take_buf(size);
+            ctx.volume(roots[i], &vol, &mut b);
+            vol_bufs[i] = Some(b);
         }
     }
     debug_assert_eq!(vol.index(1, 2, 3), grid_index(qy_count, 1, 2, 3));
-    (0..size)
-        .map(|i| {
-            let target = Biomes::target(fields[0][i], fields[1][i], fields[2][i], fields[3][i], fields[4][i], fields[5][i]);
-            o.biomes.noise_biome(&target)
-        })
-        .collect()
+    let mut out = vec![0u16; size];
+    for lz in 0..QUARTS {
+        for lx in 0..QUARTS {
+            let fi = flat.index(lx, 0, lz);
+            for ly in 0..qy_count {
+                let vi = vol.index(lx, ly, lz);
+                let target = Biomes::target(
+                    if let Some(b) = &vol_bufs[0] { b[vi] } else { flat_vals[0][fi] },
+                    if let Some(b) = &vol_bufs[1] { b[vi] } else { flat_vals[1][fi] },
+                    if let Some(b) = &vol_bufs[2] { b[vi] } else { flat_vals[2][fi] },
+                    if let Some(b) = &vol_bufs[3] { b[vi] } else { flat_vals[3][fi] },
+                    if let Some(b) = &vol_bufs[4] { b[vi] } else { flat_vals[4][fi] },
+                    if let Some(b) = &vol_bufs[5] { b[vi] } else { flat_vals[5][fi] },
+                );
+                out[vi] = o.biomes.noise_biome(&target);
+            }
+        }
+    }
+    for b in vol_bufs.into_iter().flatten() {
+        ctx.ctx.put_buf(b);
+    }
+    o.put_samplers(ctx);
+    Arc::from(out)
 }
 
 impl<'a> BiomeMap<'a> {
@@ -403,7 +419,7 @@ impl Overworld {
             bands,
             interner,
             ids,
-            biome_grids: Mutex::new((HashMap::new(), VecDeque::new())),
+            biome_grids: RwLock::new((AHashMap::new(), VecDeque::new())),
         }
     }
 
@@ -467,6 +483,31 @@ impl Overworld {
         &self.tree
     }
 
+    pub(crate) fn take_samplers(&self) -> Samplers<'_> {
+        let need = self.tree.cache_count;
+        let ctx = CTX_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if let Some(pos) = p.iter().position(|(n, _)| *n == need) {
+                let mut c = p.swap_remove(pos).1;
+                c.reset();
+                c
+            } else {
+                Ctx::cached(need)
+            }
+        });
+        Samplers { tree: &self.tree, ctx }
+    }
+
+    pub(crate) fn put_samplers(&self, s: Samplers<'_>) {
+        let need = self.tree.cache_count;
+        CTX_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 4 {
+                p.push((need, s.ctx));
+            }
+        });
+    }
+
     pub(crate) fn root_random(&self) -> Positional {
         self.root_random
     }
@@ -510,10 +551,7 @@ impl Overworld {
     /// Shared body of `generate` and `generate_carved`. With `carve`, the carver step runs after the
     /// surface step, on the same blocks and heights (`ChunkGenerator.applyCarvers`).
     pub(crate) fn generate_stages(&self, cx: i32, cz: i32, carve: bool) -> (ChunkBlocks, Option<CarvingMask>) {
-        let mut samplers = Samplers {
-            tree: &self.tree,
-            ctx: Ctx::cached(self.tree.cache_count),
-        };
+        let mut samplers = self.take_samplers();
         let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
         let column_count = (self.height as usize) * 256;
 
@@ -521,7 +559,7 @@ impl Overworld {
         let mut aq = aquifer::Aquifer::new(&mut samplers, &self.aquifer, &self.global_fluid, self.aquifer_rng, &full);
 
         // doFill: final density over the whole chunk, then the aquifer picks each block.
-        let mut density = vec![0f32; full.size()];
+        let mut density = samplers.ctx.take_buf(full.size());
         samplers.volume(self.router.final_density, &full, &mut density);
         let mut blocks = vec![AIR; column_count];
         // WORLD_SURFACE_WG first-available heights, indexed x * 16 + z.
@@ -545,9 +583,11 @@ impl Overworld {
             }
         }
         drop(aq);
+        samplers.ctx.put_buf(density);
 
         let biome_map = BiomeMap::new(self, cx, cz);
-        surface::build(self, samplers, &biome_map, cx, cz, &mut blocks, &mut heights);
+        surface::build(self, &mut samplers, &biome_map, cx, cz, &mut blocks, &mut heights);
+        self.put_samplers(samplers);
 
         let mask = if carve {
             Some(crate::carver::apply_carvers(self, cx, cz, &mut blocks, &mut heights, &biome_map))

@@ -2,7 +2,7 @@
 //! Only the block result of `computeSubstance` is ported; the scheduled-fluid-update flags do not
 //! change any block state.
 
-use std::collections::HashMap;
+use ahash::AHashMap;
 
 use crate::volume::Vol;
 use crate::overworld::blocks::{Blk, AIR};
@@ -69,7 +69,12 @@ pub struct Aquifer<'a> {
     grid_size_z: i32,
     aquifer_cache: Vec<Option<FluidStatus>>,
     location_cache: Vec<Option<(i32, i32, i32)>>,
-    surface_cache: HashMap<(i32, i32), i32>,
+    surf_min_qx: i32,
+    surf_min_qz: i32,
+    surf_sx: i32,
+    surf_sz: i32,
+    surf_grid: Vec<i32>,
+    surf_extra: AHashMap<(i32, i32), i32>,
     skip_sampling_above_y: i32,
 }
 
@@ -176,7 +181,12 @@ impl<'a> Aquifer<'a> {
             grid_size_z,
             aquifer_cache: vec![None; total],
             location_cache: vec![None; total],
-            surface_cache: HashMap::new(),
+            surf_min_qx: 0,
+            surf_min_qz: 0,
+            surf_sx: 0,
+            surf_sz: 0,
+            surf_grid: Vec::new(),
+            surf_extra: AHashMap::new(),
             skip_sampling_above_y: 0,
         };
         let max_adjusted = adjust_surface_level(aq.max_surface_level(
@@ -192,13 +202,20 @@ impl<'a> Aquifer<'a> {
     }
 
     fn surface_level(&mut self, s: &mut Samplers, block_x: i32, block_z: i32) -> i32 {
-        let qx = (block_x >> 2) << 2;
-        let qz = (block_z >> 2) << 2;
-        if let Some(&v) = self.surface_cache.get(&(qx, qz)) {
+        let qi_x = block_x >> 2;
+        let qi_z = block_z >> 2;
+        let dx = qi_x - self.surf_min_qx;
+        let dz = qi_z - self.surf_min_qz;
+        if (0..self.surf_sx).contains(&dx) && (0..self.surf_sz).contains(&dz) {
+            return self.surf_grid[(dz * self.surf_sx + dx) as usize];
+        }
+        let qx = qi_x << 2;
+        let qz = qi_z << 2;
+        if let Some(&v) = self.surf_extra.get(&(qx, qz)) {
             return v;
         }
         let v = s.value(self.roots.surface_level, qx, 0, qz).floor() as i32;
-        self.surface_cache.insert((qx, qz), v);
+        self.surf_extra.insert((qx, qz), v);
         v
     }
 
@@ -218,18 +235,26 @@ impl<'a> Aquifer<'a> {
             1,
             4,
         );
-        let mut buffer = vec![0f32; vol.size()];
+        self.surf_min_qx = min_qx;
+        self.surf_min_qz = min_qz;
+        self.surf_sx = vol.sx;
+        self.surf_sz = vol.sz;
+        self.surf_grid.resize(vol.size(), 0);
+        let mut buffer = s.ctx.take_buf(vol.size());
         s.volume(self.roots.surface_level, &vol, &mut buffer);
         let mut max_y = i32::MIN;
+        let sx = vol.sx as usize;
         for z in 0..vol.sz {
+            let row = (z as usize) * sx;
             for x in 0..vol.sx {
                 let level = buffer[vol.index(x, 0, z)].floor() as i32;
-                self.surface_cache.insert((vol.block_x(x), vol.block_z(z)), level);
+                self.surf_grid[row + x as usize] = level;
                 if level > max_y {
                     max_y = level;
                 }
             }
         }
+        s.ctx.put_buf(buffer);
         max_y
     }
 

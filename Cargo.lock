@@ -615,7 +615,9 @@ dependencies = [
 name = "rine-worldgen"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "md-5",
+ "parking_lot",
  "rine-data",
  "serde",
  "serde_json",

@@ -24,7 +24,7 @@ pub type Target = [i64; DIMS];
 #[derive(Clone, Debug)]
 enum Kind {
     Leaf(u16),
-    Sub(Vec<u32>),
+    Sub { start: u32, len: u16 },
 }
 
 #[derive(Clone, Debug)]
@@ -36,11 +36,22 @@ struct Node {
 #[derive(Clone, Debug)]
 pub struct ParameterList {
     nodes: Vec<Node>,
+    children: Vec<u32>,
     root: u32,
 }
 
+enum BuildKind {
+    Leaf(u16),
+    Sub(Vec<u32>),
+}
+
+struct BuildNode {
+    space: Space,
+    kind: BuildKind,
+}
+
 struct Builder {
-    nodes: Vec<Node>,
+    nodes: Vec<BuildNode>,
 }
 
 fn center(span: Span, absolute: bool) -> i64 {
@@ -60,23 +71,19 @@ fn cost(space: &Space) -> i64 {
     space.iter().fold(0i64, |acc, s| acc.wrapping_add((s.1 - s.0).abs()))
 }
 
+#[inline]
 fn param_distance(span: Span, target: i64) -> i64 {
-    let above = target - span.1;
-    let below = span.0 - target;
-    if above > 0 {
-        above
-    } else {
-        below.max(0)
-    }
+    (target - span.1).max(span.0 - target).max(0)
 }
 
+#[inline]
 fn square(v: i64) -> i64 {
     v.wrapping_mul(v)
 }
 
 impl Builder {
-    fn push(&mut self, space: Space, kind: Kind) -> u32 {
-        self.nodes.push(Node { space, kind });
+    fn push(&mut self, space: Space, kind: BuildKind) -> u32 {
+        self.nodes.push(BuildNode { space, kind });
         (self.nodes.len() - 1) as u32
     }
 
@@ -97,7 +104,7 @@ impl Builder {
         for d in 0..DIMS {
             space[d] = bounds[d].expect("sub tree needs a child");
         }
-        self.push(space, Kind::Sub(children))
+        self.push(space, BuildKind::Sub(children))
     }
 
     fn sort_list(&self, list: &mut [u32], dimension: usize, absolute: bool) {
@@ -161,8 +168,8 @@ impl Builder {
         let mut built = Vec::with_capacity(min_buckets.len());
         for &b in &min_buckets {
             let kids = match &self.nodes[b as usize].kind {
-                Kind::Sub(k) => k.clone(),
-                Kind::Leaf(_) => unreachable!("buckets are sub trees"),
+                BuildKind::Sub(k) => k.clone(),
+                BuildKind::Leaf(_) => unreachable!("buckets are sub trees"),
             };
             built.push(self.build(kids));
         }
@@ -177,12 +184,38 @@ impl ParameterList {
         let mut b = Builder { nodes: Vec::new() };
         let leaves: Vec<u32> = points
             .iter()
-            .map(|(space, value)| b.push(*space, Kind::Leaf(*value)))
+            .map(|(space, value)| b.push(*space, BuildKind::Leaf(*value)))
             .collect();
-        let root = b.build(leaves);
-        ParameterList { nodes: b.nodes, root }
+        let build_root = b.build(leaves);
+        let mut nodes = Vec::new();
+        let mut children = Vec::new();
+        fn flatten(src: &[BuildNode], id: u32, nodes: &mut Vec<Node>, children: &mut Vec<u32>) -> u32 {
+            let space = src[id as usize].space;
+            match &src[id as usize].kind {
+                BuildKind::Leaf(v) => {
+                    let idx = nodes.len() as u32;
+                    nodes.push(Node { space, kind: Kind::Leaf(*v) });
+                    idx
+                }
+                BuildKind::Sub(kids) => {
+                    let mut flat_kids = Vec::with_capacity(kids.len());
+                    for &k in kids {
+                        flat_kids.push(flatten(src, k, nodes, children));
+                    }
+                    let start = children.len() as u32;
+                    let len = flat_kids.len() as u16;
+                    children.extend_from_slice(&flat_kids);
+                    let idx = nodes.len() as u32;
+                    nodes.push(Node { space, kind: Kind::Sub { start, len } });
+                    idx
+                }
+            }
+        }
+        let root = flatten(&b.nodes, build_root, &mut nodes, &mut children);
+        ParameterList { nodes, children, root }
     }
 
+    #[inline]
     fn distance(&self, n: u32, target: &Target) -> i64 {
         let space = &self.nodes[n as usize].space;
         let mut d = 0i64;
@@ -194,15 +227,16 @@ impl ParameterList {
 
     /// `RTree.search` with the given candidate (the previous result of this thread, or `None`).
     fn search(&self, n: u32, target: &Target, candidate: Option<u32>) -> u32 {
-        match &self.nodes[n as usize].kind {
+        match self.nodes[n as usize].kind {
             Kind::Leaf(_) => n,
-            Kind::Sub(children) => {
+            Kind::Sub { start, len } => {
                 let mut min_distance = match candidate {
                     None => i64::MAX,
                     Some(c) => self.distance(c, target),
                 };
                 let mut closest = candidate;
-                for &child in children {
+                let kids = &self.children[start as usize..start as usize + len as usize];
+                for &child in kids {
                     let child_distance = self.distance(child, target);
                     if min_distance > child_distance {
                         let leaf = self.search(child, target, closest);
@@ -227,7 +261,7 @@ impl ParameterList {
         let leaf = self.search(self.root, target, None);
         match self.nodes[leaf as usize].kind {
             Kind::Leaf(v) => v,
-            Kind::Sub(_) => unreachable!("search returns leaves"),
+            Kind::Sub { .. } => unreachable!("search returns leaves"),
         }
     }
 }

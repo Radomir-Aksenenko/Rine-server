@@ -17,11 +17,10 @@ pub mod mask;
 
 use std::sync::OnceLock;
 
-use crate::density::tree::Ctx;
 use crate::volume::Vol;
 use crate::overworld::aquifer::Aquifer;
 use crate::overworld::blocks::{Blk, AIR};
-use crate::overworld::{top_material, BiomeMap, Overworld, Samplers};
+use crate::overworld::{top_material, BiomeMap, Overworld};
 use crate::random::{Legacy, Rng};
 
 pub use mask::CarvingMask;
@@ -192,10 +191,8 @@ fn apply_mask<'a>(
     let kinds = Kinds::new(o);
     let (roots, global, rng) = o.aquifer_parts();
     let full = Vol::new(16, height, 16, cx * 16, min_y, cz * 16);
-    let mut samplers = Samplers {
-        tree: o.tree(),
-        ctx: Ctx::cached(o.tree().cache_count),
-    };
+    let mut samplers = o.take_samplers();
+    let mut fresh = o.take_samplers();
     let mut aquifer = Aquifer::new(&mut samplers, roots, global, rng, &full);
 
     mask.visit(|x, z, bottom_y, top_y| {
@@ -215,12 +212,9 @@ fn apply_mask<'a>(
                         let below = world_y - 1;
                         let under = blocks[(((below - min_y) * 16 + z) * 16 + x) as usize];
                         if kinds.dirt[under.0 as usize] {
-                            let fresh = Samplers {
-                                tree: o.tree(),
-                                ctx: Ctx::cached(o.tree().cache_count),
-                            };
+                            fresh.ctx.reset();
                             let under_fluid = kinds.fluid[new_state.0 as usize];
-                            if let Some(top) = top_material(o, fresh, biomes, cx, cz, blocks, heights, world_x, below, world_z, under_fluid) {
+                            if let Some(top) = top_material(o, &mut fresh, biomes, cx, cz, blocks, heights, world_x, below, world_z, under_fluid) {
                                 set_block(blocks, heights, min_y, x, below, z, top);
                             }
                         }
@@ -230,4 +224,6 @@ fn apply_mask<'a>(
             world_y -= 1;
         }
     });
+    o.put_samplers(fresh);
+    o.put_samplers(samplers);
 }

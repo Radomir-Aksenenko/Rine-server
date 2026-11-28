@@ -98,6 +98,52 @@ pub fn wg_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> WgHei
     [surface, ocean]
 }
 
+/// Primes both worldgen heightmaps (`wg_heights`) and all four `FINAL` heightmaps in a single top-down pass.
+pub fn prime_proto_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> (WgHeights, Vec<i32>) {
+    let mut wg0 = vec![min_y; 256];
+    let mut wg1 = vec![min_y; 256];
+    let mut finals = vec![min_y; 256 * FINAL.len()];
+    let mut done = [0u8; 256];
+    let mut remaining = 256u16;
+
+    for rel in (0..height as usize).rev() {
+        let y1 = min_y + rel as i32 + 1;
+        let layer = &blocks[rel * 256..(rel + 1) * 256];
+        for col in 0..256 {
+            let new_bits = tags.opaque_mask(layer[col]) & !done[col] & 0x3F;
+            if new_bits != 0 {
+                if new_bits & 1 != 0 {
+                    wg0[col] = y1;
+                }
+                if new_bits & 2 != 0 {
+                    wg1[col] = y1;
+                }
+                if new_bits & 4 != 0 {
+                    finals[col] = y1;
+                }
+                if new_bits & 8 != 0 {
+                    finals[256 + col] = y1;
+                }
+                if new_bits & 16 != 0 {
+                    finals[512 + col] = y1;
+                }
+                if new_bits & 32 != 0 {
+                    finals[768 + col] = y1;
+                }
+                done[col] |= new_bits;
+                if done[col] == 0x3F {
+                    remaining -= 1;
+                }
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+
+    ([wg0, wg1], finals)
+}
+
 /// `Heightmap.update` for one final-type column after the block at `y` became `blk`. `column` holds the
 /// chunk's blocks; `first` is the current first-available height. Returns the new height.
 pub fn update_column(column: &[u16], tags: &Tags, kind: Kind, min_y: i32, first: i32, x: usize, y: i32, z: usize, blk: u16) -> i32 {

@@ -27,8 +27,38 @@ pub fn resolve_anchor(anchor: &Value, min_gen_y: i32, gen_depth: i32) -> RuleRes
 }
 
 #[derive(Clone, Debug)]
+pub struct BiomeSet {
+    mask: u128,
+    extra: Vec<u16>,
+}
+
+impl BiomeSet {
+    fn from_ids(ids: Vec<u16>) -> Self {
+        let mut mask = 0u128;
+        let mut extra = Vec::new();
+        for id in ids {
+            if id < 128 {
+                mask |= 1u128 << id;
+            } else {
+                extra.push(id);
+            }
+        }
+        Self { mask, extra }
+    }
+
+    #[inline]
+    pub fn contains(&self, id: u16) -> bool {
+        if id < 128 {
+            (self.mask & (1u128 << id)) != 0
+        } else {
+            self.extra.contains(&id)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum Cond {
-    Biome(Vec<u16>),
+    Biome(BiomeSet),
     NoiseThreshold { noise: usize, min: f64, max: f64, is_3d: bool },
     VerticalGradient { rng: Positional, true_at: i32, false_at: i32 },
     YAbove { anchor: i32, multiplier: i32, add_stone_depth: bool },
@@ -211,7 +241,7 @@ impl<'a> RuleCompiler<'a> {
                 for name in list {
                     ids.push(self.biome_index(name)?);
                 }
-                Cond::Biome(ids)
+                Cond::Biome(BiomeSet::from_ids(ids))
             }
             "minecraft:noise_threshold" => {
                 let name = v["noise"].as_str().ok_or("noise")?;

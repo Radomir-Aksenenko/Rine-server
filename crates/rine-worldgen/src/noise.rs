@@ -7,24 +7,23 @@
 use crate::mth::{self, clamp_f32, floor, lerp, lerp3, smoothstep};
 use crate::random::{AnyRng, Positional, Rng};
 
-/// `GradientNoise.GRADIENT`.
-const GRADIENT: [(i32, i32, i32); 16] = [
-    (1, 1, 0),
-    (-1, 1, 0),
-    (1, -1, 0),
-    (-1, -1, 0),
-    (1, 0, 1),
-    (-1, 0, 1),
-    (1, 0, -1),
-    (-1, 0, -1),
-    (0, 1, 1),
-    (0, -1, 1),
-    (0, 1, -1),
-    (0, -1, -1),
-    (1, 1, 0),
-    (0, -1, 1),
-    (-1, 1, 0),
-    (0, -1, -1),
+const GRADIENT_F32: [(f32, f32, f32); 16] = [
+    (1.0, 1.0, 0.0),
+    (-1.0, 1.0, 0.0),
+    (1.0, -1.0, 0.0),
+    (-1.0, -1.0, 0.0),
+    (1.0, 0.0, 1.0),
+    (-1.0, 0.0, 1.0),
+    (1.0, 0.0, -1.0),
+    (-1.0, 0.0, -1.0),
+    (0.0, 1.0, 1.0),
+    (0.0, -1.0, 1.0),
+    (0.0, 1.0, -1.0),
+    (0.0, -1.0, -1.0),
+    (1.0, 1.0, 0.0),
+    (0.0, -1.0, 1.0),
+    (-1.0, 1.0, 0.0),
+    (0.0, -1.0, -1.0),
 ];
 
 /// `Math.nextDown(1.6777216E7)`.
@@ -53,8 +52,8 @@ pub fn wrap(x: f64) -> f64 {
 /// `GradientNoise.Gradient.dot(float, float, float)`: `gx*x + gy*y + gz*z` in float, left to right.
 #[inline]
 fn grad_dot(hash: i32, x: f32, y: f32, z: f32) -> f32 {
-    let (gx, gy, gz) = GRADIENT[(hash & 15) as usize];
-    (gx as f32) * x + (gy as f32) * y + (gz as f32) * z
+    let (gx, gy, gz) = GRADIENT_F32[(hash & 15) as usize];
+    gx * x + gy * y + gz * z
 }
 
 /// Permutation table and random offsets shared by the gradient-noise family
@@ -233,7 +232,7 @@ impl SimplexNoise {
             0.0
         } else {
             t0 *= t0;
-            let (gx, gy, gz) = GRADIENT[index as usize];
+            let (gx, gy, gz) = GRADIENT_F32[index as usize];
             t0 * t0 * (gx as f64 * x + gy as f64 * y + gz as f64 * z)
         }
     }
@@ -720,7 +719,7 @@ fn corner_terms(
     rel_x: f32,
     rel_z: f32,
 ) -> ([f32; 8], [f32; 8]) {
-    let grad = |v: i32| GRADIENT[(base.permute(v) & 15) as usize];
+    let grad = |v: i32| GRADIENT_F32[(base.permute(v) & 15) as usize];
     let xy00 = base.permute(x0.wrapping_add(floor_y));
     let xy01 = base.permute(x0.wrapping_add(floor_y).wrapping_add(1));
     let xy10 = base.permute(x1.wrapping_add(floor_y));
@@ -729,7 +728,7 @@ fn corner_terms(
     let rx1 = rel_x - 1.0;
     let rz1 = rel_z - 1.0;
     // (gx, gy, gz) -> dotXz(x, z) = gx*x + gz*z, and y = gy as float.
-    let dot_xz = |g: (i32, i32, i32), x: f32, z: f32| (g.0 as f32) * x + (g.2 as f32) * z;
+    let dot_xz = |g: (f32, f32, f32), x: f32, z: f32| g.0 * x + g.2 * z;
     let g000 = grad(xy00.wrapping_add(fz));
     let g100 = grad(xy10.wrapping_add(fz));
     let g010 = grad(xy01.wrapping_add(fz));
@@ -748,21 +747,55 @@ fn corner_terms(
         dot_xz(g011, rel_x, rz1),
         dot_xz(g111, rx1, rz1),
     ];
-    let gy = [
-        g000.1 as f32,
-        g100.1 as f32,
-        g010.1 as f32,
-        g110.1 as f32,
-        g001.1 as f32,
-        g101.1 as f32,
-        g011.1 as f32,
-        g111.1 as f32,
-    ];
+    let gy = [g000.1, g100.1, g010.1, g110.1, g001.1, g101.1, g011.1, g111.1];
     (d, gy)
 }
 
-/// Shared body of `addToVolumeVanilla`. `y_terms(indexY)` yields `(floorY, alphaY, fudgedRelY)`
-/// for the Y coordinate of a block row, given the block's `y` (already scaled).
+/// Advance `(d, gy)` by +1 in `floor_y`: the old top 4 corners become the bottom 4, and only the
+/// 4 new top corners at `floor_y + 1` are fetched.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn step_corner_terms_y(
+    base: &GradientBase,
+    x0: i32,
+    x1: i32,
+    floor_y: i32,
+    floor_z: i32,
+    rel_x: f32,
+    rel_z: f32,
+    d: &mut [f32; 8],
+    gy: &mut [f32; 8],
+) {
+    let grad = |v: i32| GRADIENT_F32[(base.permute(v) & 15) as usize];
+    let xy01 = base.permute(x0.wrapping_add(floor_y).wrapping_add(1));
+    let xy11 = base.permute(x1.wrapping_add(floor_y).wrapping_add(1));
+    let fz = floor_z;
+    let rx1 = rel_x - 1.0;
+    let rz1 = rel_z - 1.0;
+    let dot_xz = |g: (f32, f32, f32), x: f32, z: f32| g.0 * x + g.2 * z;
+    let g010 = grad(xy01.wrapping_add(fz));
+    let g110 = grad(xy11.wrapping_add(fz));
+    let g011 = grad(xy01.wrapping_add(fz).wrapping_add(1));
+    let g111 = grad(xy11.wrapping_add(fz).wrapping_add(1));
+    d[0] = d[2];
+    d[1] = d[3];
+    d[4] = d[6];
+    d[5] = d[7];
+    d[2] = dot_xz(g010, rel_x, rel_z);
+    d[3] = dot_xz(g110, rx1, rel_z);
+    d[6] = dot_xz(g011, rel_x, rz1);
+    d[7] = dot_xz(g111, rx1, rz1);
+    gy[0] = gy[2];
+    gy[1] = gy[3];
+    gy[4] = gy[6];
+    gy[5] = gy[7];
+    gy[2] = g010.1;
+    gy[3] = g110.1;
+    gy[6] = g011.1;
+    gy[7] = g111.1;
+}
+
+/// Shared body of `addToVolumeVanilla` with precomputed per-Y terms and a fast path when Y is constant.
 #[inline]
 fn add_volume_body(
     base: &GradientBase,
@@ -770,9 +803,50 @@ fn add_volume_body(
     vol: &Vol,
     xz_scale: f64,
     amplitude: f32,
-    y_terms: &dyn Fn(i32) -> (i32, f32, f32),
+    y_const: bool,
+    y_terms: &[(i32, f32, f32)],
 ) {
+    let sy = vol.sy as usize;
     let mut index = 0usize;
+    if y_const {
+        let (floor_y, alpha_y, rel_y) = y_terms[0];
+        let one = rel_y - 1.0;
+        for iz in 0..vol.sz {
+            let z = wrap(vol.block_z(iz) as f64 * xz_scale) + base.offset_z;
+            let floor_z = floor(z);
+            let rel_z = (z - floor_z as f64) as f32;
+            let alpha_z = smoothstep(rel_z);
+            for ix in 0..vol.sx {
+                let x = wrap(vol.block_x(ix) as f64 * xz_scale) + base.offset_x;
+                let floor_x = floor(x);
+                let rel_x = (x - floor_x as f64) as f32;
+                let x0 = base.permute(floor_x);
+                let x1 = base.permute(floor_x.wrapping_add(1));
+                let alpha_x = smoothstep(rel_x);
+                let (d, gy) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
+                let value = lerp3(
+                    alpha_x,
+                    alpha_y,
+                    alpha_z,
+                    d[0] + gy[0] * rel_y,
+                    d[1] + gy[1] * rel_y,
+                    d[2] + gy[2] * one,
+                    d[3] + gy[3] * one,
+                    d[4] + gy[4] * rel_y,
+                    d[5] + gy[5] * rel_y,
+                    d[6] + gy[6] * one,
+                    d[7] + gy[7] * one,
+                );
+                let delta = amplitude * value;
+                for o in &mut out[index..index + sy] {
+                    *o = *o + delta;
+                }
+                index += sy;
+            }
+        }
+        return;
+    }
+
     for iz in 0..vol.sz {
         let z = wrap(vol.block_z(iz) as f64 * xz_scale) + base.offset_z;
         let floor_z = floor(z);
@@ -785,16 +859,23 @@ fn add_volume_body(
             let x0 = base.permute(floor_x);
             let x1 = base.permute(floor_x.wrapping_add(1));
             let alpha_x = smoothstep(rel_x);
-            let mut last_floor_y = i32::MIN;
+            let mut last_floor_y: Option<i32> = None;
             let mut d = [0f32; 8];
             let mut gy = [0f32; 8];
-            for iy in 0..vol.sy {
-                let (floor_y, alpha_y, rel_y) = y_terms(iy);
-                if last_floor_y != floor_y {
-                    let (nd, ng) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
-                    d = nd;
-                    gy = ng;
-                    last_floor_y = floor_y;
+            let col = &mut out[index..index + sy];
+            for (iy, &(floor_y, alpha_y, rel_y)) in y_terms.iter().enumerate() {
+                match last_floor_y {
+                    Some(prev) if prev == floor_y => {}
+                    Some(prev) if prev.wrapping_add(1) == floor_y => {
+                        step_corner_terms_y(base, x0, x1, floor_y, floor_z, rel_x, rel_z, &mut d, &mut gy);
+                        last_floor_y = Some(floor_y);
+                    }
+                    _ => {
+                        let (nd, ng) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
+                        d = nd;
+                        gy = ng;
+                        last_floor_y = Some(floor_y);
+                    }
                 }
                 let one = rel_y - 1.0;
                 let value = lerp3(
@@ -810,10 +891,37 @@ fn add_volume_body(
                     d[6] + gy[6] * one,
                     d[7] + gy[7] * one,
                 );
-                out[index] = out[index] + amplitude * value;
-                index += 1;
+                col[iy] = col[iy] + amplitude * value;
             }
+            index += sy;
         }
+    }
+}
+
+#[inline]
+fn run_with_y_terms(
+    base: &GradientBase,
+    out: &mut [f32],
+    vol: &Vol,
+    xz_scale: f64,
+    y_scale: f64,
+    amplitude: f32,
+    mut make_y: impl FnMut(i32) -> (i32, f32, f32),
+) {
+    let sy = vol.sy as usize;
+    let y_const = vol.sy == 1 || y_scale == 0.0;
+    if y_const {
+        let single = [make_y(0)];
+        add_volume_body(base, out, vol, xz_scale, amplitude, true, &single);
+    } else if sy <= 512 {
+        let mut stack = [(0i32, 0f32, 0f32); 512];
+        for (iy, slot) in stack[..sy].iter_mut().enumerate() {
+            *slot = make_y(iy as i32);
+        }
+        add_volume_body(base, out, vol, xz_scale, amplitude, false, &stack[..sy]);
+    } else {
+        let terms: Vec<(i32, f32, f32)> = (0..vol.sy).map(make_y).collect();
+        add_volume_body(base, out, vol, xz_scale, amplitude, false, &terms);
     }
 }
 
@@ -828,7 +936,7 @@ impl PerlinNoise {
         amplitude: f32,
     ) {
         let base = &self.base;
-        add_volume_body(base, out, vol, xz_scale, amplitude, &|iy| {
+        run_with_y_terms(base, out, vol, xz_scale, y_scale, amplitude, |iy| {
             let y = wrap(vol.block_y(iy) as f64 * y_scale) + base.offset_y;
             let floor_y = floor(y);
             let rel_y = (y - floor_y as f64) as f32;
@@ -848,7 +956,7 @@ impl SmearedPerlinNoise {
         amplitude: f32,
     ) {
         let base = &self.base;
-        add_volume_body(base, out, vol, xz_scale, amplitude, &|iy| {
+        run_with_y_terms(base, out, vol, xz_scale, y_scale, amplitude, |iy| {
             let original_y = vol.block_y(iy) as f64 * y_scale;
             let y = wrap(original_y) + base.offset_y;
             let floor_y = floor(y);

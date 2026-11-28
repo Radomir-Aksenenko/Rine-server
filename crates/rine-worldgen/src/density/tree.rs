@@ -161,11 +161,12 @@ struct CacheCell {
 /// `SamplerContext`. `cells == None` is `EMPTY_UNCACHED`: cache nodes pass through.
 pub struct Ctx {
     cells: Option<Vec<CacheCell>>,
+    pool: Vec<Vec<f32>>,
 }
 
 impl Ctx {
     pub fn uncached() -> Self {
-        Self { cells: None }
+        Self { cells: None, pool: Vec::new() }
     }
 
     pub fn cached(cache_count: usize) -> Self {
@@ -180,6 +181,38 @@ impl Ctx {
                     })
                     .collect(),
             ),
+            pool: Vec::with_capacity(16),
+        }
+    }
+
+    /// Clear cached keys/volumes while keeping backing buffer capacities and the scratch pool warm.
+    pub fn reset(&mut self) {
+        if let Some(cells) = &mut self.cells {
+            for cell in cells {
+                cell.volume = None;
+                cell.value_key = 0;
+                cell.value = f32::NAN;
+            }
+        }
+    }
+
+    /// Rent a scratch buffer of exact length `len` from the pool.
+    #[inline]
+    pub fn take_buf(&mut self, len: usize) -> Vec<f32> {
+        match self.pool.pop() {
+            Some(mut b) => {
+                b.resize(len, 0.0);
+                b
+            }
+            None => vec![0f32; len],
+        }
+    }
+
+    /// Return a scratch buffer to the pool for reuse.
+    #[inline]
+    pub fn put_buf(&mut self, b: Vec<f32>) {
+        if self.pool.len() < 32 {
+            self.pool.push(b);
         }
     }
 }
@@ -244,9 +277,65 @@ pub struct Tree {
     pub nodes: Vec<Node>,
     pub noises: Vec<NoiseStack>,
     pub cache_count: usize,
+    y_free_no_cache: Vec<bool>,
 }
 
 impl Tree {
+    pub fn new(nodes: Vec<Node>, noises: Vec<NoiseStack>, cache_count: usize) -> Self {
+        let mut tree = Self {
+            y_free_no_cache: vec![false; nodes.len()],
+            nodes,
+            noises,
+            cache_count,
+        };
+        let n = tree.nodes.len();
+        let mut memo = vec![None; n];
+        for i in 0..n {
+            tree.y_free_no_cache[i] = Self::compute_y_free_no_cache(&tree.nodes, i as u32, &mut memo);
+        }
+        tree
+    }
+
+    fn compute_y_free_no_cache(nodes: &[Node], id: u32, memo: &mut [Option<bool>]) -> bool {
+        if let Some(v) = memo[id as usize] {
+            return v;
+        }
+        let all = |ids: &[u32], memo: &mut [Option<bool>]| {
+            ids.iter().all(|&c| Self::compute_y_free_no_cache(nodes, c, memo))
+        };
+        let v = match &nodes[id as usize] {
+            Node::Const(_) | Node::Opaque(_) | Node::ShiftB { .. } => true,
+            Node::Passthrough(a)
+            | Node::AddC(a, _)
+            | Node::SubC(_, a)
+            | Node::MulC(a, _)
+            | Node::DivC(_, a)
+            | Node::MinC(a, _)
+            | Node::MaxC(a, _)
+            | Node::Unary(_, a)
+            | Node::Clamp(a, _, _) => all(&[*a], memo),
+            Node::Add(a, b)
+            | Node::Sub(a, b)
+            | Node::Mul(a, b)
+            | Node::Div(a, b)
+            | Node::Min(a, b, _)
+            | Node::Max(a, b, _) => all(&[*a, *b], memo),
+            Node::Lerp(a, b, c) => all(&[*a, *b, *c], memo),
+            Node::RangeChoice { input, in_range, out_range, .. } => all(&[*input, *in_range, *out_range], memo),
+            Node::IntervalSelect { input, children, .. } => all(&[*input], memo) && all(children, memo),
+            Node::Spline { coords, .. } => all(coords, memo),
+            Node::NoiseSample { y, .. } => *y == 0.0,
+            Node::ShiftedXz { shift_x, shift_z, y, .. } => *y == 0.0 && all(&[*shift_x, *shift_z], memo),
+            Node::ShiftedXyz { .. }
+            | Node::Interpolated(_)
+            | Node::FindTopSurface { .. }
+            | Node::Cache { .. } => false,
+            Node::Gradient { axis, .. } => *axis != Axis::Y,
+        };
+        memo[id as usize] = Some(v);
+        v
+    }
+
     /// Whether node `id` gives the same value at every y of a column (no Y gradient, every noise sampled
     /// with a zero y scale, no interpolation or surface search). Conservative: `false` when unsure.
     pub fn y_free(&self, id: u32) -> bool {
@@ -254,7 +343,7 @@ impl Tree {
             if let Some(v) = memo[id as usize] {
                 return v;
             }
-            let mut all = |ids: &[u32], memo: &mut Vec<Option<bool>>| ids.iter().all(|&c| walk(t, c, memo));
+            let all = |ids: &[u32], memo: &mut Vec<Option<bool>>| ids.iter().all(|&c| walk(t, c, memo));
             let v = match &t.nodes[id as usize] {
                 Node::Const(_) | Node::Opaque(_) => true,
                 Node::Passthrough(a) | Node::AddC(a, _) | Node::SubC(_, a) | Node::MulC(a, _) | Node::DivC(_, a) => all(&[*a], memo),
@@ -367,8 +456,16 @@ impl Tree {
                 self.value(children[idx], ctx, x, y, z)
             }
             Node::Spline { coords, sp } => {
-                let vals: Vec<f32> = coords.iter().map(|&c| self.value(c, ctx, x, y, z)).collect();
-                spline::eval(sp, &|slot| vals[slot])
+                if coords.len() <= 8 {
+                    let mut vals = [0f32; 8];
+                    for (i, &c) in coords.iter().enumerate() {
+                        vals[i] = self.value(c, ctx, x, y, z);
+                    }
+                    spline::eval_coords(sp, &vals[..coords.len()])
+                } else {
+                    let vals: Vec<f32> = coords.iter().map(|&c| self.value(c, ctx, x, y, z)).collect();
+                    spline::eval_coords(sp, &vals)
+                }
             }
             Node::NoiseSample { noise, xz, y: ys } => {
                 self.noises[*noise].get_value(x as f64 * xz, y as f64 * ys, z as f64 * xz)
@@ -453,7 +550,23 @@ impl Tree {
     /// `sampleVolume`: writes the value of every block of `vol` into `out` (layout of `Vol::index`).
     pub fn volume(&self, id: u32, ctx: &mut Ctx, vol: &Vol, out: &mut [f32]) {
         debug_assert_eq!(out.len(), vol.size());
-        match &self.nodes[id as usize] {
+        let node = &self.nodes[id as usize];
+        if vol.sy > 1
+            && self.y_free_no_cache[id as usize]
+            && !matches!(node, Node::Const(_) | Node::Opaque(_) | Node::Passthrough(_))
+        {
+            let row = Vol::with_step(vol.sx, 1, vol.sz, vol.mx, vol.my, vol.mz, vol.stx, vol.sty, vol.stz);
+            let mut buf = ctx.take_buf(row.size());
+            self.volume(id, ctx, &row, &mut buf);
+            let sy = vol.sy as usize;
+            for (col, &v) in buf.iter().enumerate() {
+                let start = col * sy;
+                out[start..start + sy].fill(v);
+            }
+            ctx.put_buf(buf);
+            return;
+        }
+        match node {
             Node::Const(c) | Node::Opaque(c) => out.fill(*c),
             Node::Passthrough(a) => self.volume(*a, ctx, vol, out),
             Node::Add(a, b) => {
@@ -462,6 +575,7 @@ impl Tree {
                 for (o, r) in out.iter_mut().zip(&r) {
                     *o = *o + r;
                 }
+                ctx.put_buf(r);
             }
             Node::AddC(a, c) => {
                 self.volume(*a, ctx, vol, out);
@@ -476,6 +590,7 @@ impl Tree {
                     // SubSampler adds the negated right value (addTo(-r)).
                     *o = *o + (-r);
                 }
+                ctx.put_buf(r);
             }
             Node::SubC(c, r) => {
                 self.volume(*r, ctx, vol, out);
@@ -489,6 +604,7 @@ impl Tree {
                 for (o, r) in out.iter_mut().zip(&r) {
                     *o = *o * r;
                 }
+                ctx.put_buf(r);
             }
             Node::MulC(a, c) => {
                 self.volume(*a, ctx, vol, out);
@@ -502,6 +618,7 @@ impl Tree {
                 for (o, r) in out.iter_mut().zip(&r) {
                     *o = *o / r;
                 }
+                ctx.put_buf(r);
             }
             Node::DivC(c, r) => {
                 self.volume(*r, ctx, vol, out);
@@ -509,23 +626,31 @@ impl Tree {
                     *o = c / *o;
                 }
             }
-            Node::Min(a, b, _) => {
+            Node::Min(a, b, right_min) => {
                 self.volume(*a, ctx, vol, out);
+                if *right_min != f32::NEG_INFINITY && out.iter().all(|&o| o <= *right_min) {
+                    return;
+                }
                 let r = self.tmp(*b, ctx, vol);
                 for (o, &r) in out.iter_mut().zip(&r) {
                     if r < *o {
                         *o = r;
                     }
                 }
+                ctx.put_buf(r);
             }
-            Node::Max(a, b, _) => {
+            Node::Max(a, b, right_max) => {
                 self.volume(*a, ctx, vol, out);
+                if *right_max != f32::INFINITY && out.iter().all(|&o| o >= *right_max) {
+                    return;
+                }
                 let r = self.tmp(*b, ctx, vol);
                 for (o, &r) in out.iter_mut().zip(&r) {
                     if r > *o {
                         *o = r;
                     }
                 }
+                ctx.put_buf(r);
             }
             Node::MinC(a, c) => {
                 self.volume(*a, ctx, vol, out);
@@ -557,6 +682,27 @@ impl Tree {
             }
             Node::Lerp(alpha, first, second) => {
                 self.volume(*alpha, ctx, vol, out);
+                let mut has_zero = false;
+                let mut has_one = false;
+                let mut has_mid = false;
+                for &a in out.iter() {
+                    if a == 0.0 {
+                        has_zero = true;
+                    } else if a == 1.0 {
+                        has_one = true;
+                    } else {
+                        has_mid = true;
+                        break;
+                    }
+                }
+                if !has_mid && !has_one {
+                    self.volume(*first, ctx, vol, out);
+                    return;
+                }
+                if !has_mid && !has_zero {
+                    self.volume(*second, ctx, vol, out);
+                    return;
+                }
                 let f = self.tmp(*first, ctx, vol);
                 let s = self.tmp(*second, ctx, vol);
                 for (i, o) in out.iter_mut().enumerate() {
@@ -569,6 +715,8 @@ impl Tree {
                         lerp(a, f[i], s[i])
                     };
                 }
+                ctx.put_buf(f);
+                ctx.put_buf(s);
             }
             Node::RangeChoice {
                 input,
@@ -577,8 +725,30 @@ impl Tree {
                 in_range,
                 out_range,
             } => {
-                self.volume(*in_range, ctx, vol, out);
                 let inp = self.tmp(*input, ctx, vol);
+                let mut any_in = false;
+                let mut any_out = false;
+                for &v in &inp {
+                    if v >= *min && v < *max {
+                        any_in = true;
+                    } else {
+                        any_out = true;
+                    }
+                    if any_in && any_out {
+                        break;
+                    }
+                }
+                if !any_out {
+                    ctx.put_buf(inp);
+                    self.volume(*in_range, ctx, vol, out);
+                    return;
+                }
+                if !any_in {
+                    ctx.put_buf(inp);
+                    self.volume(*out_range, ctx, vol, out);
+                    return;
+                }
+                self.volume(*in_range, ctx, vol, out);
                 let outr = self.tmp(*out_range, ctx, vol);
                 for (i, o) in out.iter_mut().enumerate() {
                     let v = inp[i];
@@ -586,6 +756,8 @@ impl Tree {
                         *o = outr[i];
                     }
                 }
+                ctx.put_buf(inp);
+                ctx.put_buf(outr);
             }
             Node::IntervalSelect {
                 input,
@@ -593,16 +765,52 @@ impl Tree {
                 children,
             } => {
                 self.volume(*input, ctx, vol, out);
-                let bufs: Vec<Vec<f32>> = children.iter().map(|&c| self.tmp(c, ctx, vol)).collect();
-                for (i, o) in out.iter_mut().enumerate() {
-                    let idx = select_index(thresholds, children.len(), *o);
-                    *o = bufs[idx][i];
+                if children.len() <= 64 {
+                    let mut mask = 0u64;
+                    for &v in out.iter() {
+                        mask |= 1u64 << select_index(thresholds, children.len(), v);
+                    }
+                    if mask.count_ones() == 1 {
+                        let idx = mask.trailing_zeros() as usize;
+                        self.volume(children[idx], ctx, vol, out);
+                        return;
+                    }
+                    let bufs: Vec<Vec<f32>> = (0..children.len())
+                        .map(|ci| {
+                            if (mask & (1u64 << ci)) != 0 {
+                                self.tmp(children[ci], ctx, vol)
+                            } else {
+                                Vec::new()
+                            }
+                        })
+                        .collect();
+                    for (i, o) in out.iter_mut().enumerate() {
+                        let idx = select_index(thresholds, children.len(), *o);
+                        *o = bufs[idx][i];
+                    }
+                    for b in bufs {
+                        if !b.is_empty() {
+                            ctx.put_buf(b);
+                        }
+                    }
+                } else {
+                    let bufs: Vec<Vec<f32>> = children.iter().map(|&c| self.tmp(c, ctx, vol)).collect();
+                    for (i, o) in out.iter_mut().enumerate() {
+                        let idx = select_index(thresholds, children.len(), *o);
+                        *o = bufs[idx][i];
+                    }
+                    for b in bufs {
+                        ctx.put_buf(b);
+                    }
                 }
             }
             Node::Spline { coords, sp } => {
                 let bufs: Vec<Vec<f32>> = coords.iter().map(|&c| self.tmp(c, ctx, vol)).collect();
                 for (i, o) in out.iter_mut().enumerate() {
-                    *o = spline::eval(sp, &|slot| bufs[slot][i]);
+                    *o = spline::eval_bufs(sp, &bufs, i);
+                }
+                for b in bufs {
+                    ctx.put_buf(b);
                 }
             }
             Node::NoiseSample { noise, xz, y: ys } => {
@@ -633,6 +841,7 @@ impl Tree {
                         }
                     }
                 }
+                ctx.put_buf(sz_buf);
             }
             Node::ShiftedXyz {
                 shift_x,
@@ -660,10 +869,13 @@ impl Tree {
                         }
                     }
                 }
+                ctx.put_buf(sy_buf);
+                ctx.put_buf(sz_buf);
             }
             Node::ShiftB { noise } => {
                 let tv = Vol::with_step(vol.sz, vol.sx, 1, vol.mz, vol.mx, 0, vol.stz, vol.stx, 1);
-                let mut tb = vec![0f32; tv.size()];
+                let mut tb = ctx.take_buf(tv.size());
+                tb.fill(0.0);
                 self.noises[*noise].add_to_volume(&mut tb, &tv, 0.25, 0.25, 4.0);
                 for z in 0..vol.sz {
                     for x in 0..vol.sx {
@@ -673,6 +885,7 @@ impl Tree {
                         }
                     }
                 }
+                ctx.put_buf(tb);
             }
             Node::Gradient { .. } => {
                 let node = &self.nodes[id as usize];
@@ -697,7 +910,7 @@ impl Tree {
                 } else {
                     // YSampler: evaluate on a single-row volume at y = 0, then broadcast down Y.
                     let row = Vol::with_step(vol.sx, 1, vol.sz, vol.mx, 0, vol.mz, vol.stx, vol.sty, vol.stz);
-                    let mut buf = vec![0f32; row.size()];
+                    let mut buf = ctx.take_buf(row.size());
                     self.find_top_surface_volume(*density, *upper, *lower, *cell_height, ctx, &row, &mut buf);
                     for z in 0..vol.sz {
                         for x in 0..vol.sx {
@@ -707,6 +920,7 @@ impl Tree {
                             }
                         }
                     }
+                    ctx.put_buf(buf);
                 }
             }
             Node::Cache { id: cache_id, input } => {
@@ -740,8 +954,9 @@ impl Tree {
         }
     }
 
+    #[inline]
     fn tmp(&self, id: u32, ctx: &mut Ctx, vol: &Vol) -> Vec<f32> {
-        let mut b = vec![0f32; vol.size()];
+        let mut b = ctx.take_buf(vol.size());
         self.volume(id, ctx, vol, &mut b);
         b
     }
@@ -800,7 +1015,7 @@ impl Tree {
                 1,
                 1,
             );
-            let mut block = vec![0f32; block_vol.size()];
+            let mut block = ctx.take_buf(block_vol.size());
             self.interp_block_step(info, ctx, &block_vol, &mut block);
             for z in 0..vol.sz {
                 for x in 0..vol.sx {
@@ -810,6 +1025,7 @@ impl Tree {
                     }
                 }
             }
+            ctx.put_buf(block);
         }
     }
 
@@ -844,7 +1060,7 @@ impl Tree {
             cy,
             cxz,
         );
-        let mut cb = vec![0f32; cell_vol.size()];
+        let mut cb = ctx.take_buf(cell_vol.size());
         self.volume(info.input, ctx, &cell_vol, &mut cb);
         for cz in 0..count_z {
             let next_z = (cz + 1).min(cell_vol.sz - 1);
@@ -875,6 +1091,7 @@ impl Tree {
                 }
             }
         }
+        ctx.put_buf(cb);
     }
 
     /// `SamplerContext.sampleValueCached` (identity when caches are disabled).
@@ -916,11 +1133,17 @@ impl Tree {
             cell.volume != Some(*vol) || cell.buffer.is_empty()
         };
         if stale {
-            let mut buf = vec![0f32; vol.size()];
+            let mut buf = {
+                let cells = ctx.cells.as_mut().expect("caches enabled");
+                std::mem::take(&mut cells[id].buffer)
+            };
+            buf.resize(vol.size(), 0.0);
             self.volume(input, ctx, vol, &mut buf);
             let cells = ctx.cells.as_mut().expect("caches enabled");
             cells[id].volume = Some(*vol);
+            out.copy_from_slice(&buf);
             cells[id].buffer = buf;
+            return;
         }
         let cells = ctx.cells.as_ref().expect("caches enabled");
         out.copy_from_slice(&cells[id].buffer);

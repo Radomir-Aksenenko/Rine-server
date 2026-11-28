@@ -90,11 +90,7 @@ impl Builder {
     }
 
     pub fn into_tree(self) -> Tree {
-        Tree {
-            nodes: self.nodes,
-            noises: self.noises,
-            cache_count: self.cache_count,
-        }
+        Tree::new(self.nodes, self.noises, self.cache_count)
     }
 
     fn push(&mut self, node: Node) -> u32 {

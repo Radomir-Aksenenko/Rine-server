@@ -12,6 +12,7 @@ pub const AIR: Blk = Blk(0);
 
 pub struct Interner {
     names: Vec<String>,
+    fluid: Vec<bool>,
     index: HashMap<String, u16>,
     defaults: HashMap<String, String>,
 }
@@ -27,6 +28,7 @@ impl Interner {
         }
         let mut interner = Interner {
             names: Vec::new(),
+            fluid: Vec::new(),
             index: HashMap::new(),
             defaults,
         };
@@ -47,7 +49,9 @@ impl Interner {
             return Blk(i);
         }
         let i = self.names.len() as u16;
+        let is_fluid = state.starts_with("minecraft:water") || state.starts_with("minecraft:lava");
         self.names.push(state.clone());
+        self.fluid.push(is_fluid);
         self.index.insert(state, i);
         Blk(i)
     }
@@ -62,9 +66,9 @@ impl Interner {
     }
 
     /// `!state.getFluidState().isEmpty()`: water and lava carry a fluid.
+    #[inline]
     pub fn is_fluid(&self, b: Blk) -> bool {
-        let n = &self.names[b.0 as usize];
-        n.starts_with("minecraft:water") || n.starts_with("minecraft:lava")
+        self.fluid[b.0 as usize]
     }
 
     /// `BlockState.is(block)` by block id (the part before `[`).
