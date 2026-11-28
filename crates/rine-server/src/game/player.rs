@@ -48,9 +48,12 @@ impl Inventory {
             return 0;
         }
         let max = max_stack(stack.item);
+        const ADD_ORDER: [usize; 36] = [
+            36, 37, 38, 39, 40, 41, 42, 43, 44,
+            9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+        ];
         let mut count = stack.count;
-        let order: Vec<usize> = (36..45).chain(9..36).collect();
-        for &i in &order {
+        for &i in &ADD_ORDER {
             let s = &mut self.slots[i];
             if s.same_kind(&stack) && s.count < max {
                 let n = (max - s.count).min(count);
@@ -61,7 +64,7 @@ impl Inventory {
                 }
             }
         }
-        for &i in &order {
+        for &i in &ADD_ORDER {
             if self.slots[i].is_empty() {
                 let n = max.min(count);
                 self.slots[i] = stack.with_count(n);
@@ -175,7 +178,7 @@ impl Player {
             inbound: np.inbound,
             outbound: np.outbound,
             alive: np.alive,
-            out: Vec::with_capacity(64),
+            out: Vec::with_capacity(32),
             pos: spawn,
             yaw: 0.0,
             pitch: 0.0,
@@ -245,7 +248,7 @@ impl Player {
 
     pub fn flush(&mut self) {
         if !self.out.is_empty() {
-            let v = std::mem::replace(&mut self.out, Vec::with_capacity(64));
+            let v = std::mem::take(&mut self.out);
             let n: usize = v.iter().map(|b| b.len()).sum();
             self.backlog.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
             let _ = self.outbound.send(Out::Batch(v));

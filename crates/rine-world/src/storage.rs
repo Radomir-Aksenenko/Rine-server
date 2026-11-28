@@ -52,6 +52,7 @@ struct RegionFile {
     file: File,
     entries: [(u32, u32); 1024],
     used: Vec<bool>,
+    free_hint: usize,
     last_touch: u64,
 }
 
@@ -84,7 +85,8 @@ impl RegionFile {
                 }
             }
         }
-        Some(Self { file, entries, used, last_touch: 0 })
+        let free_hint = (HEADER_SECTORS as usize..used.len()).find(|&i| !used[i]).unwrap_or(used.len());
+        Some(Self { file, entries, used, free_hint, last_touch: 0 })
     }
 
     fn open_or_create(path: &Path, magic: &[u8; 8]) -> Option<Self> {
@@ -100,7 +102,13 @@ impl RegionFile {
         let mut hdr = vec![0u8; HEADER_BYTES];
         hdr[..8].copy_from_slice(magic);
         file.write_all(&hdr).ok()?;
-        Some(Self { file, entries: [(0, 0); 1024], used: vec![true; HEADER_SECTORS as usize], last_touch: 0 })
+        Some(Self {
+            file,
+            entries: [(0, 0); 1024],
+            used: vec![true; HEADER_SECTORS as usize],
+            free_hint: HEADER_SECTORS as usize,
+            last_touch: 0,
+        })
     }
 
     fn read_chunk(&mut self, slot: usize, out: &mut Vec<u8>) -> bool {
@@ -118,9 +126,33 @@ impl RegionFile {
 
     fn write_chunk(&mut self, slot: usize, payload: &[u8], flag: bool) -> std::io::Result<()> {
         let need = payload.len().div_ceil(SECTOR).max(1) as u32;
+        self.write_sectors(slot, payload.len(), need, flag, |file| {
+            file.write_all(payload)?;
+            let rem = payload.len() % SECTOR;
+            if rem != 0 {
+                file.write_all(&ZERO_SECTOR[..SECTOR - rem])?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_chunk_padded(&mut self, slot: usize, padded: &[u8], payload_len: usize, flag: bool) -> std::io::Result<()> {
+        let need = payload_len.div_ceil(SECTOR).max(1) as u32;
+        self.write_sectors(slot, payload_len, need, flag, |file| file.write_all(padded))
+    }
+
+    fn write_sectors(
+        &mut self,
+        slot: usize,
+        payload_len: usize,
+        need: u32,
+        flag: bool,
+        write_body: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let start = self.free_hint.max(HEADER_SECTORS as usize);
         let mut run = 0usize;
         let mut free_off = None;
-        for i in HEADER_SECTORS as usize..self.used.len() {
+        for i in start..self.used.len() {
             if !self.used[i] {
                 run += 1;
                 if run == need as usize {
@@ -141,12 +173,8 @@ impl RegionFile {
         };
         // Write payload + padding into free sectors BEFORE updating the header slot.
         self.file.seek(SeekFrom::Start(off as u64 * SECTOR as u64))?;
-        self.file.write_all(payload)?;
-        let rem = payload.len() % SECTOR;
-        if rem != 0 {
-            self.file.write_all(&ZERO_SECTOR[..SECTOR - rem])?;
-        }
-        let word = ((payload.len() as u32) & LEN_MASK) | if flag { FLAG_BIT } else { 0 };
+        write_body(&mut self.file)?;
+        let word = ((payload_len as u32) & LEN_MASK) | if flag { FLAG_BIT } else { 0 };
         let mut rec = [0u8; 8];
         rec[..4].copy_from_slice(&off.to_le_bytes());
         rec[4..].copy_from_slice(&word.to_le_bytes());
@@ -154,6 +182,13 @@ impl RegionFile {
         self.file.write_all(&rec)?;
 
         self.used[off as usize..(off + need) as usize].fill(true);
+        if off as usize == self.free_hint {
+            let mut next = off as usize + need as usize;
+            while next < self.used.len() && self.used[next] {
+                next += 1;
+            }
+            self.free_hint = next;
+        }
         let (old_off, old_word) = self.entries[slot];
         let old_len = old_word & LEN_MASK;
         if old_off >= HEADER_SECTORS && old_len > 0 {
@@ -161,6 +196,9 @@ impl RegionFile {
             let s = old_off as usize;
             let e = (s + old_need).min(self.used.len());
             self.used[s..e].fill(false);
+            if s < self.free_hint {
+                self.free_hint = s;
+            }
         }
         self.entries[slot] = (off, word);
         Ok(())
@@ -180,6 +218,9 @@ impl RegionFile {
             let s = old_off as usize;
             let e = (s + old_need).min(self.used.len());
             self.used[s..e].fill(false);
+            if s < self.free_hint {
+                self.free_hint = s;
+            }
         }
         self.entries[slot] = (0, 0);
     }
@@ -254,6 +295,18 @@ impl RegionPool {
         let mut g = rf.lock();
         g.last_touch = touch;
         let _ = g.write_chunk(Self::slot(p), payload, flag);
+    }
+
+    pub(crate) fn save_slot_padded(&self, p: ChunkPos, buf: &mut Vec<u8>, payload_len: usize, flag: bool) {
+        let Some(rf) = self.get_region(Self::key(p), true) else { return };
+        let padded_len = payload_len.div_ceil(SECTOR).max(1) * SECTOR;
+        if buf.len() < padded_len {
+            buf.resize(padded_len, 0);
+        }
+        let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut g = rf.lock();
+        g.last_touch = touch;
+        let _ = g.write_chunk_padded(Self::slot(p), &buf[..padded_len], payload_len, flag);
     }
 
     pub(crate) fn slot_flag(&self, p: ChunkPos) -> Option<bool> {
@@ -341,8 +394,9 @@ impl RegionStore {
             sc.comp[..4].copy_from_slice(MAGIC);
             sc.comp[4..8].copy_from_slice(&(raw_len as u32).to_le_bytes());
             let Ok(written) = lz4_flex::block::compress_into(&sc.raw, &mut sc.comp[8..]) else { return };
-            sc.comp.truncate(8 + written);
-            self.pool.save_slot(c.pos, &sc.comp, false);
+            let payload_len = 8 + written;
+            sc.comp.truncate(payload_len);
+            self.pool.save_slot_padded(c.pos, &mut sc.comp, payload_len, false);
         });
     }
 
@@ -368,58 +422,27 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
             }
             Some(arr) => {
                 // palette + u8 indices when palette <= 256, else raw
-                let mut table = [(u32::MAX, 0u8); 512];
-                let mut pal = [0u16; 256];
-                let mut pal_len = 0usize;
-                let mut idx = [0u8; 4096];
-                let mut overflow = false;
-                let mut prev_state = u16::MAX;
-                let mut prev_idx = 0u8;
-                for (i, &st) in arr.iter().enumerate() {
-                    if st == prev_state && i > 0 {
-                        idx[i] = prev_idx;
-                        continue;
-                    }
-                    let key = st as u32;
-                    let mut h = ((key as usize).wrapping_mul(0x9E37)) & 511;
-                    let k = loop {
-                        let (tk, tv) = table[h];
-                        if tk == key {
-                            break tv;
-                        }
-                        if tk == u32::MAX {
-                            if pal_len == 256 {
-                                overflow = true;
-                                break 0;
+                crate::encode::with_palette_scratch(|sc| {
+                    let mut pal = [0u16; 256];
+                    match sc.build(arr, &mut pal) {
+                        Some(pal_len) => {
+                            o.reserve(3 + pal_len * 2 + 4096);
+                            o.push(1);
+                            o.extend_from_slice(&(pal_len as u16).to_le_bytes());
+                            for &p in &pal[..pal_len] {
+                                o.extend_from_slice(&p.to_le_bytes());
                             }
-                            let n = pal_len as u8;
-                            pal[pal_len] = st;
-                            pal_len += 1;
-                            table[h] = (key, n);
-                            break n;
+                            o.extend_from_slice(&sc.indices);
                         }
-                        h = (h + 1) & 511;
-                    };
-                    if overflow {
-                        break;
+                        None => {
+                            o.reserve(1 + 4096 * 2);
+                            o.push(2);
+                            for &st in arr.iter() {
+                                o.extend_from_slice(&st.to_le_bytes());
+                            }
+                        }
                     }
-                    idx[i] = k;
-                    prev_state = st;
-                    prev_idx = k;
-                }
-                if !overflow {
-                    o.push(1);
-                    o.extend_from_slice(&(pal_len as u16).to_le_bytes());
-                    for &p in &pal[..pal_len] {
-                        o.extend_from_slice(&p.to_le_bytes());
-                    }
-                    o.extend_from_slice(&idx);
-                } else {
-                    o.push(2);
-                    for st in arr.iter() {
-                        o.extend_from_slice(&st.to_le_bytes());
-                    }
-                }
+                });
             }
         }
         o.extend_from_slice(&s.biomes);
@@ -620,7 +643,7 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
             }
             1 => {
                 let pl = rd16(d, &mut i)? as usize;
-                if pl > 256 {
+                if pl == 0 || pl > 256 {
                     return None;
                 }
                 let mut pal = [0u16; 256];
@@ -629,14 +652,13 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
                 }
                 let idx = d.get(i..i + 4096)?;
                 i += 4096;
+                if pl < 256 && (idx.iter().copied().max().unwrap_or(0) as usize) >= pl {
+                    return None;
+                }
                 let mut arc = Arc::new([0u16; 4096]);
                 if let Some(arr) = Arc::get_mut(&mut arc) {
-                    for (k, &b) in idx.iter().enumerate() {
-                        let bi = b as usize;
-                        if bi >= pl {
-                            return None;
-                        }
-                        arr[k] = pal[bi];
+                    for (dst, &b) in arr.iter_mut().zip(idx.iter()) {
+                        *dst = pal[b as usize];
                     }
                 }
                 s.blocks = Some(arc);

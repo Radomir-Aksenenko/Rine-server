@@ -94,6 +94,8 @@ pub struct Game {
     pub console_rx: Option<crossbeam_channel::Receiver<String>>,
     /// Block behaviour state (random ticks).
     pub blocks: blocks::State,
+    stream_batch: Vec<ChunkPos>,
+    stream_skipped: Vec<ChunkPos>,
 }
 
 impl Game {
@@ -157,6 +159,8 @@ impl Game {
             default_gamemode,
             console_rx: None,
             blocks: Default::default(),
+            stream_batch: Vec::new(),
+            stream_skipped: Vec::new(),
         }
     }
 
@@ -444,8 +448,7 @@ impl Game {
     }
 
     fn second(&mut self) {
-        let ids = self.clock_ids.clone();
-        let time = out::frame(out::set_time(self.tick as i64, self.day_time, &ids, 1.0));
+        let time = out::frame(out::set_time(self.tick as i64, self.day_time, &self.clock_ids, 1.0));
         let ka_id = self.tick as i64;
         let ka_frame = if self.tick % 200 == 0 { Some(out::frame(out::keep_alive(ka_id))) } else { None };
         for p in self.players.iter_mut().flatten() {
@@ -505,12 +508,16 @@ impl Game {
             }
         };
         let eid = self.alloc_eid();
-        let cfg = self.shared.config.clone();
+        let max_players = self.shared.config.max_players as i32;
+        let view_dist = self.shared.config.view_distance as i32;
+        let sim_dist = self.shared.config.simulation_distance as i32;
+        let seed = self.shared.config.seed;
+        let online_mode = self.shared.config.online_mode;
         let gm = self.default_gamemode;
         // Disk read already ran on a blocking worker in `net::handle`; only check pending async saves here.
         let saved = playerdata::read_pending(np.uuid).or_else(|| np.saved.take());
         let gm = saved.as_ref().map_or(gm, |d| d.gamemode);
-        let mut p = Player::new(np, slot, eid, self.spawn, gm, cfg.view_distance as i32);
+        let mut p = Player::new(np, slot, eid, self.spawn, gm, view_dist);
         if let Some(d) = &saved {
             playerdata::apply(&mut p, d);
         }
@@ -525,15 +532,15 @@ impl Game {
             b.w_bool(false);
             b.w_varint(1);
             b.w_str("minecraft:overworld");
-            b.w_varint(cfg.max_players as i32);
+            b.w_varint(max_players);
             b.w_varint(p.view);
-            b.w_varint(cfg.simulation_distance as i32);
+            b.w_varint(sim_dist);
             b.w_bool(false);
             b.w_bool(true);
             b.w_bool(false);
             b.w_varint(dim as i32);
             b.w_str("minecraft:overworld");
-            b.w_i64(cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64));
+            b.w_i64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64));
             b.w_varint(gm as i32);
             b.w_varint(0);
             b.w_bool(false);
@@ -541,7 +548,7 @@ impl Game {
             b.w_bool(false);
             b.w_varint(0);
             b.w_varint(63);
-            b.w_bool(cfg.online_mode);
+            b.w_bool(online_mode);
             b.w_bool(false);
         });
         p.send(login);
@@ -552,17 +559,13 @@ impl Game {
         let [px, py, pz] = p.pos;
         p.teleport(px, py, pz, p.yaw, p.pitch);
 
-        let ids = self.clock_ids.clone();
-        p.send(out::set_time(self.tick as i64, self.day_time, &ids, 1.0));
+        p.send(out::set_time(self.tick as i64, self.day_time, &self.clock_ids, 1.0));
         p.send_frame(cmd::commands::world::default_spawn_frame(self));
 
-        p.send(out::game_event(13, 0.0));
+        p.send_frame(game_event_chunks_frame());
         p.send_frame(cmd::commands::world::ticking_state_frame(self));
 
-        p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_TICKING_STEP, |b| {
-            use rine_protocol::Writer;
-            b.w_varint(0);
-        }));
+        p.send_frame(ticking_step_zero_frame());
         let view = p.view;
         p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_RADIUS, |b| {
             use rine_protocol::Writer;
@@ -570,7 +573,7 @@ impl Game {
         }));
         p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_SIMULATION_DISTANCE, |b| {
             use rine_protocol::Writer;
-            b.w_varint(cfg.simulation_distance as i32);
+            b.w_varint(sim_dist);
         }));
         let c = p.chunk();
         p.center = c;
@@ -593,7 +596,7 @@ impl Game {
         p.out.push(tree);
 
         // tab list: everyone to the newcomer, newcomer to everyone
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(self.players.len() + 1);
         for o in self.players.iter().flatten() {
             entries.push(out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: o.ping_ms });
         }
@@ -607,8 +610,7 @@ impl Game {
             o.out.push(me.clone());
             o.out.push(joined.clone());
         }
-        let welcome = Text::plain("Добро пожаловать на ").color("gray").push(Text::plain("Rine").color("gold").bold()).push(Text::plain(". /help для списка команд").color("gray"));
-        p.msg(&welcome);
+        p.send_frame(welcome_frame());
         plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
         if let Some(d) = &saved {
             survival::set_exhaustion(slot, eid, d.exhaustion);
@@ -660,8 +662,13 @@ impl Game {
     /// Per-player chunk streaming with vanilla's batch/ack flow control.
     fn stream(&mut self, slot: usize) {
         let tick = self.tick;
-        let world = &mut self.world;
-        let Some(p) = self.players.get_mut(slot).and_then(|p| p.as_mut()) else { return };
+        let (world, players, batch, skipped) = (
+            &mut self.world,
+            &mut self.players,
+            &mut self.stream_batch,
+            &mut self.stream_skipped,
+        );
+        let Some(p) = players.get_mut(slot).and_then(|p| p.as_mut()) else { return };
         let c = p.chunk();
         if c != p.center {
             p.center = c;
@@ -671,18 +678,22 @@ impl Game {
         if p.stream_dirty {
             p.stream_dirty = false;
             let r = p.view;
+            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
             // forget chunks out of range in-place
             p.loaded.retain(|&q| {
                 if (q.x - c.x).abs() > r + 1 || (q.z - c.z).abs() > r + 1 {
-                    p.out.push(out::frame(out::forget_chunk(q.x, q.z)));
-                    if let Some(s) = world.chunks.get_mut(&q) {
+                    let frame = if let Some(s) = world.chunks.get_mut(&q) {
                         if let Some(i) = s.viewers.iter().position(|&v| v == slot) {
                             s.viewers.swap_remove(i);
                         }
                         if s.viewers.is_empty() {
                             s.idle_since = tick;
                         }
-                    }
+                        s.forget_frame(q, th)
+                    } else {
+                        world::encode_forget_frame(q, th)
+                    };
+                    p.out.push(frame);
                     false
                 } else {
                     true
@@ -707,8 +718,8 @@ impl Game {
         if n == 0 {
             return;
         }
-        let mut batch = Vec::with_capacity(n);
-        let mut skipped = Vec::new();
+        batch.clear();
+        skipped.clear();
         while batch.len() < n {
             let Some(q) = p.queue.pop_front() else { break };
             if p.loaded.contains(&q) {
@@ -726,7 +737,7 @@ impl Game {
                 }
             }
         }
-        for q in skipped.into_iter().rev() {
+        for q in skipped.drain(..).rev() {
             p.queue.push_front(q);
         }
         if batch.is_empty() {
@@ -734,7 +745,7 @@ impl Game {
         }
         p.out.push(chunk_batch_start_frame());
         let count = batch.len();
-        for q in batch {
+        for q in batch.drain(..) {
             if let Some(f) = world.chunk_frame(q) {
                 p.out.push(f);
                 if p.loaded.insert(q) {
@@ -852,5 +863,57 @@ fn chunk_batch_finished_frame(count: usize) -> Bytes {
         use rine_protocol::Writer;
         b.w_varint(count as i32);
     }))
+}
+
+fn game_event_chunks_frame() -> Bytes {
+    static CACHE: std::sync::OnceLock<[Bytes; 2]> = std::sync::OnceLock::new();
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if th < 0 || th >= 16 {
+        let pair = CACHE.get_or_init(|| {
+            let p = out::game_event(13, 0.0);
+            [rine_protocol::frame::encode_frame(&p, -1).0, rine_protocol::frame::encode_frame(&p, 256).0]
+        });
+        return pair[usize::from(th >= 0)].clone();
+    }
+    out::frame(out::game_event(13, 0.0))
+}
+
+fn ticking_step_zero_frame() -> Bytes {
+    static CACHE: std::sync::OnceLock<[Bytes; 2]> = std::sync::OnceLock::new();
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if th < 0 || th >= 16 {
+        let pair = CACHE.get_or_init(|| {
+            let p = rine_protocol::frame::packet(rine_protocol::ids::play::C_TICKING_STEP, |b| {
+                use rine_protocol::Writer;
+                b.w_varint(0);
+            });
+            [rine_protocol::frame::encode_frame(&p, -1).0, rine_protocol::frame::encode_frame(&p, 256).0]
+        });
+        return pair[usize::from(th >= 0)].clone();
+    }
+    out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_TICKING_STEP, |b| {
+        use rine_protocol::Writer;
+        b.w_varint(0);
+    }))
+}
+
+fn welcome_frame() -> Bytes {
+    static CACHE: std::sync::OnceLock<[Bytes; 2]> = std::sync::OnceLock::new();
+    let make = || {
+        let welcome = Text::plain("Добро пожаловать на ")
+            .color("gray")
+            .push(Text::plain("Rine").color("gold").bold())
+            .push(Text::plain(". /help для списка команд").color("gray"));
+        out::system_chat(&welcome, false)
+    };
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if th < 0 || th >= 256 {
+        let pair = CACHE.get_or_init(|| {
+            let p = make();
+            [rine_protocol::frame::encode_frame(&p, -1).0, rine_protocol::frame::encode_frame(&p, 256).0]
+        });
+        return pair[usize::from(th >= 0)].clone();
+    }
+    out::frame(make())
 }
 

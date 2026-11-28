@@ -93,6 +93,83 @@ fn ceil_log2(n: usize) -> u32 {
     }
 }
 
+/// Reusable thread-local generation-stamped open-addressing palette table + index buffer.
+/// Increments `gen` per section so we avoid zeroing 8 KB per section (~112 KB per chunk).
+pub(crate) struct PaletteScratch {
+    table: [(u32, u8); 512],
+    gen: u16,
+    pub(crate) indices: [u8; 4096],
+}
+
+impl PaletteScratch {
+    fn new() -> Self {
+        Self { table: [(0, 0); 512], gen: 0, indices: [0; 4096] }
+    }
+
+    pub(crate) fn build(&mut self, arr: &[u16; 4096], palette: &mut [u16; 256]) -> Option<usize> {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.table.fill((0, 0));
+            self.gen = 1;
+        }
+        let tag = (self.gen as u32) << 16;
+
+        let first = arr[0];
+        let h0 = ((first as usize).wrapping_mul(0x9E37)) & 511;
+        self.table[h0] = (tag | (first as u32), 0);
+        palette[0] = first;
+        self.indices[0] = 0;
+
+        let mut pal_len = 1usize;
+        let mut prev_state = first;
+        let mut prev_idx = 0u8;
+
+        for i in 1..4096 {
+            let st = arr[i];
+            if st == prev_state {
+                self.indices[i] = prev_idx;
+                continue;
+            }
+            let key = tag | (st as u32);
+            let mut h = ((st as usize).wrapping_mul(0x9E37)) & 511;
+            let k = loop {
+                let (tk, tv) = self.table[h];
+                if tk == key {
+                    break tv;
+                }
+                if (tk & 0xFFFF_0000) != tag {
+                    if pal_len == 256 {
+                        return None;
+                    }
+                    let idx = pal_len as u8;
+                    palette[pal_len] = st;
+                    pal_len += 1;
+                    self.table[h] = (key, idx);
+                    break idx;
+                }
+                h = (h + 1) & 511;
+            };
+            self.indices[i] = k;
+            prev_state = st;
+            prev_idx = k;
+        }
+        Some(pal_len)
+    }
+}
+
+pub(crate) fn with_palette_scratch<R>(f: impl FnOnce(&mut PaletteScratch) -> R) -> R {
+    thread_local! {
+        static PAL_SCRATCH: std::cell::RefCell<PaletteScratch> = std::cell::RefCell::new(PaletteScratch::new());
+    }
+    PAL_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut sc) => f(&mut sc),
+        Err(_) => {
+            let mut tmp = PaletteScratch::new();
+            f(&mut tmp)
+        }
+    })
+}
+
 /// PalettedContainer for blocks (4096 entries).
 fn write_blocks(s: &Section, out: &mut Vec<u8>) {
     let arr = match &s.blocks {
@@ -104,120 +181,84 @@ fn write_blocks(s: &Section, out: &mut Vec<u8>) {
         Some(a) => a,
     };
 
-    // Build the palette in O(1) per block via a stack open-addressing hash table.
-    let mut table = [(u32::MAX, 0u8); 512];
-    let mut palette = [0u16; 256];
-    let mut pal_len = 0usize;
-    let mut indices = [0u8; 4096];
-    let mut overflow = false;
-    let mut prev_state = u16::MAX;
-    let mut prev_idx = 0u8;
-    for (i, &st) in arr.iter().enumerate() {
-        if st == prev_state && i > 0 {
-            indices[i] = prev_idx;
-            continue;
-        }
-        let key = st as u32;
-        let mut h = ((key as usize).wrapping_mul(0x9E37)) & 511;
-        let k = loop {
-            let (tk, tv) = table[h];
-            if tk == key {
-                break tv;
+    with_palette_scratch(|sc| {
+        let mut palette = [0u16; 256];
+        let Some(pal_len) = sc.build(arr, &mut palette) else {
+            // Global palette: no palette, 4 raw state ids per long (16 bits each).
+            out.w_u8(BLOCK_GLOBAL_BITS);
+            out.reserve(1024 * 8);
+            for chunk in arr.chunks_exact(4) {
+                let v = (chunk[0] as u64)
+                    | ((chunk[1] as u64) << 16)
+                    | ((chunk[2] as u64) << 32)
+                    | ((chunk[3] as u64) << 48);
+                out.extend_from_slice(&v.to_be_bytes());
             }
-            if tk == u32::MAX {
-                if pal_len == 256 {
-                    overflow = true;
-                    break 0;
-                }
-                let idx = pal_len as u8;
-                palette[pal_len] = st;
-                pal_len += 1;
-                table[h] = (key, idx);
-                break idx;
-            }
-            h = (h + 1) & 511;
+            return;
         };
-        if overflow {
-            break;
-        }
-        indices[i] = k;
-        prev_state = st;
-        prev_idx = k;
-    }
 
-    if overflow {
-        // Global palette: no palette, 4 raw state ids per long (16 bits each).
-        out.w_u8(BLOCK_GLOBAL_BITS);
-        for chunk in arr.chunks_exact(4) {
-            let v = (chunk[0] as u64)
-                | ((chunk[1] as u64) << 16)
-                | ((chunk[2] as u64) << 32)
-                | ((chunk[3] as u64) << 48);
-            out.w_i64(v as i64);
-        }
-        return;
-    }
-
-    match pal_len {
-        1 => {
-            out.w_u8(0);
-            out.w_varint(palette[0] as i32);
-        }
-        n => {
-            let bits: u32 = if n <= 16 { 4 } else { ceil_log2(n) };
-            out.w_u8(bits as u8);
-            out.w_varint(n as i32);
-            for &id in &palette[..n] {
-                out.w_varint(id as i32);
+        match pal_len {
+            1 => {
+                out.w_u8(0);
+                out.w_varint(palette[0] as i32);
             }
-            if bits == 4 {
-                out.reserve(256 * 8);
-                for c in indices.chunks_exact(16) {
-                    let v = (c[0] as u64)
-                        | ((c[1] as u64) << 4)
-                        | ((c[2] as u64) << 8)
-                        | ((c[3] as u64) << 12)
-                        | ((c[4] as u64) << 16)
-                        | ((c[5] as u64) << 20)
-                        | ((c[6] as u64) << 24)
-                        | ((c[7] as u64) << 28)
-                        | ((c[8] as u64) << 32)
-                        | ((c[9] as u64) << 36)
-                        | ((c[10] as u64) << 40)
-                        | ((c[11] as u64) << 44)
-                        | ((c[12] as u64) << 48)
-                        | ((c[13] as u64) << 52)
-                        | ((c[14] as u64) << 56)
-                        | ((c[15] as u64) << 60);
-                    out.extend_from_slice(&v.to_be_bytes());
+            n => {
+                let bits: u32 = if n <= 16 { 4 } else { ceil_log2(n) };
+                out.w_u8(bits as u8);
+                out.w_varint(n as i32);
+                for &id in &palette[..n] {
+                    out.w_varint(id as i32);
                 }
-            } else if bits == 8 {
-                out.reserve(512 * 8);
-                for c in indices.chunks_exact(8) {
-                    let v = (c[0] as u64)
-                        | ((c[1] as u64) << 8)
-                        | ((c[2] as u64) << 16)
-                        | ((c[3] as u64) << 24)
-                        | ((c[4] as u64) << 32)
-                        | ((c[5] as u64) << 40)
-                        | ((c[6] as u64) << 48)
-                        | ((c[7] as u64) << 56);
-                    out.extend_from_slice(&v.to_be_bytes());
-                }
-            } else {
-                let per_long = (64 / bits) as usize;
-                for chunk in indices.chunks(per_long) {
-                    let mut v = 0u64;
-                    let mut shift = 0u32;
-                    for &k in chunk {
-                        v |= (k as u64) << shift;
-                        shift += bits;
+                if bits == 4 {
+                    out.reserve(256 * 8);
+                    for c in sc.indices.chunks_exact(16) {
+                        let v = (c[0] as u64)
+                            | ((c[1] as u64) << 4)
+                            | ((c[2] as u64) << 8)
+                            | ((c[3] as u64) << 12)
+                            | ((c[4] as u64) << 16)
+                            | ((c[5] as u64) << 20)
+                            | ((c[6] as u64) << 24)
+                            | ((c[7] as u64) << 28)
+                            | ((c[8] as u64) << 32)
+                            | ((c[9] as u64) << 36)
+                            | ((c[10] as u64) << 40)
+                            | ((c[11] as u64) << 44)
+                            | ((c[12] as u64) << 48)
+                            | ((c[13] as u64) << 52)
+                            | ((c[14] as u64) << 56)
+                            | ((c[15] as u64) << 60);
+                        out.extend_from_slice(&v.to_be_bytes());
                     }
-                    out.w_i64(v as i64);
+                } else if bits == 8 {
+                    out.reserve(512 * 8);
+                    for c in sc.indices.chunks_exact(8) {
+                        let v = (c[0] as u64)
+                            | ((c[1] as u64) << 8)
+                            | ((c[2] as u64) << 16)
+                            | ((c[3] as u64) << 24)
+                            | ((c[4] as u64) << 32)
+                            | ((c[5] as u64) << 40)
+                            | ((c[6] as u64) << 48)
+                            | ((c[7] as u64) << 56);
+                        out.extend_from_slice(&v.to_be_bytes());
+                    }
+                } else {
+                    let per_long = (64 / bits) as usize;
+                    out.reserve(4096usize.div_ceil(per_long) * 8);
+                    for chunk in sc.indices.chunks(per_long) {
+                        let mut v = 0u64;
+                        let mut shift = 0u32;
+                        for &k in chunk {
+                            v |= (k as u64) << shift;
+                            shift += bits;
+                        }
+                        out.extend_from_slice(&v.to_be_bytes());
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 /// PalettedContainer for biomes (64 entries, quart coordinates).
@@ -488,6 +529,49 @@ mod tests {
         write_blocks(&sec_global, &mut out);
         assert_eq!(out[0], BLOCK_GLOBAL_BITS);
         assert_eq!(out.len(), 1 + 1024 * 8);
+    }
+
+    #[test]
+    fn palette_scratch_matches_naive_and_wraps_generation() {
+        let mut sc = PaletteScratch::new();
+        let naive = |arr: &[u16; 4096]| -> Option<(Vec<u16>, [u8; 4096])> {
+            let mut pal = Vec::new();
+            let mut idx = [0u8; 4096];
+            for (i, &st) in arr.iter().enumerate() {
+                if let Some(p) = pal.iter().position(|&x| x == st) {
+                    idx[i] = p as u8;
+                } else {
+                    if pal.len() == 256 {
+                        return None;
+                    }
+                    idx[i] = pal.len() as u8;
+                    pal.push(st);
+                }
+            }
+            Some((pal, idx))
+        };
+
+        for distinct in [1usize, 16, 17, 256, 257] {
+            let mut arr = [0u16; 4096];
+            for (i, cell) in arr.iter_mut().enumerate() {
+                *cell = ((i * 7) % distinct) as u16 + 3;
+            }
+            let mut pal = [0u16; 256];
+            let got = sc.build(&arr, &mut pal).map(|n| (pal[..n].to_vec(), sc.indices));
+            assert_eq!(got, naive(&arr), "mismatch for distinct={distinct}");
+        }
+
+        // Force u16 generation wraparound back through 0 -> 1 cleanly.
+        sc.gen = u16::MAX - 1;
+        for step in 0..3u16 {
+            let mut arr = [0u16; 4096];
+            for (i, cell) in arr.iter_mut().enumerate() {
+                *cell = ((i % 19) as u16) + step * 100;
+            }
+            let mut pal = [0u16; 256];
+            let got = sc.build(&arr, &mut pal).map(|n| (pal[..n].to_vec(), sc.indices));
+            assert_eq!(got, naive(&arr), "wraparound mismatch at step={step}");
+        }
     }
 }
 

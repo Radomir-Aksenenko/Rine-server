@@ -495,3 +495,57 @@ fn bench_1000_players_tick_and_move() {
     drop(keep_in);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore]
+fn bench_save_1000_dirty_chunks() {
+    let dir = temp_world("save1000");
+    let mut game = setup(&dir);
+    let template = game.world.chunks.values().next().expect("spawn chunk loaded").chunk.clone();
+    let sc = rine_world::ChunkPos::of_block(game.spawn[0] as i32, game.spawn[2] as i32);
+
+    let mut samples = Vec::new();
+    let mut count = 0usize;
+    let mut uid = 1_000_000u64;
+    'fill: for dx in -16..16 {
+        for dz in -16..16 {
+            let cp = rine_world::ChunkPos::new(sc.x + dx, sc.z + dz);
+            if let Some(slot) = game.world.chunks.get_mut(&cp) {
+                slot.chunk.dirty = true;
+            } else {
+                let mut c = template.clone();
+                c.pos = cp;
+                c.dirty = true;
+                uid += 1;
+                game.world.chunks.insert(cp, super::world::ChunkSlot {
+                    chunk: c,
+                    frame: None,
+                    forget_frame: None,
+                    viewers: Vec::new(),
+                    idle_since: 0,
+                    uid,
+                });
+            }
+            if samples.len() < 4 {
+                samples.push(cp);
+            }
+            count += 1;
+            if count == 1000 {
+                break 'fill;
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    game.world.save_chunks();
+    let snap_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(game.world.chunks.values().all(|s| !s.chunk.dirty), "dirty flag must clear on save_chunks");
+
+    game.world.save_all_blocking();
+    let flush_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    for &cp in &samples {
+        assert!(game.world.store.load(cp).is_some(), "chunk {cp:?} did not reload after CoW save");
+    }
+    println!("SAVE_1000_DIRTY snap_ms={snap_ms:.2}ms total_flush_ms={flush_ms:.2}ms chunks={count}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -13,6 +13,8 @@ pub struct ChunkSlot {
     pub chunk: Box<Chunk>,
     /// Cached framed chunk packet and the chunk version it was built from.
     pub frame: Option<(u64, Bytes)>,
+    /// Cached `C_FORGET_LEVEL_CHUNK` frame keyed by compression threshold.
+    pub forget_frame: Option<(i32, Bytes)>,
     /// Player slots that currently have this chunk loaded on their client.
     pub viewers: Vec<usize>,
     /// Tick when the last viewer left (for unloading).
@@ -20,6 +22,20 @@ pub struct ChunkSlot {
     /// Unique per insertion into `chunks`, so a late lighting result for an
     /// unloaded and reloaded chunk is never applied to the new instance.
     pub uid: u64,
+}
+
+impl ChunkSlot {
+    #[inline]
+    pub fn forget_frame(&mut self, pos: ChunkPos, th: i32) -> Bytes {
+        if let Some((cached_th, f)) = &self.forget_frame {
+            if *cached_th == th {
+                return f.clone();
+            }
+        }
+        let f = encode_forget_frame(pos, th);
+        self.forget_frame = Some((th, f.clone()));
+        f
+    }
 }
 
 /// Lighting computed off the game thread for one chunk snapshot.
@@ -84,6 +100,7 @@ pub struct World {
     light_jobs: AHashSet<ChunkPos>,
     light_tx: Sender<LightDone>,
     light_rx: Receiver<LightDone>,
+    light_buf: BytesMut,
     next_uid: u64,
 }
 
@@ -132,6 +149,7 @@ impl World {
             light_jobs: AHashSet::new(),
             light_tx,
             light_rx,
+            light_buf: BytesMut::new(),
             next_uid: 0,
         }
     }
@@ -156,7 +174,7 @@ impl World {
             // `dirty` means "differs from disk": a loaded chunk, one whose queued write is
             // still running, and a freshly saved generated chunk are all clean. Otherwise
             // every save rewrote every loaded chunk.
-            let (mut chunk, block_ticks) = match in_flight.or_else(|| store.load(pos)) {
+            let (chunk, block_ticks) = match in_flight.or_else(|| store.load(pos)) {
                 Some(mut c) => {
                     c.dirty = false;
                     (c, Vec::new())
@@ -195,7 +213,7 @@ impl World {
             }
             self.next_uid += 1;
             let uid = self.next_uid;
-            self.chunks.insert(pos, ChunkSlot { chunk: l.chunk, frame: Some((v, l.frame)), viewers: Vec::new(), idle_since: tick, uid });
+            self.chunks.insert(pos, ChunkSlot { chunk: l.chunk, frame: Some((v, l.frame)), forget_frame: None, viewers: Vec::new(), idle_since: tick, uid });
             done.push(pos);
         }
         done
@@ -317,7 +335,6 @@ impl World {
         // Lighting runs on the background pool from a snapshot of each changed
         // chunk. Blocks go out now; the light arrives a tick or more later, and
         // is applied only if the chunk is still the same instance and version.
-        let mut light_buf = BytesMut::new();
         while let Ok(done) = self.light_rx.try_recv() {
             self.light_jobs.remove(&done.pos);
             let Some(slot) = self.chunks.get_mut(&done.pos) else { continue };
@@ -337,14 +354,14 @@ impl World {
             slot.chunk.dirty = true;
             slot.frame = None;
             if !slot.viewers.is_empty() {
-                if light_buf.capacity() == 0 {
-                    light_buf.reserve(8 * 1024);
+                if self.light_buf.capacity() == 0 {
+                    self.light_buf.reserve(8 * 1024);
                 } else {
-                    light_buf.clear();
+                    self.light_buf.clear();
                 }
-                b_light_update(&mut light_buf, &slot.chunk);
+                b_light_update(&mut self.light_buf, &slot.chunk);
                 let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
-                outv.push((rine_protocol::frame::encode_frame(&light_buf, th).0, done.pos));
+                outv.push((rine_protocol::frame::encode_frame(&self.light_buf, th).0, done.pos));
             }
         }
         if !self.relight.is_empty() {
@@ -446,7 +463,7 @@ impl World {
     /// a snapshot of each (vanilla serializes the chunk on its main thread too and
     /// leaves the disk to its IO worker); `save-all` used to write them all here and
     /// stalled the tick for seconds after a burst of new chunks.
-    fn save_chunks(&mut self) {
+    pub(super) fn save_chunks(&mut self) {
         super::blockinv::flush_all(self);
         let mut snaps = Vec::new();
         for s in self.chunks.values_mut() {
@@ -468,6 +485,14 @@ impl World {
             || !self.relight.is_empty()
             || !self.light_jobs.is_empty()
     }
+}
+
+pub fn encode_forget_frame(pos: ChunkPos, th: i32) -> Bytes {
+    rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_FORGET_LEVEL_CHUNK, th, |b| {
+        use rine_protocol::Writer;
+        b.w_i64((pos.x as u32 as i64) | ((pos.z as u32 as i64) << 32));
+    })
+    .0
 }
 
 /// light_update packet (id 49): VarInt chunkX, VarInt chunkZ, light data.
