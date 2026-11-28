@@ -122,6 +122,12 @@ struct Tables {
     washed: Vec<bool>,
     /// Block state for LEVEL 0..15 of water (index 0) and lava (index 1).
     level_state: [Vec<u16>; 2],
+    stone_state: u16,
+    obsidian_state: u16,
+    cobblestone_state: u16,
+    basalt_state: u16,
+    soul_soil_block: u16,
+    blue_ice_block: u16,
 }
 
 fn tables() -> &'static Tables {
@@ -161,6 +167,12 @@ fn build_tables() -> Tables {
         waterlogged: Vec::with_capacity(n),
         washed: Vec::with_capacity(n),
         level_state: [vec![0; 16], vec![0; 16]],
+        stone_state: b.default_state("minecraft:stone"),
+        obsidian_state: b.default_state("minecraft:obsidian"),
+        cobblestone_state: b.default_state("minecraft:cobblestone"),
+        basalt_state: b.default_state("minecraft:basalt"),
+        soul_soil_block: b.block("minecraft:soul_soil").map_or(u16::MAX, |bi| bi.id as u16),
+        blue_ice_block: b.block("minecraft:blue_ice").map_or(u16::MAX, |bi| bi.id as u16),
     };
     for s in 0..n {
         let st = s as u16;
@@ -376,21 +388,99 @@ fn source_neighbor_count<L: Level>(l: &L, kind: Kind, p: BlockPos) -> usize {
     HORIZ.iter().filter(|&&d| is_source_of(fluid_of(st_or_air(l, add(p, d))), kind)).count()
 }
 
+const SLOPE_R: i32 = 5;
+const SLOPE_SIDE: usize = (SLOPE_R * 2 + 1) as usize;
+const SLOPE_AREA: usize = SLOPE_SIDE * SLOPE_SIDE;
+
+/// Stack cache for the 11x11 horizontal neighborhood scanned by `get_spread` / `slope_distance`.
+struct SlopeCache {
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    /// 0 = unqueried, 1 = unloaded, 2 = loaded
+    known: [u8; SLOPE_AREA],
+    state: [u16; SLOPE_AREA],
+    /// 0 = unknown, 1 = false, 2 = true
+    hole: [u8; SLOPE_AREA],
+}
+
+impl SlopeCache {
+    fn new(p: BlockPos) -> Self {
+        Self {
+            cx: p.x,
+            cy: p.y,
+            cz: p.z,
+            known: [0; SLOPE_AREA],
+            state: [0; SLOPE_AREA],
+            hole: [0; SLOPE_AREA],
+        }
+    }
+
+    #[inline]
+    fn slot(&self, p: BlockPos) -> Option<usize> {
+        let dx = p.x - self.cx;
+        let dz = p.z - self.cz;
+        if p.y == self.cy && (-SLOPE_R..=SLOPE_R).contains(&dx) && (-SLOPE_R..=SLOPE_R).contains(&dz) {
+            Some(((dz + SLOPE_R) as usize) * SLOPE_SIDE + (dx + SLOPE_R) as usize)
+        } else {
+            None
+        }
+    }
+
+    fn get<L: Level>(&mut self, l: &L, p: BlockPos) -> Option<u16> {
+        if let Some(i) = self.slot(p) {
+            match self.known[i] {
+                0 => {
+                    let v = l.get(p);
+                    match v {
+                        Some(st) => {
+                            self.known[i] = 2;
+                            self.state[i] = st;
+                        }
+                        None => self.known[i] = 1,
+                    }
+                    v
+                }
+                1 => None,
+                _ => Some(self.state[i]),
+            }
+        } else {
+            l.get(p)
+        }
+    }
+
+    fn is_hole<L: Level>(&mut self, l: &L, kind: Kind, p: BlockPos, st: u16) -> bool {
+        if let Some(i) = self.slot(p) {
+            match self.hole[i] {
+                0 => {
+                    let h = is_hole(l, kind, p, st);
+                    self.hole[i] = if h { 2 } else { 1 };
+                    h
+                }
+                1 => false,
+                _ => true,
+            }
+        } else {
+            is_hole(l, kind, p, st)
+        }
+    }
+}
+
 /// `getSlopeDistance`: distance to the nearest drop, searching sideways.
-fn slope_distance<L: Level>(l: &mut L, kind: Kind, p: BlockPos, st: u16, pass: i32, from: [i32; 3]) -> i32 {
+fn slope_distance<L: Level>(l: &mut L, cache: &mut SlopeCache, kind: Kind, p: BlockPos, st: u16, pass: i32, from: [i32; 3]) -> i32 {
     let mut lowest = 1000;
     for d in HORIZ {
         if d == from {
             continue;
         }
         let tp = add(p, d);
-        let Some(ts) = l.get(tp) else { continue };
+        let Some(ts) = cache.get(l, tp) else { continue };
         if can_pass_through(kind, d, st, ts) {
-            if is_hole(l, kind, tp, ts) {
+            if cache.is_hole(l, kind, tp, ts) {
                 return pass;
             }
             if pass < kind.slope_distance() {
-                lowest = lowest.min(slope_distance(l, kind, tp, ts, pass + 1, neg(d)));
+                lowest = lowest.min(slope_distance(l, cache, kind, tp, ts, pass + 1, neg(d)));
             }
         }
     }
@@ -398,12 +488,14 @@ fn slope_distance<L: Level>(l: &mut L, kind: Kind, p: BlockPos, st: u16, pass: i
 }
 
 /// `getSpread`: sideways targets with the lowest drop distance.
-fn get_spread<L: Level>(l: &mut L, kind: Kind, p: BlockPos, st: u16) -> Vec<([i32; 3], Option<Fluid>)> {
+fn get_spread<L: Level>(l: &mut L, kind: Kind, p: BlockPos, st: u16) -> ([([i32; 3], Option<Fluid>); 4], usize) {
     let mut lowest = 1000;
-    let mut out = Vec::new();
+    let mut out = [([0; 3], None); 4];
+    let mut len = 0usize;
+    let mut cache = SlopeCache::new(p);
     for d in HORIZ {
         let tp = add(p, d);
-        let Some(ts) = l.get(tp) else { continue };
+        let Some(ts) = cache.get(l, tp) else { continue };
         if !can_maybe_pass(kind, d, st, ts) {
             continue;
         }
@@ -411,31 +503,32 @@ fn get_spread<L: Level>(l: &mut L, kind: Kind, p: BlockPos, st: u16) -> Vec<([i3
         if !can_hold_specific(ts, ftype(nf)) {
             continue;
         }
-        let distance = if is_hole(l, kind, tp, ts) { 0 } else { slope_distance(l, kind, tp, ts, 1, neg(d)) };
+        let distance = if cache.is_hole(l, kind, tp, ts) { 0 } else { slope_distance(l, &mut cache, kind, tp, ts, 1, neg(d)) };
         if distance < lowest {
-            out.clear();
+            len = 0;
         }
         if distance <= lowest {
             if can_replace(l, fluid_of(ts), tp, ftype(nf), d) {
-                out.push((d, nf));
+                out[len] = (d, nf);
+                len += 1;
             }
             lowest = distance;
         }
     }
-    out
+    (out, len)
 }
 
 /// `LavaFluid.spreadTo` and `FlowingFluid.spreadTo`: put `target` at `p`.
 fn spread_to<L: Level>(l: &mut L, kind: Kind, p: BlockPos, st: u16, d: [i32; 3], target: Option<Fluid>) {
+    let t = tables();
     if kind == Kind::Lava && d == DOWN && fluid_of(st).map_or(false, |f| f.kind == Kind::Water) {
         // lava onto water: a liquid block turns to stone, a waterlogged block only fizzes
         if is_liquid(st) {
-            l.set(p, rine_data::get().blocks.default_state("minecraft:stone"));
+            l.set(p, t.stone_state);
         }
         l.level_event(p, LEVEL_EVENT_LAVA_FIZZ);
         return;
     }
-    let t = tables();
     if t.container[st as usize] {
         // SimpleWaterloggedBlock.placeLiquid: only source water
         if t.accepts_water[st as usize] && !t.waterlogged[st as usize] && matches!(target, Some(f) if f.kind == Kind::Water && f.source) {
@@ -463,7 +556,8 @@ fn spread_to_sides<L: Level>(l: &mut L, kind: Kind, p: BlockPos, f: Fluid, st: u
     if n <= 0 {
         return;
     }
-    for (d, nf) in get_spread(l, kind, p, st) {
+    let (dirs, len) = get_spread(l, kind, p, st);
+    for &(d, nf) in &dirs[..len] {
         let np = add(p, d);
         let Some(ns) = l.get(np) else { continue };
         spread_to(l, kind, np, ns, d, nf);
@@ -493,18 +587,20 @@ fn spread<L: Level>(l: &mut L, kind: Kind, p: BlockPos, st: u16, fluid: Option<F
 /// `LiquidBlock.shouldSpreadLiquid` for lava: lava touching water (or soul soil
 /// over blue ice) is converted. Returns false when it was converted.
 fn lava_may_spread<L: Level>(l: &mut L, p: BlockPos, st: u16) -> bool {
-    let over_soul_soil = block_name(st_or_air(l, add(p, DOWN))) == "minecraft:soul_soil";
+    let t = tables();
+    let b = &rine_data::get().blocks;
+    let over_soul_soil = b.state(st_or_air(l, add(p, DOWN))).block == t.soul_soil_block;
     let source = fluid_of(st).map_or(false, |f| f.source);
     for d in LAVA_CHECK {
         let ns = st_or_air(l, add(p, d));
         if fluid_of(ns).map_or(false, |f| f.kind == Kind::Water) {
-            let to = if source { "minecraft:obsidian" } else { "minecraft:cobblestone" };
-            l.set(p, rine_data::get().blocks.default_state(to));
+            let to = if source { t.obsidian_state } else { t.cobblestone_state };
+            l.set(p, to);
             l.level_event(p, LEVEL_EVENT_LAVA_FIZZ);
             return false;
         }
-        if over_soul_soil && block_name(ns) == "minecraft:blue_ice" {
-            l.set(p, rine_data::get().blocks.default_state("minecraft:basalt"));
+        if over_soul_soil && b.state(ns).block == t.blue_ice_block {
+            l.set(p, t.basalt_state);
             l.level_event(p, LEVEL_EVENT_LAVA_FIZZ);
             return false;
         }
@@ -616,32 +712,59 @@ fn rand01(seed: u64) -> f64 {
     (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
+const NO_FLUID_CHUNK: (ChunkPos, *const rine_world::Chunk) = (ChunkPos { x: i32::MIN, z: i32::MIN }, std::ptr::null());
+
 /// Game-side `Level`: block writes go through `World::set_block`.
 struct Lv<'a> {
     g: &'a mut Game,
     n: u64,
+    cache: std::cell::Cell<(ChunkPos, *const rine_world::Chunk)>,
+}
+
+impl<'a> Lv<'a> {
+    fn new(g: &'a mut Game) -> Self {
+        Self { g, n: 0, cache: std::cell::Cell::new(NO_FLUID_CHUNK) }
+    }
 }
 
 impl Level for Lv<'_> {
     fn get(&self, p: BlockPos) -> Option<u16> {
-        let w = &self.g.world;
-        if w.is_loaded(p.x, p.z) {
-            Some(w.get_block(p.x, p.y, p.z))
-        } else {
-            None
+        if !(rine_world::MIN_Y..=rine_world::MAX_Y).contains(&p.y) {
+            let cp = chunk_of(p);
+            let (cpos, ptr) = self.cache.get();
+            if cpos == cp && !ptr.is_null() {
+                return Some(0);
+            }
+            return self.g.world.is_loaded(p.x, p.z).then_some(0);
         }
+        let cp = chunk_of(p);
+        let (cpos, mut ptr) = self.cache.get();
+        if cpos != cp || ptr.is_null() {
+            ptr = self.g.world.chunks.get(&cp).map_or(std::ptr::null(), |s| &*s.chunk as *const rine_world::Chunk);
+            if ptr.is_null() {
+                return None;
+            }
+            self.cache.set((cp, ptr));
+        }
+        // SAFETY: `ptr` points into `self.g.world.chunks`, which is only mutated
+        // through `&mut self` (which clears `self.cache` first).
+        let ch = unsafe { &*ptr };
+        Some(ch.get(p.x & 15, p.y, p.z & 15))
     }
 
     fn set(&mut self, p: BlockPos, state: u16) {
+        self.cache.set(NO_FLUID_CHUNK);
         self.g.world.set_block(p, state);
     }
 
     fn level_event(&mut self, p: BlockPos, event: i32) {
+        self.cache.set(NO_FLUID_CHUNK);
         let f = out::frame(out::level_event(event, p, 0));
         self.g.send_chunk_viewers(chunk_of(p), &f);
     }
 
     fn drop_loot(&mut self, p: BlockPos, state: u16) {
+        self.cache.set(NO_FLUID_CHUNK);
         drop_stacks(self.g, p, state);
     }
 
@@ -656,7 +779,9 @@ fn chunk_of(p: BlockPos) -> ChunkPos {
 }
 
 fn drop_stacks(g: &mut Game, p: BlockPos, state: u16) {
-    for s in loot::block_drops(state, 0) {
+    let mut drops = Vec::with_capacity(4);
+    loot::block_drops_into(state, 0, &mut drops);
+    for s in drops {
         entity::spawn_item(g, [p.x as f64 + 0.5, p.y as f64 + 0.5, p.z as f64 + 0.5], [0.0, 0.2, 0.0], s, 10);
     }
 }
@@ -680,7 +805,7 @@ fn scan_changes(g: &mut Game, sched: &mut Sched, now: u64) {
         if batch.is_empty() {
             break;
         }
-        let mut lv = Lv { g: &mut *g, n: 0 };
+        let mut lv = Lv::new(&mut *g);
         for p in batch {
             let cells = [p, add(p, DOWN), add(p, UP), add(p, HORIZ[0]), add(p, HORIZ[1]), add(p, HORIZ[2]), add(p, HORIZ[3])];
             for q in cells {
@@ -700,7 +825,7 @@ fn run_due(g: &mut Game, sched: &mut Sched, now: u64) {
     if due.is_empty() {
         return;
     }
-    let mut lv = Lv { g: &mut *g, n: 0 };
+    let mut lv = Lv::new(&mut *g);
     for (p, kind) in due {
         let Some(st) = lv.get(p) else { continue };
         if fluid_of(st).map(|f| f.kind) != Some(kind) {
@@ -1098,7 +1223,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn water_washes_grass_and_drops_it() {
         init();
         let mut g = Grid::default();
@@ -1212,5 +1336,21 @@ mod tests {
         assert_eq!(src.pos, at(0, 0, 0));
         let filled = raycast_with(get, [0.5, 2.5, 0.5], [0.0, -1.0, 0.0], REACH, false);
         assert!(filled.is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fluid_spread() {
+        init();
+        let mut g = Grid::default();
+        g.floor(-8, 8, -8, 8, 0);
+        let water = st("minecraft:water");
+        let start = std::time::Instant::now();
+        for i in 0..10_000 {
+            let p = at((i % 5) - 2, 1, ((i / 5) % 5) - 2);
+            g.cells.insert(p, water);
+            let _ = get_spread(&mut g, Kind::Water, p, water);
+        }
+        println!("10k fluid get_spread: {:?}", start.elapsed());
     }
 }

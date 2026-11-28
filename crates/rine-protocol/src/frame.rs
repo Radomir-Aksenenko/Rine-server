@@ -5,14 +5,65 @@
 
 use crate::buf::{varint_len, ProtoError, Reader, Writer};
 use bytes::{Bytes, BytesMut};
-use flate2::{write::ZlibEncoder, Compression};
-use std::io::Write;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use std::cell::RefCell;
 
 pub const MAX_PACKET: usize = 2_097_151; // 3-byte varint, vanilla Varint21FrameDecoder limit
 pub const MAX_UNCOMPRESSED: usize = 8_388_608; // vanilla CompressionDecoder.MAXIMUM_UNCOMPRESSED_LENGTH
+const SCRATCH_CAP_CAP: usize = 1 << 20;
+const SCRATCH_CAP_KEEP: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Frame(pub Bytes);
+
+struct CompressScratch {
+    enc: Compress,
+    buf: Vec<u8>,
+}
+
+impl CompressScratch {
+    fn new() -> Self {
+        Self {
+            // Fast compression: level 1 gives ~same ratio on chunk data at a
+            // fraction of the CPU of vanilla's default level.
+            enc: Compress::new(Compression::new(1), true),
+            buf: Vec::with_capacity(8192),
+        }
+    }
+
+    fn compress(&mut self, payload: &[u8]) -> Result<(), ()> {
+        self.enc.reset();
+        self.buf.clear();
+        let want = (payload.len() / 2 + 64).max(256);
+        if self.buf.capacity() < want {
+            self.buf.reserve(want - self.buf.capacity());
+        }
+        let mut in_off = 0usize;
+        loop {
+            let before_in = self.enc.total_in();
+            let before_out = self.enc.total_out();
+            if self.buf.len() == self.buf.capacity() {
+                self.buf.reserve(self.buf.capacity().max(4096));
+            }
+            match self.enc.compress_vec(&payload[in_off..], &mut self.buf, FlushCompress::Finish) {
+                Ok(Status::StreamEnd) => return Ok(()),
+                Ok(Status::Ok | Status::BufError) => {
+                    let read = (self.enc.total_in() - before_in) as usize;
+                    let wrote = (self.enc.total_out() - before_out) as usize;
+                    in_off += read;
+                    if read == 0 && wrote == 0 {
+                        self.buf.reserve(self.buf.capacity().max(4096));
+                    }
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+}
+
+thread_local! {
+    static COMPRESS_SCRATCH: RefCell<CompressScratch> = RefCell::new(CompressScratch::new());
+}
 
 /// Build a packet body: call `f` to write id + fields into a scratch buffer.
 #[inline]
@@ -23,39 +74,69 @@ pub fn packet(id: i32, f: impl FnOnce(&mut BytesMut)) -> BytesMut {
     b
 }
 
-/// Frame a raw `id+body` payload. `threshold < 0` means compression disabled.
-pub fn encode_frame(payload: &[u8], threshold: i32) -> Frame {
-    let mut out = BytesMut::with_capacity(payload.len() + 8);
-    if threshold < 0 {
-        out.w_varint(payload.len() as i32);
-        out.w_slice(payload);
-    } else if (payload.len() as i32) < threshold {
-        out.w_varint(payload.len() as i32 + 1);
-        out.w_u8(0);
-        out.w_slice(payload);
-    } else {
-        // Fast compression: level 1 gives ~same ratio on chunk data at a
-        // fraction of the CPU of vanilla's default level.
-        let mut enc = ZlibEncoder::new(Vec::with_capacity(payload.len() / 3 + 16), Compression::new(1));
-        enc.write_all(payload).unwrap();
-        let comp = enc.finish().unwrap();
-        let dl = payload.len() as i32;
-        out.w_varint((varint_len(dl) + comp.len()) as i32);
-        out.w_varint(dl);
-        out.w_slice(&comp);
+fn write_uncompressed_with_zero_dl(payload: &[u8]) -> Frame {
+    let dl_len = payload.len() as i32;
+    let total = dl_len + 1;
+    let mut out = BytesMut::with_capacity(varint_len(total) + total as usize);
+    out.w_varint(total);
+    out.w_u8(0);
+    out.w_slice(payload);
+    Frame(out.freeze())
+}
+
+fn finish_compressed(payload: &[u8], scratch: &mut CompressScratch) -> Frame {
+    if scratch.compress(payload).is_err() {
+        return write_uncompressed_with_zero_dl(payload);
+    }
+    let dl = payload.len() as i32;
+    let frame_len = varint_len(dl) + scratch.buf.len();
+    let mut out = BytesMut::with_capacity(varint_len(frame_len as i32) + frame_len);
+    out.w_varint(frame_len as i32);
+    out.w_varint(dl);
+    out.w_slice(&scratch.buf);
+    if scratch.buf.capacity() > SCRATCH_CAP_CAP {
+        scratch.buf = Vec::with_capacity(SCRATCH_CAP_KEEP);
     }
     Frame(out.freeze())
+}
+
+/// Frame a raw `id+body` payload. `threshold < 0` means compression disabled.
+pub fn encode_frame(payload: &[u8], threshold: i32) -> Frame {
+    if threshold < 0 {
+        let len = payload.len();
+        let mut out = BytesMut::with_capacity(varint_len(len as i32) + len);
+        out.w_varint(len as i32);
+        out.w_slice(payload);
+        return Frame(out.freeze());
+    }
+    if (payload.len() as i32) < threshold {
+        return write_uncompressed_with_zero_dl(payload);
+    }
+    COMPRESS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => finish_compressed(payload, &mut scratch),
+        Err(_) => {
+            let mut local = CompressScratch::new();
+            finish_compressed(payload, &mut local)
+        }
+    })
 }
 
 /// Incremental decoder for inbound bytes (already decrypted).
 pub struct FrameDecoder {
     buf: BytesMut,
     pub threshold: i32,
+    decomp: Option<Decompress>,
+    decomp_buf: Vec<u8>,
 }
 
 impl Default for FrameDecoder {
     fn default() -> Self {
-        Self { buf: BytesMut::with_capacity(4096), threshold: -1 }
+        Self {
+            buf: BytesMut::with_capacity(4096),
+            threshold: -1,
+            decomp: None,
+            decomp_buf: Vec::new(),
+        }
     }
 }
 
@@ -95,13 +176,46 @@ impl FrameDecoder {
         if dl < 0 || dl as usize > MAX_UNCOMPRESSED || dl < self.threshold {
             return Err(ProtoError::Invalid("bad compressed length"));
         }
-        let mut out = Vec::with_capacity(dl as usize);
-        let mut dec = flate2::read::ZlibDecoder::new(&frame[off..]);
-        std::io::Read::read_to_end(&mut dec, &mut out).map_err(|_| ProtoError::Invalid("zlib"))?;
-        if out.len() != dl as usize {
+        let want = dl as usize;
+        let dec = self.decomp.get_or_insert_with(|| Decompress::new(true));
+        dec.reset(true);
+        self.decomp_buf.clear();
+        // Reserve one extra byte so zlib can finish consuming the 4-byte trailer
+        // without hitting a zero-remaining output slice when `len == want`.
+        if self.decomp_buf.capacity() < want + 1 {
+            self.decomp_buf.reserve(want + 1 - self.decomp_buf.capacity());
+        }
+        let src = &frame[off..];
+        let mut in_off = 0usize;
+        loop {
+            let before_in = dec.total_in();
+            let before_out = dec.total_out();
+            match dec.decompress_vec(&src[in_off..], &mut self.decomp_buf, FlushDecompress::Finish) {
+                Ok(Status::StreamEnd) => break,
+                Ok(Status::Ok | Status::BufError) => {
+                    let read = (dec.total_in() - before_in) as usize;
+                    let wrote = (dec.total_out() - before_out) as usize;
+                    in_off += read;
+                    if self.decomp_buf.len() > want {
+                        return Err(ProtoError::Invalid("decompressed length mismatch"));
+                    }
+                    if self.decomp_buf.len() == self.decomp_buf.capacity() {
+                        self.decomp_buf.reserve(64);
+                    } else if read == 0 && wrote == 0 {
+                        return Err(ProtoError::Invalid("zlib"));
+                    }
+                }
+                Err(_) => return Err(ProtoError::Invalid("zlib")),
+            }
+        }
+        if self.decomp_buf.len() != want {
             return Err(ProtoError::Invalid("decompressed length mismatch"));
         }
-        Ok(Some(BytesMut::from(&out[..])))
+        let out = BytesMut::from(&self.decomp_buf[..]);
+        if self.decomp_buf.capacity() > SCRATCH_CAP_CAP {
+            self.decomp_buf = Vec::with_capacity(SCRATCH_CAP_KEEP);
+        }
+        Ok(Some(out))
     }
 }
 
@@ -118,5 +232,71 @@ mod tests {
             assert_eq!(&d.next().unwrap().unwrap()[..], &payload[..]);
             assert!(d.next().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn threshold_boundary_and_reuse() {
+        let th = 256;
+        let mut d = FrameDecoder { threshold: th, ..Default::default() };
+        for len in [0usize, 1, 255, 256, 257, 16 * 1024, 32 * 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let f = encode_frame(&payload, th);
+            d.feed(&f.0);
+            let got = d.next().unwrap().unwrap();
+            assert_eq!(&got[..], &payload[..], "len={len}");
+            assert!(d.next().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn incompressible_payload_grows_scratch_and_roundtrips() {
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let mut payload = vec![0u8; 20_000];
+        for b in &mut payload {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        let f = encode_frame(&payload, 256);
+        let mut d = FrameDecoder { threshold: 256, ..Default::default() };
+        d.feed(&f.0);
+        let got = d.next().unwrap().unwrap();
+        assert_eq!(&got[..], &payload[..]);
+    }
+
+    #[test]
+    fn rejects_mismatched_decompressed_length() {
+        let payload = vec![42u8; 4096];
+        let mut comp = CompressScratch::new();
+        comp.compress(&payload).unwrap();
+        // Lie about uncompressed length (claim 1024 instead of 4096).
+        let fake_dl = 1024i32;
+        let frame_len = varint_len(fake_dl) + comp.buf.len();
+        let mut raw = BytesMut::new();
+        raw.w_varint(frame_len as i32);
+        raw.w_varint(fake_dl);
+        raw.w_slice(&comp.buf);
+        let mut d = FrameDecoder { threshold: 256, ..Default::default() };
+        d.feed(&raw);
+        assert!(d.next().is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_encode_frame_10k() {
+        let mut payload = vec![0u8; 16 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i / 17) ^ (i & 7)) as u8;
+        }
+        let _ = encode_frame(&payload, 256);
+        let start = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for _ in 0..10_000 {
+            let f = encode_frame(&payload, 256);
+            bytes += f.0.len();
+        }
+        let el = start.elapsed();
+        println!("encode_frame 10k x 16KiB: {:?} (total {} KiB)", el, bytes / 1024);
     }
 }

@@ -52,6 +52,32 @@ pub struct BlockProps {
     pub breakable: bool,
 }
 
+/// Precomputed unit-direction * RAY_STEP vectors for the 16^3 cube surface (1,352 rays).
+static RAY_STEPS: OnceLock<[[f64; 3]; 1352]> = OnceLock::new();
+
+fn ray_steps() -> &'static [[f64; 3]; 1352] {
+    RAY_STEPS.get_or_init(|| {
+        let mut steps = [[0.0f64; 3]; 1352];
+        let mut idx = 0usize;
+        for i in 0..16i32 {
+            for j in 0..16i32 {
+                for k in 0..16i32 {
+                    if i != 0 && i != 15 && j != 0 && j != 15 && k != 0 && k != 15 {
+                        continue;
+                    }
+                    let dx = i as f64 / 15.0 * 2.0 - 1.0;
+                    let dy = j as f64 / 15.0 * 2.0 - 1.0;
+                    let dz = k as f64 / 15.0 * 2.0 - 1.0;
+                    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                    steps[idx] = [(dx / len) * RAY_STEP, (dy / len) * RAY_STEP, (dz / len) * RAY_STEP];
+                    idx += 1;
+                }
+            }
+        }
+        steps
+    })
+}
+
 /// Vanilla ray march over the 16^3 cube surface.
 ///
 /// `state(x, y, z)` gives the block state at a cell, `props(state)` its
@@ -68,45 +94,33 @@ pub fn blast_cells(
     out.clear();
     let radius = power as f64;
     let mut rng = seed;
-    for i in 0..16i32 {
-        for j in 0..16i32 {
-            for k in 0..16i32 {
-                if i != 0 && i != 15 && j != 0 && j != 15 && k != 0 && k != 15 {
-                    continue;
-                }
-                let mut dx = i as f64 / 15.0 * 2.0 - 1.0;
-                let mut dy = j as f64 / 15.0 * 2.0 - 1.0;
-                let mut dz = k as f64 / 15.0 * 2.0 - 1.0;
-                let len = (dx * dx + dy * dy + dz * dz).sqrt();
-                dx /= len;
-                dy /= len;
-                dz /= len;
-
-                rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut f = radius * (0.7 + rand_f64(rng) * 0.6);
-                let (mut x, mut y, mut z) = (center[0], center[1], center[2]);
-                let mut cell = (i32::MIN, i32::MIN, i32::MIN);
-                let mut cur_state = 0u16;
-                let mut cur = BlockProps { air: true, resistance: 0.0, breakable: true };
-                while f > 0.0 {
-                    let c = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-                    if c != cell {
-                        cell = c;
-                        cur_state = state(c.0, c.1, c.2);
-                        cur = props(cur_state);
-                    }
-                    if !cur.air {
-                        f -= (cur.resistance as f64 + 0.3) * 0.3;
-                    }
-                    if f > 0.0 && !cur.air && cur.breakable {
-                        out.push((BlockPos::new(c.0, c.1, c.2), cur_state));
-                    }
-                    x += dx * RAY_STEP;
-                    y += dy * RAY_STEP;
-                    z += dz * RAY_STEP;
-                    f -= RAY_DECAY;
-                }
+    for &[sx, sy, sz] in ray_steps() {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut f = radius * (0.7 + rand_f64(rng) * 0.6);
+        let (mut x, mut y, mut z) = (center[0], center[1], center[2]);
+        let mut cell = (i32::MIN, i32::MIN, i32::MIN);
+        let mut cur_state = 0u16;
+        let mut cur = BlockProps { air: true, resistance: 0.0, breakable: true };
+        let mut cell_pushed = false;
+        while f > 0.0 {
+            let c = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+            if c != cell {
+                cell = c;
+                cell_pushed = false;
+                cur_state = state(c.0, c.1, c.2);
+                cur = props(cur_state);
             }
+            if !cur.air {
+                f -= (cur.resistance as f64 + 0.3) * 0.3;
+            }
+            if !cell_pushed && f > 0.0 && !cur.air && cur.breakable {
+                out.push((BlockPos::new(c.0, c.1, c.2), cur_state));
+                cell_pushed = true;
+            }
+            x += sx;
+            y += sy;
+            z += sz;
+            f -= RAY_DECAY;
         }
     }
     out.sort_unstable_by_key(|(p, _)| (p.x, p.y, p.z));
@@ -142,10 +156,34 @@ impl<'a> ChunkReader<'a> {
     }
 }
 
+struct ExplodeLut {
+    props: Vec<BlockProps>,
+    tnt_block: u16,
+    air_state: u16,
+}
+
+static EXPLODE_LUT: OnceLock<ExplodeLut> = OnceLock::new();
+
+fn explode_lut() -> &'static ExplodeLut {
+    EXPLODE_LUT.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        let props = b
+            .states
+            .iter()
+            .map(|st| BlockProps {
+                air: st.flags & rine_data::blocks::flag::AIR != 0,
+                resistance: st.resistance,
+                breakable: st.hardness >= 0.0,
+            })
+            .collect();
+        let tnt_block = b.block("minecraft:tnt").map_or(u16::MAX, |bi| bi.id as u16);
+        let air_state = b.default_state("minecraft:air");
+        ExplodeLut { props, tnt_block, air_state }
+    })
+}
+
 fn props_of(s: u16) -> BlockProps {
-    let b = &rine_data::get().blocks;
-    let st = b.state(s);
-    BlockProps { air: b.is_air(s), resistance: st.resistance, breakable: st.hardness >= 0.0 }
+    explode_lut().props.get(s as usize).copied().unwrap_or(BlockProps { air: true, resistance: 0.0, breakable: true })
 }
 
 fn seed_for(c: [f64; 3], tick: u64) -> u64 {
@@ -296,7 +334,7 @@ pub fn process_pending(g: &mut Game) {
 
 /// True if every block a blast of `power` at `c` could reach is air, judged
 /// by whole empty sections. Max ray length: power*1.3/0.225 steps of 0.3.
-fn surely_air(world: &super::world::World, c: [f64; 3], power: f32) -> bool {
+fn surely_air(world: &super::world::World, rd: &mut ChunkReader, c: [f64; 3], power: f32) -> bool {
     let reach = (power as f64 * 1.3 / 0.225 * 0.3).ceil() as i32 + 1;
     let (x0, x1) = ((c[0].floor() as i32 - reach) >> 4, (c[0].floor() as i32 + reach) >> 4);
     let (z0, z1) = ((c[2].floor() as i32 - reach) >> 4, (c[2].floor() as i32 + reach) >> 4);
@@ -311,7 +349,7 @@ fn surely_air(world: &super::world::World, c: [f64; 3], power: f32) -> bool {
             let Some(slot) = world.chunks.get(&rine_world::ChunkPos::new(cx, cz)) else { continue };
             for sy in s0..=s1 {
                 if !slot.chunk.sections[sy].is_empty() {
-                    return surely_air_blocks(world, c, reach, ylo, yhi);
+                    return surely_air_blocks(rd, c, reach, ylo, yhi);
                 }
             }
         }
@@ -321,11 +359,10 @@ fn surely_air(world: &super::world::World, c: [f64; 3], power: f32) -> bool {
 
 /// Block-level check of the blast sphere (~1.4k reads, far cheaper than
 /// 1352 rays x ~23 steps).
-fn surely_air_blocks(world: &super::world::World, c: [f64; 3], reach: i32, ylo: i32, yhi: i32) -> bool {
+fn surely_air_blocks(rd: &mut ChunkReader, c: [f64; 3], reach: i32, ylo: i32, yhi: i32) -> bool {
     let b = &rine_data::get().blocks;
     let (bx, by, bz) = (c[0].floor() as i32, c[1].floor() as i32, c[2].floor() as i32);
-    let r2 = (reach * reach) as i32;
-    let mut rd = ChunkReader::new(world);
+    let r2 = reach * reach;
     for dx in -reach..=reach {
         for dz in -reach..=reach {
             let h2 = dx * dx + dz * dz;
@@ -351,6 +388,7 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
         return;
     }
     let ids = ids();
+    let lut = explode_lut();
     let tick = g.tick;
     let p = power as f64;
     let reach = 2.0 * p;
@@ -362,13 +400,13 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
         let world = &g.world;
         centers
             .par_iter()
-            .map_init(Vec::new, |buf, c| {
-                if surely_air(world, *c, power) {
+            .map_init(|| ChunkReader::new(world), |rd, c| {
+                if surely_air(world, rd, *c, power) {
                     return Vec::new();
                 }
-                let mut rd = ChunkReader::new(world);
-                blast_cells(*c, power, seed_for(*c, tick), |x, y, z| rd.get(x, y, z), props_of, buf);
-                buf.clone()
+                let mut out = Vec::with_capacity(64);
+                blast_cells(*c, power, seed_for(*c, tick), |x, y, z| rd.get(x, y, z), |s| lut.props.get(s as usize).copied().unwrap_or_else(|| props_of(s)), &mut out);
+                out
             })
             .collect()
     };
@@ -471,19 +509,21 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
     drop(blasts);
 
     let b = &rine_data::get().blocks;
-    let air = b.default_state("minecraft:air");
+    let air = lut.air_state;
     let mut drops: AHashMap<(u32, i32, i32, i32), i32> = AHashMap::new();
+    let mut drop_buf = Vec::with_capacity(4);
     for (pos, st) in all {
         if !g.world.is_loaded(pos.x, pos.z) {
             continue;
         }
-        let is_tnt = b.block_of(st).name == "minecraft:tnt";
+        let is_tnt = b.state(st).block == lut.tnt_block;
         g.world.set_block(pos, air);
         if is_tnt {
             let fuse = 10 + (rand_f64(seed_for([pos.x as f64, pos.y as f64, pos.z as f64], tick)) * 20.0) as i32;
             entity::spawn_tnt(g, [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5], fuse);
         } else {
-            for s in loot::block_drops(st, 0) {
+            loot::block_drops_into(st, 0, &mut drop_buf);
+            for s in &drop_buf {
                 *drops.entry((s.item, pos.x >> 1, pos.y >> 1, pos.z >> 1)).or_insert(0) += s.count;
             }
         }
@@ -641,5 +681,68 @@ mod tests {
         }
         let el = start.elapsed();
         println!("10000 blasts (stone, single thread): {:?}, {} blocks", el, total);
+    }
+
+    #[test]
+    fn blast_cells_matches_naive_ray_march() {
+        fn naive_blast(center: [f64; 3], power: f32, seed: u64, mut state: impl FnMut(i32, i32, i32) -> u16, props: impl Fn(u16) -> BlockProps) -> Vec<(BlockPos, u16)> {
+            let mut out = Vec::new();
+            let radius = power as f64;
+            let mut rng = seed;
+            for i in 0..16i32 {
+                for j in 0..16i32 {
+                    for k in 0..16i32 {
+                        if i != 0 && i != 15 && j != 0 && j != 15 && k != 0 && k != 15 {
+                            continue;
+                        }
+                        let mut dx = i as f64 / 15.0 * 2.0 - 1.0;
+                        let mut dy = j as f64 / 15.0 * 2.0 - 1.0;
+                        let mut dz = k as f64 / 15.0 * 2.0 - 1.0;
+                        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                        dx /= len;
+                        dy /= len;
+                        dz /= len;
+                        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut f = radius * (0.7 + rand_f64(rng) * 0.6);
+                        let (mut x, mut y, mut z) = (center[0], center[1], center[2]);
+                        while f > 0.0 {
+                            let c = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+                            let st = state(c.0, c.1, c.2);
+                            let p = props(st);
+                            if !p.air {
+                                f -= (p.resistance as f64 + 0.3) * 0.3;
+                            }
+                            if f > 0.0 && !p.air && p.breakable {
+                                out.push((BlockPos::new(c.0, c.1, c.2), st));
+                            }
+                            x += dx * RAY_STEP;
+                            y += dy * RAY_STEP;
+                            z += dz * RAY_STEP;
+                            f -= RAY_DECAY;
+                        }
+                    }
+                }
+            }
+            out.sort_unstable_by_key(|(p, _)| (p.x, p.y, p.z));
+            out.dedup_by_key(|(p, _)| *p);
+            out
+        }
+
+        let world_fn = |x: i32, y: i32, z: i32| {
+            if y < 0 {
+                BEDROCK
+            } else if (x + y + z).rem_euclid(3) == 0 {
+                AIR
+            } else if (x * 7 + z * 13).rem_euclid(5) == 0 {
+                STONE
+            } else {
+                DIRT
+            }
+        };
+        for c in [[0.5, 0.5, 0.5], [12.3, 1.7, -4.8]] {
+            let fast = run(c, 4.0, world_fn);
+            let slow = naive_blast(c, 4.0, 42, world_fn, test_props);
+            assert_eq!(fast, slow, "mismatch at {c:?}");
+        }
     }
 }

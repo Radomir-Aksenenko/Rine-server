@@ -16,20 +16,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Drops of a block broken in `state` by `tool_item` (0 = empty hand).
 pub fn block_drops(state: u16, tool_item: u32) -> Vec<Stack> {
+    let mut out = Vec::new();
+    block_drops_into(state, tool_item, &mut out);
+    out
+}
+
+/// Drops of a block broken in `state` by `tool_item`, reusing `out`.
+pub fn block_drops_into(state: u16, tool_item: u32, out: &mut Vec<Stack>) {
+    out.clear();
     let d = rine_data::get();
     let lt = loot();
     let block = d.blocks.state(state).block as u32;
     let Some(Some(table)) = lt.tables.get(block as usize) else {
-        return Vec::new();
+        return;
     };
     if d.blocks.has(state, flag::TOOL_REQUIRED) && !lt.tool_correct(block, tool_item) {
-        return Vec::new();
+        return;
     }
     let ctx = Ctx { d, state, block, tool: tool_item, shears: lt.shears };
-    let mut out = Vec::new();
-    table.run(&ctx, &mut out);
+    table.run(&ctx, out);
     out.retain(|s| !s.is_empty());
-    out
 }
 
 /// Per-tick break progress of `state` mined by `tool_item`, as vanilla's
@@ -577,17 +583,41 @@ impl Pool {
         }
         let start = out.len();
         let rolls = self.rolls.sample();
-        let mut cands: Vec<usize> = Vec::with_capacity(self.entries.len());
+        if self.entries.len() == 1 {
+            let entry = &self.entries[0];
+            for _ in 0..rolls {
+                if entry.weight > 0 && pass(&entry.conds, ctx) {
+                    let _ = rand_below(entry.weight);
+                    entry.gen(ctx, out);
+                }
+            }
+            apply_all(&self.funcs, ctx, &mut out[start..]);
+            return;
+        }
+        let mut stack_cands = [0usize; 16];
+        let mut heap_cands = Vec::new();
         for _ in 0..rolls {
-            cands.clear();
-            cands.extend((0..self.entries.len()).filter(|&i| pass(&self.entries[i].conds, ctx)));
+            let cands: &[usize] = if self.entries.len() <= stack_cands.len() {
+                let mut len = 0usize;
+                for (i, e) in self.entries.iter().enumerate() {
+                    if pass(&e.conds, ctx) {
+                        stack_cands[len] = i;
+                        len += 1;
+                    }
+                }
+                &stack_cands[..len]
+            } else {
+                heap_cands.clear();
+                heap_cands.extend((0..self.entries.len()).filter(|&i| pass(&self.entries[i].conds, ctx)));
+                &heap_cands
+            };
             let total: u32 = cands.iter().map(|&i| self.entries[i].weight).sum();
             if total == 0 {
                 continue;
             }
             let mut r = rand_below(total);
             let mut chosen = cands[0];
-            for &i in &cands {
+            for &i in cands {
                 let w = self.entries[i].weight;
                 if r < w {
                     chosen = i;

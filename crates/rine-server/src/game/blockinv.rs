@@ -9,19 +9,19 @@
 //! every tick, so saves and `/data` always see the current items.
 
 use super::blockent;
-use super::containers::{self, lock_state, read_src, write_src, Fk, Furnace, Lay, Src, State};
+use super::containers::{self, lock_state, Fk, Furnace, Lay, Src, State};
 use super::entity::{self, Kind};
 use super::player::max_stack;
 use crate::stack::Stack;
 use super::Game;
 use crate::out;
-use ahash::AHashMap;
 use rine_data::blocks::flag;
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
 use rine_protocol::BlockPos;
 use rine_world::ChunkPos;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// `HopperBlockEntity` timing state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -94,39 +94,124 @@ fn rel(p: BlockPos, d: [i32; 3]) -> BlockPos {
     p.offset(d[0], d[1], d[2])
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CKind {
+    None,
+    Store { n: u8, shulker: bool, hopper: bool, chest: bool },
+    Furnace(Fk),
+}
+
+#[derive(Clone, Copy)]
+struct InvState {
+    kind: CKind,
+    /// 0 = not chest, 1 = single, 2 = left, 3 = right.
+    chest_type: u8,
+    facing: [i32; 3],
+    chest_conn: [i32; 3],
+    hopper_enabled: bool,
+    does_not_block_hoppers: bool,
+}
+
+struct BlockInvLut {
+    states: Vec<InvState>,
+    shulker_item: Vec<bool>,
+    bucket_id: u32,
+    water_bucket_id: u32,
+}
+
+static LUT: OnceLock<BlockInvLut> = OnceLock::new();
+
+fn lut() -> &'static BlockInvLut {
+    LUT.get_or_init(|| {
+        let d = rine_data::get();
+        let b = &d.blocks;
+        let mut no_block_hopper = vec![false; b.blocks.len()];
+        if let Some(names) = d.registries.tags.get("minecraft:block").and_then(|t| t.get("minecraft:does_not_block_hoppers")) {
+            for n in names {
+                if let Some(bi) = b.block(n) {
+                    no_block_hopper[bi.id as usize] = true;
+                }
+            }
+        }
+        let mut states = Vec::with_capacity(b.states.len());
+        for s in 0..b.states.len() {
+            let st = s as u16;
+            let bi = b.block_of(st);
+            let name = bi.name.strip_prefix("minecraft:").unwrap_or(bi.name.as_str());
+            let chest = is_chest(name);
+            let kind = if let Some((n, shulker)) = store_size(name) {
+                CKind::Store { n: n as u8, shulker, hopper: name == "hopper", chest }
+            } else if let Some(fk) = furnace_kind(name) {
+                CKind::Furnace(fk)
+            } else {
+                CKind::None
+            };
+            let facing = dir_of(b.get_prop(st, "facing").unwrap_or("north"));
+            let (chest_type, chest_conn) = if chest {
+                match b.get_prop(st, "type") {
+                    Some("left") => (2, [-facing[2], 0, facing[0]]),
+                    Some("right") => (3, [facing[2], 0, -facing[0]]),
+                    Some("single") => (1, [0; 3]),
+                    _ => (0, [0; 3]),
+                }
+            } else {
+                (0, [0; 3])
+            };
+            let hopper_enabled = matches!(kind, CKind::Store { hopper: true, .. }) && b.get_prop(st, "enabled") == Some("true");
+            states.push(InvState {
+                kind,
+                chest_type,
+                facing,
+                chest_conn,
+                hopper_enabled,
+                does_not_block_hoppers: no_block_hopper[bi.id as usize],
+            });
+        }
+        let shulker_item = d.items.items.iter().map(|i| i.name.ends_with("shulker_box")).collect();
+        let bucket_id = super::items::id("bucket").unwrap_or(u32::MAX);
+        let water_bucket_id = super::items::id("water_bucket").unwrap_or(u32::MAX);
+        BlockInvLut { states, shulker_item, bucket_id, water_bucket_id }
+    })
+}
+
+#[inline]
+fn inv_state(st: u16) -> InvState {
+    lut().states.get(st as usize).copied().unwrap_or(InvState {
+        kind: CKind::None,
+        chest_type: 0,
+        facing: [0, 0, -1],
+        chest_conn: [0; 3],
+        hopper_enabled: false,
+        does_not_block_hoppers: false,
+    })
+}
+
 /// `ChestBlock.getConnectedDirection` as a step.
 fn connected_dir(state: u16) -> Option<[i32; 3]> {
-    let b = blocks();
-    let ty = b.get_prop(state, "type")?;
-    if ty == "single" {
-        return None;
-    }
-    let f = dir_of(b.get_prop(state, "facing")?);
-    // LEFT: facing.getClockWise(), RIGHT: facing.getCounterClockWise()
-    let cw = [-f[2], 0, f[0]];
-    let ccw = [f[2], 0, -f[0]];
-    Some(if ty == "left" { cw } else { ccw })
+    let info = inv_state(state);
+    (info.chest_type >= 2).then_some(info.chest_conn)
 }
 
 /// The other half of a double chest when it is really there.
 pub fn chest_partner(pos: BlockPos, state: u16) -> Option<BlockPos> {
-    if !is_chest(short(state)) {
-        return None;
-    }
     let d = connected_dir(state)?;
     Some(rel(pos, d))
 }
 
 fn chest_partner_live(g: &Game, pos: BlockPos, state: u16) -> Option<(BlockPos, u16)> {
-    let p = chest_partner(pos, state)?;
-    let ps = g.world.get_block(p.x, p.y, p.z);
-    let b = blocks();
-    if b.block_of(ps).id != b.block_of(state).id {
+    let info = inv_state(state);
+    if info.chest_type < 2 {
         return None;
     }
-    let (a, c) = (b.get_prop(state, "type")?, b.get_prop(ps, "type")?);
-    let ok = (a == "left" && c == "right") || (a == "right" && c == "left");
-    (ok && connected_dir(ps).is_some_and(|d| rel(p, d) == pos)).then_some((p, ps))
+    let p = rel(pos, info.chest_conn);
+    let ps = g.world.get_block(p.x, p.y, p.z);
+    let b = blocks();
+    if b.state(ps).block != b.state(state).block {
+        return None;
+    }
+    let pinfo = inv_state(ps);
+    let ok = (info.chest_type == 2 && pinfo.chest_type == 3) || (info.chest_type == 3 && pinfo.chest_type == 2);
+    (ok && rel(p, pinfo.chest_conn) == pos).then_some((p, ps))
 }
 
 /// `ChestBlock.isChestBlockedAt` (cats are not modelled).
@@ -410,56 +495,86 @@ fn container_at(g: &Game, st: &mut State, pos: BlockPos) -> Option<Ct> {
         return None;
     }
     let state = g.world.get_block(pos.x, pos.y, pos.z);
-    let name = short(state);
-    if let Some((n, shulker)) = store_size(name) {
-        if is_chest(name) {
-            if let Some((p, _)) = chest_partner_live(g, pos, state) {
-                let right = blocks().get_prop(state, "type") == Some("right");
-                let (a, b) = if right { (pos, p) } else { (p, pos) };
-                st.chests.entry(a).or_insert_with(|| vec![Stack::EMPTY; 27]);
-                st.chests.entry(b).or_insert_with(|| vec![Stack::EMPTY; 27]);
-                return Some(Ct::Store { src: Src::Two(a, b), n: 54, shulker: false, hopper: None });
+    let info = inv_state(state);
+    match info.kind {
+        CKind::Store { n, shulker, hopper, chest } => {
+            let n = n as usize;
+            if chest {
+                if let Some((p, _)) = chest_partner_live(g, pos, state) {
+                    let (a, b) = if info.chest_type == 3 { (pos, p) } else { (p, pos) };
+                    st.chests.entry(a).or_insert_with(|| vec![Stack::EMPTY; 27]);
+                    st.chests.entry(b).or_insert_with(|| vec![Stack::EMPTY; 27]);
+                    return Some(Ct::Store { src: Src::Two(a, b), n: 54, shulker: false, hopper: None });
+                }
             }
-        }
-        st.chests.entry(pos).or_insert_with(|| vec![Stack::EMPTY; n]);
-        let hopper = (name == "hopper").then_some(pos);
-        if let Some(h) = hopper {
-            if !st.hoppers.contains_key(&h) {
-                add_hopper(st, h, Hopper { cooldown: -1, ticked: 0 });
+            st.chests.entry(pos).or_insert_with(|| vec![Stack::EMPTY; n]);
+            let hopper = hopper.then_some(pos);
+            if let Some(h) = hopper {
+                if !st.hoppers.contains_key(&h) {
+                    add_hopper(st, h, Hopper { cooldown: -1, ticked: 0 });
+                }
             }
+            Some(Ct::Store { src: Src::One(pos), n, shulker, hopper })
         }
-        return Some(Ct::Store { src: Src::One(pos), n, shulker, hopper });
-    }
-    if let Some(fk) = furnace_kind(name) {
-        st.furnaces.entry(pos).or_insert_with(|| Furnace::new(fk));
-        return Some(Ct::Furnace(pos));
-    }
-    None
-}
-
-fn ct_items(st: &State, c: Ct) -> Vec<Stack> {
-    match c {
-        Ct::Store { src, n, .. } => read_src(st, src, n),
-        Ct::Furnace(p) => st.furnaces.get(&p).map(|f| f.items.to_vec()).unwrap_or_else(|| vec![Stack::EMPTY; 3]),
+        CKind::Furnace(fk) => {
+            st.furnaces.entry(pos).or_insert_with(|| Furnace::new(fk));
+            Some(Ct::Furnace(pos))
+        }
+        CKind::None => None,
     }
 }
 
-fn ct_store(st: &mut State, c: Ct, items: &[Stack]) {
+/// Copies container slots into `buf` (up to 54 slots) with zero heap allocation.
+fn ct_read<'a>(st: &State, c: Ct, buf: &'a mut [Stack; 54]) -> &'a [Stack] {
     match c {
-        Ct::Store { src, .. } => write_src(st, src, items),
+        Ct::Store { src: Src::One(p), n, .. } => {
+            let n = n.min(54);
+            buf[..n].fill(Stack::EMPTY);
+            if let Some(v) = st.chests.get(&p) {
+                let copy = v.len().min(n);
+                buf[..copy].copy_from_slice(&v[..copy]);
+            }
+            &buf[..n]
+        }
+        Ct::Store { src: Src::Two(a, b), n, .. } => {
+            let n = n.min(54);
+            let h = n / 2;
+            buf[..n].fill(Stack::EMPTY);
+            if let Some(v) = st.chests.get(&a) {
+                let copy = v.len().min(h);
+                buf[..copy].copy_from_slice(&v[..copy]);
+            }
+            if let Some(v) = st.chests.get(&b) {
+                let copy = v.len().min(n - h);
+                buf[h..h + copy].copy_from_slice(&v[..copy]);
+            }
+            &buf[..n]
+        }
+        Ct::Store { src: Src::Ender(u), n, .. } => {
+            let n = n.min(54);
+            buf[..n].fill(Stack::EMPTY);
+            if let Some(v) = st.ender.get(&u) {
+                let copy = v.len().min(n);
+                buf[..copy].copy_from_slice(&v[..copy]);
+            }
+            &buf[..n]
+        }
+        Ct::Store { src: Src::None, .. } => &buf[..0],
         Ct::Furnace(p) => {
-            if let Some(f) = st.furnaces.get_mut(&p) {
-                f.items.copy_from_slice(&items[..3]);
+            buf[..3].fill(Stack::EMPTY);
+            if let Some(f) = st.furnaces.get(&p) {
+                buf[..3].copy_from_slice(&f.items);
             }
-            st.dirty.insert(p);
+            &buf[..3]
         }
     }
 }
 
-fn ct_blocks(c: Ct) -> Vec<BlockPos> {
+fn ct_blocks(c: Ct) -> ([BlockPos; 2], usize) {
     match c {
-        Ct::Store { src, .. } => containers::src_blocks(src),
-        Ct::Furnace(p) => vec![p],
+        Ct::Store { src: Src::One(p), .. } | Ct::Furnace(p) => ([p, p], 1),
+        Ct::Store { src: Src::Two(a, b), .. } => ([a, b], 2),
+        Ct::Store { .. } => ([BlockPos::default(); 2], 0),
     }
 }
 
@@ -471,22 +586,39 @@ fn dir_index(d: [i32; 3]) -> u8 {
     }
 }
 
-/// `getSlots(container, face)`: WorldlyContainer faces for furnaces.
-fn slots_for(c: Ct, len: usize, face: Option<u8>) -> Vec<usize> {
-    match (c, face) {
-        (Ct::Furnace(_), Some(0)) => vec![2, 1],
-        (Ct::Furnace(_), Some(1)) => vec![0],
-        (Ct::Furnace(_), Some(_)) => vec![1],
-        _ => (0..len).collect(),
+enum SlotsIter {
+    Fixed(&'static [usize], usize),
+    Range(std::ops::Range<usize>),
+}
+
+impl Iterator for SlotsIter {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            SlotsIter::Fixed(s, i) => {
+                let v = *s.get(*i)?;
+                *i += 1;
+                Some(v)
+            }
+            SlotsIter::Range(r) => r.next(),
+        }
     }
 }
 
-fn is_item(item: u32, name: &str) -> bool {
-    super::items::id(name) == Some(item)
+/// `getSlots(container, face)`: WorldlyContainer faces for furnaces.
+fn slots_for(c: Ct, len: usize, face: Option<u8>) -> SlotsIter {
+    match (c, face) {
+        (Ct::Furnace(_), Some(0)) => SlotsIter::Fixed(&[2, 1], 0),
+        (Ct::Furnace(_), Some(1)) => SlotsIter::Fixed(&[0], 0),
+        (Ct::Furnace(_), Some(_)) => SlotsIter::Fixed(&[1], 0),
+        _ => SlotsIter::Range(0..len),
+    }
 }
 
+#[inline]
 fn is_shulker_item(item: u32) -> bool {
-    super::items::info(item).is_some_and(|i| i.name.ends_with("shulker_box"))
+    lut().shulker_item.get(item as usize).copied().unwrap_or(false)
 }
 
 /// `canPlaceItem` + `canPlaceItemThroughFace`.
@@ -499,7 +631,8 @@ fn can_place(c: Ct, items: &[Stack], slot: usize, item: u32, face: Option<u8>) -
             } else if slot != 1 {
                 true
             } else {
-                containers::is_fuel(item) || (is_item(item, "bucket") && !is_item(items[1].item, "bucket"))
+                let l = lut();
+                containers::is_fuel(item) || (item == l.bucket_id && items[1].item != l.bucket_id)
             }
         }
     }
@@ -508,7 +641,10 @@ fn can_place(c: Ct, items: &[Stack], slot: usize, item: u32, face: Option<u8>) -
 /// `canTakeItemThroughFace` (the hopper always pulls from below the source: DOWN).
 fn can_take(c: Ct, slot: usize, item: u32) -> bool {
     match c {
-        Ct::Furnace(_) => slot != 1 || is_item(item, "water_bucket") || is_item(item, "bucket"),
+        Ct::Furnace(_) => {
+            let l = lut();
+            slot != 1 || item == l.water_bucket_id || item == l.bucket_id
+        }
         _ => true,
     }
 }
@@ -517,38 +653,79 @@ fn same(a: &Stack, b: &Stack) -> bool {
     a.item == b.item && a.damage == b.damage
 }
 
+fn mutate_slice(c: Ct, slot: usize, new_stack: Stack, st: &mut State) {
+    match c {
+        Ct::Store { src: Src::One(p), .. } => {
+            if let Some(v) = st.chests.get_mut(&p) {
+                if let Some(s) = v.get_mut(slot) {
+                    *s = new_stack;
+                }
+            }
+            st.dirty.insert(p);
+        }
+        Ct::Store { src: Src::Two(a, b), n, .. } => {
+            let h = n / 2;
+            let (target, local) = if slot < h { (a, slot) } else { (b, slot - h) };
+            if let Some(v) = st.chests.get_mut(&target) {
+                if let Some(s) = v.get_mut(local) {
+                    *s = new_stack;
+                }
+            }
+            st.dirty.insert(target);
+        }
+        Ct::Store { src: Src::Ender(u), .. } => {
+            if let Some(v) = st.ender.get_mut(&u) {
+                if let Some(s) = v.get_mut(slot) {
+                    *s = new_stack;
+                }
+            }
+        }
+        Ct::Store { src: Src::None, .. } => {}
+        Ct::Furnace(p) => {
+            if let Some(f) = st.furnaces.get_mut(&p) {
+                if slot < 3 {
+                    f.items[slot] = new_stack;
+                }
+            }
+            st.dirty.insert(p);
+        }
+    }
+}
+
 /// `HopperBlockEntity.tryMoveInItem` over `addItem`'s slot order. Returns
 /// what is left of `stack`; `from` is the hopper the item comes from.
 fn add_item(st: &mut State, now: u64, from: Option<BlockPos>, c: Ct, mut stack: Stack, face: Option<u8>) -> Stack {
-    let mut items = ct_items(st, c);
-    let order = slots_for(c, items.len(), face);
-    let mut changed = false;
-    for slot in order {
+    let mut buf = [Stack::EMPTY; 54];
+    let len = {
+        let items = ct_read(st, c, &mut buf);
+        items.len()
+    };
+    let mut was_empty = buf[..len].iter().all(|s| s.is_empty());
+    for slot in slots_for(c, len, face) {
         if stack.is_empty() {
             break;
         }
-        if !can_place(c, &items, slot, stack.item, face) {
+        if !can_place(c, &buf[..len], slot, stack.item, face) {
             continue;
         }
-        let was_empty = items.iter().all(|s| s.is_empty());
-        let cur = items[slot];
+        let cur = buf[slot];
         let mut success = false;
         if cur.is_empty() {
-            items[slot] = stack;
+            buf[slot] = stack;
             stack = Stack::EMPTY;
             success = true;
         } else if cur.count <= max_stack(cur.item) && same(&cur, &stack) {
             let space = max_stack(stack.item) - cur.count;
             let n = stack.count.min(space).max(0);
             stack.count -= n;
-            items[slot].count += n;
+            buf[slot].count += n;
             if stack.count <= 0 {
                 stack = Stack::EMPTY;
             }
             success = n > 0;
         }
         if success {
-            changed = true;
+            mutate_slice(c, slot, buf[slot], st);
             if let Ct::Store { hopper: Some(h), .. } = c {
                 if was_empty {
                     let ticked = st.hoppers.get(&h).map(|x| x.ticked).unwrap_or(0);
@@ -558,18 +735,17 @@ fn add_item(st: &mut State, now: u64, from: Option<BlockPos>, c: Ct, mut stack: 
                     }
                 }
             }
+            was_empty = false;
         }
     }
     let _ = now;
-    if changed {
-        ct_store(st, c, &items);
-    }
     stack
 }
 
 fn is_full(st: &State, c: Ct, face: Option<u8>) -> bool {
-    let items = ct_items(st, c);
-    slots_for(c, items.len(), face).into_iter().all(|i| items[i].count >= max_stack(items[i].item) && !items[i].is_empty())
+    let mut buf = [Stack::EMPTY; 54];
+    let items = ct_read(st, c, &mut buf);
+    slots_for(c, items.len(), face).all(|i| items[i].count >= max_stack(items[i].item) && !items[i].is_empty())
 }
 
 /// Per-tick hopper work (`HopperBlockEntity.pushItemsTick` for each hopper,
@@ -579,14 +755,17 @@ pub(super) fn tick_hoppers(g: &mut Game, st: &mut State, changed: &mut Vec<Block
         return;
     }
     let now = g.tick;
-    let order = st.hopper_order.clone();
-    let mut items_index: Option<AHashMap<(i32, i32), Vec<usize>>> = None;
-    for pos in order {
+    let n_hoppers = st.hopper_order.len();
+    let mut items_index: Option<Vec<((i32, i32), usize)>> = None;
+    let mut cand: Vec<usize> = Vec::with_capacity(16);
+    for idx in 0..n_hoppers {
+        let pos = st.hopper_order[idx];
         if !g.world.is_loaded(pos.x, pos.z) {
             continue;
         }
         let state = g.world.get_block(pos.x, pos.y, pos.z);
-        if short(state) != "hopper" {
+        let info = inv_state(state);
+        if !matches!(info.kind, CKind::Store { hopper: true, .. }) {
             continue;
         }
         let Some(h) = st.hoppers.get_mut(&pos) else { continue };
@@ -597,19 +776,28 @@ pub(super) fn tick_hoppers(g: &mut Game, st: &mut State, changed: &mut Vec<Block
         }
         h.cooldown = 0;
         // tryMoveItems
-        if blocks().get_prop(state, "enabled") != Some("true") {
+        if !info.hopper_enabled {
             continue;
         }
-        st.chests.entry(pos).or_insert_with(|| vec![Stack::EMPTY; 5]);
+        let (has_any, full) = {
+            let mine = st.chests.entry(pos).or_insert_with(|| vec![Stack::EMPTY; 5]);
+            (
+                mine.iter().any(|s| !s.is_empty()),
+                mine.iter().all(|s| !s.is_empty() && s.count == max_stack(s.item)),
+            )
+        };
         let me = Ct::Store { src: Src::One(pos), n: 5, shulker: false, hopper: Some(pos) };
         let mut moved = false;
-        let mine = ct_items(st, me);
-        if mine.iter().any(|s| !s.is_empty()) {
-            moved = eject(g, st, now, pos, state, me, changed);
+        if has_any {
+            moved = eject(g, st, now, pos, info.facing, me, changed);
         }
-        let full = ct_items(st, me).iter().all(|s| !s.is_empty() && s.count == max_stack(s.item));
+        let full = if moved {
+            st.chests.get(&pos).is_some_and(|mine| mine.iter().all(|s| !s.is_empty() && s.count == max_stack(s.item)))
+        } else {
+            full
+        };
         if !full {
-            moved |= suck(g, st, now, pos, me, &mut items_index, changed);
+            moved |= suck(g, st, now, pos, me, &mut items_index, &mut cand, changed);
         }
         if moved {
             if let Some(h) = st.hoppers.get_mut(&pos) {
@@ -622,28 +810,34 @@ pub(super) fn tick_hoppers(g: &mut Game, st: &mut State, changed: &mut Vec<Block
 }
 
 /// `ejectItems`: one item into the container the hopper faces.
-fn eject(g: &Game, st: &mut State, now: u64, pos: BlockPos, state: u16, me: Ct, changed: &mut Vec<BlockPos>) -> bool {
-    let f = dir_of(blocks().get_prop(state, "facing").unwrap_or("down"));
+fn eject(g: &Game, st: &mut State, now: u64, pos: BlockPos, f: [i32; 3], _me: Ct, changed: &mut Vec<BlockPos>) -> bool {
     let Some(target) = container_at(g, st, rel(pos, f)) else { return false };
     let face = Some(dir_index([-f[0], -f[1], -f[2]]));
     if is_full(st, target, face) {
         return false;
     }
-    let mine = ct_items(st, me);
-    for slot in 0..mine.len() {
-        let s = mine[slot];
+    let mut mine = [Stack::EMPTY; 5];
+    if let Some(v) = st.chests.get(&pos) {
+        for (dst, src) in mine.iter_mut().zip(v.iter()) {
+            *dst = *src;
+        }
+    }
+    for (slot, s) in mine.iter().enumerate() {
         if s.is_empty() {
             continue;
         }
         let left = add_item(st, now, Some(pos), target, s.with_count(1), face);
         if left.is_empty() {
-            let mut v = ct_items(st, me);
-            v[slot].count -= 1;
-            if v[slot].count <= 0 {
-                v[slot] = Stack::EMPTY;
+            if let Some(v) = st.chests.get_mut(&pos) {
+                if let Some(cur) = v.get_mut(slot) {
+                    cur.count -= 1;
+                    if cur.count <= 0 {
+                        *cur = Stack::EMPTY;
+                    }
+                }
             }
-            ct_store(st, me, &v);
-            changed.extend(ct_blocks(target));
+            let (bs, bn) = ct_blocks(target);
+            changed.extend_from_slice(&bs[..bn]);
             return true;
         }
     }
@@ -657,60 +851,72 @@ fn suck(
     now: u64,
     pos: BlockPos,
     me: Ct,
-    index: &mut Option<AHashMap<(i32, i32), Vec<usize>>>,
+    index: &mut Option<Vec<((i32, i32), usize)>>,
+    cand: &mut Vec<usize>,
     changed: &mut Vec<BlockPos>,
 ) -> bool {
     let above = pos.offset(0, 1, 0);
     if let Some(src) = container_at(g, st, above) {
-        let items = ct_items(st, src);
-        for slot in slots_for(src, items.len(), Some(0)) {
-            let s = items[slot];
+        let mut buf = [Stack::EMPTY; 54];
+        let len = ct_read(st, src, &mut buf).len();
+        for slot in slots_for(src, len, Some(0)) {
+            let s = buf[slot];
             if s.is_empty() || !can_take(src, slot, s.item) {
                 continue;
             }
             let left = add_item(st, now, None, me, s.with_count(1), None);
             if left.is_empty() {
-                let mut v = ct_items(st, src);
-                v[slot].count -= 1;
-                if v[slot].count <= 0 {
-                    v[slot] = Stack::EMPTY;
+                let mut next = s;
+                next.count -= 1;
+                if next.count <= 0 {
+                    next = Stack::EMPTY;
                 }
-                ct_store(st, src, &v);
-                changed.extend(ct_blocks(src));
+                mutate_slice(src, slot, next, st);
+                let (bs, bn) = ct_blocks(src);
+                changed.extend_from_slice(&bs[..bn]);
                 return true;
             }
         }
         return false;
     }
     let ast = g.world.get_block(above.x, above.y, above.z);
-    let info = blocks().state(ast);
-    if info.flags & flag::FULL_CUBE != 0 && !does_not_block_hoppers(ast) {
+    let binfo = blocks().state(ast);
+    if binfo.flags & flag::FULL_CUBE != 0 && !inv_state(ast).does_not_block_hoppers {
         return false;
     }
     let idx = index.get_or_insert_with(|| {
-        let mut m: AHashMap<(i32, i32), Vec<usize>> = AHashMap::new();
+        let mut v: Vec<((i32, i32), usize)> = Vec::new();
         for (i, e) in g.entities.list.iter().enumerate() {
             if !e.removed && matches!(e.kind, Kind::Item { .. }) {
-                m.entry((e.pos[0].floor() as i32, e.pos[2].floor() as i32)).or_default().push(i);
+                v.push(((e.pos[0].floor() as i32, e.pos[2].floor() as i32), i));
             }
         }
-        m
+        v.sort_unstable();
+        v
     });
+    if idx.is_empty() {
+        return false;
+    }
     // suck box: x/z of the block, y from 11/16 to 2 blocks above the hopper;
     // item boxes are 0.25 wide and 0.25 tall
     let (minx, maxx) = (pos.x as f64, pos.x as f64 + 1.0);
     let (miny, maxy) = (pos.y as f64 + 11.0 / 16.0, pos.y as f64 + 2.0);
     let (minz, maxz) = (pos.z as f64, pos.z as f64 + 1.0);
-    let mut cand: Vec<usize> = Vec::new();
+    cand.clear();
     for dx in -1..=1 {
         for dz in -1..=1 {
-            if let Some(v) = idx.get(&(pos.x + dx, pos.z + dz)) {
-                cand.extend_from_slice(v);
+            let key = (pos.x + dx, pos.z + dz);
+            let start = idx.partition_point(|&(k, _)| k < key);
+            for &(k, i) in &idx[start..] {
+                if k != key {
+                    break;
+                }
+                cand.push(i);
             }
         }
     }
     cand.sort_unstable();
-    for i in cand {
+    for &i in cand.iter() {
         let e = &g.entities.list[i];
         if e.removed {
             continue;
@@ -734,21 +940,6 @@ fn suck(
         }
     }
     false
-}
-
-fn does_not_block_hoppers(state: u16) -> bool {
-    use std::sync::OnceLock;
-    static SET: OnceLock<Vec<u32>> = OnceLock::new();
-    let s = SET.get_or_init(|| {
-        let d = rine_data::get();
-        d.registries
-            .tags
-            .get("minecraft:block")
-            .and_then(|t| t.get("minecraft:does_not_block_hoppers"))
-            .map(|names| names.iter().filter_map(|n| d.blocks.block(n).map(|b| b.id)).collect())
-            .unwrap_or_default()
-    });
-    s.contains(&blocks().block_of(state).id)
 }
 
 // ------------------------------------------------------------------ dispensers
@@ -787,7 +978,8 @@ pub fn dispense(g: &mut Game, pos: BlockPos, state: u16) {
                 let face = Some(dir_index([-f[0], -f[1], -f[2]]));
                 let left = add_item(&mut st, g.tick, None, into, stack.with_count(1), face);
                 if left.is_empty() {
-                    changed.extend(ct_blocks(into));
+                    let (bs, bn) = ct_blocks(into);
+                    changed.extend_from_slice(&bs[..bn]);
                     let mut r = stack;
                     r.count -= 1;
                     r
@@ -1067,5 +1259,33 @@ mod tests {
         put(&mut g, o.offset(1, 0, 0), "air");
         ticks(&mut g, 1);
         assert_eq!(blocks().get_prop(g.world.get_block(o.x, o.y, o.z), "type"), Some("single"));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_hoppers_1000() {
+        let mut g = setup("hopper-bench");
+        let o = base(&mut g, 5);
+        for i in 0..1000i32 {
+            let x = o.x + (i % 32);
+            let z = o.z + (i / 32);
+            let y = 180;
+            g.world.set_block(BlockPos::new(x, y, z), st("chest"));
+            g.world.set_block(BlockPos::new(x, y + 1, z), st("hopper[facing=down]"));
+            g.world.set_block(BlockPos::new(x, y + 2, z), st("chest"));
+        }
+        ticks(&mut g, 2);
+        for i in 0..1000i32 {
+            let x = o.x + (i % 32);
+            let z = o.z + (i / 32);
+            let top = BlockPos::new(x, 182, z);
+            let mut v = vec![Stack::EMPTY; 27];
+            v[0] = Stack::new(item("cobblestone"), 64);
+            containers::set_block_items(&mut g, top, v);
+        }
+        let start = std::time::Instant::now();
+        ticks(&mut g, 200);
+        let el = start.elapsed();
+        println!("1000 hoppers x 200 ticks: {:?} ({:.3} ms/tick)", el, el.as_secs_f64() * 1000.0 / 200.0);
     }
 }

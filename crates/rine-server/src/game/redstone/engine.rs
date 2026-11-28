@@ -13,6 +13,7 @@ use ahash::{AHashMap, AHashSet};
 use rine_protocol::BlockPos;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::sync::OnceLock;
 
 /// `Block.UPDATE_*` flags.
 pub mod fl {
@@ -426,7 +427,7 @@ pub fn run_block_ticks<L: Lvl>(rs: &mut Rs, l: &mut L) {
             Some(Reverse(t)) if t.due <= now => {}
             _ => break,
         }
-        let Reverse(t) = rs.heap.pop().unwrap();
+        let Some(Reverse(t)) = rs.heap.pop() else { break };
         if !l.loaded(t.pos) {
             // stays scheduled (pending) until its chunk loads again
             rs.parked.entry((t.pos.x >> 4, t.pos.z >> 4)).or_default().push(t);
@@ -933,34 +934,61 @@ fn should_connect(rs: &Rs, st: u16, dir: Option<u8>) -> bool {
     }
 }
 
+static ANALOG_TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+static INSTRUMENT_TABLE: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+fn analog_table() -> &'static [u8] {
+    ANALOG_TABLE.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        let num = |st: u16, p: &str| b.get_prop(st, p).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        (0..b.states.len())
+            .map(|s| {
+                let st = s as u16;
+                let n = block_name(st);
+                match n {
+                    "water_cauldron" | "powder_snow_cauldron" => num(st, "level") as u8,
+                    "lava_cauldron" => 3,
+                    "cauldron" => 0,
+                    "composter" => num(st, "level") as u8,
+                    "cake" => ((7 - num(st, "bites")) * 2) as u8,
+                    "end_portal_frame" => {
+                        if b.get_prop(st, "eye") == Some("true") {
+                            15
+                        } else {
+                            0
+                        }
+                    }
+                    "respawn_anchor" => ((num(st, "charges") as f32 / 4.0) * 15.0).floor() as u8,
+                    "beehive" | "bee_nest" => num(st, "honey_level") as u8,
+                    _ if n.ends_with("copper_bulb") => 0xFE,
+                    _ => 0xFF,
+                }
+            })
+            .collect()
+    })
+}
+
+fn instrument_table() -> &'static [&'static str] {
+    INSTRUMENT_TABLE.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        (0..b.states.len())
+            .map(|s| b.get_prop(s as u16, "instrument").unwrap_or("harp"))
+            .collect()
+    })
+}
+
 /// `getAnalogOutputSignal`.
 pub fn analog_output<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> u8 {
-    let b = &rine_data::get().blocks;
-    let n = block_name(st);
-    let num = |p: &str| b.get_prop(st, p).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-    match n {
-        "water_cauldron" | "powder_snow_cauldron" => num("level") as u8,
-        "lava_cauldron" => 3,
-        "cauldron" => 0,
-        "composter" => num("level") as u8,
-        "cake" => ((7 - num("bites")) * 2) as u8,
-        "end_portal_frame" => {
-            if b.get_prop(st, "eye") == Some("true") {
-                15
-            } else {
-                0
-            }
-        }
-        "respawn_anchor" => ((num("charges") as f32 / 4.0) * 15.0).floor() as u8,
-        "beehive" | "bee_nest" => num("honey_level") as u8,
-        _ if n.ends_with("copper_bulb") => {
+    match analog_table().get(st as usize).copied().unwrap_or(0xFF) {
+        0xFE => {
             if on(l.get(pos), P::Lit) {
                 15
             } else {
                 0
             }
         }
-        _ => l.container_signal(pos, st).unwrap_or(0),
+        0xFF => l.container_signal(pos, st).unwrap_or(0),
+        v => v,
     }
 }
 
@@ -2043,7 +2071,7 @@ fn note_with_instrument<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> u16 {
 }
 
 fn instrument_name(st: u16) -> &'static str {
-    rine_data::get().blocks.get_prop(st, "instrument").unwrap_or("harp")
+    instrument_table().get(st as usize).copied().unwrap_or("harp")
 }
 
 fn play_note<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
