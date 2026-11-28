@@ -22,6 +22,7 @@ pub struct Ids {
     pub tnt: u16,
     pub falling_block: u16,
     pub player: u16,
+    pub arrow: u16,
 }
 
 pub fn ids() -> &'static Ids {
@@ -29,7 +30,7 @@ pub fn ids() -> &'static Ids {
     IDS.get_or_init(|| {
         let t = &rine_data::get().entities;
         let id = |n: &str| t.id(n).map_or(0, |v| v as u16);
-        Ids { item: id("item"), tnt: id("tnt"), falling_block: id("falling_block"), player: id("player") }
+        Ids { item: id("item"), tnt: id("tnt"), falling_block: id("falling_block"), player: id("player"), arrow: id("arrow") }
     })
 }
 
@@ -81,6 +82,16 @@ pub fn defaults(ty: u16) -> Option<&'static Tag> {
 
 /// `Kind` for a type Rine spawns as simulated mob or base entity.
 pub fn other_kind(ty: u16) -> Kind {
+    if ty == ids().arrow {
+        return Kind::Arrow {
+            owner_eid: 0,
+            damage: 2.0,
+            in_ground: false,
+            in_ground_time: 0,
+            pickup: 1,
+            crit: false,
+        };
+    }
     if super::entity::ai::mobs::profile(ty).is_mob {
         return Kind::Mob(Box::new(super::entity::ai::MobState::new(ty)));
     }
@@ -291,6 +302,13 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
                 put(&mut c, "ignited", Tag::bool(mob.ignited));
             }
         }
+        Kind::Arrow { damage, in_ground, in_ground_time, pickup, crit, .. } => {
+            put(&mut c, "damage", Tag::Double(f64::from(*damage)));
+            put(&mut c, "inGround", Tag::bool(*in_ground));
+            put(&mut c, "life", Tag::Short(*in_ground_time as i16));
+            put(&mut c, "pickup", Tag::Byte(*pickup as i8));
+            put(&mut c, "crit", Tag::bool(*crit));
+        }
         Kind::Other { .. } => {}
     }
     let mut out = Tag::Compound(c);
@@ -420,6 +438,14 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             mob.sent_rot = e.rot;
             mob.sent_head_rot = e.rot[0];
             mob.sent_health = mob.health;
+        }
+        Kind::Arrow { damage, in_ground, in_ground_time, pickup, crit, .. } => {
+            own = &["damage", "inGround", "life", "pickup", "crit"];
+            *damage = t.get("damage").and_then(Tag::as_double).unwrap_or(2.0) as f32;
+            *in_ground = t.get_bool_or("inGround", false);
+            *in_ground_time = t.get_short_or("life", 0).max(0) as u16;
+            *pickup = t.get("pickup").and_then(Tag::as_byte).unwrap_or(0).clamp(0, 2) as u8;
+            *crit = t.get_bool_or("crit", false);
         }
         Kind::Other { .. } => {}
     }

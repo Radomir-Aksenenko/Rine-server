@@ -158,6 +158,7 @@ pub const PT_BLOCKS_LIGHT: u16 = 1 << 7;
 pub const PT_NO_COLLISION: u16 = 1 << 8;
 pub const PT_FENCE_OR_WALL: u16 = 1 << 9;
 pub const PT_DOOR: u16 = 1 << 10;
+pub const PT_NEIGHBOR_HAZARD: u16 = 1 << 11;
 
 pub struct PathTypeTable {
     pub raw_type: Vec<PathType>,
@@ -279,6 +280,13 @@ fn classify_state(b: &rine_data::blocks::Blocks, st: u16) -> (PathType, u16, f32
         PathType::Blocked
     };
 
+    if matches!(
+        pt,
+        PathType::DamageFire | PathType::DamageOther | PathType::Lava | PathType::Water | PathType::DamageCautious
+    ) {
+        f |= PT_NEIGHBOR_HAZARD;
+    }
+
     (pt, f, floor_y)
 }
 
@@ -302,33 +310,62 @@ pub trait BlockLookup {
     fn get_block(&mut self, x: i32, y: i32, z: i32) -> u16;
     fn is_chunk_loaded(&self, cx: i32, cz: i32) -> bool;
     fn can_see_sky(&mut self, x: i32, y: i32, z: i32) -> bool;
+
+    #[inline]
+    fn check_neighbors(&mut self, tb: &PathTypeTable, x: i32, y: i32, z: i32) -> PathType {
+        check_neighbour_blocks(self, tb, x, y, z, PathType::Walkable)
+    }
 }
 
-/// One-entry chunk cache over `&World` for fast sequential reads in a pathfinding or LOS query.
+/// 4-entry chunk cache over `&World` for fast sequential and chunk-border reads in AI & LOS.
 pub struct ChunkBlockCache<'a> {
     world: &'a World,
-    last_pos: ChunkPos,
-    last_chunk: Option<&'a Chunk>,
+    entries: [(ChunkPos, Option<&'a Chunk>); 4],
+    cursor: usize,
 }
 
 impl<'a> ChunkBlockCache<'a> {
     #[inline]
     pub fn new(world: &'a World) -> Self {
+        let sentinel = ChunkPos::new(i32::MIN, i32::MIN);
         Self {
             world,
-            last_pos: ChunkPos::new(i32::MIN, i32::MIN),
-            last_chunk: None,
+            entries: [(sentinel, None); 4],
+            cursor: 0,
         }
     }
 
     #[inline]
-    fn chunk_of(&mut self, cx: i32, cz: i32) -> Option<&'a Chunk> {
+    pub fn chunk_of(&mut self, cx: i32, cz: i32) -> Option<&'a Chunk> {
         let cp = ChunkPos::new(cx, cz);
-        if cp != self.last_pos {
-            self.last_pos = cp;
-            self.last_chunk = self.world.chunks.get(&cp).map(|s| &*s.chunk);
+        if self.entries[0].0 == cp {
+            return self.entries[0].1;
         }
-        self.last_chunk
+        if self.entries[1].0 == cp {
+            return self.entries[1].1;
+        }
+        if self.entries[2].0 == cp {
+            return self.entries[2].1;
+        }
+        if self.entries[3].0 == cp {
+            return self.entries[3].1;
+        }
+        let ch = self.world.chunks.get(&cp).map(|s| &*s.chunk);
+        self.entries[self.cursor] = (cp, ch);
+        self.cursor = (self.cursor + 1) & 3;
+        ch
+    }
+}
+
+#[inline]
+fn hazard_for(raw: PathType) -> Option<PathType> {
+    match raw {
+        PathType::DamageFire => Some(PathType::DangerFire),
+        PathType::DamageOther => Some(PathType::DangerOther),
+        PathType::Lava => Some(PathType::Lava),
+        PathType::Water => Some(PathType::WaterBorder),
+        PathType::DamageCautious => Some(PathType::DamageCautious),
+        _ => None,
     }
 }
 
@@ -366,27 +403,74 @@ impl BlockLookup for ChunkBlockCache<'_> {
         }
         y >= mb as i32 + MIN_Y
     }
+
+    #[inline]
+    fn check_neighbors(&mut self, tb: &PathTypeTable, x: i32, y: i32, z: i32) -> PathType {
+        let lx = x & 15;
+        let ly = (y - MIN_Y) & 15;
+        let lz = z & 15;
+        if y > MIN_Y && y < MAX_Y && (1..=14).contains(&lx) && (1..=14).contains(&ly) && (1..=14).contains(&lz) {
+            let Some(chunk) = self.chunk_of(x >> 4, z >> 4) else {
+                return PathType::Walkable;
+            };
+            let sy = ((y - MIN_Y) >> 4) as usize;
+            let sec = &chunk.sections[sy];
+            if sec.is_empty() {
+                return PathType::Walkable;
+            }
+            match &sec.blocks {
+                None => {
+                    if (tb.flags(sec.single) & PT_NEIGHBOR_HAZARD) == 0 {
+                        return PathType::Walkable;
+                    }
+                    return hazard_for(tb.raw(sec.single)).unwrap_or(PathType::Walkable);
+                }
+                Some(arr) => {
+                    for dx in -1..=1 {
+                        let ix = (lx + dx) as usize;
+                        for dz in -1..=1 {
+                            if dx == 0 && dz == 0 {
+                                continue;
+                            }
+                            let iz = (lz + dz) as usize;
+                            for dy in -1..=1 {
+                                let iy = (ly + dy) as usize;
+                                let st = arr[(iy << 8) | (iz << 4) | ix];
+                                if st == 0 || (tb.flags[st as usize] & PT_NEIGHBOR_HAZARD) == 0 {
+                                    continue;
+                                }
+                                if let Some(h) = hazard_for(tb.raw_type[st as usize]) {
+                                    return h;
+                                }
+                            }
+                        }
+                    }
+                    return PathType::Walkable;
+                }
+            }
+        }
+        check_neighbour_blocks(self, tb, x, y, z, PathType::Walkable)
+    }
 }
 
 /// Vanilla `WalkNodeEvaluator.checkNeighbourBlocks` (3x3x3 scan around `pos`).
 #[inline]
-pub fn check_neighbour_blocks<L: BlockLookup>(lookup: &mut L, tb: &PathTypeTable, x: i32, y: i32, z: i32, center: PathType) -> PathType {
+pub fn check_neighbour_blocks<L: BlockLookup + ?Sized>(lookup: &mut L, tb: &PathTypeTable, x: i32, y: i32, z: i32, center: PathType) -> PathType {
     if center != PathType::Walkable {
         return center;
     }
     for dx in -1..=1 {
         for dz in -1..=1 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
             for dy in -1..=1 {
-                if dx != 0 || dz != 0 {
-                    let st = lookup.get_block(x + dx, y + dy, z + dz);
-                    match tb.raw(st) {
-                        PathType::DamageFire => return PathType::DangerFire,
-                        PathType::DamageOther => return PathType::DangerOther,
-                        PathType::Lava => return PathType::Lava,
-                        PathType::Water => return PathType::WaterBorder,
-                        PathType::DamageCautious => return PathType::DamageCautious,
-                        _ => {}
-                    }
+                let st = lookup.get_block(x + dx, y + dy, z + dz);
+                if st == 0 || (tb.flags(st) & PT_NEIGHBOR_HAZARD) == 0 {
+                    continue;
+                }
+                if let Some(h) = hazard_for(tb.raw(st)) {
+                    return h;
                 }
             }
         }
@@ -396,7 +480,7 @@ pub fn check_neighbour_blocks<L: BlockLookup>(lookup: &mut L, tb: &PathTypeTable
 
 /// Vanilla `WalkNodeEvaluator.getPathTypeStatic` (without per-query cache).
 #[inline]
-pub fn get_path_type_static<L: BlockLookup>(lookup: &mut L, x: i32, y: i32, z: i32) -> PathType {
+pub fn get_path_type_static<L: BlockLookup + ?Sized>(lookup: &mut L, x: i32, y: i32, z: i32) -> PathType {
     let tb = table();
     let mut pt = tb.raw(lookup.get_block(x, y, z));
     if pt == PathType::Open && y >= MIN_Y + 1 {
@@ -417,7 +501,7 @@ pub fn get_path_type_static<L: BlockLookup>(lookup: &mut L, x: i32, y: i32, z: i
         }
     }
     if pt == PathType::Walkable {
-        pt = check_neighbour_blocks(lookup, tb, x, y, z, PathType::Walkable);
+        pt = lookup.check_neighbors(tb, x, y, z);
     }
     pt
 }
@@ -514,5 +598,43 @@ pub(crate) mod tests {
         assert_eq!(get_path_type_static(&mut g, 0, 64, 0), PathType::DangerOther);
         g.set(1, 64, 0, "water[level=0]");
         assert_eq!(get_path_type_static(&mut g, 0, 64, 0), PathType::WaterBorder);
+    }
+
+    #[test]
+    fn chunk_block_cache_neighbors_match_generic() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let tb = table();
+        let mut w = World::new(0, &std::env::temp_dir().to_string_lossy(), false);
+        let stone = b.default_state("stone");
+        let fire = b.default_state("fire");
+        let water = b.parse_state("water[level=0]").unwrap();
+        let mut c = rine_world::Chunk::new(ChunkPos::new(0, 0));
+        for x in 0..16 {
+            for z in 0..16 {
+                c.set_raw(x, 63, z, stone);
+            }
+        }
+        c.set_raw(6, 64, 6, fire);
+        c.set_raw(14, 64, 8, water);
+        c.finish_bulk();
+        w.chunks.insert(ChunkPos::new(0, 0), crate::game::world::ChunkSlot {
+            chunk: Box::new(c),
+            frame: None,
+            forget_frame: None,
+            viewers: Vec::new(),
+            idle_since: 0,
+            uid: 1,
+        });
+
+        let mut cache = ChunkBlockCache::new(&w);
+        for (x, z) in [(5, 6), (8, 8), (13, 8), (15, 8)] {
+            let fast = cache.check_neighbors(tb, x, 64, z);
+            let generic = check_neighbour_blocks(&mut cache, tb, x, 64, z, PathType::Walkable);
+            assert_eq!(fast, generic, "mismatch at ({x}, 64, {z})");
+        }
+        assert_eq!(cache.check_neighbors(tb, 5, 64, 6), PathType::DangerFire);
+        assert_eq!(cache.check_neighbors(tb, 13, 64, 8), PathType::WaterBorder);
+        assert_eq!(cache.check_neighbors(tb, 8, 64, 8), PathType::Walkable);
     }
 }

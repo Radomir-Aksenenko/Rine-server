@@ -10,10 +10,12 @@ pub mod goals;
 pub mod mobs;
 pub mod path_type;
 pub mod pathfind;
+pub mod push;
+pub mod spawn;
 
 use self::control::{BodyRotationControl, LookControl, MoveControl, PathNavigation};
 use self::goals::{
-    register_default_goals, tick_selector, GoalMob, GoalSelector, PlayerIndex,
+    register_default_goals, tick_selector, ArrowShoot, GoalMob, GoalSelector, PlayerIndex,
 };
 use self::mobs::{next_f32, next_u64, profile, MobArchetype};
 use self::path_type::{table, BlockLookup, ChunkBlockCache, PT_CLIMBABLE, PT_COBWEB, PT_LAVA, PT_WATER};
@@ -204,9 +206,27 @@ impl MobState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MobRules {
+    pub fall_damage: bool,
+    pub fire_damage: bool,
+    pub drowning_damage: bool,
+}
+
+impl Default for MobRules {
+    fn default() -> Self {
+        Self {
+            fall_damage: true,
+            fire_damage: true,
+            drowning_damage: true,
+        }
+    }
+}
+
 pub struct MobTickOut {
     pub path_req: Option<PathRequest>,
     pub attack_player: Option<(usize, f32, i32, [f64; 3])>,
+    pub shoot_arrow: Option<ArrowShoot>,
     pub explode: Option<[f64; 3]>,
     pub died: bool,
     pub poof: bool,
@@ -219,6 +239,7 @@ impl Default for MobTickOut {
         Self {
             path_req: None,
             attack_player: None,
+            shoot_arrow: None,
             explode: None,
             died: false,
             poof: false,
@@ -413,6 +434,7 @@ pub fn tick_mob(
     tick: u64,
     day_time: i64,
     difficulty: u8,
+    rules: MobRules,
     width: f64,
     height: f64,
     eye_height: f32,
@@ -497,7 +519,7 @@ pub fn tick_mob(
     // Fire / sunburn / void / drowning environmental ticks
     if mob.in_lava {
         mob.fire_ticks = 300;
-        if !invulnerable && tick % 10 == 0 {
+        if !invulnerable && rules.fire_damage && tick % 10 == 0 {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 4.0, "lava", None, None, tick);
             if hr.took_full {
                 out.hurt_event = Some("lava");
@@ -520,7 +542,7 @@ pub fn tick_mob(
     }
     if mob.fire_ticks > 0 {
         mob.fire_ticks -= 1;
-        if (mob.fire_ticks % 20) == 0 && !invulnerable {
+        if (mob.fire_ticks % 20) == 0 && !invulnerable && rules.fire_damage {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "on_fire", None, None, tick);
             if hr.took_full && out.hurt_event.is_none() {
                 out.hurt_event = Some("on_fire");
@@ -535,13 +557,15 @@ pub fn tick_mob(
         mob.air_supply = (mob.air_supply - 1).max(-20);
         if mob.air_supply <= -20 {
             mob.air_supply = 0;
-            let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 2.0, "drown", None, None, tick);
-            if hr.took_full && out.hurt_event.is_none() {
-                out.hurt_event = Some("drown");
-            }
-            if hr.died {
-                out.died = true;
-                return out;
+            if rules.drowning_damage {
+                let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 2.0, "drown", None, None, tick);
+                if hr.took_full && out.hurt_event.is_none() {
+                    out.hurt_event = Some("drown");
+                }
+                if hr.died {
+                    out.died = true;
+                    return out;
+                }
             }
         }
     } else if mob.air_supply < 300 {
@@ -580,13 +604,14 @@ pub fn tick_mob(
                 pos: *pos,
                 eye_y,
                 width: width as f32,
+                on_ground: *on_ground,
                 in_water: mob.in_water,
                 in_lava: mob.in_lava,
                 fire_ticks: mob.fire_ticks,
-                climbing: mob.climbing,
-                is_baby: mob.is_baby,
+                difficulty,
                 prof,
                 rng: &mut mob.rng,
+                vel,
                 jumping: &mut mob.jumping,
                 target_player: &mut mob.target_player,
                 last_hurt_by_player: mob.last_hurt_by_player,
@@ -596,6 +621,7 @@ pub fn tick_mob(
                 look_ctrl: &mut mob.look_ctrl,
                 nav: &mut mob.nav,
                 attack_out: &mut attack_out,
+                shoot_out: &mut out.shoot_arrow,
             };
             tick_selector(&mut mob.targets, &mut gm, &mut cache, players, tick, is_day);
             tick_selector(&mut mob.goals, &mut gm, &mut cache, players, tick, is_day);
@@ -693,7 +719,7 @@ pub fn tick_mob(
         }
         // Fall damage tracking (`Entity.checkFallDamage`) + `Creeper.causeFallDamage`
         if *on_ground && !prev_ground {
-            if mob.fall_distance > 3.0 && !mob.in_water {
+            if mob.fall_distance > 3.0 && !mob.in_water && rules.fall_damage {
                 let raw_dmg = (mob.fall_distance - 3.0).ceil() as f32;
                 if raw_dmg > 0.0 {
                     let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, raw_dmg, "fall", None, None, tick);
@@ -958,6 +984,112 @@ mod bench {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn skeleton_fires_arrow_and_cow_tempts_to_wheat() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-ai-range-tempt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let config = Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
+        let mut g = Game::new(shared.clone(), new_rx, wake_rx, Arc::new(AtomicBool::new(true)));
+        g.day_time = 15000;
+        if let Some(idx) = crate::game::cmd::rules::GameRules::index("spawn_mobs") {
+            g.rules.set(idx, crate::game::cmd::rules::Value::Bool(false));
+        }
+
+        let sc = rine_world::ChunkPos::of_block(g.spawn[0] as i32, g.spawn[2] as i32);
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                g.world.request(rine_world::ChunkPos::new(sc.x + dx, sc.z + dz));
+            }
+        }
+        while g.world.chunks.len() < 25 {
+            let t = g.tick;
+            g.world.collect_loaded(t);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+        let (_in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
+        let _ = shared.new_players.send(NewPlayer {
+            uuid: offline_uuid("ranged_tester"),
+            name: "ranged_tester".to_string(),
+            properties: Vec::new(),
+            info: ClientInfo { view_distance: 6, ..Default::default() },
+            addr: "127.0.0.1:1".parse().unwrap(),
+            inbound: in_rx,
+            outbound: tx,
+            alive: Arc::new(AtomicBool::new(true)),
+            backlog: Arc::new(AtomicUsize::new(0)),
+            saved: None,
+        });
+        g.do_tick();
+
+        let (slot, ppos) = {
+            let p = g.players.iter().flatten().next().unwrap();
+            (p.slot, p.pos)
+        };
+        let px = ppos[0].floor() as i32;
+        let py = ppos[1].floor() as i32;
+        let pz = ppos[2].floor() as i32;
+        let stone = rine_data::get().blocks.default_state("stone");
+        for dx in -10..=10 {
+            for dz in -10..=10 {
+                g.world.set_block(rine_protocol::BlockPos::new(px + dx, py - 1, pz + dz), stone);
+                for dy in 0..4 {
+                    g.world.set_block(rine_protocol::BlockPos::new(px + dx, py + dy, pz + dz), 0);
+                }
+            }
+        }
+
+        // Give player wheat in active hotbar slot so cows are tempted
+        let wheat = rine_data::get().items.by_name("wheat").unwrap().id;
+        if let Some(p) = g.player(slot) {
+            p.held = 0;
+            p.inv.slots[36] = Stack::new(wheat, 1);
+        }
+
+        let skel_ty = rine_data::get().entities.id("skeleton").unwrap() as u16;
+        entity::spawn_mob(&mut g, skel_ty, [ppos[0] + 6.0, py as f64, ppos[2]]);
+        let cow_ty = rine_data::get().entities.id("cow").unwrap() as u16;
+        let cow_eid = entity::spawn_mob(&mut g, cow_ty, [ppos[0] - 5.0, py as f64, ppos[2]]);
+
+        let mut saw_arrow = false;
+        let mut cow_moved_toward_player = false;
+        for _ in 0..80 {
+            if let Some(p) = g.player(slot) {
+                p.health = 20.0;
+                p.dead = false;
+            }
+            g.do_tick();
+            if g.entities.list.iter().any(|e| matches!(e.kind, entity::Kind::Arrow { .. })) {
+                saw_arrow = true;
+            }
+            if let Some(cow) = g.entities.get(cow_eid) {
+                if cow.pos[0] > ppos[0] - 4.7 {
+                    cow_moved_toward_player = true;
+                }
+            }
+        }
+        let dbg = g.entities.get(cow_eid).map(|c| {
+            if let entity::Kind::Mob(m) = &c.kind {
+                format!("pos={:?} on_ground={} speed={} xxa={} zza={} no_ai={} path={:?} locked={:?} mob={}", c.pos, c.on_ground, m.speed, m.xxa, m.zza, m.no_ai, m.nav.path.as_ref().map(|p| p.nodes.len()), m.goals.locked_flags, cow_ty)
+            } else {
+                "not_mob".into()
+            }
+        });
+        assert!(saw_arrow, "skeleton should fire an arrow projectile");
+        assert!(cow_moved_toward_player, "cow should move toward player holding wheat (ppos={ppos:?}, cow={dbg:?}, held={:?})", g.player(slot).map(|p| (p.held, p.inv.hotbar(p.held))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Release benchmark: `RINE_BENCH_MOBS=1000` (or `5000`) active AI mobs with pathfinding & viewers.
     #[test]
     #[ignore]
@@ -977,6 +1109,9 @@ mod bench {
         let running = Arc::new(AtomicBool::new(true));
         let mut g = Game::new(shared.clone(), new_rx, wake_rx, running);
         g.day_time = 15000; // night so undead do not burn out
+        if let Some(idx) = crate::game::cmd::rules::GameRules::index("spawn_mobs") {
+            g.rules.set(idx, crate::game::cmd::rules::Value::Bool(false));
+        }
 
         let sc = rine_world::ChunkPos::of_block(g.spawn[0] as i32, g.spawn[2] as i32);
         let r = 8;

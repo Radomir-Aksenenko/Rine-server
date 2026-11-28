@@ -51,7 +51,6 @@ impl MobCategory {
         matches!(self, MobCategory::Creature | MobCategory::Misc)
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub const fn max_per_chunk(self) -> i32 {
         match self {
@@ -100,6 +99,7 @@ pub struct MobProfile {
     pub xp_reward: i32,
     pub attack_speed_mod: f32,
     pub stroll_speed_mod: f32,
+    pub tempt_food_mask: u8,
 }
 
 impl MobProfile {
@@ -122,6 +122,7 @@ impl MobProfile {
         xp_reward: 0,
         attack_speed_mod: 1.0,
         stroll_speed_mod: 1.0,
+        tempt_food_mask: 0,
     };
 }
 
@@ -170,6 +171,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
         xp_reward: if category == MobCategory::Monster { 5 } else { 1 },
         attack_speed_mod: 1.0,
         stroll_speed_mod: 1.0,
+        tempt_food_mask: 0,
     };
 
     match name {
@@ -179,29 +181,34 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.max_health = 10.0;
             p.movement_speed = 0.25;
             p.stroll_speed_mod = 1.0;
+            p.tempt_food_mask = 1 << 1;
         }
         "cow" | "mooshroom" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 10.0;
             p.movement_speed = 0.2;
             p.stroll_speed_mod = 1.0;
+            p.tempt_food_mask = 1 << 0;
         }
         "sheep" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 8.0;
             p.movement_speed = 0.23;
             p.stroll_speed_mod = 1.0;
+            p.tempt_food_mask = 1 << 0;
         }
         "chicken" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 4.0;
             p.movement_speed = 0.25;
             p.stroll_speed_mod = 1.0;
+            p.tempt_food_mask = 1 << 2;
         }
         "rabbit" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 3.0;
             p.movement_speed = 0.3;
+            p.tempt_food_mask = 1 << 3;
         }
         "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "camel" | "sniffer" => {
             p.archetype = MobArchetype::PassiveAnimal;

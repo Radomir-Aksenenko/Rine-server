@@ -72,7 +72,6 @@ pub struct PathResult {
     pub nodes: Vec<PathPoint>,
     #[allow(dead_code)]
     pub target: [i32; 3],
-    pub dist_to_target: f32,
     pub reached: bool,
 }
 
@@ -740,17 +739,10 @@ fn reconstruct_path(
         cur = n.came_from;
     }
     nodes.reverse();
-    let last = nodes.last().copied().unwrap_or(PathPoint {
-        x: target[0],
-        y: target[1],
-        z: target[2],
-        ty: PathType::Open,
-    });
-    let dist = dist_euclid(last.x, last.y, last.z, target[0], target[1], target[2]);
+    let _ = target;
     PathResult {
         nodes,
         target,
-        dist_to_target: dist,
         reached,
     }
 }

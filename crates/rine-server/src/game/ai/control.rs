@@ -25,24 +25,10 @@ pub fn rotlerp(source: f32, target: f32, max_change: f32) -> f32 {
     source + d
 }
 
-#[allow(dead_code)]
-#[inline]
-pub fn approach_angle(current: f32, target: f32, max_delta: f32) -> f32 {
-    let d = wrap_degrees(target - current);
-    if d > max_delta {
-        current + max_delta
-    } else if d < -max_delta {
-        current - max_delta
-    } else {
-        target
-    }
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MoveOp {
     Wait,
     MoveTo,
-    #[allow(dead_code)]
     Strafe,
     Jump,
 }
@@ -82,6 +68,14 @@ impl MoveControl {
         if self.op != MoveOp::Jump {
             self.op = MoveOp::MoveTo;
         }
+    }
+
+    #[inline]
+    pub fn strafe(&mut self, forwards: f32, right: f32) {
+        self.op = MoveOp::Strafe;
+        self.strafe_forwards = forwards;
+        self.strafe_right = right;
+        self.speed_modifier = 0.25;
     }
 
     /// Runs `MoveControl.tick`, updating `y_rot`, `speed`, `zza`, `xxa`, and `jumping`.
@@ -132,7 +126,29 @@ impl MoveControl {
                 }
             }
             MoveOp::Strafe => {
-                *speed = (self.speed_modifier as f32) * base_speed;
+                let speed_val = (self.speed_modifier as f32) * base_speed;
+                let mut f = self.strafe_forwards;
+                let mut r = self.strafe_right;
+                let mut dist = (f * f + r * r).sqrt();
+                if dist < 1.0 {
+                    dist = 1.0;
+                }
+                let inv = speed_val / dist;
+                f *= inv;
+                r *= inv;
+                let rad = y_rot.to_radians() as f64;
+                let s = rad.sin();
+                let c = rad.cos();
+                let move_x = (r as f64) * c - (f as f64) * s;
+                let move_z = (f as f64) * c + (r as f64) * s;
+                let probe_x = (pos[0] + move_x).floor() as i32;
+                let probe_y = pos[1].floor() as i32;
+                let probe_z = (pos[2] + move_z).floor() as i32;
+                if super::path_type::get_path_type_static(lookup, probe_x, probe_y, probe_z) != super::path_type::PathType::Walkable {
+                    self.strafe_forwards = 1.0;
+                    self.strafe_right = 0.0;
+                }
+                *speed = speed_val;
                 *zza = self.strafe_forwards;
                 *xxa = self.strafe_right;
                 self.op = MoveOp::Wait;

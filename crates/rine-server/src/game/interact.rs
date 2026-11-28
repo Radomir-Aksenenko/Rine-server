@@ -592,7 +592,7 @@ fn weapon_damage(item_id: u32) -> f32 {
             .items
             .iter()
             .map(|info| {
-                let n = info.name.as_str();
+                let n = info.name.strip_prefix("minecraft:").unwrap_or(&info.name);
                 match n {
                     "wooden_sword" | "golden_sword" => 4.0,
                     "stone_sword" | "copper_sword" => 5.0,
@@ -658,6 +658,19 @@ pub fn damage_from_mob(g: &mut Game, slot: usize, base_dmg: f32, mob_eid: i32, m
         return false;
     }
     let ok = hurt(g, slot, dmg, "mob_attack", Some((mob_eid, mob_pos)));
+    if ok {
+        if let Some(p) = g.players.get_mut(slot).and_then(|o| o.as_mut()) {
+            let peid = p.eid;
+            let m = p.vel;
+            p.send(out::entity_motion(peid, m[0], m[1], m[2]));
+        }
+    }
+    ok
+}
+
+/// Applies projectile damage to a player with attacker knockback and velocity sync.
+pub fn damage_from_projectile(g: &mut Game, slot: usize, dmg: f32, shooter_eid: i32, arrow_pos: [f64; 3]) -> bool {
+    let ok = hurt(g, slot, dmg, "arrow", Some((shooter_eid, arrow_pos)));
     if ok {
         if let Some(p) = g.players.get_mut(slot).and_then(|o| o.as_mut()) {
             let peid = p.eid;
@@ -806,7 +819,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
     }
     if res.died {
         g.entities.extra.push((mid, out::frame(out::entity_event(mid, 3))));
-        if g.rules.bool("do_mob_loot") {
+        if g.rules.bool("mob_drops") {
             for st in entity::ai::mob_drops(mty, &mut rng_seed) {
                 entity::spawn_item(
                     g,

@@ -12,10 +12,11 @@ use crate::stack::Stack;
 use super::Game;
 use crate::out;
 use ahash::{AHashMap, AHashSet};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use rayon::prelude::*;
-use rine_protocol::BlockPos;
+use rine_protocol::{BlockPos, Writer};
 use rine_world::ChunkPos;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -27,6 +28,8 @@ pub enum Kind {
     Item { stack: Stack, pickup_delay: i32 },
     Tnt { fuse: i32 },
     Falling { state: u16 },
+    /// Simulated arrow projectile (`AbstractArrow`).
+    Arrow { owner_eid: i32, damage: f32, in_ground: bool, in_ground_time: u16, pickup: u8, crit: bool },
     /// Simulated living mob with vanilla AI, pathfinding, and combat state.
     Mob(Box<ai::MobState>),
     /// Non-mob types (or non-AI living entities such as armor stands / mannequins).
@@ -108,10 +111,17 @@ pub struct Entities {
     /// Entity ids by chunk, rebuilt on the tracker's periodic pass. Entries can
     /// be stale (an entity may have moved): the tracker checks positions.
     pub grid: AHashMap<ChunkPos, Vec<i32>>,
+    /// Per-`MobCategory` live non-persistent mob counts for O(1) `NaturalSpawner` caps.
+    pub mob_counts: [i32; 8],
     /// Reusable scratch buffer for `ItemIndex` across ticks.
     item_cells: Vec<([i32; 3], usize)>,
     /// Reusable scratch buffer for item merging across ticks.
     merge_scratch: Vec<usize>,
+    /// Reusable scratch buffers for parallel mob push/cramming and tick chunk filters.
+    push_scratch: ai::push::PushScratch,
+    pub(super) spawn_chunks: Vec<ChunkPos>,
+    player_chunks_scratch: AHashSet<ChunkPos>,
+    sim_chunks_scratch: AHashSet<ChunkPos>,
 }
 
 impl Entities {
@@ -127,6 +137,7 @@ impl Entities {
         if id >= self.slot.len() {
             self.slot.resize(id + 1, NO_SLOT);
         }
+        ai::spawn::on_mob_added(&mut self.mob_counts, &e);
         self.slot[id] = self.list.len() as u32;
         self.fresh.push(e.eid);
         self.list.push(e);
@@ -138,6 +149,7 @@ impl Entities {
         while i < self.list.len() {
             if self.list[i].removed {
                 let e = self.list.swap_remove(i);
+                ai::spawn::on_mob_removed(&mut self.mob_counts, &e);
                 self.removed.push(e.eid);
                 self.slot[e.eid as usize] = NO_SLOT;
                 if let Some(m) = self.list.get(i) {
@@ -170,7 +182,7 @@ pub fn spawn_frames(e: &Ent, outv: &mut Vec<Bytes>) {
             outv.push(out::frame(out::Meta::new(e.eid).varint(8, *fuse).block_state(9, tnt).finish()));
         }
         Kind::Mob(m) => m.spawn_metadata(e.eid, outv),
-        Kind::Falling { .. } | Kind::Other { .. } => {}
+        Kind::Falling { .. } | Kind::Arrow { .. } | Kind::Other { .. } => {}
     }
     if let Some(m) = &e.spawn_meta {
         outv.push(m.clone());
@@ -204,6 +216,27 @@ pub fn spawn_mob(g: &mut Game, ty: u16, pos: [f64; 3]) -> i32 {
     e.sent_pos = pos;
     g.entities.spawn(e);
     g.ent_meta.entry(eid).or_default();
+    eid
+}
+
+pub fn spawn_arrow(g: &mut Game, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], damage: f32, pickup: u8, crit: bool) -> i32 {
+    let eid = g.alloc_eid();
+    let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+    let yaw = (vel[0].atan2(vel[2]).to_degrees()) as f32;
+    let pitch = (vel[1].atan2(horiz).to_degrees()) as f32;
+    let mut e = Ent::new(
+        eid,
+        Uuid::new_v4(),
+        super::entity_data::ids().arrow,
+        Kind::Arrow { owner_eid, damage, in_ground: false, in_ground_time: 0, pickup, crit },
+        pos,
+        vel,
+    );
+    e.rot = [yaw, pitch];
+    e.sent_pos = pos;
+    e.sent_vel = vel;
+    e.spawn_data = owner_eid;
+    g.entities.spawn(e);
     eid
 }
 
@@ -245,89 +278,115 @@ fn boxes_in(w: &super::world::World, r: [f64; 6], out: &mut Vec<[f64; 6]>) {
     let cz1 = z1 >> 4;
     let sy0 = ((y0 - rine_world::MIN_Y) >> 4) as usize;
     let sy1 = ((y1 - rine_world::MIN_Y) >> 4) as usize;
+    if cx0 == cx1 && cz0 == cz1 {
+        if let Some(slot) = w.chunks.get(&ChunkPos::new(cx0, cz0)) {
+            boxes_in_chunk(&slot.chunk, b, cx0, cz0, x0, x1, y0, y1, z0, z1, sy0, sy1, out);
+        }
+        return;
+    }
     for cx in cx0..=cx1 {
-        let bx_base = cx * 16;
-        let lx0 = (x0.max(bx_base) & 15) as usize;
-        let lx1 = (x1.min(bx_base + 15) & 15) as usize;
         for cz in cz0..=cz1 {
             let Some(slot) = w.chunks.get(&ChunkPos::new(cx, cz)) else { continue };
-            let bz_base = cz * 16;
-            let lz0 = (z0.max(bz_base) & 15) as usize;
-            let lz1 = (z1.min(bz_base + 15) & 15) as usize;
-            for sy in sy0..=sy1 {
-                let sec = &slot.chunk.sections[sy];
-                if sec.is_empty() {
+            boxes_in_chunk(&slot.chunk, b, cx, cz, x0, x1, y0, y1, z0, z1, sy0, sy1, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn boxes_in_chunk(
+    chunk: &rine_world::Chunk,
+    b: &rine_data::blocks::Blocks,
+    cx: i32,
+    cz: i32,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    z0: i32,
+    z1: i32,
+    sy0: usize,
+    sy1: usize,
+    out: &mut Vec<[f64; 6]>,
+) {
+    let bx_base = cx * 16;
+    let lx0 = (x0.max(bx_base) & 15) as usize;
+    let lx1 = (x1.min(bx_base + 15) & 15) as usize;
+    let bz_base = cz * 16;
+    let lz0 = (z0.max(bz_base) & 15) as usize;
+    let lz1 = (z1.min(bz_base + 15) & 15) as usize;
+    for sy in sy0..=sy1 {
+        let sec = &chunk.sections[sy];
+        if sec.is_empty() {
+            continue;
+        }
+        let sec_y = rine_world::MIN_Y + (sy as i32) * 16;
+        let ly0 = (y0 - sec_y).max(0) as usize;
+        let ly1 = (y1 - sec_y).min(15) as usize;
+        match &sec.blocks {
+            None => {
+                let st = sec.single;
+                if b.is_air(st) {
                     continue;
                 }
-                let sec_y = rine_world::MIN_Y + (sy as i32) * 16;
-                let ly0 = (y0 - sec_y).max(0) as usize;
-                let ly1 = (y1 - sec_y).min(15) as usize;
-                match &sec.blocks {
-                    None => {
-                        let st = sec.single;
-                        if b.is_air(st) {
-                            continue;
-                        }
-                        let si = b.state(st);
-                        if si.shape == 0 {
-                            continue;
-                        }
-                        let shapes = &b.shapes[si.shape as usize];
-                        for ly in ly0..=ly1 {
-                            let fy = (sec_y + ly as i32) as f64;
-                            for lz in lz0..=lz1 {
-                                let fz = (bz_base + lz as i32) as f64;
-                                for lx in lx0..=lx1 {
-                                    let fx = (bx_base + lx as i32) as f64;
-                                    if si.shape == 1 {
-                                        out.push([fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0]);
-                                    } else {
-                                        for bx in shapes {
-                                            out.push([
-                                                fx + bx[0] as f64,
-                                                fy + bx[1] as f64,
-                                                fz + bx[2] as f64,
-                                                fx + bx[3] as f64,
-                                                fy + bx[4] as f64,
-                                                fz + bx[5] as f64,
-                                            ]);
-                                        }
-                                    }
+                let si = b.state(st);
+                if si.shape == 0 {
+                    continue;
+                }
+                let shapes = &b.shapes[si.shape as usize];
+                for ly in ly0..=ly1 {
+                    let fy = (sec_y + ly as i32) as f64;
+                    for lz in lz0..=lz1 {
+                        let fz = (bz_base + lz as i32) as f64;
+                        for lx in lx0..=lx1 {
+                            let fx = (bx_base + lx as i32) as f64;
+                            if si.shape == 1 {
+                                out.push([fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0]);
+                            } else {
+                                for bx in shapes {
+                                    out.push([
+                                        fx + bx[0] as f64,
+                                        fy + bx[1] as f64,
+                                        fz + bx[2] as f64,
+                                        fx + bx[3] as f64,
+                                        fy + bx[4] as f64,
+                                        fz + bx[5] as f64,
+                                    ]);
                                 }
                             }
                         }
                     }
-                    Some(arr) => {
-                        for ly in ly0..=ly1 {
-                            let fy = (sec_y + ly as i32) as f64;
-                            let row_y = ly << 8;
-                            for lz in lz0..=lz1 {
-                                let fz = (bz_base + lz as i32) as f64;
-                                let row_yz = row_y | (lz << 4);
-                                for lx in lx0..=lx1 {
-                                    let st = arr[row_yz | lx];
-                                    if st == 0 || b.is_air(st) {
-                                        continue;
-                                    }
-                                    let si = b.state(st);
-                                    if si.shape == 0 {
-                                        continue;
-                                    }
-                                    let fx = (bx_base + lx as i32) as f64;
-                                    if si.shape == 1 {
-                                        out.push([fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0]);
-                                    } else {
-                                        for bx in &b.shapes[si.shape as usize] {
-                                            out.push([
-                                                fx + bx[0] as f64,
-                                                fy + bx[1] as f64,
-                                                fz + bx[2] as f64,
-                                                fx + bx[3] as f64,
-                                                fy + bx[4] as f64,
-                                                fz + bx[5] as f64,
-                                            ]);
-                                        }
-                                    }
+                }
+            }
+            Some(arr) => {
+                for ly in ly0..=ly1 {
+                    let fy = (sec_y + ly as i32) as f64;
+                    let row_y = ly << 8;
+                    for lz in lz0..=lz1 {
+                        let fz = (bz_base + lz as i32) as f64;
+                        let row_yz = row_y | (lz << 4);
+                        for lx in lx0..=lx1 {
+                            let st = arr[row_yz | lx];
+                            if st == 0 || b.is_air(st) {
+                                continue;
+                            }
+                            let si = b.state(st);
+                            if si.shape == 0 {
+                                continue;
+                            }
+                            let fx = (bx_base + lx as i32) as f64;
+                            if si.shape == 1 {
+                                out.push([fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0]);
+                            } else {
+                                for bx in &b.shapes[si.shape as usize] {
+                                    out.push([
+                                        fx + bx[0] as f64,
+                                        fy + bx[1] as f64,
+                                        fz + bx[2] as f64,
+                                        fx + bx[3] as f64,
+                                        fy + bx[4] as f64,
+                                        fz + bx[5] as f64,
+                                    ]);
                                 }
                             }
                         }
@@ -545,6 +604,49 @@ fn cell(p: [f64; 3]) -> [i32; 3] {
     [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32]
 }
 
+#[inline]
+fn push_framed(dst: &mut BytesMut, payload: &[u8]) {
+    let th = out::THRESHOLD.load(Ordering::Relaxed);
+    if th < 0 {
+        dst.w_varint(payload.len() as i32);
+        dst.w_slice(payload);
+    } else if (payload.len() as i32) < th {
+        dst.w_varint(payload.len() as i32 + 1);
+        dst.w_u8(0);
+        dst.w_slice(payload);
+    } else {
+        dst.extend_from_slice(&rine_protocol::frame::encode_frame(payload, th).0);
+    }
+}
+
+#[inline]
+fn ray_aabb_t(origin: [f64; 3], dir: [f64; 3], bb: [f64; 6]) -> Option<f64> {
+    let mut tmin = 0.0_f64;
+    let mut tmax = 1.0_f64;
+    for axis in 0..3 {
+        let d = dir[axis];
+        let o = origin[axis];
+        if d.abs() < 1e-12 {
+            if o < bb[axis] || o > bb[axis + 3] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (bb[axis] - o) * inv;
+            let mut t2 = (bb[axis + 3] - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
 pub fn tick(g: &mut Game) {
     let mut pt = Instant::now();
     let mut pf: Vec<(&'static str, f64)> = Vec::new();
@@ -552,23 +654,62 @@ pub fn tick(g: &mut Game) {
     // block it rests on (cell below) or the cell it is in changed.
     let wakes: AHashSet<[i32; 3]> = g.world.wake.drain(..).map(|p| [p.x, p.y, p.z]).collect();
     pf.push(("wake", lap_ms(&mut pt)));
+
+    // ---- parallel mob-mob pushing and max_entity_cramming
+    let max_cramming = g.rules.int("max_entity_cramming");
+    let mut push_scratch = std::mem::take(&mut g.entities.push_scratch);
+    let cram_hits = ai::push::run_push_and_cramming(&mut g.entities.list, &g.players, &mut push_scratch, max_cramming);
+    g.entities.push_scratch = push_scratch;
+    for (ent_idx, dmg) in cram_hits {
+        let tick_now = g.tick;
+        let (eid, died) = {
+            let e = &mut g.entities.list[ent_idx];
+            let inv = g.ent_meta.get(&e.eid).is_some_and(|m| m.invulnerable);
+            let pos = e.pos;
+            let mut vel = e.vel;
+            let on_g = e.on_ground;
+            let died = if let Kind::Mob(m) = &mut e.kind {
+                let res = ai::hurt_mob(m, pos, &mut vel, on_g, inv, dmg, "cramming", None, None, tick_now);
+                e.vel = vel;
+                if res.took_full {
+                    g.entities.extra.push((e.eid, out::frame(out::Meta::new(e.eid).float(9, m.health.max(0.0)).finish())));
+                }
+                res.died
+            } else {
+                false
+            };
+            (e.eid, died)
+        };
+        super::interact::broadcast_entity_damage(g, eid, "cramming", None);
+        if died {
+            g.entities.extra.push((eid, out::frame(out::entity_event(eid, 3))));
+        }
+    }
+    pf.push(("push", lap_ms(&mut pt)));
+
     // ---- parallel physics
     let world = &g.world;
     let sim_r = g.shared.config.simulation_distance as i32 + 2;
-    let player_chunks: AHashSet<ChunkPos> = g.players.iter().flatten().map(|p| p.chunk()).collect();
-    let mut sim_chunks: AHashSet<ChunkPos> = AHashSet::new();
+    let mut player_chunks = std::mem::take(&mut g.entities.player_chunks_scratch);
+    player_chunks.clear();
+    for p in g.players.iter().flatten() {
+        player_chunks.insert(p.chunk());
+    }
+    let mut sim_chunks = std::mem::take(&mut g.entities.sim_chunks_scratch);
+    sim_chunks.clear();
     if !player_chunks.is_empty() {
         let side = (2 * sim_r + 1) as usize;
         let area = player_chunks.len().saturating_mul(side.saturating_mul(side));
+        let cap = sim_chunks.capacity();
         if world.chunks.len() <= area {
-            sim_chunks.reserve(world.chunks.len());
+            sim_chunks.reserve(world.chunks.len().saturating_sub(cap));
             for &cp in world.chunks.keys() {
                 if player_chunks.iter().any(|p| (p.x - cp.x).abs() <= sim_r && (p.z - cp.z).abs() <= sim_r) {
                     sim_chunks.insert(cp);
                 }
             }
         } else {
-            sim_chunks.reserve(area.min(world.chunks.len()));
+            sim_chunks.reserve(area.min(world.chunks.len()).saturating_sub(cap));
             for &pc in &player_chunks {
                 for dx in -sim_r..=sim_r {
                     for dz in -sim_r..=sim_r {
@@ -585,6 +726,11 @@ pub fn tick(g: &mut Game) {
     let day_time = g.day_time;
     let tick_num = g.tick;
     let difficulty = super::cmd::commands::world::difficulty(g);
+    let mob_rules = ai::MobRules {
+        fall_damage: g.rules.bool("fall_damage"),
+        fire_damage: g.rules.bool("fire_damage"),
+        drowning_damage: g.rules.bool("drowning_damage"),
+    };
     let ent_meta = &g.ent_meta;
 
     #[derive(Default)]
@@ -593,6 +739,9 @@ pub fn tick(g: &mut Game) {
         land: Vec<(BlockPos, u16, i32)>,
         path_reqs: Vec<ai::pathfind::PathRequest>,
         mob_attacks: Vec<(usize, f32, i32, [f64; 3])>,
+        shoot_arrows: Vec<(i32, ai::goals::ArrowShoot)>,
+        arrow_hits_player: Vec<(usize, f32, i32, [f64; 3])>,
+        arrow_block_hits: Vec<[f64; 3]>,
         deaths: Vec<(i32, u16, [f64; 3], u64)>,
         poofs: Vec<i32>,
         hurt_events: Vec<(i32, &'static str)>,
@@ -642,6 +791,7 @@ pub fn tick(g: &mut Game) {
                     tick_num,
                     day_time,
                     difficulty,
+                    mob_rules,
                     width,
                     height,
                     eye_height,
@@ -657,6 +807,9 @@ pub fn tick(g: &mut Game) {
                 if let Some(atk) = out.attack_player {
                     fx.mob_attacks.push(atk);
                 }
+                if let Some(shoot) = out.shoot_arrow {
+                    fx.shoot_arrows.push((e.eid, shoot));
+                }
                 if let Some(exp) = out.explode {
                     fx.explode.push(exp);
                 }
@@ -671,6 +824,99 @@ pub fn tick(g: &mut Game) {
                 }
                 if out.poof {
                     fx.poofs.push(e.eid);
+                }
+                return fx;
+            }
+            if let Kind::Arrow { owner_eid, damage, in_ground, in_ground_time, .. } = &mut e.kind {
+                use ai::path_type::BlockLookup as _;
+                let mut block_cache = ai::path_type::ChunkBlockCache::new(world);
+                let blocks = &rine_data::get().blocks;
+                if *in_ground {
+                    let bx = e.pos[0].floor() as i32;
+                    let by = e.pos[1].floor() as i32;
+                    let bz = e.pos[2].floor() as i32;
+                    let st = block_cache.get_block(bx, by, bz);
+                    if blocks.shapes[blocks.state(st).shape as usize].is_empty() {
+                        *in_ground = false;
+                        *in_ground_time = 0;
+                        e.vel = [0.0; 3];
+                    } else {
+                        *in_ground_time += 1;
+                        if *in_ground_time >= 1200 {
+                            e.removed = true;
+                        }
+                    }
+                    return fx;
+                }
+                let start = e.pos;
+                let vel = e.vel;
+                let mut best_block_t: Option<f64> = None;
+                let steps = 4usize;
+                for s in 1..=steps {
+                    let t = s as f64 / steps as f64;
+                    let px = start[0] + vel[0] * t;
+                    let py = start[1] + vel[1] * t;
+                    let pz = start[2] + vel[2] * t;
+                    let bx = px.floor() as i32;
+                    let by = py.floor() as i32;
+                    let bz = pz.floor() as i32;
+                    let st = block_cache.get_block(bx, by, bz);
+                    let shape = blocks.state(st).shape as usize;
+                    if shape != 0 {
+                        let lx = px - bx as f64;
+                        let ly = py - by as f64;
+                        let lz = pz - bz as f64;
+                        let hit_shape = if shape == 1 {
+                            true
+                        } else {
+                            blocks.shapes[shape].iter().any(|bb| lx >= bb[0] as f64 && lx <= bb[3] as f64 && ly >= bb[1] as f64 && ly <= bb[4] as f64 && lz >= bb[2] as f64 && lz <= bb[5] as f64)
+                        };
+                        if hit_shape {
+                            best_block_t = Some(t);
+                            break;
+                        }
+                    }
+                }
+                let max_t = best_block_t.unwrap_or(1.0);
+                let mut best_player: Option<(usize, f64)> = None;
+                for p in &player_idx.list {
+                    if p.dead || p.gamemode == 3 {
+                        continue;
+                    }
+                    let bb = [p.pos[0] - 0.6, p.pos[1] - 0.3, p.pos[2] - 0.6, p.pos[0] + 0.6, p.pos[1] + 2.1, p.pos[2] + 0.6];
+                    if let Some(t) = ray_aabb_t(start, vel, bb) {
+                        if t <= max_t && best_player.is_none_or(|(_, bt)| t < bt) {
+                            best_player = Some((p.slot, t));
+                        }
+                    }
+                }
+                if let Some((slot, _t)) = best_player {
+                    let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+                    let final_dmg = (speed * f64::from(*damage)).ceil().max(1.0) as f32;
+                    fx.arrow_hits_player.push((slot, final_dmg, *owner_eid, e.pos));
+                    e.removed = true;
+                    return fx;
+                }
+                if let Some(t) = best_block_t {
+                    e.pos = [start[0] + vel[0] * t, start[1] + vel[1] * t, start[2] + vel[2] * t];
+                    e.vel = [0.0; 3];
+                    *in_ground = true;
+                    *in_ground_time = 0;
+                    fx.arrow_block_hits.push(e.pos);
+                    return fx;
+                }
+                e.pos = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
+                let cur_st = block_cache.get_block(e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32);
+                let in_water = (ai::path_type::table().flags(cur_st) & ai::path_type::PT_WATER) != 0;
+                let drag = if in_water { 0.6 } else { 0.99 };
+                e.vel[0] *= drag;
+                e.vel[1] = e.vel[1] * drag - if e.no_gravity { 0.0 } else { 0.05 };
+                e.vel[2] *= drag;
+                let horiz = (e.vel[0] * e.vel[0] + e.vel[2] * e.vel[2]).sqrt();
+                e.rot[0] = (e.vel[0].atan2(e.vel[2]).to_degrees()) as f32;
+                e.rot[1] = (e.vel[1].atan2(horiz).to_degrees()) as f32;
+                if e.pos[1] < (rine_world::MIN_Y - 64) as f64 {
+                    e.removed = true;
                 }
                 return fx;
             }
@@ -748,7 +994,7 @@ pub fn tick(g: &mut Game) {
                         fx.land.push((BlockPos::new(cell.x, y, cell.z), *state, e.eid));
                     }
                 }
-                Kind::Mob(_) | Kind::Other { .. } => {}
+                Kind::Mob(_) | Kind::Arrow { .. } | Kind::Other { .. } => {}
             }
             // TNT on the ground with no velocity is at rest: sleep it
             if matches!(e.kind, Kind::Tnt { .. }) && !e.removed && e.on_ground && e.vel == [0.0; 3] {
@@ -761,12 +1007,18 @@ pub fn tick(g: &mut Game) {
             a.land.extend(b.land);
             a.path_reqs.extend(b.path_reqs);
             a.mob_attacks.extend(b.mob_attacks);
+            a.shoot_arrows.extend(b.shoot_arrows);
+            a.arrow_hits_player.extend(b.arrow_hits_player);
+            a.arrow_block_hits.extend(b.arrow_block_hits);
             a.deaths.extend(b.deaths);
             a.poofs.extend(b.poofs);
             a.hurt_events.extend(b.hurt_events);
             a.meta_frames.extend(b.meta_frames);
             a
         });
+
+    g.entities.player_chunks_scratch = player_chunks;
+    g.entities.sim_chunks_scratch = sim_chunks;
 
     pf.push(("physics", lap_ms(&mut pt)));
 
@@ -791,7 +1043,7 @@ pub fn tick(g: &mut Game) {
     for (eid, cause) in fx.hurt_events {
         super::interact::broadcast_entity_damage(g, eid, cause, None);
     }
-    let mob_loot = g.rules.bool("do_mob_loot");
+    let mob_loot = g.rules.bool("mob_drops");
     for (eid, ty, pos, mut seed) in fx.deaths {
         g.entities.extra.push((eid, out::frame(out::entity_event(eid, 3))));
         if mob_loot {
@@ -805,6 +1057,17 @@ pub fn tick(g: &mut Game) {
     }
     for (pslot, dmg, meid, mpos) in fx.mob_attacks {
         super::interact::damage_from_mob(g, pslot, dmg, meid, mpos);
+    }
+    for (shooter_eid, s) in fx.shoot_arrows {
+        spawn_arrow(g, shooter_eid, s.start, s.vel, s.damage, 2, false);
+        super::track::sound_near(g, "minecraft:entity.skeleton.shoot", 7, s.start, 1.0, 1.0, None);
+    }
+    for (pslot, dmg, owner_eid, pos) in fx.arrow_hits_player {
+        super::interact::damage_from_projectile(g, pslot, dmg, owner_eid, pos);
+        super::track::sound_near(g, "minecraft:entity.arrow.hit_player", 0, pos, 1.0, 1.2, None);
+    }
+    for pos in fx.arrow_block_hits {
+        super::track::sound_near(g, "minecraft:entity.arrow.hit", 0, pos, 1.0, 1.2, None);
     }
 
     // ---- item merging (every 10 ticks) and pickup, both via one item index
@@ -893,17 +1156,20 @@ pub fn tick(g: &mut Game) {
             if moved {
                 let mv = if ((e.age + e.eid) / interval) % 6 == 0 { None } else { out::move_entity(e.eid, old, new, rot_arg, e.on_ground) };
                 let mv = mv.unwrap_or_else(|| out::position_sync(e.eid, new.0, new.1, new.2, e.rot[0], e.rot[1], e.on_ground));
-                buf.extend_from_slice(&out::frame(mv));
+                push_framed(&mut buf, &mv);
             } else if rot_changed {
-                buf.extend_from_slice(&out::frame(out::rotate_entity(e.eid, e.rot[0], e.rot[1], e.on_ground)));
+                let r = out::rotate_entity(e.eid, e.rot[0], e.rot[1], e.on_ground);
+                push_framed(&mut buf, &r);
             }
             if let Some(hy) = head_rot {
                 if head_changed {
-                    buf.extend_from_slice(&out::frame(out::head_rot(e.eid, hy)));
+                    let h = out::head_rot(e.eid, hy);
+                    push_framed(&mut buf, &h);
                 }
             }
             if vel_changed && info.track_deltas && !matches!(e.kind, Kind::Item { .. }) {
-                buf.extend_from_slice(&out::frame(out::entity_motion(e.eid, e.vel[0], e.vel[1], e.vel[2])));
+                let m = out::entity_motion(e.eid, e.vel[0], e.vel[1], e.vel[2]);
+                push_framed(&mut buf, &m);
                 e.sent_vel = e.vel;
             }
             e.sent_pos = e.pos;
@@ -921,6 +1187,7 @@ pub fn tick(g: &mut Game) {
     for eid in &g.entities.removed[gone..] {
         g.ent_meta.remove(eid);
     }
+    ai::spawn::tick_spawner(g);
     pf.push(("compact", lap_ms(&mut pt)));
     let total: f64 = pf.iter().map(|x| x.1).sum();
     if total > 30.0 && std::env::var_os("RINE_PROFILE").is_some() {

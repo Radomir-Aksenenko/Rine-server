@@ -339,15 +339,18 @@ pub fn tick(g: &mut Game) {
         extra_map.push(e, f);
     }
 
-    // ---- 2. spatial grid of entities, rebuilt on the periodic pass
+    // ---- 2. spatial grid of entities, rebuilt on the periodic pass (reusing bucket capacities)
     let full = g.tick % 10 == 0;
     {
         let ents = &mut g.entities;
         if full || ents.grid.is_empty() {
-            ents.grid.clear();
+            for bucket in ents.grid.values_mut() {
+                bucket.clear();
+            }
             for e in ents.list.iter().filter(|e| !e.removed) {
                 ents.grid.entry(e.chunk()).or_default().push(e.eid);
             }
+            ents.grid.retain(|_, v| !v.is_empty());
         }
     }
     // players are indexed per tick; use a spatial grid when player count > 64
@@ -498,17 +501,6 @@ pub fn tick(g: &mut Game) {
             }
         }
     });
-}
-
-/// Frames that spawn player `p` on another client.
-pub fn player_spawn_frames(p: &super::player::Player) -> Vec<Bytes> {
-    let ty = super::entity_data::ids().player as u32;
-    let mut v = Vec::with_capacity(4);
-    v.push(out::frame(out::add_entity(p.eid, p.uuid, ty, p.pos[0], p.pos[1], p.pos[2], (0.0, 0.0, 0.0), p.pitch, p.yaw, p.yaw, 0)));
-    v.push(out::frame(meta_for(p)));
-    v.push(out::frame(out::head_rot(p.eid, p.yaw)));
-    v.push(out::frame(equipment_packet(p)));
-    v
 }
 
 fn shared_flags(p: &super::player::Player) -> u8 {
