@@ -2,6 +2,8 @@
 //! `levelgen/heightproviders`) for the subset the ore placements use. Every `modify` mirrors the Java
 //! `modify(context, random, origin, output)` including the number and order of RNG draws.
 
+use std::cell::RefCell;
+
 use serde_json::Value;
 
 use super::heightmap::Kind;
@@ -9,6 +11,10 @@ use super::predicate::BlockPredicate;
 use super::rng::WorldgenRng;
 use super::region::Region;
 use crate::overworld::biome::biome_info_noise;
+
+thread_local! {
+    static FLOOR_BUF_POOL: RefCell<Vec<Vec<i32>>> = const { RefCell::new(Vec::new()) };
+}
 
 /// `IntProvider`: constant, `UniformInt`, `TrapezoidInt`, `BiasedToBottomInt`.
 #[derive(Clone, Debug)]
@@ -239,6 +245,40 @@ pub(super) fn modify_with(m: &Modifier, region: &mut Region, rng: &mut WorldgenR
             }
         }
         Modifier::EnvironmentScan { dy, target, allowed, steps } => {
+            if !region.is_live() && !region.outside_build_height(oy) {
+                if let Some((c, xz_off)) = region.column_slot(ox, oz) {
+                    let min_y = region.min_y();
+                    let height = region.height();
+                    let tags = region.tags;
+                    let s0 = region.block_at_slot(c, ((oy - min_y) as usize) * 256 + xz_off);
+                    if let (Some(a0), Some(_)) = (allowed.test_state_at_origin(tags, s0), target.test_state_at_origin(tags, s0)) {
+                        if !a0 {
+                            return;
+                        }
+                        let mut y = oy;
+                        let mut s = s0;
+                        for _ in 0..*steps {
+                            if target.test_state_at_origin(tags, s).unwrap_or(false) {
+                                out((ox, y, oz));
+                                return;
+                            }
+                            y += dy;
+                            let rel = y - min_y;
+                            if rel < 0 || rel >= height {
+                                return;
+                            }
+                            s = region.block_at_slot(c, (rel as usize) * 256 + xz_off);
+                            if !allowed.test_state_at_origin(tags, s).unwrap_or(false) {
+                                break;
+                            }
+                        }
+                        if target.test_state_at_origin(tags, s).unwrap_or(false) {
+                            out((ox, y, oz));
+                        }
+                        return;
+                    }
+                }
+            }
             let mut y = oy;
             if !allowed.test(region, ox, y, oz) {
                 return;
@@ -261,8 +301,16 @@ pub(super) fn modify_with(m: &Modifier, region: &mut Region, rng: &mut WorldgenR
             }
         }
         Modifier::CountOnEveryLayer { count, empty_blocks, bedrock } => {
-            let mut floors: [Option<Vec<i32>>; 256] = std::array::from_fn(|_| None);
+            let mut col_span = [(u32::MAX, 0u16); 256];
+            let mut floor_data = FLOOR_BUF_POOL
+                .try_with(|p| p.borrow_mut().pop())
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            floor_data.clear();
             let tags = region.tags;
+            let is_live = region.is_live();
+            let min_y = region.min_y();
             let empty = |state| tags.is_air(state) || empty_blocks.contains(&tags.block_of(state));
             for layer in 0.. {
                 let mut found = false;
@@ -271,23 +319,45 @@ pub(super) fn modify_with(m: &Modifier, region: &mut Region, rng: &mut WorldgenR
                 while attempt < sample_int(count, rng) {
                     let lx = rng.next_int_bound(16);
                     let lz = rng.next_int_bound(16);
-                    let (x, z) = (ox + lx, oz + lz);
-                    let column = floors[(lz * 16 + lx) as usize].get_or_insert_with(|| {
-                        let top = region.height_of(Kind::MotionBlocking, x, z);
-                        let mut floors = Vec::new();
-                        let mut air = empty(region.get_block(x, top, z));
-                        for y in (region.min_y() + 1..=top).rev() {
-                            let state = region.get_block(x, y - 1, z);
-                            let below = empty(state);
-                            if air && !below && !tags.is_block(state, *bedrock) {
-                                floors.push(y);
+                    let col = (lz * 16 + lx) as usize;
+                    let (start, len) = {
+                        let span = &mut col_span[col];
+                        if span.0 == u32::MAX {
+                            let (x, z) = (ox + lx, oz + lz);
+                            let top = region.height_of(Kind::MotionBlocking, x, z);
+                            let start = floor_data.len() as u32;
+                            if !is_live {
+                                if let Some((c, xz_off)) = region.column_slot(x, z) {
+                                    let mut rel_y = (top - min_y) as usize;
+                                    let mut air = empty(region.block_at_slot(c, rel_y * 256 + xz_off));
+                                    for y in (min_y + 1..=top).rev() {
+                                        rel_y -= 1;
+                                        let state = region.block_at_slot(c, rel_y * 256 + xz_off);
+                                        let below = empty(state);
+                                        if air && !below && !tags.is_block(state, *bedrock) {
+                                            floor_data.push(y);
+                                        }
+                                        air = below;
+                                    }
+                                }
+                            } else {
+                                let mut air = empty(region.get_block(x, top, z));
+                                for y in (min_y + 1..=top).rev() {
+                                    let state = region.get_block(x, y - 1, z);
+                                    let below = empty(state);
+                                    if air && !below && !tags.is_block(state, *bedrock) {
+                                        floor_data.push(y);
+                                    }
+                                    air = below;
+                                }
                             }
-                            air = below;
+                            *span = (start, (floor_data.len() as u32 - start) as u16);
                         }
-                        floors
-                    });
-                    if let Some(&y) = column.get(layer) {
-                        out((x, y, z));
+                        (span.0 as usize, span.1 as usize)
+                    };
+                    if layer < len {
+                        let y = floor_data[start + layer];
+                        out((ox + lx, y, oz + lz));
                         found = true;
                     }
                     attempt += 1;
@@ -296,6 +366,13 @@ pub(super) fn modify_with(m: &Modifier, region: &mut Region, rng: &mut WorldgenR
                     break;
                 }
             }
+            floor_data.clear();
+            let _ = FLOOR_BUF_POOL.try_with(|p| {
+                let mut p = p.borrow_mut();
+                if p.len() < 4 {
+                    p.push(floor_data);
+                }
+            });
         }
         Modifier::RandomChance(chance) => {
             if rng.next_float() < *chance {

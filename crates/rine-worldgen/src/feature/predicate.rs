@@ -195,6 +195,7 @@ impl BlockPredicate {
             BlockPredicate::MatchingBlocks { offset: [0, 0, 0], blocks } => Some(blocks.contains(&tags.block_of(state))),
             BlockPredicate::MatchingTag { offset: [0, 0, 0], tag } => Some(tags.has(state, *tag)),
             BlockPredicate::MatchingFluids { offset: [0, 0, 0], fluids } => Some(fluids.contains(&tags.fluid(state))),
+            BlockPredicate::Not(p) => p.test_state_at_origin(tags, state).map(|v| !v),
             _ => None,
         }
     }

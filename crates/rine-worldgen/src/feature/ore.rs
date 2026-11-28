@@ -32,6 +32,15 @@ impl RuleTest {
             RuleTest::HeightMatch { min, max } => *min <= y && y <= *max,
         }
     }
+
+    fn has_height_match(&self) -> bool {
+        match self {
+            RuleTest::HeightMatch { .. } => true,
+            RuleTest::AnyOf(rules) | RuleTest::AllOf(rules) => rules.iter().any(RuleTest::has_height_match),
+            RuleTest::Not(r) => r.has_height_match(),
+            RuleTest::TagMatch(_) => false,
+        }
+    }
 }
 
 /// `BlockReplacement`: a target predicate and the replacement state.
@@ -46,6 +55,7 @@ pub struct OreFeature {
     pub targets: Vec<Target>,
     pub size: i32,
     pub discard_chance_on_air_exposure: f32,
+    pub(crate) fast_replace: Option<Box<[u16]>>,
 }
 
 /// `Mth.ceil(float)`.
@@ -59,6 +69,32 @@ fn floor_d(v: f64) -> i32 {
 }
 
 impl OreFeature {
+    pub(crate) fn compile_fast_table(&mut self, tags: &Tags, state_count: usize) {
+        if self.targets.is_empty() || self.targets.iter().any(|t| t.test.has_height_match()) {
+            self.fast_replace = None;
+            return;
+        }
+        let has_air_discard = self.discard_chance_on_air_exposure > 0.0;
+        let mut table = vec![u16::MAX; state_count];
+        for s in 0..state_count {
+            let mut matched = None;
+            for target in &self.targets {
+                if target.test.test(s as u16, 0, tags) {
+                    if matched.is_none() {
+                        matched = Some(target.state);
+                    } else if has_air_discard {
+                        self.fast_replace = None;
+                        return;
+                    }
+                }
+            }
+            if let Some(repl) = matched {
+                table[s] = repl;
+            }
+        }
+        self.fast_replace = Some(table.into_boxed_slice());
+    }
+
     /// `OreFeature.place`. Returns whether any block was placed.
     pub fn place(&self, region: &mut Region, rng: &mut WorldgenRng, origin: (i32, i32, i32)) -> bool {
         let (ox, oy, oz) = origin;
@@ -107,10 +143,13 @@ impl OreFeature {
         let mut placed = 0;
         let total = (size_xz * size_y * size_xz).max(0) as usize;
         let words = total.div_ceil(64);
-        let mut tested_stack = [0u64; 64];
+        let mut tested_stack = [const { MaybeUninit::<u64>::uninit() }; 64];
         let mut tested_heap = Vec::new();
         let tested: &mut [u64] = if words <= 64 {
-            &mut tested_stack[..words]
+            for slot in &mut tested_stack[..words] {
+                slot.write(0);
+            }
+            unsafe { std::slice::from_raw_parts_mut(tested_stack.as_mut_ptr() as *mut u64, words) }
         } else {
             tested_heap.resize(words, 0);
             &mut tested_heap
@@ -171,6 +210,9 @@ impl OreFeature {
         let is_live = region.is_live();
         let (r_min_x, r_max_x, r_min_z, r_max_z) = region.bounds_xz();
         let (rcx, rcz) = region.chunk_coords();
+        let step_z = size_xz * size_y;
+        let no_air_discard = self.discard_chance_on_air_exposure <= 0.0;
+        let fast_tbl = self.fast_replace.as_deref();
 
         for d in &*data {
             let r = d[3];
@@ -214,12 +256,13 @@ impl OreFeature {
                         continue;
                     }
                     let y_off = ((y - y_lo) as usize) * 256;
+                    let bit_xy = (x - x_start) + (y - y_start) * size_xz;
                     for z in z_min..=z_max {
                         let zd = (z as f64 + 0.5 - zz) / r;
                         if !(xy2 + zd * zd < 1.0) {
                             continue;
                         }
-                        let bit = ((x - x_start) + (y - y_start) * size_xz + (z - z_start) * size_xz * size_y) as usize;
+                        let bit = (bit_xy + (z - z_start) * step_z) as usize;
                         let w = bit >> 6;
                         let m = 1u64 << (bit & 63);
                         if (tested[w] & m) != 0 {
@@ -233,7 +276,7 @@ impl OreFeature {
                             let state = region.get_block(x, y, z);
                             for target in &self.targets {
                                 if target.test.test(state, y, &region.tags)
-                                    && (self.should_skip_air_check(rng) || !region.is_adjacent_to_air(x, y, z))
+                                    && (no_air_discard || self.should_skip_air_check(rng) || !region.is_adjacent_to_air(x, y, z))
                                 {
                                     region.set_block_in_section(x, y, z, target.state);
                                     placed += 1;
@@ -244,13 +287,23 @@ impl OreFeature {
                             let c = ((z >> 4) - rcz + 1) as usize * 3 + dx_chunk;
                             let bi = y_off + ((z & 15) as usize) * 16 + lx;
                             let state = region.block_at_slot(c, bi);
-                            for target in &self.targets {
-                                if target.test.test(state, y, &region.tags)
-                                    && (self.should_skip_air_check(rng) || !region.is_adjacent_to_air_at(c, bi, x, y, z))
+                            if let Some(tbl) = fast_tbl {
+                                let repl = tbl[state as usize];
+                                if repl != u16::MAX
+                                    && (no_air_discard || self.should_skip_air_check(rng) || !region.is_adjacent_to_air_at(c, bi, x, y, z))
                                 {
-                                    region.set_block_at_slot(c, bi, (x, y, z), target.state);
+                                    region.set_block_at_slot(c, bi, (x, y, z), repl);
                                     placed += 1;
-                                    break;
+                                }
+                            } else {
+                                for target in &self.targets {
+                                    if target.test.test(state, y, &region.tags)
+                                        && (no_air_discard || self.should_skip_air_check(rng) || !region.is_adjacent_to_air_at(c, bi, x, y, z))
+                                    {
+                                        region.set_block_at_slot(c, bi, (x, y, z), target.state);
+                                        placed += 1;
+                                        break;
+                                    }
                                 }
                             }
                         }

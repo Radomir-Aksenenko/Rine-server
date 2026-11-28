@@ -129,15 +129,21 @@ pub struct Overworld {
     eroded_badlands: Option<u16>,
     frozen_ocean: Option<u16>,
     deep_frozen_ocean: Option<u16>,
-    /// Stored chunk biomes by chunk position. Sharded across 16 RwLocks to cut multi-thread contention.
-    biome_grids: [RwLock<(AHashMap<(i32, i32), Arc<[u16]>>, VecDeque<(i32, i32)>)>; GRID_SHARDS],
-    surface_grids: [RwLock<(AHashMap<(i32, i32), [i32; 16]>, VecDeque<(i32, i32)>)>; GRID_SHARDS],
-    /// `Tree::y_free` of the six climate roots, in `compute_grid` order.
+    /// Stored chunk biomes and aquifer surface levels by chunk position. Sharded across 16 RwLocks.
+    climate_grids: [RwLock<(AHashMap<(i32, i32), ChunkClimate>, VecDeque<(i32, i32)>)>; GRID_SHARDS],
+    /// `Tree::y_free` of the six climate roots, in `compute_chunk_climate` order.
     climate_y_free: [bool; 6],
+}
+
+#[derive(Clone)]
+struct ChunkClimate {
+    biomes: Arc<[u16]>,
+    surface: [i32; 16],
 }
 
 thread_local! {
     static CTX_POOL: RefCell<Vec<(usize, Ctx)>> = const { RefCell::new(Vec::new()) };
+    static COL_BLOCKS_POOL: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Chunk biome grids kept in memory (3 KiB each).
@@ -173,18 +179,17 @@ pub(crate) struct BiomeMap<'a> {
 }
 
 impl Overworld {
-    /// Stored biomes of chunk `(gx, gz)`, indexed by `grid_index`: `noise_biome` of every quart of its climate
-    /// volume. Cached; two threads may compute the same grid, the result is the same.
-    pub(crate) fn chunk_biomes(&self, gx: i32, gz: i32) -> Arc<[u16]> {
-        let shard = &self.biome_grids[grid_shard(gx, gz)];
-        if let Some(g) = shard.read().0.get(&(gx, gz)) {
-            return Arc::clone(g);
+    #[inline]
+    fn chunk_climate_with<R>(&self, gx: i32, gz: i32, f: impl FnOnce(&ChunkClimate) -> R) -> R {
+        let shard = &self.climate_grids[grid_shard(gx, gz)];
+        if let Some(c) = shard.read().0.get(&(gx, gz)) {
+            return f(c);
         }
-        let grid = compute_grid(self, gx, gz);
-        let mut c = shard.write();
-        let (map, order) = &mut *c;
-        if let Some(g) = map.get(&(gx, gz)) {
-            return Arc::clone(g);
+        let climate = compute_chunk_climate(self, gx, gz);
+        let mut guard = shard.write();
+        let (map, order) = &mut *guard;
+        if let Some(c) = map.get(&(gx, gz)) {
+            return f(c);
         }
         while map.len() >= SHARD_GRIDS {
             match order.pop_front() {
@@ -194,53 +199,42 @@ impl Overworld {
                 None => break,
             }
         }
+        let out = f(&climate);
         order.push_back((gx, gz));
-        map.insert((gx, gz), Arc::clone(&grid));
-        grid
+        map.insert((gx, gz), climate);
+        out
+    }
+
+    /// Stored biomes of chunk `(gx, gz)`, indexed by `grid_index`: `noise_biome` of every quart of its climate
+    /// volume. Cached together with `chunk_surface_levels`.
+    pub(crate) fn chunk_biomes(&self, gx: i32, gz: i32) -> Arc<[u16]> {
+        self.chunk_climate_with(gx, gz, |c| Arc::clone(&c.biomes))
     }
 
     /// Cached 4x4 quart grid of `aquifer.surface_level` for chunk `(gx, gz)`, indexed `(qz & 3) * 4 + (qx & 3)`.
     pub(crate) fn chunk_surface_levels(&self, gx: i32, gz: i32) -> [i32; 16] {
-        let shard = &self.surface_grids[grid_shard(gx, gz)];
-        if let Some(&g) = shard.read().0.get(&(gx, gz)) {
-            return g;
-        }
-        let vol = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, 0, gz * 16, 4, 1, 4);
-        let mut s = self.take_samplers();
-        let mut buf = [0f32; 16];
-        s.volume(self.aquifer.surface_level, &vol, &mut buf);
-        self.put_samplers(s);
-        let mut grid = [0i32; 16];
-        for lz in 0..QUARTS {
-            let row = (lz * 4) as usize;
-            for lx in 0..QUARTS {
-                grid[row + lx as usize] = buf[vol.index(lx, 0, lz)].floor() as i32;
-            }
-        }
-        let mut c = shard.write();
-        let (map, order) = &mut *c;
-        if let Some(&g) = map.get(&(gx, gz)) {
-            return g;
-        }
-        while map.len() >= SHARD_GRIDS {
-            match order.pop_front() {
-                Some(old) => {
-                    map.remove(&old);
-                }
-                None => break,
-            }
-        }
-        order.push_back((gx, gz));
-        map.insert((gx, gz), grid);
-        grid
+        self.chunk_climate_with(gx, gz, |c| c.surface)
     }
 }
 
-/// The climate volume of one chunk (4x96x4 quarts) and the biome of every quart.
-fn compute_grid(o: &Overworld, gx: i32, gz: i32) -> Arc<[u16]> {
+/// Evaluates both `aquifer.surface_level` (4x1x4) and the 6 climate roots (sharing `y_free` cached noises)
+/// for chunk `(gx, gz)` in a single `Samplers` pass.
+fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> ChunkClimate {
+    let mut ctx = o.take_samplers();
+
+    let surf_vol = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, 0, gz * 16, 4, 1, 4);
+    let mut surf_buf = [0f32; 16];
+    ctx.volume(o.aquifer.surface_level, &surf_vol, &mut surf_buf);
+    let mut surface = [0i32; 16];
+    for lz in 0..QUARTS {
+        let row = (lz * 4) as usize;
+        for lx in 0..QUARTS {
+            surface[row + lx as usize] = surf_buf[surf_vol.index(lx, 0, lz)].floor() as i32;
+        }
+    }
+
     let qy_count = o.height / 4;
     let vol = Vol::with_step(QUARTS, qy_count, QUARTS, gx * 16, o.min_y, gz * 16, 4, 4, 4);
-    let mut ctx = o.take_samplers();
     let size = vol.size();
     let roots = [
         o.router.temperature,
@@ -250,8 +244,6 @@ fn compute_grid(o: &Overworld, gx: i32, gz: i32) -> Arc<[u16]> {
         o.router.depth,
         o.router.ridges,
     ];
-    // Climate fields that do not vary with y (all but depth) are sampled on one quart layer and read
-    // directly up the column: same values, 1/96 of the noise work and zero large temporary buffers.
     let flat = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, o.min_y, gz * 16, 4, 4, 4);
     let mut flat_vals = [[0f32; 16]; 6];
     let mut vol_bufs: [Option<Vec<f32>>; 6] = [None, None, None, None, None, None];
@@ -336,7 +328,7 @@ fn compute_grid(o: &Overworld, gx: i32, gz: i32) -> Arc<[u16]> {
         ctx.ctx.put_buf(b);
     }
     o.put_samplers(ctx);
-    Arc::from(out)
+    ChunkClimate { biomes: Arc::from(out), surface }
 }
 
 impl<'a> BiomeMap<'a> {
@@ -617,8 +609,7 @@ impl Overworld {
             eroded_badlands,
             frozen_ocean,
             deep_frozen_ocean,
-            biome_grids: std::array::from_fn(|_| RwLock::new((AHashMap::new(), VecDeque::new()))),
-            surface_grids: std::array::from_fn(|_| RwLock::new((AHashMap::new(), VecDeque::new()))),
+            climate_grids: std::array::from_fn(|_| RwLock::new((AHashMap::new(), VecDeque::new()))),
         }
     }
 
@@ -800,7 +791,14 @@ impl Overworld {
         // doFill: final density over the whole chunk, then the aquifer picks each block.
         let mut density = samplers.ctx.take_buf(full.size());
         samplers.volume(self.router.final_density, &full, &mut density);
-        let mut blocks = vec![AIR.0; column_count];
+        let mut col_blocks = COL_BLOCKS_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| vec![AIR.0; column_count]);
+        if col_blocks.len() != column_count {
+            col_blocks.resize(column_count, AIR.0);
+        }
         // WORLD_SURFACE_WG first-available heights, indexed x * 16 + z.
         let mut heights = [self.min_y; 256];
         let lava_y = (-54).min(self.sea_level);
@@ -817,12 +815,17 @@ impl Overworld {
                 let col_base = full.index(x, 0, z);
                 let col_dens = &density[col_base..col_base + h_usize];
                 let xz_off = z as usize * 16 + x as usize;
+                let col_slice = &mut col_blocks[xz_off * h_usize..(xz_off + 1) * h_usize];
                 let wx = cx * 16 + x;
                 let wz = cz * 16 + z;
                 let col_skip = aq.column_skip_y(wx, wz);
                 let mut top_y = min_y;
 
                 let sky_start = (col_skip.max(self.sea_level - 1) + 1).max(min_y);
+                let sky_rel = (sky_start - min_y).max(0) as usize;
+                if sky_rel < h_usize {
+                    col_slice[sky_rel..h_usize].fill(AIR.0);
+                }
                 let mut y = max_y;
                 while y >= sky_start + 7 {
                     let rel = (y - min_y) as usize;
@@ -831,7 +834,7 @@ impl Overworld {
                         for k in 0..8 {
                             if s[7 - k] > 0.0 {
                                 let yy = y - k as i32;
-                                blocks[(rel - k) * 256 + xz_off] = stone;
+                                col_slice[rel - k] = stone;
                                 if yy >= top_y {
                                     top_y = yy + 1;
                                 }
@@ -843,7 +846,7 @@ impl Overworld {
                 while y >= sky_start {
                     let rel = (y - min_y) as usize;
                     if col_dens[rel] > 0.0 {
-                        blocks[rel * 256 + xz_off] = stone;
+                        col_slice[rel] = stone;
                         if y >= top_y {
                             top_y = y + 1;
                         }
@@ -859,7 +862,7 @@ impl Overworld {
                     }
                     for y in (water_bot..=water_top).rev() {
                         let rel = (y - min_y) as usize;
-                        blocks[rel * 256 + xz_off] = if col_dens[rel] > 0.0 { stone } else { water };
+                        col_slice[rel] = if col_dens[rel] > 0.0 { stone } else { water };
                     }
                 }
 
@@ -870,19 +873,17 @@ impl Overworld {
                         let rel = (y - min_y) as usize;
                         let d = col_dens[rel];
                         if d > 0.0 {
-                            blocks[rel * 256 + xz_off] = stone;
+                            col_slice[rel] = stone;
                             if y >= top_y {
                                 top_y = y + 1;
                             }
                         } else if let Some(st) = aq.compute_substance(self, &mut samplers, wx, y, wz, d as f64) {
-                            if st != AIR {
-                                blocks[rel * 256 + xz_off] = st.0;
-                                if y >= top_y {
-                                    top_y = y + 1;
-                                }
+                            col_slice[rel] = st.0;
+                            if st != AIR && y >= top_y {
+                                top_y = y + 1;
                             }
                         } else {
-                            blocks[rel * 256 + xz_off] = stone;
+                            col_slice[rel] = stone;
                             if y >= top_y {
                                 top_y = y + 1;
                             }
@@ -897,7 +898,7 @@ impl Overworld {
                     }
                     for y in (min_y..=bot_top).rev() {
                         let rel = (y - min_y) as usize;
-                        blocks[rel * 256 + xz_off] = if col_dens[rel] > 0.0 { stone } else { lava };
+                        col_slice[rel] = if col_dens[rel] > 0.0 { stone } else { lava };
                     }
                 }
                 heights[col] = top_y;
@@ -907,19 +908,43 @@ impl Overworld {
 
         let biome_map = BiomeMap::new(self, cx, cz);
         let mut prelim: Option<Vec<f32>> = None;
-        surface::build(self, &mut samplers, &biome_map, cx, cz, &mut blocks, &mut heights, &mut prelim);
+        surface::build(self, &mut samplers, &biome_map, cx, cz, &mut col_blocks, &mut heights, &mut prelim);
 
         let mask = if carve {
             if keep_mask {
-                Some(crate::carver::apply_carvers(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut blocks, &mut heights, &biome_map))
+                Some(crate::carver::apply_carvers(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut col_blocks, &mut heights, &biome_map))
             } else {
-                crate::carver::apply_carvers_discard_mask(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut blocks, &mut heights, &biome_map);
+                crate::carver::apply_carvers_discard_mask(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut col_blocks, &mut heights, &biome_map);
                 None
             }
         } else {
             None
         };
         let max_surface_y = heights.iter().copied().max().unwrap_or(min_y);
+        let max_rel = (max_surface_y - min_y).clamp(0, self.height) as usize;
+        let mut blocks = vec![AIR.0; column_count];
+        let mut tile = [[0u16; 16]; 16];
+        for c0 in (0..256).step_by(16) {
+            for y0 in (0..max_rel).step_by(16) {
+                let ny = (max_rel - y0).min(16);
+                for dc in 0..16 {
+                    let src = &col_blocks[(c0 + dc) * h_usize + y0..(c0 + dc) * h_usize + y0 + ny];
+                    for dy in 0..ny {
+                        tile[dy][dc] = src[dy];
+                    }
+                }
+                for dy in 0..ny {
+                    let dst = (y0 + dy) * 256 + c0;
+                    blocks[dst..dst + 16].copy_from_slice(&tile[dy]);
+                }
+            }
+        }
+        let _ = COL_BLOCKS_POOL.try_with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 4 {
+                p.push(col_blocks);
+            }
+        });
         if let Some(buf) = prelim {
             samplers.ctx.put_buf(buf);
         }

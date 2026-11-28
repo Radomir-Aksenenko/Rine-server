@@ -608,6 +608,11 @@ impl<'a> Region<'a> {
     }
 
     #[inline]
+    pub(crate) fn column_slot(&self, x: i32, z: i32) -> Option<(usize, usize)> {
+        self.chunk_index(x, z).map(|c| (c, ((z & 15) * 16 + (x & 15)) as usize))
+    }
+
+    #[inline]
     pub fn ensure_can_write(&self, x: i32, _y: i32, z: i32) -> bool {
         self.live.is_some() || self.chunk_index(x, z).is_some()
     }

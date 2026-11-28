@@ -30,6 +30,25 @@ const GRAD_Y: [f32; 16] = [
     1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
 ];
 
+const GRAD_XZ: [(f32, f32); 16] = [
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (1.0, 1.0),
+    (-1.0, 1.0),
+    (1.0, -1.0),
+    (-1.0, -1.0),
+    (0.0, 1.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (0.0, -1.0),
+    (1.0, 0.0),
+    (0.0, 1.0),
+    (-1.0, 0.0),
+    (0.0, -1.0),
+];
+
 /// `Math.nextDown(1.6777216E7)`.
 const HALF_ROUND_OFF: f64 = 16_777_215.999_999_998;
 /// `GradientNoise.wrap` uses `3.3554432E7`.
@@ -1237,6 +1256,148 @@ impl PointBatch {
     }
 }
 
+#[derive(Clone, Copy)]
+struct XPre {
+    xy00: u8,
+    xy01: u8,
+    xy10: u8,
+    xy11: u8,
+    rel_x: f32,
+    rx1: f32,
+    alpha_x: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_volume_body_y_const(
+    base: &GradientBase,
+    out: &mut [f32],
+    vol: &Vol,
+    xz_scale: f64,
+    amplitude: f32,
+    floor_y: i32,
+    alpha_y: f32,
+    rel_y: f32,
+) {
+    use std::mem::MaybeUninit;
+    let sy = vol.sy as usize;
+    let sx = vol.sx as usize;
+    let one = rel_y - 1.0;
+    let fy = (floor_y & 0xFF) as usize;
+    let mut gy_rel0 = [0f32; 16];
+    let mut gy_rel1 = [0f32; 16];
+    for h in 0..16 {
+        let gy = GRAD_Y[h];
+        gy_rel0[h] = gy * rel_y;
+        gy_rel1[h] = gy * one;
+    }
+
+    let mut x_stack = [const { MaybeUninit::<XPre>::uninit() }; 32];
+    let mut x_heap = Vec::new();
+    let x_pre: &[XPre] = if sx <= 32 {
+        for (ix, slot) in x_stack[..sx].iter_mut().enumerate() {
+            let x = wrap(vol.block_x(ix as i32) as f64 * xz_scale) + base.offset_x;
+            let floor_x = floor(x);
+            let rel_x = (x - floor_x as f64) as f32;
+            let x0 = base.permute(floor_x) as usize;
+            let x1 = base.permute(floor_x.wrapping_add(1)) as usize;
+            let a0 = (x0 + fy) & 0xFF;
+            let a1 = (x1 + fy) & 0xFF;
+            slot.write(XPre {
+                xy00: base.perms[a0],
+                xy01: base.perms[a0 + 1],
+                xy10: base.perms[a1],
+                xy11: base.perms[a1 + 1],
+                rel_x,
+                rx1: rel_x - 1.0,
+                alpha_x: smoothstep(rel_x),
+            });
+        }
+        unsafe { std::slice::from_raw_parts(x_stack.as_ptr() as *const XPre, sx) }
+    } else {
+        x_heap.reserve_exact(sx);
+        for ix in 0..sx {
+            let x = wrap(vol.block_x(ix as i32) as f64 * xz_scale) + base.offset_x;
+            let floor_x = floor(x);
+            let rel_x = (x - floor_x as f64) as f32;
+            let x0 = base.permute(floor_x) as usize;
+            let x1 = base.permute(floor_x.wrapping_add(1)) as usize;
+            let a0 = (x0 + fy) & 0xFF;
+            let a1 = (x1 + fy) & 0xFF;
+            x_heap.push(XPre {
+                xy00: base.perms[a0],
+                xy01: base.perms[a0 + 1],
+                xy10: base.perms[a1],
+                xy11: base.perms[a1 + 1],
+                rel_x,
+                rx1: rel_x - 1.0,
+                alpha_x: smoothstep(rel_x),
+            });
+        }
+        &x_heap
+    };
+
+    let mut index = 0usize;
+    for iz in 0..vol.sz {
+        let z = wrap(vol.block_z(iz) as f64 * xz_scale) + base.offset_z;
+        let floor_z = floor(z);
+        let fz = (floor_z & 0xFF) as usize;
+        let rel_z = (z - floor_z as f64) as f32;
+        let rz1 = rel_z - 1.0;
+        let alpha_z = smoothstep(rel_z);
+
+        let eval_x = |xp: XPre| -> f32 {
+            let i00 = (xp.xy00 as usize + fz) & 0xFF;
+            let i10 = (xp.xy10 as usize + fz) & 0xFF;
+            let i01 = (xp.xy01 as usize + fz) & 0xFF;
+            let i11 = (xp.xy11 as usize + fz) & 0xFF;
+            let h0 = (base.perms[i00] & 15) as usize;
+            let h1 = (base.perms[i10] & 15) as usize;
+            let h2 = (base.perms[i01] & 15) as usize;
+            let h3 = (base.perms[i11] & 15) as usize;
+            let h4 = (base.perms[i00 + 1] & 15) as usize;
+            let h5 = (base.perms[i10 + 1] & 15) as usize;
+            let h6 = (base.perms[i01 + 1] & 15) as usize;
+            let h7 = (base.perms[i11 + 1] & 15) as usize;
+            let g0 = GRAD_XZ[h0];
+            let g1 = GRAD_XZ[h1];
+            let g2 = GRAD_XZ[h2];
+            let g3 = GRAD_XZ[h3];
+            let g4 = GRAD_XZ[h4];
+            let g5 = GRAD_XZ[h5];
+            let g6 = GRAD_XZ[h6];
+            let g7 = GRAD_XZ[h7];
+            lerp3(
+                xp.alpha_x,
+                alpha_y,
+                alpha_z,
+                (g0.0 * xp.rel_x + g0.1 * rel_z) + gy_rel0[h0],
+                (g1.0 * xp.rx1 + g1.1 * rel_z) + gy_rel0[h1],
+                (g2.0 * xp.rel_x + g2.1 * rel_z) + gy_rel1[h2],
+                (g3.0 * xp.rx1 + g3.1 * rel_z) + gy_rel1[h3],
+                (g4.0 * xp.rel_x + g4.1 * rz1) + gy_rel0[h4],
+                (g5.0 * xp.rx1 + g5.1 * rz1) + gy_rel0[h5],
+                (g6.0 * xp.rel_x + g6.1 * rz1) + gy_rel1[h6],
+                (g7.0 * xp.rx1 + g7.1 * rz1) + gy_rel1[h7],
+            )
+        };
+
+        if sy == 1 {
+            for (o, &xp) in out[index..index + sx].iter_mut().zip(x_pre.iter()) {
+                *o = *o + amplitude * eval_x(xp);
+            }
+            index += sx;
+        } else {
+            for &xp in x_pre.iter() {
+                let delta = amplitude * eval_x(xp);
+                for o in &mut out[index..index + sy] {
+                    *o = *o + delta;
+                }
+                index += sy;
+            }
+        }
+    }
+}
+
 /// Shared body of `addToVolumeVanilla` with SoA Y-terms, column `dot_xz` LUTs, and zero-spill AVX2/SSE2.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1246,7 +1407,6 @@ fn add_volume_body(
     vol: &Vol,
     xz_scale: f64,
     amplitude: f32,
-    y_const: bool,
     y_floor: &[i32],
     y_alpha: &[f32],
     y_rel: &[f32],
@@ -1271,39 +1431,6 @@ fn add_volume_body(
     }
 
     let mut index = 0usize;
-    if y_const {
-        let (floor_y, alpha_y, rel_y) = (y_floor[0], y_alpha[0], y_rel[0]);
-        let one = rel_y - 1.0;
-        for iz in 0..vol.sz {
-            let z = wrap(vol.block_z(iz) as f64 * xz_scale) + base.offset_z;
-            let floor_z = floor(z);
-            let rel_z = (z - floor_z as f64) as f32;
-            let alpha_z = smoothstep(rel_z);
-            for &(x0, x1, rel_x, alpha_x) in x_terms.iter() {
-                let (d, gy) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
-                let value = lerp3(
-                    alpha_x,
-                    alpha_y,
-                    alpha_z,
-                    d[0] + gy[0] * rel_y,
-                    d[1] + gy[1] * rel_y,
-                    d[2] + gy[2] * one,
-                    d[3] + gy[3] * one,
-                    d[4] + gy[4] * rel_y,
-                    d[5] + gy[5] * rel_y,
-                    d[6] + gy[6] * one,
-                    d[7] + gy[7] * one,
-                );
-                let delta = amplitude * value;
-                for o in &mut out[index..index + sy] {
-                    *o = *o + delta;
-                }
-                index += sy;
-            }
-        }
-        return;
-    }
-
     #[cfg(target_arch = "x86_64")]
     let avx2 = has_avx2();
     #[cfg(not(target_arch = "x86_64"))]
@@ -1705,7 +1832,7 @@ fn run_with_y_terms(
     let y_const = vol.sy == 1 || y_scale == 0.0;
     if y_const {
         let (f, a, r) = make_y(0);
-        add_volume_body(base, out, vol, xz_scale, amplitude, true, &[f], &[a], &[r]);
+        add_volume_body_y_const(base, out, vol, xz_scale, amplitude, f, a, r);
     } else if sy <= 512 {
         let mut f_stack = [const { MaybeUninit::<i32>::uninit() }; 512];
         let mut a_stack = [const { MaybeUninit::<f32>::uninit() }; 512];
@@ -1723,7 +1850,7 @@ fn run_with_y_terms(
                 std::slice::from_raw_parts(r_stack.as_ptr() as *const f32, sy),
             )
         };
-        add_volume_body(base, out, vol, xz_scale, amplitude, false, f_slice, a_slice, r_slice);
+        add_volume_body(base, out, vol, xz_scale, amplitude, f_slice, a_slice, r_slice);
     } else {
         let mut f_vec = Vec::with_capacity(sy);
         let mut a_vec = Vec::with_capacity(sy);
@@ -1734,7 +1861,7 @@ fn run_with_y_terms(
             a_vec.push(a);
             r_vec.push(r);
         }
-        add_volume_body(base, out, vol, xz_scale, amplitude, false, &f_vec, &a_vec, &r_vec);
+        add_volume_body(base, out, vol, xz_scale, amplitude, &f_vec, &a_vec, &r_vec);
     }
 }
 

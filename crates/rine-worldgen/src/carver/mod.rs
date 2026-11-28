@@ -78,7 +78,7 @@ fn same_carver(a: &Carver, b: &Carver) -> bool {
 /// `Heightmap.Types.WORLD_SURFACE_WG` update for one block change (`Heightmap.update` with the NOT_AIR
 /// predicate). `heights` holds the first available y (highest block + 1) per column, `x * 16 + z`.
 #[inline]
-fn update_world_surface(blocks: &[u16], heights: &mut [i32; 256], min_y: i32, x: i32, y: i32, z: i32, state: Blk) {
+fn update_world_surface(blocks: &[u16], heights: &mut [i32; 256], min_y: i32, h: usize, x: i32, y: i32, z: i32, state: Blk) {
     let col = (x * 16 + z) as usize;
     let first = heights[col];
     if y <= first - 2 {
@@ -89,9 +89,10 @@ fn update_world_surface(blocks: &[u16], heights: &mut [i32; 256], min_y: i32, x:
             heights[col] = y + 1;
         }
     } else if first - 1 == y {
+        let col_base = (z * 16 + x) as usize * h;
         let mut yy = y - 1;
         while yy >= min_y {
-            if blocks[(((yy - min_y) * 16 + z) * 16 + x) as usize] != AIR.0 {
+            if blocks[col_base + (yy - min_y) as usize] != AIR.0 {
                 heights[col] = yy + 1;
                 return;
             }
@@ -103,9 +104,10 @@ fn update_world_surface(blocks: &[u16], heights: &mut [i32; 256], min_y: i32, x:
 
 /// `ProtoChunk.setBlockState` for the carver step: writes the block, then updates the heightmap.
 #[inline]
-fn set_block(blocks: &mut [u16], heights: &mut [i32; 256], min_y: i32, x: i32, y: i32, z: i32, state: Blk) {
-    blocks[(((y - min_y) * 16 + z) * 16 + x) as usize] = state.0;
-    update_world_surface(blocks, heights, min_y, x, y, z, state);
+fn set_block(blocks: &mut [u16], heights: &mut [i32; 256], min_y: i32, h: usize, x: i32, y: i32, z: i32, state: Blk) {
+    let col_base = (z * 16 + x) as usize * h;
+    blocks[col_base + (y - min_y) as usize] = state.0;
+    update_world_surface(blocks, heights, min_y, h, x, y, z, state);
 }
 
 /// `NoiseBasedChunkGenerator.generateCarvers` + `applyCarvingMask` for chunk `(cx, cz)`. `blocks` and
@@ -221,29 +223,31 @@ fn apply_mask<'a>(
     mask: &CarvingMask,
 ) {
     let min_y = o.min_y();
+    let h = o.height() as usize;
     let flags = o.carver_flags();
 
     mask.visit(|x, z, bottom_y, top_y| {
         let mut has_grass = false;
         let world_x = cx * 16 + x;
         let world_z = cz * 16 + z;
+        let col_base = (z * 16 + x) as usize * h;
         let mut world_y = top_y;
         while world_y >= bottom_y {
-            let state = blocks[(((world_y - min_y) * 16 + z) * 16 + x) as usize];
+            let state = blocks[col_base + (world_y - min_y) as usize];
             let f = flags[state as usize];
             if (f & FLAG_BEDROCK) == 0 {
                 if (f & FLAG_GRASS_OR_MYCELIUM) != 0 {
                     has_grass = true;
                 }
                 if let Some(new_state) = aquifer.compute_substance(o, samplers, world_x, world_y, world_z, 0.0) {
-                    set_block(blocks, heights, min_y, x, world_y, z, new_state);
+                    set_block(blocks, heights, min_y, h, x, world_y, z, new_state);
                     if has_grass {
                         let below = world_y - 1;
-                        let under = blocks[(((below - min_y) * 16 + z) * 16 + x) as usize];
+                        let under = blocks[col_base + (below - min_y) as usize];
                         if (flags[under as usize] & FLAG_DIRT) != 0 {
                             let under_fluid = (flags[new_state.0 as usize] & FLAG_FLUID) != 0;
                             if let Some(top) = top_material(o, samplers, biomes, cx, cz, blocks, heights, prelim, world_x, below, world_z, under_fluid) {
-                                set_block(blocks, heights, min_y, x, below, z, top);
+                                set_block(blocks, heights, min_y, h, x, below, z, top);
                             }
                         }
                     }

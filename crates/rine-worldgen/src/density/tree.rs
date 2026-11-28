@@ -1546,26 +1546,35 @@ impl Tree {
                         let use_f_mask = self.supports_masked[*first as usize] && f_cnt * 4 < f_band * 3;
                         let use_s_mask = self.supports_masked[*second as usize] && s_cnt * 4 < s_band * 3;
                         let total = vol.size();
-                        let mut mask_stack = [0u8; 2048];
+                        let mut mask_stack = [const { std::mem::MaybeUninit::<u8>::uninit() }; 2048];
                         let mut mask_heap = Vec::new();
                         let lmask: &[u8] = if use_f_mask || use_s_mask {
-                            let buf: &mut [u8] = if total <= 2048 {
-                                &mut mask_stack[..total]
+                            if total <= 2048 {
+                                for (dst, &a) in mask_stack[..total].iter_mut().zip(out.iter()) {
+                                    let mut m = 0u8;
+                                    if a != 1.0 {
+                                        m |= 1;
+                                    }
+                                    if a != 0.0 {
+                                        m |= 2;
+                                    }
+                                    dst.write(m);
+                                }
+                                unsafe { std::slice::from_raw_parts(mask_stack.as_ptr() as *const u8, total) }
                             } else {
-                                mask_heap.resize(total, 0);
-                                &mut mask_heap
-                            };
-                            for (dst, &a) in buf.iter_mut().zip(out.iter()) {
-                                let mut m = 0u8;
-                                if a != 1.0 {
-                                    m |= 1;
+                                mask_heap.reserve_exact(total);
+                                for &a in out.iter() {
+                                    let mut m = 0u8;
+                                    if a != 1.0 {
+                                        m |= 1;
+                                    }
+                                    if a != 0.0 {
+                                        m |= 2;
+                                    }
+                                    mask_heap.push(m);
                                 }
-                                if a != 0.0 {
-                                    m |= 2;
-                                }
-                                *dst = m;
+                                &mask_heap
                             }
-                            buf
                         } else {
                             &[]
                         };

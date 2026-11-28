@@ -152,14 +152,12 @@ pub struct Decorator {
     palette: Vec<String>,
     tags: Tags,
     placed: Vec<PlacedFeature>,
-    /// Per step, placed-feature ids in `FeatureSorter` order.
-    steps: Vec<Vec<usize>>,
+    /// Per step: prefiltered `(feature_seed_index, placed_id, step_biome_mask)` skipping `Unported`.
+    step_entries: Vec<Vec<(i32, usize, [u128; 2])>>,
     /// `placed_in_biome[biome][placed]`: `Biome.hasFeature` (any step).
     placed_in_biome: Vec<Vec<bool>>,
     placed_biome_mask: Vec<[u128; 2]>,
     all_biomes_in_mask: bool,
-    /// `step_biome_mask[step][placed]`: 256-bit mask of biomes that have `placed` at `step`.
-    step_biome_mask: Vec<Vec<[u128; 2]>>,
     min_y: i32,
     height: i32,
     /// Block states, tags and special ids of the tree port; `Some` when a tree was compiled.
@@ -605,6 +603,7 @@ impl<'a> Compiler<'a> {
             targets,
             size: cfg["size"].as_i64().ok_or("size")? as i32,
             discard_chance_on_air_exposure: cfg["discard_chance_on_air_exposure"].as_f64().unwrap_or(0.0) as f32,
+            fast_replace: None,
         })
     }
 }
@@ -1035,16 +1034,12 @@ impl Decorator {
         let decoration_seed = rng.set_decoration_seed(seed, origin_x, origin_z);
         let origin_y = self.min_y;
 
-        for (step, list) in self.steps.iter().enumerate() {
-            for (index, &p) in list.iter().enumerate() {
-                if matches!(self.placed[p].feature, Configured::Unported) {
-                    continue;
-                }
-                let mask = self.step_biome_mask[step][p];
+        for (step, list) in self.step_entries.iter().enumerate() {
+            for &(index, p, mask) in list {
                 if ((presence[0] & mask[0]) | (presence[1] & mask[1])) == 0 {
                     continue;
                 }
-                rng.set_feature_seed(decoration_seed, index as i32, step as i32);
+                rng.set_feature_seed(decoration_seed, index, step as i32);
                 self.run_placed(p, &mut region, &mut rng, (origin_x, origin_y, origin_z), Some(p));
             }
         }
@@ -1268,6 +1263,28 @@ fn finish(
     }
     let mut tags = Tags::new(&c.pal, block_tags);
     tags.set_vegetation(veg);
+    let pal_len = c.pal.states().len();
+    for pf in &mut c.placed {
+        if let Configured::Ore(ore) = &mut pf.feature {
+            ore.compile_fast_table(&tags, pal_len);
+        }
+    }
+    let step_entries: Vec<Vec<(i32, usize, [u128; 2])>> = steps
+        .iter()
+        .enumerate()
+        .map(|(step, list)| {
+            list.iter()
+                .enumerate()
+                .filter_map(|(index, &p)| {
+                    if matches!(c.placed[p].feature, Configured::Unported) {
+                        None
+                    } else {
+                        Some((index as i32, p, step_biome_mask[step][p]))
+                    }
+                })
+                .collect()
+        })
+        .collect();
     // The tree tables cover the final palette: built after everything above that interns states.
     let tree_env = match c.tree_states.take() {
         Some(mut states) => {
@@ -1295,11 +1312,10 @@ fn finish(
         palette: c.pal.states().to_vec(),
         tags,
         placed: c.placed,
-        steps,
+        step_entries,
         placed_in_biome,
         placed_biome_mask,
         all_biomes_in_mask,
-        step_biome_mask,
         min_y,
         height,
         tree_env,

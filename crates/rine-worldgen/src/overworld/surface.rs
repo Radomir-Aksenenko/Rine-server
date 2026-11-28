@@ -46,6 +46,7 @@ struct Eval<'a, 'b> {
     cz: i32,
     min_y: i32,
     max_y: i32,
+    h: usize,
     blocks: &'b mut [u16],
     heights: &'b mut [i32; 256],
     narrow: Vol,
@@ -84,7 +85,8 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
         let lx = bx - self.cx * 16;
         let lz = bz - self.cz * 16;
-        Blk(self.blocks[(((by - self.min_y) * 16 + lz) * 16 + lx) as usize])
+        let col = (lz * 16 + lx) as usize;
+        Blk(self.blocks[col * self.h + (by - self.min_y) as usize])
     }
 
     /// `BlockColumn.setBlock` on the proto chunk: bounds-checked, updates WORLD_SURFACE_WG.
@@ -95,7 +97,8 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
         let lx = bx - self.cx * 16;
         let lz = bz - self.cz * 16;
-        self.blocks[(((by - self.min_y) * 16 + lz) * 16 + lx) as usize] = b.0;
+        let col = (lz * 16 + lx) as usize;
+        self.blocks[col * self.h + (by - self.min_y) as usize] = b.0;
         if b != AIR {
             let col = (lx * 16 + lz) as usize;
             if by >= self.heights[col] {
@@ -735,6 +738,7 @@ pub(crate) fn build<'a>(
     let mut surf_noise = [0.0f32; 256];
     o.tree().noises[o.noises.surface].add_to_volume(&mut surf_noise, &prelim_vol, 1.0, 1.0, 1.0);
 
+    let h = o.height() as usize;
     let mut e = Eval {
         o,
         s,
@@ -743,6 +747,7 @@ pub(crate) fn build<'a>(
         cz,
         min_y,
         max_y,
+        h,
         blocks,
         heights,
         narrow,
@@ -809,11 +814,11 @@ pub(crate) fn build<'a>(
             let mut stone_above = 0;
             let mut water_height = i32::MIN;
             let mut next_ceiling = i32::MAX;
-            let xz_off = (lz * 16 + lx) as usize;
+            let col_base = (lz * 16 + lx) as usize * h;
             let mut y = height;
             while y >= min_y {
                 let old = if y <= max_y {
-                    Blk(e.blocks[(y - min_y) as usize * 256 + xz_off])
+                    Blk(e.blocks[col_base + (y - min_y) as usize])
                 } else {
                     AIR
                 };
@@ -863,7 +868,7 @@ pub(crate) fn build<'a>(
                             }
                             if let Some(blk) = uncond {
                                 if y <= max_y {
-                                    e.blocks[(y - min_y) as usize * 256 + xz_off] = blk.0;
+                                    e.blocks[col_base + (y - min_y) as usize] = blk.0;
                                 }
                                 y -= 1;
                                 continue;
@@ -878,7 +883,7 @@ pub(crate) fn build<'a>(
                             let mut la = y - 1;
                             while la >= min_y - 1 {
                                 let ns = if la >= min_y {
-                                    Blk(e.blocks[(la - min_y) as usize * 256 + xz_off])
+                                    Blk(e.blocks[col_base + (la - min_y) as usize])
                                 } else {
                                     AIR
                                 };
@@ -956,19 +961,19 @@ pub(crate) fn build<'a>(
                                 break;
                             }
                             if let Some((band_lo, blk)) = uncond_band {
-                                let mut idx = (uy - min_y) as usize * 256 + xz_off;
-                                let count = (uy - band_lo + 1) as usize;
-                                for _ in 0..count {
-                                    let old = Blk(e.blocks[idx]);
-                                    if old != AIR && !o.interner().is_fluid(old) {
-                                        e.blocks[idx] = blk.0;
+                                let lo_idx = col_base + (band_lo - min_y) as usize;
+                                let hi_idx = col_base + (uy - min_y) as usize;
+                                let interner = o.interner();
+                                for slot in e.blocks[lo_idx..=hi_idx].iter_mut() {
+                                    let old = Blk(*slot);
+                                    if old != AIR && !interner.is_fluid(old) {
+                                        *slot = blk.0;
                                     }
-                                    idx = idx.wrapping_sub(256);
                                 }
                                 uy = band_lo - 1;
                                 continue;
                             }
-                            let old = Blk(e.blocks[(uy - min_y) as usize * 256 + xz_off]);
+                            let old = Blk(e.blocks[col_base + (uy - min_y) as usize]);
                             if old != AIR && !o.interner().is_fluid(old) {
                                 e.update_y(0, 0, i32::MIN, uy);
                                 if let Some(st) = e.eval_rule(root, bx, uy, bz) {
@@ -1019,6 +1024,7 @@ pub(crate) fn top_material<'a>(
 ) -> Option<Blk> {
     let min_y = o.min_y();
     let max_y = min_y + o.height() - 1;
+    let h = o.height() as usize;
     let mut e = Eval {
         o,
         s,
@@ -1027,6 +1033,7 @@ pub(crate) fn top_material<'a>(
         cz,
         min_y,
         max_y,
+        h,
         blocks,
         heights,
         narrow: Vol::new(1, 1, 1, bx, by, bz),
