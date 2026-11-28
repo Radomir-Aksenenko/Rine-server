@@ -8,7 +8,7 @@
 //! for a new player, `world::difficulty_frame` / `default_spawn_frame` /
 //! `ticking_state_frame` for join, `world::is_forced` for chunk unloading.
 
-use crate::game::cmd::{lit, Commands, Ctx};
+use crate::game::cmd::{lit, rules, Commands, Ctx};
 use crate::game::{entity, Game};
 use crate::out;
 use bytes::{Bytes, BytesMut};
@@ -265,19 +265,27 @@ pub fn difficulty(g: &Game) -> u8 {
 /// `ClientboundChangeDifficultyPacket` for the current difficulty.
 pub fn difficulty_frame(g: &Game) -> Bytes {
     let d = difficulty(g) as i32;
-    out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_CHANGE_DIFFICULTY, |b| {
+    out::frame_packet(rine_protocol::ids::play::C_CHANGE_DIFFICULTY, |b| {
         use rine_protocol::Writer;
         b.w_varint(d);
         b.w_bool(false);
-    }))
+    })
 }
 
 /// `ClientboundSetDefaultSpawnPositionPacket` for the world spawn.
 pub fn default_spawn_frame(g: &Game) -> Bytes {
-    out::frame(default_spawn_packet(g))
+    let p = BlockPos::new(g.spawn[0] as i32, g.spawn[1] as i32, g.spawn[2] as i32);
+    let [yaw, pitch] = g.cs.world.spawn_rot;
+    out::frame_packet(rine_protocol::ids::play::C_SET_DEFAULT_SPAWN_POSITION, |b| {
+        use rine_protocol::Writer;
+        b.w_str(OVERWORLD);
+        b.w_pos(p);
+        b.w_f32(yaw);
+        b.w_f32(pitch);
+    })
 }
 
-fn default_spawn_packet(g: &Game) -> BytesMut {
+fn default_spawn_packet(g: &Game) -> bytes::BytesMut {
     let p = BlockPos::new(g.spawn[0] as i32, g.spawn[1] as i32, g.spawn[2] as i32);
     let [yaw, pitch] = g.cs.world.spawn_rot;
     rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_DEFAULT_SPAWN_POSITION, |b| {
@@ -293,11 +301,11 @@ fn default_spawn_packet(g: &Game) -> BytesMut {
 pub fn ticking_state_frame(g: &Game) -> Bytes {
     let t = &g.cs.world.tick;
     let (rate, frozen) = (t.rate, t.frozen);
-    out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_TICKING_STATE, |b| {
+    out::frame_packet(rine_protocol::ids::play::C_TICKING_STATE, |b| {
         use rine_protocol::Writer;
         b.w_f32(rate);
         b.w_bool(frozen);
-    }))
+    })
 }
 
 /// Whether a chunk is forced (never unloaded). Pass it to
@@ -347,7 +355,7 @@ fn init_border_packet(g: &Game) -> BytesMut {
 }
 
 fn advance_clock(g: &mut Game) {
-    if !g.rules.bool("advance_time") || g.cs.world.clock.paused {
+    if !g.rules.bool_at(rules::IDX_ADVANCE_TIME) || g.cs.world.clock.paused {
         return;
     }
     let c = &mut g.cs.world.clock;
@@ -358,58 +366,46 @@ fn advance_clock(g: &mut Game) {
 }
 
 pub fn broadcast_clock(g: &mut Game) {
-    let ids = g.clock_ids.clone();
-    let f = out::frame(out::set_time(g.tick as i64, g.day_time, &ids, g.cs.world.clock.rate));
+    let f = out::frame(out::set_time(g.tick as i64, g.day_time, &g.clock_ids, g.cs.world.clock.rate));
     g.broadcast.push(f);
 }
 
 /// `ServerLevel.advanceWeatherCycle`, client updates as vanilla sends them.
 fn advance_weather(g: &mut Game) {
-    let was_raining = g.cs.world.weather.raining;
+    let advance = g.rules.bool_at(rules::IDX_ADVANCE_WEATHER);
     let salt = g.tick;
-    if g.rules.bool("advance_weather") {
-        let mut w = std::mem::take(&mut g.cs.world.weather);
-        let mut clear = w.clear;
-        let mut thunder_t = w.thunder;
-        let mut rain_t = w.rain;
-        let mut thundering = w.thundering;
-        let mut raining = w.raining;
-        if clear > 0 {
-            clear -= 1;
-            thunder_t = if thundering { 0 } else { 1 };
-            rain_t = if raining { 0 } else { 1 };
-            thundering = false;
-            raining = false;
+    let w = &mut g.cs.world.weather;
+    let was_raining = w.raining;
+    if advance {
+        if w.clear > 0 {
+            w.clear -= 1;
+            w.thunder = if w.thundering { 0 } else { 1 };
+            w.rain = if w.raining { 0 } else { 1 };
+            w.thundering = false;
+            w.raining = false;
         } else {
-            if thunder_t > 0 {
-                thunder_t -= 1;
-                if thunder_t == 0 {
-                    thundering = !thundering;
+            if w.thunder > 0 {
+                w.thunder -= 1;
+                if w.thunder == 0 {
+                    w.thundering = !w.thundering;
                 }
-            } else if thundering {
-                thunder_t = uniform(salt, 1, 3600, 15600);
+            } else if w.thundering {
+                w.thunder = uniform(salt, 1, 3600, 15600);
             } else {
-                thunder_t = uniform(salt, 2, 12000, 180000);
+                w.thunder = uniform(salt, 2, 12000, 180000);
             }
-            if rain_t > 0 {
-                rain_t -= 1;
-                if rain_t == 0 {
-                    raining = !raining;
+            if w.rain > 0 {
+                w.rain -= 1;
+                if w.rain == 0 {
+                    w.raining = !w.raining;
                 }
-            } else if raining {
-                rain_t = uniform(salt, 3, 12000, 24000);
+            } else if w.raining {
+                w.rain = uniform(salt, 3, 12000, 24000);
             } else {
-                rain_t = uniform(salt, 4, 12000, 180000);
+                w.rain = uniform(salt, 4, 12000, 180000);
             }
         }
-        w.clear = clear;
-        w.thunder = thunder_t;
-        w.rain = rain_t;
-        w.thundering = thundering;
-        w.raining = raining;
-        g.cs.world.weather = w;
     }
-    let w = &mut g.cs.world.weather;
     let old_thunder = w.thunder_level;
     w.thunder_level = (w.thunder_level + if w.thundering { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
     let old_rain = w.rain_level;

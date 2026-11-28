@@ -39,6 +39,18 @@ pub fn classify(n: &str) -> Option<Beh> {
     })
 }
 
+const S_WALL: u16 = 1 << 0;
+const S_FENCE: u16 = 1 << 1;
+const S_WOODEN_FENCE: u16 = 1 << 2;
+const S_FENCE_GATE: u16 = 1 << 3;
+const S_BARS: u16 = 1 << 4;
+const S_STAIRS: u16 = 1 << 5;
+const S_DOOR_LOWER: u16 = 1 << 6;
+const S_EXCEPTION: u16 = 1 << 7;
+const S_POST_OVERRIDE: u16 = 1 << 8;
+const S_SUPPORTS_CHORUS: u16 = 1 << 9;
+const S_WALL_UP: u16 = 1 << 10;
+
 struct T {
     walls: Vec<bool>,
     fences: Vec<bool>,
@@ -56,6 +68,10 @@ struct T {
     /// Per collision shape: bit 0 = wall post covered, bit `1 + i` = arm `i`
     /// (north, east, south, west) covered by the block above.
     cover: Vec<u8>,
+    /// 1-hop state -> cover mask LUT.
+    cover_state: Vec<u8>,
+    /// 1-hop per-state classification/property flags (S_*).
+    flags_state: Vec<u16>,
     chorus_flower: u16,
     v_straight: u8,
     v_inner_left: u8,
@@ -91,25 +107,79 @@ fn build() -> T {
             exception[i] = true;
         }
     }
+    let walls = block_tag("walls");
+    let fences = block_tag("fences");
+    let wooden_fences = block_tag("wooden_fences");
+    let fence_gates = block_tag("fence_gates");
+    let stairs = block_tag("stairs");
+    let doors = block_tag("doors");
+    let post_override = block_tag("wall_post_override");
+    let supports_chorus = block_tag("supports_chorus_plant");
+    let cover: Vec<u8> = d.blocks.shapes.iter().map(|boxes| cover_mask(boxes)).collect();
+    let v_lower = vid("lower");
+    let mut cover_state = vec![0u8; d.blocks.states.len()];
+    let mut flags_state = vec![0u16; d.blocks.states.len()];
+    for (idx, s) in d.blocks.states.iter().enumerate() {
+        let st = idx as u16;
+        let blk = s.block as usize;
+        cover_state[idx] = cover[s.shape as usize];
+        let mut f = 0u16;
+        if walls[blk] {
+            f |= S_WALL;
+            if getb(st, Pr::Up) {
+                f |= S_WALL_UP;
+            }
+        }
+        if fences[blk] {
+            f |= S_FENCE;
+        }
+        if wooden_fences[blk] {
+            f |= S_WOODEN_FENCE;
+        }
+        if fence_gates[blk] {
+            f |= S_FENCE_GATE;
+        }
+        if bars[blk] {
+            f |= S_BARS;
+        }
+        if stairs[blk] {
+            f |= S_STAIRS;
+        }
+        if doors[blk] && getv(st, Pr::Half) == v_lower {
+            f |= S_DOOR_LOWER;
+        }
+        if exception[blk] {
+            f |= S_EXCEPTION;
+        }
+        if post_override[blk] {
+            f |= S_POST_OVERRIDE;
+        }
+        if supports_chorus[blk] {
+            f |= S_SUPPORTS_CHORUS;
+        }
+        flags_state[idx] = f;
+    }
     T {
-        walls: block_tag("walls"),
-        fences: block_tag("fences"),
-        wooden_fences: block_tag("wooden_fences"),
-        fence_gates: block_tag("fence_gates"),
+        walls,
+        fences,
+        wooden_fences,
+        fence_gates,
         bars,
-        stairs: block_tag("stairs"),
-        doors: block_tag("doors"),
+        stairs,
+        doors,
         exception,
-        post_override: block_tag("wall_post_override"),
-        supports_chorus: block_tag("supports_chorus_plant"),
-        cover: d.blocks.shapes.iter().map(|boxes| cover_mask(boxes)).collect(),
+        post_override,
+        supports_chorus,
+        cover,
+        cover_state,
+        flags_state,
         chorus_flower: block_id("chorus_flower"),
         v_straight: vid("straight"),
         v_inner_left: vid("inner_left"),
         v_inner_right: vid("inner_right"),
         v_outer_left: vid("outer_left"),
         v_outer_right: vid("outer_right"),
-        v_lower: vid("lower"),
+        v_lower,
         v_left: vid("left"),
         v_right: vid("right"),
         v_none: vid("none"),
@@ -168,7 +238,12 @@ fn arm_bit(i: usize) -> u8 {
 /// Cover mask of the block at a state's collision shape.
 #[inline]
 fn cover_of(t: &T, st: u16) -> u8 {
-    t.cover[rine_data::get().blocks.states[st as usize].shape as usize]
+    t.cover_state.get(st as usize).copied().unwrap_or(0)
+}
+
+#[inline]
+fn sf(t: &T, st: u16) -> u16 {
+    t.flags_state.get(st as usize).copied().unwrap_or(0)
 }
 
 // ------------------------------------------------------------ helpers
@@ -192,25 +267,25 @@ fn gate_faces(st: u16, dir: u8) -> bool {
 /// `back` (the direction from the neighbour back to the block).
 #[inline]
 fn fence_conn(t: &T, n: u16, back: u8, self_wooden: bool) -> bool {
-    let b = block_of(n) as usize;
-    let same = t.fences[b] && t.wooden_fences[b] == self_wooden;
-    let gate = t.fence_gates[b] && gate_faces(n, back);
-    (!t.exception[b] && data::sturdy(n, back)) || same || gate
+    let f = sf(t, n);
+    let same = (f & S_FENCE != 0) && ((f & S_WOODEN_FENCE != 0) == self_wooden);
+    let gate = (f & S_FENCE_GATE != 0) && gate_faces(n, back);
+    ((f & S_EXCEPTION == 0) && data::sturdy(n, back)) || same || gate
 }
 
 /// `IronBarsBlock.attachsTo`.
 #[inline]
 fn bars_conn(t: &T, n: u16, back: u8) -> bool {
-    let b = block_of(n) as usize;
-    (!t.exception[b] && data::sturdy(n, back)) || t.bars[b] || t.walls[b]
+    let f = sf(t, n);
+    ((f & S_EXCEPTION == 0) && data::sturdy(n, back)) || (f & (S_BARS | S_WALL) != 0)
 }
 
 /// `WallBlock.connectsTo`.
 #[inline]
 fn wall_conn(t: &T, n: u16, back: u8) -> bool {
-    let b = block_of(n) as usize;
-    let gate = t.fence_gates[b] && gate_faces(n, back);
-    t.walls[b] || (!t.exception[b] && data::sturdy(n, back)) || t.bars[b] || gate
+    let f = sf(t, n);
+    let gate = (f & S_FENCE_GATE != 0) && gate_faces(n, back);
+    (f & (S_WALL | S_BARS) != 0) || ((f & S_EXCEPTION == 0) && data::sturdy(n, back)) || gate
 }
 
 /// Side properties in `HORIZONTAL` order (north, east, south, west).
@@ -245,7 +320,7 @@ fn below(p: BlockPos) -> BlockPos {
 /// `StairBlock.canTakeShape`.
 fn can_take_shape<L: Lvl>(t: &T, l: &L, st: u16, pos: BlockPos, dir: u8) -> bool {
     let n = l.get(pos.relative(dir));
-    !t.stairs[block_of(n) as usize] || data::get(n, data::P::Facing) != data::get(st, data::P::Facing) || getv(n, Pr::Half) != getv(st, Pr::Half)
+    sf(t, n) & S_STAIRS == 0 || data::get(n, data::P::Facing) != data::get(st, data::P::Facing) || getv(n, Pr::Half) != getv(st, Pr::Half)
 }
 
 /// `StairBlock.getStairsShape`: the shape value id.
@@ -253,7 +328,7 @@ fn stairs_shape<L: Lvl>(t: &T, l: &L, st: u16, pos: BlockPos) -> u8 {
     let facing = data::get(st, data::P::Facing);
     let half = getv(st, Pr::Half);
     let behind = l.get(pos.relative(facing));
-    if t.stairs[block_of(behind) as usize] && half == getv(behind, Pr::Half) {
+    if sf(t, behind) & S_STAIRS != 0 && half == getv(behind, Pr::Half) {
         let bf = data::get(behind, data::P::Facing);
         if axis(bf) != axis(facing) && can_take_shape(t, l, st, pos, opposite(bf)) {
             return if bf == counter_clockwise(facing) { t.v_outer_left } else { t.v_outer_right };
@@ -301,14 +376,15 @@ fn wall_with(t: &T, st: u16, conn: [bool; 4], top: u16) -> u16 {
         tall[i] = tl;
     }
     // `shouldRaisePost`
-    let up = if t.walls[block_of(top) as usize] && getb(top, Pr::Up) {
+    let top_f = sf(t, top);
+    let up = if top_f & S_WALL_UP != 0 {
         true
     } else if (none[0] && none[1] && none[2] && none[3]) || (none[0] != none[2]) || (none[3] != none[1]) {
         // corner, end or lone wall
         true
     } else {
         let high = (tall[0] && tall[2]) || (tall[1] && tall[3]);
-        !high && (t.post_override[block_of(top) as usize] || cover & 1 != 0)
+        !high && ((top_f & S_POST_OVERRIDE != 0) || cover & 1 != 0)
     };
     setb(s, Pr::Up, up)
 }
@@ -333,8 +409,8 @@ fn door_hinge<L: Lvl>(t: &T, l: &L, pos: BlockPos, place_dir: u8, ctx: &PlaceCtx
     let right_above = l.get(up.relative(right_dir));
     let full = |s: u16| data::full_block(s) as i32;
     let balance = -full(left) - full(left_above) + full(right) + full(right_above);
-    let door_left = t.doors[block_of(left) as usize] && getv(left, Pr::Half) == t.v_lower;
-    let door_right = t.doors[block_of(right) as usize] && getv(right, Pr::Half) == t.v_lower;
+    let door_left = sf(t, left) & S_DOOR_LOWER != 0;
+    let door_right = sf(t, right) & S_DOOR_LOWER != 0;
     let right_hinge = if (!door_left || door_right) && balance <= 0 {
         if (!door_right || door_left) && balance >= 0 {
             let (sx, _, sz) = step(place_dir);
@@ -360,7 +436,7 @@ fn door_hinge<L: Lvl>(t: &T, l: &L, pos: BlockPos, place_dir: u8, ctx: &PlaceCtx
 /// `FenceGateBlock.getStateForPlacement` `inWall`: a wall on either side,
 /// perpendicular to the facing.
 fn gate_in_wall<L: Lvl>(t: &T, l: &L, pos: BlockPos, facing: u8) -> bool {
-    let wall = |d: u8| t.walls[block_of(l.get(pos.relative(d))) as usize];
+    let wall = |d: u8| sf(t, l.get(pos.relative(d))) & S_WALL != 0;
     if axis(facing) == axis(SOUTH) {
         wall(4) || wall(5)
     } else {
@@ -381,12 +457,12 @@ fn chorus_survives<L: Lvl>(t: &T, l: &L, pos: BlockPos, blk: u16) -> bool {
                 return false;
             }
             let bb = l.get(below(np));
-            if block_of(bb) == blk || t.supports_chorus[block_of(bb) as usize] {
+            if block_of(bb) == blk || sf(t, bb) & S_SUPPORTS_CHORUS != 0 {
                 return true;
             }
         }
     }
-    block_of(b) == blk || t.supports_chorus[block_of(b) as usize]
+    block_of(b) == blk || sf(t, b) & S_SUPPORTS_CHORUS != 0
 }
 
 // ------------------------------------------------------------ dispatch
@@ -401,7 +477,7 @@ pub fn placement<L: Lvl>(l: &L, st: u16, pos: BlockPos, ctx: &PlaceCtx) -> Optio
             setb(s, Pr::Waterlogged, is_source_water(l, pos))
         }
         Beh::Fence => {
-            let w = t.wooden_fences[block_of(st) as usize];
+            let w = sf(t, st) & S_WOODEN_FENCE != 0;
             let s = sides_placed(l, pos, st, |_, n, back| fence_conn(t, n, back, w));
             setb(s, Pr::Waterlogged, is_source_water(l, pos))
         }
@@ -791,5 +867,29 @@ mod tests {
         let mut rs = Rs::default();
         let s2 = update_shape(&mut rs, &mut w, s, p, WEST, p.relative(WEST), ps("red_mushroom_block"));
         assert!(!getb(s2, Pr::West));
+    }
+
+    #[test]
+    fn shape_state_luts_match_rules() {
+        rine_data::init();
+        let d = rine_data::get();
+        let t = t();
+        for (idx, s) in d.blocks.states.iter().enumerate() {
+            let st = idx as u16;
+            let blk = s.block as usize;
+            assert_eq!(cover_of(t, st), t.cover[s.shape as usize], "cover_state st={st}");
+            let f = sf(t, st);
+            assert_eq!(f & S_WALL != 0, t.walls[blk]);
+            assert_eq!(f & S_FENCE != 0, t.fences[blk]);
+            assert_eq!(f & S_WOODEN_FENCE != 0, t.wooden_fences[blk]);
+            assert_eq!(f & S_FENCE_GATE != 0, t.fence_gates[blk]);
+            assert_eq!(f & S_BARS != 0, t.bars[blk]);
+            assert_eq!(f & S_STAIRS != 0, t.stairs[blk]);
+            assert_eq!(f & S_DOOR_LOWER != 0, t.doors[blk] && getv(st, Pr::Half) == t.v_lower);
+            assert_eq!(f & S_EXCEPTION != 0, t.exception[blk]);
+            assert_eq!(f & S_POST_OVERRIDE != 0, t.post_override[blk]);
+            assert_eq!(f & S_SUPPORTS_CHORUS != 0, t.supports_chorus[blk]);
+            assert_eq!(f & S_WALL_UP != 0, t.walls[blk] && getb(st, Pr::Up));
+        }
     }
 }

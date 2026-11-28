@@ -114,9 +114,9 @@ impl PlainResolved for Text {
 
 fn accepts_success(g: &Game, out: &Output) -> bool {
     match out {
-        Output::Player(_) => g.rules.bool("send_command_feedback"),
+        Output::Player(_) => g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK),
         Output::Console => true,
-        Output::CommandBlock(pos) => g.rules.bool("send_command_feedback") && super::cmdblock::tracks_output(g, *pos),
+        Output::CommandBlock(pos) => g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK) && super::cmdblock::tracks_output(g, *pos),
         Output::Null => false,
     }
 }
@@ -133,7 +133,7 @@ fn informs_admins(g: &Game, out: &Output) -> bool {
     match out {
         Output::Player(_) => true,
         Output::Console => g.shared.config.broadcast_console_to_ops,
-        Output::CommandBlock(pos) => g.rules.bool("command_block_output") && super::cmdblock::tracks_output(g, *pos),
+        Output::CommandBlock(pos) => g.rules.bool_at(super::rules::IDX_COMMAND_BLOCK_OUTPUT) && super::cmdblock::tracks_output(g, *pos),
         Output::Null => false,
     }
 }
@@ -172,9 +172,13 @@ pub fn send_system(g: &mut Game, src: &Source, t: &Text) {
 }
 
 /// `CommandSourceStack.sendSuccess`.
+#[inline]
 pub fn send_success(g: &mut Game, src: &Source, t: &Text, broadcast: bool) {
-    let send = accepts_success(g, &src.output) && !src.silent;
-    let bc = broadcast && informs_admins(g, &src.output) && !src.silent;
+    if src.silent {
+        return;
+    }
+    let send = accepts_success(g, &src.output);
+    let bc = broadcast && informs_admins(g, &src.output);
     if send {
         output_message(g, &src.output, t);
     }
@@ -185,25 +189,31 @@ pub fn send_success(g: &mut Game, src: &Source, t: &Text, broadcast: bool) {
 
 fn broadcast_to_admins(g: &mut Game, src: &Source, t: &Text) {
     let msg = Text::tr("chat.type.admin", vec![(*src.display).clone(), t.clone()]).color("gray").italic();
-    if g.rules.bool("send_command_feedback") {
+    if g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK) {
         for slot in 0..g.players.len() {
             let Some(p) = g.players[slot].as_ref() else { continue };
             if Output::Player(p.eid) == src.output {
                 continue;
             }
             if g.op_level_of(&p.name) >= 2 {
-                g.players[slot].as_mut().unwrap().msg(&msg);
+                if let Some(p) = g.players[slot].as_mut() {
+                    p.msg(&msg);
+                }
             }
         }
     }
-    if src.output != Output::Console && g.rules.bool("log_admin_commands") {
+    if src.output != Output::Console && g.rules.bool_at(super::rules::IDX_LOG_ADMIN_COMMANDS) {
         tracing::info!("{}", super::render_plain(&msg));
     }
 }
 
 /// `CommandSourceStack.sendFailure`: red wrapper around the message.
+#[inline]
 pub fn send_failure(g: &mut Game, src: &Source, t: &Text) {
-    if accepts_failure(g, &src.output) && !src.silent {
+    if src.silent {
+        return;
+    }
+    if accepts_failure(g, &src.output) {
         let m = Text::empty().push(t.clone()).color("red");
         output_message(g, &src.output, &m);
     }
@@ -219,7 +229,7 @@ pub fn list_sep() -> Text {
 /// `sep` between them.
 pub fn format_list(items: Vec<Text>, sep: &Text) -> Text {
     if items.len() == 1 {
-        return items.into_iter().next().unwrap();
+        return items.into_iter().next().unwrap_or_else(Text::empty);
     }
     let mut out = Text::empty();
     for (i, t) in items.into_iter().enumerate() {

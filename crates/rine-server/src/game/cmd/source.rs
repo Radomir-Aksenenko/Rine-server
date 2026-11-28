@@ -4,7 +4,7 @@
 use super::exec::Callback;
 use crate::game::Game;
 use rine_protocol::text::Text;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// `CommandSource`: the output sink.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +40,20 @@ pub struct Source {
 
 pub const OVERWORLD: &str = "minecraft:overworld";
 
+static SERVER_NAME: OnceLock<Arc<str>> = OnceLock::new();
+static SERVER_DISPLAY: OnceLock<Arc<Text>> = OnceLock::new();
+static CB_DEFAULT_NAME: OnceLock<Arc<str>> = OnceLock::new();
+
+#[inline]
+fn server_name() -> Arc<str> {
+    SERVER_NAME.get_or_init(|| Arc::from("Server")).clone()
+}
+
+#[inline]
+fn server_display() -> Arc<Text> {
+    SERVER_DISPLAY.get_or_init(|| Arc::new(Text::plain("Server"))).clone()
+}
+
 impl Source {
     /// `ServerPlayer.createCommandSourceStack`.
     pub fn player(g: &Game, slot: usize) -> Option<Source> {
@@ -68,8 +82,8 @@ impl Source {
             rot: [0.0, 0.0],
             dim: OVERWORLD,
             level: 4,
-            text_name: Arc::from("Server"),
-            display: Arc::new(Text::plain("Server")),
+            text_name: server_name(),
+            display: server_display(),
             entity: None,
             silent: false,
             anchor_eyes: false,
@@ -77,15 +91,38 @@ impl Source {
         }
     }
 
+    /// `getGameLoopSender`: silent level-2 console source for ticks/schedules.
+    #[inline]
+    pub fn game_loop(g: &Game) -> Source {
+        Source {
+            output: Output::Console,
+            pos: [g.spawn[0].floor(), g.spawn[1].floor(), g.spawn[2].floor()],
+            rot: [0.0, 0.0],
+            dim: OVERWORLD,
+            level: 2,
+            text_name: server_name(),
+            display: server_display(),
+            entity: None,
+            silent: true,
+            anchor_eyes: false,
+            callback: None,
+        }
+    }
+
     /// Command block source: centre of the block, level 2.
     pub fn command_block(pos: [i32; 3], name: &str, display: Text) -> Source {
+        let text_name = if name == "@" {
+            CB_DEFAULT_NAME.get_or_init(|| Arc::from("@")).clone()
+        } else {
+            Arc::from(name)
+        };
         Source {
             output: Output::CommandBlock(pos),
             pos: [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5],
             rot: [0.0, 0.0],
             dim: OVERWORLD,
             level: 2,
-            text_name: Arc::from(name),
+            text_name,
             display: Arc::new(display),
             entity: None,
             silent: false,

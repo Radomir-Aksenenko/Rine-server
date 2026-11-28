@@ -19,6 +19,7 @@ use rine_command::args::Arg;
 use rine_command::{Chain, CmdError, CmdResult};
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -52,8 +53,7 @@ pub fn register(c: &mut Commands) {
     // otherwise sources pass through like a plain redirect
     c.modifier_custom("execute run", false, |g, original, sources, chain, stage, mods, frame| {
         let ctx = &chain.modifiers[stage];
-        let tree = g.cmds.tree.clone();
-        let is_return = ctx.nodes.len() == 2 && tree.node(ctx.nodes[0].0).name == "return";
+        let is_return = ctx.nodes.len() == 2 && g.cmds.tree.node(ctx.nodes[0].0).name == "return";
         let input = chain.executable.input.clone();
         if !is_return {
             g.exec.queue_next(Entry { frame, action: Action::Build { input, chain, stage: stage + 1, mods, original, sources } });
@@ -157,7 +157,9 @@ impl MacroFn {
             match e {
                 MacroEntry::Plain(l) => lines.push(l.clone()),
                 MacroEntry::Template { segments, vars, trailing } => {
-                    let mut s = String::new();
+                    let cap: usize = segments.iter().map(String::len).sum::<usize>()
+                        + vars.iter().map(|v| values[*v].len()).sum::<usize>();
+                    let mut s = String::with_capacity(cap);
                     for (i, v) in vars.iter().enumerate() {
                         s.push_str(&segments[i]);
                         s.push_str(&values[*v]);
@@ -358,14 +360,26 @@ fn template(input: &str) -> Result<(Vec<String>, Vec<String>, bool), String> {
 // ---------------------------------------------------------------------------
 // library, tags, timers
 
-#[derive(Default)]
 pub struct State {
     pub functions: AHashMap<String, CmdFn>,
-    pub tags: AHashMap<String, Vec<CmdFn>>,
-    ticking: Vec<CmdFn>,
+    pub tags: AHashMap<String, Arc<[CmdFn]>>,
+    ticking: Arc<[CmdFn]>,
     post_reload: bool,
     pub timers: TimerQueue,
     loaded: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            functions: AHashMap::new(),
+            tags: AHashMap::new(),
+            ticking: Arc::from([]),
+            post_reload: false,
+            timers: TimerQueue::default(),
+            loaded: false,
+        }
+    }
 }
 
 /// `TimerQueue`: events by trigger time, then insertion order.
@@ -456,18 +470,18 @@ pub fn reload(g: &mut Game) {
             }
         }
     }
-    let mut tags: AHashMap<String, Vec<CmdFn>> = AHashMap::new();
+    let mut tags: AHashMap<String, Arc<[CmdFn]>> = AHashMap::new();
     for id in raw.keys() {
         let mut out = Vec::new();
         let mut seen = Vec::new();
         if resolve_tag(&raw, &functions, id, &mut out, &mut seen) {
-            tags.insert(id.clone(), out);
+            tags.insert(id.clone(), Arc::from(out));
         } else {
             tracing::error!("Couldn't load tag {id} as it is missing following references");
         }
     }
     let st = &mut g.cs.function;
-    st.ticking = tags.get("minecraft:tick").cloned().unwrap_or_default();
+    st.ticking = tags.get("minecraft:tick").cloned().unwrap_or_else(|| Arc::from([]));
     st.functions = functions;
     st.tags = tags;
     st.post_reload = true;
@@ -488,7 +502,7 @@ fn resolve_tag(raw: &BTreeMap<String, Vec<(String, bool)>>, fns: &AHashMap<Strin
                 return false;
             }
         } else {
-            match fns.get(&norm(e)) {
+            match fns.get(norm(e).as_ref()) {
                 Some(f) => {
                     if !out.iter().any(|x| x.id() == f.id()) {
                         out.push(f.clone());
@@ -502,11 +516,11 @@ fn resolve_tag(raw: &BTreeMap<String, Vec<(String, bool)>>, fns: &AHashMap<Strin
     true
 }
 
-fn norm(id: &str) -> String {
+fn norm(id: &str) -> Cow<'_, str> {
     if id.contains(':') {
-        id.to_string()
+        Cow::Borrowed(id)
     } else {
-        format!("minecraft:{id}")
+        Cow::Owned(format!("minecraft:{id}"))
     }
 }
 
@@ -526,9 +540,10 @@ fn walk(dir: &std::path::Path, f: &mut dyn FnMut(&str, &std::path::Path)) {
     rec(dir, dir, f);
 }
 
-/// `getGameLoopSender`: console source, level 2, output suppressed.
+/// `getGameLoopSender`: silent level-2 console source.
+#[inline]
 fn game_loop_source(g: &Game) -> Source {
-    Source::console(g).with_level(2).with_silent()
+    Source::game_loop(g)
 }
 
 /// `ServerFunctionManager.execute`.
@@ -544,17 +559,18 @@ pub fn tick_functions(g: &mut Game) {
     }
     if g.cs.function.post_reload {
         g.cs.function.post_reload = false;
-        let load = g.cs.function.tags.get("minecraft:load").cloned().unwrap_or_default();
-        for f in &load {
-            let s = game_loop_source(g);
-            run_function(g, f, s);
+        if let Some(load) = g.cs.function.tags.get("minecraft:load").cloned() {
+            for f in load.iter() {
+                let s = game_loop_source(g);
+                run_function(g, f, s);
+            }
         }
     }
     if g.cs.function.ticking.is_empty() {
         return;
     }
     let ticking = g.cs.function.ticking.clone();
-    for f in &ticking {
+    for f in ticking.iter() {
         let s = game_loop_source(g);
         run_function(g, f, s);
     }
@@ -563,19 +579,26 @@ pub fn tick_functions(g: &mut Game) {
 /// `TimerQueue.tick(server, gameTime)`.
 pub fn tick_schedule(g: &mut Game) {
     let now = g.tick;
-    loop {
-        let Some((&k, _)) = g.cs.function.timers.queue.iter().next() else { return };
+    while let Some((&k, _)) = g.cs.function.timers.queue.first_key_value() {
         if k.0 > now {
             return;
         }
-        let Some((_, t)) = g.cs.function.timers.queue.remove(&k) else { return };
-        let fns: Vec<CmdFn> = match t {
-            Timer::Function(id) => g.cs.function.functions.get(&id).cloned().into_iter().collect(),
-            Timer::Tag(id) => g.cs.function.tags.get(&id).cloned().unwrap_or_default(),
-        };
-        for f in &fns {
-            let s = game_loop_source(g);
-            run_function(g, f, s);
+        let Some((_, (_, t))) = g.cs.function.timers.queue.pop_first() else { return };
+        match t {
+            Timer::Function(id) => {
+                if let Some(f) = g.cs.function.functions.get(&id).cloned() {
+                    let s = game_loop_source(g);
+                    run_function(g, &f, s);
+                }
+            }
+            Timer::Tag(id) => {
+                if let Some(fns) = g.cs.function.tags.get(&id).cloned() {
+                    for f in fns.iter() {
+                        let s = game_loop_source(g);
+                        run_function(g, f, s);
+                    }
+                }
+            }
         }
     }
 }
@@ -584,12 +607,26 @@ pub fn tick_schedule(g: &mut Game) {
 pub fn resolve(g: &Game, f: &FunctionRef) -> CmdResult<Vec<CmdFn>> {
     if f.tag {
         match g.cs.function.tags.get(&f.id) {
-            Some(v) => Ok(v.clone()),
+            Some(v) => Ok(v.to_vec()),
             None => Err(CmdError::tr("arguments.function.tag.unknown", vec![lit(&f.id)])),
         }
     } else {
         match g.cs.function.functions.get(&f.id) {
             Some(v) => Ok(vec![v.clone()]),
+            None => Err(CmdError::tr("arguments.function.unknown", vec![lit(&f.id)])),
+        }
+    }
+}
+
+fn resolve_arc(g: &Game, f: &FunctionRef) -> CmdResult<Arc<[CmdFn]>> {
+    if f.tag {
+        match g.cs.function.tags.get(&f.id) {
+            Some(v) => Ok(v.clone()),
+            None => Err(CmdError::tr("arguments.function.tag.unknown", vec![lit(&f.id)])),
+        }
+    } else {
+        match g.cs.function.functions.get(&f.id) {
+            Some(v) => Ok(Arc::from([v.clone()])),
             None => Err(CmdError::tr("arguments.function.unknown", vec![lit(&f.id)])),
         }
     }
@@ -615,18 +652,20 @@ fn function_exec(g: &mut Game, src: Source, chain: Arc<Chain>, mods: Mods, frame
 
 fn function_guarded(g: &mut Game, src: &Source, chain: &Arc<Chain>, mods: Mods, frame: &Frame) -> CmdResult<()> {
     let fref = function_ref(chain);
-    let fns = resolve(g, &fref)?;
+    let fns = resolve_arc(g, &fref)?;
     if fns.is_empty() {
         return Err(CmdError::tr("commands.function.scheduled.no_functions", vec![lit(&fref.id)]));
     }
     let args = function_args(g, src, chain)?;
     let common = src.with_silent().with_max_level(2);
-    let msg = if fns.len() == 1 {
-        Text::tr("commands.function.scheduled.single", vec![lit(fns[0].id())])
-    } else {
-        Text::tr("commands.function.scheduled.multiple", vec![format_list(fns.iter().map(|f| f.id()))])
-    };
-    crate::game::cmd::feedback::send_success(g, src, &msg, true);
+    if !src.silent {
+        let msg = if fns.len() == 1 {
+            Text::tr("commands.function.scheduled.single", vec![lit(fns[0].id())])
+        } else {
+            Text::tr("commands.function.scheduled.multiple", vec![format_list(fns.iter().map(|f| f.id()))])
+        };
+        crate::game::cmd::feedback::send_success(g, src, &msg, true);
+    }
     queue_functions(g, &fns, args.as_ref(), src, &common, frame, mods)
 }
 
@@ -639,12 +678,29 @@ fn format_list<'a>(ids: impl Iterator<Item = &'a str>) -> Text {
 /// The `arguments` of the executed `function` variant.
 fn function_args(g: &mut Game, src: &Source, chain: &Arc<Chain>) -> CmdResult<Option<Tag>> {
     let ctx = &chain.executable;
-    let tree = g.cmds.tree.clone();
-    let names: Vec<&str> = ctx.nodes.iter().map(|(id, _, _)| tree.node(*id).name).collect();
     if let Some(Arg::Nbt(t)) = ctx.arg("arguments").map(|a| &a.value) {
         return Ok(Some((**t).clone()));
     }
-    let Some(kind) = names.iter().position(|n| *n == "with").and_then(|i| names.get(i + 1)).copied() else { return Ok(None) };
+    if ctx.nodes.len() <= 2 {
+        return Ok(None);
+    }
+    let kind = {
+        let tree = &g.cmds.tree;
+        let mut found = None;
+        let mut saw_with = false;
+        for &(id, _, _) in &ctx.nodes {
+            let name = tree.node(id).name;
+            if saw_with {
+                found = Some(name);
+                break;
+            }
+            if name == "with" {
+                saw_with = true;
+            }
+        }
+        let Some(kind) = found else { return Ok(None) };
+        kind
+    };
     let n = chain.modifiers.len();
     let mut x = crate::game::cmd::Ctx { g, src, c: ctx, chain, stage: n };
     let target = data::target(&mut x, kind, "source")?;
@@ -786,11 +842,8 @@ pub fn execute_if_function(g: &mut Game, original: Source, sources: Vec<Source>,
         Some(Arg::Function(f)) => f.clone(),
         _ => FunctionRef { tag: false, id: String::new() },
     };
-    let expected = {
-        let tree = g.cmds.tree.clone();
-        ctx.nodes.iter().any(|(id, _, _)| tree.node(*id).name == "if")
-    };
-    let fns = match resolve(g, &fref) {
+    let expected = ctx.nodes.iter().any(|(id, _, _)| g.cmds.tree.node(*id).name == "if");
+    let fns = match resolve_arc(g, &fref) {
         Ok(v) => v,
         Err(e) => {
             handle_error(g, &original, &e, mods.forked());
@@ -801,7 +854,7 @@ pub fn execute_if_function(g: &mut Game, original: Source, sources: Vec<Source>,
         return;
     }
     let mut inst = Vec::with_capacity(fns.len());
-    for f in &fns {
+    for f in fns.iter() {
         match f.instantiate(g, None) {
             Ok(i) => inst.push(i),
             Err(reason) => {

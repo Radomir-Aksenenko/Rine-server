@@ -15,12 +15,13 @@ use crate::out;
 use ahash::AHashMap;
 use bytes::{Bytes, BytesMut};
 use rine_command::args::misc::Operation;
+use rine_command::args::selector::ScoreHolderArg;
 use rine_command::args::Arg;
 use rine_command::{CmdError, CmdResult};
-use rine_protocol::frame::packet;
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::{click_suggest, hover_text, Content, Text};
 use rine_protocol::{Reader, Writer};
+use std::collections::hash_map::Entry;
 use std::path::Path;
 
 // Clientbound play packet ids (protocol 777, vanilla packets.json). Not in
@@ -305,6 +306,8 @@ pub struct State {
     scores: AHashMap<(u32, u32), Score>,
     /// Objectives with a score for each holder.
     holder_objs: AHashMap<u32, Vec<u32>>,
+    /// Holders with a score in each objective (parallel to `objs`).
+    obj_holders: Vec<Vec<u32>>,
     displays: [Option<u32>; 19],
     teams: Vec<Option<Team>>,
     team_idx: AHashMap<String, u32>,
@@ -359,6 +362,7 @@ impl State {
         let id = self.objs.len() as u32;
         self.obj_idx.insert(o.name.clone(), id);
         self.objs.push(Some(o));
+        self.obj_holders.push(Vec::new());
         id
     }
     /// Plain insert used by `load` (no packets, no clients yet).
@@ -388,6 +392,26 @@ pub fn set_score(g: &mut Game, holder: &Holder, objective: &str, value: i32) {
     acc_set(g, holder, &mut a, value);
 }
 
+/// Objective id lookup without allocating.
+#[inline]
+pub fn objective_id(g: &Game, objective: &str) -> Option<u32> {
+    g.cs.scoreboard.obj_id(objective)
+}
+
+/// Writable check for an already resolved objective id.
+#[inline]
+pub fn objective_writable_id(g: &Game, oid: u32) -> bool {
+    g.cs.scoreboard.obj(oid).is_some_and(|o| !o.criteria.read_only)
+}
+
+/// Score of a holder by already resolved objective id.
+#[inline]
+pub fn score_by_id(g: &Game, holder: &str, oid: u32) -> Option<i32> {
+    let sb = &g.cs.scoreboard;
+    let hid = *sb.holder_idx.get(holder)?;
+    sb.scores.get(&(hid, oid)).map(|s| s.value)
+}
+
 /// Objective exists (`ObjectiveArgument.getObjective`: else
 /// `arguments.objective.notFound`).
 pub fn objective_exists(g: &Game, objective: &str) -> bool {
@@ -396,7 +420,7 @@ pub fn objective_exists(g: &Game, objective: &str) -> bool {
 
 /// `ObjectiveArgument.getWritableObjective`: read-only criteria error.
 pub fn objective_writable(g: &Game, objective: &str) -> bool {
-    g.cs.scoreboard.obj_id(objective).and_then(|o| g.cs.scoreboard.obj(o)).is_some_and(|o| !o.criteria.read_only)
+    g.cs.scoreboard.obj_id(objective).is_some_and(|o| objective_writable_id(g, o))
 }
 
 /// `PlayerTeam.formatNameForTeam(team of holder, name)`.
@@ -444,17 +468,13 @@ pub fn format_score(g: &Game, holder: &str, objective: &str) -> Text {
 // Packets
 // ---------------------------------------------------------------------------
 
-fn frame(p: BytesMut) -> Bytes {
-    out::frame(p)
+fn bcast(g: &mut Game, p: Bytes) {
+    g.broadcast.push(p);
 }
 
-fn bcast(g: &mut Game, p: BytesMut) {
-    g.broadcast.push(frame(p));
-}
-
-fn to_slot(g: &mut Game, slot: usize, p: BytesMut) {
+fn to_slot(g: &mut Game, slot: usize, p: Bytes) {
     if let Some(Some(pl)) = g.players.get_mut(slot) {
-        pl.send(p);
+        pl.send_frame(p);
     }
 }
 
@@ -478,8 +498,8 @@ fn write_fmt(b: &mut BytesMut, f: Option<&NumFmt>) {
     }
 }
 
-fn set_score_pkt(owner: &str, obj: &str, s: &Score) -> BytesMut {
-    packet(C_SET_SCORE, |b| {
+fn set_score_pkt(owner: &str, obj: &str, s: &Score) -> Bytes {
+    out::frame_packet(C_SET_SCORE, |b| {
         b.w_str(owner);
         b.w_str(obj);
         b.w_varint(s.value);
@@ -494,8 +514,8 @@ fn set_score_pkt(owner: &str, obj: &str, s: &Score) -> BytesMut {
     })
 }
 
-fn reset_score_pkt(owner: &str, obj: Option<&str>) -> BytesMut {
-    packet(C_RESET_SCORE, |b| {
+fn reset_score_pkt(owner: &str, obj: Option<&str>) -> Bytes {
+    out::frame_packet(C_RESET_SCORE, |b| {
         b.w_str(owner);
         match obj {
             Some(o) => {
@@ -507,15 +527,15 @@ fn reset_score_pkt(owner: &str, obj: Option<&str>) -> BytesMut {
     })
 }
 
-fn display_pkt(slot: usize, name: &str) -> BytesMut {
-    packet(C_SET_DISPLAY_OBJECTIVE, |b| {
+fn display_pkt(slot: usize, name: &str) -> Bytes {
+    out::frame_packet(C_SET_DISPLAY_OBJECTIVE, |b| {
         b.w_varint(slot as i32);
         b.w_str(name);
     })
 }
 
-fn objective_pkt(o: &Objective, method: u8) -> BytesMut {
-    packet(C_SET_OBJECTIVE, |b| {
+fn objective_pkt(o: &Objective, method: u8) -> Bytes {
+    out::frame_packet(C_SET_OBJECTIVE, |b| {
         b.w_str(&o.name);
         b.w_u8(method);
         if method == OBJ_ADD || method == OBJ_CHANGE {
@@ -526,8 +546,8 @@ fn objective_pkt(o: &Objective, method: u8) -> BytesMut {
     })
 }
 
-fn team_pkt(t: &Team, method: u8, players: &[String]) -> BytesMut {
-    packet(C_SET_PLAYER_TEAM, |b| {
+fn team_pkt(t: &Team, method: u8, players: &[String]) -> Bytes {
+    out::frame_packet(C_SET_PLAYER_TEAM, |b| {
         b.w_str(&t.name);
         b.w_u8(method);
         if method == TEAM_ADD || method == TEAM_CHANGE {
@@ -556,7 +576,7 @@ fn team_pkt(t: &Team, method: u8, players: &[String]) -> BytesMut {
 }
 
 /// Packets of `ServerScoreboard.getStartTrackingPackets`.
-fn start_packets(sb: &State, oid: u32) -> Vec<BytesMut> {
+fn start_packets(sb: &State, oid: u32) -> Vec<Bytes> {
     let Some(o) = sb.obj(oid) else { return Vec::new() };
     let mut v = vec![objective_pkt(o, OBJ_ADD)];
     for (slot, d) in sb.displays.iter().enumerate() {
@@ -564,11 +584,13 @@ fn start_packets(sb: &State, oid: u32) -> Vec<BytesMut> {
             v.push(display_pkt(slot, &o.name));
         }
     }
-    let mut holders: Vec<u32> = sb.holder_objs.iter().filter(|(_, l)| l.contains(&oid)).map(|(h, _)| *h).collect();
-    holders.sort_unstable();
-    for h in holders {
-        if let Some(s) = sb.scores.get(&(h, oid)) {
-            v.push(set_score_pkt(sb.holder_name(h), &o.name, s));
+    if let Some(list) = sb.obj_holders.get(oid as usize) {
+        let mut holders = list.clone();
+        holders.sort_unstable();
+        for h in holders {
+            if let Some(s) = sb.scores.get(&(h, oid)) {
+                v.push(set_score_pkt(sb.holder_name(h), &o.name, s));
+            }
         }
     }
     v
@@ -648,9 +670,12 @@ fn remove_objective(g: &mut Game, oid: u32) {
     let Some(name) = sb.obj(oid).map(|o| o.name.clone()) else { return };
     sb.obj_idx.remove(&name);
     sb.objs[oid as usize] = None;
-    sb.scores.retain(|(_, o), _| *o != oid);
-    for l in sb.holder_objs.values_mut() {
-        l.retain(|o| *o != oid);
+    let holders = sb.obj_holders.get_mut(oid as usize).map(std::mem::take).unwrap_or_default();
+    for hid in holders {
+        sb.scores.remove(&(hid, oid));
+        if let Some(l) = sb.holder_objs.get_mut(&hid) {
+            l.retain(|o| *o != oid);
+        }
     }
 }
 
@@ -677,11 +702,17 @@ struct Acc {
 fn acc(g: &mut Game, h: &Holder, oid: u32) -> Acc {
     let sb = &mut g.cs.scoreboard;
     let hid = sb.holder_id(&h.name);
-    let created = !sb.scores.contains_key(&(hid, oid));
-    if created {
-        sb.scores.insert((hid, oid), Score::default());
-        sb.holder_objs.entry(hid).or_default().push(oid);
-    }
+    let created = match sb.scores.entry((hid, oid)) {
+        Entry::Occupied(_) => false,
+        Entry::Vacant(e) => {
+            e.insert(Score::default());
+            sb.holder_objs.entry(hid).or_default().push(oid);
+            if let Some(oh) = sb.obj_holders.get_mut(oid as usize) {
+                oh.push(hid);
+            }
+            true
+        }
+    };
     Acc { hid, oid, created }
 }
 
@@ -771,11 +802,180 @@ fn put_value(g: &mut Game, h: &Holder, oid: u32, value: i32) {
     acc_set(g, h, &mut a, value);
 }
 
+#[inline]
+fn obj_at(objs: &[Option<Objective>], oid: u32) -> Option<&Objective> {
+    objs.get(oid as usize).and_then(|o| o.as_ref())
+}
+
+/// Single-lookup set for a named holder (no `Holder` or `Vec` alloc).
+fn set_named_score(g: &mut Game, hname: &str, oid: u32, value: i32) {
+    let pkt = {
+        let sb = &mut g.cs.scoreboard;
+        let tracked = sb.tracked(oid);
+        let hid = sb.holder_id(hname);
+        let State { scores, objs, holder_names, holder_objs, obj_holders, .. } = sb;
+        match scores.entry((hid, oid)) {
+            Entry::Occupied(mut e) => {
+                let s = e.get_mut();
+                if s.value == value {
+                    return;
+                }
+                s.value = value;
+                if tracked {
+                    obj_at(objs, oid).map(|o| set_score_pkt(&holder_names[hid as usize], &o.name, s))
+                } else {
+                    None
+                }
+            }
+            Entry::Vacant(e) => {
+                let s = e.insert(Score { value, ..Score::default() });
+                let pkt = if tracked {
+                    obj_at(objs, oid).map(|o| set_score_pkt(&holder_names[hid as usize], &o.name, s))
+                } else {
+                    None
+                };
+                holder_objs.entry(hid).or_default().push(oid);
+                if let Some(oh) = obj_holders.get_mut(oid as usize) {
+                    oh.push(hid);
+                }
+                pkt
+            }
+        }
+    };
+    if let Some(pkt) = pkt {
+        bcast(g, pkt);
+    }
+}
+
+/// Single-lookup add/remove for a named holder.
+fn add_named_score(g: &mut Game, hname: &str, oid: u32, value: i32, add: bool) -> i32 {
+    let (new, pkt) = {
+        let sb = &mut g.cs.scoreboard;
+        let tracked = sb.tracked(oid);
+        let hid = sb.holder_id(hname);
+        let State { scores, objs, holder_names, holder_objs, obj_holders, .. } = sb;
+        match scores.entry((hid, oid)) {
+            Entry::Occupied(mut e) => {
+                let s = e.get_mut();
+                let new = if add { s.value.wrapping_add(value) } else { s.value.wrapping_sub(value) };
+                let changed = new != s.value;
+                s.value = new;
+                let pkt = if changed && tracked {
+                    obj_at(objs, oid).map(|o| set_score_pkt(&holder_names[hid as usize], &o.name, s))
+                } else {
+                    None
+                };
+                (new, pkt)
+            }
+            Entry::Vacant(e) => {
+                let new = if add { value } else { 0i32.wrapping_sub(value) };
+                let s = e.insert(Score { value: new, ..Score::default() });
+                let pkt = if tracked {
+                    obj_at(objs, oid).map(|o| set_score_pkt(&holder_names[hid as usize], &o.name, s))
+                } else {
+                    None
+                };
+                holder_objs.entry(hid).or_default().push(oid);
+                if let Some(oh) = obj_holders.get_mut(oid as usize) {
+                    oh.push(hid);
+                }
+                (new, pkt)
+            }
+        }
+    };
+    if let Some(pkt) = pkt {
+        bcast(g, pkt);
+    }
+    new
+}
+
+/// Named-to-named `scoreboard players operation` fast path.
+fn op_named_scores(g: &mut Game, tname: &str, toid: u32, op: Operation, sname: &str, soid: u32) -> CmdResult<i32> {
+    let (t_created, s_created, a, b, thid, shid) = {
+        let sb = &mut g.cs.scoreboard;
+        let thid = sb.holder_id(tname);
+        let t_created = match sb.scores.entry((thid, toid)) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(e) => {
+                e.insert(Score::default());
+                sb.holder_objs.entry(thid).or_default().push(toid);
+                if let Some(oh) = sb.obj_holders.get_mut(toid as usize) {
+                    oh.push(thid);
+                }
+                true
+            }
+        };
+        let shid = sb.holder_id(sname);
+        let s_created = if thid == shid && toid == soid {
+            false
+        } else {
+            match sb.scores.entry((shid, soid)) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(e) => {
+                    e.insert(Score::default());
+                    sb.holder_objs.entry(shid).or_default().push(soid);
+                    if let Some(oh) = sb.obj_holders.get_mut(soid as usize) {
+                        oh.push(shid);
+                    }
+                    true
+                }
+            }
+        };
+        let a = sb.scores.get(&(thid, toid)).map_or(0, |s| s.value);
+        let b = sb.scores.get(&(shid, soid)).map_or(0, |s| s.value);
+        (t_created, s_created, a, b, thid, shid)
+    };
+    let (na, swap) = apply_op(op, a, b)?;
+    let (pkt1, pkt2) = {
+        let sb = &mut g.cs.scoreboard;
+        let t_tracked = sb.tracked(toid);
+        let s_tracked = sb.tracked(soid);
+        let State { scores, objs, holder_names, .. } = sb;
+        let pkt1 = scores.get_mut(&(thid, toid)).and_then(|s| {
+            let changed = t_created || na != s.value;
+            s.value = na;
+            if changed && t_tracked {
+                obj_at(objs, toid).map(|o| set_score_pkt(&holder_names[thid as usize], &o.name, s))
+            } else {
+                None
+            }
+        });
+        let pkt2 = if let Some(sv) = swap {
+            if thid == shid && toid == soid {
+                None
+            } else {
+                scores.get_mut(&(shid, soid)).and_then(|s| {
+                    let changed = s_created || sv != s.value;
+                    s.value = sv;
+                    if changed && s_tracked {
+                        obj_at(objs, soid).map(|o| set_score_pkt(&holder_names[shid as usize], &o.name, s))
+                    } else {
+                        None
+                    }
+                })
+            }
+        } else {
+            None
+        };
+        (pkt1, pkt2)
+    };
+    if let Some(p) = pkt1 {
+        bcast(g, p);
+    }
+    if let Some(p) = pkt2 {
+        bcast(g, p);
+    }
+    Ok(na)
+}
+
 /// `Scoreboard.resetSinglePlayerScore`.
 fn reset_single(g: &mut Game, hname: &str, oid: u32) {
     let Some(hid) = g.cs.scoreboard.holder_idx.get(hname).copied() else { return };
     if g.cs.scoreboard.scores.remove(&(hid, oid)).is_none() {
         return;
+    }
+    if let Some(oh) = g.cs.scoreboard.obj_holders.get_mut(oid as usize) {
+        oh.retain(|h| *h != hid);
     }
     let empty = {
         let l = g.cs.scoreboard.holder_objs.entry(hid).or_default();
@@ -799,6 +999,9 @@ fn reset_all(g: &mut Game, hname: &str) {
     let Some(objs) = g.cs.scoreboard.holder_objs.remove(&hid) else { return };
     for o in objs {
         g.cs.scoreboard.scores.remove(&(hid, o));
+        if let Some(oh) = g.cs.scoreboard.obj_holders.get_mut(o as usize) {
+            oh.retain(|h| *h != hid);
+        }
     }
     if g.cs.scoreboard.any_tracked() {
         bcast(g, reset_score_pkt(hname, None));
@@ -881,7 +1084,7 @@ fn leave_team(g: &mut Game, hname: &str) -> bool {
 pub fn on_join(g: &mut Game, slot: usize) {
     let pkts = {
         let sb = &g.cs.scoreboard;
-        let mut v: Vec<BytesMut> = sb.teams().map(|t| team_pkt(t, TEAM_ADD, &t.members)).collect();
+        let mut v: Vec<Bytes> = sb.teams().map(|t| team_pkt(t, TEAM_ADD, &t.members)).collect();
         let mut seen: Vec<u32> = Vec::new();
         for d in sb.displays.iter().flatten() {
             if !seen.contains(d) {
@@ -971,8 +1174,12 @@ pub fn load(g: &mut Game, world_dir: &str) {
             display: s.get("display").map(select::text_from_tag),
             format: s.get("format").and_then(fmt_from_tag),
         };
-        sb.scores.insert((hid, oid), score);
-        sb.holder_objs.entry(hid).or_default().push(oid);
+        if sb.scores.insert((hid, oid), score).is_none() {
+            sb.holder_objs.entry(hid).or_default().push(oid);
+            if let Some(oh) = sb.obj_holders.get_mut(oid as usize) {
+                oh.push(hid);
+            }
+        }
     }
     if let Some(Tag::Compound(slots)) = data.get("DisplaySlots") {
         for (k, v) in slots {
@@ -1430,6 +1637,10 @@ impl Track {
     }
 }
 
+fn fmt_obj_id(g: &Game, oid: u32) -> Text {
+    g.cs.scoreboard.obj(oid).map_or_else(Text::empty, fmt_obj)
+}
+
 /// `CommandResponseTracker.sendFeedback`: single or multiple message.
 fn respond(
     x: &mut Ctx,
@@ -1438,7 +1649,7 @@ fn respond(
     zero_key: Option<&'static str>,
     bc: bool,
     single: impl FnOnce(&Game, usize, i32) -> Text,
-    multi: impl FnOnce(usize, i32) -> Text,
+    multi: impl FnOnce(&Game, usize, i32) -> Text,
 ) -> CmdResult<i32> {
     let (n, only) = t.pick(any);
     if n == 0 {
@@ -1446,9 +1657,12 @@ fn respond(
             return Err(CmdError::key(k));
         }
     }
+    if x.src.silent {
+        return Ok(t.total);
+    }
     let msg = match only {
         Some(i) => single(&*x.g, i, t.total),
-        None => multi(n, t.total),
+        None => multi(&*x.g, n, t.total),
     };
     x.success(msg, bc);
     Ok(t.total)
@@ -1719,34 +1933,67 @@ fn floor_div(a: i32, b: i32) -> i32 {
     }
 }
 
+fn named_holder<'a>(c: &'a rine_command::Context, arg: &str) -> Option<&'a str> {
+    if let Some(Arg::ScoreHolder(h)) = c.arg(arg).map(|a| &a.value) {
+        if let ScoreHolderArg::Name(name) = &**h {
+            return Some(name.as_str());
+        }
+    }
+    None
+}
+
 fn players_set(x: &mut Ctx) -> CmdResult<i32> {
+    if let Some(name) = named_holder(x.c, "targets") {
+        let hname = name.to_string();
+        let oid = x.writable_objective_id("objective")?;
+        let value = x.int("score");
+        set_named_score(x.g, &hname, oid, value);
+        if !x.src.silent {
+            let msg = Text::tr(
+                "commands.scoreboard.players.set.success.single",
+                vec![fmt_obj_id(x.g, oid), Holder::named(hname).display(x.g), lit(value)],
+            );
+            x.success(msg, true);
+        }
+        return Ok(value);
+    }
     let hs = x.score_holders_wild("targets")?;
-    let name = x.writable_objective("objective")?;
+    let oid = x.writable_objective_id("objective")?;
     let value = x.int("score");
-    let oid = oid_of(x.g, &name)?;
     let mut t = Track::default();
     for (i, h) in hs.iter().enumerate() {
         put_value(x.g, h, oid, value);
         t.add(i, value);
     }
-    let o_disp = fmt_obj(obj_of(x.g, &name)?);
     respond(
         x,
         &t,
         false,
         None,
         true,
-        |g, i, _| Text::tr("commands.scoreboard.players.set.success.single", vec![o_disp.clone(), hs[i].display(g), lit(value)]),
-        |n, _| Text::tr("commands.scoreboard.players.set.success.multiple", vec![o_disp.clone(), lit(n), lit(value)]),
+        |g, i, _| Text::tr("commands.scoreboard.players.set.success.single", vec![fmt_obj_id(g, oid), hs[i].display(g), lit(value)]),
+        |g, n, _| Text::tr("commands.scoreboard.players.set.success.multiple", vec![fmt_obj_id(g, oid), lit(n), lit(value)]),
     )
 }
 
 /// Add or remove a constant from each holder's score (`addScore` / `removeScore`).
 fn change_score(x: &mut Ctx, add: bool) -> CmdResult<i32> {
+    let key_single = if add { "commands.scoreboard.players.add.success.single" } else { "commands.scoreboard.players.remove.success.single" };
+    let key_multi = if add { "commands.scoreboard.players.add.success.multiple" } else { "commands.scoreboard.players.remove.success.multiple" };
+    if let Some(name) = named_holder(x.c, "targets") {
+        let hname = name.to_string();
+        let oid = x.writable_objective_id("objective")?;
+        let value = x.int("score");
+        let new = add_named_score(x.g, &hname, oid, value, add);
+        if !x.src.silent {
+            let msg = Text::tr(key_single, vec![lit(value), fmt_obj_id(x.g, oid), Holder::named(hname).display(x.g), lit(new)]);
+            x.success(msg, true);
+        }
+        return Ok(new);
+    }
     let hs = x.score_holders_wild("targets")?;
-    let name = x.writable_objective("objective")?;
+    let oid = x.writable_objective_id("objective")?;
     let value = x.int("score");
-    let oid = oid_of(x.g, &name)?;
     let mut t = Track::default();
     for (i, h) in hs.iter().enumerate() {
         let mut a = acc(x.g, h, oid);
@@ -1755,17 +2002,14 @@ fn change_score(x: &mut Ctx, add: bool) -> CmdResult<i32> {
         acc_set(x.g, h, &mut a, new);
         t.add(i, new);
     }
-    let o_disp = fmt_obj(obj_of(x.g, &name)?);
-    let key_single = if add { "commands.scoreboard.players.add.success.single" } else { "commands.scoreboard.players.remove.success.single" };
-    let key_multi = if add { "commands.scoreboard.players.add.success.multiple" } else { "commands.scoreboard.players.remove.success.multiple" };
     respond(
         x,
         &t,
         true,
         None,
         true,
-        |g, i, total| Text::tr(key_single, vec![lit(value), o_disp.clone(), hs[i].display(g), lit(total)]),
-        |n, _| Text::tr(key_multi, vec![lit(value), o_disp.clone(), lit(n)]),
+        |g, i, total| Text::tr(key_single, vec![lit(value), fmt_obj_id(g, oid), hs[i].display(g), lit(total)]),
+        |g, n, _| Text::tr(key_multi, vec![lit(value), fmt_obj_id(g, oid), lit(n)]),
     )
 }
 
@@ -1778,18 +2022,28 @@ fn players_remove(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn players_get(x: &mut Ctx) -> CmdResult<i32> {
-    let h = x.score_holder("target")?;
-    let name = x.objective("objective")?;
-    let (value, msg) = {
-        let g = &*x.g;
-        let o = obj_of(g, &name)?;
-        match score(g, &h.name, &name) {
-            None => return Err(CmdError::tr("commands.scoreboard.players.get.null", vec![lit(&name), h.display(g)])),
-            Some(v) => (v, Text::tr("commands.scoreboard.players.get.success", vec![h.display(g), lit(v), fmt_obj(o)])),
+    let mut h_owned = None;
+    if named_holder(x.c, "target").is_none() {
+        h_owned = Some(x.score_holder("target")?);
+    }
+    let oid = x.objective_id("objective")?;
+    let oname = x.str("objective");
+    let h_name = h_owned.as_ref().map(|h| h.name.as_str()).or_else(|| named_holder(x.c, "target")).unwrap_or("");
+    let val = score_by_id(x.g, h_name, oid);
+    match val {
+        None => {
+            let disp = h_owned.as_ref().map_or_else(|| Holder::named(h_name).display(x.g), |h| h.display(x.g));
+            Err(CmdError::tr("commands.scoreboard.players.get.null", vec![lit(oname), disp]))
         }
-    };
-    x.success(msg, false);
-    Ok(value)
+        Some(v) => {
+            if !x.src.silent {
+                let disp = h_owned.as_ref().map_or_else(|| Holder::named(h_name).display(x.g), |h| h.display(x.g));
+                let msg = Text::tr("commands.scoreboard.players.get.success", vec![disp, lit(v), fmt_obj_id(x.g, oid)]);
+                x.success(msg, false);
+            }
+            Ok(v)
+        }
+    }
 }
 
 fn players_reset_all(x: &mut Ctx) -> CmdResult<i32> {
@@ -1806,36 +2060,33 @@ fn players_reset_all(x: &mut Ctx) -> CmdResult<i32> {
         None,
         true,
         |g, i, _| Text::tr("commands.scoreboard.players.reset.all.single", vec![hs[i].display(g)]),
-        |n, _| Text::tr("commands.scoreboard.players.reset.all.multiple", vec![lit(n)]),
+        |_, n, _| Text::tr("commands.scoreboard.players.reset.all.multiple", vec![lit(n)]),
     )
 }
 
 fn players_reset(x: &mut Ctx) -> CmdResult<i32> {
     let hs = x.score_holders_wild("targets")?;
-    let name = x.objective("objective")?;
-    let oid = oid_of(x.g, &name)?;
+    let oid = x.objective_id("objective")?;
     let mut t = Track::default();
     for (i, h) in hs.iter().enumerate() {
         reset_single(x.g, &h.name, oid);
         t.add(i, 1);
     }
-    let o_disp = fmt_obj(obj_of(x.g, &name)?);
     respond(
         x,
         &t,
         false,
         None,
         true,
-        |g, i, _| Text::tr("commands.scoreboard.players.reset.specific.single", vec![o_disp.clone(), hs[i].display(g)]),
-        |n, _| Text::tr("commands.scoreboard.players.reset.specific.multiple", vec![o_disp.clone(), lit(n)]),
+        |g, i, _| Text::tr("commands.scoreboard.players.reset.specific.single", vec![fmt_obj_id(g, oid), hs[i].display(g)]),
+        |g, n, _| Text::tr("commands.scoreboard.players.reset.specific.multiple", vec![fmt_obj_id(g, oid), lit(n)]),
     )
 }
 
 fn players_enable(x: &mut Ctx) -> CmdResult<i32> {
     let hs = x.score_holders_wild("targets")?;
-    let name = x.objective("objective")?;
-    let oid = oid_of(x.g, &name)?;
-    if !obj_of(x.g, &name)?.criteria.trigger {
+    let oid = x.objective_id("objective")?;
+    if !x.g.cs.scoreboard.obj(oid).is_some_and(|o| o.criteria.trigger) {
         return Err(CmdError::key("commands.scoreboard.players.enable.invalid"));
     }
     let mut t = Track::default();
@@ -1846,30 +2097,27 @@ fn players_enable(x: &mut Ctx) -> CmdResult<i32> {
             t.add(i, 1);
         }
     }
-    let o_disp = fmt_obj(obj_of(x.g, &name)?);
     respond(
         x,
         &t,
         false,
         Some("commands.scoreboard.players.enable.failed"),
         true,
-        |g, i, _| Text::tr("commands.scoreboard.players.enable.success.single", vec![o_disp.clone(), hs[i].display(g)]),
-        |n, _| Text::tr("commands.scoreboard.players.enable.success.multiple", vec![o_disp.clone(), lit(n)]),
+        |g, i, _| Text::tr("commands.scoreboard.players.enable.success.single", vec![fmt_obj_id(g, oid), hs[i].display(g)]),
+        |g, n, _| Text::tr("commands.scoreboard.players.enable.success.multiple", vec![fmt_obj_id(g, oid), lit(n)]),
     )
 }
 
 /// `setScoreDisplay` with an optional display name.
 fn set_score_display(x: &mut Ctx, display: Option<Text>) -> CmdResult<i32> {
     let hs = x.score_holders_wild("targets")?;
-    let name = x.objective("objective")?;
-    let oid = oid_of(x.g, &name)?;
+    let oid = x.objective_id("objective")?;
     let mut t = Track::default();
     for (i, h) in hs.iter().enumerate() {
         let mut a = acc(x.g, h, oid);
         acc_display(x.g, &mut a, display.clone());
         t.add(i, 1);
     }
-    let o_disp = fmt_obj(obj_of(x.g, &name)?);
     match display {
         None => respond(
             x,
@@ -1877,8 +2125,8 @@ fn set_score_display(x: &mut Ctx, display: Option<Text>) -> CmdResult<i32> {
             false,
             None,
             true,
-            |g, i, _| Text::tr("commands.scoreboard.players.display.name.clear.success.single", vec![hs[i].display(g), o_disp.clone()]),
-            |n, _| Text::tr("commands.scoreboard.players.display.name.clear.success.multiple", vec![lit(n), o_disp.clone()]),
+            |g, i, _| Text::tr("commands.scoreboard.players.display.name.clear.success.single", vec![hs[i].display(g), fmt_obj_id(g, oid)]),
+            |g, n, _| Text::tr("commands.scoreboard.players.display.name.clear.success.multiple", vec![lit(n), fmt_obj_id(g, oid)]),
         ),
         Some(d) => respond(
             x,
@@ -1886,8 +2134,8 @@ fn set_score_display(x: &mut Ctx, display: Option<Text>) -> CmdResult<i32> {
             false,
             None,
             true,
-            |g, i, _| Text::tr("commands.scoreboard.players.display.name.set.success.single", vec![d.clone(), hs[i].display(g), o_disp.clone()]),
-            |n, _| Text::tr("commands.scoreboard.players.display.name.set.success.multiple", vec![d.clone(), lit(n), o_disp.clone()]),
+            |g, i, _| Text::tr("commands.scoreboard.players.display.name.set.success.single", vec![d.clone(), hs[i].display(g), fmt_obj_id(g, oid)]),
+            |g, n, _| Text::tr("commands.scoreboard.players.display.name.set.success.multiple", vec![d.clone(), lit(n), fmt_obj_id(g, oid)]),
         ),
     }
 }
@@ -1904,15 +2152,13 @@ fn display_name_set(x: &mut Ctx) -> CmdResult<i32> {
 /// `setScoreNumberFormat`.
 fn set_score_format(x: &mut Ctx, fmt: Option<NumFmt>) -> CmdResult<i32> {
     let hs = x.score_holders_wild("targets")?;
-    let name = x.objective("objective")?;
-    let oid = oid_of(x.g, &name)?;
+    let oid = x.objective_id("objective")?;
     let mut t = Track::default();
     for (i, h) in hs.iter().enumerate() {
         let mut a = acc(x.g, h, oid);
         acc_format(x.g, &mut a, fmt.clone());
         t.add(i, 1);
     }
-    let o_disp = fmt_obj(obj_of(x.g, &name)?);
     match fmt {
         None => respond(
             x,
@@ -1920,8 +2166,8 @@ fn set_score_format(x: &mut Ctx, fmt: Option<NumFmt>) -> CmdResult<i32> {
             false,
             None,
             true,
-            |g, i, _| Text::tr("commands.scoreboard.players.display.numberFormat.clear.success.single", vec![hs[i].display(g), o_disp.clone()]),
-            |n, _| Text::tr("commands.scoreboard.players.display.numberFormat.clear.success.multiple", vec![lit(n), o_disp.clone()]),
+            |g, i, _| Text::tr("commands.scoreboard.players.display.numberFormat.clear.success.single", vec![hs[i].display(g), fmt_obj_id(g, oid)]),
+            |g, n, _| Text::tr("commands.scoreboard.players.display.numberFormat.clear.success.multiple", vec![lit(n), fmt_obj_id(g, oid)]),
         ),
         Some(_) => respond(
             x,
@@ -1929,8 +2175,8 @@ fn set_score_format(x: &mut Ctx, fmt: Option<NumFmt>) -> CmdResult<i32> {
             false,
             None,
             true,
-            |g, i, _| Text::tr("commands.scoreboard.players.display.numberFormat.set.success.single", vec![hs[i].display(g), o_disp.clone()]),
-            |n, _| Text::tr("commands.scoreboard.players.display.numberFormat.set.success.multiple", vec![lit(n), o_disp.clone()]),
+            |g, i, _| Text::tr("commands.scoreboard.players.display.numberFormat.set.success.single", vec![hs[i].display(g), fmt_obj_id(g, oid)]),
+            |g, n, _| Text::tr("commands.scoreboard.players.display.numberFormat.set.success.multiple", vec![lit(n), fmt_obj_id(g, oid)]),
         ),
     }
 }
@@ -1950,16 +2196,33 @@ fn score_format_styled(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn players_operation(x: &mut Ctx) -> CmdResult<i32> {
+    if let (Some(tn), Some(sn)) = (named_holder(x.c, "targets"), named_holder(x.c, "source")) {
+        let tname = tn.to_string();
+        let sname = sn.to_string();
+        let toid = x.writable_objective_id("targetObjective")?;
+        let op = match x.arg("operation") {
+            Arg::Operation(o) => *o,
+            _ => Operation::Assign,
+        };
+        let soid = x.objective_id("sourceObjective")?;
+        let total = op_named_scores(x.g, &tname, toid, op, &sname, soid)?;
+        if !x.src.silent {
+            let msg = Text::tr(
+                "commands.scoreboard.players.operation.success.single",
+                vec![fmt_obj_id(x.g, toid), Holder::named(tname).display(x.g), lit(total)],
+            );
+            x.success(msg, true);
+        }
+        return Ok(total);
+    }
     let targets = x.score_holders_wild("targets")?;
-    let tname = x.writable_objective("targetObjective")?;
+    let toid = x.writable_objective_id("targetObjective")?;
     let op = match x.arg("operation") {
         Arg::Operation(o) => *o,
         _ => Operation::Assign,
     };
     let sources = x.score_holders_wild("source")?;
-    let sname = x.objective("sourceObjective")?;
-    let toid = oid_of(x.g, &tname)?;
-    let soid = oid_of(x.g, &sname)?;
+    let soid = x.objective_id("sourceObjective")?;
     let mut t = Track::default();
     for (i, th) in targets.iter().enumerate() {
         let mut ta = acc(x.g, th, toid);
@@ -1975,15 +2238,14 @@ fn players_operation(x: &mut Ctx) -> CmdResult<i32> {
         }
         t.add(i, acc_value(x.g, &ta));
     }
-    let o_disp = fmt_obj(obj_of(x.g, &tname)?);
     respond(
         x,
         &t,
         true,
         None,
         true,
-        |g, i, total| Text::tr("commands.scoreboard.players.operation.success.single", vec![o_disp.clone(), targets[i].display(g), lit(total)]),
-        |n, _| Text::tr("commands.scoreboard.players.operation.success.multiple", vec![o_disp.clone(), lit(n)]),
+        |g, i, total| Text::tr("commands.scoreboard.players.operation.success.single", vec![fmt_obj_id(g, toid), targets[i].display(g), lit(total)]),
+        |g, n, _| Text::tr("commands.scoreboard.players.operation.success.multiple", vec![fmt_obj_id(g, toid), lit(n)]),
     )
 }
 
@@ -2099,7 +2361,7 @@ fn join_members(x: &mut Ctx, tid: u32, members: Vec<Holder>) -> CmdResult<i32> {
         None,
         true,
         |g, i, _| Text::tr("commands.team.join.success.single", vec![members[i].display(g), ft.clone()]),
-        |n, _| Text::tr("commands.team.join.success.multiple", vec![lit(n), ft.clone()]),
+        |_, n, _| Text::tr("commands.team.join.success.multiple", vec![lit(n), ft.clone()]),
     )
 }
 
@@ -2129,7 +2391,7 @@ fn team_leave(x: &mut Ctx) -> CmdResult<i32> {
         None,
         true,
         |g, i, _| Text::tr("commands.team.leave.success.single", vec![members[i].display(g)]),
-        |n, _| Text::tr("commands.team.leave.success.multiple", vec![lit(n)]),
+        |_, n, _| Text::tr("commands.team.leave.success.multiple", vec![lit(n)]),
     )
 }
 
@@ -2360,7 +2622,7 @@ fn teammsg(x: &mut Ctx) -> CmdResult<i32> {
         let outgoing = x.g.players.get(slot).and_then(|p| p.as_ref()).is_some_and(|p| p.eid == eid);
         let type_id = if outgoing { out_id } else { in_id };
         let Some(type_id) = type_id else { continue };
-        let p = packet(C_DISGUISED_CHAT, |b| {
+        let p = out::frame_packet(C_DISGUISED_CHAT, |b| {
             out::write_text(b, &msg);
             b.w_varint(type_id as i32 + 1);
             out::write_text(b, &sender);
@@ -2376,6 +2638,29 @@ fn teammsg(x: &mut Ctx) -> CmdResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::cmd::exec;
+    use crate::game::cmd::source::Source;
+    use crate::game::Game;
+
+    fn test_game(tag: &str) -> (Game, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rine_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = crate::config::Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            ..crate::config::Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        (Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))), dir)
+    }
 
     /// A vanilla-written file must inflate and parse to a `data` compound.
     #[test]
@@ -2393,5 +2678,87 @@ mod tests {
         let raw: Vec<u8> = (0..200_000u32).map(|i| (i * 31 % 251) as u8).collect();
         assert_eq!(gunzip(&gzip_stored(&raw)).unwrap(), raw);
         assert_eq!(gunzip(&gzip_stored(&[])).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn scoreboard_fast_paths_and_obj_holders_parity() {
+        rine_data::init();
+        let (mut g, dir) = test_game("sb_fast");
+        let src = Source::game_loop(&g);
+        let exec_one = |g: &mut Game, line: &str| -> CmdResult<i32> {
+            use std::sync::{Arc, Mutex};
+            let out = Arc::new(Mutex::new(Ok(0)));
+            let out2 = out.clone();
+            let s = src.with_callback(Some(Arc::new(move |_, ok, v| {
+                if let Ok(mut guard) = out2.lock() {
+                    *guard = if ok { Ok(v) } else { Err(CmdError::key("fail")) };
+                }
+            })));
+            let ch = g.cmds.parse(line, 4)?;
+            let inp: Arc<str> = Arc::from(line);
+            exec::in_context(g, |g| exec::queue_command(g, inp, ch, s, None));
+            let res = out.lock().unwrap().clone();
+            res
+        };
+        assert_eq!(exec_one(&mut g, "scoreboard objectives add a dummy").unwrap(), 1);
+        assert_eq!(exec_one(&mut g, "scoreboard objectives add b dummy").unwrap(), 2);
+        assert_eq!(exec_one(&mut g, "scoreboard players set #x a 10").unwrap(), 10);
+        assert_eq!(exec_one(&mut g, "scoreboard players add #x a 5").unwrap(), 15);
+        assert_eq!(exec_one(&mut g, "scoreboard players remove #x a 3").unwrap(), 12);
+        assert_eq!(exec_one(&mut g, "scoreboard players get #x a").unwrap(), 12);
+        assert_eq!(exec_one(&mut g, "scoreboard players set #y b 7").unwrap(), 7);
+        assert_eq!(exec_one(&mut g, "scoreboard players operation #x a += #y b").unwrap(), 19);
+        assert_eq!(exec_one(&mut g, "scoreboard players operation #x a >< #y b").unwrap(), 7);
+        assert_eq!(score(&g, "#x", "a"), Some(7));
+        assert_eq!(score(&g, "#y", "b"), Some(19));
+        assert_eq!(exec_one(&mut g, "scoreboard players operation #x a /= #x a").unwrap(), 1);
+        assert_eq!(score(&g, "#x", "a"), Some(1));
+        assert!(exec_one(&mut g, "scoreboard players operation #x a %= #z b").is_err());
+
+        // `obj_holders` tracks only objective holders cleanly across set/reset/remove.
+        let a_oid = g.cs.scoreboard.obj_id("a").unwrap();
+        let b_oid = g.cs.scoreboard.obj_id("b").unwrap();
+        assert_eq!(start_packets(&g.cs.scoreboard, a_oid).len(), 2);
+        assert_eq!(start_packets(&g.cs.scoreboard, b_oid).len(), 3);
+        exec_one(&mut g, "scoreboard players reset #x a").unwrap();
+        assert_eq!(start_packets(&g.cs.scoreboard, a_oid).len(), 1);
+        exec_one(&mut g, "scoreboard players reset #y").unwrap();
+        assert_eq!(start_packets(&g.cs.scoreboard, b_oid).len(), 2);
+        exec_one(&mut g, "scoreboard objectives remove a").unwrap();
+        assert!(g.cs.scoreboard.obj_id("a").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_datapack_scoreboard_100k() {
+        use std::sync::Arc;
+        rine_data::init();
+        let (mut g, dir) = test_game("sb_bench");
+        let src = Source::game_loop(&g);
+        for cmd in [
+            "scoreboard objectives add loop_i dummy",
+            "scoreboard objectives add loop_sum dummy",
+            "scoreboard players set #i loop_i 0",
+            "scoreboard players set #sum loop_sum 0",
+        ] {
+            let ch = g.cmds.parse(cmd, 2).unwrap();
+            let inp: Arc<str> = Arc::from(cmd);
+            exec::in_context(&mut g, |g| exec::queue_command(g, inp, ch, src.clone(), None));
+        }
+        let c1 = "scoreboard players add #i loop_i 1";
+        let c2 = "scoreboard players operation #sum loop_sum += #i loop_i";
+        let t0 = std::time::Instant::now();
+        for _ in 0..50_000 {
+            let ch1 = g.cmds.parse(c1, 2).unwrap();
+            exec::in_context(&mut g, |g| exec::queue_command(g, Arc::from(c1), ch1, src.clone(), None));
+            let ch2 = g.cmds.parse(c2, 2).unwrap();
+            exec::in_context(&mut g, |g| exec::queue_command(g, Arc::from(c2), ch2, src.clone(), None));
+        }
+        let dt = t0.elapsed();
+        let sum = score(&g, "#sum", "loop_sum").unwrap();
+        println!("datapack scoreboard 100k cmds: {:.3}ms (sum={})", dt.as_secs_f64() * 1e3, sum);
+        assert_eq!(sum, (50_000i64 * 50_001 / 2) as i32);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

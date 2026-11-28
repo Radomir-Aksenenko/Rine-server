@@ -19,6 +19,10 @@ use rine_protocol::BlockPos;
 use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
+const F_SUPPORTS_SNOW: u8 = 1 << 0;
+const F_WATER: u8 = 1 << 1;
+const F_WATER_SOURCE: u8 = 1 << 2;
+
 struct T {
     air: u16,
     water: u16,
@@ -34,25 +38,53 @@ struct T {
     powder_cauldron_state: u16,
     cannot_support_snow: Vec<bool>,
     support_override_snow: Vec<bool>,
+    /// Per-state flags: F_SUPPORTS_SNOW | F_WATER | F_WATER_SOURCE.
+    flags_state: Vec<u8>,
 }
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T {
-        air: default_state("air"),
-        water: super::block_id("water"),
-        water_state: default_state("water"),
-        ice_state: default_state("ice"),
-        frosted: super::block_id("frosted_ice"),
-        snow: super::block_id("snow"),
-        snow_state: default_state("snow"),
-        cauldron: super::block_id("cauldron"),
-        water_cauldron: super::block_id("water_cauldron"),
-        water_cauldron_state: default_state("water_cauldron"),
-        powder_snow_cauldron: super::block_id("powder_snow_cauldron"),
-        powder_cauldron_state: default_state("powder_snow_cauldron"),
-        cannot_support_snow: block_tag("cannot_support_snow_layer"),
-        support_override_snow: block_tag("support_override_snow_layer"),
+    T_.get_or_init(|| {
+        let d = rine_data::get();
+        let water = super::block_id("water");
+        let snow = super::block_id("snow");
+        let cannot_support_snow = block_tag("cannot_support_snow_layer");
+        let support_override_snow = block_tag("support_override_snow_layer");
+        let mut flags_state = vec![0u8; d.blocks.states.len()];
+        for (idx, flag_slot) in flags_state.iter_mut().enumerate() {
+            let st = idx as u16;
+            let blk = d.blocks.state(st).block;
+            let mut f = 0u8;
+            if !cannot_support_snow[blk as usize]
+                && (support_override_snow[blk as usize] || super::collision_top_full(st) || (blk == snow && geti(st, Pr::Layers) == 8))
+            {
+                f |= F_SUPPORTS_SNOW;
+            }
+            if d.blocks.has(st, flag::WATER) {
+                f |= F_WATER;
+            }
+            if blk == water && d.blocks.has(st, flag::FLUID_SOURCE) {
+                f |= F_WATER_SOURCE;
+            }
+            *flag_slot = f;
+        }
+        T {
+            air: default_state("air"),
+            water,
+            water_state: default_state("water"),
+            ice_state: default_state("ice"),
+            frosted: super::block_id("frosted_ice"),
+            snow,
+            snow_state: default_state("snow"),
+            cauldron: super::block_id("cauldron"),
+            water_cauldron: super::block_id("water_cauldron"),
+            water_cauldron_state: default_state("water_cauldron"),
+            powder_snow_cauldron: super::block_id("powder_snow_cauldron"),
+            powder_cauldron_state: default_state("powder_snow_cauldron"),
+            cannot_support_snow,
+            support_override_snow,
+            flags_state,
+        }
     })
 }
 
@@ -106,14 +138,10 @@ pub fn random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
 
 /// `SnowLayerBlock.canSurvive`: not on the cannot-support tag, and on a
 /// support-override block, a full top face, or a layer of 8 snow.
+#[inline]
 fn snow_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
-    let t = t();
     let b = l.get(pos.offset(0, -1, 0));
-    let blk = block_of(b) as usize;
-    if t.cannot_support_snow[blk] {
-        return false;
-    }
-    t.support_override_snow[blk] || super::collision_top_full(b) || (blk == t.snow as usize && geti(b, Pr::Layers) == 8)
+    t().flags_state.get(b as usize).copied().unwrap_or(0) & F_SUPPORTS_SNOW != 0
 }
 
 /// `SnowLayerBlock.updateShape`: air when the layer cannot stay.
@@ -156,24 +184,28 @@ fn should_freeze<L: Lvl>(l: &L, biome: u8, pos: BlockPos) -> bool {
     }
     let st = l.get(pos);
     // `fluidState.is(Fluids.WATER)` is the source fluid, and LiquidBlock is the water block
-    if block_of(st) != t.water || !rine_data::get().blocks.has(st, flag::FLUID_SOURCE) {
+    if t.flags_state.get(st as usize).copied().unwrap_or(0) & F_WATER_SOURCE == 0 {
         return false;
     }
-    let wet = |p: BlockPos| rine_data::get().blocks.has(l.get(p), flag::WATER);
+    let wet = |p: BlockPos| t.flags_state.get(l.get(p) as usize).copied().unwrap_or(0) & F_WATER != 0;
     let surrounded = wet(pos.offset(-1, 0, 0)) && wet(pos.offset(1, 0, 0)) && wet(pos.offset(0, 0, -1)) && wet(pos.offset(0, 0, 1));
     !surrounded
 }
 
-/// `Biome.shouldSnow(level, pos)`.
-fn should_snow<L: Lvl>(l: &L, biome: u8, pos: BlockPos) -> bool {
+/// `Biome.shouldSnow(level, pos)`: returns `Some(state_at_pos)` when snow can place/stack.
+fn should_snow_state<L: Lvl>(l: &L, biome: u8, pos: BlockPos) -> Option<u16> {
     if precipitation_at(l, biome, pos) != Precip::Snow {
-        return false;
+        return None;
     }
     if !in_build_height(pos.y) || l.block_light(pos) >= 10 {
-        return false;
+        return None;
     }
     let st = l.get(pos);
-    (is_air(st) || block_of(st) == t().snow) && snow_can_survive(l, pos)
+    if (is_air(st) || block_of(st) == t().snow) && snow_can_survive(l, pos) {
+        Some(st)
+    } else {
+        None
+    }
 }
 
 /// `Biome.shouldHandlePrecipitation` (the cauldron draw). Draws only for
@@ -233,15 +265,16 @@ fn precipitation_with<L: Lvl>(rs: &mut Rs, l: &mut L, x: i32, z: i32, rng: &mut 
     if !l.raining() {
         return;
     }
-    if max_snow > 0 && should_snow(l, biome, top) {
-        let st = l.get(top);
-        if block_of(st) == t.snow {
-            let layers = geti(st, Pr::Layers);
-            if layers < max_snow.min(8) {
-                engine::set_block(rs, l, top, seti(st, Pr::Layers, layers + 1), fl::ALL, UPDATE_LIMIT);
+    if max_snow > 0 {
+        if let Some(st) = should_snow_state(l, biome, top) {
+            if block_of(st) == t.snow {
+                let layers = geti(st, Pr::Layers);
+                if layers < max_snow.min(8) {
+                    engine::set_block(rs, l, top, seti(st, Pr::Layers, layers + 1), fl::ALL, UPDATE_LIMIT);
+                }
+            } else {
+                engine::set_block(rs, l, top, t.snow_state, fl::ALL, UPDATE_LIMIT);
             }
-        } else {
-            engine::set_block(rs, l, top, t.snow_state, fl::ALL, UPDATE_LIMIT);
         }
     }
     // read the block below again: it may have just frozen
@@ -571,5 +604,24 @@ mod tests {
         // removing it sends the frosted ice as the source: one side left, it melts
         engine::set_block(&mut rs, &mut w, other, 0, fl::ALL, LIMIT);
         assert_eq!(w.get(pos), s("water"));
+    }
+
+    #[test]
+    fn snow_flags_state_matches_rules() {
+        rine_data::init();
+        let d = rine_data::get();
+        let t = t();
+        for st in 0..d.blocks.states.len() as u16 {
+            let blk = block_of(st) as usize;
+            let want_support = !t.cannot_support_snow[blk]
+                && (t.support_override_snow[blk] || crate::game::blocks::collision_top_full(st) || (blk == t.snow as usize && geti(st, Pr::Layers) == 8));
+            assert_eq!(t.flags_state[st as usize] & F_SUPPORTS_SNOW != 0, want_support, "snow_support mismatch st={st}");
+            assert_eq!(t.flags_state[st as usize] & F_WATER != 0, d.blocks.has(st, flag::WATER), "water mismatch st={st}");
+            assert_eq!(
+                t.flags_state[st as usize] & F_WATER_SOURCE != 0,
+                blk as u16 == t.water && d.blocks.has(st, flag::FLUID_SOURCE),
+                "water_source mismatch st={st}"
+            );
+        }
     }
 }

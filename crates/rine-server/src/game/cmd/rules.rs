@@ -1,6 +1,9 @@
 //! Game rules (vanilla `GameRules`, 26.3 snake_case ids). Stored in
 //! `<world>/gamerules.txt` as `name=value` lines.
 
+use ahash::AHashMap;
+use std::sync::OnceLock;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     Bool(bool),
@@ -88,6 +91,12 @@ pub struct GameRules {
     path: Option<std::path::PathBuf>,
 }
 
+pub const IDX_ADVANCE_TIME: usize = 0;
+pub const IDX_ADVANCE_WEATHER: usize = 1;
+pub const IDX_COMMAND_BLOCK_OUTPUT: usize = 6;
+pub const IDX_LOG_ADMIN_COMMANDS: usize = 22;
+pub const IDX_SEND_COMMAND_FEEDBACK: usize = 42;
+
 impl GameRules {
     pub fn load(world_dir: &str) -> Self {
         let path = std::path::Path::new(world_dir).join("gamerules.txt");
@@ -95,7 +104,7 @@ impl GameRules {
         if let Ok(t) = std::fs::read_to_string(&path) {
             for l in t.lines() {
                 if let Some((k, v)) = l.split_once('=') {
-                    if let Some(i) = RULES.iter().position(|r| r.name == k.trim()) {
+                    if let Some(i) = Self::index(k.trim()) {
                         values[i] = match RULES[i].default {
                             Value::Bool(_) => Value::Bool(v.trim() == "true"),
                             Value::Int(d) => Value::Int(v.trim().parse().unwrap_or(d)),
@@ -112,9 +121,12 @@ impl GameRules {
     }
 
     /// Index of a rule by id, with or without the `minecraft:` prefix.
+    #[inline]
     pub fn index(name: &str) -> Option<usize> {
+        static INDEX: OnceLock<AHashMap<&'static str, usize>> = OnceLock::new();
+        let idx = INDEX.get_or_init(|| RULES.iter().enumerate().map(|(i, r)| (r.name, i)).collect());
         let n = name.strip_prefix("minecraft:").unwrap_or(name);
-        RULES.iter().position(|r| r.name == n)
+        idx.get(n).copied()
     }
 
     pub fn get(&self, idx: usize) -> Value {
@@ -126,18 +138,25 @@ impl GameRules {
         self.save();
     }
 
-    pub fn bool(&self, name: &str) -> bool {
-        match Self::index(name).map(|i| self.values[i]) {
-            Some(Value::Bool(b)) => b,
-            _ => false,
+    #[inline]
+    pub fn bool_at(&self, idx: usize) -> bool {
+        matches!(self.values.get(idx), Some(Value::Bool(true)))
+    }
+
+    #[inline]
+    pub fn int_at(&self, idx: usize) -> i32 {
+        match self.values.get(idx) {
+            Some(Value::Int(v)) => *v,
+            _ => 0,
         }
     }
 
+    pub fn bool(&self, name: &str) -> bool {
+        Self::index(name).is_some_and(|i| self.bool_at(i))
+    }
+
     pub fn int(&self, name: &str) -> i32 {
-        match Self::index(name).map(|i| self.values[i]) {
-            Some(Value::Int(v)) => v,
-            _ => 0,
-        }
+        Self::index(name).map_or(0, |i| self.int_at(i))
     }
 
     fn save(&self) {
@@ -157,5 +176,20 @@ impl GameRules {
         if let Err(e) = std::fs::write(p, t) {
             tracing::warn!("cannot write {}: {e}", p.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_idx_constants_match() {
+        assert_eq!(GameRules::index("advance_time"), Some(IDX_ADVANCE_TIME));
+        assert_eq!(GameRules::index("advance_weather"), Some(IDX_ADVANCE_WEATHER));
+        assert_eq!(GameRules::index("command_block_output"), Some(IDX_COMMAND_BLOCK_OUTPUT));
+        assert_eq!(GameRules::index("log_admin_commands"), Some(IDX_LOG_ADMIN_COMMANDS));
+        assert_eq!(GameRules::index("send_command_feedback"), Some(IDX_SEND_COMMAND_FEEDBACK));
+        assert_eq!(GameRules::index("minecraft:send_command_feedback"), Some(IDX_SEND_COMMAND_FEEDBACK));
     }
 }

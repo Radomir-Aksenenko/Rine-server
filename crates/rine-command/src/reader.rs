@@ -43,7 +43,15 @@ impl Reader {
         &self.input[from..to]
     }
     /// At least `n` more chars (Brigadier `canRead(int)`).
+    #[inline]
     pub fn can_read_n(&self, n: usize) -> bool {
+        let rem = &self.input.as_bytes()[self.cursor..];
+        if rem.len() < n {
+            return false;
+        }
+        if n <= 1 || (n == 2 && rem[0] < 0x80) {
+            return true;
+        }
         self.remaining().chars().take(n).count() >= n
     }
     #[inline]
@@ -52,110 +60,191 @@ impl Reader {
     }
     #[inline]
     pub fn peek(&self) -> char {
-        self.remaining().chars().next().unwrap_or('\0')
+        let b = self.input.as_bytes();
+        if self.cursor >= b.len() {
+            return '\0';
+        }
+        let c = b[self.cursor];
+        if c < 0x80 {
+            c as char
+        } else {
+            self.input[self.cursor..].chars().next().unwrap_or('\0')
+        }
     }
     /// Char `offset` chars ahead of the cursor.
     pub fn peek_at(&self, offset: usize) -> char {
+        let rem = &self.input.as_bytes()[self.cursor..];
+        if offset == 0 {
+            return self.peek();
+        }
+        if offset < rem.len() && rem[..=offset].iter().all(|&b| b < 0x80) {
+            return rem[offset] as char;
+        }
         self.remaining().chars().nth(offset).unwrap_or('\0')
     }
     #[inline]
     pub fn read(&mut self) -> char {
-        let c = self.peek();
-        self.cursor += c.len_utf8();
-        c
+        let b = self.input.as_bytes();
+        if self.cursor >= b.len() {
+            return '\0';
+        }
+        let c = b[self.cursor];
+        if c < 0x80 {
+            self.cursor += 1;
+            c as char
+        } else {
+            let ch = self.input[self.cursor..].chars().next().unwrap_or('\0');
+            self.cursor += ch.len_utf8();
+            ch
+        }
     }
     #[inline]
     pub fn skip(&mut self) {
-        let c = self.peek();
-        self.cursor += c.len_utf8().max(1).min(self.remaining_len());
-    }
-    pub fn skip_whitespace(&mut self) {
-        while self.can_read() && is_java_whitespace(self.peek()) {
-            self.skip();
+        let b = self.input.as_bytes();
+        if self.cursor >= b.len() {
+            return;
+        }
+        if b[self.cursor] < 0x80 {
+            self.cursor += 1;
+        } else {
+            let c = self.input[self.cursor..].chars().next().unwrap_or('\0');
+            self.cursor += c.len_utf8().max(1).min(self.remaining_len());
         }
     }
+    #[inline]
+    pub fn skip_whitespace(&mut self) {
+        let bytes = self.input.as_bytes();
+        let mut cur = self.cursor;
+        while cur < bytes.len() {
+            let b = bytes[cur];
+            if b < 0x80 {
+                if matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | 0x1C..=0x1F) {
+                    cur += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let c = self.input[cur..].chars().next().unwrap_or('\0');
+                if is_java_whitespace(c) {
+                    cur += c.len_utf8().max(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.cursor = cur;
+    }
 
+    #[inline]
     pub fn is_allowed_number(c: char) -> bool {
         c.is_ascii_digit() || c == '.' || c == '-'
     }
+    #[inline]
     pub fn is_quoted_string_start(c: char) -> bool {
         c == SYNTAX_DOUBLE_QUOTE || c == SYNTAX_SINGLE_QUOTE
     }
+    #[inline]
     pub fn is_allowed_in_unquoted_string(c: char) -> bool {
         c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '+'
     }
 
+    #[inline]
     fn read_number_str(&mut self) -> &str {
         let start = self.cursor;
-        while self.can_read() && Self::is_allowed_number(self.peek()) {
-            self.skip();
+        let bytes = self.input.as_bytes();
+        let mut cur = start;
+        while cur < bytes.len() {
+            let b = bytes[cur];
+            if b.is_ascii_digit() || b == b'.' || b == b'-' {
+                cur += 1;
+            } else {
+                break;
+            }
         }
-        &self.input[start..self.cursor]
+        self.cursor = cur;
+        &self.input[start..cur]
     }
 
     pub fn read_int(&mut self) -> CmdResult<i32> {
         let start = self.cursor;
-        let s = self.read_number_str().to_string();
+        let s = self.read_number_str();
         if s.is_empty() {
             return Err(builtin::expected_int(self));
         }
+        let end = start + s.len();
         match s.parse::<i32>() {
             Ok(v) => Ok(v),
             Err(_) => {
+                let bad = self.input[start..end].to_string();
                 self.cursor = start;
-                Err(builtin::invalid_int(self, &s))
+                Err(builtin::invalid_int(self, &bad))
             }
         }
     }
     pub fn read_long(&mut self) -> CmdResult<i64> {
         let start = self.cursor;
-        let s = self.read_number_str().to_string();
+        let s = self.read_number_str();
         if s.is_empty() {
             return Err(builtin::expected_long(self));
         }
+        let end = start + s.len();
         match s.parse::<i64>() {
             Ok(v) => Ok(v),
             Err(_) => {
+                let bad = self.input[start..end].to_string();
                 self.cursor = start;
-                Err(builtin::invalid_long(self, &s))
+                Err(builtin::invalid_long(self, &bad))
             }
         }
     }
     pub fn read_double(&mut self) -> CmdResult<f64> {
         let start = self.cursor;
-        let s = self.read_number_str().to_string();
+        let s = self.read_number_str();
         if s.is_empty() {
             return Err(builtin::expected_double(self));
         }
-        match parse_java_float(&s) {
+        let end = start + s.len();
+        match parse_java_float(s) {
             Some(v) => Ok(v),
             None => {
+                let bad = self.input[start..end].to_string();
                 self.cursor = start;
-                Err(builtin::invalid_double(self, &s))
+                Err(builtin::invalid_double(self, &bad))
             }
         }
     }
     pub fn read_float(&mut self) -> CmdResult<f32> {
         let start = self.cursor;
-        let s = self.read_number_str().to_string();
+        let s = self.read_number_str();
         if s.is_empty() {
             return Err(builtin::expected_float(self));
         }
-        match parse_java_float(&s).and_then(|_| s.parse::<f32>().ok()) {
+        let end = start + s.len();
+        match parse_java_float(s).and_then(|_| s.parse::<f32>().ok()) {
             Some(v) => Ok(v),
             None => {
+                let bad = self.input[start..end].to_string();
                 self.cursor = start;
-                Err(builtin::invalid_float(self, &s))
+                Err(builtin::invalid_float(self, &bad))
             }
         }
     }
 
+    #[inline]
     pub fn read_unquoted_string(&mut self) -> &str {
         let start = self.cursor;
-        while self.can_read() && Self::is_allowed_in_unquoted_string(self.peek()) {
-            self.skip();
+        let bytes = self.input.as_bytes();
+        let mut cur = start;
+        while cur < bytes.len() {
+            let b = bytes[cur];
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+') {
+                cur += 1;
+            } else {
+                break;
+            }
         }
-        &self.input[start..self.cursor]
+        self.cursor = cur;
+        &self.input[start..cur]
     }
 
     pub fn read_quoted_string(&mut self) -> CmdResult<String> {
@@ -171,6 +260,42 @@ impl Reader {
     }
 
     pub fn read_string_until(&mut self, terminator: char) -> CmdResult<String> {
+        if terminator.is_ascii() {
+            let term = terminator as u8;
+            let bytes = self.input.as_bytes();
+            let mut cur = self.cursor;
+            let mut chunk = cur;
+            let mut out = String::new();
+            while cur < bytes.len() {
+                let b = bytes[cur];
+                if b == b'\\' {
+                    out.push_str(&self.input[chunk..cur]);
+                    cur += 1;
+                    if cur >= bytes.len() {
+                        self.cursor = cur;
+                        return Err(builtin::expected_end_of_quote(self));
+                    }
+                    let nb = bytes[cur];
+                    if nb == term || nb == b'\\' {
+                        out.push(nb as char);
+                        cur += 1;
+                        chunk = cur;
+                    } else {
+                        self.cursor = cur;
+                        let c = self.peek();
+                        return Err(builtin::invalid_escape(self, c));
+                    }
+                } else if b == term {
+                    out.push_str(&self.input[chunk..cur]);
+                    self.cursor = cur + 1;
+                    return Ok(out);
+                } else {
+                    cur += 1;
+                }
+            }
+            self.cursor = cur;
+            return Err(builtin::expected_end_of_quote(self));
+        }
         let mut out = String::new();
         let mut escaped = false;
         while self.can_read() {
@@ -242,7 +367,24 @@ pub fn is_java_whitespace(c: char) -> bool {
 /// least one digit.
 pub fn parse_java_float(s: &str) -> Option<f64> {
     let body = s.strip_prefix('-').unwrap_or(s);
-    if body.is_empty() || body.contains('-') || body.matches('.').count() > 1 || !body.bytes().any(|b| b.is_ascii_digit()) {
+    if body.is_empty() {
+        return None;
+    }
+    let mut dots = 0u32;
+    let mut has_digit = false;
+    for &b in body.as_bytes() {
+        if b == b'-' {
+            return None;
+        } else if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return None;
+            }
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        }
+    }
+    if !has_digit {
         return None;
     }
     s.parse::<f64>().ok()

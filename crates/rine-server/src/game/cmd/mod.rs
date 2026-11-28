@@ -104,14 +104,14 @@ pub struct Commands {
     execs: Vec<Option<Executor>>,
     mods: Vec<Option<Modifier>>,
     packets: [Option<Bytes>; 5],
-    cache: AHashMap<(Box<str>, u8), Result<Arc<Chain>, CmdError>>,
+    cache: [AHashMap<Box<str>, Result<Arc<Chain>, CmdError>>; 5],
 }
 
 impl Commands {
     pub fn new() -> Self {
         let tree = Arc::new(Tree::vanilla());
         let n = tree.nodes.len();
-        let mut c = Self { tree, execs: vec![None; n], mods: vec![None; n], packets: Default::default(), cache: AHashMap::new() };
+        let mut c = Self { tree, execs: vec![None; n], mods: vec![None; n], packets: Default::default(), cache: Default::default() };
         commands::register_all(&mut c);
         c
     }
@@ -159,11 +159,10 @@ impl Commands {
         if let Some(b) = &self.packets[l] {
             return b.clone();
         }
-        let tree = self.tree.clone();
-        let p = rine_protocol::frame::packet(rine_protocol::ids::play::C_COMMANDS, |b| {
-            rine_command::packet::commands_packet_body(&tree, l as u8, b);
+        let tree = &self.tree;
+        let f = crate::out::frame_packet(rine_protocol::ids::play::C_COMMANDS, |b| {
+            rine_command::packet::commands_packet_body(tree, l as u8, b);
         });
-        let f = crate::out::frame(p);
         self.packets[l] = Some(f.clone());
         f
     }
@@ -183,23 +182,26 @@ impl Commands {
             self.execs[id as usize] = Some(Executor::Simple(commands::plugin_command));
         }
         self.packets = Default::default();
-        self.cache.clear();
+        self.clear_cache();
     }
 
     pub fn clear_cache(&mut self) {
-        self.cache.clear();
+        for c in &mut self.cache {
+            c.clear();
+        }
     }
 
-    /// Parse with caching (source-independent results).
+    /// Parse with caching (source-independent results, zero allocation on hits).
     pub fn parse(&mut self, input: &str, level: u8) -> Result<Arc<Chain>, CmdError> {
-        if let Some(r) = self.cache.get(&(Box::<str>::from(input), level)) {
+        let l = level.min(4) as usize;
+        if let Some(r) = self.cache[l].get(input) {
             return r.clone();
         }
-        let res = rine_command::parse(&self.tree, input, &ParseEnv::new(level)).into_chain().map(Arc::new);
-        if self.cache.len() >= CACHE_MAX {
-            self.cache.clear();
+        let res = rine_command::parse(&self.tree, input, &ParseEnv::new(l as u8)).into_chain().map(Arc::new);
+        if self.cache[l].len() >= CACHE_MAX {
+            self.cache[l].clear();
         }
-        self.cache.insert((input.into(), level), res.clone());
+        self.cache[l].insert(Box::from(input), res.clone());
         res
     }
 
@@ -242,24 +244,29 @@ pub struct Ctx<'a> {
     pub stage: usize,
 }
 
+#[inline]
+fn ctx_arg<'s>(c: &'s Context, name: &str) -> &'s Arg {
+    &c.arg(name).unwrap_or_else(|| panic!("missing argument {name}")).value
+}
+
 impl<'a> Ctx<'a> {
     pub fn arg(&self, name: &str) -> &Arg {
-        &self.c.arg(name).unwrap_or_else(|| panic!("missing argument {name}")).value
+        ctx_arg(self.c, name)
     }
     pub fn has(&self, name: &str) -> bool {
         self.c.has(name)
     }
     /// Literal at position `i` in this stage's node list.
+    #[inline]
     pub fn lit(&self, i: usize) -> &'static str {
-        let tree = self.g.cmds.tree.clone();
         let id = self.c.nodes[i].0;
-        tree.node(id).name
+        self.g.cmds.tree.node(id).name
     }
     /// Path of the executing node.
+    #[inline]
     pub fn path(&self) -> &'static str {
-        let tree = self.g.cmds.tree.clone();
-        let id = self.c.command.or(self.c.last).unwrap();
-        tree.node(id).path
+        let Some(id) = self.c.command.or(self.c.last) else { return "" };
+        self.g.cmds.tree.node(id).path
     }
     pub fn int(&self, n: &str) -> i32 {
         match self.arg(n) {
@@ -386,19 +393,19 @@ impl<'a> Ctx<'a> {
     }
     /// `EntityArgument.getOptionalEntities`.
     pub fn optional_entities(&mut self, n: &str) -> CmdResult<Vec<i32>> {
-        let sel = match self.arg(n) {
-            Arg::Selector(s) => (**s).clone(),
+        let sel = match ctx_arg(self.c, n) {
+            Arg::Selector(s) => &**s,
             a => panic!("{n}: not a selector: {a:?}"),
         };
-        select::find_entities(self.g, self.src, &sel)
+        select::find_entities(self.g, self.src, sel)
     }
     /// `EntityArgument.getEntity` (exactly one).
     pub fn entity(&mut self, n: &str) -> CmdResult<i32> {
-        let sel = match self.arg(n) {
-            Arg::Selector(s) => (**s).clone(),
+        let sel = match ctx_arg(self.c, n) {
+            Arg::Selector(s) => &**s,
             a => panic!("{n}: not a selector: {a:?}"),
         };
-        select::find_single_entity(self.g, self.src, &sel)
+        select::find_single_entity(self.g, self.src, sel)
     }
     /// `EntityArgument.getPlayers` (player slots, error when empty).
     pub fn players(&mut self, n: &str) -> CmdResult<Vec<usize>> {
@@ -409,40 +416,43 @@ impl<'a> Ctx<'a> {
         Ok(v)
     }
     pub fn optional_players(&mut self, n: &str) -> CmdResult<Vec<usize>> {
-        let sel = match self.arg(n) {
-            Arg::Selector(s) => (**s).clone(),
+        let sel = match ctx_arg(self.c, n) {
+            Arg::Selector(s) => &**s,
             a => panic!("{n}: not a selector: {a:?}"),
         };
-        select::find_players(self.g, self.src, &sel)
+        select::find_players(self.g, self.src, sel)
     }
     /// `EntityArgument.getPlayer` (exactly one player slot).
     pub fn player(&mut self, n: &str) -> CmdResult<usize> {
-        let sel = match self.arg(n) {
-            Arg::Selector(s) => (**s).clone(),
+        let sel = match ctx_arg(self.c, n) {
+            Arg::Selector(s) => &**s,
             a => panic!("{n}: not a selector: {a:?}"),
         };
-        select::find_single_player(self.g, self.src, &sel)
+        select::find_single_player(self.g, self.src, sel)
     }
     /// `GameProfileArgument.getGameProfiles`: (name, uuid).
     pub fn profiles(&mut self, n: &str) -> CmdResult<Vec<(String, uuid::Uuid)>> {
-        let arg = match self.arg(n) {
-            Arg::Profile(p) => (**p).clone(),
+        let arg = match ctx_arg(self.c, n) {
+            Arg::Profile(p) => &**p,
             a => panic!("{n}: not a profile: {a:?}"),
         };
-        select::resolve_profiles(self.g, self.src, &arg)
+        select::resolve_profiles(self.g, self.src, arg)
     }
     /// `MessageArgument.getMessage` resolved (selectors expanded).
     pub fn message(&mut self, n: &str) -> CmdResult<Text> {
-        let m = match self.arg(n) {
-            Arg::Message(m) => (**m).clone(),
+        let m = match ctx_arg(self.c, n) {
+            Arg::Message(m) => &**m,
             a => panic!("{n}: not a message: {a:?}"),
         };
-        select::resolve_message(self.g, self.src, &m)
+        select::resolve_message(self.g, self.src, m)
     }
     /// `ComponentArgument` resolved for this source.
     pub fn component(&mut self, n: &str) -> CmdResult<Text> {
-        let t = self.nbt(n).clone();
-        select::resolve_component(self.g, self.src, &t)
+        let t = match ctx_arg(self.c, n) {
+            Arg::Nbt(t) => &**t,
+            a => panic!("{n}: not nbt: {a:?}"),
+        };
+        select::resolve_component(self.g, self.src, t)
     }
 
     /// `sendSuccess`.
@@ -552,8 +562,8 @@ impl<'a> Ctx<'a> {
     fn holders_with(&mut self, n: &str, wildcard: bool) -> CmdResult<Vec<commands::scoreboard::Holder>> {
         use commands::scoreboard::Holder;
         use rine_command::args::selector::ScoreHolderArg;
-        let arg = match self.arg(n) {
-            Arg::ScoreHolder(h) => (**h).clone(),
+        let arg = match ctx_arg(self.c, n) {
+            Arg::ScoreHolder(h) => &**h,
             a => panic!("{n}: not a score holder: {a:?}"),
         };
         let v = match arg {
@@ -564,9 +574,9 @@ impl<'a> Ctx<'a> {
                     Vec::new()
                 }
             }
-            ScoreHolderArg::Name(name) => vec![Holder::named(name)],
+            ScoreHolderArg::Name(name) => vec![Holder::named(name.clone())],
             ScoreHolderArg::Selector(sel) => {
-                let ents = select::find_entities(self.g, self.src, &sel)?;
+                let ents = select::find_entities(self.g, self.src, sel)?;
                 if ents.is_empty() {
                     return Err(CmdError::key("argument.entity.notfound.entity"));
                 }
@@ -580,6 +590,13 @@ impl<'a> Ctx<'a> {
     }
     /// `ScoreHolderArgument.getName` (first of the resolved names).
     pub fn score_holder(&mut self, n: &str) -> CmdResult<commands::scoreboard::Holder> {
+        use commands::scoreboard::Holder;
+        use rine_command::args::selector::ScoreHolderArg;
+        if let Arg::ScoreHolder(h) = ctx_arg(self.c, n) {
+            if let ScoreHolderArg::Name(name) = &**h {
+                return Ok(Holder::named(name.clone()));
+            }
+        }
         Ok(self.holders_with(n, false)?.swap_remove(0))
     }
     /// `ScoreHolderArgument.getNames`.
@@ -589,6 +606,20 @@ impl<'a> Ctx<'a> {
     /// `ScoreHolderArgument.getNamesWithDefaultWildcard`.
     pub fn score_holders_wild(&mut self, n: &str) -> CmdResult<Vec<commands::scoreboard::Holder>> {
         self.holders_with(n, true)
+    }
+    /// `ObjectiveArgument.getObjective` (returns internal objective id).
+    pub fn objective_id(&self, n: &str) -> CmdResult<u32> {
+        let name = self.str(n);
+        commands::scoreboard::objective_id(self.g, name)
+            .ok_or_else(|| CmdError::tr("arguments.objective.notFound", vec![lit(name)]))
+    }
+    /// `ObjectiveArgument.getWritableObjective` (returns internal objective id).
+    pub fn writable_objective_id(&self, n: &str) -> CmdResult<u32> {
+        let oid = self.objective_id(n)?;
+        if !commands::scoreboard::objective_writable_id(self.g, oid) {
+            return Err(CmdError::tr("arguments.objective.readonly", vec![lit(self.str(n))]));
+        }
+        Ok(oid)
     }
     /// `ObjectiveArgument.getObjective`.
     pub fn objective(&self, n: &str) -> CmdResult<String> {

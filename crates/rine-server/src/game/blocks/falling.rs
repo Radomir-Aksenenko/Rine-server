@@ -23,6 +23,10 @@ use rine_protocol::BlockPos;
 use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
+const F_FREE: u8 = 1 << 0;
+const F_ANVIL: u8 = 1 << 1;
+const F_WATERLOGGED: u8 = 1 << 2;
+
 struct T {
     /// `FallingBlock.isFree` on fire (`#minecraft:fire`), by block id.
     fire: Vec<bool>,
@@ -32,6 +36,8 @@ struct T {
     /// Concrete state of each concrete powder, by block id (`u16::MAX` otherwise).
     concrete: Vec<u16>,
     anvils: [u16; 3],
+    /// Per-state flags: F_FREE | F_ANVIL | F_WATERLOGGED.
+    flags_state: Vec<u8>,
 }
 
 fn t() -> &'static T {
@@ -45,14 +51,28 @@ fn t() -> &'static T {
                 concrete[b.id as usize] = default_state(&format!("{base}_concrete"));
             }
         }
-        T {
-            fire: block_tag("fire"),
-            water: block_id("water"),
-            lava: block_id("lava"),
-            bubble: block_id("bubble_column"),
-            concrete,
-            anvils: [block_id("anvil"), block_id("chipped_anvil"), block_id("damaged_anvil")],
+        let fire = block_tag("fire");
+        let water = block_id("water");
+        let lava = block_id("lava");
+        let bubble = block_id("bubble_column");
+        let anvils = [block_id("anvil"), block_id("chipped_anvil"), block_id("damaged_anvil")];
+        let mut flags_state = vec![0u8; d.blocks.states.len()];
+        for (idx, flag_slot) in flags_state.iter_mut().enumerate() {
+            let st = idx as u16;
+            let blk = d.blocks.state(st).block;
+            let mut f = 0u8;
+            if d.blocks.is_air(st) || fire[blk as usize] || blk == water || blk == lava || blk == bubble || d.blocks.has(st, flag::REPLACEABLE) {
+                f |= F_FREE;
+            }
+            if anvils.contains(&blk) {
+                f |= F_ANVIL;
+            }
+            if super::props::getb(st, Pr::Waterlogged) {
+                f |= F_WATERLOGGED;
+            }
+            *flag_slot = f;
         }
+        T { fire, water, lava, bubble, concrete, anvils, flags_state }
     })
 }
 
@@ -73,10 +93,9 @@ fn has(st: u16, f: u16) -> bool {
 
 /// `FallingBlock.isFree`: air, fire, a liquid block (`BlockStateBase.liquid`,
 /// which is water, lava and bubble columns) or a replaceable block.
+#[inline]
 pub fn is_free(st: u16) -> bool {
-    let t = t();
-    let blk = block_of(st);
-    is_air(st) || t.fire[blk as usize] || blk == t.water || blk == t.lava || blk == t.bubble || has(st, flag::REPLACEABLE)
+    t().flags_state.get(st as usize).copied().unwrap_or(0) & F_FREE != 0
 }
 
 /// Delay of `getDelayAfterPlace`.
@@ -145,8 +164,9 @@ pub fn breaks_on_landing(st: u16) -> bool {
 }
 
 /// `Fallable.onLand` sound of a placed block: anvils play `SOUND_ANVIL_LAND`.
+#[inline]
 pub fn land_event(st: u16) -> Option<i32> {
-    if t().anvils.contains(&block_of(st)) {
+    if t().flags_state.get(st as usize).copied().unwrap_or(0) & F_ANVIL != 0 {
         Some(1031) // LevelEvent.SOUND_ANVIL_LAND
     } else {
         None
@@ -163,7 +183,11 @@ pub fn stuck_in_water(st: u16, cell: u16) -> bool {
 /// waterlogged), the entity takes over the block without waterlogging.
 fn fall<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     engine::set_block(rs, l, pos, engine::fluid_legacy(st), fl::ALL, UPDATE_LIMIT);
-    let body = if has_prop(st, Pr::Waterlogged) { setb(st, Pr::Waterlogged, false) } else { st };
+    let body = if t().flags_state.get(st as usize).copied().unwrap_or(0) & F_WATERLOGGED != 0 {
+        setb(st, Pr::Waterlogged, false)
+    } else {
+        st
+    };
     if let Some(g) = l.game() {
         crate::game::entity::spawn_falling(g, [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5], body);
     }
@@ -377,5 +401,22 @@ mod tests {
         w.put(pos, s("dragon_egg"));
         dragon_teleport(&mut rs, &mut w, s("dragon_egg"), pos, &mut rng);
         assert_eq!(block_of(w.get(pos)), block_of(s("dragon_egg")));
+    }
+
+    #[test]
+    fn falling_flags_state_matches_rules() {
+        rine_data::init();
+        let d = rine_data::get();
+        let t = t();
+        for st in 0..d.blocks.states.len() as u16 {
+            let blk = block_of(st);
+            let want_free = is_air(st) || t.fire[blk as usize] || blk == t.water || blk == t.lava || blk == t.bubble || has(st, flag::REPLACEABLE);
+            assert_eq!(is_free(st), want_free, "is_free mismatch st={st}");
+            let want_anvil = t.anvils.contains(&blk);
+            assert_eq!(land_event(st).is_some(), want_anvil, "anvil mismatch st={st}");
+            let want_body = if has_prop(st, Pr::Waterlogged) { setb(st, Pr::Waterlogged, false) } else { st };
+            let got_body = if t.flags_state[st as usize] & F_WATERLOGGED != 0 { setb(st, Pr::Waterlogged, false) } else { st };
+            assert_eq!(got_body, want_body, "waterlogged body mismatch st={st}");
+        }
     }
 }

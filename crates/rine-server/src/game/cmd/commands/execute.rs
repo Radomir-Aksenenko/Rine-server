@@ -15,12 +15,13 @@ use crate::game::cmd::{lit, select, Commands, Ctx};
 use crate::game::Game;
 use rine_command::args::block::BlockPredicate;
 use rine_command::args::coords::facing;
+use rine_command::args::selector::ScoreHolderArg;
 use rine_command::args::Arg;
 use rine_command::{CmdError, CmdResult};
 use rine_data::blocks::flag;
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const RELATIONS: [&str; 8] = ["owner", "leasher", "target", "attacker", "vehicle", "controller", "origin", "passengers"];
 const OPS: [&str; 5] = ["=", "<", "<=", ">", ">="];
@@ -283,17 +284,17 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
     match sub(x, 1) {
         "block" => {
             let pos = x.block_pos("pos")?;
-            let pred = match x.arg("block") {
-                Arg::BlockPredicate(p) => (**p).clone(),
+            let pred = match x.c.arg("block").map(|a| &a.value) {
+                Some(Arg::BlockPredicate(p)) => &**p,
                 _ => return Ok(false),
             };
-            Ok(block_test(x.g, &pred, pos))
+            Ok(block_test(x.g, pred, pos))
         }
         "biome" => {
             let pos = x.block_pos("pos")?;
             let biome = biome_at(x.g, pos);
             Ok(match x.arg("biome") {
-                Arg::ResourceOrTag(r) if r.tag => rine_data::get().registries.tag_contains("minecraft:worldgen/biome", &r.id, &biome),
+                Arg::ResourceOrTag(r) if r.tag => rine_data::get().registries.tag_contains("minecraft:worldgen/biome", &r.id, biome),
                 Arg::ResourceOrTag(r) => r.id == biome,
                 _ => false,
             })
@@ -307,23 +308,23 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
             Ok(x.g.world.is_loaded(p[0], p[2]))
         }
         "dimension" => {
-            let d = x.id("dimension").to_string();
-            match dimension(&d) {
+            let d = x.id("dimension");
+            match dimension(d) {
                 Some(dim) => Ok(dim == x.src.dim),
-                None => Err(CmdError::tr("argument.dimension.invalid", vec![lit(&d)])),
+                None => Err(CmdError::tr("argument.dimension.invalid", vec![lit(d)])),
             }
         }
         // loot predicates are not implemented: no predicate holds
         "predicate" => Ok(false),
         "stopwatch" => {
-            let id = x.id("id").to_string();
+            let id = x.id("id");
             let range = match x.arg("range") {
                 Arg::FloatRange(r) => *r,
                 _ => return Ok(false),
             };
-            match stopwatch::elapsed_seconds(x.g, &id) {
+            match stopwatch::elapsed_seconds(x.g, id) {
                 Some(s) => Ok(range.matches(s)),
-                None => Err(CmdError::tr("commands.stopwatch.does_not_exist", vec![lit(&id)])),
+                None => Err(CmdError::tr("commands.stopwatch.does_not_exist", vec![lit(id)])),
             }
         }
         _ => score_test(x),
@@ -333,18 +334,41 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
 /// `checkScore` / `checkScore(range)`.
 fn score_test(x: &mut Ctx) -> CmdResult<bool> {
     let op = sub(x, 4);
-    let t = x.score_holder("target")?;
-    let to = x.objective("targetObjective")?;
+    let mut t_owned = None;
+    let is_named_t = matches!(x.c.arg("target").map(|a| &a.value), Some(Arg::ScoreHolder(h)) if matches!(&**h, ScoreHolderArg::Name(_)));
+    if !is_named_t {
+        t_owned = Some(x.score_holder("target")?);
+    }
+    let toid = x.objective_id("targetObjective")?;
+    let t_name = if let Some(ref h) = t_owned {
+        h.name.as_str()
+    } else if let Some(Arg::ScoreHolder(h)) = x.c.arg("target").map(|a| &a.value) {
+        if let ScoreHolderArg::Name(n) = &**h { n.as_str() } else { "" }
+    } else {
+        ""
+    };
+    let t_val = scoreboard::score_by_id(x.g, t_name, toid);
     if op == "matches" {
         let range = match x.arg("range") {
             Arg::IntRange(r) => *r,
             _ => return Ok(false),
         };
-        return Ok(scoreboard::score(x.g, &t.name, &to).is_some_and(|v| range.matches(v)));
+        return Ok(t_val.is_some_and(|v| range.matches(v)));
     }
-    let s = x.score_holder("source")?;
-    let so = x.objective("sourceObjective")?;
-    let (Some(a), Some(b)) = (scoreboard::score(x.g, &t.name, &to), scoreboard::score(x.g, &s.name, &so)) else { return Ok(false) };
+    let mut s_owned = None;
+    let is_named_s = matches!(x.c.arg("source").map(|a| &a.value), Some(Arg::ScoreHolder(h)) if matches!(&**h, ScoreHolderArg::Name(_)));
+    if !is_named_s {
+        s_owned = Some(x.score_holder("source")?);
+    }
+    let soid = x.objective_id("sourceObjective")?;
+    let s_name = if let Some(ref h) = s_owned {
+        h.name.as_str()
+    } else if let Some(Arg::ScoreHolder(h)) = x.c.arg("source").map(|a| &a.value) {
+        if let ScoreHolderArg::Name(n) = &**h { n.as_str() } else { "" }
+    } else {
+        ""
+    };
+    let (Some(a), Some(b)) = (t_val, scoreboard::score_by_id(x.g, s_name, soid)) else { return Ok(false) };
     Ok(match op {
         "=" => a == b,
         "<" => a < b,
@@ -362,11 +386,11 @@ fn count_test(x: &mut Ctx) -> CmdResult<i32> {
             let kind = sub(x, 2);
             let target = data::target(x, kind, "source")?;
             let tag = data::get_data(x.g, &target)?;
-            let path = match x.arg("path") {
-                Arg::NbtPath(p) => (**p).clone(),
+            let path = match x.c.arg("path").map(|a| &a.value) {
+                Some(Arg::NbtPath(p)) => &**p,
                 _ => return Ok(0),
             };
-            Ok(data::path_count(&path, &tag))
+            Ok(data::path_count(path, &tag))
         }
         // item containers on entities and blocks are not modelled yet
         _ => {
@@ -381,8 +405,15 @@ fn count_test(x: &mut Ctx) -> CmdResult<i32> {
     }
 }
 
+#[inline]
+fn air_state() -> u16 {
+    static AIR: OnceLock<u16> = OnceLock::new();
+    *AIR.get_or_init(|| rine_data::get().blocks.block("minecraft:air").map_or(0, |b| b.default_state as u16))
+}
+
 /// `checkRegions`: matching block count, `None` on the first mismatch.
 fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
+    use rine_world::{ChunkPos, HEIGHT, MIN_Y};
     let skip_air = last(x) == "masked";
     let a = x.block_pos("start")?;
     let b = x.block_pos("end")?;
@@ -394,23 +425,54 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
         return Err(CmdError::tr("commands.execute.blocks.toobig", vec![lit(MAX_TEST_AREA as i32), lit(area as i32)]));
     }
     let off = [d[0] - min[0], d[1] - min[1], d[2] - min[2]];
-    let blocks = &rine_data::get().blocks;
+    let air = air_state();
+    let max_y = MIN_Y + HEIGHT;
     let mut count = 0;
     for z in min[2]..=max[2] {
+        let sz = z >> 4;
+        let dz = (z + off[2]) >> 4;
         for y in min[1]..=max[1] {
+            let sy_in = (MIN_Y..max_y).contains(&y);
+            let dy = y + off[1];
+            let dy_in = (MIN_Y..max_y).contains(&dy);
+            let mut cur_scx = i32::MIN;
+            let mut src_slot = None;
+            let mut cur_dcx = i32::MIN;
+            let mut dst_slot = None;
             for xx in min[0]..=max[0] {
-                let s = x.g.world.get_block(xx, y, z);
-                if skip_air && is_air(blocks.block_of(s).name.as_str()) {
+                let s = if sy_in {
+                    let cx = xx >> 4;
+                    if cx != cur_scx {
+                        cur_scx = cx;
+                        src_slot = x.g.world.chunks.get(&ChunkPos::new(cx, sz));
+                    }
+                    src_slot.map_or(0, |sl| sl.chunk.get(xx & 15, y, z & 15))
+                } else {
+                    0
+                };
+                if skip_air && s == air {
                     continue;
                 }
-                let q = [xx + off[0], y + off[1], z + off[2]];
-                if s != x.g.world.get_block(q[0], q[1], q[2]) {
+                let qx = xx + off[0];
+                let ds = if dy_in {
+                    let dcx = qx >> 4;
+                    if dcx != cur_dcx {
+                        cur_dcx = dcx;
+                        dst_slot = x.g.world.chunks.get(&ChunkPos::new(dcx, dz));
+                    }
+                    dst_slot.map_or(0, |sl| sl.chunk.get(qx & 15, dy, (z + off[2]) & 15))
+                } else {
+                    0
+                };
+                if s != ds {
                     return Ok(None);
                 }
-                if let Some(be_a) = data::block_entity_nbt(x.g, [xx, y, z]) {
-                    let Some(be_b) = data::block_entity_nbt(x.g, q) else { return Ok(None) };
-                    if strip_pos(be_a) != strip_pos(be_b) {
-                        return Ok(None);
+                if src_slot.is_some_and(|sl| !sl.chunk.block_entities.is_empty()) {
+                    if let Some(be_a) = data::block_entity_nbt(x.g, [xx, y, z]) {
+                        let Some(be_b) = data::block_entity_nbt(x.g, [qx, dy, z + off[2]]) else { return Ok(None) };
+                        if strip_pos(be_a) != strip_pos(be_b) {
+                            return Ok(None);
+                        }
                     }
                 }
                 count += 1;
@@ -418,10 +480,6 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
         }
     }
     Ok(Some(count))
-}
-
-fn is_air(name: &str) -> bool {
-    name.strip_prefix("minecraft:").unwrap_or(name) == "air"
 }
 
 /// `saveCustomOnly` comparison: block entity data without x/y/z/id.
@@ -465,7 +523,7 @@ fn store_data(x: &mut Ctx) -> CmdResult<Vec<Source>> {
 /// (WORLD_SURFACE_WG, WORLD_SURFACE, OCEAN_FLOOR_WG, OCEAN_FLOOR,
 /// MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES).
 pub fn height(g: &Game, kind: u8, x: i32, z: i32) -> i32 {
-    use rine_world::{ChunkPos, MIN_Y};
+    use rine_world::{ChunkPos, HEIGHT, MIN_Y};
     let Some(slot) = g.world.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) else { return MIN_Y };
     let i = ((x & 15) + (z & 15) * 16) as usize;
     let ch = &slot.chunk;
@@ -476,10 +534,16 @@ pub fn height(g: &Game, kind: u8, x: i32, z: i32) -> i32 {
         _ => {
             // OCEAN_FLOOR: highest motion-blocking block, fluids excluded
             let blocks = &rine_data::get().blocks;
-            let mut y = MIN_Y + rine_world::HEIGHT - 1;
+            let mut y = (MIN_Y + i32::from(ch.world_surface[i]) - 1).min(MIN_Y + HEIGHT - 1);
             while y >= MIN_Y {
-                let s = ch.get(x & 15, y, z & 15);
-                let f = blocks.state(s).flags;
+                let sy = ((y - MIN_Y) >> 4) as usize;
+                let s = &ch.sections[sy];
+                if s.blocks.is_none() && blocks.is_air(s.single) {
+                    y = MIN_Y + (sy as i32) * 16 - 1;
+                    continue;
+                }
+                let st = ch.get(x & 15, y, z & 15);
+                let f = blocks.state(st).flags;
                 if f & flag::SOLID != 0 && f & (flag::WATER | flag::LAVA) == 0 {
                     break;
                 }
@@ -491,11 +555,20 @@ pub fn height(g: &Game, kind: u8, x: i32, z: i32) -> i32 {
     MIN_Y + i32::from(v)
 }
 
-fn biome_at(g: &Game, p: [i32; 3]) -> String {
+fn biome_at(g: &Game, p: [i32; 3]) -> &'static str {
     use rine_world::ChunkPos;
-    let Some(slot) = g.world.chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return String::new() };
+    let Some(slot) = g.world.chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return "" };
     let id = slot.chunk.biome_at(p[0] & 15, p[1], p[2] & 15);
-    rine_data::get().registries.synced("minecraft:worldgen/biome").name(u32::from(id)).unwrap_or("").to_string()
+    rine_data::get().registries.synced("minecraft:worldgen/biome").name(u32::from(id)).unwrap_or("")
+}
+
+#[inline]
+fn id_eq(qualified: &str, name: &str) -> bool {
+    if name.contains(':') {
+        qualified == name
+    } else {
+        qualified.strip_prefix("minecraft:").unwrap_or(qualified) == name
+    }
 }
 
 /// `BlockPredicate.test(BlockInWorld)`.
@@ -503,10 +576,9 @@ pub fn block_test(g: &Game, pred: &BlockPredicate, pos: [i32; 3]) -> bool {
     let blocks = &rine_data::get().blocks;
     let s = g.world.get_block(pos[0], pos[1], pos[2]);
     let name = blocks.block_of(s).name.as_str();
-    let full = if name.contains(':') { name.to_string() } else { format!("minecraft:{name}") };
     let (ok, props, nbt) = match pred {
-        BlockPredicate::Block { block, props, nbt } => (*block == full, props, nbt),
-        BlockPredicate::Tag { tag, props, nbt } => (rine_data::get().registries.tag_contains("minecraft:block", tag, &full), props, nbt),
+        BlockPredicate::Block { block, props, nbt } => (id_eq(block, name), props, nbt),
+        BlockPredicate::Tag { tag, props, nbt } => (rine_data::get().registries.tag_contains("minecraft:block", tag, name), props, nbt),
     };
     if !ok {
         return false;
