@@ -535,3 +535,141 @@ impl Lvl for Unloaded<'_> {
         0.5
     }
 }
+
+#[test]
+fn data_fast_div_matches_exact_division_all_states() {
+    rine_data::init();
+    let d = &rine_data::get().blocks;
+    let tb = t();
+    let all_p = [
+        P::Facing,
+        P::Powered,
+        P::Power,
+        P::Face,
+        P::Open,
+        P::Half,
+        P::Delay,
+        P::Locked,
+        P::Mode,
+        P::Lit,
+        P::Extended,
+        P::Type,
+        P::Short,
+        P::Triggered,
+        P::Enabled,
+        P::North,
+        P::East,
+        P::South,
+        P::West,
+        P::Shape,
+        P::Attached,
+        P::Disarmed,
+        P::Inverted,
+        P::Hinge,
+        P::HasBook,
+        P::Note,
+        P::Instrument,
+        P::Waterlogged,
+        P::Unstable,
+        P::Attachment,
+        P::InWall,
+    ];
+    for (s, info) in d.states.iter().enumerate() {
+        let st = s as u16;
+        assert_eq!(block(st), info.block, "st={st}");
+        assert_eq!(tb.sflags[st as usize] & sf::UNBREAKABLE != 0, info.hardness < 0.0, "st={st}");
+        let bi = &d.blocks[info.block as usize];
+        let local = s as u32 - bi.min_state;
+        for &p in &all_p {
+            let v = get(st, p);
+            if let Some(pname) = prop_name(p) {
+                if let Some(prop) = bi.props.iter().find(|pr| pr.name == pname) {
+                    if prop.values.len() <= 32 {
+                        let n = prop.values.len() as u32;
+                        let idx = (local / prop.stride) % n;
+                        let isolated = (bi.min_state + idx * prop.stride) as u16;
+                        assert_ne!(v, 255, "st={st} p={pname}");
+                        assert_eq!(v, get(isolated, p), "st={st} p={pname} idx={idx}");
+                        let ns = set(st, p, v);
+                        let n_iso = set(isolated, p, v);
+                        assert_eq!(ns as i32 - st as i32, n_iso as i32 - isolated as i32, "set st={st} p={pname}");
+                        assert_eq!(get(ns, p), v, "roundtrip st={st} p={pname}");
+                    }
+                } else {
+                    assert_eq!(v, 0);
+                }
+            }
+        }
+    }
+    for pw in 0..16u8 {
+        let ws = tb.ids.wire_cross[pw as usize];
+        assert_eq!(get(ws, P::Power), pw);
+        for d_p in [P::North, P::South, P::East, P::West] {
+            assert_eq!(get(ws, d_p), SIDE_SIDE);
+        }
+    }
+}
+
+fn prop_name(p: P) -> Option<&'static str> {
+    Some(match p {
+        P::Facing => "facing",
+        P::Powered => "powered",
+        P::Power => "power",
+        P::Face => "face",
+        P::Open => "open",
+        P::Half => "half",
+        P::Delay => "delay",
+        P::Locked => "locked",
+        P::Mode => "mode",
+        P::Lit => "lit",
+        P::Extended => "extended",
+        P::Type => "type",
+        P::Short => "short",
+        P::Triggered => "triggered",
+        P::Enabled => "enabled",
+        P::North => "north",
+        P::East => "east",
+        P::South => "south",
+        P::West => "west",
+        P::Shape => "shape",
+        P::Attached => "attached",
+        P::Disarmed => "disarmed",
+        P::Inverted => "inverted",
+        P::Hinge => "hinge",
+        P::HasBook => "has_book",
+        P::Note => "note",
+        P::Instrument => "instrument",
+        P::Waterlogged => "waterlogged",
+        P::Unstable => "unstable",
+        P::Attachment => "attachment",
+        P::InWall => "in_wall",
+    })
+}
+
+#[ignore]
+#[test]
+fn bench_redstone_wire_and_piston_clock() {
+    rine_data::init();
+    let mut l = Grid::new();
+    let mut rs = Rs::default();
+    l.floor(-2, 24, -2, 6);
+    for x in 2..=15 {
+        place(&mut rs, &mut l, at(x, 0, 0), "redstone_wire");
+    }
+    place(&mut rs, &mut l, at(16, 0, 0), "repeater[facing=east,delay=1]");
+    place(&mut rs, &mut l, at(17, 0, 0), "sticky_piston[facing=south]");
+    for dz in 1..=6 {
+        place(&mut rs, &mut l, at(17, 0, dz), "slime_block");
+    }
+    let t0 = std::time::Instant::now();
+    for i in 0..5000 {
+        if i % 8 == 0 {
+            place(&mut rs, &mut l, at(1, 0, 0), "redstone_block");
+        } else if i % 8 == 4 {
+            place(&mut rs, &mut l, at(1, 0, 0), "air");
+        }
+        tick(&mut rs, &mut l);
+    }
+    let dt = t0.elapsed();
+    println!("redstone 5000 ticks wire+repeater+6-slime piston: {dt:?}");
+}

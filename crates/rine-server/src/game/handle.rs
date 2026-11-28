@@ -29,14 +29,14 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
     match id {
         S_ACCEPT_TELEPORTATION => {
             let tid = r.varint()?;
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
             if tid == p.tp_id {
                 p.tp_pending = false;
             }
         }
         S_KEEP_ALIVE => {
             let kid = r.i64()?;
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
             if kid == p.ka_id {
                 if let Some(t) = p.ka_sent.take() {
                     p.ping_ms = t.elapsed().as_millis() as i32;
@@ -66,7 +66,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_CHUNK_BATCH_RECEIVED => {
             let d = r.f32()?;
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
             p.unacked = p.unacked.saturating_sub(1);
             p.desired = if d.is_nan() { 0.01 } else { d.clamp(0.01, 64.0) };
             p.max_unacked = 10;
@@ -75,20 +75,20 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             }
         }
         S_CHAT => {
-            let msg = r.string(256)?.to_string();
-            chat(g, slot, &msg);
+            let msg = r.string(256)?;
+            chat(g, slot, msg);
         }
         S_CHAT_COMMAND | S_CHAT_COMMAND_SIGNED => {
-            let cmd = r.string(32767)?.to_string();
-            super::cmd::player_command(g, slot, &cmd);
+            let cmd = r.string(32767)?;
+            super::cmd::player_command(g, slot, cmd);
         }
         55 => {
             // set_command_block
             let pos = r.block_pos()?;
-            let cmd = r.string(32767)?.to_string();
+            let cmd = r.string(32767)?;
             let mode = r.varint()?;
             let flags = r.u8()?;
-            super::cmd::cmdblock::handle_set(g, slot, pos, &cmd, mode, flags);
+            super::cmd::cmdblock::handle_set(g, slot, pos, cmd, mode, flags);
         }
         S_PLAYER_ACTION => {
             let action = r.varint()?;
@@ -127,14 +127,15 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         S_SET_CARRIED_ITEM => {
             let s = r.i16()?;
             if (0..9).contains(&s) {
-                g.player(slot).unwrap().held = s as u8;
+                let Some(p) = g.player(slot) else { return Ok(()) };
+                p.held = s as u8;
                 super::track::equipment_changed(g, slot);
             }
         }
         S_SET_CREATIVE_MODE_SLOT => {
             let s = r.i16()?;
             let count = r.varint()?;
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
             if p.gamemode != 1 {
                 return Ok(());
             }
@@ -160,9 +161,17 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             super::containers::close(g, slot, w);
         }
         S_PUNCH => {
-            let p = g.player(slot).unwrap();
-            let f = out::frame(out::swing(p.eid, 0));
+            let Some(p) = g.player(slot) else { return Ok(()) };
             let eid = p.eid;
+            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+            let f = rine_protocol::frame::encode_packet(C_SWING_ANIMATION, th, |b| {
+                use rine_protocol::Writer;
+                b.w_varint(eid);
+                b.w_varint(0);
+                b.w_varint(1);
+                b.w_varint(6);
+            })
+            .0;
             super::track::send_to_trackers(g, eid, &f);
         }
         S_ATTACK => {
@@ -178,7 +187,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 super::sleep::leave_bed(g, slot);
                 return Ok(());
             }
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
             let before = p.sprinting;
             match action {
                 1 => p.sprinting = true,
@@ -205,7 +214,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_PLAYER_INPUT => {
             let flags = r.u8()?;
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
             let sneak = flags & 0x20 != 0;
             if sneak != p.sneaking {
                 p.sneaking = sneak;
@@ -214,7 +223,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_PLAYER_ABILITIES => {
             let f = r.u8()?;
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
             let mut changed = false;
             if p.gamemode == 1 || p.gamemode == 3 {
                 let fly = f & 0x02 != 0;
@@ -237,10 +246,9 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let _chat = r.varint()?;
             let _colors = r.bool()?;
             let skin = r.u8()?;
-            let p = g.player(slot).unwrap();
-            p.info.skin_parts = skin;
             let max = g.shared.config.view_distance as i32;
-            let p = g.player(slot).unwrap();
+            let Some(p) = g.player(slot) else { return Ok(()) };
+            p.info.skin_parts = skin;
             let nv = (vd as i32).clamp(2, max);
             if nv != p.view {
                 p.view = nv;
@@ -249,11 +257,15 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_PING_REQUEST => {
             let t = r.i64()?;
-            let p = g.player(slot).unwrap();
-            p.send(rine_protocol::frame::packet(63, |b| {
-                use rine_protocol::Writer;
-                b.w_i64(t)
-            }));
+            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+            let Some(p) = g.player(slot) else { return Ok(()) };
+            p.send_frame(
+                rine_protocol::frame::encode_packet(63, th, |b| {
+                    use rine_protocol::Writer;
+                    b.w_i64(t);
+                })
+                .0,
+            );
         }
         _ => {} // chat_ack, session update, tick end, loaded, custom payload...
     }
@@ -261,7 +273,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
 }
 
 fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<(f32, f32)>, on_ground: bool) {
-    let p = g.player(slot).unwrap();
+    let Some(p) = g.player(slot) else { return };
     if p.tp_pending {
         return; // ignore until the client confirmed our teleport
     }
@@ -295,7 +307,7 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
             }
         }
     }
-    let p = g.player(slot).unwrap();
+    let Some(p) = g.player(slot) else { return };
     if let Some((yaw, pitch)) = rot {
         p.yaw = yaw;
         p.pitch = pitch.clamp(-90.0, 90.0);
@@ -304,7 +316,7 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
 }
 
 fn chat(g: &mut Game, slot: usize, msg: &str) {
-    let p = g.player(slot).unwrap();
+    let Some(p) = g.player(slot) else { return };
     let name = p.name.clone();
     let clean: String = msg.chars().filter(|c| !c.is_control() && *c != '§').collect();
     if clean.is_empty() {

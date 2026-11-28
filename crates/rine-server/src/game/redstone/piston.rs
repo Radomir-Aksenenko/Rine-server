@@ -47,7 +47,7 @@ pub fn is_pushable(st: u16, pos: BlockPos, dir: u8, allow_destroy: bool, conn: u
         return false;
     }
     if !is_base(st) {
-        if rine_data::get().blocks.state(st).hardness < 0.0 {
+        if t().sflags[st as usize] & sf::UNBREAKABLE != 0 {
             return false;
         }
         match push_reaction(st) {
@@ -269,13 +269,7 @@ impl<L: Lvl> Res<'_, L> {
     }
 
     fn reorder(&mut self, added: usize, cp: usize) {
-        let v = &mut self.sc.to_push;
-        let len = v.len();
-        let mut out = Vec::with_capacity(len);
-        out.extend_from_slice(&v[..cp]);
-        out.extend_from_slice(&v[len - added..]);
-        out.extend_from_slice(&v[cp..len - added]);
-        *v = out;
+        self.sc.to_push[cp..].rotate_right(added);
     }
 
     fn add_branching(&mut self, from: BlockPos) -> bool {
@@ -295,6 +289,83 @@ impl<L: Lvl> Res<'_, L> {
 
 // ------------------------------------------------------------------ moving
 
+enum DestroyList {
+    Stack([BlockPos; 16], usize),
+    Heap(Vec<BlockPos>),
+}
+
+impl DestroyList {
+    fn from_slice(s: &[BlockPos]) -> Self {
+        if s.len() <= 16 {
+            let mut a = [BlockPos::new(0, 0, 0); 16];
+            a[..s.len()].copy_from_slice(s);
+            Self::Stack(a, s.len())
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[BlockPos] {
+        match self {
+            Self::Stack(a, n) => &a[..*n],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+enum UpdateList {
+    Stack([u16; 32], usize),
+    Heap(Vec<u16>),
+}
+
+impl UpdateList {
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= 32 {
+            Self::Stack([0; 32], 0)
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: u16) {
+        match self {
+            Self::Stack(a, n) if *n < a.len() => {
+                a[*n] = v;
+                *n += 1;
+            }
+            Self::Stack(a, n) => {
+                let mut vec = Vec::with_capacity(*n + 1);
+                vec.extend_from_slice(&a[..*n]);
+                vec.push(v);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u16] {
+        match self {
+            Self::Stack(a, n) => &a[..*n],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+#[inline]
+fn retain_del(arr: &mut [(BlockPos, u16); MAX_PUSH], len: &mut usize, q: BlockPos) {
+    let mut w = 0usize;
+    for r in 0..*len {
+        if arr[r].0 != q {
+            arr[w] = arr[r];
+            w += 1;
+        }
+    }
+    *len = w;
+}
+
 /// `PistonBaseBlock.moveBlocks`.
 fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extending: bool) -> bool {
     let ids = &t().ids;
@@ -304,33 +375,41 @@ fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extend
     }
     let mut sc = std::mem::take(&mut rs.scratch);
     let ok = resolve(&mut sc, l, piston, dir, extending);
-    let to_push = sc.to_push.clone();
-    let to_destroy = sc.to_destroy.clone();
-    rs.scratch = sc;
     if !ok {
+        rs.scratch = sc;
         return false;
     }
+    let push_len = sc.to_push.len();
+    debug_assert!(push_len <= MAX_PUSH);
+    let mut to_push = [BlockPos::new(0, 0, 0); MAX_PUSH];
+    to_push[..push_len].copy_from_slice(&sc.to_push[..push_len]);
+    let to_destroy = DestroyList::from_slice(&sc.to_destroy);
+    rs.scratch = sc;
+
     // `deleteAfterMove`: a HashMap, kept here as insertion-ordered pairs
-    let mut delete_after: Vec<(BlockPos, u16)> = Vec::with_capacity(to_push.len());
-    for &p in &to_push {
-        delete_after.push((p, l.get(p)));
+    let mut delete_after = [(BlockPos::new(0, 0, 0), 0u16); MAX_PUSH];
+    let mut del_len = push_len;
+    for i in 0..push_len {
+        let p = to_push[i];
+        delete_after[i] = (p, l.get(p));
     }
-    let table = java_table_size(to_push.len());
-    let mut to_update: Vec<u16> = Vec::with_capacity(to_push.len() + to_destroy.len());
+    let table = java_table_size(push_len);
+    let destroy_slice = to_destroy.as_slice();
+    let mut to_update = UpdateList::with_capacity(push_len + destroy_slice.len());
     let push_dir = if extending { dir } else { opposite(dir) };
-    for &p in to_destroy.iter().rev() {
+    for &p in destroy_slice.iter().rev() {
         let st = l.get(p);
         drop_resources(l, st, p);
         set_block(rs, l, p, ids.air_state, fl::CLIENTS | fl::KNOWN_SHAPE, UPDATE_LIMIT);
         to_update.push(st);
     }
-    for &old in to_push.iter().rev() {
+    for &old in to_push[..push_len].iter().rev() {
         let pos = rel(old, push_dir);
-        delete_after.retain(|(q, _)| *q != pos);
+        retain_del(&mut delete_after, &mut del_len, pos);
         let actual = set(ids.moving_default, P::Facing, dir);
         set_block(rs, l, pos, actual, fl::NONE | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
         let bs = l.get(old);
-        if let Some(e) = delete_after.iter_mut().find(|(q, _)| *q == old) {
+        if let Some(e) = delete_after[..del_len].iter_mut().find(|(q, _)| *q == old) {
             e.1 = bs;
         }
         add_moving(rs, pos, bs, dir, extending, false);
@@ -341,32 +420,36 @@ fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extend
         let sticky = matches!(kind(l.get(piston)), K::Piston { sticky: true });
         let head = set(set(ids.head_default, P::Facing, dir), P::Type, sticky as u8);
         let ms = set(set(ids.moving_default, P::Facing, dir), P::Type, sticky as u8);
-        delete_after.retain(|(q, _)| *q != arm);
+        retain_del(&mut delete_after, &mut del_len, arm);
         set_block(rs, l, arm, ms, fl::NONE | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
         add_moving(rs, arm, head, dir, true, true);
     }
-    let mut keys: Vec<BlockPos> = delete_after.iter().map(|(p, _)| *p).collect();
-    java_hash_order(&mut keys, table);
+    let mut keys = [BlockPos::new(0, 0, 0); MAX_PUSH];
+    for i in 0..del_len {
+        keys[i] = delete_after[i].0;
+    }
+    java_hash_order(&mut keys[..del_len], table);
     let air = ids.air_state;
-    for &p in &keys {
+    for &p in &keys[..del_len] {
         set_block(rs, l, p, air, fl::MOVE_BY_PISTON | fl::CLIENTS | fl::KNOWN_SHAPE, UPDATE_LIMIT);
     }
-    for &p in &keys {
-        let old = delete_after.iter().find(|(q, _)| *q == p).map(|e| e.1).unwrap_or(air);
+    for &p in &keys[..del_len] {
+        let old = delete_after[..del_len].iter().find(|(q, _)| *q == p).map(|e| e.1).unwrap_or(air);
         indirect_shapes(rs, l, old, p, fl::CLIENTS, UPDATE_LIMIT);
         neighbour_shapes(rs, l, air, p, fl::CLIENTS, UPDATE_LIMIT);
         indirect_shapes(rs, l, air, p, fl::CLIENTS, UPDATE_LIMIT);
     }
+    let upd = to_update.as_slice();
     let mut idx = 0;
-    for &p in to_destroy.iter().rev() {
-        let st = to_update[idx];
+    for &p in destroy_slice.iter().rev() {
+        let st = upd[idx];
         idx += 1;
         after_removal(rs, l, st, p, false);
         indirect_shapes(rs, l, st, p, fl::CLIENTS, UPDATE_LIMIT);
         update_neighbors_at(rs, l, p, block(st));
     }
-    for &p in to_push.iter().rev() {
-        let st = to_update[idx];
+    for &p in to_push[..push_len].iter().rev() {
+        let st = upd[idx];
         idx += 1;
         update_neighbors_at(rs, l, p, block(st));
     }
@@ -395,10 +478,11 @@ pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
     if rs.movers.is_empty() {
         return;
     }
-    let list = std::mem::take(&mut rs.movers);
-    let mut keep = Vec::with_capacity(list.len());
+    let mut list = std::mem::take(&mut rs.movers);
+    let mut keep = std::mem::take(&mut rs.movers_keep);
+    keep.clear();
     let now = l.time();
-    for (pos, uid) in list {
+    for &(pos, uid) in &list {
         let Some(mut m) = rs.moving.get(&pos).copied() else { continue };
         if m.uid != uid {
             continue;
@@ -425,8 +509,10 @@ pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
             keep.push((pos, uid));
         }
     }
+    list.clear();
     let fresh = std::mem::replace(&mut rs.movers, keep);
     rs.movers.extend(fresh);
+    rs.movers_keep = list;
 }
 
 /// `PistonHeadBlock.isFittingBase`.

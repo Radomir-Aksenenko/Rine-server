@@ -106,13 +106,21 @@ fn wrap_degrees(v: f32) -> f32 {
     f
 }
 
+#[inline]
+fn type_name_matches(ty: &str, id: &str) -> bool {
+    if id.contains(':') {
+        ty == id
+    } else {
+        ty.strip_prefix("minecraft:").is_some_and(|short| short == id)
+    }
+}
+
 fn type_matches(g: &Game, eid: i32, id: &str) -> bool {
     let ty = super::feedback::entity_type_id(g, eid);
     if let Some(tag) = id.strip_prefix('#') {
         return entity_tag_contains(tag, ty);
     }
-    let id = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
-    ty == id
+    type_name_matches(ty, id)
 }
 
 /// Entity type tag membership (`#minecraft:skeletons`).
@@ -122,10 +130,28 @@ pub fn entity_tag_contains(tag: &str, ty: &str) -> bool {
     regs.tag_contains("minecraft:entity_type", tag, ty.strip_prefix("minecraft:").unwrap_or(ty))
 }
 
+#[inline]
+fn with_scoreboard_name<R>(g: &Game, player: Option<&crate::game::player::Player>, eid: i32, f: impl FnOnce(&str) -> R) -> R {
+    if let Some(p) = player {
+        return f(&p.name);
+    }
+    if let Some(e) = g.entities.get(eid) {
+        let mut buf = [0u8; 36];
+        return f(e.uuid.hyphenated().encode_lower(&mut buf));
+    }
+    f("")
+}
+
 fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
     let player = g.by_eid.get(&eid).and_then(|&s| g.players[s].as_ref());
     match f {
-        Filter::Name { name, negated } => (plain_name(g, eid) == *name) != *negated,
+        Filter::Name { name, negated } => {
+            let eq = match player {
+                Some(p) => p.name == *name,
+                None => plain_name(g, eid) == *name,
+            };
+            eq != *negated
+        }
         Filter::Type { id, negated } => type_matches(g, eid, id) != *negated,
         Filter::Tag { tag, negated } => {
             let tags = g.ent_meta.get(&eid).map(|m| m.tags.as_slice()).unwrap_or(&[]);
@@ -133,8 +159,14 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
             has != *negated
         }
         Filter::Team { team, negated } => {
-            let cur = super::commands::scoreboard::team_of(g, &scoreboard_name(g, eid));
-            let has = if team.is_empty() { cur.is_none() } else { cur.as_deref() == Some(team.as_str()) };
+            let has = with_scoreboard_name(g, player, eid, |sn| {
+                let cur = super::commands::scoreboard::team_of(g, sn);
+                if team.is_empty() {
+                    cur.is_none()
+                } else {
+                    cur.as_deref() == Some(team.as_str())
+                }
+            });
             has != *negated
         }
         Filter::GameMode { mode, negated } => match player {
@@ -147,13 +179,12 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
         },
         Filter::XRot(r) => rot_matches(r, entity_rot(g, eid)[0]),
         Filter::YRot(r) => rot_matches(r, entity_rot(g, eid)[1]),
-        Filter::Scores(list) => {
-            let name = scoreboard_name(g, eid);
-            list.iter().all(|(obj, r)| match super::commands::scoreboard::score(g, &name, obj) {
+        Filter::Scores(list) => with_scoreboard_name(g, player, eid, |sn| {
+            list.iter().all(|(obj, r)| match super::commands::scoreboard::score(g, sn, obj) {
                 Some(v) => r.matches(v),
                 None => false,
             })
-        }
+        }),
         Filter::Nbt { tag, negated } => {
             let data = super::commands::data::entity_nbt(g, eid);
             super::commands::data::compare_nbt(tag, &data, true) != *negated
@@ -210,27 +241,57 @@ fn sel_pos(sel: &EntitySelector, src: &Source) -> [f64; 3] {
     [sel.x.unwrap_or(src.pos[0]), sel.y.unwrap_or(src.pos[1]), sel.z.unwrap_or(src.pos[2])]
 }
 
-fn sort_and_limit(g: &Game, sel: &EntitySelector, pos: [f64; 3], mut v: Vec<i32>) -> Vec<i32> {
+fn sort_keyed_and_limit(v: Vec<i32>, sort: Sort, limit: usize, mut dist2: impl FnMut(i32) -> f64) -> Vec<i32> {
+    if limit == 0 || v.is_empty() {
+        return Vec::new();
+    }
     if v.len() > 1 {
-        let d2 = |e: &i32| {
-            let p = entity_pos(g, *e).unwrap_or(pos);
-            (p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2) + (p[2] - pos[2]).powi(2)
-        };
-        match sel.sort {
+        match sort {
             Sort::Arbitrary => {}
-            Sort::Nearest => v.sort_by(|a, b| d2(a).total_cmp(&d2(b))),
-            Sort::Furthest => v.sort_by(|a, b| d2(b).total_cmp(&d2(a))),
-            Sort::Random => {
-                // Fisher-Yates with the server RNG
-                for i in (1..v.len()).rev() {
-                    let j = (crate::game::cmd::commands::random::next_u32() as usize) % (i + 1);
-                    v.swap(i, j);
+            Sort::Nearest | Sort::Furthest if limit == 1 => {
+                let nearest = sort == Sort::Nearest;
+                let mut best_eid = v[0];
+                let mut best_d = dist2(best_eid);
+                for &e in &v[1..] {
+                    let d = dist2(e);
+                    let better = if nearest { d.total_cmp(&best_d).is_lt() } else { d.total_cmp(&best_d).is_gt() };
+                    if better {
+                        best_d = d;
+                        best_eid = e;
+                    }
                 }
+                return vec![best_eid];
+            }
+            Sort::Nearest | Sort::Furthest => {
+                let nearest = sort == Sort::Nearest;
+                let mut keyed: Vec<(f64, i32)> = v.into_iter().map(|e| (dist2(e), e)).collect();
+                keyed.sort_by(|a, b| if nearest { a.0.total_cmp(&b.0) } else { b.0.total_cmp(&a.0) });
+                keyed.truncate(limit);
+                return keyed.into_iter().map(|(_, e)| e).collect();
+            }
+            Sort::Random => {
+                let mut out = v;
+                // Fisher-Yates with the server RNG
+                for i in (1..out.len()).rev() {
+                    let j = (crate::game::cmd::commands::random::next_u32() as usize) % (i + 1);
+                    out.swap(i, j);
+                }
+                out.truncate(limit);
+                return out;
             }
         }
     }
-    v.truncate(sel.max_results.max(0) as usize);
-    v
+    let mut out = v;
+    out.truncate(limit);
+    out
+}
+
+fn sort_and_limit(g: &Game, sel: &EntitySelector, pos: [f64; 3], v: Vec<i32>) -> Vec<i32> {
+    let limit = sel.max_results.max(0) as usize;
+    sort_keyed_and_limit(v, sel.sort, limit, |e| {
+        let p = entity_pos(g, e).unwrap_or(pos);
+        (p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2) + (p[2] - pos[2]).powi(2)
+    })
 }
 
 /// Candidate entity ids (non-players) that can match a bounded selector.
@@ -287,11 +348,15 @@ pub fn find_entities(g: &Game, src: &Source, sel: &EntitySelector) -> CmdResult<
             _ => vec![],
         });
     }
+    let limit = if sel.sort == Sort::Arbitrary { sel.max_results.max(0) as usize } else { usize::MAX };
     let mut out = Vec::new();
     let want_players = sel.type_id.as_deref().is_none_or(|t| t == "minecraft:player");
     let want_entities = sel.type_id.as_deref() != Some("minecraft:player");
     if want_players {
         for p in g.players.iter().flatten() {
+            if out.len() >= limit {
+                break;
+            }
             if matches(g, p.eid, sel, pos, aabb) {
                 out.push(p.eid);
             }
@@ -299,6 +364,9 @@ pub fn find_entities(g: &Game, src: &Source, sel: &EntitySelector) -> CmdResult<
     }
     if want_entities {
         for e in entity_candidates(g, sel, pos, aabb) {
+            if out.len() >= limit {
+                break;
+            }
             if matches(g, e, sel, pos, aabb) {
                 out.push(e);
             }
@@ -321,7 +389,7 @@ pub fn find_players(g: &Game, src: &Source, sel: &EntitySelector) -> CmdResult<V
     let aabb = aabb_of(sel, pos);
     if sel.current_entity {
         return Ok(match src.entity.and_then(|e| g.by_eid.get(&e).copied()) {
-            Some(slot) if matches(g, g.players[slot].as_ref().unwrap().eid, sel, pos, aabb) => vec![slot],
+            Some(slot) if g.players[slot].as_ref().is_some_and(|p| matches(g, p.eid, sel, pos, aabb)) => vec![slot],
             _ => vec![],
         });
     }
@@ -601,5 +669,37 @@ fn rot_matches(r: &rine_command::args::misc::FloatRange, rot: f32) -> bool {
         rot >= min || rot <= max
     } else {
         rot >= min && rot <= max
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_name_matches_with_and_without_namespace() {
+        assert!(type_name_matches("minecraft:zombie", "zombie"));
+        assert!(type_name_matches("minecraft:zombie", "minecraft:zombie"));
+        assert!(!type_name_matches("minecraft:zombie", "skeleton"));
+        assert!(!type_name_matches("minecraft:zombie", "minecraft:zombie_villager"));
+        assert!(!type_name_matches("custom:mob", "mob"));
+        assert!(type_name_matches("custom:mob", "custom:mob"));
+    }
+
+    #[test]
+    fn sort_keyed_limit_one_matches_sort() {
+        let ids = vec![10, 20, 30, 40, 50];
+        let dist = |e: i32| match e {
+            10 => 9.0,
+            20 => 4.0,
+            30 => 16.0,
+            40 => 4.0,
+            _ => 25.0,
+        };
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Nearest, 1, dist), vec![20]);
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Nearest, 3, dist), vec![20, 40, 10]);
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Furthest, 1, dist), vec![50]);
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Arbitrary, 0, dist), Vec::<i32>::new());
+        assert_eq!(sort_keyed_and_limit(ids, Sort::Arbitrary, 2, dist), vec![10, 20]);
     }
 }

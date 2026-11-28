@@ -63,6 +63,7 @@ impl CompressScratch {
 
 thread_local! {
     static COMPRESS_SCRATCH: RefCell<CompressScratch> = RefCell::new(CompressScratch::new());
+    static PACKET_SCRATCH: RefCell<BytesMut> = RefCell::new(BytesMut::with_capacity(256));
 }
 
 /// Build a packet body: call `f` to write id + fields into a scratch buffer.
@@ -72,6 +73,28 @@ pub fn packet(id: i32, f: impl FnOnce(&mut BytesMut)) -> BytesMut {
     b.w_varint(id);
     f(&mut b);
     b
+}
+
+/// Build and frame a packet using thread-local payload scratch and exact output
+/// capacity (`BytesMut::freeze` avoids refcount heap allocation when uncloned).
+#[inline]
+pub fn encode_packet(id: i32, threshold: i32, f: impl FnOnce(&mut BytesMut)) -> Frame {
+    PACKET_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut b) => {
+            b.clear();
+            b.w_varint(id);
+            f(&mut b);
+            let frame = encode_frame(&b, threshold);
+            if b.capacity() > SCRATCH_CAP_CAP {
+                *b = BytesMut::with_capacity(SCRATCH_CAP_KEEP);
+            }
+            frame
+        }
+        Err(_) => {
+            let b = packet(id, f);
+            encode_frame(&b, threshold)
+        }
+    })
 }
 
 fn write_uncompressed_with_zero_dl(payload: &[u8]) -> Frame {
@@ -298,5 +321,78 @@ mod tests {
         }
         let el = start.elapsed();
         println!("encode_frame 10k x 16KiB: {:?} (total {} KiB)", el, bytes / 1024);
+    }
+
+    #[test]
+    fn encode_packet_matches_packet_plus_encode_frame() {
+        for th in [-1, 256] {
+            let mut d = FrameDecoder { threshold: th, ..Default::default() };
+            let mut frames = Vec::new();
+            for i in 0..200i32 {
+                let sz = if i % 25 == 0 { 400 } else { 18 };
+                let write = |b: &mut BytesMut| {
+                    b.w_varint(i);
+                    for j in 0..sz {
+                        b.w_u8(((i + j) & 0xFF) as u8);
+                    }
+                };
+                let expected = encode_frame(&packet(47, write), th);
+                let actual = encode_packet(47, th, write);
+                assert_eq!(&actual.0[..], &expected.0[..], "th={th} i={i}");
+                frames.push(actual);
+            }
+            for (i, f) in frames.into_iter().enumerate() {
+                d.feed(&f.0);
+                let got = d.next().unwrap().unwrap();
+                let exp = packet(47, |b| {
+                    let sz = if i % 25 == 0 { 400 } else { 18 };
+                    b.w_varint(i as i32);
+                    for j in 0..sz {
+                        b.w_u8(((i + j) & 0xFF) as u8);
+                    }
+                });
+                assert_eq!(&got[..], &exp[..]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_encode_small_frames_100k() {
+        let start = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for i in 0..100_000i32 {
+            let p = packet(47, |b| {
+                b.w_varint(i);
+                b.w_i16(12);
+                b.w_i16(-3);
+                b.w_i16(8);
+                b.w_u8(64);
+                b.w_u8(0);
+            });
+            let f = encode_frame(&p, 256);
+            bytes += f.0.len();
+        }
+        let el_frame = start.elapsed();
+
+        let start2 = std::time::Instant::now();
+        let mut bytes2 = 0usize;
+        for i in 0..100_000i32 {
+            let f = encode_packet(47, 256, |b| {
+                b.w_varint(i);
+                b.w_i16(12);
+                b.w_i16(-3);
+                b.w_i16(8);
+                b.w_u8(64);
+                b.w_u8(0);
+            });
+            bytes2 += f.0.len();
+        }
+        let el_pkt = start2.elapsed();
+        println!(
+            "encode small frames 100k: packet+encode_frame={el_frame:?} ({} KiB), encode_packet={el_pkt:?} ({} KiB)",
+            bytes / 1024,
+            bytes2 / 1024
+        );
     }
 }

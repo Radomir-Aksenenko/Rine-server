@@ -223,6 +223,7 @@ pub struct Rs {
     pub moving: AHashMap<BlockPos, Moving>,
     /// Block entity ticker order of moving pistons.
     pub movers: Vec<(BlockPos, u64)>,
+    pub movers_keep: Vec<(BlockPos, u64)>,
     pub next_uid: u64,
     pub daylight: AHashSet<BlockPos>,
     /// `Level.redstoneUpdateInfos` (torch burnout).
@@ -255,6 +256,7 @@ impl Default for Rs {
             comparators: AHashMap::new(),
             moving: AHashMap::new(),
             movers: Vec::new(),
+            movers_keep: Vec::new(),
             next_uid: 0,
             daylight: AHashSet::new(),
             torch_toggles: VecDeque::new(),
@@ -346,6 +348,7 @@ pub fn rel_n(p: BlockPos, d: u8, n: i32) -> BlockPos {
 }
 
 /// `Vec3i.hashCode` followed by `HashMap.hash`.
+#[inline]
 fn java_hash(p: BlockPos) -> u32 {
     let h = (p.y.wrapping_add(p.z.wrapping_mul(31))).wrapping_mul(31).wrapping_add(p.x) as u32;
     h ^ (h >> 16)
@@ -355,7 +358,19 @@ fn java_hash(p: BlockPos) -> u32 {
 /// inserted in `order`, with table size `cap` (power of two).
 pub fn java_hash_order(order: &mut [BlockPos], cap: usize) {
     let mask = (cap - 1) as u32;
-    // stable: equal buckets keep insertion order (linked bins)
+    if order.len() <= 16 {
+        let n = order.len();
+        let mut keyed = [(0u32, BlockPos::new(0, 0, 0)); 16];
+        for i in 0..n {
+            keyed[i] = (java_hash(order[i]) & mask, order[i]);
+        }
+        // stable: equal buckets keep insertion order (linked bins)
+        keyed[..n].sort_by_key(|&(b, _)| b);
+        for i in 0..n {
+            order[i] = keyed[i].1;
+        }
+        return;
+    }
     order.sort_by_key(|p| java_hash(*p) & mask);
 }
 
@@ -380,10 +395,12 @@ pub fn fluid_legacy(st: u16) -> u16 {
     }
 }
 
+#[inline]
 fn is_diode(st: u16) -> bool {
     matches!(kind(st), K::Repeater | K::Comparator)
 }
 
+#[inline]
 fn is_rail(st: u16) -> bool {
     matches!(kind(st), K::Rail | K::PoweredRail | K::ActivatorRail | K::DetectorRail)
 }
@@ -1403,6 +1420,7 @@ pub fn update_from_neighbour_shapes<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos
 
 // ------------------------------------------------------------------ wire
 
+#[inline]
 pub fn side_prop(d: u8) -> P {
     match d {
         NORTH => P::North,
@@ -1412,6 +1430,7 @@ pub fn side_prop(d: u8) -> P {
     }
 }
 
+#[inline]
 fn wire_can_survive_on(st: u16) -> bool {
     sturdy(st, UP) || block(st) == t().ids.hopper
 }
@@ -1420,20 +1439,19 @@ fn wire_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     wire_can_survive_on(l.get(rel(pos, DOWN)))
 }
 
+#[inline]
 fn is_cross(st: u16) -> bool {
     HORIZONTAL.iter().all(|&d| get(st, side_prop(d)) != SIDE_NONE)
 }
 
+#[inline]
 fn is_dot(st: u16) -> bool {
     HORIZONTAL.iter().all(|&d| get(st, side_prop(d)) == SIDE_NONE)
 }
 
+#[inline]
 fn cross_state(power: u8) -> u16 {
-    let mut s = set(t().ids.wire_default, P::Power, power);
-    for d in HORIZONTAL {
-        s = set(s, side_prop(d), SIDE_SIDE);
-    }
-    s
+    t().ids.wire_cross[(power & 15) as usize]
 }
 
 fn should_connect_at<L: Lvl>(rs: &Rs, l: &L, pos: BlockPos) -> bool {

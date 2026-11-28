@@ -250,9 +250,21 @@ fn code_of(p: P, v: &str, idx: usize) -> u8 {
 struct Ph {
     stride: u32,
     n: u32,
+    stride_recip: u64,
+    n_recip: u64,
     to_code: [u8; 32],
     /// value index by code, 255 when the code is not a value.
     from_code: [u8; 32],
+}
+
+#[inline(always)]
+fn calc_recip(d: u32) -> u64 {
+    ((1u64 << 32) + d as u64 - 1) / d as u64
+}
+
+#[inline(always)]
+fn fast_div(x: u32, recip: u64) -> u32 {
+    ((x as u64).wrapping_mul(recip) >> 32) as u32
 }
 
 /// What a block does in the redstone engine.
@@ -337,6 +349,7 @@ pub mod sf {
     pub const FULL: u8 = 2;
     pub const AIR: u8 = 4;
     pub const ANALOG: u8 = 8;
+    pub const UNBREAKABLE: u8 = 16;
 }
 
 pub struct Tables {
@@ -347,6 +360,8 @@ pub struct Tables {
     min_state: Vec<u32>,
     ph: Vec<Ph>,
     handles: Vec<[u16; NP]>,
+    pub state_block: Vec<u16>,
+    pub state_kind: Vec<K>,
     /// Per state: `sf` flags.
     pub sflags: Vec<u8>,
     /// Per state: face sturdiness, bit `face * 3 + t` for t = 0 full, 1 center, 2 rigid.
@@ -376,6 +391,7 @@ pub struct Ids {
     pub wire_default: u16,
     pub head_default: u16,
     pub moving_default: u16,
+    pub wire_cross: [u16; 16],
 }
 
 pub fn t() -> &'static Tables {
@@ -386,33 +402,34 @@ pub fn t() -> &'static Tables {
 /// Block id of a state.
 #[inline]
 pub fn block(st: u16) -> u16 {
-    rine_data::get().blocks.states[st as usize].block
+    t().state_block[st as usize]
 }
 
 #[inline]
 pub fn kind(st: u16) -> K {
-    let t = t();
-    t.kind[block(st) as usize]
+    t().state_kind[st as usize]
 }
 
 /// Code of property `p` in `st` (0 when the block lacks it).
 #[inline]
 pub fn get(st: u16, p: P) -> u8 {
     let t = t();
-    let b = block(st) as usize;
+    let b = t.state_block[st as usize] as usize;
     let h = t.handles[b][p as usize];
     if h == u16::MAX {
         return 0;
     }
     let ph = &t.ph[h as usize];
-    let idx = ((st as u32 - t.min_state[b]) / ph.stride) % ph.n;
+    let local = st as u32 - t.min_state[b];
+    let q = fast_div(local, ph.stride_recip);
+    let idx = q - fast_div(q, ph.n_recip) * ph.n;
     ph.to_code[idx as usize]
 }
 
 #[inline]
 pub fn has(st: u16, p: P) -> bool {
     let t = t();
-    t.handles[block(st) as usize][p as usize] != u16::MAX
+    t.handles[t.state_block[st as usize] as usize][p as usize] != u16::MAX
 }
 
 #[inline]
@@ -420,11 +437,9 @@ pub fn on(st: u16, p: P) -> bool {
     get(st, p) != 0
 }
 
-/// `st` with property `p` set to `code`; unchanged when not applicable.
 #[inline]
-pub fn set(st: u16, p: P, code: u8) -> u16 {
-    let t = t();
-    let b = block(st) as usize;
+fn set_with(t: &Tables, st: u16, p: P, code: u8) -> u16 {
+    let b = t.state_block[st as usize] as usize;
     let h = t.handles[b][p as usize];
     if h == u16::MAX || code >= 32 {
         return st;
@@ -435,8 +450,15 @@ pub fn set(st: u16, p: P, code: u8) -> u16 {
         return st;
     }
     let local = st as u32 - t.min_state[b];
-    let cur = (local / ph.stride) % ph.n;
+    let q = fast_div(local, ph.stride_recip);
+    let cur = q - fast_div(q, ph.n_recip) * ph.n;
     (t.min_state[b] + local - cur * ph.stride + new as u32 * ph.stride) as u16
+}
+
+/// `st` with property `p` set to `code`; unchanged when not applicable.
+#[inline]
+pub fn set(st: u16, p: P, code: u8) -> u16 {
+    set_with(t(), st, p, code)
 }
 
 #[inline]
@@ -915,6 +937,8 @@ fn build() -> Tables {
         min_state: Vec::with_capacity(nb),
         ph: Vec::new(),
         handles: Vec::with_capacity(nb),
+        state_block: Vec::with_capacity(b.states.len()),
+        state_kind: Vec::with_capacity(b.states.len()),
         sflags: vec![0; b.states.len()],
         sturdy: vec![0; b.states.len()],
         ids: Ids {
@@ -938,6 +962,7 @@ fn build() -> Tables {
             wire_default: 0,
             head_default: 0,
             moving_default: 0,
+            wire_cross: [0; 16],
         },
     };
     let mut never = vec![false; nb];
@@ -959,7 +984,15 @@ fn build() -> Tables {
         for (pi, pname) in PROP_NAMES.iter().enumerate() {
             let Some(prop) = bi.props.iter().find(|p| p.name == *pname) else { continue };
             let p = ALL_P[pi];
-            let mut ph = Ph { stride: prop.stride, n: prop.values.len() as u32, to_code: [0; 32], from_code: [255; 32] };
+            let pn = prop.values.len() as u32;
+            let mut ph = Ph {
+                stride: prop.stride,
+                n: pn,
+                stride_recip: calc_recip(prop.stride.max(1)),
+                n_recip: calc_recip(pn.max(1)),
+                to_code: [0; 32],
+                from_code: [255; 32],
+            };
             for (vi, v) in prop.values.iter().enumerate().take(32) {
                 let c = code_of(p, v, vi);
                 ph.to_code[vi] = c;
@@ -976,6 +1009,8 @@ fn build() -> Tables {
     let mut shape_mask = vec![u32::MAX; b.shapes.len()];
     for (s, info) in b.states.iter().enumerate() {
         let bid = info.block as usize;
+        tb.state_block.push(info.block);
+        tb.state_kind.push(tb.kind[bid]);
         let mut f = 0u8;
         if info.flags & flag::AIR != 0 {
             f |= sf::AIR;
@@ -989,6 +1024,9 @@ fn build() -> Tables {
         }
         if analog_b[bid] {
             f |= sf::ANALOG;
+        }
+        if info.hardness < 0.0 {
+            f |= sf::UNBREAKABLE;
         }
         tb.sflags[s] = f;
         if leaves[bid] {
@@ -1037,5 +1075,13 @@ fn build() -> Tables {
     tb.ids.wire_default = b.default_state("redstone_wire");
     tb.ids.head_default = b.default_state("piston_head");
     tb.ids.moving_default = b.default_state("moving_piston");
+    let wire_def = tb.ids.wire_default;
+    for pw in 0..16u8 {
+        let mut s = set_with(&tb, wire_def, P::Power, pw);
+        for p in [P::North, P::East, P::South, P::West] {
+            s = set_with(&tb, s, p, SIDE_SIDE);
+        }
+        tb.ids.wire_cross[pw as usize] = s;
+    }
     tb
 }
