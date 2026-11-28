@@ -75,6 +75,12 @@ pub fn create_entity(g: &mut Game, src: &Source, ty: &str, pos: [f64; 3], tag: &
     e.pos = pos;
     e.sent_pos = pos;
     e.sent_vel = e.vel;
+    if let Kind::Mob(m) = &mut e.kind {
+        m.y_head_rot = e.rot[0];
+        m.y_body_rot = e.rot[0];
+        m.sent_rot = e.rot;
+        m.sent_head_rot = e.rot[0];
+    }
     if let Some(u) = tag.get_uuid("UUID") {
         let used = g.entities.list.iter().any(|x| x.uuid == u) || g.players.iter().flatten().any(|p| p.uuid == u);
         if used {

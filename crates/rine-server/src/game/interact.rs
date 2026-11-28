@@ -584,8 +584,91 @@ const WEAK_SOUND: &str = "minecraft:entity.player.attack.weak";
 const NODAMAGE_SOUND: &str = "minecraft:entity.player.attack.nodamage";
 const SWEEP_SOUND: &str = "minecraft:entity.player.attack.sweep";
 
-/// `Player.attack` for a player target (serverbound `attack`): strength scale,
-/// critical hit, sprint knockback, the attack sounds and the victim's hurt.
+fn weapon_damage(item_id: u32) -> f32 {
+    static LUT: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let tbl = LUT.get_or_init(|| {
+        let items = &rine_data::get().items;
+        items
+            .items
+            .iter()
+            .map(|info| {
+                let n = info.name.as_str();
+                match n {
+                    "wooden_sword" | "golden_sword" => 4.0,
+                    "stone_sword" | "copper_sword" => 5.0,
+                    "iron_sword" => 6.0,
+                    "diamond_sword" => 7.0,
+                    "netherite_sword" => 8.0,
+                    "wooden_axe" | "golden_axe" => 7.0,
+                    "stone_axe" | "copper_axe" | "diamond_axe" | "trident" => 9.0,
+                    "iron_axe" => 9.0,
+                    "netherite_axe" => 10.0,
+                    "wooden_pickaxe" | "golden_pickaxe" => 2.0,
+                    "stone_pickaxe" | "copper_pickaxe" => 3.0,
+                    "iron_pickaxe" => 4.0,
+                    "diamond_pickaxe" => 5.0,
+                    "netherite_pickaxe" | "mace" => 6.0,
+                    "wooden_shovel" | "golden_shovel" => 2.5,
+                    "stone_shovel" | "copper_shovel" => 3.5,
+                    "iron_shovel" => 4.5,
+                    "diamond_shovel" => 5.5,
+                    "netherite_shovel" => 6.5,
+                    _ => ATTACK_DAMAGE,
+                }
+            })
+            .collect()
+    });
+    tbl.get(item_id as usize).copied().unwrap_or(ATTACK_DAMAGE)
+}
+
+/// Broadcasts `C_DAMAGE_EVENT` for any entity to its trackers (and attacker if out of tracker range).
+pub fn broadcast_entity_damage(g: &mut Game, eid: i32, cause: &str, attacker: Option<i32>) {
+    let ty = damage_type_id(cause);
+    let (cause_id, direct_id) = attacker.map_or((0, 0), |e| (e + 1, e + 1));
+    let hurt_f = out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_DAMAGE_EVENT, |b| {
+        use rine_protocol::Writer;
+        b.w_varint(eid);
+        b.w_varint(ty);
+        b.w_varint(cause_id);
+        b.w_varint(direct_id);
+        b.w_bool(false);
+    }));
+    g.entities.extra.push((eid, hurt_f.clone()));
+    if let Some(ae) = attacker {
+        if let Some(&si) = g.by_eid.get(&ae) {
+            if let Some(a) = g.players[si].as_mut() {
+                if !a.tracked.contains(&eid) {
+                    a.out.push(hurt_f);
+                }
+            }
+        }
+    }
+}
+
+/// `Monster.doHurtTarget` -> `ServerPlayer.hurtServer`, scaled by vanilla difficulty.
+pub fn damage_from_mob(g: &mut Game, slot: usize, base_dmg: f32, mob_eid: i32, mob_pos: [f64; 3]) -> bool {
+    let diff = super::cmd::commands::world::difficulty(g);
+    let dmg = match diff {
+        0 => 0.0,
+        1 => (base_dmg * 0.5 + 1.0).min(base_dmg),
+        3 => base_dmg * 1.5,
+        _ => base_dmg,
+    };
+    if dmg <= 0.0 {
+        return false;
+    }
+    let ok = hurt(g, slot, dmg, "mob_attack", Some((mob_eid, mob_pos)));
+    if ok {
+        if let Some(p) = g.players.get_mut(slot).and_then(|o| o.as_mut()) {
+            let peid = p.eid;
+            let m = p.vel;
+            p.send(out::entity_motion(peid, m[0], m[1], m[2]));
+        }
+    }
+    ok
+}
+
+/// `Player.attack` for player or mob targets (serverbound `attack`).
 pub fn attack(g: &mut Game, slot: usize, target: i32) {
     let Some(a) = g.player(slot) else { return };
     if a.dead || a.gamemode == 3 {
@@ -596,22 +679,89 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
     let vel_sq = a.vel[0] * a.vel[0] + a.vel[2] * a.vel[2];
     let held = a.inv.hotbar(a.held).item;
     let sword = rine_data::get().items.get(held).is_some_and(|i| i.name.ends_with("_sword"));
-    let Some(&ts) = g.by_eid.get(&target) else { return };
-    if ts == slot {
+    let base_dmg = weapon_damage(held);
+
+    // 1. Player target branch
+    if let Some(&ts) = g.by_eid.get(&target) {
+        if ts == slot {
+            return;
+        }
+        let Some(t) = g.players[ts].as_ref() else { return };
+        let d2: f64 = (0..3).map(|i| (t.pos[i] - apos[i]).powi(2)).sum();
+        if d2 > 36.0 || t.gamemode == 3 {
+            return;
+        }
+        let teid = t.eid;
+        let scale = ((ticks as f32 + 0.5) / ATTACK_DELAY_TICKS).clamp(0.0, 1.0);
+        let full = scale > 0.9;
+        let sprint_hit = sprinting && full;
+        let crit = full && !sprinting && fall > 0.0 && !on_ground && super::survival::crit_terrain_ok(g, apos, eye);
+        let mut dmg = base_dmg * (0.2 + scale * scale * 0.8);
+        if crit {
+            dmg *= 1.5;
+        }
+        let sweep = full && !crit && !sprint_hit && on_ground && sword && vel_sq < SWEEP_SPEED_SQ;
+
+        if let Some(a) = g.player(slot) {
+            a.attack_ticks = 0;
+        }
+        if sprint_hit {
+            attack_sound(g, KNOCKBACK_SOUND, apos);
+        }
+        if !hurt(g, ts, dmg, "player", Some((aeid, apos))) {
+            attack_sound(g, NODAMAGE_SOUND, apos);
+            return;
+        }
+        if sprint_hit {
+            let yaw = ayaw.to_radians() as f64;
+            if let Some(v) = g.players[ts].as_mut() {
+                knock(v, 0.5, yaw.sin(), -yaw.cos());
+            }
+            if let Some(a) = g.player(slot) {
+                a.sprinting = false;
+            }
+            super::track::flags_changed(g, slot);
+        }
+        if let Some(v) = g.players[ts].as_mut() {
+            let m = v.vel;
+            v.send(out::entity_motion(teid, m[0], m[1], m[2]));
+        }
+        if sweep {
+            attack_sound(g, SWEEP_SOUND, apos);
+        }
+        if crit {
+            attack_sound(g, CRIT_SOUND, apos);
+            let f = out::frame(out::animate(teid, 1));
+            super::track::send_to_trackers(g, aeid, &f);
+            if let Some(a) = g.player(slot) {
+                a.out.push(f);
+            }
+        } else if !sweep {
+            attack_sound(g, if full { STRONG_SOUND } else { WEAK_SOUND }, apos);
+        }
+        super::durability::on_attack(g, slot);
+        super::survival::exhaust(g, slot, super::survival::EXHAUSTION_ATTACK);
         return;
     }
-    let Some(t) = g.players[ts].as_ref() else { return };
-    let d2: f64 = (0..3).map(|i| (t.pos[i] - apos[i]).powi(2)).sum();
-    if d2 > 36.0 || t.gamemode == 3 {
+
+    // 2. Non-player mob target branch
+    let Some(idx) = g.entities.slot_of(target) else { return };
+    let (mid, mpos, mty, on_g) = {
+        let e = &g.entities.list[idx];
+        if e.removed || !matches!(e.kind, entity::Kind::Mob(_)) {
+            return;
+        }
+        (e.eid, e.mid(), e.ty, e.on_ground)
+    };
+    let d2: f64 = (0..3).map(|i| (mpos[i] - apos[i]).powi(2)).sum();
+    if d2 > 36.0 {
         return;
     }
-    let teid = t.eid;
-    // the strength scale is read before onAttack restarts the cooldown
     let scale = ((ticks as f32 + 0.5) / ATTACK_DELAY_TICKS).clamp(0.0, 1.0);
     let full = scale > 0.9;
     let sprint_hit = sprinting && full;
     let crit = full && !sprinting && fall > 0.0 && !on_ground && super::survival::crit_terrain_ok(g, apos, eye);
-    let mut dmg = ATTACK_DAMAGE * (0.2 + scale * scale * 0.8);
+    let mut dmg = base_dmg * (0.2 + scale * scale * 0.8);
     if crit {
         dmg *= 1.5;
     }
@@ -623,33 +773,57 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
     if sprint_hit {
         attack_sound(g, KNOCKBACK_SOUND, apos);
     }
-    if !hurt(g, ts, dmg, "player", Some((aeid, apos))) {
+
+    let tick_now = g.tick;
+    let invuln = g.ent_meta.get(&mid).is_some_and(|m| m.invulnerable);
+    let (res, m_pos_exact, mut rng_seed) = {
+        let e = &mut g.entities.list[idx];
+        let p = e.pos;
+        let mut v = e.vel;
+        let entity::Kind::Mob(mob) = &mut e.kind else { return };
+        let res = entity::ai::hurt_mob(mob, p, &mut v, on_g, invuln, dmg, "player_attack", Some(slot), Some(apos), tick_now);
+        if res.applied && sprint_hit {
+            let yaw = ayaw.to_radians() as f64;
+            entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.5, yaw.sin(), -yaw.cos());
+        }
+        e.vel = v;
+        (res, p, mob.rng)
+    };
+
+    if !res.applied {
         attack_sound(g, NODAMAGE_SOUND, apos);
         return;
     }
     if sprint_hit {
-        // causeExtraKnockback: +0.5 from the sprint, and the attacker's sprint stops
-        let yaw = ayaw.to_radians() as f64;
-        if let Some(v) = g.players[ts].as_mut() {
-            knock(v, 0.5, yaw.sin(), -yaw.cos());
-        }
         if let Some(a) = g.player(slot) {
             a.sprinting = false;
         }
         super::track::flags_changed(g, slot);
     }
-    // the victim's client applies the velocity itself
-    if let Some(v) = g.players[ts].as_mut() {
-        let m = v.vel;
-        v.send(out::entity_motion(teid, m[0], m[1], m[2]));
+    if res.took_full {
+        broadcast_entity_damage(g, mid, "player", Some(aeid));
+        g.entities.extra.push((mid, out::frame(out::entity_motion(mid, res.knock_vel[0], res.knock_vel[1], res.knock_vel[2]))));
+    }
+    if res.died {
+        g.entities.extra.push((mid, out::frame(out::entity_event(mid, 3))));
+        if g.rules.bool("do_mob_loot") {
+            for st in entity::ai::mob_drops(mty, &mut rng_seed) {
+                entity::spawn_item(
+                    g,
+                    [m_pos_exact[0], m_pos_exact[1] + 0.5, m_pos_exact[2]],
+                    [(entity::rand_f64(rng_seed) - 0.5) * 0.2, 0.2, (entity::rand_f64(rng_seed ^ 1) - 0.5) * 0.2],
+                    st,
+                    10,
+                );
+            }
+        }
     }
     if sweep {
         attack_sound(g, SWEEP_SOUND, apos);
     }
     if crit {
         attack_sound(g, CRIT_SOUND, apos);
-        // ServerPlayer.crit: the target's animation goes to the attacker's trackers and to the attacker
-        let f = out::frame(out::animate(teid, 1));
+        let f = out::frame(out::animate(mid, 1));
         super::track::send_to_trackers(g, aeid, &f);
         if let Some(a) = g.player(slot) {
             a.out.push(f);

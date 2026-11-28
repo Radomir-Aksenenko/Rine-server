@@ -79,8 +79,11 @@ pub fn defaults(ty: u16) -> Option<&'static Tag> {
     defaults_table().get(ty as usize)?.as_ref().map(|d| &d.tag)
 }
 
-/// `Kind` for a type Rine has no dedicated simulation for.
+/// `Kind` for a type Rine spawns as simulated mob or base entity.
 pub fn other_kind(ty: u16) -> Kind {
+    if super::entity::ai::mobs::profile(ty).is_mob {
+        return Kind::Mob(Box::new(super::entity::ai::MobState::new(ty)));
+    }
     let living = defaults_table().get(ty as usize).and_then(|d| d.as_ref()).is_some_and(|d| d.living);
     Kind::Other { living }
 }
@@ -240,8 +243,23 @@ pub fn save_base(c: &mut Vec<(String, Tag)>, b: &BaseLive, meta: Option<&EntMeta
 pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
     let m = meta.unwrap_or_else(|| DEFAULT_META.get_or_init(EntMeta::default));
     let mut c: Vec<(String, Tag)> = Vec::with_capacity(40);
-    let live = BaseLive { pos: e.pos, vel: e.vel, rot: e.rot, fall_distance: m.fall_distance, on_ground: e.on_ground, uuid: e.uuid, no_gravity: e.no_gravity };
+    let fall_distance = match &e.kind {
+        Kind::Mob(mob) => mob.fall_distance,
+        _ => m.fall_distance,
+    };
+    let live = BaseLive { pos: e.pos, vel: e.vel, rot: e.rot, fall_distance, on_ground: e.on_ground, uuid: e.uuid, no_gravity: e.no_gravity };
     save_base(&mut c, &live, Some(m));
+    if let Kind::Mob(mob) = &e.kind {
+        // Sync live Fire / Air on save for living mobs
+        for (k, v) in &mut c {
+            if k == "Fire" {
+                *v = Tag::Short(mob.fire_ticks);
+            } else if k == "Air" {
+                *v = Tag::Short(mob.air_supply);
+            }
+        }
+    }
+    let types = &rine_data::get().entities;
     // addAdditionalSaveData of the simulated types
     match &e.kind {
         Kind::Item { stack, pickup_delay } => {
@@ -253,6 +271,25 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
         Kind::Falling { state } => {
             put(&mut c, "BlockState", block_state_tag(*state));
             put(&mut c, "Time", Tag::Int(e.age));
+        }
+        Kind::Mob(mob) => {
+            put(&mut c, "Health", Tag::Float(mob.health));
+            put(&mut c, "HurtTime", Tag::Short(mob.hurt_time as i16));
+            put(&mut c, "DeathTime", Tag::Short(mob.death_time as i16));
+            put(&mut c, "PersistenceRequired", Tag::bool(mob.persistence_required));
+            put(&mut c, "LeftHanded", Tag::bool(mob.left_handed));
+            if mob.no_ai {
+                put(&mut c, "NoAI", Tag::bool(true));
+            }
+            if types.knows_key(e.ty as u32, "IsBaby") {
+                put(&mut c, "IsBaby", Tag::bool(mob.is_baby));
+            }
+            if super::entity::ai::mobs::profile(e.ty).archetype == super::entity::ai::mobs::MobArchetype::Creeper {
+                put(&mut c, "powered", Tag::bool(mob.powered));
+                put(&mut c, "Fuse", Tag::Short(mob.max_swell as i16));
+                put(&mut c, "ExplosionRadius", Tag::Byte(mob.explosion_radius as i8));
+                put(&mut c, "ignited", Tag::bool(mob.ignited));
+            }
         }
         Kind::Other { .. } => {}
     }
@@ -321,6 +358,8 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
     }
 
     // readAdditionalSaveData: the fields Rine simulates for its own types
+    let types = &rine_data::get().entities;
+    let ty_id = e.ty;
     let mut own: &[&str] = &[];
     match &mut e.kind {
         Kind::Item { stack, pickup_delay } => {
@@ -342,12 +381,51 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             *state = t.get("BlockState").and_then(block_state_from_tag).unwrap_or_else(|| rine_data::get().blocks.default_state("sand"));
             e.age = t.get_int_or("Time", 0);
         }
+        Kind::Mob(mob) => {
+            own = &[
+                "Health",
+                "HurtTime",
+                "DeathTime",
+                "NoAI",
+                "PersistenceRequired",
+                "LeftHanded",
+                "IsBaby",
+                "powered",
+                "Fuse",
+                "ExplosionRadius",
+                "ignited",
+            ];
+            let hp_default = super::entity::ai::mobs::profile(ty_id).max_health;
+            mob.health = t.get("Health").and_then(Tag::as_float).unwrap_or(hp_default);
+            mob.hurt_time = t.get_short_or("HurtTime", 0) as i32;
+            mob.death_time = t.get_short_or("DeathTime", 0) as i32;
+            mob.dead = mob.health <= 0.0;
+            mob.no_ai = t.get_bool_or("NoAI", false);
+            mob.persistence_required = t.get_bool_or("PersistenceRequired", false);
+            mob.left_handed = t.get_bool_or("LeftHanded", false);
+            if types.knows_key(ty_id as u32, "IsBaby") {
+                mob.is_baby = t.get_bool_or("IsBaby", false);
+            }
+            if super::entity::ai::mobs::profile(ty_id).archetype == super::entity::ai::mobs::MobArchetype::Creeper {
+                mob.powered = t.get_bool_or("powered", false);
+                mob.max_swell = t.get_short_or("Fuse", 30).max(1) as i32;
+                mob.explosion_radius = t.get("ExplosionRadius").and_then(Tag::as_byte).unwrap_or(3).max(0) as u8;
+                mob.ignited = t.get_bool_or("ignited", false);
+            }
+            mob.fire_ticks = m.fire;
+            mob.air_supply = m.air;
+            mob.fall_distance = m.fall_distance;
+            mob.y_head_rot = e.rot[0];
+            mob.y_body_rot = e.rot[0];
+            mob.sent_rot = e.rot;
+            mob.sent_head_rot = e.rot[0];
+            mob.sent_health = mob.health;
+        }
         Kind::Other { .. } => {}
     }
 
     // Keys the type does not know are dropped, as vanilla drops them.
     let def = defaults(e.ty);
-    let types = &rine_data::get().entities;
     let mut extra: Vec<(String, Tag)> = Vec::new();
     for (k, v) in t.entries() {
         if BASE.contains(&k.as_str()) || own.contains(&k.as_str()) {
@@ -472,7 +550,7 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "{missing:?}");
-        assert!(matches!(other_kind(types.id("zombie").unwrap() as u16), Kind::Other { living: true }));
+        assert!(matches!(other_kind(types.id("zombie").unwrap() as u16), Kind::Mob(_)));
         assert!(matches!(other_kind(types.id("marker").unwrap() as u16), Kind::Other { living: false }));
     }
 

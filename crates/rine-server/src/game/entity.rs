@@ -19,12 +19,17 @@ use rine_world::ChunkPos;
 use std::time::Instant;
 use uuid::Uuid;
 
+#[path = "ai/mod.rs"]
+pub mod ai;
+
 #[derive(Clone, Debug)]
 pub enum Kind {
     Item { stack: Stack, pickup_delay: i32 },
     Tnt { fuse: i32 },
     Falling { state: u16 },
-    /// Any other type. Living types fall and slow down like a mob without AI.
+    /// Simulated living mob with vanilla AI, pathfinding, and combat state.
+    Mob(Box<ai::MobState>),
+    /// Non-mob types (or non-AI living entities such as armor stands / mannequins).
     Other { living: bool },
 }
 
@@ -58,7 +63,10 @@ pub struct Ent {
 const NO_SLOT: u32 = u32::MAX;
 
 impl Ent {
-    pub fn new(eid: i32, uuid: Uuid, ty: u16, kind: Kind, pos: [f64; 3], vel: [f64; 3]) -> Self {
+    pub fn new(eid: i32, uuid: Uuid, ty: u16, mut kind: Kind, pos: [f64; 3], vel: [f64; 3]) -> Self {
+        if let Kind::Mob(m) = &mut kind {
+            m.reseed(eid);
+        }
         Ent { eid, uuid, ty, kind, rot: [0.0; 2], no_gravity: false, pos, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, asleep: false, spawn_meta: None, spawn_data: 0 }
     }
     pub fn info(&self) -> &'static rine_data::entities::EntityType {
@@ -150,13 +158,18 @@ pub fn spawn_frames(e: &Ent, outv: &mut Vec<Bytes>) {
         _ => e.spawn_data,
     };
     let (yaw, pitch) = (e.rot[0], e.rot[1]);
-    outv.push(out::frame(out::add_entity(e.eid, e.uuid, e.ty as u32, e.pos[0], e.pos[1], e.pos[2], v, pitch, yaw, yaw, data)));
+    let head_yaw = match &e.kind {
+        Kind::Mob(m) => m.y_head_rot,
+        _ => yaw,
+    };
+    outv.push(out::frame(out::add_entity(e.eid, e.uuid, e.ty as u32, e.pos[0], e.pos[1], e.pos[2], v, pitch, yaw, head_yaw, data)));
     match &e.kind {
         Kind::Item { stack, .. } => outv.push(out::frame(out::Meta::new(e.eid).item(8, stack).finish())),
         Kind::Tnt { fuse } => {
             let tnt = rine_data::get().blocks.default_state("tnt");
             outv.push(out::frame(out::Meta::new(e.eid).varint(8, *fuse).block_state(9, tnt).finish()));
         }
+        Kind::Mob(m) => m.spawn_metadata(e.eid, outv),
         Kind::Falling { .. } | Kind::Other { .. } => {}
     }
     if let Some(m) = &e.spawn_meta {
@@ -182,6 +195,16 @@ pub fn spawn_tnt(g: &mut Game, pos: [f64; 3], fuse: i32) {
 pub fn spawn_falling(g: &mut Game, pos: [f64; 3], state: u16) {
     let eid = g.alloc_eid();
     g.entities.spawn(Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().falling_block, Kind::Falling { state }, pos, [0.0; 3]));
+}
+
+pub fn spawn_mob(g: &mut Game, ty: u16, pos: [f64; 3]) -> i32 {
+    let eid = g.alloc_eid();
+    let kind = super::entity_data::other_kind(ty);
+    let mut e = Ent::new(eid, Uuid::new_v4(), ty, kind, pos, [0.0; 3]);
+    e.sent_pos = pos;
+    g.entities.spawn(e);
+    g.ent_meta.entry(eid).or_default();
+    eid
 }
 
 /// Drop an item from a player's view direction (Q key / creative drop).
@@ -337,12 +360,6 @@ fn clip(boxes: &[[f64; 6]], bb: &[f64; 6], axis: usize, mut d: f64) -> f64 {
     d
 }
 
-fn bbox(e: &Ent) -> [f64; 6] {
-    let (w, h) = e.size();
-    let hw = w / 2.0;
-    [e.pos[0] - hw, e.pos[1], e.pos[2] - hw, e.pos[0] + hw, e.pos[1] + h, e.pos[2] + hw]
-}
-
 fn inside(boxes: &[[f64; 6]], bb: &[f64; 6]) -> bool {
     const EPS: f64 = 1e-7;
     boxes.iter().any(|bx| (0..3).all(|i| bx[i] < bb[i + 3] - EPS && bx[i + 3] > bb[i] + EPS))
@@ -352,32 +369,96 @@ fn inside(boxes: &[[f64; 6]], bb: &[f64; 6]) -> bool {
 /// the larger of X/Z, as vanilla `Entity.collide`. An entity stuck inside a
 /// block is nudged toward the nearest open neighbor (`moveTowardsClosestSpace`).
 pub(super) fn move_ent(w: &super::world::World, e: &mut Ent) {
+    let (width, height) = e.size();
+    let _ = move_box_inner(w, &mut e.pos, &mut e.vel, e.eid, e.age, width, height, &mut e.on_ground, 0.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn move_box(
+    w: &super::world::World,
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    _y_rot: f32,
+    width: f64,
+    height: f64,
+    on_ground: &mut bool,
+    step_height: f64,
+) -> ([f64; 3], bool) {
+    move_box_inner(w, pos, vel, 0, 0, width, height, on_ground, step_height)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_box_inner(
+    w: &super::world::World,
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    eid: i32,
+    age: i32,
+    width: f64,
+    height: f64,
+    on_ground: &mut bool,
+    step_height: f64,
+) -> ([f64; 3], bool) {
     // one collision buffer per worker thread: no allocation per entity
     thread_local! {
         static BOXES: std::cell::RefCell<Vec<[f64; 6]>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     BOXES.with(|b| match b.try_borrow_mut() {
-        Ok(mut boxes) => move_with(w, e, &mut boxes),
-        Err(_) => move_with(w, e, &mut Vec::new()),
+        Ok(mut boxes) => move_with(w, pos, vel, eid, age, width, height, on_ground, step_height, &mut boxes),
+        Err(_) => move_with(w, pos, vel, eid, age, width, height, on_ground, step_height, &mut Vec::new()),
     })
 }
 
-fn move_with(w: &super::world::World, e: &mut Ent, boxes: &mut Vec<[f64; 6]>) {
-    let mut bb = bbox(e);
-    let v = e.vel;
-    let reach = [bb[0] + v[0].min(0.0), bb[1] + v[1].min(0.0), bb[2] + v[2].min(0.0), bb[3] + v[0].max(0.0), bb[4] + v[1].max(0.0), bb[5] + v[2].max(0.0)];
-    // Single pass covers both `bb` (superset) and the swept movement volume.
+fn clip_axes(boxes: &[[f64; 6]], mut bb: [f64; 6], v: [f64; 3]) -> [f64; 3] {
+    let dy = clip(boxes, &bb, 1, v[1]);
+    bb[1] += dy;
+    bb[4] += dy;
+    let order = if v[0].abs() < v[2].abs() { [2usize, 0] } else { [0, 2] };
+    let mut d = [0.0, dy, 0.0];
+    for axis in order {
+        let m = clip(boxes, &bb, axis, v[axis]);
+        bb[axis] += m;
+        bb[axis + 3] += m;
+        d[axis] = m;
+    }
+    d
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_with(
+    w: &super::world::World,
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    eid: i32,
+    age: i32,
+    width: f64,
+    height: f64,
+    on_ground: &mut bool,
+    step_height: f64,
+    boxes: &mut Vec<[f64; 6]>,
+) -> ([f64; 3], bool) {
+    let hw = width * 0.5;
+    let bb = [pos[0] - hw, pos[1], pos[2] - hw, pos[0] + hw, pos[1] + height, pos[2] + hw];
+    let v = *vel;
+    let step_up = if step_height > 0.0 && (*on_ground || v[1] < 0.0) { step_height } else { 0.0 };
+    let reach = [
+        bb[0] + v[0].min(0.0),
+        bb[1] + v[1].min(0.0),
+        bb[2] + v[2].min(0.0),
+        bb[3] + v[0].max(0.0),
+        bb[4] + v[1].max(0.0) + step_up,
+        bb[5] + v[2].max(0.0),
+    ];
+    // Single pass covers both `bb`, swept volume, and step-up ceiling.
     boxes_in(w, reach, boxes);
     if inside(boxes, &bb) {
-        let (cx, cy, cz) = (e.pos[0].floor() as i32, (bb[1] + bb[4]) * 0.5, e.pos[2].floor() as i32);
-        let cy = cy.floor() as i32;
+        let (cx, cy, cz) = (pos[0].floor() as i32, ((bb[1] + bb[4]) * 0.5).floor() as i32, pos[2].floor() as i32);
         let free = |x: i32, y: i32, z: i32| {
             let st = w.get_block(x, y, z);
             let b = &rine_data::get().blocks;
             b.shapes[b.state(st).shape as usize].is_empty()
         };
-        let (fx, fz) = (e.pos[0] - cx as f64, e.pos[2] - cz as f64);
-        // candidates: (distance to that face, direction)
+        let (fx, fz) = (pos[0] - cx as f64, pos[2] - cz as f64);
         let mut best: Option<(f64, [f64; 3])> = None;
         for (dist, dir, (dx, dy, dz)) in [
             (fx, [-1.0, 0.0, 0.0], (-1, 0, 0)),
@@ -391,36 +472,65 @@ fn move_with(w: &super::world::World, e: &mut Ent, boxes: &mut Vec<[f64; 6]>) {
             }
         }
         let dir = best.map(|b| b.1).unwrap_or([0.0, 1.0, 0.0]);
-        let push = 0.1 + 0.1 * rand_f64(e.eid as u64 ^ (e.age as u64) << 16);
+        let push = 0.1 + 0.1 * rand_f64(eid as u64 ^ ((age as u64) << 16));
         for i in 0..3 {
             if dir[i] != 0.0 {
-                e.vel[i] = dir[i] * push;
+                vel[i] = dir[i] * push;
             }
         }
-        e.pos = [e.pos[0] + e.vel[0], e.pos[1] + e.vel[1], e.pos[2] + e.vel[2]];
-        e.on_ground = false;
-        return;
+        pos[0] += vel[0];
+        pos[1] += vel[1];
+        pos[2] += vel[2];
+        *on_ground = false;
+        return (*vel, false);
     }
-    let dy = clip(boxes, &bb, 1, v[1]);
-    bb[1] += dy;
-    bb[4] += dy;
-    let order = if v[0].abs() < v[2].abs() { [2usize, 0] } else { [0, 2] };
-    let mut d = [0.0, dy, 0.0];
-    for axis in order {
-        let m = clip(boxes, &bb, axis, v[axis]);
-        bb[axis] += m;
-        bb[axis + 3] += m;
-        d[axis] = m;
-    }
-    e.pos[0] += d[0];
-    e.pos[1] += d[1];
-    e.pos[2] += d[2];
-    e.on_ground = v[1] < 0.0 && d[1] != v[1];
-    for i in 0..3 {
-        if d[i] != v[i] {
-            e.vel[i] = 0.0;
+
+    let mut d = clip_axes(boxes, bb, v);
+    let h_collided = d[0] != v[0] || d[2] != v[2];
+    let now_ground = v[1] < 0.0 && d[1] != v[1];
+    if step_up > 0.0 && (*on_ground || now_ground) && h_collided {
+        // Vanilla `Entity.collide` step-up probe
+        let up = clip(boxes, &bb, 1, step_up);
+        let mut s_bb = bb;
+        s_bb[1] += up;
+        s_bb[4] += up;
+        let sx = clip(boxes, &s_bb, 0, v[0]);
+        let sz = clip(boxes, &s_bb, 2, v[2]);
+        let s_horiz = if v[0].abs() < v[2].abs() {
+            let m2 = clip(boxes, &[s_bb[0], s_bb[1], s_bb[2], s_bb[3], s_bb[4], s_bb[5]], 2, v[2]);
+            s_bb[2] += m2;
+            s_bb[5] += m2;
+            let m0 = clip(boxes, &s_bb, 0, v[0]);
+            s_bb[0] += m0;
+            s_bb[3] += m0;
+            [m0, up, m2]
+        } else {
+            let m0 = sx;
+            s_bb[0] += m0;
+            s_bb[3] += m0;
+            let m2 = clip(boxes, &s_bb, 2, v[2]);
+            s_bb[2] += m2;
+            s_bb[5] += m2;
+            let _ = sz;
+            [m0, up, m2]
+        };
+        let drop = clip(boxes, &s_bb, 1, -up + v[1]);
+        let sd = [s_horiz[0], up + drop, s_horiz[2]];
+        if sd[0] * sd[0] + sd[2] * sd[2] > d[0] * d[0] + d[2] * d[2] {
+            d = sd;
         }
     }
+
+    pos[0] += d[0];
+    pos[1] += d[1];
+    pos[2] += d[2];
+    *on_ground = v[1] < 0.0 && d[1] != v[1];
+    for i in 0..3 {
+        if d[i] != v[i] {
+            vel[i] = 0.0;
+        }
+    }
+    (d, h_collided)
 }
 
 /// Milliseconds since `t`; restarts the clock.
@@ -471,16 +581,29 @@ pub fn tick(g: &mut Game) {
             }
         }
     }
+    let player_idx = ai::goals::PlayerIndex::from_players(&g.players);
+    let day_time = g.day_time;
+    let tick_num = g.tick;
+    let difficulty = super::cmd::commands::world::difficulty(g);
+    let ent_meta = &g.ent_meta;
+
     #[derive(Default)]
     struct Fx {
         explode: Vec<[f64; 3]>,
         land: Vec<(BlockPos, u16, i32)>,
+        path_reqs: Vec<ai::pathfind::PathRequest>,
+        mob_attacks: Vec<(usize, f32, i32, [f64; 3])>,
+        deaths: Vec<(i32, u16, [f64; 3], u64)>,
+        poofs: Vec<i32>,
+        hurt_events: Vec<(i32, &'static str)>,
+        meta_frames: Vec<(i32, Bytes)>,
     }
     let fx: Fx = g
         .entities
         .list
         .par_iter_mut()
-        .fold(Fx::default, |mut fx, e| {
+        .enumerate()
+        .fold(Fx::default, |mut fx, (ent_idx, e)| {
             if e.removed {
                 return fx;
             }
@@ -491,6 +614,65 @@ pub fn tick(g: &mut Game) {
             // ItemEntity.tick: Age -32768 never ages (and never despawns)
             if !(e.age == -32768 && matches!(e.kind, Kind::Item { .. })) {
                 e.age += 1;
+            }
+            if let Kind::Mob(_) = e.kind {
+                let info = e.info();
+                let (width, height, eye_height) = (info.width as f64, info.height as f64, info.eye_height);
+                let (glowing, invuln) = ent_meta.get(&e.eid).map_or((false, false), |m| (m.glowing, m.invulnerable));
+                let mut pos = e.pos;
+                let mut vel = e.vel;
+                let mut rot = e.rot;
+                let mut on_ground = e.on_ground;
+                let mut removed = e.removed;
+                let Kind::Mob(mob) = &mut e.kind else { unreachable!() };
+                let out = ai::tick_mob(
+                    world,
+                    ent_idx,
+                    e.eid,
+                    &mut pos,
+                    &mut vel,
+                    &mut rot,
+                    &mut on_ground,
+                    e.no_gravity,
+                    glowing,
+                    invuln,
+                    &mut removed,
+                    mob,
+                    &player_idx,
+                    tick_num,
+                    day_time,
+                    difficulty,
+                    width,
+                    height,
+                    eye_height,
+                );
+                e.pos = pos;
+                e.vel = vel;
+                e.rot = rot;
+                e.on_ground = on_ground;
+                e.removed = removed;
+                if let Some(req) = out.path_req {
+                    fx.path_reqs.push(req);
+                }
+                if let Some(atk) = out.attack_player {
+                    fx.mob_attacks.push(atk);
+                }
+                if let Some(exp) = out.explode {
+                    fx.explode.push(exp);
+                }
+                if let Some(cause) = out.hurt_event {
+                    fx.hurt_events.push((e.eid, cause));
+                }
+                if let Some(mf) = out.meta_frame {
+                    fx.meta_frames.push((e.eid, mf));
+                }
+                if out.died {
+                    fx.deaths.push((e.eid, e.ty, pos, mob.rng));
+                }
+                if out.poof {
+                    fx.poofs.push(e.eid);
+                }
+                return fx;
             }
             if e.asleep && !wakes.is_empty() {
                 let k = cell(e.pos);
@@ -566,7 +748,7 @@ pub fn tick(g: &mut Game) {
                         fx.land.push((BlockPos::new(cell.x, y, cell.z), *state, e.eid));
                     }
                 }
-                Kind::Other { .. } => {}
+                Kind::Mob(_) | Kind::Other { .. } => {}
             }
             // TNT on the ground with no velocity is at rest: sleep it
             if matches!(e.kind, Kind::Tnt { .. }) && !e.removed && e.on_ground && e.vel == [0.0; 3] {
@@ -577,10 +759,54 @@ pub fn tick(g: &mut Game) {
         .reduce(Fx::default, |mut a, b| {
             a.explode.extend(b.explode);
             a.land.extend(b.land);
+            a.path_reqs.extend(b.path_reqs);
+            a.mob_attacks.extend(b.mob_attacks);
+            a.deaths.extend(b.deaths);
+            a.poofs.extend(b.poofs);
+            a.hurt_events.extend(b.hurt_events);
+            a.meta_frames.extend(b.meta_frames);
             a
         });
 
     pf.push(("physics", lap_ms(&mut pt)));
+
+    // ---- parallel A* batch solve
+    if !fx.path_reqs.is_empty() {
+        let solved = ai::pathfind::solve_paths_parallel(&g.world, &fx.path_reqs);
+        for (req, res) in fx.path_reqs.iter().zip(solved.into_iter()) {
+            if let Some(e) = g.entities.list.get_mut(req.ent_idx) {
+                let pos = e.pos;
+                if let Kind::Mob(mob) = &mut e.kind {
+                    ai::apply_path(mob, pos, res);
+                }
+            }
+        }
+    }
+    pf.push(("pathfind", lap_ms(&mut pt)));
+
+    // ---- mob side effects on main thread
+    if !fx.meta_frames.is_empty() {
+        g.entities.extra.extend(fx.meta_frames);
+    }
+    for (eid, cause) in fx.hurt_events {
+        super::interact::broadcast_entity_damage(g, eid, cause, None);
+    }
+    let mob_loot = g.rules.bool("do_mob_loot");
+    for (eid, ty, pos, mut seed) in fx.deaths {
+        g.entities.extra.push((eid, out::frame(out::entity_event(eid, 3))));
+        if mob_loot {
+            for st in ai::mob_drops(ty, &mut seed) {
+                spawn_item(g, [pos[0], pos[1] + 0.5, pos[2]], [(rand_f64(seed) - 0.5) * 0.2, 0.2, (rand_f64(seed ^ 1) - 0.5) * 0.2], st, 10);
+            }
+        }
+    }
+    for eid in fx.poofs {
+        g.entities.extra.push((eid, out::frame(out::entity_event(eid, 60))));
+    }
+    for (pslot, dmg, meid, mpos) in fx.mob_attacks {
+        super::interact::damage_from_mob(g, pslot, dmg, meid, mpos);
+    }
+
     // ---- item merging (every 10 ticks) and pickup, both via one item index
     let mut item_cells = std::mem::take(&mut g.entities.item_cells);
     fill_item_cells(&mut item_cells, &g.entities.list);
@@ -639,7 +865,15 @@ pub fn tick(g: &mut Game) {
             }
             let moved = e.pos != e.sent_pos;
             let vel_changed = e.vel != e.sent_vel;
-            if !moved && !vel_changed {
+            let (rot_changed, head_changed, head_rot) = match &e.kind {
+                Kind::Mob(m) => (
+                    out::angle(e.rot[0]) != out::angle(m.sent_rot[0]) || out::angle(e.rot[1]) != out::angle(m.sent_rot[1]),
+                    out::angle(m.y_head_rot) != out::angle(m.sent_head_rot),
+                    Some(m.y_head_rot),
+                ),
+                _ => (false, false, None),
+            };
+            if !moved && !vel_changed && !rot_changed && !head_changed {
                 return None;
             }
             // Vanilla update intervals (EntityType.updateInterval): the client
@@ -655,14 +889,28 @@ pub fn tick(g: &mut Game) {
             let mut buf = bytes::BytesMut::new();
             let old = (e.sent_pos[0], e.sent_pos[1], e.sent_pos[2]);
             let new = (e.pos[0], e.pos[1], e.pos[2]);
-            let mv = if ((e.age + e.eid) / interval) % 6 == 0 { None } else { out::move_entity(e.eid, old, new, None, e.on_ground) };
-            let mv = mv.unwrap_or_else(|| out::position_sync(e.eid, new.0, new.1, new.2, e.rot[0], e.rot[1], e.on_ground));
-            buf.extend_from_slice(&out::frame(mv));
+            let rot_arg = if matches!(e.kind, Kind::Mob(_)) { Some((e.rot[0], e.rot[1])) } else { None };
+            if moved {
+                let mv = if ((e.age + e.eid) / interval) % 6 == 0 { None } else { out::move_entity(e.eid, old, new, rot_arg, e.on_ground) };
+                let mv = mv.unwrap_or_else(|| out::position_sync(e.eid, new.0, new.1, new.2, e.rot[0], e.rot[1], e.on_ground));
+                buf.extend_from_slice(&out::frame(mv));
+            } else if rot_changed {
+                buf.extend_from_slice(&out::frame(out::rotate_entity(e.eid, e.rot[0], e.rot[1], e.on_ground)));
+            }
+            if let Some(hy) = head_rot {
+                if head_changed {
+                    buf.extend_from_slice(&out::frame(out::head_rot(e.eid, hy)));
+                }
+            }
             if vel_changed && info.track_deltas && !matches!(e.kind, Kind::Item { .. }) {
                 buf.extend_from_slice(&out::frame(out::entity_motion(e.eid, e.vel[0], e.vel[1], e.vel[2])));
                 e.sent_vel = e.vel;
             }
             e.sent_pos = e.pos;
+            if let Kind::Mob(m) = &mut e.kind {
+                m.sent_rot = e.rot;
+                m.sent_head_rot = m.y_head_rot;
+            }
             Some((e.eid, buf.freeze()))
         })
         .collect();

@@ -139,7 +139,11 @@ pub fn pick_entity(g: &mut Game, slot: usize, eid: i32, _include_data: bool) {
 /// the placing item for armor stands, boats, minecarts, frames, paintings and
 /// end crystals.
 fn entity_pick_result(e: &Ent) -> Option<Stack> {
-    let Kind::Other { living } = e.kind else { return None };
+    let living = match e.kind {
+        Kind::Mob(_) => true,
+        Kind::Other { living } => living,
+        _ => return None,
+    };
     let name = e.info().name.as_str();
     let items = &rine_data::get().items;
     let item = if living && name != "armor_stand" {
