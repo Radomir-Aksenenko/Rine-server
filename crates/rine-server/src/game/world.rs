@@ -459,6 +459,15 @@ impl World {
             self.queue_save(c);
         }
     }
+
+    #[inline]
+    pub fn has_settle_work(&self) -> bool {
+        !self.rs_events.is_empty()
+            || !self.touched.is_empty()
+            || !self.changes.is_empty()
+            || !self.relight.is_empty()
+            || !self.light_jobs.is_empty()
+    }
 }
 
 /// light_update packet (id 49): VarInt chunkX, VarInt chunkZ, light data.

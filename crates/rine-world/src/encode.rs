@@ -165,20 +165,56 @@ fn write_blocks(s: &Section, out: &mut Vec<u8>) {
         }
         n => {
             let bits: u32 = if n <= 16 { 4 } else { ceil_log2(n) };
-            let per_long = (64 / bits) as usize;
             out.w_u8(bits as u8);
             out.w_varint(n as i32);
             for &id in &palette[..n] {
                 out.w_varint(id as i32);
             }
-            for chunk in indices.chunks(per_long) {
-                let mut v = 0u64;
-                let mut shift = 0u32;
-                for &k in chunk {
-                    v |= (k as u64) << shift;
-                    shift += bits;
+            if bits == 4 {
+                out.reserve(256 * 8);
+                for c in indices.chunks_exact(16) {
+                    let v = (c[0] as u64)
+                        | ((c[1] as u64) << 4)
+                        | ((c[2] as u64) << 8)
+                        | ((c[3] as u64) << 12)
+                        | ((c[4] as u64) << 16)
+                        | ((c[5] as u64) << 20)
+                        | ((c[6] as u64) << 24)
+                        | ((c[7] as u64) << 28)
+                        | ((c[8] as u64) << 32)
+                        | ((c[9] as u64) << 36)
+                        | ((c[10] as u64) << 40)
+                        | ((c[11] as u64) << 44)
+                        | ((c[12] as u64) << 48)
+                        | ((c[13] as u64) << 52)
+                        | ((c[14] as u64) << 56)
+                        | ((c[15] as u64) << 60);
+                    out.extend_from_slice(&v.to_be_bytes());
                 }
-                out.w_i64(v as i64);
+            } else if bits == 8 {
+                out.reserve(512 * 8);
+                for c in indices.chunks_exact(8) {
+                    let v = (c[0] as u64)
+                        | ((c[1] as u64) << 8)
+                        | ((c[2] as u64) << 16)
+                        | ((c[3] as u64) << 24)
+                        | ((c[4] as u64) << 32)
+                        | ((c[5] as u64) << 40)
+                        | ((c[6] as u64) << 48)
+                        | ((c[7] as u64) << 56);
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            } else {
+                let per_long = (64 / bits) as usize;
+                for chunk in indices.chunks(per_long) {
+                    let mut v = 0u64;
+                    let mut shift = 0u32;
+                    for &k in chunk {
+                        v |= (k as u64) << shift;
+                        shift += bits;
+                    }
+                    out.w_i64(v as i64);
+                }
             }
         }
     }
@@ -186,19 +222,36 @@ fn write_blocks(s: &Section, out: &mut Vec<u8>) {
 
 /// PalettedContainer for biomes (64 entries, quart coordinates).
 fn write_biomes(biomes: &[u8; 64], out: &mut Vec<u8>) {
-    let mut palette: Vec<u8> = Vec::with_capacity(8);
+    let first = biomes[0];
+    if biomes.iter().all(|&b| b == first) {
+        out.w_u8(0);
+        out.w_varint(first as i32);
+        return;
+    }
+
+    let mut palette = [0u8; 8];
+    let mut pal_len = 0usize;
     let mut indices = [0u8; 64];
     let mut overflow = false;
     for (i, &b) in biomes.iter().enumerate() {
-        let k = match palette.iter().position(|&p| p == b) {
-            Some(k) => k as u8,
+        let mut found = None;
+        for (idx, &p) in palette[..pal_len].iter().enumerate() {
+            if p == b {
+                found = Some(idx as u8);
+                break;
+            }
+        }
+        let k = match found {
+            Some(k) => k,
             None => {
-                if palette.len() == 8 {
+                if pal_len == 8 {
                     overflow = true;
                     break;
                 }
-                palette.push(b);
-                (palette.len() - 1) as u8
+                let k = pal_len as u8;
+                palette[pal_len] = b;
+                pal_len += 1;
+                k
             }
         };
         indices[i] = k;
@@ -220,7 +273,7 @@ fn write_biomes(biomes: &[u8; 64], out: &mut Vec<u8>) {
         return;
     }
 
-    match palette.len() {
+    match pal_len {
         1 => {
             out.w_u8(0);
             out.w_varint(palette[0] as i32);
@@ -230,7 +283,7 @@ fn write_biomes(biomes: &[u8; 64], out: &mut Vec<u8>) {
             let per_long = (64 / bits) as usize;
             out.w_u8(bits as u8);
             out.w_varint(n as i32);
-            for &id in &palette {
+            for &id in &palette[..n] {
                 out.w_varint(id as i32);
             }
             for chunk in indices.chunks(per_long) {
@@ -266,10 +319,12 @@ pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
     let mut block_mask = 0u32;
     let mut empty_sky = 0u32;
     let mut empty_block = 0u32;
-    let mut sky_arrays: Vec<&[u8]> = Vec::with_capacity(N);
-    let mut block_arrays: Vec<&[u8]> = Vec::with_capacity(N);
+    let mut sky_arrays: [&[u8]; N] = [&[]; N];
+    let mut block_arrays: [&[u8]; N] = [&[]; N];
+    let mut sky_n = 0usize;
+    let mut block_n = 0usize;
 
-    let nonzero = |a: &&[u8]| a.iter().any(|&b| b != 0);
+    let nonzero = |a: &&[u8]| a.chunks_exact(8).any(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) != 0);
 
     for i in 0..N {
         let inside = i > 0 && i < N - 1;
@@ -285,7 +340,8 @@ pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
         match sky {
             Some(a) => {
                 sky_mask |= 1 << i;
-                sky_arrays.push(a);
+                sky_arrays[sky_n] = a;
+                sky_n += 1;
             }
             None => empty_sky |= 1 << i,
         }
@@ -298,7 +354,8 @@ pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
         match blk {
             Some(a) => {
                 block_mask |= 1 << i;
-                block_arrays.push(a);
+                block_arrays[block_n] = a;
+                block_n += 1;
             }
             None => empty_block |= 1 << i,
         }
@@ -308,13 +365,13 @@ pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
     write_bitset(out, block_mask);
     write_bitset(out, empty_sky);
     write_bitset(out, empty_block);
-    out.w_varint(sky_arrays.len() as i32);
-    for a in sky_arrays {
+    out.w_varint(sky_n as i32);
+    for &a in &sky_arrays[..sky_n] {
         out.w_varint(2048);
         out.w_slice(a);
     }
-    out.w_varint(block_arrays.len() as i32);
-    for a in block_arrays {
+    out.w_varint(block_n as i32);
+    for &a in &block_arrays[..block_n] {
         out.w_varint(2048);
         out.w_slice(a);
     }

@@ -391,16 +391,18 @@ impl Game {
     /// Neighbor updates for this part of the tick, drain block changes to
     /// their viewers, then send pending block acks after those updates.
     fn settle_outputs(&mut self) {
-        let t = Instant::now();
-        redstone::process(self);
-        neighbors::settle(self);
-        redstone::process(self);
-        let changes = self.world.drain_changes();
-        if t.elapsed().as_millis() > 20 {
-            tracing::info!("block changes + relight took {:?}", t.elapsed());
-        }
-        for (frame, cp) in changes {
-            self.send_chunk_viewers(cp, &frame);
+        if self.world.has_settle_work() {
+            let t = Instant::now();
+            redstone::process(self);
+            neighbors::settle(self);
+            redstone::process(self);
+            let changes = self.world.drain_changes();
+            if t.elapsed().as_millis() > 20 {
+                tracing::info!("block changes + relight took {:?}", t.elapsed());
+            }
+            for (frame, cp) in changes {
+                self.send_chunk_viewers(cp, &frame);
+            }
         }
         // block_changed_ack goes after the block updates (vanilla sends it from
         // the connection tick, after the level tick): an ack that arrives first

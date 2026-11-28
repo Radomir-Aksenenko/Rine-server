@@ -400,10 +400,24 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
             }
         }
     }
+    // precomputed section counts & heightmaps trailer (optional; skips finish_bulk on load)
+    o.extend_from_slice(META_MARK);
+    for s in &c.sections {
+        o.extend_from_slice(&s.non_air.to_le_bytes());
+        o.extend_from_slice(&s.fluids.to_le_bytes());
+        o.extend_from_slice(&s.ticking.to_le_bytes());
+    }
+    for map in [&c.world_surface, &c.motion_blocking, &c.motion_blocking_no_leaves] {
+        for &v in map {
+            o.extend_from_slice(&v.to_le_bytes());
+        }
+    }
 }
 
 const BE_MARK: &[u8; 4] = b"BENT";
 const LIGHT_MARK: &[u8; 4] = b"LGHT";
+const META_MARK: &[u8; 4] = b"META";
+const META_BYTES: usize = 4 + SECTIONS * 6 + 3 * 256 * 2;
 
 fn decode_block_entities(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     if d.len() < 8 || &d[..4] != BE_MARK {
@@ -423,7 +437,7 @@ fn decode_block_entities(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     Some(8 + r.pos)
 }
 
-fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<()> {
+fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     if d.len() < 12 || &d[..4] != LIGHT_MARK {
         return None;
     }
@@ -450,6 +464,33 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<()> {
             pos += 2048;
         }
     }
+    Some(need)
+}
+
+fn decode_meta(c: &mut Chunk, d: &[u8]) -> Option<()> {
+    if d.len() < META_BYTES || &d[..4] != META_MARK {
+        return None;
+    }
+    let mut pos = 4usize;
+    let rd16 = |b: &[u8], pos: &mut usize| -> u16 {
+        let v = u16::from_le_bytes([b[*pos], b[*pos + 1]]);
+        *pos += 2;
+        v
+    };
+    for s in &mut c.sections {
+        s.non_air = rd16(d, &mut pos);
+        s.fluids = rd16(d, &mut pos);
+        s.ticking = rd16(d, &mut pos);
+    }
+    for v in &mut c.world_surface {
+        *v = rd16(d, &mut pos);
+    }
+    for v in &mut c.motion_blocking {
+        *v = rd16(d, &mut pos);
+    }
+    for v in &mut c.motion_blocking_no_leaves {
+        *v = rd16(d, &mut pos);
+    }
     Some(())
 }
 
@@ -473,15 +514,22 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
             }
             1 => {
                 let pl = rd16(d, &mut i)? as usize;
-                let mut pal = Vec::with_capacity(pl);
-                for _ in 0..pl {
-                    pal.push(rd16(d, &mut i)?);
+                if pl > 256 {
+                    return None;
+                }
+                let mut pal = [0u16; 256];
+                for slot in &mut pal[..pl] {
+                    *slot = rd16(d, &mut i)?;
                 }
                 let idx = d.get(i..i + 4096)?;
                 i += 4096;
                 let mut arr = Box::new([0u16; 4096]);
                 for (k, &b) in idx.iter().enumerate() {
-                    arr[k] = *pal.get(b as usize)?;
+                    let bi = b as usize;
+                    if bi >= pl {
+                        return None;
+                    }
+                    arr[k] = pal[bi];
                 }
                 s.blocks = Some(arr);
             }
@@ -498,17 +546,25 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
         c.sections[sy] = s;
     }
     let mut has_light = false;
+    let mut has_meta = false;
     if let Some(rest) = d.get(i..) {
         match decode_block_entities(&mut c, rest) {
             Some(consumed) => {
                 if let Some(lrest) = rest.get(consumed..) {
-                    has_light = decode_light(&mut c, lrest).is_some();
+                    if let Some(lconsumed) = decode_light(&mut c, lrest) {
+                        has_light = true;
+                        if let Some(mrest) = lrest.get(lconsumed..) {
+                            has_meta = decode_meta(&mut c, mrest).is_some();
+                        }
+                    }
                 }
             }
             None => c.block_entities.clear(),
         }
     }
-    c.finish_bulk();
+    if !has_meta {
+        c.finish_bulk();
+    }
     c.dirty = false;
     if !has_light {
         crate::light::light_chunk(&mut c);
@@ -698,5 +754,29 @@ mod be_tests {
         });
         store.flush();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_trailer_skips_finish_bulk_and_legacy_falls_back() {
+        rine_data::init();
+        let g = crate::gen::Generator::with_options(1337, true);
+        let mut c = g.generate(ChunkPos::new(1, -3));
+        crate::light::light_chunk(&mut c);
+        let real_non_air = c.sections[4].non_air;
+        let real_ws0 = c.world_surface[0];
+
+        // Put distinct sentinel values in META-covered fields to prove decode reads META directly.
+        c.sections[4].non_air = real_non_air.wrapping_add(1);
+        c.world_surface[0] = real_ws0.wrapping_add(1);
+        let raw = encode(&c);
+        let back = decode(c.pos, &raw).unwrap();
+        assert_eq!(back.sections[4].non_air, real_non_air.wrapping_add(1));
+        assert_eq!(back.world_surface[0], real_ws0.wrapping_add(1));
+
+        // Truncate META trailer (keep LGHT) -> fallback recomputes real values via finish_bulk.
+        let meta_pos = raw.windows(4).rposition(|w| w == META_MARK).unwrap();
+        let legacy = decode(c.pos, &raw[..meta_pos]).unwrap();
+        assert_eq!(legacy.sections[4].non_air, real_non_air);
+        assert_eq!(legacy.world_surface[0], real_ws0);
     }
 }
