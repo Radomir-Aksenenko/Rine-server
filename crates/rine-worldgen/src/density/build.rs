@@ -67,6 +67,8 @@ pub struct Builder {
     noises: Vec<NoiseStack>,
     noise_index: HashMap<String, usize>,
     names: HashMap<String, u32>,
+    noise_nodes: HashMap<(usize, u64, u64), u32>,
+    cache_nodes: HashMap<u32, u32>,
     cache_count: usize,
     random: Positional,
 }
@@ -80,6 +82,8 @@ impl Builder {
             noises: Vec::new(),
             noise_index: HashMap::new(),
             names: HashMap::new(),
+            noise_nodes: HashMap::new(),
+            cache_nodes: HashMap::new(),
             cache_count: 0,
             random,
         }
@@ -275,26 +279,34 @@ impl Builder {
                 let zx = self.is_zero(shift_x);
                 let zy = self.is_zero(shift_y);
                 let zz = self.is_zero(shift_z);
-                Ok(self.push(if zx && zy && zz {
-                    Node::NoiseSample { noise, xz, y: ys }
-                } else if zy {
-                    Node::ShiftedXz {
-                        shift_x,
-                        shift_z,
-                        noise,
-                        xz,
-                        y: ys,
+                if zx && zy && zz {
+                    let key = (noise, xz.to_bits(), ys.to_bits());
+                    if let Some(&existing) = self.noise_nodes.get(&key) {
+                        return Ok(existing);
                     }
+                    let id = self.push(Node::NoiseSample { noise, xz, y: ys });
+                    self.noise_nodes.insert(key, id);
+                    Ok(id)
                 } else {
-                    Node::ShiftedXyz {
-                        shift_x,
-                        shift_y,
-                        shift_z,
-                        noise,
-                        xz,
-                        y: ys,
-                    }
-                }))
+                    Ok(self.push(if zy {
+                        Node::ShiftedXz {
+                            shift_x,
+                            shift_z,
+                            noise,
+                            xz,
+                            y: ys,
+                        }
+                    } else {
+                        Node::ShiftedXyz {
+                            shift_x,
+                            shift_y,
+                            shift_z,
+                            noise,
+                            xz,
+                            y: ys,
+                        }
+                    }))
+                }
             }
             "shift_a" => {
                 let name = field(v, "noise")?.as_str().ok_or("noise must be a name")?;
@@ -365,9 +377,14 @@ impl Builder {
             }
             "cache" => {
                 let input = self.df_field(v, "input")?;
+                if let Some(&existing) = self.cache_nodes.get(&input) {
+                    return Ok(existing);
+                }
                 let id = self.cache_count;
                 self.cache_count += 1;
-                Ok(self.push(Node::Cache { id, input }))
+                let node_id = self.push(Node::Cache { id, input });
+                self.cache_nodes.insert(input, node_id);
+                Ok(node_id)
             }
             "blend_density" => {
                 let input = self.df_field(v, "input")?;

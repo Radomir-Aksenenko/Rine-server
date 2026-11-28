@@ -2,10 +2,26 @@
 //! Only the block result of `computeSubstance` is ported; the scheduled-fluid-update flags do not
 //! change any block state.
 
+use std::cell::RefCell;
+
 use crate::volume::Vol;
 use crate::overworld::blocks::{Blk, AIR};
 use crate::overworld::{Overworld, Samplers};
 use crate::random::{Positional, Rng};
+
+const EMPTY_FLUID: FluidStatus = FluidStatus { level: i32::MIN, state: AIR };
+const EMPTY_LOC: (i32, i32, i32) = (i32::MIN, 0, 0);
+
+#[derive(Default)]
+struct AquiferBufs {
+    aquifer_cache: Vec<FluidStatus>,
+    location_cache: Vec<(i32, i32, i32)>,
+    surf_grid: Vec<i32>,
+}
+
+thread_local! {
+    static AQUIFER_POOL: RefCell<Vec<AquiferBufs>> = const { RefCell::new(Vec::new()) };
+}
 
 /// `Aquifer.FluidStatus(fluidLevel, fluidType)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +81,8 @@ pub struct Aquifer<'a> {
     min_grid_z: i32,
     grid_size_x: i32,
     grid_size_z: i32,
-    aquifer_cache: Vec<Option<FluidStatus>>,
-    location_cache: Vec<Option<(i32, i32, i32)>>,
+    aquifer_cache: Vec<FluidStatus>,
+    location_cache: Vec<(i32, i32, i32)>,
     surf_min_qx: i32,
     surf_min_qz: i32,
     surf_sx: i32,
@@ -172,6 +188,16 @@ impl<'a> Aquifer<'a> {
         let grid_size_z = max_grid_z - min_grid_z + 1;
         let total = (grid_size_x * grid_size_y * grid_size_z) as usize;
 
+        let mut bufs = AQUIFER_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        bufs.aquifer_cache.clear();
+        bufs.aquifer_cache.resize(total, EMPTY_FLUID);
+        bufs.location_cache.clear();
+        bufs.location_cache.resize(total, EMPTY_LOC);
+
         let mut aq = Aquifer {
             roots,
             global,
@@ -182,13 +208,13 @@ impl<'a> Aquifer<'a> {
             min_grid_z,
             grid_size_x,
             grid_size_z,
-            aquifer_cache: vec![None; total],
-            location_cache: vec![None; total],
+            aquifer_cache: bufs.aquifer_cache,
+            location_cache: bufs.location_cache,
             surf_min_qx: 0,
             surf_min_qz: 0,
             surf_sx: 0,
             surf_sz: 0,
-            surf_grid: Vec::new(),
+            surf_grid: bufs.surf_grid,
             skip_sampling_above_y: 0,
             cached_x: i32::MIN,
             cached_z: i32::MIN,
@@ -294,17 +320,17 @@ impl<'a> Aquifer<'a> {
                         let gy = y_anchor + y1;
                         let gz = z_anchor + z1;
                         let index = self.index(gx, gy, gz);
-                        let loc = match self.location_cache[index] {
-                            Some(l) => l,
-                            None => {
-                                let mut random = self.rng.at(gx, gy, gz);
-                                let lx = from_grid_x(gx, random.next_int_bound(10));
-                                let ly = from_grid_y(gy, random.next_int_bound(9));
-                                let lz = from_grid_z(gz, random.next_int_bound(10));
-                                let l = (lx, ly, lz);
-                                self.location_cache[index] = Some(l);
-                                l
-                            }
+                        let entry = self.location_cache[index];
+                        let loc = if entry.0 != i32::MIN {
+                            entry
+                        } else {
+                            let mut random = self.rng.at(gx, gy, gz);
+                            let lx = from_grid_x(gx, random.next_int_bound(10));
+                            let ly = from_grid_y(gy, random.next_int_bound(9));
+                            let lz = from_grid_z(gz, random.next_int_bound(10));
+                            let l = (lx, ly, lz);
+                            self.location_cache[index] = l;
+                            l
                         };
                         let dx = loc.0 - x;
                         let dz = loc.2 - z;
@@ -442,12 +468,14 @@ impl<'a> Aquifer<'a> {
     }
 
     fn aquifer_status(&mut self, o: &Overworld, s: &mut Samplers, index: usize) -> FluidStatus {
-        if let Some(status) = self.aquifer_cache[index] {
-            return status;
+        let cached = self.aquifer_cache[index];
+        if cached.level != i32::MIN {
+            return cached;
         }
-        let (x, y, z) = self.location_cache[index].expect("location computed before use");
+        let (x, y, z) = self.location_cache[index];
+        debug_assert_ne!(x, i32::MIN, "location computed before use");
         let status = self.compute_fluid(o, s, x, y, z);
-        self.aquifer_cache[index] = Some(status);
+        self.aquifer_cache[index] = status;
         status
     }
 
@@ -561,5 +589,21 @@ impl<'a> Aquifer<'a> {
             }
         }
         fluid_type
+    }
+}
+
+impl<'a> Drop for Aquifer<'a> {
+    fn drop(&mut self) {
+        let bufs = AquiferBufs {
+            aquifer_cache: std::mem::take(&mut self.aquifer_cache),
+            location_cache: std::mem::take(&mut self.location_cache),
+            surf_grid: std::mem::take(&mut self.surf_grid),
+        };
+        let _ = AQUIFER_POOL.try_with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 4 {
+                p.push(bufs);
+            }
+        });
     }
 }

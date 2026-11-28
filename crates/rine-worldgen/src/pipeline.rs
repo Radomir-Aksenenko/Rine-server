@@ -41,7 +41,14 @@ const HEIGHT_VALUES: usize = 256 * crate::feature::heightmap::FINAL.len();
 pub struct Proto {
     pub chunk: ChunkBlocks,
     pub wg: WgHeights,
+    #[cfg(test)]
     heights: Vec<i32>,
+}
+
+struct RawProto {
+    chunk: ChunkBlocks,
+    wg: Arc<[i32; 512]>,
+    heights: Box<[i32; 1024]>,
 }
 
 /// A decorated chunk. `blocks.palette` is the decorator's output palette.
@@ -102,8 +109,8 @@ struct Slot {
     /// `None` while a decoration holds this chunk.
     blocks: Option<Vec<u16>>,
     biomes: Vec<u16>,
-    wg: WgHeights,
-    heights: Vec<i32>,
+    wg: Arc<[i32; 512]>,
+    heights: Option<Box<[i32; 1024]>>,
     decorated: bool,
     /// A decoration wrote through this chunk's window: the state is no longer a function of the seed.
     touched: bool,
@@ -213,14 +220,22 @@ impl Pipeline {
     /// The carved proto chunk and its worldgen heights. Not cached: the scheduler keeps each chunk once.
     pub fn proto(&self, cx: i32, cz: i32) -> Proto {
         let (chunk, _mask) = self.overworld.generate_carved(cx, cz);
-        let (wg, heights) = self.decorator.proto_heights(&chunk);
-        Proto { chunk, wg, heights }
+        #[cfg(test)]
+        let (wg, heights) = self.decorator.proto_heights_packed(&chunk);
+        #[cfg(not(test))]
+        let (wg, _heights) = self.decorator.proto_heights_packed(&chunk);
+        Proto {
+            chunk,
+            wg: [wg[..256].to_vec(), wg[256..512].to_vec()],
+            #[cfg(test)]
+            heights: heights.to_vec(),
+        }
     }
 
-    fn proto_raw(&self, cx: i32, cz: i32) -> Proto {
+    fn proto_raw(&self, cx: i32, cz: i32) -> RawProto {
         let chunk = self.overworld.generate_carved_raw(cx, cz);
-        let (wg, heights) = self.decorator.proto_heights(&chunk);
-        Proto { chunk, wg, heights }
+        let (wg, heights) = self.decorator.proto_heights_packed(&chunk);
+        RawProto { chunk, wg, heights }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -273,9 +288,27 @@ impl Pipeline {
             }
         }
         let pinned = self.ensure(&area);
+        let mut pending: Vec<(i32, i32)> = Vec::with_capacity(9);
         for dz in -1..=1 {
             for dx in -1..=1 {
-                self.decorate_once(cx + dx, cz + dz);
+                pending.push((cx + dx, cz + dz));
+            }
+        }
+        while !pending.is_empty() {
+            let mut made_progress = false;
+            let mut i = 0;
+            while i < pending.len() {
+                let (nx, nz) = pending[i];
+                if self.try_decorate_once(nx, nz) {
+                    pending.remove(i);
+                    made_progress = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !made_progress {
+                let (nx, nz) = pending.remove(0);
+                self.decorate_once(nx, nz);
             }
         }
         let chunk = Arc::new(self.take(cx, cz, &pinned));
@@ -319,12 +352,12 @@ impl Pipeline {
         }
     }
 
-    /// Makes every position of `area` resident and pins the slots it holds (returned). Builds missing chunks outside the lock; a chunk
-    /// another thread is building is waited for, so parallel requests share the work.
+    /// Makes every position of `area` resident and pins the slots it holds (returned). Claims one missing
+    /// chunk at a time outside the lock so concurrent requests fan out across the 5x5 grid immediately.
     fn ensure(&self, area: &[(i32, i32)]) -> Vec<(i32, i32)> {
         let mut g = self.lock();
         loop {
-            let mut claimed = Vec::new();
+            let mut next_claim: Option<(i32, i32)> = None;
             let mut waiting = false;
             for &p in area {
                 if g.slots.contains_key(&p) || g.finals.contains_key(&p) {
@@ -339,11 +372,27 @@ impl Pipeline {
                 if g.loading.contains(&p) {
                     waiting = true;
                 } else {
-                    g.loading.insert(p);
-                    claimed.push(p);
+                    next_claim = Some(p);
+                    break;
                 }
             }
-            if claimed.is_empty() && !waiting {
+            if let Some(p) = next_claim {
+                g.loading.insert(p);
+                drop(g);
+                let built = self.build_one(p);
+                g = self.lock();
+                g.loading.remove(&p);
+                match built {
+                    Some(slot) => {
+                        g.slots.insert(p, slot);
+                        g.order.push_back(p);
+                    }
+                    None => self.note_final(&mut g, p, true),
+                }
+                self.changed.notify_all();
+                continue;
+            }
+            if !waiting {
                 let mut pinned = Vec::with_capacity(area.len());
                 for p in area {
                     if let Some(s) = g.slots.get_mut(p).filter(|s| !s.ghost) {
@@ -353,51 +402,87 @@ impl Pipeline {
                 }
                 return pinned;
             }
-            if claimed.is_empty() {
-                self.changed.wait(&mut g);
-                continue;
-            }
-            drop(g);
-            let built = self.build(&claimed);
-            g = self.lock();
-            for (p, slot) in claimed.iter().copied().zip(built) {
-                g.loading.remove(&p);
-                match slot {
-                    Some(slot) => {
-                        g.slots.insert(p, slot);
-                        g.order.push_back(p);
-                    }
-                    None => self.note_final(&mut g, p, true),
-                }
-            }
-            self.changed.notify_all();
+            self.changed.wait(&mut g);
         }
     }
 
-    /// Store record or fresh proto for each position. `None` for a chunk the store marks final.
-    fn build(&self, positions: &[(i32, i32)]) -> Vec<Option<Slot>> {
-        let one = |&(cx, cz): &(i32, i32)| -> Option<Slot> {
-            if let Some(saved) = self.store.as_ref().and_then(|s| s.load(cx, cz)) {
-                return (!saved.final_chunk).then(|| self.import(&saved));
+    /// Store record or fresh proto for one position. `None` for a chunk the store marks final.
+    fn build_one(&self, (cx, cz): (i32, i32)) -> Option<Slot> {
+        if let Some(saved) = self.store.as_ref().and_then(|s| s.load(cx, cz)) {
+            return (!saved.final_chunk).then(|| self.import(&saved));
+        }
+        let p = self.proto_raw(cx, cz);
+        Some(Slot {
+            blocks: Some(p.chunk.blocks),
+            biomes: p.chunk.biomes,
+            wg: p.wg,
+            heights: Some(p.heights),
+            decorated: false,
+            touched: false,
+            dirty: false,
+            pins: 0,
+            ticks: Vec::new(),
+            block_entities: Default::default(),
+            ghost: false,
+        })
+    }
+
+    /// Non-blocking attempt to run `decorate_once(cx, cz)` if all 9 window slots are resident and free.
+    fn try_decorate_once(&self, cx: i32, cz: i32) -> bool {
+        let window: [(i32, i32); 9] = std::array::from_fn(|i| (cx + (i % 3) as i32 - 1, cz + (i / 3) as i32 - 1));
+        let mut g = self.lock();
+        if g.finals.contains_key(&(cx, cz)) || g.slots[&(cx, cz)].decorated {
+            return true;
+        }
+        if !window.iter().all(|p| g.slots.get(p).is_some_and(|s| s.blocks.is_some())) {
+            return false;
+        }
+        let mut chunks = Vec::with_capacity(9);
+        let mut block_entities = WindowBlockEntities::default();
+        let wg: [Arc<[i32; 512]>; 9] = std::array::from_fn(|j| Arc::clone(&g.slots[&window[j]].wg));
+        let fin_arr: [Box<[i32; 1024]>; 9] = std::array::from_fn(|j| {
+            g.slots.get_mut(&window[j]).expect("pinned").heights.take().expect("free")
+        });
+        for (j, p) in window.iter().enumerate() {
+            let s = g.slots.get_mut(p).expect("pinned");
+            block_entities[j] = std::mem::take(&mut s.block_entities);
+            chunks.push(ChunkBlocks {
+                min_y: self.overworld_min_y(),
+                height: self.overworld_height(),
+                palette: Vec::new(),
+                blocks: s.blocks.take().expect("free"),
+                biome_palette: Vec::new(),
+                biomes: std::mem::take(&mut s.biomes),
+            });
+        }
+        #[cfg(test)]
+        {
+            *g.decorations.entry((cx, cz)).or_default() += 1;
+        }
+        drop(g);
+        let mut fin = Some(fin_arr);
+        let scheduled = self.decorator.decorate_window_packed(&self.overworld, self.seed, cx, cz, &mut chunks, wg, &mut fin, &mut block_entities);
+        let fin = fin.expect("returned packed heights");
+        let mut g = self.lock();
+        for ((p, chunk), (entities, h)) in window.iter().zip(chunks).zip(block_entities.into_iter().zip(fin)) {
+            let s = g.slots.get_mut(p).expect("pinned");
+            s.blocks = Some(chunk.blocks);
+            s.biomes = chunk.biomes;
+            s.heights = Some(h);
+            if !s.ghost {
+                s.block_entities = entities;
+                s.touched = true;
+                s.dirty = true;
             }
-            let p = self.proto_raw(cx, cz);
-            Some(Slot {
-                blocks: Some(p.chunk.blocks),
-                biomes: p.chunk.biomes,
-                wg: p.wg,
-                heights: p.heights,
-                decorated: false,
-                touched: false,
-                dirty: false,
-                pins: 0,
-                ticks: Vec::new(),
-                block_entities: Default::default(),
-                ghost: false,
-            })
-        };
-        // Sequential on purpose: callers already run in parallel (the server's chunk pool), and threads per
-        // request multiply into hundreds of busy threads after a teleport, starving the tick thread.
-        positions.iter().map(one).collect()
+        }
+        for (pos, state) in scheduled {
+            if let Some(s) = g.slots.get_mut(&(pos.0 >> 4, pos.2 >> 4)).filter(|s| !s.ghost) {
+                s.ticks.push((pos, state));
+            }
+        }
+        g.slots.get_mut(&(cx, cz)).expect("pinned").decorated = true;
+        self.changed.notify_all();
+        true
     }
 
     /// `ChunkGenerator.applyBiomeDecoration` for chunk `(cx, cz)` if it has not run yet. The nine chunks
@@ -430,7 +515,7 @@ impl Pipeline {
                             blocks: Some(p.chunk.blocks),
                             biomes: p.chunk.biomes,
                             wg: p.wg,
-                            heights: p.heights,
+                            heights: Some(p.heights),
                             decorated: true,
                             touched: false,
                             dirty: false,
@@ -455,9 +540,11 @@ impl Pipeline {
             self.changed.wait(&mut g);
         }
         let mut chunks = Vec::with_capacity(9);
-        let mut wg_flat = Vec::with_capacity(9 * 2 * 256);
-        let mut heights = Vec::with_capacity(9 * HEIGHT_VALUES);
         let mut block_entities = WindowBlockEntities::default();
+        let wg: [Arc<[i32; 512]>; 9] = std::array::from_fn(|j| Arc::clone(&g.slots[&window[j]].wg));
+        let fin_arr: [Box<[i32; 1024]>; 9] = std::array::from_fn(|j| {
+            g.slots.get_mut(&window[j]).expect("pinned").heights.take().expect("free")
+        });
         for (j, p) in window.iter().enumerate() {
             let s = g.slots.get_mut(p).expect("pinned");
             block_entities[j] = std::mem::take(&mut s.block_entities);
@@ -469,22 +556,21 @@ impl Pipeline {
                 biome_palette: Vec::new(),
                 biomes: std::mem::take(&mut s.biomes),
             });
-            wg_flat.extend_from_slice(&s.wg[0]);
-            wg_flat.extend_from_slice(&s.wg[1]);
-            heights.extend_from_slice(&s.heights);
         }
         #[cfg(test)]
         {
             *g.decorations.entry((cx, cz)).or_default() += 1;
         }
         drop(g);
-        let scheduled = self.decorator.decorate_window_flat(&self.overworld, self.seed, cx, cz, &mut chunks, wg_flat, &mut heights, &mut block_entities);
+        let mut fin = Some(fin_arr);
+        let scheduled = self.decorator.decorate_window_packed(&self.overworld, self.seed, cx, cz, &mut chunks, wg, &mut fin, &mut block_entities);
+        let fin = fin.expect("returned packed heights");
         let mut g = self.lock();
-        for (j, ((p, chunk), entities)) in window.iter().zip(chunks).zip(block_entities).enumerate() {
+        for ((p, chunk), (entities, h)) in window.iter().zip(chunks).zip(block_entities.into_iter().zip(fin)) {
             let s = g.slots.get_mut(p).expect("pinned");
             s.blocks = Some(chunk.blocks);
             s.biomes = chunk.biomes;
-            s.heights.copy_from_slice(&heights[j * HEIGHT_VALUES..(j + 1) * HEIGHT_VALUES]);
+            s.heights = Some(h);
             if !s.ghost {
                 s.block_entities = entities;
                 s.touched = true;
@@ -659,6 +745,7 @@ impl Pipeline {
     }
 
     fn export(&self, s: &Slot) -> SavedSlot {
+        let h = s.heights.as_ref().expect("free");
         SavedSlot {
             final_chunk: false,
             decorated: s.decorated,
@@ -666,8 +753,8 @@ impl Pipeline {
             blocks: s.blocks.clone().expect("free"),
             biome_palette: self.biome_names.clone(),
             biomes: s.biomes.clone(),
-            wg: s.wg.clone(),
-            heights: s.heights.clone(),
+            wg: [s.wg[..256].to_vec(), s.wg[256..512].to_vec()],
+            heights: h[..HEIGHT_VALUES].to_vec(),
             ticks: s.ticks.clone(),
             block_entities: s.block_entities.values().cloned().collect(),
         }
@@ -684,11 +771,17 @@ impl Pipeline {
             .map(|n| self.biome_names.iter().position(|b| b == n).unwrap_or(0) as u16)
             .collect();
         let map = |v: u16, r: &[u16]| r.get(v as usize).copied().unwrap_or(0);
+        let mut wg_arr = [0i32; 512];
+        wg_arr[..256].copy_from_slice(&saved.wg[0]);
+        wg_arr[256..512].copy_from_slice(&saved.wg[1]);
+        let mut h_box = Box::new([0i32; 1024]);
+        let copy_len = saved.heights.len().min(1024);
+        h_box[..copy_len].copy_from_slice(&saved.heights[..copy_len]);
         Slot {
             blocks: Some(saved.blocks.iter().map(|&v| map(v, &remap)).collect()),
             biomes: saved.biomes.iter().map(|&v| map(v, &biome_remap)).collect(),
-            wg: saved.wg.clone(),
-            heights: saved.heights.clone(),
+            wg: Arc::new(wg_arr),
+            heights: Some(h_box),
             decorated: saved.decorated,
             touched: true,
             dirty: false,

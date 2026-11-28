@@ -9,6 +9,8 @@
 //! types are never touched after terrain: during decoration they hold the terrain-end values, which is
 //! why `WORLD_SURFACE_WG`/`OCEAN_FLOOR_WG` placements see the pre-decoration surface.
 
+use std::sync::Arc;
+
 use super::region::Tags;
 
 /// The six `Heightmap.Types`. Discriminants are the bit positions of `Tags::opaque` masks.
@@ -99,10 +101,9 @@ pub fn wg_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> WgHei
 }
 
 /// Primes both worldgen heightmaps (`wg_heights`) and all four `FINAL` heightmaps in a single top-down pass.
-pub fn prime_proto_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> (WgHeights, Vec<i32>) {
-    let mut wg0 = vec![min_y; 256];
-    let mut wg1 = vec![min_y; 256];
-    let mut finals = vec![min_y; 256 * FINAL.len()];
+pub(crate) fn prime_proto_heights_packed(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> (Arc<[i32; 512]>, Box<[i32; 1024]>) {
+    let mut wg = [min_y; 512];
+    let mut finals = Box::new([min_y; 1024]);
     let mut done = [0u8; 256];
     let mut remaining = 256u16;
 
@@ -113,10 +114,10 @@ pub fn prime_proto_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32)
             let new_bits = tags.opaque_mask(layer[col]) & !done[col] & 0x3F;
             if new_bits != 0 {
                 if new_bits & 1 != 0 {
-                    wg0[col] = y1;
+                    wg[col] = y1;
                 }
                 if new_bits & 2 != 0 {
-                    wg1[col] = y1;
+                    wg[256 + col] = y1;
                 }
                 if new_bits & 4 != 0 {
                     finals[col] = y1;
@@ -141,7 +142,62 @@ pub fn prime_proto_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32)
         }
     }
 
-    ([wg0, wg1], finals)
+    (Arc::new(wg), finals)
+}
+
+/// Primes the four `FINAL` heightmaps in a single top-down pass.
+pub(crate) fn prime_final_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> Box<[i32; 1024]> {
+    let mut finals = Box::new([min_y; 1024]);
+    let mut done = [0u8; 256];
+    let mut remaining = 256u16;
+
+    for rel in (0..height as usize).rev() {
+        let y1 = min_y + rel as i32 + 1;
+        let layer = &blocks[rel * 256..(rel + 1) * 256];
+        for col in 0..256 {
+            let new_bits = tags.opaque_mask(layer[col]) & !done[col] & 0x3C;
+            if new_bits != 0 {
+                if new_bits & 4 != 0 {
+                    finals[col] = y1;
+                }
+                if new_bits & 8 != 0 {
+                    finals[256 + col] = y1;
+                }
+                if new_bits & 16 != 0 {
+                    finals[512 + col] = y1;
+                }
+                if new_bits & 32 != 0 {
+                    finals[768 + col] = y1;
+                }
+                done[col] |= new_bits;
+                if done[col] == 0x3C {
+                    remaining -= 1;
+                }
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    finals
+}
+
+/// Primes both worldgen heightmaps (`wg_heights`) and all four `FINAL` heightmaps in a single top-down pass.
+pub fn prime_proto_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> (WgHeights, Vec<i32>) {
+    let (wg, finals) = prime_proto_heights_packed(blocks, tags, min_y, height);
+    ([wg[..256].to_vec(), wg[256..512].to_vec()], finals.to_vec())
+}
+
+/// Scans downward from `y - 1` to `min_y` after removing the top block for `kind`.
+#[inline]
+pub(crate) fn update_column_down(column: &[u16], tags: &Tags, kind: Kind, min_y: i32, x: usize, y: i32, z: usize) -> i32 {
+    for yy in (min_y..y).rev() {
+        let rel = (yy - min_y) as usize;
+        if tags.is_opaque(column[(rel * 16 + z) * 16 + x], kind) {
+            return yy + 1;
+        }
+    }
+    min_y
 }
 
 /// `Heightmap.update` for one final-type column after the block at `y` became `blk`. `column` holds the
@@ -155,13 +211,7 @@ pub fn update_column(column: &[u16], tags: &Tags, kind: Kind, min_y: i32, first:
             return y + 1;
         }
     } else if first - 1 == y {
-        for yy in (min_y..y).rev() {
-            let rel = (yy - min_y) as usize;
-            if tags.is_opaque(column[(rel * 16 + z) * 16 + x], kind) {
-                return yy + 1;
-            }
-        }
-        return min_y;
+        return update_column_down(column, tags, kind, min_y, x, y, z);
     }
     first
 }

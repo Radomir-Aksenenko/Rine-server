@@ -73,7 +73,7 @@ fn same_carver(a: &Carver, b: &Carver) -> bool {
 /// `Heightmap.Types.WORLD_SURFACE_WG` update for one block change (`Heightmap.update` with the NOT_AIR
 /// predicate). `heights` holds the first available y (highest block + 1) per column, `x * 16 + z`.
 #[inline]
-fn update_world_surface(blocks: &[Blk], heights: &mut [i32; 256], min_y: i32, x: i32, y: i32, z: i32, state: Blk) {
+fn update_world_surface(blocks: &[u16], heights: &mut [i32; 256], min_y: i32, x: i32, y: i32, z: i32, state: Blk) {
     let col = (x * 16 + z) as usize;
     let first = heights[col];
     if y <= first - 2 {
@@ -86,7 +86,7 @@ fn update_world_surface(blocks: &[Blk], heights: &mut [i32; 256], min_y: i32, x:
     } else if first - 1 == y {
         let mut yy = y - 1;
         while yy >= min_y {
-            if blocks[(((yy - min_y) * 16 + z) * 16 + x) as usize] != AIR {
+            if blocks[(((yy - min_y) * 16 + z) * 16 + x) as usize] != AIR.0 {
                 heights[col] = yy + 1;
                 return;
             }
@@ -98,8 +98,8 @@ fn update_world_surface(blocks: &[Blk], heights: &mut [i32; 256], min_y: i32, x:
 
 /// `ProtoChunk.setBlockState` for the carver step: writes the block, then updates the heightmap.
 #[inline]
-fn set_block(blocks: &mut [Blk], heights: &mut [i32; 256], min_y: i32, x: i32, y: i32, z: i32, state: Blk) {
-    blocks[(((y - min_y) * 16 + z) * 16 + x) as usize] = state;
+fn set_block(blocks: &mut [u16], heights: &mut [i32; 256], min_y: i32, x: i32, y: i32, z: i32, state: Blk) {
+    blocks[(((y - min_y) * 16 + z) * 16 + x) as usize] = state.0;
     update_world_surface(blocks, heights, min_y, x, y, z, state);
 }
 
@@ -113,7 +113,7 @@ pub(crate) fn apply_carvers<'a>(
     prelim: &mut Option<Vec<f32>>,
     cx: i32,
     cz: i32,
-    blocks: &mut Vec<Blk>,
+    blocks: &mut [u16],
     heights: &mut [i32; 256],
     biomes: &BiomeMap<'a>,
 ) -> CarvingMask {
@@ -125,16 +125,28 @@ pub(crate) fn apply_carvers<'a>(
     let carvers = overworld_carvers();
     let seed = o.seed();
     let mut rng = Legacy::new(0);
+    let mut scales_stack = [(0i64, 0i64, 0i64); 8];
+    let mut scales_heap = Vec::new();
+    let carver_seeds: &mut [(i64, i64, i64)] = if carvers.len() <= 8 {
+        &mut scales_stack[..carvers.len()]
+    } else {
+        scales_heap.resize(carvers.len(), (0, 0, 0));
+        &mut scales_heap
+    };
+    for (index, slot) in carver_seeds.iter_mut().enumerate() {
+        let feature_seed = seed.wrapping_add(index as i64);
+        rng.set_seed(feature_seed);
+        let x_scale = rng.next_long();
+        let z_scale = rng.next_long();
+        *slot = (feature_seed, x_scale, z_scale);
+    }
 
     for dx in -8..=8 {
+        let sx = cx + dx;
         for dz in -8..=8 {
-            let (sx, sz) = (cx + dx, cz + dz);
-            for (index, carver) in carvers.iter().enumerate() {
+            let sz = cz + dz;
+            for (carver, &(feature_seed, x_scale, z_scale)) in carvers.iter().zip(carver_seeds.iter()) {
                 // random.setLargeFeatureSeed(seed + index, sourcePos.x(), sourcePos.z())
-                let feature_seed = seed.wrapping_add(index as i64);
-                rng.set_seed(feature_seed);
-                let x_scale = rng.next_long();
-                let z_scale = rng.next_long();
                 rng.set_seed(((sx as i64).wrapping_mul(x_scale)) ^ ((sz as i64).wrapping_mul(z_scale)) ^ feature_seed);
                 if carver.is_start_chunk(&mut rng) {
                     carver.carve(&env, &mut rng, (sx, sz), &mut mask);
@@ -163,7 +175,7 @@ fn apply_mask<'a>(
     prelim: &mut Option<Vec<f32>>,
     cx: i32,
     cz: i32,
-    blocks: &mut Vec<Blk>,
+    blocks: &mut [u16],
     heights: &mut [i32; 256],
     biomes: &BiomeMap<'a>,
     mask: &CarvingMask,
@@ -178,7 +190,7 @@ fn apply_mask<'a>(
         let mut world_y = top_y;
         while world_y >= bottom_y {
             let state = blocks[(((world_y - min_y) * 16 + z) * 16 + x) as usize];
-            let f = flags[state.0 as usize];
+            let f = flags[state as usize];
             if (f & FLAG_BEDROCK) == 0 {
                 if (f & FLAG_GRASS_OR_MYCELIUM) != 0 {
                     has_grass = true;
@@ -188,7 +200,7 @@ fn apply_mask<'a>(
                     if has_grass {
                         let below = world_y - 1;
                         let under = blocks[(((below - min_y) * 16 + z) * 16 + x) as usize];
-                        if (flags[under.0 as usize] & FLAG_DIRT) != 0 {
+                        if (flags[under as usize] & FLAG_DIRT) != 0 {
                             let under_fluid = (flags[new_state.0 as usize] & FLAG_FLUID) != 0;
                             if let Some(top) = top_material(o, samplers, biomes, cx, cz, blocks, heights, prelim, world_x, below, world_z, under_fluid) {
                                 set_block(blocks, heights, min_y, x, below, z, top);

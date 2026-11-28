@@ -54,6 +54,16 @@ impl BiomeSet {
             self.extra.contains(&id)
         }
     }
+
+    #[inline]
+    pub fn mask(&self) -> u128 {
+        self.mask
+    }
+
+    #[inline]
+    pub fn is_empty_extra(&self) -> bool {
+        self.extra.is_empty()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +81,19 @@ pub enum Cond {
     Not(u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
+pub struct OreFastCheck {
+    pub outer: u32,
+    pub outer_min: f32,
+    pub outer_max: f32,
+    pub inner: u32,
+    pub inner_min: f32,
+    pub inner_max: f32,
+    pub pos_val: f32,
+    pub neg_val: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct OreVein {
     pub ore: Blk,
     pub raw_ore: Blk,
@@ -83,6 +105,72 @@ pub struct OreVein {
     pub rng: Positional,
     pub y_min: i32,
     pub y_max: i32,
+    pub slot: u8,
+    pub fast_check: Option<OreFastCheck>,
+}
+
+fn detect_ore_fast_check(nodes: &[crate::density::tree::Node], id: u32) -> Option<OreFastCheck> {
+    use crate::density::tree::{Axis, Node, Tiling};
+    let peel = |mut n: u32| -> u32 {
+        while let Node::Passthrough(inner) = nodes[n as usize] {
+            n = inner;
+        }
+        n
+    };
+    let const_of = |n: u32| match nodes[peel(n) as usize] {
+        Node::Const(c) | Node::Opaque(c) => Some(c),
+        _ => None,
+    };
+    let Node::RangeChoice { input: top_in, in_range: mid, out_range: top_out, .. } = nodes[peel(id) as usize] else {
+        return None;
+    };
+    if !matches!(nodes[peel(top_in) as usize], Node::Gradient { axis: Axis::Y, tiling: Tiling::ClampToEdge, .. }) {
+        return None;
+    }
+    let neg_val = const_of(top_out)?;
+    if neg_val > 0.0 {
+        return None;
+    }
+    let Node::RangeChoice {
+        input: outer,
+        min: outer_min,
+        max: outer_max,
+        in_range: bot,
+        out_range: mid_out,
+    } = nodes[peel(mid) as usize]
+    else {
+        return None;
+    };
+    if const_of(mid_out)? != neg_val {
+        return None;
+    }
+    let Node::RangeChoice {
+        input: inner,
+        min: inner_min,
+        max: inner_max,
+        in_range: bot_in,
+        out_range: bot_out,
+    } = nodes[peel(bot) as usize]
+    else {
+        return None;
+    };
+    if const_of(bot_out)? != neg_val {
+        return None;
+    }
+    let pos_val = const_of(bot_in)?;
+    if pos_val <= 0.0 {
+        return None;
+    }
+    Some(OreFastCheck {
+        outer,
+        outer_min,
+        outer_max,
+        inner,
+        inner_min,
+        inner_max,
+        pos_val,
+        neg_val,
+    })
 }
 
 fn ore_y_bounds(nodes: &[crate::density::tree::Node], id: u32) -> (i32, i32) {
@@ -142,6 +230,7 @@ pub struct RuleCompiler<'a> {
     pub conds: Vec<Cond>,
     named_rules: HashMap<String, u32>,
     named_conds: HashMap<String, u32>,
+    ore_count: u8,
 }
 
 fn strip(name: &str) -> RuleResult<&str> {
@@ -169,6 +258,7 @@ impl<'a> RuleCompiler<'a> {
             conds: Vec::new(),
             named_rules: HashMap::new(),
             named_conds: HashMap::new(),
+            ore_count: 0,
         }
     }
 
@@ -238,6 +328,9 @@ impl<'a> RuleCompiler<'a> {
                 let filler_gap = self.builder.df(&v["filler_gap"])?;
                 let rng = self.factory("minecraft:ore");
                 let (y_min, y_max) = ore_y_bounds(self.builder.nodes(), density);
+                let fast_check = detect_ore_fast_check(self.builder.nodes(), density);
+                let slot = self.ore_count;
+                self.ore_count = self.ore_count.saturating_add(1);
                 Ok(self.push_rule(Rule::OreVein(OreVein {
                     ore,
                     raw_ore,
@@ -249,6 +342,8 @@ impl<'a> RuleCompiler<'a> {
                     rng,
                     y_min,
                     y_max,
+                    slot,
+                    fast_check,
                 })))
             }
             other => Err(format!("unsupported material rule {other}")),

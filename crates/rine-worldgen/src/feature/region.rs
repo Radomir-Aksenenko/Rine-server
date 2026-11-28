@@ -3,6 +3,7 @@
 //! which are maintained), and the biome lookups used by `biome` placement filters.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::heightmap::{self, Kind, FINAL};
 #[cfg(test)]
@@ -204,6 +205,11 @@ struct DecorationBiomes<'a> {
     quarts: [&'a [u16]; 9],
 }
 
+pub(crate) struct ChunkHeights {
+    pub(crate) wg: [Arc<[i32; 512]>; 9],
+    pub(crate) fin: [Box<[i32; 1024]>; 9],
+}
+
 /// Mutable 3x3 chunk region around the chunk being decorated.
 pub struct Region<'a> {
     pub tags: &'a Tags,
@@ -213,6 +219,9 @@ pub struct Region<'a> {
     pub(crate) block_entities: WindowBlockEntities,
     /// `placed_in_biome[biome][placed]`: `Biome.hasFeature` over the biome's full feature lists.
     placed_in_biome: &'a [Vec<bool>],
+    placed_biome_mask: &'a [[u128; 2]],
+    present_biomes: [u128; 2],
+    uniform_biome: Option<u16>,
     /// `None` for the grower views (`grower_region`), which have no overworld biomes.
     biomes: Option<DecorationBiomes<'a>>,
     min_y: i32,
@@ -221,10 +230,7 @@ pub struct Region<'a> {
     cz: i32,
     /// Nine chunks in raster order: index `(dz + 1) * 3 + (dx + 1)`.
     blocks: Vec<Vec<u16>>,
-    /// Frozen worldgen heights, `[(chunk * 2 + kind) * 256 + column]`, kind 0 WORLD_SURFACE_WG, 1 OCEAN_FLOOR_WG.
-    wg: Vec<i32>,
-    /// Maintained final heights, `[(chunk * 4 + kind) * 256 + column]`, kind in `heightmap::FINAL` order.
-    fin: Vec<i32>,
+    heights: Option<ChunkHeights>,
     /// Ordered writes since `start_log`. A missing flag uses the caller's update flags.
     log: Option<Vec<BlockWrite>>,
     pub(crate) run_stack: Vec<((i32, i32, i32), usize)>,
@@ -235,8 +241,8 @@ impl<'a> Region<'a> {
     pub fn live(tags: &'a Tags, min_y: i32, height: i32, live: &'a mut dyn LiveRegion) -> Self {
         Self {
             tags, live: Some(live), level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(), min_y, height, cx: 0, cz: 0,
-            placed_in_biome: &[], biomes: None, blocks: Vec::new(), wg: Vec::new(),
-            fin: Vec::new(), log: None, run_stack: Vec::new(), run_out: Vec::new(),
+            placed_in_biome: &[], placed_biome_mask: &[], present_biomes: [0; 2], uniform_biome: None, biomes: None, blocks: Vec::new(),
+            heights: None, log: None, run_stack: Vec::new(), run_out: Vec::new(),
         }
     }
 
@@ -329,6 +335,8 @@ impl<'a> Region<'a> {
         assert_eq!(blocks.len(), 9, "region needs the 3x3 chunks");
         let n = (height as usize) * 256;
         assert!(blocks.iter().all(|b| b.len() == n), "chunk arrays must be full height");
+        static ZERO_WG: std::sync::OnceLock<Arc<[i32; 512]>> = std::sync::OnceLock::new();
+        let zero_wg = ZERO_WG.get_or_init(|| Arc::new([0i32; 512]));
         Region {
             tags,
             live: None,
@@ -336,14 +344,19 @@ impl<'a> Region<'a> {
             effects: DecorationEffects::default(),
             block_entities: Default::default(),
             placed_in_biome: &[],
+            placed_biome_mask: &[],
+            present_biomes: [0; 2],
+            uniform_biome: None,
             biomes: None,
             min_y,
             height,
             cx,
             cz,
             blocks,
-            wg: vec![0; 9 * 2 * 256],
-            fin: vec![0; 9 * 4 * 256],
+            heights: Some(ChunkHeights {
+                wg: std::array::from_fn(|_| Arc::clone(zero_wg)),
+                fin: std::array::from_fn(|_| Box::new([0i32; 1024])),
+            }),
             log: None,
             run_stack: Vec::new(),
             run_out: Vec::new(),
@@ -375,56 +388,91 @@ impl<'a> Region<'a> {
         fin: Vec<i32>,
     ) -> Self {
         assert_eq!(wg.len(), 9, "region needs the 3x3 worldgen heights");
-        let mut wg_flat = Vec::with_capacity(9 * 2 * 256);
-        for h in wg {
-            wg_flat.extend_from_slice(&h[0]);
-            wg_flat.extend_from_slice(&h[1]);
-        }
-        Self::new_with_wg_flat(tags, placed_in_biome, overworld, min_y, height, cx, cz, chunks, wg_flat, fin)
+        let wg_packed: [Arc<[i32; 512]>; 9] = std::array::from_fn(|i| {
+            let mut arr = [0i32; 512];
+            arr[..256].copy_from_slice(&wg[i][0]);
+            arr[256..512].copy_from_slice(&wg[i][1]);
+            Arc::new(arr)
+        });
+        let fin_packed = if fin.is_empty() {
+            None
+        } else {
+            Some(std::array::from_fn(|i| {
+                let mut arr = Box::new([0i32; 1024]);
+                arr.copy_from_slice(&fin[i * 1024..(i + 1) * 1024]);
+                arr
+            }))
+        };
+        Self::new_packed(tags, placed_in_biome, &[], [0; 2], false, overworld, min_y, height, cx, cz, chunks, wg_packed, fin_packed)
     }
 
-    pub(crate) fn new_with_wg_flat(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_packed(
         tags: &'a Tags,
         placed_in_biome: &'a [Vec<bool>],
+        placed_biome_mask: &'a [[u128; 2]],
+        present_biomes: [u128; 2],
+        all_biomes_in_mask: bool,
         overworld: &'a Overworld,
         min_y: i32,
         height: i32,
         cx: i32,
         cz: i32,
         chunks: &'a mut [ChunkBlocks],
-        wg_flat: Vec<i32>,
-        mut fin: Vec<i32>,
+        wg: [Arc<[i32; 512]>; 9],
+        fin: Option<[Box<[i32; 1024]>; 9]>,
     ) -> Self {
         assert_eq!(chunks.len(), 9, "region needs the 3x3 chunks");
-        assert_eq!(wg_flat.len(), 9 * 2 * 256, "region needs the 3x3 worldgen heights");
         let blocks: Vec<Vec<u16>> = chunks.iter_mut().map(|c| std::mem::take(&mut c.blocks)).collect();
-        // Priming (`primeHeightmaps`) of the final types from the current blocks.
-        if fin.is_empty() {
-            fin.reserve(9 * 4 * 256);
-            for b in &blocks {
-                for kind in FINAL {
-                    for col in 0..256 {
-                        fin.push(heightmap::prime_column(b, tags, kind, min_y, height, col));
-                    }
-                }
+        let fin = fin.unwrap_or_else(|| {
+            std::array::from_fn(|i| heightmap::prime_final_heights(&blocks[i], tags, min_y, height))
+        });
+        let uniform_biome = if all_biomes_in_mask && present_biomes[0].count_ones() + present_biomes[1].count_ones() == 1 {
+            if present_biomes[0] != 0 {
+                Some(present_biomes[0].trailing_zeros() as u16)
+            } else {
+                Some(128 + present_biomes[1].trailing_zeros() as u16)
             }
-        }
+        } else {
+            None
+        };
         let quarts = std::array::from_fn(|i| chunks[i].biomes.as_slice());
         let biomes = Some(DecorationBiomes { overworld, quarts });
         Region {
-            tags, live: None, level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(),
-            placed_in_biome, biomes, min_y, height, cx, cz, blocks, wg: wg_flat, fin, log: None,
-            run_stack: Vec::new(), run_out: Vec::new(),
+            tags,
+            live: None,
+            level_random: None,
+            effects: DecorationEffects::default(),
+            block_entities: Default::default(),
+            placed_in_biome,
+            placed_biome_mask,
+            present_biomes,
+            uniform_biome,
+            biomes,
+            min_y,
+            height,
+            cx,
+            cz,
+            blocks,
+            heights: Some(ChunkHeights { wg, fin }),
+            log: None,
+            run_stack: Vec::new(),
+            run_out: Vec::new(),
         }
     }
 
-    pub(crate) fn take_final_heights(&mut self) -> Vec<i32> {
-        std::mem::take(&mut self.fin)
+    pub(crate) fn take_final_heights_packed(&mut self) -> Option<[Box<[i32; 1024]>; 9]> {
+        self.heights.take().map(|h| h.fin)
     }
 
     #[cfg(test)]
     pub(crate) fn fill_wg_heights(&mut self, height: i32) {
-        self.wg.fill(height);
+        if let Some(h) = self.heights.as_mut() {
+            let filled = Arc::new([height; 512]);
+            for w in &mut h.wg {
+                *w = Arc::clone(&filled);
+            }
+        }
     }
 
     /// Consumes the region and returns the nine (mutated) block arrays in raster order.
@@ -448,6 +496,47 @@ impl<'a> Region<'a> {
     }
 
     /// `WorldGenRegion.ensureCanWrite` for the FEATURES step (write radius 1).
+    #[inline]
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    #[inline]
+    pub fn bounds_xz(&self) -> (i32, i32, i32, i32) {
+        (
+            (self.cx - 1) * 16,
+            (self.cx + 1) * 16 + 15,
+            (self.cz - 1) * 16,
+            (self.cz + 1) * 16 + 15,
+        )
+    }
+
+    #[inline]
+    pub fn is_adjacent_to_air(&self, x: i32, y: i32, z: i32) -> bool {
+        if self.live.is_none() {
+            if let Some((c, i)) = self.slot(x, y, z) {
+                let lx = x & 15;
+                let lz = z & 15;
+                if (1..=14).contains(&lx) && (1..=14).contains(&lz) && y > self.min_y && y < self.min_y + self.height - 1 {
+                    let b = &self.blocks[c];
+                    let t = self.tags;
+                    return t.is_air(b[i - 256])
+                        || t.is_air(b[i + 256])
+                        || t.is_air(b[i - 16])
+                        || t.is_air(b[i + 16])
+                        || t.is_air(b[i - 1])
+                        || t.is_air(b[i + 1]);
+                }
+            }
+        }
+        self.is_air(x, y - 1, z)
+            || self.is_air(x, y + 1, z)
+            || self.is_air(x, y, z - 1)
+            || self.is_air(x, y, z + 1)
+            || self.is_air(x - 1, y, z)
+            || self.is_air(x + 1, y, z)
+    }
+
     #[inline]
     pub fn ensure_can_write(&self, x: i32, _y: i32, z: i32) -> bool {
         self.live.is_some() || self.chunk_index(x, z).is_some()
@@ -500,7 +589,7 @@ impl<'a> Region<'a> {
 
     fn set_chunk_block(&mut self, x: i32, y: i32, z: i32, blk: u16, flags: Option<u32>) -> bool {
         match self.slot(x, y, z) {
-            Some((c, i)) if self.ensure_can_write(x, y, z) => {
+            Some((c, i)) => {
                 let old = self.blocks[c][i];
                 self.blocks[c][i] = blk;
                 if old != blk {
@@ -512,7 +601,7 @@ impl<'a> Region<'a> {
                 }
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -526,12 +615,25 @@ impl<'a> Region<'a> {
 
     /// `Heightmap.update` of the four final types for a block that became `blk` at `(x, y, z)` in chunk `c`.
     fn update_heights(&mut self, c: usize, x: i32, y: i32, z: i32, blk: u16) {
+        let Some(h) = self.heights.as_mut() else { return };
+        let fin = &mut h.fin[c];
         let col = ((z & 15) * 16 + (x & 15)) as usize;
         let (xl, zl) = ((x & 15) as usize, (z & 15) as usize);
+        let mask = self.tags.opaque_mask(blk);
+        let block_col = &self.blocks[c];
         for (t, &kind) in FINAL.iter().enumerate() {
-            let idx = (c * 4 + t) * 256 + col;
-            let first = self.fin[idx];
-            self.fin[idx] = heightmap::update_column(&self.blocks[c], self.tags, kind, self.min_y, first, xl, y, zl, blk);
+            let idx = t * 256 + col;
+            let first = fin[idx];
+            if y <= first - 2 {
+                continue;
+            }
+            if (mask & kind.bit()) != 0 {
+                if y >= first {
+                    fin[idx] = y + 1;
+                }
+            } else if first - 1 == y {
+                fin[idx] = heightmap::update_column_down(block_col, self.tags, kind, self.min_y, xl, y, zl);
+            }
         }
     }
 
@@ -564,11 +666,12 @@ impl<'a> Region<'a> {
     pub fn height_of(&self, kind: Kind, x: i32, z: i32) -> i32 {
         let c = self.chunk_index(x, z).expect("height outside the 3x3 region");
         let col = ((z & 15) * 16 + (x & 15)) as usize;
+        let h = self.heights.as_ref().expect("chunk heights");
         match kind.final_index() {
-            Some(t) => self.fin[(c * 4 + t) * 256 + col],
+            Some(t) => h.fin[c][t * 256 + col],
             None => {
-                let k = if kind == Kind::WorldSurfaceWg { 0 } else { 1 };
-                self.wg[(c * 2 + k) * 256 + col]
+                let off = if kind == Kind::WorldSurfaceWg { 0 } else { 256 };
+                h.wg[c][off + col]
             }
         }
     }
@@ -579,14 +682,34 @@ impl<'a> Region<'a> {
         self.height_of(Kind::OceanFloorWg, x, z)
     }
 
+    #[inline]
+    fn in_biome_interior(&self, x: i32, z: i32) -> bool {
+        ((x.wrapping_sub(self.cx * 16 - 14)) as u32) <= 43
+            && ((z.wrapping_sub(self.cz * 16 - 14)) as u32) <= 43
+    }
+
     /// `level.getBiome(pos).hasFeature(top)`.
     pub fn biome_has_feature(&self, x: i32, y: i32, z: i32, placed: usize) -> bool {
+        if self.biomes.is_some() && placed < self.placed_biome_mask.len() && self.in_biome_interior(x, z) {
+            let m = self.placed_biome_mask[placed];
+            if ((self.present_biomes[0] & !m[0]) | (self.present_biomes[1] & !m[1])) == 0 {
+                return true;
+            }
+            if ((self.present_biomes[0] & m[0]) | (self.present_biomes[1] & m[1])) == 0 {
+                return false;
+            }
+        }
         self.biome_at(x, y, z).is_some_and(|(_, biome)| self.placed_in_biome[biome as usize][placed])
     }
 
     #[inline]
     pub(crate) fn biome_at(&self, x: i32, y: i32, z: i32) -> Option<(&Overworld, u16)> {
         let b = self.biomes.as_ref()?;
+        if let Some(ub) = self.uniform_biome {
+            if self.in_biome_interior(x, z) {
+                return Some((b.overworld, ub));
+            }
+        }
         let px = (x - 2) >> 2;
         let pz = (z - 2) >> 2;
         let dx0 = (px >> 2) - self.cx + 1;

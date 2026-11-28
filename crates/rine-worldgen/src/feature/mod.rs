@@ -61,6 +61,7 @@ mod multiface;
 mod samples;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -142,6 +143,8 @@ enum Configured {
 struct PlacedFeature {
     modifiers: Vec<Modifier>,
     feature: Configured,
+    single_output: bool,
+    count_then_single: bool,
 }
 
 /// Compiled decoration for one overworld generator. Immutable after construction: `Sync`.
@@ -153,6 +156,8 @@ pub struct Decorator {
     steps: Vec<Vec<usize>>,
     /// `placed_in_biome[biome][placed]`: `Biome.hasFeature` (any step).
     placed_in_biome: Vec<Vec<bool>>,
+    placed_biome_mask: Vec<[u128; 2]>,
+    all_biomes_in_mask: bool,
     /// `step_biome_mask[step][placed]`: 256-bit mask of biomes that have `placed` at `step`.
     step_biome_mask: Vec<Vec<[u128; 2]>>,
     min_y: i32,
@@ -284,7 +289,32 @@ impl<'a> Compiler<'a> {
             };
             modifiers.push(modifier);
         }
-        self.placed.push(PlacedFeature { modifiers, feature });
+        let is_fanout = |m: &Modifier| {
+            matches!(
+                m,
+                Modifier::Count(_)
+                    | Modifier::CountOnEveryLayer { .. }
+                    | Modifier::Cuboid { .. }
+                    | Modifier::NoiseThresholdCount { .. }
+                    | Modifier::NoiseBasedCount { .. }
+                    | Modifier::RandomlySelected(_)
+            )
+        };
+        let single_output = !modifiers.iter().any(is_fanout);
+        let count_then_single = !modifiers.is_empty()
+            && matches!(
+                modifiers[0],
+                Modifier::Count(_)
+                    | Modifier::NoiseThresholdCount { .. }
+                    | Modifier::NoiseBasedCount { .. }
+            )
+            && !modifiers[1..].iter().any(is_fanout);
+        self.placed.push(PlacedFeature {
+            modifiers,
+            feature,
+            single_output,
+            count_then_single,
+        });
         Ok(self.placed.len() - 1)
     }
 
@@ -674,7 +704,12 @@ impl Decorator {
                     } else if full_order {
                         let index = *excluded.entry(f).or_insert_with(|| {
                             let index = c.placed.len();
-                            c.placed.push(PlacedFeature { modifiers: Vec::new(), feature: Configured::Unported });
+                            c.placed.push(PlacedFeature {
+                                modifiers: Vec::new(),
+                                feature: Configured::Unported,
+                                single_output: true,
+                                count_then_single: false,
+                            });
                             index
                         });
                         ids.push(index);
@@ -853,8 +888,8 @@ impl Decorator {
         heightmap::wg_heights(&chunk.blocks, &self.tags, self.min_y, self.height)
     }
 
-    pub(crate) fn proto_heights(&self, chunk: &ChunkBlocks) -> (WgHeights, Vec<i32>) {
-        heightmap::prime_proto_heights(&chunk.blocks, &self.tags, self.min_y, self.height)
+    pub(crate) fn proto_heights_packed(&self, chunk: &ChunkBlocks) -> (Arc<[i32; 512]>, Box<[i32; 1024]>) {
+        heightmap::prime_proto_heights_packed(&chunk.blocks, &self.tags, self.min_y, self.height)
     }
 
     /// Decorates the centre chunk of the 3x3 `chunks` (raster order, centre at index 4). Writes
@@ -878,57 +913,100 @@ impl Decorator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decorate_window_flat(
+    pub(crate) fn decorate_window_packed(
         &self,
         o: &Overworld,
         seed: i64,
         cx: i32,
         cz: i32,
         chunks: &mut [ChunkBlocks],
-        wg_flat: Vec<i32>,
-        final_heights: &mut Vec<i32>,
+        wg: [Arc<[i32; 512]>; 9],
+        final_heights: &mut Option<[Box<[i32; 1024]>; 9]>,
         block_entities: &mut region::WindowBlockEntities,
     ) -> Vec<(region::Pos, u16)> {
-        self.decorate_window_with_effects_flat(o, seed, cx, cz, chunks, wg_flat, final_heights, block_entities).block_ticks
+        self.decorate_window_with_effects_packed(o, seed, cx, cz, chunks, wg, final_heights, block_entities).block_ticks
     }
 
     fn decorate_window_with_effects(
-        &self, o: &Overworld, seed: i64, cx: i32, cz: i32, chunks: &mut [ChunkBlocks], wg: &[WgHeights],
-        final_heights: &mut Vec<i32>,
-        block_entities: &mut region::WindowBlockEntities,
-    ) -> region::DecorationEffects {
-        let mut wg_flat = Vec::with_capacity(wg.len() * 2 * 256);
-        for h in wg {
-            wg_flat.extend_from_slice(&h[0]);
-            wg_flat.extend_from_slice(&h[1]);
-        }
-        self.decorate_window_with_effects_flat(o, seed, cx, cz, chunks, wg_flat, final_heights, block_entities)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn decorate_window_with_effects_flat(
         &self,
         o: &Overworld,
         seed: i64,
         cx: i32,
         cz: i32,
         chunks: &mut [ChunkBlocks],
-        wg_flat: Vec<i32>,
+        wg: &[WgHeights],
         final_heights: &mut Vec<i32>,
         block_entities: &mut region::WindowBlockEntities,
     ) -> region::DecorationEffects {
+        assert_eq!(wg.len(), 9, "region needs the 3x3 worldgen heights");
+        let wg_packed: [Arc<[i32; 512]>; 9] = std::array::from_fn(|i| {
+            let mut arr = [0i32; 512];
+            arr[..256].copy_from_slice(&wg[i][0]);
+            arr[256..512].copy_from_slice(&wg[i][1]);
+            Arc::new(arr)
+        });
+        let mut fin_packed = if final_heights.is_empty() {
+            None
+        } else {
+            Some(std::array::from_fn(|i| {
+                let mut arr = Box::new([0i32; 1024]);
+                arr.copy_from_slice(&final_heights[i * 1024..(i + 1) * 1024]);
+                arr
+            }))
+        };
+        let effects = self.decorate_window_with_effects_packed(
+            o,
+            seed,
+            cx,
+            cz,
+            chunks,
+            wg_packed,
+            &mut fin_packed,
+            block_entities,
+        );
+        if let Some(fin) = fin_packed {
+            if final_heights.len() == 9 * 1024 {
+                for (j, f) in fin.iter().enumerate() {
+                    final_heights[j * 1024..(j + 1) * 1024].copy_from_slice(&f[..]);
+                }
+            } else {
+                final_heights.clear();
+                final_heights.reserve(9 * 1024);
+                for f in fin {
+                    final_heights.extend_from_slice(&f[..]);
+                }
+            }
+        }
+        effects
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decorate_window_with_effects_packed(
+        &self,
+        o: &Overworld,
+        seed: i64,
+        cx: i32,
+        cz: i32,
+        chunks: &mut [ChunkBlocks],
+        wg: [Arc<[i32; 512]>; 9],
+        final_heights: &mut Option<[Box<[i32; 1024]>; 9]>,
+        block_entities: &mut region::WindowBlockEntities,
+    ) -> region::DecorationEffects {
         let presence = present_biomes_mask(chunks);
-        let mut region = Region::new_with_wg_flat(
+        let mut region = Region::new_packed(
             &self.tags,
             &self.placed_in_biome,
+            &self.placed_biome_mask,
+            presence,
+            self.all_biomes_in_mask,
             o,
             self.min_y,
             self.height,
             cx,
             cz,
             chunks,
-            wg_flat,
-            std::mem::take(final_heights),
+            wg,
+            final_heights.take(),
         );
         region.block_entities = std::mem::take(block_entities);
         if let Some(crate::random::AnyRng::Xoro(rng)) = self.level_random.as_ref().map(|factory| factory.at(cx * 16, 0, cz * 16)) {
@@ -959,7 +1037,7 @@ impl Decorator {
         // plus the feature states); callers read the chunks with that palette, so it is not cloned per call.
         let effects = region.take_effects();
         *block_entities = std::mem::take(&mut region.block_entities);
-        *final_heights = region.take_final_heights();
+        *final_heights = region.take_final_heights_packed();
         let out = region.into_blocks();
         for (dst, src) in chunks.iter_mut().zip(out) {
             dst.blocks = src;
@@ -974,9 +1052,7 @@ impl Decorator {
         if pf.modifiers.is_empty() {
             return self.place_configured(p, region, rng, origin);
         }
-        if pf.modifiers.iter().all(|m| !matches!(m, Modifier::Count(_) | Modifier::CountOnEveryLayer { .. }
-            | Modifier::Cuboid { .. } | Modifier::NoiseThresholdCount { .. } | Modifier::NoiseBasedCount { .. }))
-        {
+        if pf.single_output {
             let mut pos = origin;
             for modifier in &pf.modifiers {
                 let mut output = None;
@@ -985,6 +1061,45 @@ impl Decorator {
                 pos = q;
             }
             return self.place_configured(p, region, rng, pos);
+        }
+        if pf.count_then_single {
+            let count = match &pf.modifiers[0] {
+                Modifier::Count(provider) => placement::sample_int(provider, rng),
+                Modifier::NoiseThresholdCount { level, below, above } => {
+                    let noise = crate::overworld::biome::biome_info_noise(origin.0 as f64 / 200.0, origin.2 as f64 / 200.0) as f64;
+                    if noise < *level { *below } else { *above }
+                }
+                Modifier::NoiseBasedCount { ratio, factor, offset } => {
+                    let noise = crate::overworld::biome::biome_info_noise(origin.0 as f64 / *factor, origin.2 as f64 / *factor) as f64;
+                    ((noise + *offset) * *ratio as f64).ceil() as i32
+                }
+                _ => unreachable!("guarded by count_then_single"),
+            };
+            let rest = &pf.modifiers[1..];
+            let mut placed_any = false;
+            if rest.is_empty() {
+                for _ in 0..count {
+                    placed_any |= self.place_configured(p, region, rng, origin);
+                }
+            } else {
+                for _ in 0..count {
+                    let mut pos = origin;
+                    let mut ok = true;
+                    for modifier in rest {
+                        let mut output = None;
+                        placement::modify_with(modifier, region, rng, pos, top, |q| output = Some(q));
+                        let Some(q) = output else {
+                            ok = false;
+                            break;
+                        };
+                        pos = q;
+                    }
+                    if ok {
+                        placed_any |= self.place_configured(p, region, rng, pos);
+                    }
+                }
+            }
+            return placed_any;
         }
         let mut placed_any = false;
         let stack_base = region.run_stack.len();
@@ -1146,12 +1261,28 @@ fn finish(
         }
         None => None,
     };
+    let all_biomes_in_mask = placed_in_biome.len() <= 256;
+    let placed_count = c.placed.len();
+    let mut placed_biome_mask = vec![[0u128; 2]; placed_count];
+    for (b, row) in placed_in_biome.iter().enumerate() {
+        if b < 256 {
+            let w = b >> 7;
+            let bit = 1u128 << (b & 127);
+            for (p, &has) in row.iter().enumerate() {
+                if has {
+                    placed_biome_mask[p][w] |= bit;
+                }
+            }
+        }
+    }
     Ok(Decorator {
         palette: c.pal.states().to_vec(),
         tags,
         placed: c.placed,
         steps,
         placed_in_biome,
+        placed_biome_mask,
+        all_biomes_in_mask,
         step_biome_mask,
         min_y,
         height,

@@ -199,6 +199,14 @@ fn carve_ellipsoid<F: Fn(f64, f64, f64, i32) -> bool>(
         let max_y = (floor(y + v) + 1).min(mask.max_y());
         let min_z_index = (floor(z - h) - chunk_min_z - 1).max(0);
         let max_z_index = (floor(z + h) - chunk_min_z).min(15);
+        let y_count = (max_y - min_y).max(0) as usize;
+        let mut yd_stack = [0f64; 128];
+        if y_count > 0 && y_count <= 128 {
+            for (k, slot) in yd_stack[..y_count].iter_mut().enumerate() {
+                let wy = max_y - k as i32;
+                *slot = (wy as f64 - 0.5 - y) / v;
+            }
+        }
 
         for x_index in min_x_index..=max_x_index {
             let world_x = chunk_min_x + x_index;
@@ -210,13 +218,96 @@ fn carve_ellipsoid<F: Fn(f64, f64, f64, i32) -> bool>(
                 let zd2 = zd * zd;
                 if !(xd2 + zd2 >= 1.0) {
                     let col_base = mask.col_base(x_index, z_index);
-                    let mut world_y = max_y;
-                    while world_y > min_y {
-                        let yd = (world_y as f64 - 0.5 - y) / v;
-                        if !skip(xd2, yd, zd2, world_y) {
-                            mask.carve_in_col(col_base, world_y);
+                    if y_count <= 128 {
+                        for k in 0..y_count {
+                            let world_y = max_y - k as i32;
+                            if !skip(xd2, yd_stack[k], zd2, world_y) {
+                                mask.carve_in_col(col_base, world_y);
+                            }
                         }
-                        world_y -= 1;
+                    } else {
+                        let mut world_y = max_y;
+                        while world_y > min_y {
+                            let yd = (world_y as f64 - 0.5 - y) / v;
+                            if !skip(xd2, yd, zd2, world_y) {
+                                mask.carve_in_col(col_base, world_y);
+                            }
+                            world_y -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated cave ellipsoid carving that exits each column early once `yd <= floor_level`.
+#[allow(clippy::too_many_arguments)]
+fn carve_cave_ellipsoid(
+    env: &Env,
+    x: f64,
+    y: f64,
+    z: f64,
+    horizontal_radius: f64,
+    vertical_radius: f64,
+    floor_level: f64,
+    mask: &mut CarvingMask,
+) {
+    let center_x = (env.cx * 16 + 8) as f64;
+    let center_z = (env.cz * 16 + 8) as f64;
+    let max_delta = 16.0 + horizontal_radius * 2.0;
+    if !((x - center_x).abs() > max_delta) && !((z - center_z).abs() > max_delta) {
+        let chunk_min_x = env.cx * 16;
+        let chunk_min_z = env.cz * 16;
+        let h = horizontal_radius;
+        let v = vertical_radius;
+        let min_x_index = (floor(x - h) - chunk_min_x - 1).max(0);
+        let max_x_index = (floor(x + h) - chunk_min_x).min(15);
+        let min_y = (floor(y - v) - 1).max(mask.min_y());
+        let max_y = (floor(y + v) + 1).min(mask.max_y());
+        let min_z_index = (floor(z - h) - chunk_min_z - 1).max(0);
+        let max_z_index = (floor(z + h) - chunk_min_z).min(15);
+        let y_count = (max_y - min_y).max(0) as usize;
+        let mut yd_stack = [0f64; 128];
+        if y_count > 0 && y_count <= 128 {
+            for (k, slot) in yd_stack[..y_count].iter_mut().enumerate() {
+                let wy = max_y - k as i32;
+                *slot = (wy as f64 - 0.5 - y) / v;
+            }
+        }
+
+        for x_index in min_x_index..=max_x_index {
+            let world_x = chunk_min_x + x_index;
+            let xd = (world_x as f64 + 0.5 - x) / h;
+            let xd2 = xd * xd;
+            for z_index in min_z_index..=max_z_index {
+                let world_z = chunk_min_z + z_index;
+                let zd = (world_z as f64 + 0.5 - z) / h;
+                let zd2 = zd * zd;
+                if !(xd2 + zd2 >= 1.0) {
+                    let col_base = mask.col_base(x_index, z_index);
+                    if y_count <= 128 {
+                        for k in 0..y_count {
+                            let yd = yd_stack[k];
+                            if yd <= floor_level && v > 0.0 {
+                                break;
+                            }
+                            if !cave_skip(xd2, yd, zd2, floor_level) {
+                                mask.carve_in_col(col_base, max_y - k as i32);
+                            }
+                        }
+                    } else {
+                        let mut world_y = max_y;
+                        while world_y > min_y {
+                            let yd = (world_y as f64 - 0.5 - y) / v;
+                            if yd <= floor_level && v > 0.0 {
+                                break;
+                            }
+                            if !cave_skip(xd2, yd, zd2, floor_level) {
+                                mask.carve_in_col(col_base, world_y);
+                            }
+                            world_y -= 1;
+                        }
                     }
                 }
             }
@@ -277,9 +368,7 @@ impl CaveCfg {
                 // createRoom
                 let horizontal_radius = 1.5 + (sin(HALF_PI as f64) * thickness) as f64;
                 let vertical_radius = horizontal_radius * y_scale;
-                carve_ellipsoid(env, x + 1.0, y, z, horizontal_radius, vertical_radius, mask, |xd2, yd, zd2, _| {
-                    cave_skip(xd2, yd, zd2, floor_level)
-                });
+                carve_cave_ellipsoid(env, x + 1.0, y, z, horizontal_radius, vertical_radius, floor_level, mask);
                 tunnels += r.next_int_bound(4);
             }
             for _ in 0..tunnels {
@@ -435,15 +524,15 @@ fn tunnel(env: &Env, mask: &mut CarvingMask, tunnel_seed: i64, t: Tunnel) {
             if !can_reach(env, x, z, current_step, dist, thickness) {
                 return;
             }
-            carve_ellipsoid(
+            carve_cave_ellipsoid(
                 env,
                 x,
                 y,
                 z,
                 horizontal_radius * horizontal_radius_multiplier,
                 vertical_radius * vertical_radius_multiplier,
+                floor_level,
                 mask,
-                |xd2, yd, zd2, _| cave_skip(xd2, yd, zd2, floor_level),
             );
         }
         current_step += 1;

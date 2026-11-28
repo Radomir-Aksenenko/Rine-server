@@ -152,18 +152,37 @@ impl OreFeature {
             }
         }
 
+        let y_lo = region.min_y();
+        let y_hi = y_lo + region.height() - 1;
+        let is_live = region.is_live();
+        let (r_min_x, r_max_x, r_min_z, r_max_z) = region.bounds_xz();
+
         for d in &*data {
             let r = d[3];
             if r < 0.0 {
                 continue;
             }
             let (xx, yy, zz) = (d[0], d[1], d[2]);
-            let x_min = floor_d(xx - r).max(x_start);
-            let y_min = floor_d(yy - r).max(y_start);
-            let z_min = floor_d(zz - r).max(z_start);
-            let x_max = floor_d(xx + r).max(x_min);
-            let y_max = floor_d(yy + r).max(y_min);
-            let z_max = floor_d(zz + r).max(z_min);
+            let mut x_min = floor_d(xx - r).max(x_start);
+            let mut y_min = floor_d(yy - r).max(y_start);
+            let mut z_min = floor_d(zz - r).max(z_start);
+            let mut x_max = floor_d(xx + r).max(x_min);
+            let mut y_max = floor_d(yy + r).max(y_min);
+            let mut z_max = floor_d(zz + r).max(z_min);
+            y_min = y_min.max(y_lo);
+            y_max = y_max.min(y_hi);
+            if y_min > y_max {
+                continue;
+            }
+            if !is_live {
+                x_min = x_min.max(r_min_x);
+                x_max = x_max.min(r_max_x);
+                z_min = z_min.max(r_min_z);
+                z_max = z_max.min(r_max_z);
+                if x_min > x_max || z_min > z_max {
+                    continue;
+                }
+            }
 
             for x in x_min..=x_max {
                 let xd = (x as f64 + 0.5 - xx) / r;
@@ -179,7 +198,7 @@ impl OreFeature {
                     }
                     for z in z_min..=z_max {
                         let zd = (z as f64 + 0.5 - zz) / r;
-                        if !(xy2 + zd * zd < 1.0) || region.outside_build_height(y) {
+                        if !(xy2 + zd * zd < 1.0) {
                             continue;
                         }
                         let bit = ((x - x_start) + (y - y_start) * size_xz + (z - z_start) * size_xz * size_y) as usize;
@@ -189,7 +208,7 @@ impl OreFeature {
                             continue;
                         }
                         tested[w] |= m;
-                        if !region.ensure_can_write(x, y, z) {
+                        if is_live && !region.ensure_can_write(x, y, z) {
                             continue;
                         }
                         let state = region.get_block(x, y, z);
@@ -213,7 +232,7 @@ impl OreFeature {
             return false;
         }
         let skip_air_check = self.should_skip_air_check(rng);
-        skip_air_check || !is_adjacent_to_air(region, x, y, z)
+        skip_air_check || !region.is_adjacent_to_air(x, y, z)
     }
 
     /// `shouldSkipAirCheck`: draws a float only when the chance is strictly between 0 and 1.
@@ -221,15 +240,4 @@ impl OreFeature {
         let d = self.discard_chance_on_air_exposure;
         d <= 0.0 || (!(d >= 1.0) && rng.next_float() >= d)
     }
-}
-
-/// `AbstractOreFeature.isAdjacentToAir`: any of the six face neighbours is air.
-#[inline]
-fn is_adjacent_to_air(region: &Region, x: i32, y: i32, z: i32) -> bool {
-    region.is_air(x, y - 1, z)
-        || region.is_air(x, y + 1, z)
-        || region.is_air(x, y, z - 1)
-        || region.is_air(x, y, z + 1)
-        || region.is_air(x - 1, y, z)
-        || region.is_air(x + 1, y, z)
 }
