@@ -89,6 +89,10 @@ impl Builder {
         self.cache_count
     }
 
+    pub fn nodes(&self) -> &[crate::density::tree::Node] {
+        &self.nodes
+    }
+
     pub fn into_tree(self) -> Tree {
         Tree::new(self.nodes, self.noises, self.cache_count)
     }

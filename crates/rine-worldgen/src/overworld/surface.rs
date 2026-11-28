@@ -30,6 +30,15 @@ fn map_d(value: f64, from_min: f64, from_max: f64, to_min: f64, to_max: f64) -> 
     to_min + alpha * (to_max - to_min)
 }
 
+enum OreState {
+    Empty,
+    Active {
+        vol: Vol,
+        density: Vec<f32>,
+        richness: Option<Vec<f32>>,
+    },
+}
+
 struct Eval<'a, 'b> {
     o: &'a Overworld,
     s: &'b mut Samplers<'a>,
@@ -43,7 +52,8 @@ struct Eval<'a, 'b> {
     narrow: Vol,
     prelim_vol: Vol,
     prelim: Option<Vec<f32>>,
-    ore: Vec<(u32, Vec<f32>, Vec<f32>)>,
+    ore: Vec<(u32, OreState)>,
+    col_biomes: (&'b [u16], &'b [u16], &'b [u16], &'b [u16]),
     // MaterialRuleContext state.
     block_x: i32,
     block_z: i32,
@@ -62,6 +72,7 @@ struct Eval<'a, 'b> {
 }
 
 impl<'a, 'b> Eval<'a, 'b> {
+    #[inline]
     fn get(&self, bx: i32, by: i32, bz: i32) -> Blk {
         if by < self.min_y || by > self.max_y {
             return AIR;
@@ -72,6 +83,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     /// `BlockColumn.setBlock` on the proto chunk: bounds-checked, updates WORLD_SURFACE_WG.
+    #[inline]
     fn set(&mut self, bx: i32, by: i32, bz: i32, b: Blk) {
         if by < self.min_y || by > self.max_y {
             return;
@@ -96,6 +108,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     /// A 2D noise (y = 0) at a column, memoized for the current column.
+    #[inline]
     fn noise2d(&self, idx: usize, bx: i32, bz: i32) -> f64 {
         {
             let mut memo = self.noise2d_memo.borrow_mut();
@@ -122,12 +135,17 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     /// `BiomeManager.getBiome` at a block, memoized for the last block asked.
+    #[inline]
     fn biome(&self, bx: i32, by: i32, bz: i32) -> u16 {
         let (mx, my, mz, b) = self.biome_memo.get();
         if (mx, my, mz) == (bx, by, bz) {
             return b;
         }
-        let b = self.biomes.fiddled(bx, by, bz);
+        let b = if bx == self.block_x && bz == self.block_z && !self.col_biomes.0.is_empty() {
+            self.biomes.fiddled_with_slices(bx, by, bz, self.col_biomes)
+        } else {
+            self.biomes.fiddled(bx, by, bz)
+        };
         self.biome_memo.set((bx, by, bz, b));
         b
     }
@@ -143,6 +161,8 @@ impl<'a, 'b> Eval<'a, 'b> {
         self.block_x = bx;
         self.block_z = bz;
         self.grad_x = gx;
+        self.grad_z = gz;
+        self.col_biomes = self.biomes.column_slices(bx, bz);
         self.grad_z = gz;
         self.surface_depth = self.surface_depth_at(bx, bz);
         self.min_surface = None;
@@ -196,21 +216,44 @@ impl<'a, 'b> Eval<'a, 'b> {
         if let Some(pos) = self.ore.iter().position(|e| e.0 == rule) {
             return pos;
         }
-        let size = self.narrow.size();
-        let mut density = self.s.ctx.take_buf(size);
-        self.s.volume(v.density, &self.narrow, &mut density);
-        let mut richness = self.s.ctx.take_buf(size);
-        self.s.volume(v.richness, &self.narrow, &mut richness);
-        self.ore.push((rule, density, richness));
+        let y0 = self.narrow.my.max(v.y_min);
+        let y1 = (self.narrow.my + self.narrow.sy).min(v.y_max);
+        let state = if y0 >= y1 {
+            OreState::Empty
+        } else {
+            let ore_vol = Vol::new(self.narrow.sx, y1 - y0, self.narrow.sz, self.narrow.mx, y0, self.narrow.mz);
+            let mut density = self.s.ctx.take_buf(ore_vol.size());
+            self.s.volume(v.density, &ore_vol, &mut density);
+            if !density.iter().any(|&d| d > 0.0) {
+                self.s.ctx.put_buf(density);
+                OreState::Empty
+            } else {
+                OreState::Active {
+                    vol: ore_vol,
+                    density,
+                    richness: None,
+                }
+            }
+        };
+        self.ore.push((rule, state));
         self.ore.len() - 1
     }
 
     fn ore_vein(&mut self, rule: u32, v: &OreVein, bx: i32, by: i32, bz: i32) -> Option<Blk> {
+        if by < v.y_min || by >= v.y_max {
+            return None;
+        }
         let ore_idx = self.ore_buffers(rule, v);
-        let index = self.narrow.index_of_block(bx, by, bz);
-        let density = match index {
-            Some(i) => self.ore[ore_idx].1[i],
-            None => self.s.value(v.density, bx, by, bz),
+        let index;
+        let density = match &self.ore[ore_idx].1 {
+            OreState::Empty => return None,
+            OreState::Active { vol, density, .. } => {
+                index = vol.index_of_block(bx, by, bz);
+                match index {
+                    Some(i) => density[i],
+                    None => self.s.value(v.density, bx, by, bz),
+                }
+            }
         };
         if density <= 0.0 {
             return None;
@@ -220,7 +263,17 @@ impl<'a, 'b> Eval<'a, 'b> {
             return None;
         }
         let richness = match index {
-            Some(i) => self.ore[ore_idx].2[i],
+            Some(i) => match &mut self.ore[ore_idx].1 {
+                OreState::Active { vol, richness, .. } => {
+                    let r_buf = richness.get_or_insert_with(|| {
+                        let mut buf = self.s.ctx.take_buf(vol.size());
+                        self.s.volume(v.richness, vol, &mut buf);
+                        buf
+                    });
+                    r_buf[i]
+                }
+                OreState::Empty => unreachable!(),
+            },
             None => self.s.value(v.richness, bx, by, bz),
         };
         if random.next_float() < richness && self.s.value(v.filler_gap, bx, by, bz) < 0.0 {
@@ -429,12 +482,8 @@ pub(crate) fn build<'a>(
     let min_y = o.min_y();
     let max_y = min_y + o.height() - 1;
     // Highest filled section decides the narrowed volume used by the ore veins.
-    let top = (min_y..=max_y)
-        .rev()
-        .find(|&y| {
-            let rel = y - min_y;
-            (0..256).any(|c| blocks[(rel as usize) * 256 + c] != AIR)
-        });
+    let max_h = heights.iter().copied().max().unwrap_or(min_y);
+    let top = (max_h > min_y).then_some((max_h - 1).min(max_y));
     let max_block_y = match top {
         Some(t) => (t >> 4) * 16 + 15,
         None => ((min_y >> 4) - 1) * 16 + 15,
@@ -457,6 +506,7 @@ pub(crate) fn build<'a>(
         prelim_vol,
         prelim: None,
         ore: Vec::new(),
+        col_biomes: (&[], &[], &[], &[]),
         block_x: 0,
         block_z: 0,
         grad_x: 0,
@@ -536,9 +586,13 @@ pub(crate) fn build<'a>(
     if let Some(buf) = e.prelim.take() {
         e.s.ctx.put_buf(buf);
     }
-    for (_, d, r) in e.ore.drain(..) {
-        e.s.ctx.put_buf(d);
-        e.s.ctx.put_buf(r);
+    for (_, state) in e.ore.drain(..) {
+        if let OreState::Active { density, richness, .. } = state {
+            e.s.ctx.put_buf(density);
+            if let Some(r) = richness {
+                e.s.ctx.put_buf(r);
+            }
+        }
     }
 }
 
@@ -575,6 +629,7 @@ pub(crate) fn top_material<'a>(
         prelim_vol: Vol::new(16, 1, 16, cx * 16, 0, cz * 16),
         prelim: None,
         ore: Vec::new(),
+        col_biomes: (&[], &[], &[], &[]),
         block_x: 0,
         block_z: 0,
         grad_x: 0,
@@ -598,9 +653,13 @@ pub(crate) fn top_material<'a>(
     if let Some(buf) = e.prelim.take() {
         e.s.ctx.put_buf(buf);
     }
-    for (_, d, r) in e.ore.drain(..) {
-        e.s.ctx.put_buf(d);
-        e.s.ctx.put_buf(r);
+    for (_, state) in e.ore.drain(..) {
+        if let OreState::Active { density, richness, .. } = state {
+            e.s.ctx.put_buf(density);
+            if let Some(r) = richness {
+                e.s.ctx.put_buf(r);
+            }
+        }
     }
     out
 }

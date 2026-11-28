@@ -277,31 +277,48 @@ pub struct Tree {
     pub nodes: Vec<Node>,
     pub noises: Vec<NoiseStack>,
     pub cache_count: usize,
-    y_free_no_cache: Vec<bool>,
+    y_free: Vec<bool>,
+    cache_y_free: Vec<bool>,
 }
 
 impl Tree {
     pub fn new(nodes: Vec<Node>, noises: Vec<NoiseStack>, cache_count: usize) -> Self {
-        let mut tree = Self {
-            y_free_no_cache: vec![false; nodes.len()],
+        let mut y_free = vec![false; nodes.len()];
+        let mut memo = vec![None; nodes.len()];
+        for i in 0..nodes.len() {
+            y_free[i] = Self::compute_y_free(&nodes, i as u32, &mut memo);
+        }
+        let mut cache_y_free = vec![false; cache_count];
+        for (i, node) in nodes.iter().enumerate() {
+            if let Node::Cache { id, .. } = node {
+                if *id < cache_count {
+                    cache_y_free[*id] = y_free[i];
+                }
+            }
+        }
+        Self {
             nodes,
             noises,
             cache_count,
-        };
-        let n = tree.nodes.len();
-        let mut memo = vec![None; n];
-        for i in 0..n {
-            tree.y_free_no_cache[i] = Self::compute_y_free_no_cache(&tree.nodes, i as u32, &mut memo);
+            y_free,
+            cache_y_free,
         }
-        tree
     }
 
-    fn compute_y_free_no_cache(nodes: &[Node], id: u32, memo: &mut [Option<bool>]) -> bool {
+    #[inline]
+    fn const_val(&self, id: u32) -> Option<f32> {
+        match self.nodes[id as usize] {
+            Node::Const(c) | Node::Opaque(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn compute_y_free(nodes: &[Node], id: u32, memo: &mut [Option<bool>]) -> bool {
         if let Some(v) = memo[id as usize] {
             return v;
         }
         let all = |ids: &[u32], memo: &mut [Option<bool>]| {
-            ids.iter().all(|&c| Self::compute_y_free_no_cache(nodes, c, memo))
+            ids.iter().all(|&c| Self::compute_y_free(nodes, c, memo))
         };
         let v = match &nodes[id as usize] {
             Node::Const(_) | Node::Opaque(_) | Node::ShiftB { .. } => true,
@@ -326,11 +343,9 @@ impl Tree {
             Node::Spline { coords, .. } => all(coords, memo),
             Node::NoiseSample { y, .. } => *y == 0.0,
             Node::ShiftedXz { shift_x, shift_z, y, .. } => *y == 0.0 && all(&[*shift_x, *shift_z], memo),
-            Node::ShiftedXyz { .. }
-            | Node::Interpolated(_)
-            | Node::FindTopSurface { .. }
-            | Node::Cache { .. } => false,
+            Node::ShiftedXyz { .. } | Node::Interpolated(_) | Node::FindTopSurface { .. } => false,
             Node::Gradient { axis, .. } => *axis != Axis::Y,
+            Node::Cache { input, .. } => all(&[*input], memo),
         };
         memo[id as usize] = Some(v);
         v
@@ -338,34 +353,9 @@ impl Tree {
 
     /// Whether node `id` gives the same value at every y of a column (no Y gradient, every noise sampled
     /// with a zero y scale, no interpolation or surface search). Conservative: `false` when unsure.
+    #[inline]
     pub fn y_free(&self, id: u32) -> bool {
-        fn walk(t: &Tree, id: u32, memo: &mut Vec<Option<bool>>) -> bool {
-            if let Some(v) = memo[id as usize] {
-                return v;
-            }
-            let all = |ids: &[u32], memo: &mut Vec<Option<bool>>| ids.iter().all(|&c| walk(t, c, memo));
-            let v = match &t.nodes[id as usize] {
-                Node::Const(_) | Node::Opaque(_) => true,
-                Node::Passthrough(a) | Node::AddC(a, _) | Node::SubC(_, a) | Node::MulC(a, _) | Node::DivC(_, a) => all(&[*a], memo),
-                Node::MinC(a, _) | Node::MaxC(a, _) | Node::Unary(_, a) | Node::Clamp(a, _, _) => all(&[*a], memo),
-                Node::Add(a, b) | Node::Sub(a, b) | Node::Mul(a, b) | Node::Div(a, b) => all(&[*a, *b], memo),
-                Node::Min(a, b, _) | Node::Max(a, b, _) => all(&[*a, *b], memo),
-                Node::Lerp(a, b, c) => all(&[*a, *b, *c], memo),
-                Node::RangeChoice { input, in_range, out_range, .. } => all(&[*input, *in_range, *out_range], memo),
-                Node::IntervalSelect { input, children, .. } => all(&[*input], memo) && all(children, memo),
-                Node::Spline { coords, .. } => all(coords, memo),
-                Node::NoiseSample { y, .. } => *y == 0.0,
-                Node::ShiftedXz { shift_x, shift_z, y, .. } => *y == 0.0 && all(&[*shift_x, *shift_z], memo),
-                Node::ShiftedXyz { .. } => false,
-                Node::ShiftB { .. } => true,
-                Node::Gradient { axis, .. } => *axis != Axis::Y,
-                Node::Interpolated(_) | Node::FindTopSurface { .. } => false,
-                Node::Cache { input, .. } => all(&[*input], memo),
-            };
-            memo[id as usize] = Some(v);
-            v
-        }
-        walk(self, id, &mut vec![None; self.nodes.len()])
+        self.y_free[id as usize]
     }
 
     /// `sampleValue` at one block position.
@@ -552,10 +542,10 @@ impl Tree {
         debug_assert_eq!(out.len(), vol.size());
         let node = &self.nodes[id as usize];
         if vol.sy > 1
-            && self.y_free_no_cache[id as usize]
-            && !matches!(node, Node::Const(_) | Node::Opaque(_) | Node::Passthrough(_))
+            && self.y_free[id as usize]
+            && !matches!(node, Node::Const(_) | Node::Opaque(_) | Node::Passthrough(_) | Node::Cache { .. })
         {
-            let row = Vol::with_step(vol.sx, 1, vol.sz, vol.mx, vol.my, vol.mz, vol.stx, vol.sty, vol.stz);
+            let row = Vol::with_step(vol.sx, 1, vol.sz, vol.mx, 0, vol.mz, vol.stx, 1, vol.stz);
             let mut buf = ctx.take_buf(row.size());
             self.volume(id, ctx, &row, &mut buf);
             let sy = vol.sy as usize;
@@ -628,8 +618,42 @@ impl Tree {
             }
             Node::Min(a, b, right_min) => {
                 self.volume(*a, ctx, vol, out);
-                if *right_min != f32::NEG_INFINITY && out.iter().all(|&o| o <= *right_min) {
-                    return;
+                let sy = vol.sy as usize;
+                let cols = (vol.sx * vol.sz) as usize;
+                if *right_min != f32::NEG_INFINITY {
+                    let mut b_lo = vol.sy;
+                    let mut b_hi = -1i32;
+                    for col in 0..cols {
+                        let base = col * sy;
+                        for iy in 0..sy {
+                            if !(out[base + iy] <= *right_min) {
+                                let y_i = iy as i32;
+                                b_lo = b_lo.min(y_i);
+                                b_hi = b_hi.max(y_i);
+                            }
+                        }
+                    }
+                    if b_hi < 0 {
+                        return;
+                    }
+                    if b_lo > 0 || b_hi < vol.sy - 1 {
+                        let (sub, r) = self.eval_y_band(*b, ctx, vol, b_lo, b_hi);
+                        let r_sy = sub.sy as usize;
+                        let r_off = b_lo as usize;
+                        let r_end = b_hi as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let r_base = col * r_sy;
+                            for iy in r_off..=r_end {
+                                let rv = r[r_base + iy - r_off];
+                                if rv < out[base + iy] {
+                                    out[base + iy] = rv;
+                                }
+                            }
+                        }
+                        ctx.put_buf(r);
+                        return;
+                    }
                 }
                 let r = self.tmp(*b, ctx, vol);
                 for (o, &r) in out.iter_mut().zip(&r) {
@@ -641,8 +665,42 @@ impl Tree {
             }
             Node::Max(a, b, right_max) => {
                 self.volume(*a, ctx, vol, out);
-                if *right_max != f32::INFINITY && out.iter().all(|&o| o >= *right_max) {
-                    return;
+                let sy = vol.sy as usize;
+                let cols = (vol.sx * vol.sz) as usize;
+                if *right_max != f32::INFINITY {
+                    let mut b_lo = vol.sy;
+                    let mut b_hi = -1i32;
+                    for col in 0..cols {
+                        let base = col * sy;
+                        for iy in 0..sy {
+                            if !(out[base + iy] >= *right_max) {
+                                let y_i = iy as i32;
+                                b_lo = b_lo.min(y_i);
+                                b_hi = b_hi.max(y_i);
+                            }
+                        }
+                    }
+                    if b_hi < 0 {
+                        return;
+                    }
+                    if b_lo > 0 || b_hi < vol.sy - 1 {
+                        let (sub, r) = self.eval_y_band(*b, ctx, vol, b_lo, b_hi);
+                        let r_sy = sub.sy as usize;
+                        let r_off = b_lo as usize;
+                        let r_end = b_hi as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let r_base = col * r_sy;
+                            for iy in r_off..=r_end {
+                                let rv = r[r_base + iy - r_off];
+                                if rv > out[base + iy] {
+                                    out[base + iy] = rv;
+                                }
+                            }
+                        }
+                        ctx.put_buf(r);
+                        return;
+                    }
                 }
                 let r = self.tmp(*b, ctx, vol);
                 for (o, &r) in out.iter_mut().zip(&r) {
@@ -682,41 +740,119 @@ impl Tree {
             }
             Node::Lerp(alpha, first, second) => {
                 self.volume(*alpha, ctx, vol, out);
-                let mut has_zero = false;
-                let mut has_one = false;
-                let mut has_mid = false;
-                for &a in out.iter() {
-                    if a == 0.0 {
-                        has_zero = true;
-                    } else if a == 1.0 {
-                        has_one = true;
-                    } else {
-                        has_mid = true;
-                        break;
+                let sy = vol.sy as usize;
+                let cols = (vol.sx * vol.sz) as usize;
+                let mut f_lo = vol.sy;
+                let mut f_hi = -1i32;
+                let mut s_lo = vol.sy;
+                let mut s_hi = -1i32;
+                for col in 0..cols {
+                    let base = col * sy;
+                    for iy in 0..sy {
+                        let a = out[base + iy];
+                        let y_i = iy as i32;
+                        if a != 1.0 {
+                            f_lo = f_lo.min(y_i);
+                            f_hi = f_hi.max(y_i);
+                        }
+                        if a != 0.0 {
+                            s_lo = s_lo.min(y_i);
+                            s_hi = s_hi.max(y_i);
+                        }
                     }
                 }
-                if !has_mid && !has_one {
+                if s_hi < 0 {
                     self.volume(*first, ctx, vol, out);
                     return;
                 }
-                if !has_mid && !has_zero {
+                if f_hi < 0 {
                     self.volume(*second, ctx, vol, out);
                     return;
                 }
-                let f = self.tmp(*first, ctx, vol);
-                let s = self.tmp(*second, ctx, vol);
-                for (i, o) in out.iter_mut().enumerate() {
-                    let a = *o;
-                    *o = if a == 0.0 {
-                        f[i]
-                    } else if a == 1.0 {
-                        s[i]
-                    } else {
-                        lerp(a, f[i], s[i])
-                    };
+                match (self.const_val(*first), self.const_val(*second)) {
+                    (Some(fc), Some(sc)) => {
+                        for o in out.iter_mut() {
+                            let a = *o;
+                            *o = if a == 0.0 {
+                                fc
+                            } else if a == 1.0 {
+                                sc
+                            } else {
+                                lerp(a, fc, sc)
+                            };
+                        }
+                    }
+                    (Some(fc), None) => {
+                        let (s_sub, sb) = self.eval_y_band(*second, ctx, vol, s_lo, s_hi);
+                        let s_sy = s_sub.sy as usize;
+                        let s_off = s_lo as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let sb_col = col * s_sy;
+                            for iy in 0..sy {
+                                let a = out[base + iy];
+                                out[base + iy] = if a == 0.0 {
+                                    fc
+                                } else {
+                                    let sv = sb[sb_col + iy - s_off];
+                                    if a == 1.0 { sv } else { lerp(a, fc, sv) }
+                                };
+                            }
+                        }
+                        ctx.put_buf(sb);
+                    }
+                    (None, Some(sc)) => {
+                        let (f_sub, fb) = self.eval_y_band(*first, ctx, vol, f_lo, f_hi);
+                        let f_sy = f_sub.sy as usize;
+                        let f_off = f_lo as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let fb_col = col * f_sy;
+                            for iy in 0..sy {
+                                let a = out[base + iy];
+                                out[base + iy] = if a == 1.0 {
+                                    sc
+                                } else {
+                                    let fv = fb[fb_col + iy - f_off];
+                                    if a == 0.0 { fv } else { lerp(a, fv, sc) }
+                                };
+                            }
+                        }
+                        ctx.put_buf(fb);
+                    }
+                    (None, None) => {
+                        let ((f_sub, fb), (s_sub, sb)) = if (f_hi - f_lo) >= (s_hi - s_lo) {
+                            let f = self.eval_y_band(*first, ctx, vol, f_lo, f_hi);
+                            let s = self.eval_y_band(*second, ctx, vol, s_lo, s_hi);
+                            (f, s)
+                        } else {
+                            let s = self.eval_y_band(*second, ctx, vol, s_lo, s_hi);
+                            let f = self.eval_y_band(*first, ctx, vol, f_lo, f_hi);
+                            (f, s)
+                        };
+                        let f_sy = f_sub.sy as usize;
+                        let f_off = f_lo as usize;
+                        let s_sy = s_sub.sy as usize;
+                        let s_off = s_lo as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let fb_col = col * f_sy;
+                            let sb_col = col * s_sy;
+                            for iy in 0..sy {
+                                let a = out[base + iy];
+                                out[base + iy] = if a == 0.0 {
+                                    fb[fb_col + iy - f_off]
+                                } else if a == 1.0 {
+                                    sb[sb_col + iy - s_off]
+                                } else {
+                                    lerp(a, fb[fb_col + iy - f_off], sb[sb_col + iy - s_off])
+                                };
+                            }
+                        }
+                        ctx.put_buf(fb);
+                        ctx.put_buf(sb);
+                    }
                 }
-                ctx.put_buf(f);
-                ctx.put_buf(s);
             }
             Node::RangeChoice {
                 input,
@@ -726,38 +862,110 @@ impl Tree {
                 out_range,
             } => {
                 let inp = self.tmp(*input, ctx, vol);
-                let mut any_in = false;
-                let mut any_out = false;
-                for &v in &inp {
-                    if v >= *min && v < *max {
-                        any_in = true;
-                    } else {
-                        any_out = true;
-                    }
-                    if any_in && any_out {
-                        break;
+                let sy = vol.sy as usize;
+                let cols = (vol.sx * vol.sz) as usize;
+                let mut in_lo = vol.sy;
+                let mut in_hi = -1i32;
+                let mut out_lo = vol.sy;
+                let mut out_hi = -1i32;
+                for col in 0..cols {
+                    let base = col * sy;
+                    for iy in 0..sy {
+                        let v = inp[base + iy];
+                        let y_i = iy as i32;
+                        if v >= *min && v < *max {
+                            in_lo = in_lo.min(y_i);
+                            in_hi = in_hi.max(y_i);
+                        } else {
+                            out_lo = out_lo.min(y_i);
+                            out_hi = out_hi.max(y_i);
+                        }
                     }
                 }
-                if !any_out {
+                if out_hi < 0 {
                     ctx.put_buf(inp);
                     self.volume(*in_range, ctx, vol, out);
                     return;
                 }
-                if !any_in {
+                if in_hi < 0 {
                     ctx.put_buf(inp);
                     self.volume(*out_range, ctx, vol, out);
                     return;
                 }
-                self.volume(*in_range, ctx, vol, out);
-                let outr = self.tmp(*out_range, ctx, vol);
-                for (i, o) in out.iter_mut().enumerate() {
-                    let v = inp[i];
-                    if !(v >= *min) || !(v < *max) {
-                        *o = outr[i];
+                match (self.const_val(*in_range), self.const_val(*out_range)) {
+                    (Some(ic), Some(oc)) => {
+                        for (o, &v) in out.iter_mut().zip(&inp) {
+                            *o = if v >= *min && v < *max { ic } else { oc };
+                        }
+                    }
+                    (Some(ic), None) => {
+                        let (o_sub, ob) = self.eval_y_band(*out_range, ctx, vol, out_lo, out_hi);
+                        let o_sy = o_sub.sy as usize;
+                        let o_off = out_lo as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let ob_col = col * o_sy;
+                            for iy in 0..sy {
+                                let v = inp[base + iy];
+                                out[base + iy] = if v >= *min && v < *max {
+                                    ic
+                                } else {
+                                    ob[ob_col + iy - o_off]
+                                };
+                            }
+                        }
+                        ctx.put_buf(ob);
+                    }
+                    (None, Some(oc)) => {
+                        let (i_sub, ib) = self.eval_y_band(*in_range, ctx, vol, in_lo, in_hi);
+                        let i_sy = i_sub.sy as usize;
+                        let i_off = in_lo as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let ib_col = col * i_sy;
+                            for iy in 0..sy {
+                                let v = inp[base + iy];
+                                out[base + iy] = if v >= *min && v < *max {
+                                    ib[ib_col + iy - i_off]
+                                } else {
+                                    oc
+                                };
+                            }
+                        }
+                        ctx.put_buf(ib);
+                    }
+                    (None, None) => {
+                        let ((i_sub, ib), (o_sub, ob)) = if (in_hi - in_lo) >= (out_hi - out_lo) {
+                            let i = self.eval_y_band(*in_range, ctx, vol, in_lo, in_hi);
+                            let o = self.eval_y_band(*out_range, ctx, vol, out_lo, out_hi);
+                            (i, o)
+                        } else {
+                            let o = self.eval_y_band(*out_range, ctx, vol, out_lo, out_hi);
+                            let i = self.eval_y_band(*in_range, ctx, vol, in_lo, in_hi);
+                            (i, o)
+                        };
+                        let i_sy = i_sub.sy as usize;
+                        let i_off = in_lo as usize;
+                        let o_sy = o_sub.sy as usize;
+                        let o_off = out_lo as usize;
+                        for col in 0..cols {
+                            let base = col * sy;
+                            let ib_col = col * i_sy;
+                            let ob_col = col * o_sy;
+                            for iy in 0..sy {
+                                let v = inp[base + iy];
+                                out[base + iy] = if v >= *min && v < *max {
+                                    ib[ib_col + iy - i_off]
+                                } else {
+                                    ob[ob_col + iy - o_off]
+                                };
+                            }
+                        }
+                        ctx.put_buf(ib);
+                        ctx.put_buf(ob);
                     }
                 }
                 ctx.put_buf(inp);
-                ctx.put_buf(outr);
             }
             Node::IntervalSelect {
                 input,
@@ -887,6 +1095,18 @@ impl Tree {
                 }
                 ctx.put_buf(tb);
             }
+            Node::Gradient { axis: Axis::Y, .. } => {
+                let node = &self.nodes[id as usize];
+                let sy = vol.sy as usize;
+                let cols = (vol.sx * vol.sz) as usize;
+                for y in 0..vol.sy {
+                    out[y as usize] = gradient_value(node, 0, vol.block_y(y), 0);
+                }
+                for col in 1..cols {
+                    let dst = col * sy;
+                    out.copy_within(0..sy, dst);
+                }
+            }
             Node::Gradient { .. } => {
                 let node = &self.nodes[id as usize];
                 for x in 0..vol.sx {
@@ -959,6 +1179,24 @@ impl Tree {
         let mut b = ctx.take_buf(vol.size());
         self.volume(id, ctx, vol, &mut b);
         b
+    }
+
+    #[inline]
+    fn eval_y_band(&self, id: u32, ctx: &mut Ctx, vol: &Vol, y_lo: i32, y_hi: i32) -> (Vol, Vec<f32>) {
+        let sub = Vol::with_step(
+            vol.sx,
+            y_hi - y_lo + 1,
+            vol.sz,
+            vol.mx,
+            vol.block_y(y_lo),
+            vol.mz,
+            vol.stx,
+            vol.sty,
+            vol.stz,
+        );
+        let mut buf = ctx.take_buf(sub.size());
+        self.volume(id, ctx, &sub, &mut buf);
+        (sub, buf)
     }
 
     /// `InterpolatedFunction.Sampler.sampleValue`.
@@ -1099,7 +1337,8 @@ impl Tree {
         if ctx.cells.is_none() {
             return self.value(input, ctx, x, y, z);
         }
-        let key = block_key(x, y, z);
+        let y_eff = if self.cache_y_free[id] { 0 } else { y };
+        let key = block_key(x, y_eff, z);
         let hit = {
             let cell = &ctx.cells.as_ref().expect("caches enabled")[id];
             if cell.value_key == key && !cell.value.is_nan() {
@@ -1107,7 +1346,7 @@ impl Tree {
             }
             match cell.volume {
                 Some(vol) if !cell.buffer.is_empty() => {
-                    vol.index_of_block(x, y, z).map(|i| cell.buffer[i])
+                    vol.index_of_block(x, y_eff, z).map(|i| cell.buffer[i])
                 }
                 _ => None,
             }
@@ -1115,7 +1354,7 @@ impl Tree {
         if let Some(v) = hit {
             return v;
         }
-        let v = self.value(input, ctx, x, y, z);
+        let v = self.value(input, ctx, x, y_eff, z);
         let cells = ctx.cells.as_mut().expect("caches enabled");
         cells[id].value_key = key;
         cells[id].value = v;
@@ -1128,25 +1367,78 @@ impl Tree {
             self.volume(input, ctx, vol, out);
             return;
         }
-        let stale = {
-            let cell = &ctx.cells.as_ref().expect("caches enabled")[id];
-            cell.volume != Some(*vol) || cell.buffer.is_empty()
-        };
-        if stale {
-            let mut buf = {
-                let cells = ctx.cells.as_mut().expect("caches enabled");
-                std::mem::take(&mut cells[id].buffer)
+        if self.cache_y_free[id] {
+            let key_vol = Vol::with_step(vol.sx, 1, vol.sz, vol.mx, 0, vol.mz, vol.stx, 1, vol.stz);
+            let stale = {
+                let cell = &ctx.cells.as_ref().expect("caches enabled")[id];
+                cell.volume != Some(key_vol) || cell.buffer.is_empty()
             };
-            buf.resize(vol.size(), 0.0);
-            self.volume(input, ctx, vol, &mut buf);
-            let cells = ctx.cells.as_mut().expect("caches enabled");
-            cells[id].volume = Some(*vol);
-            out.copy_from_slice(&buf);
-            cells[id].buffer = buf;
+            if stale {
+                let mut buf = {
+                    let cells = ctx.cells.as_mut().expect("caches enabled");
+                    std::mem::take(&mut cells[id].buffer)
+                };
+                buf.resize(key_vol.size(), 0.0);
+                self.volume(input, ctx, &key_vol, &mut buf);
+                let cells = ctx.cells.as_mut().expect("caches enabled");
+                cells[id].volume = Some(key_vol);
+                cells[id].buffer = buf;
+            }
+            let cell = &ctx.cells.as_ref().expect("caches enabled")[id];
+            if vol.sy == 1 {
+                out.copy_from_slice(&cell.buffer);
+            } else {
+                let sy = vol.sy as usize;
+                for (col, &v) in cell.buffer.iter().enumerate() {
+                    let start = col * sy;
+                    out[start..start + sy].fill(v);
+                }
+            }
             return;
         }
-        let cells = ctx.cells.as_ref().expect("caches enabled");
-        out.copy_from_slice(&cells[id].buffer);
+        {
+            let cell = &ctx.cells.as_ref().expect("caches enabled")[id];
+            if !cell.buffer.is_empty() {
+                if cell.volume == Some(*vol) {
+                    out.copy_from_slice(&cell.buffer);
+                    return;
+                }
+                if let Some(cv) = cell.volume {
+                    if cv.mx == vol.mx
+                        && cv.mz == vol.mz
+                        && cv.sx == vol.sx
+                        && cv.sz == vol.sz
+                        && cv.stx == vol.stx
+                        && cv.sty == vol.sty
+                        && cv.stz == vol.stz
+                        && vol.my >= cv.my
+                        && vol.max_block_y() <= cv.max_block_y()
+                        && (vol.my - cv.my) % cv.sty == 0
+                    {
+                        let y_off = ((vol.my - cv.my) / cv.sty) as usize;
+                        let c_sy = cv.sy as usize;
+                        let v_sy = vol.sy as usize;
+                        let cols = (vol.sx * vol.sz) as usize;
+                        for col in 0..cols {
+                            let src = col * c_sy + y_off;
+                            let dst = col * v_sy;
+                            out[dst..dst + v_sy].copy_from_slice(&cell.buffer[src..src + v_sy]);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        let mut buf = {
+            let cells = ctx.cells.as_mut().expect("caches enabled");
+            std::mem::take(&mut cells[id].buffer)
+        };
+        buf.resize(vol.size(), 0.0);
+        self.volume(input, ctx, vol, &mut buf);
+        let cells = ctx.cells.as_mut().expect("caches enabled");
+        cells[id].volume = Some(*vol);
+        out.copy_from_slice(&buf);
+        cells[id].buffer = buf;
     }
 }
 

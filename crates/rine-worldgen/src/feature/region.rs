@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use super::heightmap::{self, Kind, WgHeights, FINAL};
+use super::heightmap::{self, Kind, FINAL};
+#[cfg(test)]
+use super::heightmap::WgHeights;
 use super::state::{Fluid, Palette};
 use crate::overworld::{ChunkBlocks, Overworld};
 
@@ -225,6 +227,8 @@ pub struct Region<'a> {
     fin: Vec<i32>,
     /// Ordered writes since `start_log`. A missing flag uses the caller's update flags.
     log: Option<Vec<BlockWrite>>,
+    pub(crate) run_stack: Vec<((i32, i32, i32), usize)>,
+    pub(crate) run_out: Vec<(i32, i32, i32)>,
 }
 
 impl<'a> Region<'a> {
@@ -232,7 +236,7 @@ impl<'a> Region<'a> {
         Self {
             tags, live: Some(live), level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(), min_y, height, cx: 0, cz: 0,
             placed_in_biome: &[], biomes: None, blocks: Vec::new(), wg: Vec::new(),
-            fin: Vec::new(), log: None,
+            fin: Vec::new(), log: None, run_stack: Vec::new(), run_out: Vec::new(),
         }
     }
 
@@ -341,6 +345,8 @@ impl<'a> Region<'a> {
             wg: vec![0; 9 * 2 * 256],
             fin: vec![0; 9 * 4 * 256],
             log: None,
+            run_stack: Vec::new(),
+            run_out: Vec::new(),
         }
     }
 
@@ -355,6 +361,7 @@ impl<'a> Region<'a> {
     }
 
     /// Takes ownership of the nine chunk block buffers until decoration returns them.
+    #[cfg(test)]
     pub(crate) fn new(
         tags: &'a Tags,
         placed_in_biome: &'a [Vec<bool>],
@@ -365,16 +372,32 @@ impl<'a> Region<'a> {
         cz: i32,
         chunks: &'a mut [ChunkBlocks],
         wg: &[WgHeights],
-        mut fin: Vec<i32>,
+        fin: Vec<i32>,
     ) -> Self {
-        assert_eq!(chunks.len(), 9, "region needs the 3x3 chunks");
         assert_eq!(wg.len(), 9, "region needs the 3x3 worldgen heights");
-        let blocks: Vec<Vec<u16>> = chunks.iter_mut().map(|c| std::mem::take(&mut c.blocks)).collect();
         let mut wg_flat = Vec::with_capacity(9 * 2 * 256);
         for h in wg {
             wg_flat.extend_from_slice(&h[0]);
             wg_flat.extend_from_slice(&h[1]);
         }
+        Self::new_with_wg_flat(tags, placed_in_biome, overworld, min_y, height, cx, cz, chunks, wg_flat, fin)
+    }
+
+    pub(crate) fn new_with_wg_flat(
+        tags: &'a Tags,
+        placed_in_biome: &'a [Vec<bool>],
+        overworld: &'a Overworld,
+        min_y: i32,
+        height: i32,
+        cx: i32,
+        cz: i32,
+        chunks: &'a mut [ChunkBlocks],
+        wg_flat: Vec<i32>,
+        mut fin: Vec<i32>,
+    ) -> Self {
+        assert_eq!(chunks.len(), 9, "region needs the 3x3 chunks");
+        assert_eq!(wg_flat.len(), 9 * 2 * 256, "region needs the 3x3 worldgen heights");
+        let blocks: Vec<Vec<u16>> = chunks.iter_mut().map(|c| std::mem::take(&mut c.blocks)).collect();
         // Priming (`primeHeightmaps`) of the final types from the current blocks.
         if fin.is_empty() {
             fin.reserve(9 * 4 * 256);
@@ -388,8 +411,11 @@ impl<'a> Region<'a> {
         }
         let quarts = std::array::from_fn(|i| chunks[i].biomes.as_slice());
         let biomes = Some(DecorationBiomes { overworld, quarts });
-        Region { tags, live: None, level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(),
-            placed_in_biome, biomes, min_y, height, cx, cz, blocks, wg: wg_flat, fin, log: None }
+        Region {
+            tags, live: None, level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(),
+            placed_in_biome, biomes, min_y, height, cx, cz, blocks, wg: wg_flat, fin, log: None,
+            run_stack: Vec::new(), run_out: Vec::new(),
+        }
     }
 
     pub(crate) fn take_final_heights(&mut self) -> Vec<i32> {
@@ -429,8 +455,8 @@ impl<'a> Region<'a> {
 
     #[inline]
     fn chunk_index(&self, x: i32, z: i32) -> Option<usize> {
-        let dx = x.div_euclid(16) - self.cx;
-        let dz = z.div_euclid(16) - self.cz;
+        let dx = (x >> 4) - self.cx;
+        let dz = (z >> 4) - self.cz;
         if dx.abs() <= 1 && dz.abs() <= 1 {
             Some(((dz + 1) * 3 + (dx + 1)) as usize)
         } else {
@@ -558,8 +584,42 @@ impl<'a> Region<'a> {
         self.biome_at(x, y, z).is_some_and(|(_, biome)| self.placed_in_biome[biome as usize][placed])
     }
 
+    #[inline]
     pub(crate) fn biome_at(&self, x: i32, y: i32, z: i32) -> Option<(&Overworld, u16)> {
         let b = self.biomes.as_ref()?;
+        let px = (x - 2) >> 2;
+        let pz = (z - 2) >> 2;
+        let dx0 = (px >> 2) - self.cx + 1;
+        let dx1 = ((px + 1) >> 2) - self.cx + 1;
+        let dz0 = (pz >> 2) - self.cz + 1;
+        let dz1 = ((pz + 1) >> 2) - self.cz + 1;
+        if (dx0 as u32) < 3 && (dx1 as u32) < 3 && (dz0 as u32) < 3 && (dz1 as u32) < 3 {
+            let py = (y - 2) >> 2;
+            let min_qy = self.min_y >> 2;
+            let max_ly = (self.height >> 2) - 1;
+            let ly0 = (py - min_qy).clamp(0, max_ly) as usize;
+            let ly1 = (py + 1 - min_qy).clamp(0, max_ly) as usize;
+            let c00 = b.quarts[(dz0 * 3 + dx0) as usize];
+            let c10 = b.quarts[(dz0 * 3 + dx1) as usize];
+            let c01 = b.quarts[(dz1 * 3 + dx0) as usize];
+            let c11 = b.quarts[(dz1 * 3 + dx1) as usize];
+            let ix0 = (px & 3) as usize;
+            let ix1 = ((px + 1) & 3) as usize;
+            let iz0 = (pz & 3) as usize;
+            let iz1 = ((pz + 1) & 3) as usize;
+            let idx = |iy: usize, ix: usize, iz: usize| (iy * 4 + iz) * 4 + ix;
+            let v = c00[idx(ly0, ix0, iz0)];
+            if c00[idx(ly1, ix0, iz0)] == v
+                && c10[idx(ly0, ix1, iz0)] == v
+                && c10[idx(ly1, ix1, iz0)] == v
+                && c01[idx(ly0, ix0, iz1)] == v
+                && c01[idx(ly1, ix0, iz1)] == v
+                && c11[idx(ly0, ix1, iz1)] == v
+                && c11[idx(ly1, ix1, iz1)] == v
+            {
+                return Some((b.overworld, v));
+            }
+        }
         let (qx, qy, qz) = b.overworld.biome_quart(x, y, z);
         let chunk = self.chunk_index(qx * 4, qz * 4)?;
         let local_y = (qy - (self.min_y >> 2)).clamp(0, (self.height >> 2) - 1);

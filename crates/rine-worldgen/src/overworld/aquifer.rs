@@ -2,11 +2,9 @@
 //! Only the block result of `computeSubstance` is ported; the scheduled-fluid-update flags do not
 //! change any block state.
 
-use ahash::AHashMap;
-
 use crate::volume::Vol;
 use crate::overworld::blocks::{Blk, AIR};
-use crate::overworld::Samplers;
+use crate::overworld::{Overworld, Samplers};
 use crate::random::{Positional, Rng};
 
 /// `Aquifer.FluidStatus(fluidLevel, fluidType)`.
@@ -74,8 +72,13 @@ pub struct Aquifer<'a> {
     surf_sx: i32,
     surf_sz: i32,
     surf_grid: Vec<i32>,
-    surf_extra: AHashMap<(i32, i32), i32>,
     skip_sampling_above_y: i32,
+    cached_x: i32,
+    cached_z: i32,
+    cached_y_anchor: i32,
+    cell_idx: [usize; 12],
+    cell_y: [i32; 12],
+    cell_xz_sq: [i32; 12],
 }
 
 const SURFACE_SAMPLING_OFFSETS_IN_CHUNKS: [(i32, i32); 13] = [
@@ -152,7 +155,7 @@ impl<'a> Aquifer<'a> {
     /// `NoiseBasedAquifer` constructor. `volume` is the chunk's `NoiseChunk` volume; `rng` is
     /// `randomState.getOrCreateRandomFactory("minecraft:aquifer")`.
     pub(crate) fn new(
-        s: &mut Samplers,
+        o: &Overworld,
         roots: &'a AquiferRoots,
         global: &'a GlobalFluid,
         rng: Positional,
@@ -186,11 +189,16 @@ impl<'a> Aquifer<'a> {
             surf_sx: 0,
             surf_sz: 0,
             surf_grid: Vec::new(),
-            surf_extra: AHashMap::new(),
             skip_sampling_above_y: 0,
+            cached_x: i32::MIN,
+            cached_z: i32::MIN,
+            cached_y_anchor: i32::MIN,
+            cell_idx: [0; 12],
+            cell_y: [0; 12],
+            cell_xz_sq: [0; 12],
         };
         let max_adjusted = adjust_surface_level(aq.max_surface_level(
-            s,
+            o,
             from_grid_x(min_grid_x, 0),
             from_grid_z(min_grid_z, 0),
             from_grid_x(max_grid_x, 9),
@@ -201,7 +209,12 @@ impl<'a> Aquifer<'a> {
         aq
     }
 
-    fn surface_level(&mut self, s: &mut Samplers, block_x: i32, block_z: i32) -> i32 {
+    #[inline]
+    pub(crate) fn skip_sampling_above_y(&self) -> i32 {
+        self.skip_sampling_above_y
+    }
+
+    fn surface_level(&self, o: &Overworld, block_x: i32, block_z: i32) -> i32 {
         let qi_x = block_x >> 2;
         let qi_z = block_z >> 2;
         let dx = qi_x - self.surf_min_qx;
@@ -209,52 +222,43 @@ impl<'a> Aquifer<'a> {
         if (0..self.surf_sx).contains(&dx) && (0..self.surf_sz).contains(&dz) {
             return self.surf_grid[(dz * self.surf_sx + dx) as usize];
         }
-        let qx = qi_x << 2;
-        let qz = qi_z << 2;
-        if let Some(&v) = self.surf_extra.get(&(qx, qz)) {
-            return v;
-        }
-        let v = s.value(self.roots.surface_level, qx, 0, qz).floor() as i32;
-        self.surf_extra.insert((qx, qz), v);
-        v
+        let grid = o.chunk_surface_levels(qi_x >> 2, qi_z >> 2);
+        grid[((qi_z & 3) * 4 + (qi_x & 3)) as usize]
     }
 
-    fn max_surface_level(&mut self, s: &mut Samplers, min_bx: i32, min_bz: i32, max_bx: i32, max_bz: i32) -> i32 {
+    fn max_surface_level(&mut self, o: &Overworld, min_bx: i32, min_bz: i32, max_bx: i32, max_bz: i32) -> i32 {
         let min_qx = min_bx >> 2;
         let max_qx = max_bx >> 2;
         let min_qz = min_bz >> 2;
         let max_qz = max_bz >> 2;
-        let vol = Vol::with_step(
-            max_qx - min_qx + 1,
-            1,
-            max_qz - min_qz + 1,
-            min_qx << 2,
-            0,
-            min_qz << 2,
-            4,
-            1,
-            4,
-        );
+        let sx = max_qx - min_qx + 1;
+        let sz = max_qz - min_qz + 1;
         self.surf_min_qx = min_qx;
         self.surf_min_qz = min_qz;
-        self.surf_sx = vol.sx;
-        self.surf_sz = vol.sz;
-        self.surf_grid.resize(vol.size(), 0);
-        let mut buffer = s.ctx.take_buf(vol.size());
-        s.volume(self.roots.surface_level, &vol, &mut buffer);
+        self.surf_sx = sx;
+        self.surf_sz = sz;
+        self.surf_grid.resize((sx * sz) as usize, 0);
         let mut max_y = i32::MIN;
-        let sx = vol.sx as usize;
-        for z in 0..vol.sz {
-            let row = (z as usize) * sx;
-            for x in 0..vol.sx {
-                let level = buffer[vol.index(x, 0, z)].floor() as i32;
-                self.surf_grid[row + x as usize] = level;
-                if level > max_y {
-                    max_y = level;
+        for gz in (min_qz >> 2)..=(max_qz >> 2) {
+            let qz0 = (gz << 2).max(min_qz);
+            let qz1 = ((gz << 2) + 3).min(max_qz);
+            for gx in (min_qx >> 2)..=(max_qx >> 2) {
+                let qx0 = (gx << 2).max(min_qx);
+                let qx1 = ((gx << 2) + 3).min(max_qx);
+                let grid = o.chunk_surface_levels(gx, gz);
+                for qz in qz0..=qz1 {
+                    let row = ((qz - min_qz) * sx) as usize;
+                    let g_row = ((qz & 3) * 4) as usize;
+                    for qx in qx0..=qx1 {
+                        let level = grid[g_row + (qx & 3) as usize];
+                        self.surf_grid[row + (qx - min_qx) as usize] = level;
+                        if level > max_y {
+                            max_y = level;
+                        }
+                    }
                 }
             }
         }
-        s.ctx.put_buf(buffer);
         max_y
     }
 
@@ -266,7 +270,7 @@ impl<'a> Aquifer<'a> {
     }
 
     /// `Aquifer.computeSubstance`: `None` means "use the default block".
-    pub(crate) fn compute_substance(&mut self, s: &mut Samplers, x: i32, y: i32, z: i32, density: f64) -> Option<Blk> {
+    pub(crate) fn compute_substance(&mut self, o: &Overworld, s: &mut Samplers, x: i32, y: i32, z: i32, density: f64) -> Option<Blk> {
         if density > 0.0 {
             return None;
         }
@@ -278,75 +282,73 @@ impl<'a> Aquifer<'a> {
             return Some(self.lava_state);
         }
 
-        let x_anchor = grid_x(x - 5);
         let y_anchor = grid_y(y + 1);
-        let z_anchor = grid_z(z - 5);
-        let mut d1 = i32::MAX;
-        let mut d2 = i32::MAX;
-        let mut d3 = i32::MAX;
-        let mut d4 = i32::MAX;
-        let mut c1 = 0usize;
-        let mut c2 = 0usize;
-        let mut c3 = 0usize;
-        let mut c4 = 0usize;
-
-        for x1 in 0..=1 {
-            for y1 in -1..=1 {
-                for z1 in 0..=1 {
-                    let gx = x_anchor + x1;
-                    let gy = y_anchor + y1;
-                    let gz = z_anchor + z1;
-                    let index = self.index(gx, gy, gz);
-                    let loc = match self.location_cache[index] {
-                        Some(l) => l,
-                        None => {
-                            let mut random = self.rng.at(gx, gy, gz);
-                            let lx = from_grid_x(gx, random.next_int_bound(10));
-                            let ly = from_grid_y(gy, random.next_int_bound(9));
-                            let lz = from_grid_z(gz, random.next_int_bound(10));
-                            let l = (lx, ly, lz);
-                            self.location_cache[index] = Some(l);
-                            l
-                        }
-                    };
-                    let dx = loc.0 - x;
-                    let dy = loc.1 - y;
-                    let dz = loc.2 - z;
-                    let new_distance = dx
-                        .wrapping_mul(dx)
-                        .wrapping_add(dy.wrapping_mul(dy))
-                        .wrapping_add(dz.wrapping_mul(dz));
-                    if d1 >= new_distance {
-                        c4 = c3;
-                        c3 = c2;
-                        c2 = c1;
-                        c1 = index;
-                        d4 = d3;
-                        d3 = d2;
-                        d2 = d1;
-                        d1 = new_distance;
-                    } else if d2 >= new_distance {
-                        c4 = c3;
-                        c3 = c2;
-                        c2 = index;
-                        d4 = d3;
-                        d3 = d2;
-                        d2 = new_distance;
-                    } else if d3 >= new_distance {
-                        c4 = c3;
-                        c3 = index;
-                        d4 = d3;
-                        d3 = new_distance;
-                    } else if d4 >= new_distance {
-                        c4 = index;
-                        d4 = new_distance;
+        if self.cached_x != x || self.cached_z != z || self.cached_y_anchor != y_anchor {
+            let x_anchor = grid_x(x - 5);
+            let z_anchor = grid_z(z - 5);
+            let mut slot = 0usize;
+            for x1 in 0..=1 {
+                for y1 in -1..=1 {
+                    for z1 in 0..=1 {
+                        let gx = x_anchor + x1;
+                        let gy = y_anchor + y1;
+                        let gz = z_anchor + z1;
+                        let index = self.index(gx, gy, gz);
+                        let loc = match self.location_cache[index] {
+                            Some(l) => l,
+                            None => {
+                                let mut random = self.rng.at(gx, gy, gz);
+                                let lx = from_grid_x(gx, random.next_int_bound(10));
+                                let ly = from_grid_y(gy, random.next_int_bound(9));
+                                let lz = from_grid_z(gz, random.next_int_bound(10));
+                                let l = (lx, ly, lz);
+                                self.location_cache[index] = Some(l);
+                                l
+                            }
+                        };
+                        let dx = loc.0 - x;
+                        let dz = loc.2 - z;
+                        self.cell_idx[slot] = index;
+                        self.cell_y[slot] = loc.1;
+                        self.cell_xz_sq[slot] = dx.wrapping_mul(dx).wrapping_add(dz.wrapping_mul(dz));
+                        slot += 1;
                     }
                 }
             }
+            self.cached_x = x;
+            self.cached_z = z;
+            self.cached_y_anchor = y_anchor;
         }
-        let _ = (c4, d4);
 
-        let status1 = self.aquifer_status(s, c1);
+        let mut d1 = i32::MAX;
+        let mut d2 = i32::MAX;
+        let mut d3 = i32::MAX;
+        let mut c1 = 0usize;
+        let mut c2 = 0usize;
+        let mut c3 = 0usize;
+        for slot in 0..12 {
+            let index = self.cell_idx[slot];
+            let dy = self.cell_y[slot] - y;
+            let new_distance = self.cell_xz_sq[slot].wrapping_add(dy.wrapping_mul(dy));
+            if d1 >= new_distance {
+                c3 = c2;
+                c2 = c1;
+                c1 = index;
+                d3 = d2;
+                d2 = d1;
+                d1 = new_distance;
+            } else if d2 >= new_distance {
+                c3 = c2;
+                c2 = index;
+                d3 = d2;
+                d2 = new_distance;
+            } else if d3 >= new_distance {
+                c3 = index;
+                d3 = new_distance;
+            }
+        }
+
+        let status1 = self.aquifer_status(o, s, c1);
         let similarity12 = similarity(d1, d2);
         let fluid_state = status1.at(y);
         if similarity12 <= 0.0 {
@@ -357,13 +359,13 @@ impl<'a> Aquifer<'a> {
         }
 
         let mut barrier_noise: Option<f64> = None;
-        let status2 = self.aquifer_status(s, c2);
+        let status2 = self.aquifer_status(o, s, c2);
         let barrier12 = similarity12 * self.pressure(s, x, y, z, &mut barrier_noise, status1, status2);
         if density + barrier12 > 0.0 {
             return None;
         }
 
-        let status3 = self.aquifer_status(s, c3);
+        let status3 = self.aquifer_status(o, s, c3);
         let similarity13 = similarity(d1, d3);
         if similarity13 > 0.0 {
             let barrier13 = similarity12 * similarity13 * self.pressure(s, x, y, z, &mut barrier_noise, status1, status3);
@@ -439,17 +441,17 @@ impl<'a> Aquifer<'a> {
         }
     }
 
-    fn aquifer_status(&mut self, s: &mut Samplers, index: usize) -> FluidStatus {
+    fn aquifer_status(&mut self, o: &Overworld, s: &mut Samplers, index: usize) -> FluidStatus {
         if let Some(status) = self.aquifer_cache[index] {
             return status;
         }
         let (x, y, z) = self.location_cache[index].expect("location computed before use");
-        let status = self.compute_fluid(s, x, y, z);
+        let status = self.compute_fluid(o, s, x, y, z);
         self.aquifer_cache[index] = Some(status);
         status
     }
 
-    fn compute_fluid(&mut self, s: &mut Samplers, x: i32, y: i32, z: i32) -> FluidStatus {
+    fn compute_fluid(&mut self, o: &Overworld, s: &mut Samplers, x: i32, y: i32, z: i32) -> FluidStatus {
         let global_fluid = self.global.compute(y);
         let mut lowest_preliminary_surface = i32::MAX;
         let top_of_cell = y + 12;
@@ -459,7 +461,7 @@ impl<'a> Aquifer<'a> {
         for &(ox, oz) in SURFACE_SAMPLING_OFFSETS_IN_CHUNKS.iter() {
             let sample_x = x + (ox << 4);
             let sample_z = z + (oz << 4);
-            let surface_level = self.surface_level(s, sample_x, sample_z);
+            let surface_level = self.surface_level(o, sample_x, sample_z);
             let adjusted = adjust_surface_level(surface_level);
             let start = ox == 0 && oz == 0;
             if start && bottom_of_cell > adjusted {

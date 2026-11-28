@@ -126,6 +126,7 @@ pub struct Overworld {
     /// 3x3 neighbourhoods of the surface step and the decoration share them instead of recomputing the
     /// climate of nine chunks per chunk. FIFO-evicted.
     biome_grids: RwLock<(AHashMap<(i32, i32), Arc<[u16]>>, VecDeque<(i32, i32)>)>,
+    surface_grids: RwLock<(AHashMap<(i32, i32), [i32; 16]>, VecDeque<(i32, i32)>)>,
     /// `Tree::y_free` of the six climate roots, in `compute_grid` order.
     climate_y_free: [bool; 6],
 }
@@ -182,6 +183,41 @@ impl Overworld {
         }
         order.push_back((gx, gz));
         map.insert((gx, gz), Arc::clone(&grid));
+        grid
+    }
+
+    /// Cached 4x4 quart grid of `aquifer.surface_level` for chunk `(gx, gz)`, indexed `(qz & 3) * 4 + (qx & 3)`.
+    pub(crate) fn chunk_surface_levels(&self, gx: i32, gz: i32) -> [i32; 16] {
+        if let Some(&g) = self.surface_grids.read().0.get(&(gx, gz)) {
+            return g;
+        }
+        let vol = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, 0, gz * 16, 4, 1, 4);
+        let mut s = self.take_samplers();
+        let mut buf = [0f32; 16];
+        s.volume(self.aquifer.surface_level, &vol, &mut buf);
+        self.put_samplers(s);
+        let mut grid = [0i32; 16];
+        for lz in 0..QUARTS {
+            let row = (lz * 4) as usize;
+            for lx in 0..QUARTS {
+                grid[row + lx as usize] = buf[vol.index(lx, 0, lz)].floor() as i32;
+            }
+        }
+        let mut c = self.surface_grids.write();
+        let (map, order) = &mut *c;
+        if let Some(&g) = map.get(&(gx, gz)) {
+            return g;
+        }
+        while map.len() >= BIOME_GRIDS {
+            match order.pop_front() {
+                Some(old) => {
+                    map.remove(&old);
+                }
+                None => break,
+            }
+        }
+        order.push_back((gx, gz));
+        map.insert((gx, gz), grid);
         grid
     }
 }
@@ -247,20 +283,74 @@ impl<'a> BiomeMap<'a> {
     }
 
     /// `ChunkAccess.getNoiseBiome`: quart coordinates clamp to the chunk's vertical range.
+    #[inline]
     pub(crate) fn quart(&self, qx: i32, qy: i32, qz: i32) -> u16 {
         let min_qy = self.o.min_y >> 2;
         let qy = clamp_qy(qy, min_qy, self.o.height / 4);
-        let gx = qx.div_euclid(4);
-        let gz = qz.div_euclid(4);
+        let gx = qx >> 2;
+        let gz = qz >> 2;
         let (dx, dz) = (gx - self.cx, gz - self.cz);
-        assert!((-1..=1).contains(&dx) && (-1..=1).contains(&dz), "quart outside the 3x3 chunk region");
+        debug_assert!((-1..=1).contains(&dx) && (-1..=1).contains(&dz), "quart outside the 3x3 chunk region");
         let grid = &self.grids[((dz + 1) * 3 + (dx + 1)) as usize];
-        grid[grid_index(self.o.height / 4, qx - gx * 4, qy - min_qy, qz - gz * 4)]
+        grid[grid_index(self.o.height / 4, qx & 3, qy - min_qy, qz & 3)]
+    }
+
+    /// Four adjacent quart columns `(px, pz), (px+1, pz), (px, pz+1), (px+1, pz+1)` for `(bx, bz)`.
+    #[inline]
+    pub(crate) fn column_slices(&self, bx: i32, bz: i32) -> (&[u16], &[u16], &[u16], &[u16]) {
+        let qy_count = self.o.height / 4;
+        let px = (bx - 2) >> 2;
+        let pz = (bz - 2) >> 2;
+        let slice_at = |qx: i32, qz: i32| -> &[u16] {
+            let gx = qx >> 2;
+            let gz = qz >> 2;
+            let dx = gx - self.cx + 1;
+            let dz = gz - self.cz + 1;
+            debug_assert!((0..3).contains(&dx) && (0..3).contains(&dz));
+            let grid = &self.grids[(dz * 3 + dx) as usize];
+            let off = grid_index(qy_count, qx & 3, 0, qz & 3);
+            &grid[off..off + qy_count as usize]
+        };
+        (
+            slice_at(px, pz),
+            slice_at(px + 1, pz),
+            slice_at(px, pz + 1),
+            slice_at(px + 1, pz + 1),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn fiddled_with_slices(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        (s00, s10, s01, s11): (&[u16], &[u16], &[u16], &[u16]),
+    ) -> u16 {
+        let min_qy = self.o.min_y >> 2;
+        let count = self.o.height / 4;
+        let py = (y - 2) >> 2;
+        let ly0 = (clamp_qy(py, min_qy, count) - min_qy) as usize;
+        let ly1 = (clamp_qy(py + 1, min_qy, count) - min_qy) as usize;
+        let b = s00[ly0];
+        if s00[ly1] == b
+            && s10[ly0] == b
+            && s10[ly1] == b
+            && s01[ly0] == b
+            && s01[ly1] == b
+            && s11[ly0] == b
+            && s11[ly1] == b
+        {
+            return b;
+        }
+        self.o.biomes.fiddled(x, y, z, |qx, qy, qz| self.quart(qx, qy, qz))
     }
 
     /// `BiomeManager.getBiome(x, y, z)` over this region.
+    #[inline]
     pub(crate) fn fiddled(&self, x: i32, y: i32, z: i32) -> u16 {
-        self.o.biomes.fiddled(x, y, z, |qx, qy, qz| self.quart(qx, qy, qz))
+        let slices = self.column_slices(x, z);
+        self.fiddled_with_slices(x, y, z, slices)
     }
 }
 
@@ -420,6 +510,7 @@ impl Overworld {
             interner,
             ids,
             biome_grids: RwLock::new((AHashMap::new(), VecDeque::new())),
+            surface_grids: RwLock::new((AHashMap::new(), VecDeque::new())),
         }
     }
 
@@ -555,8 +646,8 @@ impl Overworld {
         let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
         let column_count = (self.height as usize) * 256;
 
-        // NoiseChunk: the aquifer prefills its surface-level grid from the shared caching context.
-        let mut aq = aquifer::Aquifer::new(&mut samplers, &self.aquifer, &self.global_fluid, self.aquifer_rng, &full);
+        // NoiseChunk: the aquifer prefills its surface-level grid from cached per-chunk surface levels.
+        let mut aq = aquifer::Aquifer::new(self, &self.aquifer, &self.global_fluid, self.aquifer_rng, &full);
 
         // doFill: final density over the whole chunk, then the aquifer picks each block.
         let mut density = samplers.ctx.take_buf(full.size());
@@ -564,17 +655,30 @@ impl Overworld {
         let mut blocks = vec![AIR; column_count];
         // WORLD_SURFACE_WG first-available heights, indexed x * 16 + z.
         let mut heights = [self.min_y; 256];
+        let sky_y = aq.skip_sampling_above_y().max(self.sea_level - 1);
+        let h_usize = self.height as usize;
         for z in 0..16 {
             for x in 0..16 {
                 let col = (x * 16 + z) as usize;
+                let col_dens = &density[full.index(x, 0, z)..full.index(x, 0, z) + h_usize];
+                let xz_off = z as usize * 16 + x as usize;
                 for y in (self.min_y..self.min_y + self.height).rev() {
-                    let rel = y - self.min_y;
-                    let d = density[full.index(x, rel, z)];
+                    let rel = (y - self.min_y) as usize;
+                    let d = col_dens[rel];
+                    if y > sky_y {
+                        if d > 0.0 {
+                            blocks[rel * 256 + xz_off] = self.ids.stone;
+                            if y >= heights[col] {
+                                heights[col] = y + 1;
+                            }
+                        }
+                        continue;
+                    }
                     let state = aq
-                        .compute_substance(&mut samplers, cx * 16 + x, y, cz * 16 + z, d as f64)
+                        .compute_substance(self, &mut samplers, cx * 16 + x, y, cz * 16 + z, d as f64)
                         .unwrap_or(self.ids.stone);
                     if state != AIR {
-                        blocks[((rel as usize) * 16 + z as usize) * 16 + x as usize] = state;
+                        blocks[rel * 256 + xz_off] = state;
                         if y >= heights[col] {
                             heights[col] = y + 1;
                         }

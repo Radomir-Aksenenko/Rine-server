@@ -449,7 +449,7 @@ impl Pipeline {
             self.changed.wait(&mut g);
         }
         let mut chunks = Vec::with_capacity(9);
-        let mut wg = Vec::with_capacity(9);
+        let mut wg_flat = Vec::with_capacity(9 * 2 * 256);
         let mut heights = Vec::with_capacity(9 * HEIGHT_VALUES);
         let mut block_entities = WindowBlockEntities::default();
         for (j, p) in window.iter().enumerate() {
@@ -463,7 +463,8 @@ impl Pipeline {
                 biome_palette: Vec::new(),
                 biomes: std::mem::take(&mut s.biomes),
             });
-            wg.push(s.wg.clone());
+            wg_flat.extend_from_slice(&s.wg[0]);
+            wg_flat.extend_from_slice(&s.wg[1]);
             heights.extend_from_slice(&s.heights);
         }
         #[cfg(test)]
@@ -471,7 +472,7 @@ impl Pipeline {
             *g.decorations.entry((cx, cz)).or_default() += 1;
         }
         drop(g);
-        let scheduled = self.decorator.decorate_window(&self.overworld, self.seed, cx, cz, &mut chunks, &wg, &mut heights, &mut block_entities);
+        let scheduled = self.decorator.decorate_window_flat(&self.overworld, self.seed, cx, cz, &mut chunks, wg_flat, &mut heights, &mut block_entities);
         let mut g = self.lock();
         for (j, ((p, chunk), entities)) in window.iter().zip(chunks).zip(block_entities).enumerate() {
             let s = g.slots.get_mut(p).expect("pinned");

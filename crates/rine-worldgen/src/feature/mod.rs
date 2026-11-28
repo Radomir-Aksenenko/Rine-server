@@ -877,14 +877,57 @@ impl Decorator {
         self.decorate_window_with_effects(o, seed, cx, cz, chunks, wg, final_heights, block_entities).block_ticks
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decorate_window_flat(
+        &self,
+        o: &Overworld,
+        seed: i64,
+        cx: i32,
+        cz: i32,
+        chunks: &mut [ChunkBlocks],
+        wg_flat: Vec<i32>,
+        final_heights: &mut Vec<i32>,
+        block_entities: &mut region::WindowBlockEntities,
+    ) -> Vec<(region::Pos, u16)> {
+        self.decorate_window_with_effects_flat(o, seed, cx, cz, chunks, wg_flat, final_heights, block_entities).block_ticks
+    }
+
     fn decorate_window_with_effects(
         &self, o: &Overworld, seed: i64, cx: i32, cz: i32, chunks: &mut [ChunkBlocks], wg: &[WgHeights],
         final_heights: &mut Vec<i32>,
         block_entities: &mut region::WindowBlockEntities,
     ) -> region::DecorationEffects {
+        let mut wg_flat = Vec::with_capacity(wg.len() * 2 * 256);
+        for h in wg {
+            wg_flat.extend_from_slice(&h[0]);
+            wg_flat.extend_from_slice(&h[1]);
+        }
+        self.decorate_window_with_effects_flat(o, seed, cx, cz, chunks, wg_flat, final_heights, block_entities)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decorate_window_with_effects_flat(
+        &self,
+        o: &Overworld,
+        seed: i64,
+        cx: i32,
+        cz: i32,
+        chunks: &mut [ChunkBlocks],
+        wg_flat: Vec<i32>,
+        final_heights: &mut Vec<i32>,
+        block_entities: &mut region::WindowBlockEntities,
+    ) -> region::DecorationEffects {
         let presence = present_biomes_mask(chunks);
-        let mut region = Region::new(
-            &self.tags, &self.placed_in_biome, o, self.min_y, self.height, cx, cz, chunks, wg,
+        let mut region = Region::new_with_wg_flat(
+            &self.tags,
+            &self.placed_in_biome,
+            o,
+            self.min_y,
+            self.height,
+            cx,
+            cz,
+            chunks,
+            wg_flat,
             std::mem::take(final_heights),
         );
         region.block_entities = std::mem::take(block_entities);
@@ -944,21 +987,22 @@ impl Decorator {
             return self.place_configured(p, region, rng, pos);
         }
         let mut placed_any = false;
-        let mut stack: Vec<((i32, i32, i32), usize)> = vec![(origin, 0)];
-        let mut out = Vec::new();
-        while let Some((pos, mi)) = stack.pop() {
+        let stack_base = region.run_stack.len();
+        region.run_stack.push((origin, 0));
+        while region.run_stack.len() > stack_base {
+            let Some((pos, mi)) = region.run_stack.pop() else { break };
+            if mi == pf.modifiers.len() {
+                placed_any |= self.place_configured(p, region, rng, pos);
+                continue;
+            }
+            let mut out = std::mem::take(&mut region.run_out);
             out.clear();
             placement::modify(&pf.modifiers[mi], region, rng, pos, top, &mut out);
             let next = mi + 1;
-            if next < pf.modifiers.len() {
-                for &q in out.iter().rev() {
-                    stack.push((q, next));
-                }
-            } else {
-                for &q in &out {
-                    placed_any |= self.place_configured(p, region, rng, q);
-                }
+            for &q in out.iter().rev() {
+                region.run_stack.push((q, next));
             }
+            region.run_out = out;
         }
         placed_any
     }

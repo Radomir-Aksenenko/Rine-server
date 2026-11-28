@@ -81,6 +81,45 @@ pub struct OreVein {
     pub richness: u32,
     pub filler_gap: u32,
     pub rng: Positional,
+    pub y_min: i32,
+    pub y_max: i32,
+}
+
+fn ore_y_bounds(nodes: &[crate::density::tree::Node], id: u32) -> (i32, i32) {
+    use crate::density::tree::{Axis, Node, Tiling};
+    let peel = |mut n: u32| -> u32 {
+        while let Node::Passthrough(inner) = nodes[n as usize] {
+            n = inner;
+        }
+        n
+    };
+    let top = peel(id);
+    if let Node::RangeChoice { input, min, max, out_range, .. } = nodes[top as usize] {
+        let out_node = &nodes[peel(out_range) as usize];
+        let out_nonpos = matches!(out_node, Node::Const(c) | Node::Opaque(c) if *c <= 0.0);
+        if out_nonpos && min.fract() == 0.0 && max.fract() == 0.0 && min >= -1e7 && max <= 1e7 {
+            if let Node::Gradient {
+                axis: Axis::Y,
+                tiling: Tiling::ClampToEdge,
+                from_coord,
+                min_coord,
+                max_coord,
+                from_value,
+                factor,
+                ..
+            } = nodes[peel(input) as usize]
+            {
+                if factor == 1.0
+                    && from_value == from_coord as f32
+                    && min >= min_coord as f32
+                    && max <= max_coord as f32
+                {
+                    return (min as i32, max as i32);
+                }
+            }
+        }
+    }
+    (i32::MIN, i32::MAX)
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +237,7 @@ impl<'a> RuleCompiler<'a> {
                 let richness = self.builder.df(&v["richness"])?;
                 let filler_gap = self.builder.df(&v["filler_gap"])?;
                 let rng = self.factory("minecraft:ore");
+                let (y_min, y_max) = ore_y_bounds(self.builder.nodes(), density);
                 Ok(self.push_rule(Rule::OreVein(OreVein {
                     ore,
                     raw_ore,
@@ -207,6 +247,8 @@ impl<'a> RuleCompiler<'a> {
                     richness,
                     filler_gap,
                     rng,
+                    y_min,
+                    y_max,
                 })))
             }
             other => Err(format!("unsupported material rule {other}")),

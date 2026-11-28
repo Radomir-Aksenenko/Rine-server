@@ -101,9 +101,25 @@ impl OreFeature {
         let [x_start, y_start, z_start] = start;
         let n = self.size as usize;
         let mut placed = 0;
-        let mut tested = vec![false; (size_xz * size_y * size_xz) as usize];
+        let total = (size_xz * size_y * size_xz).max(0) as usize;
+        let words = total.div_ceil(64);
+        let mut tested_stack = [0u64; 64];
+        let mut tested_heap = Vec::new();
+        let tested: &mut [u64] = if words <= 64 {
+            &mut tested_stack[..words]
+        } else {
+            tested_heap.resize(words, 0);
+            &mut tested_heap
+        };
         // data[i] = (x, y, z, r)
-        let mut data = vec![[0f64; 4]; n];
+        let mut data_stack = [[0f64; 4]; 64];
+        let mut data_heap = Vec::new();
+        let data: &mut [[f64; 4]] = if n <= 64 {
+            &mut data_stack[..n]
+        } else {
+            data_heap.resize(n, [0f64; 4]);
+            &mut data_heap
+        };
 
         for (i, d) in data.iter_mut().enumerate() {
             let step = i as f32 / self.size as f32;
@@ -136,7 +152,7 @@ impl OreFeature {
             }
         }
 
-        for d in &data {
+        for d in &*data {
             let r = d[3];
             if r < 0.0 {
                 continue;
@@ -151,24 +167,28 @@ impl OreFeature {
 
             for x in x_min..=x_max {
                 let xd = (x as f64 + 0.5 - xx) / r;
-                if xd * xd >= 1.0 {
+                let xd2 = xd * xd;
+                if xd2 >= 1.0 {
                     continue;
                 }
                 for y in y_min..=y_max {
                     let yd = (y as f64 + 0.5 - yy) / r;
-                    if xd * xd + yd * yd >= 1.0 {
+                    let xy2 = xd2 + yd * yd;
+                    if xy2 >= 1.0 {
                         continue;
                     }
                     for z in z_min..=z_max {
                         let zd = (z as f64 + 0.5 - zz) / r;
-                        if !(xd * xd + yd * yd + zd * zd < 1.0) || region.outside_build_height(y) {
+                        if !(xy2 + zd * zd < 1.0) || region.outside_build_height(y) {
                             continue;
                         }
                         let bit = ((x - x_start) + (y - y_start) * size_xz + (z - z_start) * size_xz * size_y) as usize;
-                        if tested[bit] {
+                        let w = bit >> 6;
+                        let m = 1u64 << (bit & 63);
+                        if (tested[w] & m) != 0 {
                             continue;
                         }
-                        tested[bit] = true;
+                        tested[w] |= m;
                         if !region.ensure_can_write(x, y, z) {
                             continue;
                         }
@@ -204,8 +224,12 @@ impl OreFeature {
 }
 
 /// `AbstractOreFeature.isAdjacentToAir`: any of the six face neighbours is air.
+#[inline]
 fn is_adjacent_to_air(region: &Region, x: i32, y: i32, z: i32) -> bool {
-    [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
-        .iter()
-        .any(|&(dx, dy, dz)| region.is_air(x + dx, y + dy, z + dz))
+    region.is_air(x, y - 1, z)
+        || region.is_air(x, y + 1, z)
+        || region.is_air(x, y, z - 1)
+        || region.is_air(x, y, z + 1)
+        || region.is_air(x - 1, y, z)
+        || region.is_air(x + 1, y, z)
 }

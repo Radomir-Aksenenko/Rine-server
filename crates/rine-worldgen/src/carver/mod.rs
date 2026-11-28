@@ -193,7 +193,7 @@ fn apply_mask<'a>(
     let full = Vol::new(16, height, 16, cx * 16, min_y, cz * 16);
     let mut samplers = o.take_samplers();
     let mut fresh = o.take_samplers();
-    let mut aquifer = Aquifer::new(&mut samplers, roots, global, rng, &full);
+    let mut aquifer = Aquifer::new(o, roots, global, rng, &full);
 
     mask.visit(|x, z, bottom_y, top_y| {
         let mut has_grass = false;
@@ -206,7 +206,7 @@ fn apply_mask<'a>(
                 if kinds.grass_or_mycelium[state.0 as usize] {
                     has_grass = true;
                 }
-                if let Some(new_state) = aquifer.compute_substance(&mut samplers, world_x, world_y, world_z, 0.0) {
+                if let Some(new_state) = aquifer.compute_substance(o, &mut samplers, world_x, world_y, world_z, 0.0) {
                     set_block(blocks, heights, min_y, x, world_y, z, new_state);
                     if has_grass {
                         let below = world_y - 1;

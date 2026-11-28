@@ -64,6 +64,7 @@ pub struct GradientBase {
     offset_y: f64,
     offset_z: f64,
     perms: [u8; 256],
+    grads: [(f32, f32, f32); 256],
 }
 
 impl GradientBase {
@@ -79,17 +80,24 @@ impl GradientBase {
             let offset = rng.next_int_bound(256 - i as i32) as usize;
             perms.swap(i, offset + i);
         }
+        let grads = std::array::from_fn(|i| GRADIENT_F32[(perms[i] & 15) as usize]);
         Self {
             offset_x,
             offset_y,
             offset_z,
             perms,
+            grads,
         }
     }
 
     #[inline]
     fn permute(&self, x: i32) -> i32 {
         (self.perms[(x & 0xFF) as usize] & 0xFF) as i32
+    }
+
+    #[inline]
+    fn grad(&self, x: i32) -> (f32, f32, f32) {
+        self.grads[(x & 0xFF) as usize]
     }
 }
 
@@ -719,7 +727,6 @@ fn corner_terms(
     rel_x: f32,
     rel_z: f32,
 ) -> ([f32; 8], [f32; 8]) {
-    let grad = |v: i32| GRADIENT_F32[(base.permute(v) & 15) as usize];
     let xy00 = base.permute(x0.wrapping_add(floor_y));
     let xy01 = base.permute(x0.wrapping_add(floor_y).wrapping_add(1));
     let xy10 = base.permute(x1.wrapping_add(floor_y));
@@ -729,14 +736,14 @@ fn corner_terms(
     let rz1 = rel_z - 1.0;
     // (gx, gy, gz) -> dotXz(x, z) = gx*x + gz*z, and y = gy as float.
     let dot_xz = |g: (f32, f32, f32), x: f32, z: f32| g.0 * x + g.2 * z;
-    let g000 = grad(xy00.wrapping_add(fz));
-    let g100 = grad(xy10.wrapping_add(fz));
-    let g010 = grad(xy01.wrapping_add(fz));
-    let g110 = grad(xy11.wrapping_add(fz));
-    let g001 = grad(xy00.wrapping_add(fz).wrapping_add(1));
-    let g101 = grad(xy10.wrapping_add(fz).wrapping_add(1));
-    let g011 = grad(xy01.wrapping_add(fz).wrapping_add(1));
-    let g111 = grad(xy11.wrapping_add(fz).wrapping_add(1));
+    let g000 = base.grad(xy00.wrapping_add(fz));
+    let g100 = base.grad(xy10.wrapping_add(fz));
+    let g010 = base.grad(xy01.wrapping_add(fz));
+    let g110 = base.grad(xy11.wrapping_add(fz));
+    let g001 = base.grad(xy00.wrapping_add(fz).wrapping_add(1));
+    let g101 = base.grad(xy10.wrapping_add(fz).wrapping_add(1));
+    let g011 = base.grad(xy01.wrapping_add(fz).wrapping_add(1));
+    let g111 = base.grad(xy11.wrapping_add(fz).wrapping_add(1));
     let d = [
         dot_xz(g000, rel_x, rel_z),
         dot_xz(g100, rx1, rel_z),
@@ -766,17 +773,16 @@ fn step_corner_terms_y(
     d: &mut [f32; 8],
     gy: &mut [f32; 8],
 ) {
-    let grad = |v: i32| GRADIENT_F32[(base.permute(v) & 15) as usize];
     let xy01 = base.permute(x0.wrapping_add(floor_y).wrapping_add(1));
     let xy11 = base.permute(x1.wrapping_add(floor_y).wrapping_add(1));
     let fz = floor_z;
     let rx1 = rel_x - 1.0;
     let rz1 = rel_z - 1.0;
     let dot_xz = |g: (f32, f32, f32), x: f32, z: f32| g.0 * x + g.2 * z;
-    let g010 = grad(xy01.wrapping_add(fz));
-    let g110 = grad(xy11.wrapping_add(fz));
-    let g011 = grad(xy01.wrapping_add(fz).wrapping_add(1));
-    let g111 = grad(xy11.wrapping_add(fz).wrapping_add(1));
+    let g010 = base.grad(xy01.wrapping_add(fz));
+    let g110 = base.grad(xy11.wrapping_add(fz));
+    let g011 = base.grad(xy01.wrapping_add(fz).wrapping_add(1));
+    let g111 = base.grad(xy11.wrapping_add(fz).wrapping_add(1));
     d[0] = d[2];
     d[1] = d[3];
     d[4] = d[6];
@@ -807,6 +813,24 @@ fn add_volume_body(
     y_terms: &[(i32, f32, f32)],
 ) {
     let sy = vol.sy as usize;
+    let sx = vol.sx as usize;
+    let mut x_stack = [(0i32, 0i32, 0f32, 0f32); 32];
+    let mut x_heap = Vec::new();
+    let x_terms: &mut [(i32, i32, f32, f32)] = if sx <= 32 {
+        &mut x_stack[..sx]
+    } else {
+        x_heap.resize(sx, (0, 0, 0.0, 0.0));
+        &mut x_heap
+    };
+    for (ix, slot) in x_terms.iter_mut().enumerate() {
+        let x = wrap(vol.block_x(ix as i32) as f64 * xz_scale) + base.offset_x;
+        let floor_x = floor(x);
+        let rel_x = (x - floor_x as f64) as f32;
+        let x0 = base.permute(floor_x);
+        let x1 = base.permute(floor_x.wrapping_add(1));
+        *slot = (x0, x1, rel_x, smoothstep(rel_x));
+    }
+
     let mut index = 0usize;
     if y_const {
         let (floor_y, alpha_y, rel_y) = y_terms[0];
@@ -816,13 +840,7 @@ fn add_volume_body(
             let floor_z = floor(z);
             let rel_z = (z - floor_z as f64) as f32;
             let alpha_z = smoothstep(rel_z);
-            for ix in 0..vol.sx {
-                let x = wrap(vol.block_x(ix) as f64 * xz_scale) + base.offset_x;
-                let floor_x = floor(x);
-                let rel_x = (x - floor_x as f64) as f32;
-                let x0 = base.permute(floor_x);
-                let x1 = base.permute(floor_x.wrapping_add(1));
-                let alpha_x = smoothstep(rel_x);
+            for &(x0, x1, rel_x, alpha_x) in x_terms.iter() {
                 let (d, gy) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
                 let value = lerp3(
                     alpha_x,
@@ -852,46 +870,47 @@ fn add_volume_body(
         let floor_z = floor(z);
         let rel_z = (z - floor_z as f64) as f32;
         let alpha_z = smoothstep(rel_z);
-        for ix in 0..vol.sx {
-            let x = wrap(vol.block_x(ix) as f64 * xz_scale) + base.offset_x;
-            let floor_x = floor(x);
-            let rel_x = (x - floor_x as f64) as f32;
-            let x0 = base.permute(floor_x);
-            let x1 = base.permute(floor_x.wrapping_add(1));
-            let alpha_x = smoothstep(rel_x);
-            let mut last_floor_y: Option<i32> = None;
+        for &(x0, x1, rel_x, alpha_x) in x_terms.iter() {
+            let mut prev_floor_y: Option<i32> = None;
             let mut d = [0f32; 8];
             let mut gy = [0f32; 8];
             let col = &mut out[index..index + sy];
-            for (iy, &(floor_y, alpha_y, rel_y)) in y_terms.iter().enumerate() {
-                match last_floor_y {
-                    Some(prev) if prev == floor_y => {}
+            let mut iy = 0usize;
+            while iy < sy {
+                let floor_y = y_terms[iy].0;
+                match prev_floor_y {
                     Some(prev) if prev.wrapping_add(1) == floor_y => {
                         step_corner_terms_y(base, x0, x1, floor_y, floor_z, rel_x, rel_z, &mut d, &mut gy);
-                        last_floor_y = Some(floor_y);
                     }
                     _ => {
                         let (nd, ng) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
                         d = nd;
                         gy = ng;
-                        last_floor_y = Some(floor_y);
                     }
                 }
-                let one = rel_y - 1.0;
-                let value = lerp3(
-                    alpha_x,
-                    alpha_y,
-                    alpha_z,
-                    d[0] + gy[0] * rel_y,
-                    d[1] + gy[1] * rel_y,
-                    d[2] + gy[2] * one,
-                    d[3] + gy[3] * one,
-                    d[4] + gy[4] * rel_y,
-                    d[5] + gy[5] * rel_y,
-                    d[6] + gy[6] * one,
-                    d[7] + gy[7] * one,
-                );
-                col[iy] = col[iy] + amplitude * value;
+                prev_floor_y = Some(floor_y);
+                let run_start = iy;
+                iy += 1;
+                while iy < sy && y_terms[iy].0 == floor_y {
+                    iy += 1;
+                }
+                for (dst, &(_, alpha_y, rel_y)) in col[run_start..iy].iter_mut().zip(&y_terms[run_start..iy]) {
+                    let one = rel_y - 1.0;
+                    let value = lerp3(
+                        alpha_x,
+                        alpha_y,
+                        alpha_z,
+                        d[0] + gy[0] * rel_y,
+                        d[1] + gy[1] * rel_y,
+                        d[2] + gy[2] * one,
+                        d[3] + gy[3] * one,
+                        d[4] + gy[4] * rel_y,
+                        d[5] + gy[5] * rel_y,
+                        d[6] + gy[6] * one,
+                        d[7] + gy[7] * one,
+                    );
+                    *dst = *dst + amplitude * value;
+                }
             }
             index += sy;
         }
