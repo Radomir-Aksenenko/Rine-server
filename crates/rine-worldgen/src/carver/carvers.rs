@@ -203,15 +203,18 @@ fn carve_ellipsoid<F: Fn(f64, f64, f64, i32) -> bool>(
         for x_index in min_x_index..=max_x_index {
             let world_x = chunk_min_x + x_index;
             let xd = (world_x as f64 + 0.5 - x) / h;
+            let xd2 = xd * xd;
             for z_index in min_z_index..=max_z_index {
                 let world_z = chunk_min_z + z_index;
                 let zd = (world_z as f64 + 0.5 - z) / h;
-                if !(xd * xd + zd * zd >= 1.0) {
+                let zd2 = zd * zd;
+                if !(xd2 + zd2 >= 1.0) {
+                    let col_base = mask.col_base(x_index, z_index);
                     let mut world_y = max_y;
                     while world_y > min_y {
                         let yd = (world_y as f64 - 0.5 - y) / v;
-                        if !skip(xd, yd, zd, world_y) {
-                            mask.carve(x_index, world_y, z_index);
+                        if !skip(xd2, yd, zd2, world_y) {
+                            mask.carve_in_col(col_base, world_y);
                         }
                         world_y -= 1;
                     }
@@ -274,8 +277,8 @@ impl CaveCfg {
                 // createRoom
                 let horizontal_radius = 1.5 + (sin(HALF_PI as f64) * thickness) as f64;
                 let vertical_radius = horizontal_radius * y_scale;
-                carve_ellipsoid(env, x + 1.0, y, z, horizontal_radius, vertical_radius, mask, |xd, yd, zd, _| {
-                    cave_skip(xd, yd, zd, floor_level)
+                carve_ellipsoid(env, x + 1.0, y, z, horizontal_radius, vertical_radius, mask, |xd2, yd, zd2, _| {
+                    cave_skip(xd2, yd, zd2, floor_level)
                 });
                 tunnels += r.next_int_bound(4);
             }
@@ -311,10 +314,10 @@ impl CaveCfg {
     }
 }
 
-/// `CaveWorldCarver.shouldSkip`.
+/// `CaveWorldCarver.shouldSkip` given pre-squared `xd2 = xd*xd` and `zd2 = zd*zd`.
 #[inline]
-fn cave_skip(xd: f64, yd: f64, zd: f64, floor_level: f64) -> bool {
-    yd <= floor_level || xd * xd + yd * yd + zd * zd >= 1.0
+fn cave_skip(xd2: f64, yd: f64, zd2: f64, floor_level: f64) -> bool {
+    yd <= floor_level || xd2 + yd * yd + zd2 >= 1.0
 }
 
 #[derive(Clone, Copy)]
@@ -440,7 +443,7 @@ fn tunnel(env: &Env, mask: &mut CarvingMask, tunnel_seed: i64, t: Tunnel) {
                 horizontal_radius * horizontal_radius_multiplier,
                 vertical_radius * vertical_radius_multiplier,
                 mask,
-                |xd, yd, zd, _| cave_skip(xd, yd, zd, floor_level),
+                |xd2, yd, zd2, _| cave_skip(xd2, yd, zd2, floor_level),
             );
         }
         current_step += 1;
@@ -484,7 +487,16 @@ impl CanyonCfg {
         mask: &mut CarvingMask,
     ) {
         let mut r = Legacy::new(tunnel_seed);
-        let width_factor_per_height = self.init_width_factors(env, &mut r);
+        let depth = env.gen_depth as usize;
+        let mut wf_stack = [0f32; 512];
+        let mut wf_heap = Vec::new();
+        let width_factor_per_height: &mut [f32] = if depth <= 512 {
+            &mut wf_stack[..depth]
+        } else {
+            wf_heap.resize(depth, 0.0);
+            &mut wf_heap
+        };
+        self.init_width_factors(&mut r, width_factor_per_height);
         let mut y_rota: f32 = 0.0;
         let mut x_rota: f32 = 0.0;
 
@@ -518,11 +530,11 @@ impl CanyonCfg {
                 if !can_reach(env, x, z, current_step, distance, thickness) {
                     return;
                 }
-                let wf = &width_factor_per_height;
-                carve_ellipsoid(env, x, y, z, horizontal_radius, vertical_radius, mask, |xd, yd, zd, wy| {
+                let wf = &*width_factor_per_height;
+                carve_ellipsoid(env, x, y, z, horizontal_radius, vertical_radius, mask, |xd2, yd, zd2, wy| {
                     // yIndex = y - context.getMinGenY(); widthFactorPerHeight[yIndex - 1]
                     let y_index = wy - env.min_gen_y;
-                    (xd * xd + zd * zd) * wf[(y_index - 1) as usize] as f64 + yd * yd / 6.0 >= 1.0
+                    (xd2 + zd2) * wf[(y_index - 1) as usize] as f64 + yd * yd / 6.0 >= 1.0
                 });
             }
             current_step += 1;
@@ -530,9 +542,7 @@ impl CanyonCfg {
     }
 
     /// `CanyonWorldCarver.initWidthFactors`: one squared factor per generated height.
-    fn init_width_factors(&self, env: &Env, r: &mut Legacy) -> Vec<f32> {
-        let depth = env.gen_depth as usize;
-        let mut out = vec![0f32; depth];
+    fn init_width_factors(&self, r: &mut Legacy, out: &mut [f32]) {
         let mut width_factor: f32 = 1.0;
         for (y_index, slot) in out.iter_mut().enumerate() {
             if y_index == 0 || r.next_int_bound(self.width_smoothness) == 0 {
@@ -542,7 +552,6 @@ impl CanyonCfg {
             }
             *slot = width_factor * width_factor;
         }
-        out
     }
 
     /// `CanyonWorldCarver.updateVerticalRadius`.

@@ -393,6 +393,19 @@ impl NoiseStack {
         }
         value
     }
+
+    /// Sound upper bound on `|self.get_value(...)|` across all coordinates.
+    pub fn max_abs_bound(&self) -> f32 {
+        let mut sum = 0.0_f64;
+        for layer in &self.layers {
+            let factor = match &layer.noise {
+                Octave::Perlin(_) => 1.0625_f64,
+                Octave::Smeared(_) => 2.0625_f64,
+            };
+            sum += (layer.amplitude as f64).abs() * factor;
+        }
+        (sum * 1.0001 + 1e-4) as f32
+    }
 }
 
 /// Java `DoubleStream.sum()`: compensated (Kahan-style) summation, as in `Collectors.sumWithCompensation`.

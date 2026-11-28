@@ -980,6 +980,17 @@ impl JavaSet {
         self.iter().collect()
     }
 
+    pub fn for_each(&self, mut f: impl FnMut(Pos)) {
+        for &head in &self.tab {
+            let mut i = head;
+            while i != NIL {
+                let node = self.g(i);
+                f(node.pos);
+                i = node.next;
+            }
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = Pos> + '_ {
         self.tab.iter().flat_map(|&head| {
             std::iter::successors((head != NIL).then_some(head), |&i| {

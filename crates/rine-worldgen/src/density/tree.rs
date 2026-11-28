@@ -282,7 +282,30 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub fn new(nodes: Vec<Node>, noises: Vec<NoiseStack>, cache_count: usize) -> Self {
+    pub fn new(mut nodes: Vec<Node>, noises: Vec<NoiseStack>, cache_count: usize) -> Self {
+        let mut bounds = vec![None; nodes.len()];
+        for i in 0..nodes.len() {
+            Self::compute_bounds(&nodes, &noises, i as u32, &mut bounds);
+        }
+        for node in &mut nodes {
+            match node {
+                Node::Min(_, b, right_min) => {
+                    if let Some((b_lo, _)) = bounds[*b as usize] {
+                        if b_lo.is_finite() {
+                            *right_min = b_lo - (b_lo.abs() * 1e-4 + 1e-4);
+                        }
+                    }
+                }
+                Node::Max(_, b, right_max) => {
+                    if let Some((_, b_hi)) = bounds[*b as usize] {
+                        if b_hi.is_finite() {
+                            *right_max = b_hi + (b_hi.abs() * 1e-4 + 1e-4);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut y_free = vec![false; nodes.len()];
         let mut memo = vec![None; nodes.len()];
         for i in 0..nodes.len() {
@@ -303,6 +326,242 @@ impl Tree {
             y_free,
             cache_y_free,
         }
+    }
+
+    fn compute_bounds(
+        nodes: &[Node],
+        noises: &[NoiseStack],
+        id: u32,
+        memo: &mut [Option<(f32, f32)>],
+    ) -> (f32, f32) {
+        if let Some(v) = memo[id as usize] {
+            return v;
+        }
+        const UNBOUNDED: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
+        let finite_pair = |lo: f32, hi: f32| {
+            if lo.is_finite() && hi.is_finite() {
+                (lo.min(hi), lo.max(hi))
+            } else {
+                UNBOUNDED
+            }
+        };
+        let b = match &nodes[id as usize] {
+            Node::Const(c) | Node::Opaque(c) => finite_pair(*c, *c),
+            Node::Passthrough(a) | Node::Cache { input: a, .. } => {
+                Self::compute_bounds(nodes, noises, *a, memo)
+            }
+            Node::Interpolated(info) => {
+                let (lo, hi) = Self::compute_bounds(nodes, noises, info.input, memo);
+                if lo.is_finite() && hi.is_finite() {
+                    let margin = lo.abs().max(hi.abs()) * 1e-5 + 1e-6;
+                    (lo - margin, hi + margin)
+                } else {
+                    UNBOUNDED
+                }
+            }
+            Node::AddC(a, c) => {
+                let (lo, hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                finite_pair(lo + c, hi + c)
+            }
+            Node::SubC(c, r) => {
+                let (r_lo, r_hi) = Self::compute_bounds(nodes, noises, *r, memo);
+                finite_pair(c - r_hi, c - r_lo)
+            }
+            Node::MulC(a, c) => {
+                let (lo, hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                finite_pair(lo * c, hi * c)
+            }
+            Node::DivC(c, r) => {
+                let (r_lo, r_hi) = Self::compute_bounds(nodes, noises, *r, memo);
+                if (r_lo > 0.0 || r_hi < 0.0) && c.is_finite() {
+                    finite_pair(c / r_lo, c / r_hi)
+                } else {
+                    UNBOUNDED
+                }
+            }
+            Node::Add(a, b) => {
+                let (a_lo, a_hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                let (b_lo, b_hi) = Self::compute_bounds(nodes, noises, *b, memo);
+                finite_pair(a_lo + b_lo, a_hi + b_hi)
+            }
+            Node::Sub(a, b) => {
+                let (a_lo, a_hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                let (b_lo, b_hi) = Self::compute_bounds(nodes, noises, *b, memo);
+                finite_pair(a_lo - b_hi, a_hi - b_lo)
+            }
+            Node::Mul(a, b) => {
+                let (a_lo, a_hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                let (b_lo, b_hi) = Self::compute_bounds(nodes, noises, *b, memo);
+                if a_lo.is_finite() && a_hi.is_finite() && b_lo.is_finite() && b_hi.is_finite() {
+                    let p0 = a_lo * b_lo;
+                    let p1 = a_lo * b_hi;
+                    let p2 = a_hi * b_lo;
+                    let p3 = a_hi * b_hi;
+                    if p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite() {
+                        (p0.min(p1).min(p2).min(p3), p0.max(p1).max(p2).max(p3))
+                    } else {
+                        UNBOUNDED
+                    }
+                } else {
+                    UNBOUNDED
+                }
+            }
+            Node::Div(_, _) => UNBOUNDED,
+            Node::MinC(a, c) => {
+                let (lo, hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                if c.is_finite() {
+                    (lo.min(*c), if hi.is_finite() { hi.min(*c) } else { *c })
+                } else {
+                    UNBOUNDED
+                }
+            }
+            Node::MaxC(a, c) => {
+                let (lo, hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                if c.is_finite() {
+                    (if lo.is_finite() { lo.max(*c) } else { *c }, hi.max(*c))
+                } else {
+                    UNBOUNDED
+                }
+            }
+            Node::Min(a, b, _) => {
+                let (a_lo, a_hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                let (b_lo, b_hi) = Self::compute_bounds(nodes, noises, *b, memo);
+                let hi = match (a_hi.is_finite(), b_hi.is_finite()) {
+                    (true, true) => a_hi.min(b_hi),
+                    (true, false) => a_hi,
+                    (false, true) => b_hi,
+                    (false, false) => f32::INFINITY,
+                };
+                (a_lo.min(b_lo), hi)
+            }
+            Node::Max(a, b, _) => {
+                let (a_lo, a_hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                let (b_lo, b_hi) = Self::compute_bounds(nodes, noises, *b, memo);
+                let lo = match (a_lo.is_finite(), b_lo.is_finite()) {
+                    (true, true) => a_lo.max(b_lo),
+                    (true, false) => a_lo,
+                    (false, true) => b_lo,
+                    (false, false) => f32::NEG_INFINITY,
+                };
+                (lo, a_hi.max(b_hi))
+            }
+            Node::Clamp(_, min, max) => finite_pair(*min, *max),
+            Node::Unary(op, a) => {
+                let (a_lo, a_hi) = Self::compute_bounds(nodes, noises, *a, memo);
+                match op {
+                    UnaryOp::Abs => {
+                        if a_lo >= 0.0 {
+                            (a_lo, a_hi)
+                        } else if a_hi <= 0.0 {
+                            (-a_hi, -a_lo)
+                        } else {
+                            (0.0, (-a_lo).max(a_hi))
+                        }
+                    }
+                    UnaryOp::Square => {
+                        if a_lo.is_finite() && a_hi.is_finite() {
+                            if a_lo >= 0.0 {
+                                finite_pair(a_lo * a_lo, a_hi * a_hi)
+                            } else if a_hi <= 0.0 {
+                                finite_pair(a_hi * a_hi, a_lo * a_lo)
+                            } else {
+                                finite_pair(0.0, (a_lo * a_lo).max(a_hi * a_hi))
+                            }
+                        } else {
+                            (0.0, f32::INFINITY)
+                        }
+                    }
+                    UnaryOp::Cube => finite_pair(a_lo * a_lo * a_lo, a_hi * a_hi * a_hi),
+                    UnaryOp::Sqrt => {
+                        if a_lo >= 0.0 {
+                            (a_lo.sqrt(), a_hi.sqrt())
+                        } else {
+                            UNBOUNDED
+                        }
+                    }
+                    UnaryOp::HalfNegative | UnaryOp::QuarterNegative => {
+                        if a_lo.is_finite() && a_hi.is_finite() {
+                            finite_pair(op.apply(a_lo), op.apply(a_hi))
+                        } else {
+                            UNBOUNDED
+                        }
+                    }
+                    UnaryOp::Squeeze => {
+                        if a_lo.is_finite() && a_hi.is_finite() {
+                            finite_pair(op.apply(a_lo), op.apply(a_hi))
+                        } else {
+                            (-0.5, 0.5)
+                        }
+                    }
+                    UnaryOp::Sign => (-1.0, 1.0),
+                    UnaryOp::Negate => (-a_hi, -a_lo),
+                    UnaryOp::Reciprocal => UNBOUNDED,
+                }
+            }
+            Node::Lerp(alpha, first, second) => {
+                let (al_lo, al_hi) = Self::compute_bounds(nodes, noises, *alpha, memo);
+                let (f_lo, f_hi) = Self::compute_bounds(nodes, noises, *first, memo);
+                let (s_lo, s_hi) = Self::compute_bounds(nodes, noises, *second, memo);
+                if al_lo >= 0.0 && al_hi <= 1.0 {
+                    (f_lo.min(s_lo), f_hi.max(s_hi))
+                } else {
+                    UNBOUNDED
+                }
+            }
+            Node::RangeChoice { in_range, out_range, .. } => {
+                let (i_lo, i_hi) = Self::compute_bounds(nodes, noises, *in_range, memo);
+                let (o_lo, o_hi) = Self::compute_bounds(nodes, noises, *out_range, memo);
+                (i_lo.min(o_lo), i_hi.max(o_hi))
+            }
+            Node::IntervalSelect { children, .. } => {
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for &c in children {
+                    let (c_lo, c_hi) = Self::compute_bounds(nodes, noises, c, memo);
+                    lo = lo.min(c_lo);
+                    hi = hi.max(c_hi);
+                }
+                if children.is_empty() {
+                    UNBOUNDED
+                } else {
+                    (lo, hi)
+                }
+            }
+            Node::NoiseSample { noise, .. }
+            | Node::ShiftedXz { noise, .. }
+            | Node::ShiftedXyz { noise, .. } => {
+                let m = noises[*noise].max_abs_bound();
+                (-m, m)
+            }
+            Node::ShiftB { noise } => {
+                let m = noises[*noise].max_abs_bound() * 4.0;
+                (-m, m)
+            }
+            Node::Gradient {
+                tiling,
+                from_coord,
+                min_coord,
+                max_coord,
+                coord_range,
+                from_value,
+                factor,
+                ..
+            } => match tiling {
+                Tiling::ClampToEdge => {
+                    let v0 = from_value + (*min_coord - *from_coord) as f32 * factor;
+                    let v1 = from_value + (*max_coord - *from_coord) as f32 * factor;
+                    finite_pair(v0, v1)
+                }
+                Tiling::Repeat | Tiling::MirroredRepeat => {
+                    let v0 = *from_value;
+                    let v1 = from_value + (*coord_range as f32) * factor;
+                    finite_pair(v0, v1)
+                }
+            },
+            Node::Spline { .. } | Node::FindTopSurface { .. } => UNBOUNDED,
+        };
+        memo[id as usize] = Some(b);
+        b
     }
 
     #[inline]
@@ -974,29 +1233,43 @@ impl Tree {
             } => {
                 self.volume(*input, ctx, vol, out);
                 if children.len() <= 64 {
+                    let count = children.len();
+                    let sy = vol.sy as usize;
+                    let cols = (vol.sx * vol.sz) as usize;
+                    let mut lo = [vol.sy; 64];
+                    let mut hi = [-1i32; 64];
                     let mut mask = 0u64;
-                    for &v in out.iter() {
-                        mask |= 1u64 << select_index(thresholds, children.len(), v);
+                    for col in 0..cols {
+                        let base = col * sy;
+                        for iy in 0..sy {
+                            let ci = select_index(thresholds, count, out[base + iy]);
+                            mask |= 1u64 << ci;
+                            let y_i = iy as i32;
+                            lo[ci] = lo[ci].min(y_i);
+                            hi[ci] = hi[ci].max(y_i);
+                        }
                     }
                     if mask.count_ones() == 1 {
                         let idx = mask.trailing_zeros() as usize;
                         self.volume(children[idx], ctx, vol, out);
                         return;
                     }
-                    let bufs: Vec<Vec<f32>> = (0..children.len())
-                        .map(|ci| {
-                            if (mask & (1u64 << ci)) != 0 {
-                                self.tmp(children[ci], ctx, vol)
-                            } else {
-                                Vec::new()
-                            }
-                        })
-                        .collect();
-                    for (i, o) in out.iter_mut().enumerate() {
-                        let idx = select_index(thresholds, children.len(), *o);
-                        *o = bufs[idx][i];
+                    let mut subs: [(usize, usize, Vec<f32>); 64] = std::array::from_fn(|_| (0, 0, Vec::new()));
+                    for ci in 0..count {
+                        if (mask & (1u64 << ci)) != 0 {
+                            let (sub, buf) = self.eval_y_band(children[ci], ctx, vol, lo[ci], hi[ci]);
+                            subs[ci] = (lo[ci] as usize, sub.sy as usize, buf);
+                        }
                     }
-                    for b in bufs {
+                    for col in 0..cols {
+                        let base = col * sy;
+                        for iy in 0..sy {
+                            let ci = select_index(thresholds, count, out[base + iy]);
+                            let (c_off, c_sy, ref buf) = subs[ci];
+                            out[base + iy] = buf[col * c_sy + iy - c_off];
+                        }
+                    }
+                    for (_, _, b) in subs.into_iter().take(count) {
                         if !b.is_empty() {
                             ctx.put_buf(b);
                         }
@@ -1505,6 +1778,49 @@ fn fill_cell(
     let x1 = info.cell_xz.min(ovol.sx - cell_out_x) - 1;
     let y1 = info.cell_y.min(ovol.sy - cell_out_y) - 1;
     let z1 = info.cell_xz.min(ovol.sz - cell_out_z) - 1;
+    if (v000 != 0.0 || v000.to_bits() == 0)
+        && v000.is_finite()
+        && [v100, v010, v110, v001, v101, v011, v111]
+            .iter()
+            .all(|&u| u.to_bits() == v000.to_bits())
+    {
+        let ny = (y1 - y0 + 1) as usize;
+        if ny > 0 {
+            for z in z0..=z1 {
+                let output_z = cell_out_z + z;
+                for x in x0..=x1 {
+                    let output_x = cell_out_x + x;
+                    let idx = ovol.index(output_x, cell_out_y + y0, output_z);
+                    out[idx..idx + ny].fill(v000);
+                }
+            }
+        }
+        return;
+    }
+    if info.cell_xz == 4 && info.cell_y == 8 && x0 == 0 && x1 == 3 && y0 == 0 && y1 == 7 && z0 == 0 && z1 == 3 {
+        for z in 0..4 {
+            let output_z = cell_out_z + z;
+            let alpha_z = z as f32 * 0.25;
+            let v00_ = lerp(alpha_z, v000, v001);
+            let v01_ = lerp(alpha_z, v010, v011);
+            let v10_ = lerp(alpha_z, v100, v101);
+            let v11_ = lerp(alpha_z, v110, v111);
+            for x in 0..4 {
+                let output_x = cell_out_x + x;
+                let alpha_x = x as f32 * 0.25;
+                let v_0_ = lerp(alpha_x, v00_, v10_);
+                let v_1_ = lerp(alpha_x, v01_, v11_);
+                let value_step = (v_1_ - v_0_) * 0.125;
+                let mut value = v_0_ + value_step * 0.0;
+                let idx = ovol.index(output_x, cell_out_y, output_z);
+                for slot in &mut out[idx..idx + 8] {
+                    *slot = value;
+                    value += value_step;
+                }
+            }
+        }
+        return;
+    }
     for z in z0..=z1 {
         let output_z = cell_out_z + z;
         let alpha_z = z as f32 * info.inv_xz;

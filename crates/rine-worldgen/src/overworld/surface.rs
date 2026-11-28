@@ -51,7 +51,7 @@ struct Eval<'a, 'b> {
     heights: &'b mut [i32; 256],
     narrow: Vol,
     prelim_vol: Vol,
-    prelim: Option<Vec<f32>>,
+    prelim: &'b mut Option<Vec<f32>>,
     ore: Vec<(u32, OreState)>,
     col_biomes: (&'b [u16], &'b [u16], &'b [u16], &'b [u16]),
     // MaterialRuleContext state.
@@ -163,7 +163,6 @@ impl<'a, 'b> Eval<'a, 'b> {
         self.grad_x = gx;
         self.grad_z = gz;
         self.col_biomes = self.biomes.column_slices(bx, bz);
-        self.grad_z = gz;
         self.surface_depth = self.surface_depth_at(bx, bz);
         self.min_surface = None;
     }
@@ -183,7 +182,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         if self.prelim.is_none() {
             let mut buf = self.s.ctx.take_buf(self.prelim_vol.size());
             self.s.volume(self.o.router.preliminary_surface, &self.prelim_vol, &mut buf);
-            self.prelim = Some(buf);
+            *self.prelim = Some(buf);
         }
         let lx = self.block_x - self.cx * 16;
         let lz = self.block_z - self.cz * 16;
@@ -478,6 +477,7 @@ pub(crate) fn build<'a>(
     cz: i32,
     blocks: &mut Vec<Blk>,
     heights: &mut [i32; 256],
+    prelim: &mut Option<Vec<f32>>,
 ) {
     let min_y = o.min_y();
     let max_y = min_y + o.height() - 1;
@@ -504,7 +504,7 @@ pub(crate) fn build<'a>(
         heights,
         narrow,
         prelim_vol,
-        prelim: None,
+        prelim,
         ore: Vec::new(),
         col_biomes: (&[], &[], &[], &[]),
         block_x: 0,
@@ -583,9 +583,6 @@ pub(crate) fn build<'a>(
             }
         }
     }
-    if let Some(buf) = e.prelim.take() {
-        e.s.ctx.put_buf(buf);
-    }
     for (_, state) in e.ore.drain(..) {
         if let OreState::Active { density, richness, .. } = state {
             e.s.ctx.put_buf(density);
@@ -598,8 +595,9 @@ pub(crate) fn build<'a>(
 
 /// `MaterialSystem.topMaterial` (vanilla 26.3): the surface rule evaluated at one block `(bx, by, bz)` of
 /// chunk `(cx, cz)`, used by the carver step to turn the dirt under a carved grass opening into the
-/// top material. Gradients read the live WORLD_SURFACE_WG heights in `heights`, and the rule context is
-/// fresh (one-block volume), like the `MaterialRuleContext` built by the call.
+/// top material. Gradients read the live WORLD_SURFACE_WG heights in `heights`, and the rule context
+/// shares `prelim` with `surface::build`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn top_material<'a>(
     o: &'a Overworld,
     s: &mut Samplers<'a>,
@@ -608,6 +606,7 @@ pub(crate) fn top_material<'a>(
     cz: i32,
     blocks: &mut Vec<Blk>,
     heights: &mut [i32; 256],
+    prelim: &mut Option<Vec<f32>>,
     bx: i32,
     by: i32,
     bz: i32,
@@ -627,7 +626,7 @@ pub(crate) fn top_material<'a>(
         heights,
         narrow: Vol::new(1, 1, 1, bx, by, bz),
         prelim_vol: Vol::new(16, 1, 16, cx * 16, 0, cz * 16),
-        prelim: None,
+        prelim,
         ore: Vec::new(),
         col_biomes: (&[], &[], &[], &[]),
         block_x: 0,
@@ -650,9 +649,6 @@ pub(crate) fn top_material<'a>(
     e.update_xz(bx, bz, gx, gz);
     e.update_y(1, 1, if under_fluid { by + 1 } else { i32::MIN }, by);
     let out = e.eval_rule(o.root_rule, bx, by, bz);
-    if let Some(buf) = e.prelim.take() {
-        e.s.ctx.put_buf(buf);
-    }
     for (_, state) in e.ore.drain(..) {
         if let OreState::Active { density, richness, .. } = state {
             e.s.ctx.put_buf(density);

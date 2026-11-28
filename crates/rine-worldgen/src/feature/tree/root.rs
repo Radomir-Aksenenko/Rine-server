@@ -134,12 +134,7 @@ impl RootPlacer {
 
     /// `RootPlacer.getPotentiallyWaterloggedState`: `waterlogged` follows the water at `pos`.
     fn waterlogged(&self, ctx: &Ctx, pos: Pos, id: u16) -> u16 {
-        if ctx.env.states.get(id, "waterlogged").is_some() {
-            let w = ctx.is_water_at(pos);
-            ctx.env.states.with(id, "waterlogged", if w { "true" } else { "false" })
-        } else {
-            id
-        }
+        ctx.env.states.with_waterlogged(id, ctx.is_water_at(pos)).unwrap_or(id)
     }
 
     /// `MangroveRootPlacer.placeRoot` (muddy roots first, else the base placement with the above-root roll).

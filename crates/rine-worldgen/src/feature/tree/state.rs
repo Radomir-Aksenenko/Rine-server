@@ -43,6 +43,10 @@ pub struct TreeStates {
     water: Vec<bool>,
     vine: Vec<bool>,
     base: Vec<String>,
+    leaf_distance: Vec<i8>,
+    set_distance: Vec<[u16; 7]>,
+    persistent: Vec<bool>,
+    waterlogged: Vec<[u16; 2]>,
 }
 
 /// Canonical state string, the format of `Palette` and the golden dump.
@@ -118,16 +122,63 @@ impl TreeStates {
             by_name.insert(name.clone(), schemas.len());
             schemas.push(Schema { name: name.clone(), keys, values, strides, ids, default: default_idx });
         }
-        Ok(TreeStates { schemas, by_name, slots: Vec::new(), water: Vec::new(), vine: Vec::new(), base: Vec::new() })
+        Ok(TreeStates {
+            schemas,
+            by_name,
+            slots: Vec::new(),
+            water: Vec::new(),
+            vine: Vec::new(),
+            base: Vec::new(),
+            leaf_distance: Vec::new(),
+            set_distance: Vec::new(),
+            persistent: Vec::new(),
+            waterlogged: Vec::new(),
+        })
     }
 
     /// Computes the per-state tables for the final palette. Must run after every state is interned.
     pub fn finish(&mut self, pal: &Palette) {
         let n = pal.states().len();
         self.slots = vec![NO_SLOT; n];
+        self.leaf_distance = vec![-1; n];
+        self.set_distance = vec![[u16::MAX; 7]; n];
+        self.persistent = vec![false; n];
+        self.waterlogged = vec![[u16::MAX; 2]; n];
+        let dist_names = ["1", "2", "3", "4", "5", "6", "7"];
         for (si, s) in self.schemas.iter().enumerate() {
+            let dist_k = s.keys.iter().position(|k| k == "distance");
+            let pers_k = s.keys.iter().position(|k| k == "persistent");
+            let wl_k = s.keys.iter().position(|k| k == "waterlogged");
             for (combo, &id) in s.ids.iter().enumerate() {
                 self.slots[id as usize] = Slot { schema: si as u32, combo: combo as u32 };
+                if let Some(ki) = dist_k {
+                    let stride = s.strides[ki];
+                    let vi = (combo / stride) % s.values[ki].len();
+                    if let Ok(d) = s.values[ki][vi].parse::<i8>() {
+                        self.leaf_distance[id as usize] = d;
+                    }
+                    for (di, dstr) in dist_names.iter().enumerate() {
+                        if let Some(t_vi) = s.values[ki].iter().position(|v| v == dstr) {
+                            let target_combo = combo - vi * stride + t_vi * stride;
+                            self.set_distance[id as usize][di] = s.ids[target_combo];
+                        }
+                    }
+                }
+                if let Some(ki) = pers_k {
+                    let stride = s.strides[ki];
+                    let vi = (combo / stride) % s.values[ki].len();
+                    self.persistent[id as usize] = s.values[ki][vi] == "true";
+                }
+                if let Some(ki) = wl_k {
+                    let stride = s.strides[ki];
+                    let vi = (combo / stride) % s.values[ki].len();
+                    let f_vi = s.values[ki].iter().position(|v| v == "false");
+                    let t_vi = s.values[ki].iter().position(|v| v == "true");
+                    if let (Some(f), Some(t)) = (f_vi, t_vi) {
+                        let base_c = combo - vi * stride;
+                        self.waterlogged[id as usize] = [s.ids[base_c + f * stride], s.ids[base_c + t * stride]];
+                    }
+                }
             }
         }
         self.water = (0..n).map(|i| matches!(pal.fluid_of()[i], Fluid::Water | Fluid::FlowingWater)).collect();
@@ -203,6 +254,30 @@ impl TreeStates {
     #[inline]
     pub fn is_vine(&self, id: u16) -> bool {
         self.vine[id as usize]
+    }
+
+    #[inline]
+    pub fn leaf_distance(&self, id: u16) -> Option<i32> {
+        let d = self.leaf_distance[id as usize];
+        (d >= 0).then_some(d as i32)
+    }
+
+    #[inline]
+    pub fn with_distance(&self, id: u16, dist: usize) -> u16 {
+        let out = self.set_distance[id as usize][dist - 1];
+        debug_assert_ne!(out, u16::MAX, "state {id} missing distance={dist}");
+        out
+    }
+
+    #[inline]
+    pub fn is_persistent(&self, id: u16) -> bool {
+        self.persistent[id as usize]
+    }
+
+    #[inline]
+    pub fn with_waterlogged(&self, id: u16, water: bool) -> Option<u16> {
+        let out = self.waterlogged[id as usize][water as usize];
+        (out != u16::MAX).then_some(out)
     }
 }
 

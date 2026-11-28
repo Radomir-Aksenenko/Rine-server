@@ -217,48 +217,77 @@ impl ParameterList {
 
     #[inline]
     fn distance(&self, n: u32, target: &Target) -> i64 {
-        let space = &self.nodes[n as usize].space;
-        let mut d = 0i64;
-        for i in 0..DIMS {
-            d = d.wrapping_add(square(param_distance(space[i], target[i])));
-        }
-        d
+        let s = &self.nodes[n as usize].space;
+        square(param_distance(s[0], target[0]))
+            .wrapping_add(square(param_distance(s[1], target[1])))
+            .wrapping_add(square(param_distance(s[2], target[2])))
+            .wrapping_add(square(param_distance(s[3], target[3])))
+            .wrapping_add(square(param_distance(s[4], target[4])))
+            .wrapping_add(square(param_distance(s[5], target[5])))
+            .wrapping_add(square(param_distance(s[6], target[6])))
     }
 
-    /// `RTree.search` with the given candidate (the previous result of this thread, or `None`).
-    fn search(&self, n: u32, target: &Target, candidate: Option<u32>) -> u32 {
+    /// `RTree.search` bounded by `best_dist` (exclusive). Preserves left-to-right DFS tie-breaking
+    /// when seeded with `best = None` and `best_dist = distance(hint) + 1`.
+    fn search_bounded(&self, n: u32, target: &Target, best: &mut Option<u32>, best_dist: &mut i64) {
         match self.nodes[n as usize].kind {
-            Kind::Leaf(_) => n,
+            Kind::Leaf(_) => {
+                let d = self.distance(n, target);
+                if *best_dist > d {
+                    *best_dist = d;
+                    *best = Some(n);
+                }
+            }
             Kind::Sub { start, len } => {
-                let mut min_distance = match candidate {
-                    None => i64::MAX,
-                    Some(c) => self.distance(c, target),
-                };
-                let mut closest = candidate;
                 let kids = &self.children[start as usize..start as usize + len as usize];
                 for &child in kids {
                     let child_distance = self.distance(child, target);
-                    if min_distance > child_distance {
-                        let leaf = self.search(child, target, closest);
-                        let leaf_distance = if leaf == child {
-                            child_distance
-                        } else {
-                            self.distance(leaf, target)
-                        };
-                        if min_distance > leaf_distance {
-                            min_distance = leaf_distance;
-                            closest = Some(leaf);
+                    if *best_dist > child_distance {
+                        match self.nodes[child as usize].kind {
+                            Kind::Leaf(_) => {
+                                *best_dist = child_distance;
+                                *best = Some(child);
+                            }
+                            Kind::Sub { .. } => {
+                                self.search_bounded(child, target, best, best_dist);
+                            }
                         }
                     }
                 }
-                closest.expect("search always finds a leaf")
             }
         }
     }
 
     /// `ParameterList.findValue` with an empty candidate: the biome index of the nearest leaf.
     pub fn find(&self, target: &Target) -> u16 {
-        let leaf = self.search(self.root, target, None);
+        let mut best = None;
+        let mut best_dist = i64::MAX;
+        self.search_bounded(self.root, target, &mut best, &mut best_dist);
+        let leaf = best.expect("search always finds a leaf");
+        match self.nodes[leaf as usize].kind {
+            Kind::Leaf(v) => v,
+            Kind::Sub { .. } => unreachable!("search returns leaves"),
+        }
+    }
+
+    /// Column-coherent lookup seeded with the previous leaf in the same column, matching `find` bit-for-bit.
+    #[inline]
+    pub fn find_with_hint(&self, target: &Target, last_leaf: &mut Option<u32>) -> u16 {
+        let mut best = None;
+        let mut best_dist = match *last_leaf {
+            Some(h) => self.distance(h, target).saturating_add(1),
+            None => i64::MAX,
+        };
+        self.search_bounded(self.root, target, &mut best, &mut best_dist);
+        let leaf = match best {
+            Some(l) => l,
+            None => {
+                let mut fb_dist = i64::MAX;
+                self.search_bounded(self.root, target, &mut best, &mut fb_dist);
+                best.expect("search always finds a leaf")
+            }
+        };
+        *last_leaf = Some(leaf);
         match self.nodes[leaf as usize].kind {
             Kind::Leaf(v) => v,
             Kind::Sub { .. } => unreachable!("search returns leaves"),

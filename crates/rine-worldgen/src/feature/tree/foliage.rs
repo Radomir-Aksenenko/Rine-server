@@ -372,12 +372,11 @@ fn try_place_extension(tree: &TreeFeature, ctx: &mut Ctx, chance: f32, log_pos: 
 /// `FoliagePlacer.tryPlaceLeaf`.
 pub fn try_place_leaf(tree: &TreeFeature, ctx: &mut Ctx, pos: Pos) -> bool {
     let cur = ctx.id(pos);
-    let persistent = ctx.env.states.get(cur, "persistent") == Some("true");
+    let persistent = ctx.env.states.is_persistent(cur);
     if !persistent && ctx.valid_tree_pos(pos) {
         let mut state = ctx.prov(&tree.foliage_provider, pos);
-        if ctx.env.states.get(state, "waterlogged").is_some() {
-            let water = ctx.is_water_at(pos);
-            state = ctx.env.states.with(state, "waterlogged", if water { "true" } else { "false" });
+        if let Some(w) = ctx.env.states.with_waterlogged(state, ctx.is_water_at(pos)) {
+            state = w;
         }
         ctx.set_foliage(pos, state);
         true

@@ -34,6 +34,19 @@ impl CarvingMask {
         (y - self.min_y + (z + (x << 4)) * self.height) as usize
     }
 
+    /// Column word-bit base for chunk-local `(x, z)`.
+    #[inline]
+    pub fn col_base(&self, x: i32, z: i32) -> usize {
+        ((z + (x << 4)) * self.height) as usize
+    }
+
+    /// `CarvingMask.carve` using a precomputed `col_base`.
+    #[inline]
+    pub fn carve_in_col(&mut self, col_base: usize, y: i32) {
+        let i = col_base + (y - self.min_y) as usize;
+        self.words[i >> 6] |= 1u64 << (i & 63);
+    }
+
     /// `CarvingMask.carve(x, y, z)` with chunk-local `x`, `z`.
     #[inline]
     pub fn carve(&mut self, x: i32, y: i32, z: i32) {

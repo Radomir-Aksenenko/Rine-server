@@ -122,6 +122,7 @@ pub struct Overworld {
     bands: [Blk; 192],
     interner: Interner,
     ids: Ids,
+    carver_flags: Vec<u8>,
     /// Stored chunk biomes by chunk position. A chunk's biomes are a pure function of the seed, so the
     /// 3x3 neighbourhoods of the surface step and the decoration share them instead of recomputing the
     /// climate of nine chunks per chunk. FIFO-evicted.
@@ -252,20 +253,46 @@ fn compute_grid(o: &Overworld, gx: i32, gz: i32) -> Arc<[u16]> {
     }
     debug_assert_eq!(vol.index(1, 2, 3), grid_index(qy_count, 1, 2, 3));
     let mut out = vec![0u16; size];
-    for lz in 0..QUARTS {
-        for lx in 0..QUARTS {
-            let fi = flat.index(lx, 0, lz);
-            for ly in 0..qy_count {
-                let vi = vol.index(lx, ly, lz);
-                let target = Biomes::target(
-                    if let Some(b) = &vol_bufs[0] { b[vi] } else { flat_vals[0][fi] },
-                    if let Some(b) = &vol_bufs[1] { b[vi] } else { flat_vals[1][fi] },
-                    if let Some(b) = &vol_bufs[2] { b[vi] } else { flat_vals[2][fi] },
-                    if let Some(b) = &vol_bufs[3] { b[vi] } else { flat_vals[3][fi] },
-                    if let Some(b) = &vol_bufs[4] { b[vi] } else { flat_vals[4][fi] },
-                    if let Some(b) = &vol_bufs[5] { b[vi] } else { flat_vals[5][fi] },
-                );
-                out[vi] = o.biomes.noise_biome(&target);
+    if o.climate_y_free == [true, true, true, true, false, true] {
+        if let Some(depth_buf) = &vol_bufs[4] {
+            for lz in 0..QUARTS {
+                for lx in 0..QUARTS {
+                    let fi = flat.index(lx, 0, lz);
+                    let mut target: climate::Target = [
+                        climate::quantize(flat_vals[0][fi]),
+                        climate::quantize(flat_vals[1][fi]),
+                        climate::quantize(flat_vals[2][fi]),
+                        climate::quantize(flat_vals[3][fi]),
+                        0,
+                        climate::quantize(flat_vals[5][fi]),
+                        0,
+                    ];
+                    let mut last_leaf = None;
+                    let col_base = vol.index(lx, 0, lz);
+                    for ly in 0..qy_count as usize {
+                        target[4] = climate::quantize(depth_buf[col_base + ly]);
+                        out[col_base + ly] = o.biomes.list.find_with_hint(&target, &mut last_leaf);
+                    }
+                }
+            }
+        }
+    } else {
+        for lz in 0..QUARTS {
+            for lx in 0..QUARTS {
+                let fi = flat.index(lx, 0, lz);
+                let mut last_leaf = None;
+                for ly in 0..qy_count {
+                    let vi = vol.index(lx, ly, lz);
+                    let target = Biomes::target(
+                        if let Some(b) = &vol_bufs[0] { b[vi] } else { flat_vals[0][fi] },
+                        if let Some(b) = &vol_bufs[1] { b[vi] } else { flat_vals[1][fi] },
+                        if let Some(b) = &vol_bufs[2] { b[vi] } else { flat_vals[2][fi] },
+                        if let Some(b) = &vol_bufs[3] { b[vi] } else { flat_vals[3][fi] },
+                        if let Some(b) = &vol_bufs[4] { b[vi] } else { flat_vals[4][fi] },
+                        if let Some(b) = &vol_bufs[5] { b[vi] } else { flat_vals[5][fi] },
+                    );
+                    out[vi] = o.biomes.list.find_with_hint(&target, &mut last_leaf);
+                }
             }
         }
     }
@@ -486,6 +513,26 @@ impl Overworld {
         };
         let aquifer_rng = root_random.from_hash_of("minecraft:aquifer").fork_positional();
 
+        let carver_flags = (0..interner.names().len())
+            .map(|i| {
+                let b = Blk(i as u16);
+                let mut f = 0u8;
+                if interner.is_block(b, "minecraft:bedrock") {
+                    f |= 1;
+                }
+                if interner.is_block(b, "minecraft:grass_block") || interner.is_block(b, "minecraft:mycelium") {
+                    f |= 2;
+                }
+                if interner.is_block(b, "minecraft:dirt") {
+                    f |= 4;
+                }
+                if interner.is_fluid(b) {
+                    f |= 8;
+                }
+                f
+            })
+            .collect();
+
         let tree = builder.into_tree();
         let climate_y_free = [router.temperature, router.vegetation, router.continents, router.erosion, router.depth, router.ridges]
             .map(|r| tree.y_free(r));
@@ -509,6 +556,7 @@ impl Overworld {
             bands,
             interner,
             ids,
+            carver_flags,
             biome_grids: RwLock::new((AHashMap::new(), VecDeque::new())),
             surface_grids: RwLock::new((AHashMap::new(), VecDeque::new())),
         }
@@ -623,25 +671,28 @@ impl Overworld {
         self.seed
     }
 
-    /// Aquifer roots, global fluid levels and the aquifer random factory, as `NoiseChunk` builds them.
-    pub(crate) fn aquifer_parts(&self) -> (&AquiferRoots, &GlobalFluid, Positional) {
-        (&self.aquifer, &self.global_fluid, self.aquifer_rng)
+    pub(crate) fn carver_flags(&self) -> &[u8] {
+        &self.carver_flags
     }
 
     /// Generates chunk `(cx, cz)`.
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkBlocks {
-        self.generate_stages(cx, cz, false).0
+        self.generate_stages(cx, cz, false, true).0
     }
 
     /// `generate` plus `applyCarvers` (see `crate::carver`). Returns the carved chunk and its carving mask.
     pub fn generate_carved(&self, cx: i32, cz: i32) -> (ChunkBlocks, CarvingMask) {
-        let (chunk, mask) = self.generate_stages(cx, cz, true);
+        let (chunk, mask) = self.generate_stages(cx, cz, true, true);
         (chunk, mask.expect("carving mask"))
+    }
+
+    pub(crate) fn generate_carved_raw(&self, cx: i32, cz: i32) -> ChunkBlocks {
+        self.generate_stages(cx, cz, true, false).0
     }
 
     /// Shared body of `generate` and `generate_carved`. With `carve`, the carver step runs after the
     /// surface step, on the same blocks and heights (`ChunkGenerator.applyCarvers`).
-    pub(crate) fn generate_stages(&self, cx: i32, cz: i32, carve: bool) -> (ChunkBlocks, Option<CarvingMask>) {
+    pub(crate) fn generate_stages(&self, cx: i32, cz: i32, carve: bool, include_palettes: bool) -> (ChunkBlocks, Option<CarvingMask>) {
         let mut samplers = self.take_samplers();
         let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
         let column_count = (self.height as usize) * 256;
@@ -686,18 +737,22 @@ impl Overworld {
                 }
             }
         }
-        drop(aq);
         samplers.ctx.put_buf(density);
 
         let biome_map = BiomeMap::new(self, cx, cz);
-        surface::build(self, &mut samplers, &biome_map, cx, cz, &mut blocks, &mut heights);
-        self.put_samplers(samplers);
+        let mut prelim: Option<Vec<f32>> = None;
+        surface::build(self, &mut samplers, &biome_map, cx, cz, &mut blocks, &mut heights, &mut prelim);
 
         let mask = if carve {
-            Some(crate::carver::apply_carvers(self, cx, cz, &mut blocks, &mut heights, &biome_map))
+            Some(crate::carver::apply_carvers(self, &mut aq, &mut samplers, &mut prelim, cx, cz, &mut blocks, &mut heights, &biome_map))
         } else {
             None
         };
+        if let Some(buf) = prelim {
+            samplers.ctx.put_buf(buf);
+        }
+        drop(aq);
+        self.put_samplers(samplers);
 
         // Output.
         let mut biomes = vec![0u16; (self.height as usize / 4) * 16];
@@ -714,9 +769,9 @@ impl Overworld {
         let chunk = ChunkBlocks {
             min_y: self.min_y,
             height: self.height,
-            palette: self.interner.names().to_vec(),
+            palette: if include_palettes { self.interner.names().to_vec() } else { Vec::new() },
             blocks: blocks.iter().map(|b| b.0).collect(),
-            biome_palette: self.biomes.names.clone(),
+            biome_palette: if include_palettes { self.biomes.names.clone() } else { Vec::new() },
             biomes,
         };
         (chunk, mask)

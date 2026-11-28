@@ -217,6 +217,12 @@ impl Pipeline {
         Proto { chunk, wg, heights }
     }
 
+    fn proto_raw(&self, cx: i32, cz: i32) -> Proto {
+        let chunk = self.overworld.generate_carved_raw(cx, cz);
+        let (wg, heights) = self.decorator.proto_heights(&chunk);
+        Proto { chunk, wg, heights }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock()
     }
@@ -374,7 +380,7 @@ impl Pipeline {
             if let Some(saved) = self.store.as_ref().and_then(|s| s.load(cx, cz)) {
                 return (!saved.final_chunk).then(|| self.import(&saved));
             }
-            let p = self.proto(cx, cz);
+            let p = self.proto_raw(cx, cz);
             Some(Slot {
                 blocks: Some(p.chunk.blocks),
                 biomes: p.chunk.biomes,
@@ -419,7 +425,7 @@ impl Pipeline {
                 let built: Vec<Slot> = missing
                     .iter()
                     .map(|&(x, z)| {
-                        let p = self.proto(x, z);
+                        let p = self.proto_raw(x, z);
                         Slot {
                             blocks: Some(p.chunk.blocks),
                             biomes: p.chunk.biomes,

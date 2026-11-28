@@ -17,10 +17,9 @@ pub mod mask;
 
 use std::sync::OnceLock;
 
-use crate::volume::Vol;
 use crate::overworld::aquifer::Aquifer;
 use crate::overworld::blocks::{Blk, AIR};
-use crate::overworld::{top_material, BiomeMap, Overworld};
+use crate::overworld::{top_material, BiomeMap, Overworld, Samplers};
 use crate::random::{Legacy, Rng};
 
 pub use mask::CarvingMask;
@@ -106,8 +105,12 @@ fn set_block(blocks: &mut [Blk], heights: &mut [i32; 256], min_y: i32, x: i32, y
 
 /// `NoiseBasedChunkGenerator.generateCarvers` + `applyCarvingMask` for chunk `(cx, cz)`. `blocks` and
 /// `heights` are the surface-stage result and are updated in place. Returns the carving mask.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_carvers<'a>(
     o: &'a Overworld,
+    aquifer: &mut Aquifer<'a>,
+    samplers: &mut Samplers<'a>,
+    prelim: &mut Option<Vec<f32>>,
     cx: i32,
     cz: i32,
     blocks: &mut Vec<Blk>,
@@ -141,44 +144,23 @@ pub(crate) fn apply_carvers<'a>(
     }
 
     if !mask.is_empty() {
-        apply_mask(o, cx, cz, blocks, heights, biomes, &mask);
+        apply_mask(o, aquifer, samplers, prelim, cx, cz, blocks, heights, biomes, &mask);
     }
     mask
 }
 
-/// Per block-state flags, indexed by `Blk`, computed once per chunk.
-struct Kinds {
-    bedrock: Vec<bool>,
-    grass_or_mycelium: Vec<bool>,
-    dirt: Vec<bool>,
-    fluid: Vec<bool>,
-}
+const FLAG_BEDROCK: u8 = 1;
+const FLAG_GRASS_OR_MYCELIUM: u8 = 2;
+const FLAG_DIRT: u8 = 4;
+const FLAG_FLUID: u8 = 8;
 
-impl Kinds {
-    fn new(o: &Overworld) -> Self {
-        let interner = o.interner();
-        let n = interner.names().len();
-        let mut k = Kinds {
-            bedrock: vec![false; n],
-            grass_or_mycelium: vec![false; n],
-            dirt: vec![false; n],
-            fluid: vec![false; n],
-        };
-        for i in 0..n {
-            let b = Blk(i as u16);
-            k.bedrock[i] = interner.is_block(b, "minecraft:bedrock");
-            k.grass_or_mycelium[i] = interner.is_block(b, "minecraft:grass_block") || interner.is_block(b, "minecraft:mycelium");
-            k.dirt[i] = interner.is_block(b, "minecraft:dirt");
-            k.fluid[i] = interner.is_fluid(b);
-        }
-        k
-    }
-}
-
-/// `applyCarvingMask`. The aquifer and the surface samplers are rebuilt for this pass: their caches are
-/// pure memos of the chunk, so the result is the same as the surface step's objects.
+/// `applyCarvingMask`, reusing the chunk's `Aquifer`, `Samplers`, and `prelim` surface cache.
+#[allow(clippy::too_many_arguments)]
 fn apply_mask<'a>(
     o: &'a Overworld,
+    aquifer: &mut Aquifer<'a>,
+    samplers: &mut Samplers<'a>,
+    prelim: &mut Option<Vec<f32>>,
     cx: i32,
     cz: i32,
     blocks: &mut Vec<Blk>,
@@ -187,13 +169,7 @@ fn apply_mask<'a>(
     mask: &CarvingMask,
 ) {
     let min_y = o.min_y();
-    let height = o.height();
-    let kinds = Kinds::new(o);
-    let (roots, global, rng) = o.aquifer_parts();
-    let full = Vol::new(16, height, 16, cx * 16, min_y, cz * 16);
-    let mut samplers = o.take_samplers();
-    let mut fresh = o.take_samplers();
-    let mut aquifer = Aquifer::new(o, roots, global, rng, &full);
+    let flags = o.carver_flags();
 
     mask.visit(|x, z, bottom_y, top_y| {
         let mut has_grass = false;
@@ -202,19 +178,19 @@ fn apply_mask<'a>(
         let mut world_y = top_y;
         while world_y >= bottom_y {
             let state = blocks[(((world_y - min_y) * 16 + z) * 16 + x) as usize];
-            if !kinds.bedrock[state.0 as usize] {
-                if kinds.grass_or_mycelium[state.0 as usize] {
+            let f = flags[state.0 as usize];
+            if (f & FLAG_BEDROCK) == 0 {
+                if (f & FLAG_GRASS_OR_MYCELIUM) != 0 {
                     has_grass = true;
                 }
-                if let Some(new_state) = aquifer.compute_substance(o, &mut samplers, world_x, world_y, world_z, 0.0) {
+                if let Some(new_state) = aquifer.compute_substance(o, samplers, world_x, world_y, world_z, 0.0) {
                     set_block(blocks, heights, min_y, x, world_y, z, new_state);
                     if has_grass {
                         let below = world_y - 1;
                         let under = blocks[(((below - min_y) * 16 + z) * 16 + x) as usize];
-                        if kinds.dirt[under.0 as usize] {
-                            fresh.ctx.reset();
-                            let under_fluid = kinds.fluid[new_state.0 as usize];
-                            if let Some(top) = top_material(o, &mut fresh, biomes, cx, cz, blocks, heights, world_x, below, world_z, under_fluid) {
+                        if (flags[under.0 as usize] & FLAG_DIRT) != 0 {
+                            let under_fluid = (flags[new_state.0 as usize] & FLAG_FLUID) != 0;
+                            if let Some(top) = top_material(o, samplers, biomes, cx, cz, blocks, heights, prelim, world_x, below, world_z, under_fluid) {
                                 set_block(blocks, heights, min_y, x, below, z, top);
                             }
                         }
@@ -224,6 +200,4 @@ fn apply_mask<'a>(
             world_y -= 1;
         }
     });
-    o.put_samplers(fresh);
-    o.put_samplers(samplers);
 }

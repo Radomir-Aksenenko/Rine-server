@@ -444,20 +444,25 @@ impl TreeFeature {
                     d.place(&mut dec, ctx);
                 }
             }
-            let all = ctx
-                .roots
-                .to_vec()
-                .into_iter()
-                .chain(ctx.trunks.to_vec())
-                .chain(ctx.foliage.to_vec())
-                .chain(ctx.decorations.to_vec());
-            let Some(bounds) = Bounds::encapsulating(all) else {
+            let mut bounds: Option<Bounds> = None;
+            let mut extend = |p: Pos| {
+                bounds = Some(match bounds {
+                    None => Bounds { min: p, max: p },
+                    Some(mut b) => {
+                        b.min = (b.min.0.min(p.0), b.min.1.min(p.1), b.min.2.min(p.2));
+                        b.max = (b.max.0.max(p.0), b.max.1.max(p.1), b.max.2.max(p.2));
+                        b
+                    }
+                });
+            };
+            ctx.roots.for_each(&mut extend);
+            ctx.trunks.for_each(&mut extend);
+            ctx.foliage.for_each(&mut extend);
+            ctx.decorations.for_each(&mut extend);
+            let Some(bounds) = bounds else {
                 return false;
             };
-            let mut fill = ctx.decorations.to_vec();
-            fill.extend(ctx.roots.to_vec());
-            let logs = ctx.trunks.to_vec();
-            update_leaves(ctx, bounds, &fill, &logs);
+            update_leaves(ctx, bounds);
             return true;
         }
         false
@@ -542,7 +547,7 @@ impl Bounds {
 
 /// `TreeFeature.updateLeaves`: the BFS from the logs (distance 0) through leaves and decorations that
 /// assigns `distance` to every leaf within 6 blocks of a log. Returns nothing; writes the leaf states.
-fn update_leaves(ctx: &mut Ctx<'_, '_>, bounds: Bounds, roots_and_decorations: &[Pos], logs: &[Pos]) {
+fn update_leaves(ctx: &mut Ctx<'_, '_>, bounds: Bounds) {
     let (sx, sy, sz) = (
         (bounds.max.0 - bounds.min.0 + 1) as usize,
         (bounds.max.1 - bounds.min.1 + 1) as usize,
@@ -557,17 +562,28 @@ fn update_leaves(ctx: &mut Ctx<'_, '_>, bounds: Bounds, roots_and_decorations: &
         );
         (x * sy + y) * sz + z
     };
-    let mut shape = vec![false; sx * sy * sz];
-    for &p in roots_and_decorations {
+    let words = (sx * sy * sz).div_ceil(64);
+    let mut shape_stack = [0u64; 64];
+    let mut shape_heap = Vec::new();
+    let shape: &mut [u64] = if words <= 64 {
+        &mut shape_stack[..words]
+    } else {
+        shape_heap.resize(words, 0);
+        &mut shape_heap
+    };
+    let mut mark_shape = |p: Pos| {
         if bounds.inside(p) {
-            shape[idx(p)] = true;
+            let bit = idx(p);
+            shape[bit >> 6] |= 1u64 << (bit & 63);
         }
-    }
+    };
+    ctx.decorations.for_each(&mut mark_shape);
+    ctx.roots.for_each(&mut mark_shape);
 
-    let mut to_check: Vec<JavaSet> = (0..7).map(|_| JavaSet::new()).collect();
-    for &p in logs {
+    let mut to_check: [JavaSet; 7] = std::array::from_fn(|_| JavaSet::new());
+    ctx.trunks.for_each(|p| {
         to_check[0].insert(p);
-    }
+    });
     let mut smallest = 0usize;
     let leaves_distance_tag = ctx.env.tags.prevents_nearby_leaf_decay;
     loop {
@@ -579,19 +595,23 @@ fn update_leaves(ctx: &mut Ctx<'_, '_>, bounds: Bounds, roots_and_decorations: &
             if bounds.inside(pos) {
                 if smallest != 0 {
                     let cur = ctx.id(pos);
-                    let next = ctx.env.states.with(cur, "distance", &smallest.to_string());
+                    let next = ctx.env.states.with_distance(cur, smallest);
                     ctx.set(pos, next);
                 }
-                shape[idx(pos)] = true;
+                let bit = idx(pos);
+                shape[bit >> 6] |= 1u64 << (bit & 63);
                 for dir in Dir::ALL {
                     let n = relative(pos, dir, 1);
-                    if bounds.inside(n) && !shape[idx(n)] {
-                        let cur = ctx.id(n);
-                        if let Some(d) = leaf_distance_at(ctx, cur, leaves_distance_tag) {
-                            let new_distance = d.min(smallest as i32 + 1);
-                            if new_distance < 7 {
-                                to_check[new_distance as usize].insert(n);
-                                smallest = smallest.min(new_distance as usize);
+                    if bounds.inside(n) {
+                        let nbit = idx(n);
+                        if (shape[nbit >> 6] & (1u64 << (nbit & 63))) == 0 {
+                            let cur = ctx.id(n);
+                            if let Some(d) = leaf_distance_at(ctx, cur, leaves_distance_tag) {
+                                let new_distance = d.min(smallest as i32 + 1);
+                                if new_distance < 7 {
+                                    to_check[new_distance as usize].insert(n);
+                                    smallest = smallest.min(new_distance as usize);
+                                }
                             }
                         }
                     }
@@ -604,11 +624,12 @@ fn update_leaves(ctx: &mut Ctx<'_, '_>, bounds: Bounds, roots_and_decorations: &
 
 /// `LeavesBlock.getOptionalDistanceAt`: 0 for `prevents_nearby_leaf_decay` blocks (logs), else the
 /// `distance` property when the state has one.
+#[inline]
 fn leaf_distance_at(ctx: &Ctx<'_, '_>, id: u16, prevents_tag: u16) -> Option<i32> {
     if ctx.region.tags.has(id, prevents_tag) {
         return Some(0);
     }
-    ctx.env.states.get(id, "distance").map(|d| d.parse::<i32>().expect("distance"))
+    ctx.env.states.leaf_distance(id)
 }
 
 fn parse_feature_size(v: &Value) -> Result<FeatureSize, String> {
