@@ -203,11 +203,16 @@ fn legacy_file_of(world_dir: &str, uuid: Uuid) -> PathBuf {
     Path::new(world_dir).join("playerdata").join(format!("{uuid}.json"))
 }
 
+/// In-flight async save snapshot for `uuid`, if any (zero disk I/O).
+pub fn read_pending(uuid: Uuid) -> Option<PlayerData> {
+    pending().get(&uuid).map(|p| (*p.data).clone())
+}
+
 /// Saved state for `uuid`, if any: `.dat`, else `.dat_old`, else the legacy
 /// JSON. An unreadable `.dat` is copied aside (`backup`, `_corrupted_`).
 pub fn read(world_dir: &str, uuid: Uuid) -> Option<PlayerData> {
-    if let Some(p) = pending().get(&uuid) {
-        return Some((*p.data).clone());
+    if let Some(d) = read_pending(uuid) {
+        return Some(d);
     }
     let path = file_of(world_dir, uuid);
     for (i, f) in [path.clone(), path.with_extension("dat_old")].iter().enumerate() {

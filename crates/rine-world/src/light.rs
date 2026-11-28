@@ -9,60 +9,122 @@ use crate::chunk::{Chunk, Section, SECTIONS};
 
 const SECTION_CELLS: usize = 4096;
 const VOL: usize = SECTIONS * SECTION_CELLS;
-const TOP_ROW: usize = SECTIONS * 16 - 1;
+
+struct LightScratch {
+    emit: Box<[u8; VOL]>,
+    absorb: Box<[u8; VOL]>,
+    sky: Box<[u8; VOL]>,
+    block: Box<[u8; VOL]>,
+    queue: Vec<u32>,
+}
+
+impl Default for LightScratch {
+    fn default() -> Self {
+        Self {
+            emit: Box::new([0u8; VOL]),
+            absorb: Box::new([0u8; VOL]),
+            sky: Box::new([0u8; VOL]),
+            block: Box::new([0u8; VOL]),
+            queue: Vec::with_capacity(4096),
+        }
+    }
+}
 
 /// Compute sky light and block light for all sections of a chunk, using only data inside this chunk (treat neighbors as dark for block light, and as open sky above for sky light). Fills section.sky and section.block_light (Some(Box<[u8;2048]>) or None when all zero).
 pub fn light_chunk(chunk: &mut Chunk) {
-    let blocks = &rine_data::get().blocks;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<LightScratch> = std::cell::RefCell::new(LightScratch::default());
+    }
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut sc) => light_chunk_with(chunk, &mut sc),
+        Err(_) => light_chunk_with(chunk, &mut LightScratch::default()),
+    });
+}
 
-    // Per-cell light properties.
-    let mut emit = vec![0u8; VOL];
-    let mut absorb = vec![0u8; VOL];
+fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
+    let blocks = &rine_data::get().blocks;
     let mut top: usize = 0; // number of sections up to and including the highest non-air one
     for (sy, s) in chunk.sections.iter().enumerate() {
         if s.non_air > 0 {
             top = sy + 1;
         }
-        fill_props(s, blocks, &mut emit[sy * SECTION_CELLS..(sy + 1) * SECTION_CELLS], &mut absorb[sy * SECTION_CELLS..(sy + 1) * SECTION_CELLS]);
+    }
+    if top == 0 {
+        for s in &mut chunk.sections {
+            s.sky = Some(Box::new([0xFF; 2048]));
+            s.block_light = None;
+        }
+        return;
     }
 
-    // Sky light: columns start at 15 at the top of the non-air region and are
-    // darkened by light_block going down. Sections above `top` are all air.
-    let mut sky = vec![0u8; VOL];
-    sky[top * SECTION_CELLS..].fill(15);
+    let sky_vol = top * SECTION_CELLS;
+    // Block light can spill at most 14 blocks upward from `top - 1` into `top`.
+    let block_sections = (top + 1).min(SECTIONS);
+    let block_vol = block_sections * SECTION_CELLS;
+
+    for sy in 0..top {
+        let base = sy * SECTION_CELLS;
+        fill_props(&chunk.sections[sy], blocks, &mut sc.emit[base..base + SECTION_CELLS], &mut sc.absorb[base..base + SECTION_CELLS]);
+    }
+    if block_vol > sky_vol {
+        sc.emit[sky_vol..block_vol].fill(0);
+        sc.absorb[sky_vol..block_vol].fill(0);
+    }
+
+    // Sky light: columns start at 15 at the top of `top - 1` and darken going down.
+    // Sections `>= top` are all-air with unobstructed sky (15 everywhere).
     for z in 0..16 {
         for x in 0..16 {
             let mut l = 15u8;
             for sy in (0..top).rev() {
                 for y in (0..16).rev() {
                     let g = sy * SECTION_CELLS + (y << 8) + (z << 4) + x;
-                    let a = absorb[g];
+                    let a = sc.absorb[g];
                     if a > 0 {
                         l = l.saturating_sub(a);
                     }
-                    sky[g] = l;
+                    sc.sky[g] = l;
                 }
             }
         }
     }
-    let mut queue: Vec<u32> = (0..VOL).filter(|&g| sky[g] > 1).map(|g| g as u32).collect();
-    spread(&mut sky, &absorb, &mut queue);
-
-    // Block light: every emitter seeds the flood.
-    let mut block = vec![0u8; VOL];
-    let mut queue: Vec<u32> = Vec::new();
-    for g in 0..VOL {
-        if emit[g] > 0 {
-            block[g] = emit[g];
-            queue.push(g as u32);
+    // Frontier-only seeding: only push cells that can strictly improve at least one neighbor.
+    let sky_top_row = top * 16 - 1;
+    sc.queue.clear();
+    for g in 0..sky_vol {
+        let l = sc.sky[g];
+        if l <= 1 {
+            continue;
+        }
+        let (nbs, n) = neighbors_bounded(g, sky_top_row);
+        for &nb in &nbs[..n] {
+            let cost = sc.absorb[nb].max(1);
+            if l > cost && (l - cost) > sc.sky[nb] {
+                sc.queue.push(g as u32);
+                break;
+            }
         }
     }
-    spread(&mut block, &absorb, &mut queue);
+    spread_bounded(&mut sc.sky[..], &sc.absorb[..], &mut sc.queue, sky_top_row);
+
+    // Block light: every emitter seeds the flood.
+    sc.block[..block_vol].fill(0);
+    sc.queue.clear();
+    for g in 0..sky_vol {
+        let e = sc.emit[g];
+        if e > 0 {
+            sc.block[g] = e;
+            sc.queue.push(g as u32);
+        }
+    }
+    if !sc.queue.is_empty() {
+        spread_bounded(&mut sc.block[..], &sc.absorb[..], &mut sc.queue, block_sections * 16 - 1);
+    }
 
     for (sy, s) in chunk.sections.iter_mut().enumerate() {
         let base = sy * SECTION_CELLS;
-        s.sky = pack_nibbles(&sky[base..base + SECTION_CELLS]);
-        s.block_light = pack_nibbles(&block[base..base + SECTION_CELLS]);
+        s.sky = if sy < top { pack_nibbles(&sc.sky[base..base + SECTION_CELLS]) } else { Some(Box::new([0xFF; 2048])) };
+        s.block_light = if sy < block_sections { pack_nibbles(&sc.block[base..base + SECTION_CELLS]) } else { None };
     }
 }
 
@@ -83,9 +145,9 @@ fn fill_props(s: &Section, blocks: &rine_data::blocks::Blocks, emit: &mut [u8], 
     }
 }
 
-/// Neighbours of flat cell `g` inside the chunk (6 directions).
+/// Neighbours of flat cell `g` inside `[0, top_row]` (6 directions).
 #[inline]
-fn neighbors(g: usize) -> ([usize; 6], usize) {
+fn neighbors_bounded(g: usize, top_row: usize) -> ([usize; 6], usize) {
     let mut out = [0usize; 6];
     let mut n = 0;
     let x = g & 15;
@@ -111,7 +173,7 @@ fn neighbors(g: usize) -> ([usize; 6], usize) {
         out[n] = g - 256;
         n += 1;
     }
-    if y < TOP_ROW {
+    if y < top_row {
         out[n] = g + 256;
         n += 1;
     }
@@ -119,7 +181,7 @@ fn neighbors(g: usize) -> ([usize; 6], usize) {
 }
 
 /// BFS flood: a neighbour receives `light - max(1, absorb[neighbour])` when that is brighter.
-fn spread(light: &mut [u8], absorb: &[u8], queue: &mut Vec<u32>) {
+fn spread_bounded(light: &mut [u8], absorb: &[u8], queue: &mut Vec<u32>, top_row: usize) {
     let mut head = 0;
     while head < queue.len() {
         let g = queue[head] as usize;
@@ -128,7 +190,7 @@ fn spread(light: &mut [u8], absorb: &[u8], queue: &mut Vec<u32>) {
         if l <= 1 {
             continue;
         }
-        let (nbs, n) = neighbors(g);
+        let (nbs, n) = neighbors_bounded(g, top_row);
         for &nb in &nbs[..n] {
             let cost = absorb[nb].max(1);
             if l > cost {
@@ -145,7 +207,7 @@ fn spread(light: &mut [u8], absorb: &[u8], queue: &mut Vec<u32>) {
 
 /// Pack 4096 values (0..15) into the vanilla nibble layout. None when all zero.
 fn pack_nibbles(vals: &[u8]) -> Option<Box<[u8; 2048]>> {
-    if vals.iter().all(|&v| v == 0) {
+    if vals.chunks_exact(8).all(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) == 0) {
         return None;
     }
     let mut out = Box::new([0u8; 2048]);
@@ -197,5 +259,82 @@ mod tests {
         assert_eq!(nibble(bl, at(8, 8)), 15);
         assert_eq!(nibble(bl, at(9, 8)), 14);
         assert_eq!(nibble(bl, at(10, 8)), 13);
+    }
+
+    /// Naive reference implementation matching the original full-queue algorithm.
+    fn light_chunk_ref(chunk: &mut Chunk) {
+        let blocks = &rine_data::get().blocks;
+        let mut emit = vec![0u8; VOL];
+        let mut absorb = vec![0u8; VOL];
+        let mut top = 0usize;
+        for (sy, s) in chunk.sections.iter().enumerate() {
+            if s.non_air > 0 {
+                top = sy + 1;
+            }
+            fill_props(s, blocks, &mut emit[sy * SECTION_CELLS..(sy + 1) * SECTION_CELLS], &mut absorb[sy * SECTION_CELLS..(sy + 1) * SECTION_CELLS]);
+        }
+        let mut sky = vec![0u8; VOL];
+        sky[top * SECTION_CELLS..].fill(15);
+        for z in 0..16 {
+            for x in 0..16 {
+                let mut l = 15u8;
+                for sy in (0..top).rev() {
+                    for y in (0..16).rev() {
+                        let g = sy * SECTION_CELLS + (y << 8) + (z << 4) + x;
+                        let a = absorb[g];
+                        if a > 0 {
+                            l = l.saturating_sub(a);
+                        }
+                        sky[g] = l;
+                    }
+                }
+            }
+        }
+        let top_row = SECTIONS * 16 - 1;
+        let mut queue: Vec<u32> = (0..VOL).filter(|&g| sky[g] > 1).map(|g| g as u32).collect();
+        spread_bounded(&mut sky, &absorb, &mut queue, top_row);
+
+        let mut block = vec![0u8; VOL];
+        for g in 0..VOL {
+            if emit[g] > 0 {
+                block[g] = emit[g];
+                queue.push(g as u32);
+            }
+        }
+        spread_bounded(&mut block, &absorb, &mut queue, top_row);
+        for (sy, s) in chunk.sections.iter_mut().enumerate() {
+            let base = sy * SECTION_CELLS;
+            s.sky = pack_nibbles(&sky[base..base + SECTION_CELLS]);
+            s.block_light = pack_nibbles(&block[base..base + SECTION_CELLS]);
+        }
+    }
+
+    #[test]
+    fn optimized_light_matches_reference_across_generated_and_edge_chunks() {
+        rine_data::init();
+        let glow = rine_data::get().blocks.default_state("glowstone");
+        // Edge case: glowstone at top row of section 4 (spills upward into all-air section 5)
+        let mut edge = Chunk::new(ChunkPos::new(0, 0));
+        edge.set(8, MIN_Y + 4 * 16 + 15, 8, glow);
+        let mut edge_ref = edge.clone();
+        light_chunk(&mut edge);
+        light_chunk_ref(&mut edge_ref);
+        for sy in 0..SECTIONS {
+            assert_eq!(edge.sections[sy].sky, edge_ref.sections[sy].sky, "edge sky {sy}");
+            assert_eq!(edge.sections[sy].block_light, edge_ref.sections[sy].block_light, "edge block {sy}");
+        }
+
+        let g = crate::gen::Generator::with_options(2024, true);
+        for &(cx, cz) in &[(0, 0), (1, 0), (0, 1), (-3, 5), (7, -4)] {
+            let mut c = g.generate(ChunkPos::new(cx, cz));
+            c.set(4, 70, 4, glow);
+            let mut c_ref = c.clone();
+            light_chunk(&mut c);
+            light_chunk_ref(&mut c_ref);
+            for sy in 0..SECTIONS {
+                assert_eq!(c.sections[sy].sky, c_ref.sections[sy].sky, "gen ({cx},{cz}) sky {sy}");
+                assert_eq!(c.sections[sy].block_light, c_ref.sections[sy].block_light, "gen ({cx},{cz}) block {sy}");
+            }
+        }
     }
 }

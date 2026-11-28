@@ -63,6 +63,7 @@ fn fake_client(name: &str, inbound: crossbeam_channel::Receiver<bytes::BytesMut>
         outbound: tx,
         alive: alive.clone(),
         backlog,
+        saved: None,
     };
     (np, Viewer { frames, bytes, alive })
 }
@@ -331,5 +332,79 @@ fn bench_tnt() {
         println!("viewer {i}: frames {} bytes {} max_frames_in_tick {}", v.frames.load(AO::Relaxed), v.bytes.load(AO::Relaxed), max_frames_tick[i]);
     }
     println!("final: entities {} pending_blasts {} chunks {}", game.entities.list.len(), game.pending_blasts.len(), game.world.chunks.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_picks_up_late_chunks_without_global_dirty() {
+    let dir = temp_world("late-stream");
+    let mut game = setup(&dir);
+    let sc = rine_world::ChunkPos::of_block(game.spawn[0] as i32, game.spawn[2] as i32);
+    let target = rine_world::ChunkPos::new(sc.x + 9, sc.z);
+    assert!(!game.world.chunks.contains_key(&target));
+
+    let _v = queue_join(&game, "late0");
+    let deadline = Instant::now() + std::time::Duration::from_secs(15);
+    while Instant::now() < deadline {
+        ack_all(&mut game);
+        game.do_tick();
+        if game.players[0].as_ref().is_some_and(|p| p.loaded.contains(&target) && p.queue.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let p = game.players[0].as_ref().expect("player 0 present");
+    assert!(p.loaded.contains(&target), "late chunk {target:?} was not streamed to player");
+    assert!(p.queue.is_empty(), "player queue should drain completely");
+
+    // Loading a far unrelated chunk must not dirty existing settled players.
+    let far = rine_world::ChunkPos::new(sc.x + 120, sc.z + 120);
+    game.world.request(far);
+    let deadline2 = Instant::now() + std::time::Duration::from_secs(10);
+    while Instant::now() < deadline2 && !game.world.chunks.contains_key(&far) {
+        game.do_tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(game.world.chunks.contains_key(&far));
+    let p = game.players[0].as_ref().expect("player 0 present");
+    assert!(!p.stream_dirty);
+    assert!(p.queue.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn bench_100_players_stream() {
+    let dir = temp_world("100p");
+    let mut game = setup(&dir);
+    let n = 100usize;
+    let _viewers: Vec<Viewer> = (0..n).map(|i| queue_join(&game, &format!("p{i:03}"))).collect();
+
+    let mut tick_ms = Vec::new();
+    let wall = Instant::now();
+    for _ in 0..400 {
+        ack_all(&mut game);
+        let t = Instant::now();
+        game.do_tick();
+        tick_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        game.pump();
+        let settled = game.players.iter().flatten().all(|p| p.queue.is_empty() && !p.loaded.is_empty());
+        if settled && game.players.iter().flatten().count() == n {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut sorted = tick_ms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "100P_STREAM ticks={} wall={:.2}s p50={:.2}ms p90={:.2}ms p99={:.2}ms max={:.2}ms loaded0={}",
+        tick_ms.len(),
+        wall.elapsed().as_secs_f64(),
+        percentile(&sorted, 0.5),
+        percentile(&sorted, 0.9),
+        percentile(&sorted, 0.99),
+        sorted.last().copied().unwrap_or(0.0),
+        game.players[0].as_ref().map_or(0, |p| p.loaded.len()),
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

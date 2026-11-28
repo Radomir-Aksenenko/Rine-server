@@ -47,6 +47,8 @@ pub struct NewPlayer {
     pub alive: Arc<std::sync::atomic::AtomicBool>,
     /// Bytes queued in `outbound` and not yet written; the writer decrements it.
     pub backlog: Arc<AtomicUsize>,
+    /// Preloaded disk save fetched off-tick before handing the connection to the game loop.
+    pub saved: Option<crate::game::playerdata::PlayerData>,
 }
 
 pub struct Shared {
@@ -271,8 +273,10 @@ async fn handle(sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -> anyho
     shared.online.fetch_add(1, Ordering::Relaxed);
     let Conn { mut rd, wr, mut dec, buf, .. } = c;
     let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let world_dir = shared.config.world_dir.clone();
+    let saved = tokio::task::spawn_blocking(move || crate::game::playerdata::read(&world_dir, uuid)).await.ok().flatten();
     let backlog = Arc::new(AtomicUsize::new(0));
-    let np = NewPlayer { name: name.clone(), uuid, properties: Vec::new(), info, addr, inbound: in_rx, outbound: out_tx, alive: alive.clone(), backlog: backlog.clone() };
+    let np = NewPlayer { name: name.clone(), uuid, properties: Vec::new(), info, addr, inbound: in_rx, outbound: out_tx, alive: alive.clone(), backlog: backlog.clone(), saved };
     if shared.new_players.send(np).is_err() {
         anyhow::bail!("game loop gone");
     }

@@ -294,10 +294,95 @@ impl Chunk {
     }
 
     fn recalc_column(&mut self, lx: usize, lz: usize) {
+        self.recalc_column_from(lx, lz, MAX_Y);
+    }
+
+    pub fn recalc_heightmaps(&mut self) {
+        for lz in 0..16 {
+            for lx in 0..16 {
+                self.recalc_column(lx, lz);
+            }
+        }
+    }
+
+    /// Highest non-air block Y at local column, or MIN_Y-1.
+    pub fn surface_y(&self, lx: i32, lz: i32) -> i32 {
+        self.world_surface[(lx as usize & 15) + (lz as usize & 15) * 16] as i32 + MIN_Y - 1
+    }
+
+    /// Build a chunk directly from `rine-worldgen` flat `(blocks, biomes)` buffers
+    /// without an intermediate `Grid` or redundant recount/heightmap sweeps.
+    pub fn from_worldgen_blocks(pos: ChunkPos, raw_blocks: &[u16], pal: &[u16], raw_biomes: &[u16], bmap: &[u8], qh: usize) -> Self {
+        let b = &rine_data::get().blocks;
+        let fl = rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA;
+        let rt = rine_data::blocks::flag::RANDOM_TICK;
+        let mut sections = Vec::with_capacity(SECTIONS);
+        let mut top_non_air_sy: Option<usize> = None;
+        for sy in 0..SECTIONS {
+            let slice = &raw_blocks[sy * 4096..(sy + 1) * 4096];
+            let first = pal[slice[0] as usize];
+            let mut buf = [0u16; 4096];
+            let mut uniform = true;
+            let mut na = 0u16;
+            let mut fc = 0u16;
+            let mut tc = 0u16;
+            for (dst, &raw) in buf.iter_mut().zip(slice.iter()) {
+                let st = pal[raw as usize];
+                *dst = st;
+                uniform &= st == first;
+                let info = b.state(st);
+                if info.flags & rine_data::blocks::flag::AIR == 0 {
+                    na += 1;
+                }
+                if info.flags & fl != 0 {
+                    fc += 1;
+                }
+                if info.flags & rt != 0 {
+                    tc += 1;
+                }
+            }
+            if na > 0 {
+                top_non_air_sy = Some(sy);
+            }
+            let mut biomes = [0u8; 64];
+            for qy in 0..4usize {
+                for qz in 0..4usize {
+                    for qx in 0..4usize {
+                        let gy = (sy * 4 + qy).min(qh - 1);
+                        let bi = raw_biomes[(gy * 4 + qz) * 4 + qx];
+                        biomes[(qy << 4) | (qz << 2) | qx] = bmap[bi as usize];
+                    }
+                }
+            }
+            let (blocks, single) = if uniform { (None, first) } else { (Some(Box::new(buf)), 0) };
+            sections.push(Section { blocks, single, non_air: na, fluids: fc, ticking: tc, biomes, sky: None, block_light: None });
+        }
+        let mut chunk = Self {
+            pos,
+            sections,
+            motion_blocking: [0; 256],
+            world_surface: [0; 256],
+            motion_blocking_no_leaves: [0; 256],
+            version: 1,
+            dirty: true,
+            block_entities: Vec::new(),
+        };
+        if let Some(top_sy) = top_non_air_sy {
+            let top_y = MIN_Y + (top_sy as i32) * 16 + 15;
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    chunk.recalc_column_from(lx, lz, top_y);
+                }
+            }
+        }
+        chunk
+    }
+
+    fn recalc_column_from(&mut self, lx: usize, lz: usize, start_y: i32) {
         let col = lx + lz * 16;
         let b = &rine_data::get().blocks;
         let (mut ws, mut mb, mut mbnl) = (0u16, 0u16, 0u16);
-        let mut y = MAX_Y;
+        let mut y = start_y;
         while y >= MIN_Y && (ws == 0 || mb == 0 || mbnl == 0) {
             let sy = ((y - MIN_Y) >> 4) as usize;
             let s = &self.sections[sy];
@@ -322,22 +407,11 @@ impl Chunk {
         self.motion_blocking[col] = mb;
         self.motion_blocking_no_leaves[col] = mbnl;
     }
-
-    pub fn recalc_heightmaps(&mut self) {
-        for lz in 0..16 {
-            for lx in 0..16 {
-                self.recalc_column(lx, lz);
-            }
-        }
-    }
-
-    /// Highest non-air block Y at local column, or MIN_Y-1.
-    pub fn surface_y(&self, lx: i32, lz: i32) -> i32 {
-        self.world_surface[(lx as usize & 15) + (lz as usize & 15) * 16] as i32 + MIN_Y - 1
-    }
 }
 
 pub fn is_leaves(state: u16) -> bool {
+    static TABLE: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
     let b = &rine_data::get().blocks;
-    b.block_of(state).name.ends_with("_leaves")
+    let t = TABLE.get_or_init(|| b.blocks.iter().map(|blk| blk.name.ends_with("_leaves")).collect());
+    t.get(b.state(state).block as usize).copied().unwrap_or(false)
 }

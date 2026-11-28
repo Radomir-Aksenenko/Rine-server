@@ -61,6 +61,9 @@ pub struct Generator {
     /// Bit-exact vanilla terrain, biomes and surface (rine-worldgen).
     vanilla: Arc<rine_worldgen::Overworld>,
     vegetation: Option<rine_worldgen::pipeline::Pipeline>,
+    /// Precomputed palette & biome tables when `vegetation` is active.
+    vanilla_pal: Vec<u16>,
+    vanilla_bmap: Vec<u8>,
     /// rine-worldgen palette string -> state id (same palette for every chunk).
     palette: parking_lot::RwLock<Vec<u16>>,
     /// rine-worldgen biome palette index -> synced biome registry id.
@@ -187,9 +190,31 @@ impl Generator {
             }
         }
 
+        let mut vanilla_pal = Vec::new();
+        let mut vanilla_bmap = Vec::new();
+        if let Some(p) = &vegetation {
+            vanilla_pal = p
+                .palette()
+                .iter()
+                .map(|name| {
+                    b.parse_state(name).unwrap_or_else(|| {
+                        let base = name.split('[').next().unwrap_or(name);
+                        b.default_state(base)
+                    })
+                })
+                .collect();
+            vanilla_bmap = vanilla
+                .biome_names()
+                .iter()
+                .map(|name| reg.id(name).unwrap_or(0) as u8)
+                .collect();
+        }
+
         Self {
             vanilla,
             vegetation,
+            vanilla_pal,
+            vanilla_bmap,
             palette: parking_lot::RwLock::new(Vec::new()),
             biome_map: parking_lot::RwLock::new(Vec::new()),
             seed: seed as u64,
@@ -280,52 +305,62 @@ impl Generator {
     }
 
     fn generate_fresh(&self, pos: ChunkPos) -> (Chunk, Vec<(rine_protocol::BlockPos, u16)>) {
-        let generated;
-        let raw;
-        let (cb, ticks, entities) = match self.vegetation.as_ref() {
-            Some(pipeline) => {
-                generated = pipeline.full_chunk(pos.x, pos.z);
-                (&generated.blocks, generated.block_ticks.as_slice(), generated.block_entities.as_slice())
-            }
-            None => {
-                raw = self.vanilla.generate(pos.x, pos.z);
-                (&raw, &[][..], &[][..])
-            }
-        };
-        let (pal, bmap) = self.map_palettes(cb);
-        debug_assert_eq!(cb.min_y, MIN_Y);
-        let mut grid = Grid::new(self.ids.air);
-        // rine-worldgen: [((y - min_y) * 16 + z) * 16 + x]; Grid uses the same order
-        for (i, &v) in cb.blocks.iter().enumerate().take(grid.data.len()) {
-            grid.data[i] = pal[v as usize];
-        }
         let b = &rine_data::get().blocks;
-        let qh = (cb.height / 4) as usize;
-        // Vanilla decoration already placed ores, trees and plants; the legacy approximations only run
-        // with `vanilla_vegetation = false`.
-        if self.vegetation.is_none() {
-            // columns: surface = highest motion-blocking non-fluid block, biome there
-            let mut cols = [Column { surface: MIN_Y, biome: Biome::Plains }; 256];
-            for lz in 0..16i32 {
-                for lx in 0..16i32 {
-                    let mut y = MIN_Y + cb.height - 1;
-                    while y > MIN_Y {
-                        let st = grid.get(lx, y, lz);
-                        if !b.is_air(st) && !b.has(st, rine_data::blocks::flag::NO_COLLISION) {
-                            break;
-                        }
-                        y -= 1;
-                    }
-                    let qy = (((y + 1 - MIN_Y) >> 2) as usize).min(qh - 1);
-                    let bi = cb.biomes[(qy * 4 + (lz as usize >> 2)) * 4 + (lx as usize >> 2)];
-                    let name = cb.biome_palette[bi as usize].as_str();
-                    cols[(lz * 16 + lx) as usize] = Column { surface: y, biome: biome::from_vanilla(name) };
+        if let Some(pipeline) = self.vegetation.as_ref() {
+            let generated = pipeline.full_chunk(pos.x, pos.z);
+            let cb = &generated.blocks;
+            debug_assert_eq!(cb.min_y, MIN_Y);
+            let qh = (cb.height / 4) as usize;
+            let pal = &self.vanilla_pal;
+            let mut chunk = Chunk::from_worldgen_blocks(pos, &cb.blocks, pal, &cb.biomes, &self.vanilla_bmap, qh);
+            for be in &generated.block_entities {
+                if let Some(type_id) = block_entity_type(&be.type_id) {
+                    chunk.block_entities.push(crate::chunk::BlockEntity {
+                        x: (be.pos.0 & 15) as u8,
+                        y: be.pos.1 as i16,
+                        z: (be.pos.2 & 15) as u8,
+                        type_id,
+                        nbt: block_entity_nbt(&be.data),
+                    });
                 }
             }
-            ores::place(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
-            trees::place_local(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
-            decor::place_local(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
+            let ticks = generated
+                .block_ticks
+                .iter()
+                .map(|&((x, y, z), state)| (rine_protocol::BlockPos { x, y, z }, b.state(pal[state as usize]).block))
+                .collect();
+            return (chunk, ticks);
         }
+
+        let raw = self.vanilla.generate(pos.x, pos.z);
+        let (pal, bmap) = self.map_palettes(&raw);
+        debug_assert_eq!(raw.min_y, MIN_Y);
+        let mut grid = Grid::new(self.ids.air);
+        for (i, &v) in raw.blocks.iter().enumerate().take(grid.data.len()) {
+            grid.data[i] = pal[v as usize];
+        }
+        let qh = (raw.height / 4) as usize;
+        // columns: surface = highest motion-blocking non-fluid block, biome there
+        let mut cols = [Column { surface: MIN_Y, biome: Biome::Plains }; 256];
+        for lz in 0..16i32 {
+            for lx in 0..16i32 {
+                let mut y = MIN_Y + raw.height - 1;
+                while y > MIN_Y {
+                    let st = grid.get(lx, y, lz);
+                    if !b.is_air(st) && !b.has(st, rine_data::blocks::flag::NO_COLLISION) {
+                        break;
+                    }
+                    y -= 1;
+                }
+                let qy = (((y + 1 - MIN_Y) >> 2) as usize).min(qh - 1);
+                let bi = raw.biomes[(qy * 4 + (lz as usize >> 2)) * 4 + (lx as usize >> 2)];
+                let name = raw.biome_palette[bi as usize].as_str();
+                cols[(lz * 16 + lx) as usize] = Column { surface: y, biome: biome::from_vanilla(name) };
+            }
+        }
+        ores::place(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
+        trees::place_local(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
+        decor::place_local(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
 
         let mut chunk = Chunk::new(pos);
         for sy in 0..SECTIONS {
@@ -343,28 +378,14 @@ impl Generator {
                 for qz in 0..4usize {
                     for qx in 0..4usize {
                         let gy = (sy * 4 + qy).min(qh - 1);
-                        let bi = cb.biomes[(gy * 4 + qz) * 4 + qx];
+                        let bi = raw.biomes[(gy * 4 + qz) * 4 + qx];
                         sec.biomes[(qy << 4) | (qz << 2) | qx] = bmap[bi as usize];
                     }
                 }
             }
         }
         chunk.finish_bulk();
-        for be in entities {
-            if let Some(type_id) = block_entity_type(&be.type_id) {
-                chunk.block_entities.push(crate::chunk::BlockEntity {
-                    x: (be.pos.0 & 15) as u8,
-                    y: be.pos.1 as i16,
-                    z: (be.pos.2 & 15) as u8,
-                    type_id,
-                    nbt: block_entity_nbt(&be.data),
-                });
-            }
-        }
-        let ticks = ticks.iter().map(|&((x, y, z), state)| {
-            (rine_protocol::BlockPos { x, y, z }, b.state(pal[state as usize]).block)
-        }).collect();
-        (chunk, ticks)
+        (chunk, Vec::new())
     }
 
     /// Column data for one world position (spawn search, neighbour checks).
@@ -625,5 +646,111 @@ mod tests {
         }
         let ms = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
         println!("gen (vanilla_vegetation={vanilla}): {ms:.3} ms/chunk over {n} chunks (underground air cells in y -50..40: {underground_air})");
+    }
+
+    #[test]
+    fn from_worldgen_blocks_matches_grid_and_finish_bulk() {
+        rine_data::init();
+        let g = Generator::with_options(12345, true);
+        let pipeline = g.vegetation.as_ref().unwrap();
+        let pos = ChunkPos::new(2, -3);
+        let generated = pipeline.full_chunk(pos.x, pos.z);
+        let cb = &generated.blocks;
+        let qh = (cb.height / 4) as usize;
+        let fast = Chunk::from_worldgen_blocks(pos, &cb.blocks, &g.vanilla_pal, &cb.biomes, &g.vanilla_bmap, qh);
+
+        let mut legacy = Chunk::new(pos);
+        for sy in 0..SECTIONS {
+            let slice = &cb.blocks[sy * 4096..(sy + 1) * 4096];
+            for (i, &raw) in slice.iter().enumerate() {
+                let st = g.vanilla_pal[raw as usize];
+                if st != 0 {
+                    if legacy.sections[sy].blocks.is_none() {
+                        legacy.sections[sy].blocks = Some(Box::new([legacy.sections[sy].single; 4096]));
+                    }
+                    legacy.sections[sy].blocks.as_mut().unwrap()[i] = st;
+                }
+            }
+            for qy in 0..4usize {
+                for qz in 0..4usize {
+                    for qx in 0..4usize {
+                        let gy = (sy * 4 + qy).min(qh - 1);
+                        let bi = cb.biomes[(gy * 4 + qz) * 4 + qx];
+                        legacy.sections[sy].biomes[(qy << 4) | (qz << 2) | qx] = g.vanilla_bmap[bi as usize];
+                    }
+                }
+            }
+        }
+        legacy.finish_bulk();
+
+        for (sy, (a, b)) in fast.sections.iter().zip(&legacy.sections).enumerate() {
+            assert!((0..4096).all(|i| a.get(i) == b.get(i)), "blocks {sy}");
+            assert_eq!((a.non_air, a.fluids, a.ticking), (b.non_air, b.fluids, b.ticking), "counts {sy}");
+            assert_eq!(a.biomes, b.biomes, "biomes {sy}");
+        }
+        assert_eq!(fast.world_surface, legacy.world_surface);
+        assert_eq!(fast.motion_blocking, legacy.motion_blocking);
+        assert_eq!(fast.motion_blocking_no_leaves, legacy.motion_blocking_no_leaves);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_chunk_pipeline() {
+        rine_data::init();
+        let g = Generator::with_options(2024, true);
+        let chunks: Vec<Chunk> = (0..32)
+            .map(|i| g.generate(ChunkPos::new(i % 8, i / 8)))
+            .collect();
+        let mut lit_chunks = chunks.clone();
+        // warm-up
+        crate::light::light_chunk(&mut lit_chunks[0]);
+        let mut pkt = bytes::BytesMut::with_capacity(64 * 1024);
+        crate::encode::encode_chunk_packet(&lit_chunks[0], &mut pkt);
+
+        let t_light = Instant::now();
+        for c in &mut lit_chunks {
+            crate::light::light_chunk(c);
+        }
+        let light_us = t_light.elapsed().as_secs_f64() * 1e6 / lit_chunks.len() as f64;
+
+        let t_enc = Instant::now();
+        let mut total_bytes = 0usize;
+        for c in &lit_chunks {
+            pkt.clear();
+            crate::encode::encode_chunk_packet(c, &mut pkt);
+            total_bytes += pkt.len();
+        }
+        let enc_us = t_enc.elapsed().as_secs_f64() * 1e6 / lit_chunks.len() as f64;
+
+        let dir = std::env::temp_dir().join(format!("rine-world-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::storage::RegionStore::open(dir.to_str().unwrap());
+
+        let t_save = Instant::now();
+        for c in &lit_chunks {
+            store.save(c);
+        }
+        let save_us = t_save.elapsed().as_secs_f64() * 1e6 / lit_chunks.len() as f64;
+
+        let t_load = Instant::now();
+        let mut loaded = 0usize;
+        for c in &lit_chunks {
+            if store.load(c.pos).is_some() {
+                loaded += 1;
+            }
+        }
+        let load_us = t_load.elapsed().as_secs_f64() * 1e6 / lit_chunks.len() as f64;
+        assert_eq!(loaded, lit_chunks.len());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        println!(
+            "CHUNK_BENCH n={} light={:.1}us encode_pkt={:.1}us ({}B/chunk) storage_save={:.1}us storage_load={:.1}us",
+            lit_chunks.len(),
+            light_us,
+            enc_us,
+            total_bytes / lit_chunks.len(),
+            save_us,
+            load_us
+        );
     }
 }

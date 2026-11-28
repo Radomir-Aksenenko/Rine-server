@@ -25,13 +25,28 @@ pub fn encode_chunk_packet(chunk: &Chunk, out: &mut BytesMut) {
     write_heightmap(out, 4, &chunk.motion_blocking);
     write_heightmap(out, 5, &chunk.motion_blocking_no_leaves);
 
-    // section buffer, length-prefixed
-    let mut buf: Vec<u8> = Vec::with_capacity(SECTIONS * 2600);
-    for s in &chunk.sections {
-        write_section(s, &mut buf);
+    // section buffer, length-prefixed (reusing a thread-local scratch buffer)
+    thread_local! {
+        static SEC_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(SECTIONS * 2600));
     }
-    out.w_varint(buf.len() as i32);
-    out.w_slice(&buf);
+    SEC_BUF.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            buf.clear();
+            for s in &chunk.sections {
+                write_section(s, &mut buf);
+            }
+            out.w_varint(buf.len() as i32);
+            out.w_slice(&buf);
+        }
+        Err(_) => {
+            let mut buf: Vec<u8> = Vec::with_capacity(SECTIONS * 2600);
+            for s in &chunk.sections {
+                write_section(s, &mut buf);
+            }
+            out.w_varint(buf.len() as i32);
+            out.w_slice(&buf);
+        }
+    });
 
     // block entities
     out.w_varint(chunk.block_entities.len() as i32);
@@ -89,28 +104,42 @@ fn write_blocks(s: &Section, out: &mut Vec<u8>) {
         Some(a) => a,
     };
 
-    // Build the palette. Stop as soon as it exceeds 256 entries (global palette).
-    let mut palette: Vec<u16> = Vec::with_capacity(16);
+    // Build the palette in O(1) per block via a stack open-addressing hash table.
+    let mut table = [(u32::MAX, 0u8); 512];
+    let mut palette = [0u16; 256];
+    let mut pal_len = 0usize;
     let mut indices = [0u8; 4096];
     let mut overflow = false;
     let mut prev_state = u16::MAX;
     let mut prev_idx = 0u8;
     for (i, &st) in arr.iter().enumerate() {
-        if st == prev_state {
+        if st == prev_state && i > 0 {
             indices[i] = prev_idx;
             continue;
         }
-        let k = match palette.iter().position(|&p| p == st) {
-            Some(k) => k as u8,
-            None => {
-                if palette.len() == 256 {
-                    overflow = true;
-                    break;
-                }
-                palette.push(st);
-                (palette.len() - 1) as u8
+        let key = st as u32;
+        let mut h = ((key as usize).wrapping_mul(0x9E37)) & 511;
+        let k = loop {
+            let (tk, tv) = table[h];
+            if tk == key {
+                break tv;
             }
+            if tk == u32::MAX {
+                if pal_len == 256 {
+                    overflow = true;
+                    break 0;
+                }
+                let idx = pal_len as u8;
+                palette[pal_len] = st;
+                pal_len += 1;
+                table[h] = (key, idx);
+                break idx;
+            }
+            h = (h + 1) & 511;
         };
+        if overflow {
+            break;
+        }
         indices[i] = k;
         prev_state = st;
         prev_idx = k;
@@ -119,17 +148,17 @@ fn write_blocks(s: &Section, out: &mut Vec<u8>) {
     if overflow {
         // Global palette: no palette, 4 raw state ids per long (16 bits each).
         out.w_u8(BLOCK_GLOBAL_BITS);
-        for j in 0..1024 {
-            let mut v: u64 = 0;
-            for k in 0..4 {
-                v |= (arr[j * 4 + k] as u64) << (k * 16);
-            }
+        for chunk in arr.chunks_exact(4) {
+            let v = (chunk[0] as u64)
+                | ((chunk[1] as u64) << 16)
+                | ((chunk[2] as u64) << 32)
+                | ((chunk[3] as u64) << 48);
             out.w_i64(v as i64);
         }
         return;
     }
 
-    match palette.len() {
+    match pal_len {
         1 => {
             out.w_u8(0);
             out.w_varint(palette[0] as i32);
@@ -137,18 +166,19 @@ fn write_blocks(s: &Section, out: &mut Vec<u8>) {
         n => {
             let bits: u32 = if n <= 16 { 4 } else { ceil_log2(n) };
             let per_long = (64 / bits) as usize;
-            let nlongs = 4096usize.div_ceil(per_long);
-            let mut longs = vec![0u64; nlongs];
-            for (i, &k) in indices.iter().enumerate() {
-                longs[i / per_long] |= (k as u64) << ((i % per_long) as u32 * bits);
-            }
             out.w_u8(bits as u8);
             out.w_varint(n as i32);
-            for &id in &palette {
+            for &id in &palette[..n] {
                 out.w_varint(id as i32);
             }
-            for l in longs {
-                out.w_i64(l as i64);
+            for chunk in indices.chunks(per_long) {
+                let mut v = 0u64;
+                let mut shift = 0u32;
+                for &k in chunk {
+                    v |= (k as u64) << shift;
+                    shift += bits;
+                }
+                out.w_i64(v as i64);
             }
         }
     }
@@ -198,18 +228,19 @@ fn write_biomes(biomes: &[u8; 64], out: &mut Vec<u8>) {
         n => {
             let bits = ceil_log2(n).max(1);
             let per_long = (64 / bits) as usize;
-            let nlongs = 64usize.div_ceil(per_long);
-            let mut longs = vec![0u64; nlongs];
-            for (i, &k) in indices.iter().enumerate() {
-                longs[i / per_long] |= (k as u64) << ((i % per_long) as u32 * bits);
-            }
             out.w_u8(bits as u8);
             out.w_varint(n as i32);
             for &id in &palette {
                 out.w_varint(id as i32);
             }
-            for l in longs {
-                out.w_i64(l as i64);
+            for chunk in indices.chunks(per_long) {
+                let mut v = 0u64;
+                let mut shift = 0u32;
+                for &k in chunk {
+                    v |= (k as u64) << shift;
+                    shift += bits;
+                }
+                out.w_i64(v as i64);
             }
         }
     }
@@ -371,6 +402,29 @@ mod tests {
         assert_eq!(sky_mask, vec![0xFE, 0xFF, 0xFF, 0x03]);
         let block_len = r.varint().unwrap() as usize;
         assert_eq!(block_len, 0);
+    }
+
+    #[test]
+    fn write_blocks_handles_5bit_8bit_and_global_palette() {
+        rine_data::init();
+        let mut sec_5 = Section::default();
+        for i in 0..20 {
+            sec_5.set(i, i as u16 + 1);
+        }
+        let mut out = Vec::new();
+        write_blocks(&sec_5, &mut out);
+        let mut r = Reader::new(&out);
+        assert_eq!(r.u8().unwrap(), 5);
+        assert_eq!(r.varint().unwrap(), 21);
+
+        let mut sec_global = Section::default();
+        for i in 0..300 {
+            sec_global.set(i, i as u16 + 1);
+        }
+        out.clear();
+        write_blocks(&sec_global, &mut out);
+        assert_eq!(out[0], BLOCK_GLOBAL_BITS);
+        assert_eq!(out.len(), 1 + 1024 * 8);
     }
 }
 

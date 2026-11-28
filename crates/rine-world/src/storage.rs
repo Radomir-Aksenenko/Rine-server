@@ -10,13 +10,14 @@ const MAGIC: &[u8; 4] = b"RIN1";
 
 pub struct RegionStore {
     root: PathBuf,
+    dirs: parking_lot::RwLock<ahash::AHashSet<(i32, i32)>>,
 }
 
 impl RegionStore {
     pub fn open(dir: &str) -> Self {
         let root = PathBuf::from(dir).join("chunks");
         let _ = std::fs::create_dir_all(&root);
-        Self { root }
+        Self { root, dirs: parking_lot::RwLock::new(ahash::AHashSet::new()) }
     }
 
     fn path(&self, p: ChunkPos) -> PathBuf {
@@ -33,13 +34,33 @@ impl RegionStore {
     }
 
     pub fn save(&self, c: &Chunk) {
-        let raw = encode(c);
-        let mut out = Vec::with_capacity(raw.len() / 2 + 8);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
+        thread_local! {
+            static RAW_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::with_capacity(16 * 1024));
+        }
+        let out = RAW_BUF.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut raw) => {
+                raw.clear();
+                encode_into(c, &mut raw);
+                let mut out = Vec::with_capacity(raw.len() / 2 + 8);
+                out.extend_from_slice(MAGIC);
+                out.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
+                out
+            }
+            Err(_) => {
+                let raw = encode(c);
+                let mut out = Vec::with_capacity(raw.len() / 2 + 8);
+                out.extend_from_slice(MAGIC);
+                out.extend_from_slice(&lz4_flex::compress_prepend_size(&raw));
+                out
+            }
+        });
         let path = self.path(c.pos);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let dir_key = (c.pos.x >> 5, c.pos.z >> 5);
+        if !self.dirs.read().contains(&dir_key) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            self.dirs.write().insert(dir_key);
         }
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, &out).is_ok() {
@@ -51,7 +72,12 @@ impl RegionStore {
 }
 
 fn encode(c: &Chunk) -> Vec<u8> {
-    let mut o = Vec::with_capacity(8192);
+    let mut o = Vec::with_capacity(16 * 1024);
+    encode_into(c, &mut o);
+    o
+}
+
+fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
     o.push(SECTIONS as u8);
     for s in &c.sections {
         match &s.blocks {
@@ -60,25 +86,53 @@ fn encode(c: &Chunk) -> Vec<u8> {
                 o.extend_from_slice(&s.single.to_le_bytes());
             }
             Some(arr) => {
-                // palette + u16 indices when the palette is small, else raw
-                let mut pal: Vec<u16> = Vec::new();
-                let mut idx = vec![0u16; 4096];
-                let mut map = ahash::AHashMap::new();
+                // palette + u8 indices when palette <= 256, else raw
+                let mut table = [(u32::MAX, 0u8); 512];
+                let mut pal = [0u16; 256];
+                let mut pal_len = 0usize;
+                let mut idx = [0u8; 4096];
+                let mut overflow = false;
+                let mut prev_state = u16::MAX;
+                let mut prev_idx = 0u8;
                 for (i, &st) in arr.iter().enumerate() {
-                    let n = pal.len() as u16;
-                    let e = *map.entry(st).or_insert_with(|| {
-                        pal.push(st);
-                        n
-                    });
-                    idx[i] = e;
+                    if st == prev_state && i > 0 {
+                        idx[i] = prev_idx;
+                        continue;
+                    }
+                    let key = st as u32;
+                    let mut h = ((key as usize).wrapping_mul(0x9E37)) & 511;
+                    let k = loop {
+                        let (tk, tv) = table[h];
+                        if tk == key {
+                            break tv;
+                        }
+                        if tk == u32::MAX {
+                            if pal_len == 256 {
+                                overflow = true;
+                                break 0;
+                            }
+                            let n = pal_len as u8;
+                            pal[pal_len] = st;
+                            pal_len += 1;
+                            table[h] = (key, n);
+                            break n;
+                        }
+                        h = (h + 1) & 511;
+                    };
+                    if overflow {
+                        break;
+                    }
+                    idx[i] = k;
+                    prev_state = st;
+                    prev_idx = k;
                 }
-                if pal.len() <= 256 {
+                if !overflow {
                     o.push(1);
-                    o.extend_from_slice(&(pal.len() as u16).to_le_bytes());
-                    for p in &pal {
+                    o.extend_from_slice(&(pal_len as u16).to_le_bytes());
+                    for &p in &pal[..pal_len] {
                         o.extend_from_slice(&p.to_le_bytes());
                     }
-                    o.extend(idx.iter().map(|&i| i as u8));
+                    o.extend_from_slice(&idx);
                 } else {
                     o.push(2);
                     for st in arr.iter() {
@@ -100,17 +154,45 @@ fn encode(c: &Chunk) -> Vec<u8> {
         match &be.nbt {
             Some(t) => {
                 o.push(1);
-                t.write_network(&mut o);
+                t.write_network(o);
             }
             None => o.push(0),
         }
     }
-    o
+    // precomputed light trailer (optional; chunks written before it recompute on decode)
+    let mut sky_mask = 0u32;
+    let mut block_mask = 0u32;
+    for (sy, s) in c.sections.iter().enumerate() {
+        if s.sky.is_some() {
+            sky_mask |= 1u32 << sy;
+        }
+        if s.block_light.is_some() {
+            block_mask |= 1u32 << sy;
+        }
+    }
+    o.extend_from_slice(LIGHT_MARK);
+    o.extend_from_slice(&sky_mask.to_le_bytes());
+    o.extend_from_slice(&block_mask.to_le_bytes());
+    for (sy, s) in c.sections.iter().enumerate() {
+        if (sky_mask & (1u32 << sy)) != 0 {
+            if let Some(sky) = &s.sky {
+                o.extend_from_slice(&sky[..]);
+            }
+        }
+    }
+    for (sy, s) in c.sections.iter().enumerate() {
+        if (block_mask & (1u32 << sy)) != 0 {
+            if let Some(bl) = &s.block_light {
+                o.extend_from_slice(&bl[..]);
+            }
+        }
+    }
 }
 
 const BE_MARK: &[u8; 4] = b"BENT";
+const LIGHT_MARK: &[u8; 4] = b"LGHT";
 
-fn decode_block_entities(c: &mut Chunk, d: &[u8]) -> Option<()> {
+fn decode_block_entities(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     if d.len() < 8 || &d[..4] != BE_MARK {
         return None;
     }
@@ -124,6 +206,36 @@ fn decode_block_entities(c: &mut Chunk, d: &[u8]) -> Option<()> {
         let type_id = u32::from_le_bytes(t.try_into().ok()?);
         let nbt = if r.u8().ok()? != 0 { rine_protocol::nbt::read::read_network(&mut r).ok()? } else { None };
         c.block_entities.push(crate::chunk::BlockEntity { x, y, z, type_id, nbt });
+    }
+    Some(8 + r.pos)
+}
+
+fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<()> {
+    if d.len() < 12 || &d[..4] != LIGHT_MARK {
+        return None;
+    }
+    let sky_mask = u32::from_le_bytes(d[4..8].try_into().ok()?);
+    let block_mask = u32::from_le_bytes(d[8..12].try_into().ok()?);
+    let need = 12 + (sky_mask.count_ones() + block_mask.count_ones()) as usize * 2048;
+    if d.len() < need {
+        return None;
+    }
+    let mut pos = 12usize;
+    for sy in 0..SECTIONS {
+        if (sky_mask & (1u32 << sy)) != 0 {
+            let mut arr = Box::new([0u8; 2048]);
+            arr.copy_from_slice(&d[pos..pos + 2048]);
+            c.sections[sy].sky = Some(arr);
+            pos += 2048;
+        }
+    }
+    for sy in 0..SECTIONS {
+        if (block_mask & (1u32 << sy)) != 0 {
+            let mut arr = Box::new([0u8; 2048]);
+            arr.copy_from_slice(&d[pos..pos + 2048]);
+            c.sections[sy].block_light = Some(arr);
+            pos += 2048;
+        }
     }
     Some(())
 }
@@ -172,14 +284,22 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
         i += 64;
         c.sections[sy] = s;
     }
+    let mut has_light = false;
     if let Some(rest) = d.get(i..) {
-        if decode_block_entities(&mut c, rest).is_none() {
-            c.block_entities.clear();
+        match decode_block_entities(&mut c, rest) {
+            Some(consumed) => {
+                if let Some(lrest) = rest.get(consumed..) {
+                    has_light = decode_light(&mut c, lrest).is_some();
+                }
+            }
+            None => c.block_entities.clear(),
         }
     }
     c.finish_bulk();
     c.dirty = false;
-    crate::light::light_chunk(&mut c);
+    if !has_light {
+        crate::light::light_chunk(&mut c);
+    }
     Some(c)
 }
 
@@ -233,7 +353,34 @@ mod be_tests {
         rine_data::init();
         let c = Chunk::new(ChunkPos::new(0, 0));
         let mut raw = encode(&c);
-        raw.truncate(raw.len() - 8); // drop "BENT" + count
+        // drop LGHT trailer and BENT trailer
+        let bent_pos = raw.windows(4).rposition(|w| w == BE_MARK).unwrap();
+        raw.truncate(bent_pos);
         assert!(decode(c.pos, &raw).unwrap().block_entities.is_empty());
+    }
+
+    #[test]
+    fn light_trailer_round_trips_without_relight_and_legacy_falls_back() {
+        rine_data::init();
+        let mut c = Chunk::new(ChunkPos::new(1, -2));
+        // Put a custom synthetic sky/block_light array that differs from light_chunk's output
+        // to prove decode restores LGHT directly instead of running light_chunk.
+        let mut custom_sky = Box::new([0u8; 2048]);
+        custom_sky[0] = 0x5A;
+        let mut custom_blk = Box::new([0u8; 2048]);
+        custom_blk[7] = 0x3C;
+        c.sections[5].sky = Some(custom_sky.clone());
+        c.sections[5].block_light = Some(custom_blk.clone());
+
+        let raw = encode(&c);
+        let back = decode(c.pos, &raw).unwrap();
+        assert_eq!(back.sections[5].sky.as_deref(), Some(&*custom_sky));
+        assert_eq!(back.sections[5].block_light.as_deref(), Some(&*custom_blk));
+
+        // Truncate LGHT trailer (keep BENT) -> fallback computes full open sky (0xFF)
+        let lght_pos = raw.windows(4).rposition(|w| w == LIGHT_MARK).unwrap();
+        let legacy = decode(c.pos, &raw[..lght_pos]).unwrap();
+        assert!(legacy.sections[5].sky.as_ref().unwrap().iter().all(|&b| b == 0xFF));
+        assert!(legacy.sections[5].block_light.is_none());
     }
 }

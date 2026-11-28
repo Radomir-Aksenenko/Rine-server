@@ -265,11 +265,6 @@ impl Game {
         for &cp in &loaded {
             blockinv::chunk_loaded(self, cp);
         }
-        if !loaded.is_empty() {
-            for p in self.players.iter_mut().flatten() {
-                p.stream_dirty = true;
-            }
-        }
 
         // 2. joins
         while let Ok(np) = self.new_rx.try_recv() {
@@ -496,7 +491,7 @@ impl Game {
         self.world.unload_idle(self.tick, |p| ((p.x - spawn.x).abs() <= 4 && (p.z - spawn.z).abs() <= 4) || forced.contains(&p.pack()));
     }
 
-    fn join(&mut self, np: NewPlayer) {
+    fn join(&mut self, mut np: NewPlayer) {
         // `PlayerList.canPlayerLogin`: bans and whitelist
         if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &np.addr.ip().to_string()) {
             tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
@@ -514,7 +509,8 @@ impl Game {
         let eid = self.alloc_eid();
         let cfg = self.shared.config.clone();
         let gm = self.default_gamemode;
-        let saved = playerdata::read(&cfg.world_dir, np.uuid);
+        // Disk read already ran on a blocking worker in `net::handle`; only check pending async saves here.
+        let saved = playerdata::read_pending(np.uuid).or_else(|| np.saved.take());
         let gm = saved.as_ref().map_or(gm, |d| d.gamemode);
         let mut p = Player::new(np, slot, eid, self.spawn, gm, cfg.view_distance as i32);
         if let Some(d) = &saved {
@@ -720,6 +716,9 @@ impl Game {
             if self.world.chunks.contains_key(&q) {
                 batch.push(q);
             } else {
+                if !self.world.is_pending(&q) {
+                    self.world.request(q);
+                }
                 skipped.push_back(q);
                 if skipped.len() > 64 {
                     break;

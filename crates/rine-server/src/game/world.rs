@@ -296,16 +296,17 @@ impl World {
     /// should receive it. Also refreshes lighting of changed chunks.
     pub fn drain_changes(&mut self) -> Vec<(Bytes, Vec<usize>)> {
         let mut outv = Vec::with_capacity(self.changes.len());
-        let changes = std::mem::take(&mut self.changes);
-        for ((cx, sy, cz), mut list) in changes {
-            // keep the last write per position
-            let mut seen = AHashSet::with_capacity(list.len());
-            list.reverse();
-            list.retain(|(rel, _)| seen.insert(*rel));
+        for ((cx, sy, cz), mut list) in self.changes.drain() {
             let viewers = match self.chunks.get(&ChunkPos::new(cx, cz)) {
                 Some(s) if !s.viewers.is_empty() => s.viewers.clone(),
                 _ => continue,
             };
+            if list.len() > 1 {
+                // keep the last write per position
+                let mut seen = AHashSet::with_capacity(list.len());
+                list.reverse();
+                list.retain(|(rel, _)| seen.insert(*rel));
+            }
             let p = if list.len() == 1 {
                 let (rel, st) = list[0];
                 let x = cx * 16 + ((rel >> 8) & 15) as i32;
@@ -344,23 +345,29 @@ impl World {
                 outv.push((out::frame(b), slot.viewers.clone()));
             }
         }
-        let relight: Vec<ChunkPos> = self.relight.drain().collect();
-        for cp in relight {
-            let Some(slot) = self.chunks.get(&cp) else { continue };
-            if self.light_jobs.contains(&cp) {
-                self.relight.insert(cp);
-                continue;
+        if !self.relight.is_empty() {
+            let relight: Vec<ChunkPos> = self.relight.drain().collect();
+            for cp in relight {
+                let Some(slot) = self.chunks.get(&cp) else { continue };
+                if self.light_jobs.contains(&cp) {
+                    self.relight.insert(cp);
+                    continue;
+                }
+                let mut tmp = Chunk::new(cp);
+                for (dst, src) in tmp.sections.iter_mut().zip(&slot.chunk.sections) {
+                    dst.blocks = src.blocks.clone();
+                    dst.single = src.single;
+                    dst.non_air = src.non_air;
+                }
+                let (uid, version) = (slot.uid, slot.chunk.version);
+                self.light_jobs.insert(cp);
+                let tx = self.light_tx.clone();
+                spawn_background(move || {
+                    rine_world::light::light_chunk(&mut tmp);
+                    let sections = tmp.sections.into_iter().map(|s| (s.sky, s.block_light)).collect();
+                    let _ = tx.send(LightDone { pos: cp, uid, version, sections });
+                });
             }
-            let mut tmp = Chunk::new(cp);
-            tmp.sections = slot.chunk.sections.clone();
-            let (uid, version) = (slot.uid, slot.chunk.version);
-            self.light_jobs.insert(cp);
-            let tx = self.light_tx.clone();
-            spawn_background(move || {
-                rine_world::light::light_chunk(&mut tmp);
-                let sections = tmp.sections.into_iter().map(|s| (s.sky, s.block_light)).collect();
-                let _ = tx.send(LightDone { pos: cp, uid, version, sections });
-            });
         }
         outv
     }
