@@ -100,6 +100,10 @@ pub struct Entities {
     /// Entity ids by chunk, rebuilt on the tracker's periodic pass. Entries can
     /// be stale (an entity may have moved): the tracker checks positions.
     pub grid: AHashMap<ChunkPos, Vec<i32>>,
+    /// Reusable scratch buffer for `ItemIndex` across ticks.
+    item_cells: Vec<([i32; 3], usize)>,
+    /// Reusable scratch buffer for item merging across ticks.
+    merge_scratch: Vec<usize>,
 }
 
 impl Entities {
@@ -202,17 +206,109 @@ pub fn rand_f64(seed: u64) -> f64 {
 fn boxes_in(w: &super::world::World, r: [f64; 6], out: &mut Vec<[f64; 6]>) {
     let b = &rine_data::get().blocks;
     out.clear();
-    for x in (r[0] - 1e-7).floor() as i32..=(r[3] + 1e-7).floor() as i32 {
-        // one extra layer below: fences and walls are 1.5 blocks tall
-        for y in (r[1] - 1.0).floor() as i32..=(r[4] + 1e-7).floor() as i32 {
-            for z in (r[2] - 1e-7).floor() as i32..=(r[5] + 1e-7).floor() as i32 {
-                let st = w.get_block(x, y, z);
-                if b.is_air(st) {
+    let x0 = (r[0] - 1e-7).floor() as i32;
+    let x1 = (r[3] + 1e-7).floor() as i32;
+    // one extra layer below: fences and walls are 1.5 blocks tall
+    let y0 = ((r[1] - 1.0).floor() as i32).max(rine_world::MIN_Y);
+    let y1 = ((r[4] + 1e-7).floor() as i32).min(rine_world::MAX_Y);
+    let z0 = (r[2] - 1e-7).floor() as i32;
+    let z1 = (r[5] + 1e-7).floor() as i32;
+    if x0 > x1 || y0 > y1 || z0 > z1 {
+        return;
+    }
+    let cx0 = x0 >> 4;
+    let cx1 = x1 >> 4;
+    let cz0 = z0 >> 4;
+    let cz1 = z1 >> 4;
+    let sy0 = ((y0 - rine_world::MIN_Y) >> 4) as usize;
+    let sy1 = ((y1 - rine_world::MIN_Y) >> 4) as usize;
+    for cx in cx0..=cx1 {
+        let bx_base = cx * 16;
+        let lx0 = (x0.max(bx_base) & 15) as usize;
+        let lx1 = (x1.min(bx_base + 15) & 15) as usize;
+        for cz in cz0..=cz1 {
+            let Some(slot) = w.chunks.get(&ChunkPos::new(cx, cz)) else { continue };
+            let bz_base = cz * 16;
+            let lz0 = (z0.max(bz_base) & 15) as usize;
+            let lz1 = (z1.min(bz_base + 15) & 15) as usize;
+            for sy in sy0..=sy1 {
+                let sec = &slot.chunk.sections[sy];
+                if sec.is_empty() {
                     continue;
                 }
-                for bx in &b.shapes[b.state(st).shape as usize] {
-                    let (fx, fy, fz) = (x as f64, y as f64, z as f64);
-                    out.push([fx + bx[0] as f64, fy + bx[1] as f64, fz + bx[2] as f64, fx + bx[3] as f64, fy + bx[4] as f64, fz + bx[5] as f64]);
+                let sec_y = rine_world::MIN_Y + (sy as i32) * 16;
+                let ly0 = (y0 - sec_y).max(0) as usize;
+                let ly1 = (y1 - sec_y).min(15) as usize;
+                match &sec.blocks {
+                    None => {
+                        let st = sec.single;
+                        if b.is_air(st) {
+                            continue;
+                        }
+                        let si = b.state(st);
+                        if si.shape == 0 {
+                            continue;
+                        }
+                        let shapes = &b.shapes[si.shape as usize];
+                        for ly in ly0..=ly1 {
+                            let fy = (sec_y + ly as i32) as f64;
+                            for lz in lz0..=lz1 {
+                                let fz = (bz_base + lz as i32) as f64;
+                                for lx in lx0..=lx1 {
+                                    let fx = (bx_base + lx as i32) as f64;
+                                    if si.shape == 1 {
+                                        out.push([fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0]);
+                                    } else {
+                                        for bx in shapes {
+                                            out.push([
+                                                fx + bx[0] as f64,
+                                                fy + bx[1] as f64,
+                                                fz + bx[2] as f64,
+                                                fx + bx[3] as f64,
+                                                fy + bx[4] as f64,
+                                                fz + bx[5] as f64,
+                                            ]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(arr) => {
+                        for ly in ly0..=ly1 {
+                            let fy = (sec_y + ly as i32) as f64;
+                            let row_y = ly << 8;
+                            for lz in lz0..=lz1 {
+                                let fz = (bz_base + lz as i32) as f64;
+                                let row_yz = row_y | (lz << 4);
+                                for lx in lx0..=lx1 {
+                                    let st = arr[row_yz | lx];
+                                    if st == 0 || b.is_air(st) {
+                                        continue;
+                                    }
+                                    let si = b.state(st);
+                                    if si.shape == 0 {
+                                        continue;
+                                    }
+                                    let fx = (bx_base + lx as i32) as f64;
+                                    if si.shape == 1 {
+                                        out.push([fx, fy, fz, fx + 1.0, fy + 1.0, fz + 1.0]);
+                                    } else {
+                                        for bx in &b.shapes[si.shape as usize] {
+                                            out.push([
+                                                fx + bx[0] as f64,
+                                                fy + bx[1] as f64,
+                                                fz + bx[2] as f64,
+                                                fx + bx[3] as f64,
+                                                fy + bx[4] as f64,
+                                                fz + bx[5] as f64,
+                                            ]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -269,7 +365,9 @@ pub(super) fn move_ent(w: &super::world::World, e: &mut Ent) {
 fn move_with(w: &super::world::World, e: &mut Ent, boxes: &mut Vec<[f64; 6]>) {
     let mut bb = bbox(e);
     let v = e.vel;
-    boxes_in(w, bb, boxes);
+    let reach = [bb[0] + v[0].min(0.0), bb[1] + v[1].min(0.0), bb[2] + v[2].min(0.0), bb[3] + v[0].max(0.0), bb[4] + v[1].max(0.0), bb[5] + v[2].max(0.0)];
+    // Single pass covers both `bb` (superset) and the swept movement volume.
+    boxes_in(w, reach, boxes);
     if inside(boxes, &bb) {
         let (cx, cy, cz) = (e.pos[0].floor() as i32, (bb[1] + bb[4]) * 0.5, e.pos[2].floor() as i32);
         let cy = cy.floor() as i32;
@@ -303,8 +401,6 @@ fn move_with(w: &super::world::World, e: &mut Ent, boxes: &mut Vec<[f64; 6]>) {
         e.on_ground = false;
         return;
     }
-    let reach = [bb[0] + v[0].min(0.0), bb[1] + v[1].min(0.0), bb[2] + v[2].min(0.0), bb[3] + v[0].max(0.0), bb[4] + v[1].max(0.0), bb[5] + v[2].max(0.0)];
-    boxes_in(w, reach, boxes);
     let dy = clip(boxes, &bb, 1, v[1]);
     bb[1] += dy;
     bb[4] += dy;
@@ -349,8 +445,32 @@ pub fn tick(g: &mut Game) {
     // ---- parallel physics
     let world = &g.world;
     let sim_r = g.shared.config.simulation_distance as i32 + 2;
-    let player_chunks: Vec<ChunkPos> = g.players.iter().flatten().map(|p| p.chunk()).collect();
-    let near = |c: ChunkPos| player_chunks.iter().any(|p| (p.x - c.x).abs() <= sim_r && (p.z - c.z).abs() <= sim_r);
+    let player_chunks: AHashSet<ChunkPos> = g.players.iter().flatten().map(|p| p.chunk()).collect();
+    let mut sim_chunks: AHashSet<ChunkPos> = AHashSet::new();
+    if !player_chunks.is_empty() {
+        let side = (2 * sim_r + 1) as usize;
+        let area = player_chunks.len().saturating_mul(side.saturating_mul(side));
+        if world.chunks.len() <= area {
+            sim_chunks.reserve(world.chunks.len());
+            for &cp in world.chunks.keys() {
+                if player_chunks.iter().any(|p| (p.x - cp.x).abs() <= sim_r && (p.z - cp.z).abs() <= sim_r) {
+                    sim_chunks.insert(cp);
+                }
+            }
+        } else {
+            sim_chunks.reserve(area.min(world.chunks.len()));
+            for &pc in &player_chunks {
+                for dx in -sim_r..=sim_r {
+                    for dz in -sim_r..=sim_r {
+                        let q = ChunkPos::new(pc.x + dx, pc.z + dz);
+                        if world.chunks.contains_key(&q) {
+                            sim_chunks.insert(q);
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[derive(Default)]
     struct Fx {
         explode: Vec<[f64; 3]>,
@@ -365,8 +485,8 @@ pub fn tick(g: &mut Game) {
                 return fx;
             }
             let c = e.chunk();
-            if !world.is_loaded(e.pos[0].floor() as i32, e.pos[2].floor() as i32) || !near(c) {
-                return fx; // frozen outside simulation distance
+            if !sim_chunks.contains(&c) {
+                return fx; // frozen outside simulation distance or unloaded chunk
             }
             // ItemEntity.tick: Age -32768 never ages (and never despawns)
             if !(e.age == -32768 && matches!(e.kind, Kind::Item { .. })) {
@@ -462,11 +582,18 @@ pub fn tick(g: &mut Game) {
 
     pf.push(("physics", lap_ms(&mut pt)));
     // ---- item merging (every 10 ticks) and pickup, both via one item index
-    let idx = ItemIndex::build(&g.entities.list);
-    if g.tick % 10 == 0 {
-        merge_items(&mut g.entities, &idx);
+    let mut item_cells = std::mem::take(&mut g.entities.item_cells);
+    fill_item_cells(&mut item_cells, &g.entities.list);
+    if !item_cells.is_empty() {
+        let idx = ItemIndex { cells: &item_cells };
+        if g.tick % 10 == 0 {
+            let mut scratch = std::mem::take(&mut g.entities.merge_scratch);
+            merge_items(&mut g.entities, &idx, &mut scratch);
+            g.entities.merge_scratch = scratch;
+        }
+        pickup(g, &idx);
     }
-    pickup(g, &idx);
+    g.entities.item_cells = item_cells;
 
     pf.push(("items", lap_ms(&mut pt)));
     // ---- falling blocks land
@@ -556,27 +683,27 @@ pub fn tick(g: &mut Game) {
 /// Item entities bucketed by 2x2-block cells. Built once per tick; sorted
 /// `(cell, list index)` pairs, so lookups are binary searches and no per-cell
 /// allocation happens. Entries may point at removed entities: callers check.
-#[derive(Default)]
-struct ItemIndex {
-    cells: Vec<([i32; 3], usize)>,
+struct ItemIndex<'a> {
+    cells: &'a [([i32; 3], usize)],
 }
 
 fn item_cell(p: [f64; 3]) -> [i32; 3] {
     [(p[0] / 2.0).floor() as i32, (p[1] / 2.0).floor() as i32, (p[2] / 2.0).floor() as i32]
 }
 
-impl ItemIndex {
-    fn build(list: &[Ent]) -> Self {
-        let mut cells: Vec<([i32; 3], usize)> = list
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !e.removed && matches!(e.kind, Kind::Item { .. }))
-            .map(|(i, e)| (item_cell(e.pos), i))
-            .collect();
-        cells.sort_unstable();
-        Self { cells }
+fn fill_item_cells(cells: &mut Vec<([i32; 3], usize)>, list: &[Ent]) {
+    cells.clear();
+    for (i, e) in list.iter().enumerate() {
+        if !e.removed && matches!(e.kind, Kind::Item { .. }) {
+            cells.push((item_cell(e.pos), i));
+        }
     }
+    if cells.len() > 1 {
+        cells.sort_unstable();
+    }
+}
 
+impl<'a> ItemIndex<'a> {
     /// Calls `f` with the list index of every item in cells `lo..=hi`.
     fn range(&self, lo: [i32; 3], hi: [i32; 3], mut f: impl FnMut(usize)) {
         for x in lo[0]..=hi[0] {
@@ -609,13 +736,12 @@ fn mergeable(e: &Ent) -> Option<(Stack, i32, [f64; 3])> {
 /// combined count fits in one stack. The smaller stack is absorbed into the
 /// other one (ties: this entity is absorbed). The receiver takes the larger
 /// pickup delay and the younger age, and its count is sent as metadata.
-fn merge_items(ents: &mut Entities, idx: &ItemIndex) {
-    let mut scratch: Vec<usize> = Vec::new();
+fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize>) {
     for i in 0..ents.list.len() {
         let Some((_, _, pos)) = mergeable(&ents.list[i]) else { continue };
         scratch.clear();
         idx.range(item_cell([pos[0] - 0.5, pos[1] - 0.25, pos[2] - 0.5]), item_cell([pos[0] + 0.5, pos[1] + 0.25, pos[2] + 0.5]), |j| scratch.push(j));
-        for &j in &scratch {
+        for &j in scratch.iter() {
             if j == i {
                 continue;
             }
@@ -653,7 +779,7 @@ fn donor_delay(e: &Ent) -> i32 {
     }
 }
 
-fn pickup(g: &mut Game, idx: &ItemIndex) {
+fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
     let mut picks: Vec<(usize, i32, Stack)> = Vec::new();
     {
         let ents = &g.entities;
@@ -687,7 +813,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex) {
         if !taken.insert(eid) {
             continue;
         }
-        let p = g.player(slot).unwrap();
+        let Some(p) = g.player(slot) else { continue };
         let left = p.inv.add(stack);
         let got = stack.count - left;
         if got <= 0 {
@@ -749,8 +875,11 @@ mod tests {
             item(3, cobble, 30, 0, 0.1), // 60 + 30 does not fit
             item(4, cobble, 5, 1, 0.1),  // different wear: no merge
         ];
-        let idx = ItemIndex::build(&ents.list);
-        merge_items(&mut ents, &idx);
+        let mut cells = Vec::new();
+        fill_item_cells(&mut cells, &ents.list);
+        let idx = ItemIndex { cells: &cells };
+        let mut scratch = Vec::new();
+        merge_items(&mut ents, &idx, &mut scratch);
         assert_eq!(ents.list[0].count(), 60);
         assert!(ents.list[1].removed);
         assert_eq!(ents.list[2].count(), 30);
