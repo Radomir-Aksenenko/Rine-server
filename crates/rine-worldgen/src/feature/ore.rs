@@ -97,6 +97,7 @@ impl OreFeature {
         size_xz: i32,
         size_y: i32,
     ) -> bool {
+        use std::mem::MaybeUninit;
         let [x0, x1, z0, z1, y0, y1] = ends;
         let [x_start, y_start, z_start] = start;
         let n = self.size as usize;
@@ -112,25 +113,34 @@ impl OreFeature {
             &mut tested_heap
         };
         // data[i] = (x, y, z, r)
-        let mut data_stack = [[0f64; 4]; 64];
+        let mut data_stack = [const { MaybeUninit::<[f64; 4]>::uninit() }; 64];
         let mut data_heap = Vec::new();
         let data: &mut [[f64; 4]] = if n <= 64 {
-            &mut data_stack[..n]
+            for (i, slot) in data_stack[..n].iter_mut().enumerate() {
+                let step = i as f32 / self.size as f32;
+                let xx = x0 + step as f64 * (x1 - x0);
+                let yy = y0 + step as f64 * (y1 - y0);
+                let zz = z0 + step as f64 * (z1 - z0);
+                let ss = rng.next_double() * self.size as f64 / 16.0;
+                let sin_term = crate::mth::sin((std::f32::consts::PI * step) as f64);
+                let r = ((sin_term + 1.0f32) as f64 * ss + 1.0) / 2.0;
+                slot.write([xx, yy, zz, r]);
+            }
+            unsafe { std::slice::from_raw_parts_mut(data_stack.as_mut_ptr() as *mut [f64; 4], n) }
         } else {
-            data_heap.resize(n, [0f64; 4]);
+            data_heap.reserve_exact(n);
+            for i in 0..n {
+                let step = i as f32 / self.size as f32;
+                let xx = x0 + step as f64 * (x1 - x0);
+                let yy = y0 + step as f64 * (y1 - y0);
+                let zz = z0 + step as f64 * (z1 - z0);
+                let ss = rng.next_double() * self.size as f64 / 16.0;
+                let sin_term = crate::mth::sin((std::f32::consts::PI * step) as f64);
+                let r = ((sin_term + 1.0f32) as f64 * ss + 1.0) / 2.0;
+                data_heap.push([xx, yy, zz, r]);
+            }
             &mut data_heap
         };
-
-        for (i, d) in data.iter_mut().enumerate() {
-            let step = i as f32 / self.size as f32;
-            let xx = x0 + step as f64 * (x1 - x0);
-            let yy = y0 + step as f64 * (y1 - y0);
-            let zz = z0 + step as f64 * (z1 - z0);
-            let ss = rng.next_double() * self.size as f64 / 16.0;
-            let sin_term = crate::mth::sin((std::f32::consts::PI * step) as f64);
-            let r = ((sin_term + 1.0f32) as f64 * ss + 1.0) / 2.0;
-            *d = [xx, yy, zz, r];
-        }
 
         for i1 in 0..n.saturating_sub(1) {
             if !(data[i1][3] <= 0.0) {
@@ -156,6 +166,7 @@ impl OreFeature {
         let y_hi = y_lo + region.height() - 1;
         let is_live = region.is_live();
         let (r_min_x, r_max_x, r_min_z, r_max_z) = region.bounds_xz();
+        let (rcx, rcz) = region.chunk_coords();
 
         for d in &*data {
             let r = d[3];
@@ -190,12 +201,15 @@ impl OreFeature {
                 if xd2 >= 1.0 {
                     continue;
                 }
+                let dx_chunk = ((x >> 4) - rcx + 1) as usize;
+                let lx = (x & 15) as usize;
                 for y in y_min..=y_max {
                     let yd = (y as f64 + 0.5 - yy) / r;
                     let xy2 = xd2 + yd * yd;
                     if xy2 >= 1.0 {
                         continue;
                     }
+                    let y_off = ((y - y_lo) as usize) * 256;
                     for z in z_min..=z_max {
                         let zd = (z as f64 + 0.5 - zz) / r;
                         if !(xy2 + zd * zd < 1.0) {
@@ -208,15 +222,32 @@ impl OreFeature {
                             continue;
                         }
                         tested[w] |= m;
-                        if is_live && !region.ensure_can_write(x, y, z) {
-                            continue;
-                        }
-                        let state = region.get_block(x, y, z);
-                        for target in &self.targets {
-                            if self.can_place_ore(region, rng, state, target, x, y, z) {
-                                region.set_block_in_section(x, y, z, target.state);
-                                placed += 1;
-                                break;
+                        if is_live {
+                            if !region.ensure_can_write(x, y, z) {
+                                continue;
+                            }
+                            let state = region.get_block(x, y, z);
+                            for target in &self.targets {
+                                if target.test.test(state, y, &region.tags)
+                                    && (self.should_skip_air_check(rng) || !region.is_adjacent_to_air(x, y, z))
+                                {
+                                    region.set_block_in_section(x, y, z, target.state);
+                                    placed += 1;
+                                    break;
+                                }
+                            }
+                        } else {
+                            let c = ((z >> 4) - rcz + 1) as usize * 3 + dx_chunk;
+                            let bi = y_off + ((z & 15) as usize) * 16 + lx;
+                            let state = region.block_at_slot(c, bi);
+                            for target in &self.targets {
+                                if target.test.test(state, y, &region.tags)
+                                    && (self.should_skip_air_check(rng) || !region.is_adjacent_to_air_at(c, bi, x, y, z))
+                                {
+                                    region.set_block_at_slot(c, bi, (x, y, z), target.state);
+                                    placed += 1;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -224,15 +255,6 @@ impl OreFeature {
             }
         }
         placed > 0
-    }
-
-    /// `AbstractOreFeature.canPlaceOre`: the target test first, then the air-exposure roll.
-    fn can_place_ore(&self, region: &Region, rng: &mut WorldgenRng, state: u16, target: &Target, x: i32, y: i32, z: i32) -> bool {
-        if !target.test.test(state, y, &region.tags) {
-            return false;
-        }
-        let skip_air_check = self.should_skip_air_check(rng);
-        skip_air_check || !region.is_adjacent_to_air(x, y, z)
     }
 
     /// `shouldSkipAirCheck`: draws a float only when the chance is strictly between 0 and 1.

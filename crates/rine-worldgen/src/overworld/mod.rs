@@ -34,7 +34,7 @@ use crate::random::{AnyRng, Positional, Rng, Xoroshiro};
 use aquifer::{AquiferRoots, FluidStatus, GlobalFluid};
 use biome::Biomes;
 use blocks::{Blk, Interner, AIR};
-use rules::{Cond, RuleCompiler, Rule};
+use rules::{compute_rule_meta, Cond, Rule, RuleCompiler, RuleMeta};
 
 pub use biome::TemperatureModifier;
 
@@ -117,7 +117,9 @@ pub struct Overworld {
     root_random: Positional,
     rules: Vec<Rule>,
     conds: Vec<Cond>,
+    rule_meta: Vec<RuleMeta>,
     root_rule: u32,
+    prelim_from_surface_grid: bool,
     noises: SurfaceNoises,
     bands: [Blk; 192],
     interner: Interner,
@@ -569,6 +571,8 @@ impl Overworld {
         let tree = builder.into_tree();
         let climate_y_free = [router.temperature, router.vegetation, router.continents, router.erosion, router.depth, router.ridges]
             .map(|r| tree.y_free(r));
+        let rule_meta = compute_rule_meta(&rules, &conds);
+        let prelim_from_surface_grid = tree.is_chunk_surface_from_aquifer(router.preliminary_surface, aquifer.surface_level);
         let biome_of = |name: &str| biomes.names.iter().position(|n| n == name).map(|i| i as u16);
         let eroded_badlands = biome_of("minecraft:eroded_badlands");
         let frozen_ocean = biome_of("minecraft:frozen_ocean");
@@ -588,7 +592,9 @@ impl Overworld {
             root_random,
             rules,
             conds,
+            rule_meta,
             root_rule,
+            prelim_from_surface_grid,
             noises,
             bands,
             interner,
@@ -627,6 +633,21 @@ impl Overworld {
     /// `Biome.getTemperature(pos, seaLevel)` for a bundle biome index (`biome_names` order).
     pub fn biome_temperature(&self, biome: u16, x: i32, y: i32, z: i32) -> f32 {
         self.biomes.temperature(biome, x, y, z, self.sea_level)
+    }
+
+    #[inline]
+    pub(crate) fn biome_can_freeze_below(&self, biome: u16, y: i32) -> bool {
+        self.biomes.can_freeze_below(biome, y, self.sea_level)
+    }
+
+    #[inline]
+    pub(crate) fn biome_can_freeze_in_world(&self, biome: u16, max_y: i32) -> bool {
+        self.biomes.can_freeze_in_world(biome, max_y, self.sea_level)
+    }
+
+    #[inline]
+    pub(crate) fn biome_temperature_pair(&self, biome: u16, x: i32, y: i32, z: i32) -> (f32, f32) {
+        self.biomes.temperature_pair(biome, x, y, z, self.sea_level)
     }
 
     pub(crate) fn biome_has_precipitation(&self, biome: u16) -> bool {

@@ -21,12 +21,22 @@ pub(super) struct VegetationPatch {
     pub water: Option<u16>,
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    static VP_SET_POOL: RefCell<Vec<(JavaSet, JavaSet)>> = const { RefCell::new(Vec::new()) };
+}
+
 impl VegetationPatch {
     /// VegetationPatchFeature.place and WaterloggedVegetationPatchFeature.placeGroundPatch.
     pub fn place(&self, decorator: &Decorator, region: &mut Region, rng: &mut WorldgenRng, (x, y, z): Pos) -> bool {
         let xr = sample_int(&self.radius, rng) + 1;
         let zr = sample_int(&self.radius, rng) + 1;
-        let mut surface = JavaSet::new();
+        let (mut surface, mut enclosed) = VP_SET_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| (JavaSet::new(), JavaSet::new()));
         let inward = self.inward;
         let tags = region.tags;
         for dx in -xr..=xr {
@@ -69,7 +79,6 @@ impl VegetationPatch {
             }
         }
         if let Some(water) = self.water {
-            let mut enclosed = JavaSet::new();
             for (x, y, z) in surface.iter() {
                 if [2, 5, 3, 4, 0].into_iter().all(|d| {
                     let (dx, dy, dz) = DIRECTIONS[d];
@@ -78,7 +87,8 @@ impl VegetationPatch {
                     enclosed.insert((x, y, z));
                 }
             }
-            surface = enclosed;
+            std::mem::swap(&mut surface, &mut enclosed);
+            enclosed.clear();
             for pos in surface.iter() {
                 region.write(pos, water, 2);
             }
@@ -96,7 +106,15 @@ impl VegetationPatch {
                 }
             }
         }
-        !surface.is_empty()
+        let non_empty = !surface.is_empty();
+        surface.clear();
+        let _ = VP_SET_POOL.try_with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 4 {
+                p.push((surface, enclosed));
+            }
+        });
+        non_empty
     }
 
     fn place_ground(&self, region: &mut Region, rng: &mut WorldgenRng, (x, mut y, z): Pos, depth: i32) -> bool {

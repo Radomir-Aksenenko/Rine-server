@@ -26,6 +26,10 @@ const GRADIENT_F32: [(f32, f32, f32); 16] = [
     (0.0, -1.0, -1.0),
 ];
 
+const GRAD_Y: [f32; 16] = [
+    1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
+];
+
 /// `Math.nextDown(1.6777216E7)`.
 const HALF_ROUND_OFF: f64 = 16_777_215.999_999_998;
 /// `GradientNoise.wrap` uses `3.3554432E7`.
@@ -56,8 +60,8 @@ pub struct GradientBase {
     offset_x: f64,
     offset_y: f64,
     offset_z: f64,
-    perms: [u8; 256],
-    grads: [(f32, f32, f32); 256],
+    /// `perms[256] == perms[0]` so `i + 1` reads wrap without a second mask.
+    perms: [u8; 257],
 }
 
 impl GradientBase {
@@ -65,32 +69,31 @@ impl GradientBase {
         let offset_x = rng.next_double() * noise_offset_scale;
         let offset_y = rng.next_double() * noise_offset_scale;
         let offset_z = rng.next_double() * noise_offset_scale;
-        let mut perms = [0u8; 256];
-        for (i, p) in perms.iter_mut().enumerate() {
-            *p = i as u8;
+        let mut perms = [0u8; 257];
+        for i in 0..256usize {
+            perms[i] = i as u8;
         }
         for i in 0..256usize {
             let offset = rng.next_int_bound(256 - i as i32) as usize;
             perms.swap(i, offset + i);
         }
-        let grads = std::array::from_fn(|i| GRADIENT_F32[(perms[i] & 15) as usize]);
+        perms[256] = perms[0];
         Self {
             offset_x,
             offset_y,
             offset_z,
             perms,
-            grads,
         }
     }
 
     #[inline]
     fn permute(&self, x: i32) -> i32 {
-        (self.perms[(x & 0xFF) as usize] & 0xFF) as i32
+        self.perms[(x & 0xFF) as usize] as i32
     }
 
     #[inline]
     fn grad(&self, x: i32) -> (f32, f32, f32) {
-        self.grads[(x & 0xFF) as usize]
+        GRADIENT_F32[(self.perms[(x & 0xFF) as usize] & 15) as usize]
     }
 }
 
@@ -727,8 +730,25 @@ impl BlendedNoise {
 
 use crate::volume::Vol;
 
-/// Gradient terms for the 8 cell corners of one (floorX, floorY, floorZ) column. Index order:
-/// 000, 100, 010, 110, 001, 101, 011, 111 (the Java variable suffixes).
+#[inline]
+fn dot_xz_luts(rel_x: f32, rel_z: f32) -> ([f32; 16], [f32; 16], [f32; 16], [f32; 16]) {
+    let rx1 = rel_x - 1.0;
+    let rz1 = rel_z - 1.0;
+    let mut dot_00 = [0.0f32; 16];
+    let mut dot_10 = [0.0f32; 16];
+    let mut dot_01 = [0.0f32; 16];
+    let mut dot_11 = [0.0f32; 16];
+    for k in 0..16 {
+        let (gx, _, gz) = GRADIENT_F32[k];
+        dot_00[k] = gx * rel_x + gz * rel_z;
+        dot_10[k] = gx * rx1 + gz * rel_z;
+        dot_01[k] = gx * rel_x + gz * rz1;
+        dot_11[k] = gx * rx1 + gz * rz1;
+    }
+    (dot_00, dot_10, dot_01, dot_11)
+}
+
+/// Gradient terms for the 8 cell corners of one (floorX, floorY, floorZ) column without LUT.
 #[inline]
 fn corner_terms(
     base: &GradientBase,
@@ -739,23 +759,29 @@ fn corner_terms(
     rel_x: f32,
     rel_z: f32,
 ) -> ([f32; 8], [f32; 8]) {
-    let xy00 = base.permute(x0.wrapping_add(floor_y));
-    let xy01 = base.permute(x0.wrapping_add(floor_y).wrapping_add(1));
-    let xy10 = base.permute(x1.wrapping_add(floor_y));
-    let xy11 = base.permute(x1.wrapping_add(floor_y).wrapping_add(1));
-    let fz = floor_z;
+    let fy = (floor_y & 0xFF) as usize;
+    let fz = (floor_z & 0xFF) as usize;
+    let a0 = (x0 as usize + fy) & 0xFF;
+    let a1 = (x1 as usize + fy) & 0xFF;
+    let xy00 = base.perms[a0] as usize;
+    let xy01 = base.perms[a0 + 1] as usize;
+    let xy10 = base.perms[a1] as usize;
+    let xy11 = base.perms[a1 + 1] as usize;
     let rx1 = rel_x - 1.0;
     let rz1 = rel_z - 1.0;
-    // (gx, gy, gz) -> dotXz(x, z) = gx*x + gz*z, and y = gy as float.
     let dot_xz = |g: (f32, f32, f32), x: f32, z: f32| g.0 * x + g.2 * z;
-    let g000 = base.grad(xy00.wrapping_add(fz));
-    let g100 = base.grad(xy10.wrapping_add(fz));
-    let g010 = base.grad(xy01.wrapping_add(fz));
-    let g110 = base.grad(xy11.wrapping_add(fz));
-    let g001 = base.grad(xy00.wrapping_add(fz).wrapping_add(1));
-    let g101 = base.grad(xy10.wrapping_add(fz).wrapping_add(1));
-    let g011 = base.grad(xy01.wrapping_add(fz).wrapping_add(1));
-    let g111 = base.grad(xy11.wrapping_add(fz).wrapping_add(1));
+    let i00 = (xy00 + fz) & 0xFF;
+    let i10 = (xy10 + fz) & 0xFF;
+    let i01 = (xy01 + fz) & 0xFF;
+    let i11 = (xy11 + fz) & 0xFF;
+    let g000 = GRADIENT_F32[(base.perms[i00] & 15) as usize];
+    let g100 = GRADIENT_F32[(base.perms[i10] & 15) as usize];
+    let g010 = GRADIENT_F32[(base.perms[i01] & 15) as usize];
+    let g110 = GRADIENT_F32[(base.perms[i11] & 15) as usize];
+    let g001 = GRADIENT_F32[(base.perms[i00 + 1] & 15) as usize];
+    let g101 = GRADIENT_F32[(base.perms[i10 + 1] & 15) as usize];
+    let g011 = GRADIENT_F32[(base.perms[i01 + 1] & 15) as usize];
+    let g111 = GRADIENT_F32[(base.perms[i11 + 1] & 15) as usize];
     let d = [
         dot_xz(g000, rel_x, rel_z),
         dot_xz(g100, rx1, rel_z),
@@ -770,47 +796,104 @@ fn corner_terms(
     (d, gy)
 }
 
-/// Advance `(d, gy)` by +1 in `floor_y`: the old top 4 corners become the bottom 4, and only the
-/// 4 new top corners at `floor_y + 1` are fetched.
+/// Gradient terms using precomputed column 16-entry `dot_xz` LUTs.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn step_corner_terms_y(
+fn corner_terms_lut(
     base: &GradientBase,
-    x0: i32,
-    x1: i32,
+    x0: usize,
+    x1: usize,
     floor_y: i32,
-    floor_z: i32,
-    rel_x: f32,
-    rel_z: f32,
+    fz: usize,
+    dot_00: &[f32; 16],
+    dot_10: &[f32; 16],
+    dot_01: &[f32; 16],
+    dot_11: &[f32; 16],
+) -> ([f32; 8], [f32; 8]) {
+    let fy = (floor_y & 0xFF) as usize;
+    let a0 = (x0 + fy) & 0xFF;
+    let a1 = (x1 + fy) & 0xFF;
+    let xy00 = base.perms[a0] as usize;
+    let xy01 = base.perms[a0 + 1] as usize;
+    let xy10 = base.perms[a1] as usize;
+    let xy11 = base.perms[a1 + 1] as usize;
+    let i00 = (xy00 + fz) & 0xFF;
+    let i10 = (xy10 + fz) & 0xFF;
+    let i01 = (xy01 + fz) & 0xFF;
+    let i11 = (xy11 + fz) & 0xFF;
+    let h000 = (base.perms[i00] & 15) as usize;
+    let h100 = (base.perms[i10] & 15) as usize;
+    let h010 = (base.perms[i01] & 15) as usize;
+    let h110 = (base.perms[i11] & 15) as usize;
+    let h001 = (base.perms[i00 + 1] & 15) as usize;
+    let h101 = (base.perms[i10 + 1] & 15) as usize;
+    let h011 = (base.perms[i01 + 1] & 15) as usize;
+    let h111 = (base.perms[i11 + 1] & 15) as usize;
+    (
+        [
+            dot_00[h000],
+            dot_10[h100],
+            dot_00[h010],
+            dot_10[h110],
+            dot_01[h001],
+            dot_11[h101],
+            dot_01[h011],
+            dot_11[h111],
+        ],
+        [
+            GRAD_Y[h000],
+            GRAD_Y[h100],
+            GRAD_Y[h010],
+            GRAD_Y[h110],
+            GRAD_Y[h001],
+            GRAD_Y[h101],
+            GRAD_Y[h011],
+            GRAD_Y[h111],
+        ],
+    )
+}
+
+/// Advance `(d, gy)` by +1 in `floor_y` using column `dot_xz` LUTs.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn step_corner_terms_y_lut(
+    base: &GradientBase,
+    x0: usize,
+    x1: usize,
+    floor_y: i32,
+    fz: usize,
+    dot_00: &[f32; 16],
+    dot_10: &[f32; 16],
+    dot_01: &[f32; 16],
+    dot_11: &[f32; 16],
     d: &mut [f32; 8],
     gy: &mut [f32; 8],
 ) {
-    let xy01 = base.permute(x0.wrapping_add(floor_y).wrapping_add(1));
-    let xy11 = base.permute(x1.wrapping_add(floor_y).wrapping_add(1));
-    let fz = floor_z;
-    let rx1 = rel_x - 1.0;
-    let rz1 = rel_z - 1.0;
-    let dot_xz = |g: (f32, f32, f32), x: f32, z: f32| g.0 * x + g.2 * z;
-    let g010 = base.grad(xy01.wrapping_add(fz));
-    let g110 = base.grad(xy11.wrapping_add(fz));
-    let g011 = base.grad(xy01.wrapping_add(fz).wrapping_add(1));
-    let g111 = base.grad(xy11.wrapping_add(fz).wrapping_add(1));
+    let fy1 = (floor_y.wrapping_add(1) & 0xFF) as usize;
+    let xy01 = base.perms[(x0 + fy1) & 0xFF] as usize;
+    let xy11 = base.perms[(x1 + fy1) & 0xFF] as usize;
+    let i01 = (xy01 + fz) & 0xFF;
+    let i11 = (xy11 + fz) & 0xFF;
+    let h010 = (base.perms[i01] & 15) as usize;
+    let h110 = (base.perms[i11] & 15) as usize;
+    let h011 = (base.perms[i01 + 1] & 15) as usize;
+    let h111 = (base.perms[i11 + 1] & 15) as usize;
     d[0] = d[2];
     d[1] = d[3];
     d[4] = d[6];
     d[5] = d[7];
-    d[2] = dot_xz(g010, rel_x, rel_z);
-    d[3] = dot_xz(g110, rx1, rel_z);
-    d[6] = dot_xz(g011, rel_x, rz1);
-    d[7] = dot_xz(g111, rx1, rz1);
+    d[2] = dot_00[h010];
+    d[3] = dot_10[h110];
+    d[6] = dot_01[h011];
+    d[7] = dot_11[h111];
     gy[0] = gy[2];
     gy[1] = gy[3];
     gy[4] = gy[6];
     gy[5] = gy[7];
-    gy[2] = g010.1;
-    gy[3] = g110.1;
-    gy[6] = g011.1;
-    gy[7] = g111.1;
+    gy[2] = GRAD_Y[h010];
+    gy[3] = GRAD_Y[h110];
+    gy[6] = GRAD_Y[h011];
+    gy[7] = GRAD_Y[h111];
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -820,7 +903,7 @@ fn has_avx2() -> bool {
     *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
-/// Exact IEEE-754 8-wide AVX2 (NO FMA) evaluation of a constant-`floor_y` Y-run.
+/// Exact IEEE-754 8-wide AVX2 (NO FMA, split Z-faces to avoid register spills) for a constant-`floor_y` run.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -843,22 +926,6 @@ unsafe fn add_y_run_avx2(
     let v_az = _mm256_set1_ps(az);
     let v_amp = _mm256_set1_ps(amp);
     let v_ones = _mm256_set1_ps(1.0);
-    let d0 = _mm256_set1_ps(d[0]);
-    let d1 = _mm256_set1_ps(d[1]);
-    let d2 = _mm256_set1_ps(d[2]);
-    let d3 = _mm256_set1_ps(d[3]);
-    let d4 = _mm256_set1_ps(d[4]);
-    let d5 = _mm256_set1_ps(d[5]);
-    let d6 = _mm256_set1_ps(d[6]);
-    let d7 = _mm256_set1_ps(d[7]);
-    let g0 = _mm256_set1_ps(gy[0]);
-    let g1 = _mm256_set1_ps(gy[1]);
-    let g2 = _mm256_set1_ps(gy[2]);
-    let g3 = _mm256_set1_ps(gy[3]);
-    let g4 = _mm256_set1_ps(gy[4]);
-    let g5 = _mm256_set1_ps(gy[5]);
-    let g6 = _mm256_set1_ps(gy[6]);
-    let g7 = _mm256_set1_ps(gy[7]);
 
     let mut i = 0usize;
     while i + 8 <= len {
@@ -866,22 +933,25 @@ unsafe fn add_y_run_avx2(
         let ay = _mm256_loadu_ps(y_alpha.as_ptr().add(i));
         let one = _mm256_sub_ps(rel, v_ones);
 
-        let c000 = _mm256_add_ps(d0, _mm256_mul_ps(g0, rel));
-        let c100 = _mm256_add_ps(d1, _mm256_mul_ps(g1, rel));
-        let c010 = _mm256_add_ps(d2, _mm256_mul_ps(g2, one));
-        let c110 = _mm256_add_ps(d3, _mm256_mul_ps(g3, one));
-        let c001 = _mm256_add_ps(d4, _mm256_mul_ps(g4, rel));
-        let c101 = _mm256_add_ps(d5, _mm256_mul_ps(g5, rel));
-        let c011 = _mm256_add_ps(d6, _mm256_mul_ps(g6, one));
-        let c111 = _mm256_add_ps(d7, _mm256_mul_ps(g7, one));
+        let ly0 = {
+            let c000 = _mm256_add_ps(_mm256_set1_ps(d[0]), _mm256_mul_ps(_mm256_set1_ps(gy[0]), rel));
+            let c100 = _mm256_add_ps(_mm256_set1_ps(d[1]), _mm256_mul_ps(_mm256_set1_ps(gy[1]), rel));
+            let lx00 = _mm256_add_ps(c000, _mm256_mul_ps(v_ax, _mm256_sub_ps(c100, c000)));
+            let c010 = _mm256_add_ps(_mm256_set1_ps(d[2]), _mm256_mul_ps(_mm256_set1_ps(gy[2]), one));
+            let c110 = _mm256_add_ps(_mm256_set1_ps(d[3]), _mm256_mul_ps(_mm256_set1_ps(gy[3]), one));
+            let lx10 = _mm256_add_ps(c010, _mm256_mul_ps(v_ax, _mm256_sub_ps(c110, c010)));
+            _mm256_add_ps(lx00, _mm256_mul_ps(ay, _mm256_sub_ps(lx10, lx00)))
+        };
 
-        let lx00 = _mm256_add_ps(c000, _mm256_mul_ps(v_ax, _mm256_sub_ps(c100, c000)));
-        let lx10 = _mm256_add_ps(c010, _mm256_mul_ps(v_ax, _mm256_sub_ps(c110, c010)));
-        let ly0 = _mm256_add_ps(lx00, _mm256_mul_ps(ay, _mm256_sub_ps(lx10, lx00)));
-
-        let lx01 = _mm256_add_ps(c001, _mm256_mul_ps(v_ax, _mm256_sub_ps(c101, c001)));
-        let lx11 = _mm256_add_ps(c011, _mm256_mul_ps(v_ax, _mm256_sub_ps(c111, c011)));
-        let ly1 = _mm256_add_ps(lx01, _mm256_mul_ps(ay, _mm256_sub_ps(lx11, lx01)));
+        let ly1 = {
+            let c001 = _mm256_add_ps(_mm256_set1_ps(d[4]), _mm256_mul_ps(_mm256_set1_ps(gy[4]), rel));
+            let c101 = _mm256_add_ps(_mm256_set1_ps(d[5]), _mm256_mul_ps(_mm256_set1_ps(gy[5]), rel));
+            let lx01 = _mm256_add_ps(c001, _mm256_mul_ps(v_ax, _mm256_sub_ps(c101, c001)));
+            let c011 = _mm256_add_ps(_mm256_set1_ps(d[6]), _mm256_mul_ps(_mm256_set1_ps(gy[6]), one));
+            let c111 = _mm256_add_ps(_mm256_set1_ps(d[7]), _mm256_mul_ps(_mm256_set1_ps(gy[7]), one));
+            let lx11 = _mm256_add_ps(c011, _mm256_mul_ps(v_ax, _mm256_sub_ps(c111, c011)));
+            _mm256_add_ps(lx01, _mm256_mul_ps(ay, _mm256_sub_ps(lx11, lx01)))
+        };
 
         let val = _mm256_add_ps(ly0, _mm256_mul_ps(v_az, _mm256_sub_ps(ly1, ly0)));
         let cur = _mm256_loadu_ps(dst.as_ptr().add(i));
@@ -894,7 +964,7 @@ unsafe fn add_y_run_avx2(
     }
 }
 
-/// Exact IEEE-754 4-wide SSE2 evaluation of a constant-`floor_y` Y-run.
+/// Exact IEEE-754 4-wide SSE2 evaluation (split Z-faces to avoid register spills).
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -917,43 +987,30 @@ fn add_y_run_sse2(
             let v_az = _mm_set1_ps(az);
             let v_amp = _mm_set1_ps(amp);
             let v_ones = _mm_set1_ps(1.0);
-            let d0 = _mm_set1_ps(d[0]);
-            let d1 = _mm_set1_ps(d[1]);
-            let d2 = _mm_set1_ps(d[2]);
-            let d3 = _mm_set1_ps(d[3]);
-            let d4 = _mm_set1_ps(d[4]);
-            let d5 = _mm_set1_ps(d[5]);
-            let d6 = _mm_set1_ps(d[6]);
-            let d7 = _mm_set1_ps(d[7]);
-            let g0 = _mm_set1_ps(gy[0]);
-            let g1 = _mm_set1_ps(gy[1]);
-            let g2 = _mm_set1_ps(gy[2]);
-            let g3 = _mm_set1_ps(gy[3]);
-            let g4 = _mm_set1_ps(gy[4]);
-            let g5 = _mm_set1_ps(gy[5]);
-            let g6 = _mm_set1_ps(gy[6]);
-            let g7 = _mm_set1_ps(gy[7]);
             while i + 4 <= len {
                 let rel = _mm_loadu_ps(y_rel.as_ptr().add(i));
                 let ay = _mm_loadu_ps(y_alpha.as_ptr().add(i));
                 let one = _mm_sub_ps(rel, v_ones);
 
-                let c000 = _mm_add_ps(d0, _mm_mul_ps(g0, rel));
-                let c100 = _mm_add_ps(d1, _mm_mul_ps(g1, rel));
-                let c010 = _mm_add_ps(d2, _mm_mul_ps(g2, one));
-                let c110 = _mm_add_ps(d3, _mm_mul_ps(g3, one));
-                let c001 = _mm_add_ps(d4, _mm_mul_ps(g4, rel));
-                let c101 = _mm_add_ps(d5, _mm_mul_ps(g5, rel));
-                let c011 = _mm_add_ps(d6, _mm_mul_ps(g6, one));
-                let c111 = _mm_add_ps(d7, _mm_mul_ps(g7, one));
+                let ly0 = {
+                    let c000 = _mm_add_ps(_mm_set1_ps(d[0]), _mm_mul_ps(_mm_set1_ps(gy[0]), rel));
+                    let c100 = _mm_add_ps(_mm_set1_ps(d[1]), _mm_mul_ps(_mm_set1_ps(gy[1]), rel));
+                    let lx00 = _mm_add_ps(c000, _mm_mul_ps(v_ax, _mm_sub_ps(c100, c000)));
+                    let c010 = _mm_add_ps(_mm_set1_ps(d[2]), _mm_mul_ps(_mm_set1_ps(gy[2]), one));
+                    let c110 = _mm_add_ps(_mm_set1_ps(d[3]), _mm_mul_ps(_mm_set1_ps(gy[3]), one));
+                    let lx10 = _mm_add_ps(c010, _mm_mul_ps(v_ax, _mm_sub_ps(c110, c010)));
+                    _mm_add_ps(lx00, _mm_mul_ps(ay, _mm_sub_ps(lx10, lx00)))
+                };
 
-                let lx00 = _mm_add_ps(c000, _mm_mul_ps(v_ax, _mm_sub_ps(c100, c000)));
-                let lx10 = _mm_add_ps(c010, _mm_mul_ps(v_ax, _mm_sub_ps(c110, c010)));
-                let ly0 = _mm_add_ps(lx00, _mm_mul_ps(ay, _mm_sub_ps(lx10, lx00)));
-
-                let lx01 = _mm_add_ps(c001, _mm_mul_ps(v_ax, _mm_sub_ps(c101, c001)));
-                let lx11 = _mm_add_ps(c011, _mm_mul_ps(v_ax, _mm_sub_ps(c111, c011)));
-                let ly1 = _mm_add_ps(lx01, _mm_mul_ps(ay, _mm_sub_ps(lx11, lx01)));
+                let ly1 = {
+                    let c001 = _mm_add_ps(_mm_set1_ps(d[4]), _mm_mul_ps(_mm_set1_ps(gy[4]), rel));
+                    let c101 = _mm_add_ps(_mm_set1_ps(d[5]), _mm_mul_ps(_mm_set1_ps(gy[5]), rel));
+                    let lx01 = _mm_add_ps(c001, _mm_mul_ps(v_ax, _mm_sub_ps(c101, c001)));
+                    let c011 = _mm_add_ps(_mm_set1_ps(d[6]), _mm_mul_ps(_mm_set1_ps(gy[6]), one));
+                    let c111 = _mm_add_ps(_mm_set1_ps(d[7]), _mm_mul_ps(_mm_set1_ps(gy[7]), one));
+                    let lx11 = _mm_add_ps(c011, _mm_mul_ps(v_ax, _mm_sub_ps(c111, c011)));
+                    _mm_add_ps(lx01, _mm_mul_ps(ay, _mm_sub_ps(lx11, lx01)))
+                };
 
                 let val = _mm_add_ps(ly0, _mm_mul_ps(v_az, _mm_sub_ps(ly1, ly0)));
                 let cur = _mm_loadu_ps(dst.as_ptr().add(i));
@@ -984,43 +1041,203 @@ fn add_y_run_sse2(
     }
 }
 
-/// Exact IEEE-754 4-corner SSE2 evaluation for a single Y sample (`run_len == 1`).
+/// Exact IEEE-754 8-wide AVX2 (NO FMA) batch evaluation of 8 scattered `run_len == 1` Y points.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_points_8_avx2(
+    pt_d: &[[f32; 8]; 8],
+    pt_gy: &[[f32; 8]; 8],
+    pt_ay: &[f32; 8],
+    pt_rel: &[f32; 8],
+    ax: f32,
+    az: f32,
+    amp: f32,
+    out: &mut [f32; 8],
+) {
+    use std::arch::x86_64::*;
+    let v_ax = _mm256_set1_ps(ax);
+    let v_az = _mm256_set1_ps(az);
+    let v_amp = _mm256_set1_ps(amp);
+    let v_ones = _mm256_set1_ps(1.0);
+    let rel = _mm256_loadu_ps(pt_rel.as_ptr());
+    let ay = _mm256_loadu_ps(pt_ay.as_ptr());
+    let one = _mm256_sub_ps(rel, v_ones);
+
+    let ly0 = {
+        let c000 = _mm256_add_ps(_mm256_loadu_ps(pt_d[0].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[0].as_ptr()), rel));
+        let c100 = _mm256_add_ps(_mm256_loadu_ps(pt_d[1].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[1].as_ptr()), rel));
+        let lx00 = _mm256_add_ps(c000, _mm256_mul_ps(v_ax, _mm256_sub_ps(c100, c000)));
+        let c010 = _mm256_add_ps(_mm256_loadu_ps(pt_d[2].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[2].as_ptr()), one));
+        let c110 = _mm256_add_ps(_mm256_loadu_ps(pt_d[3].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[3].as_ptr()), one));
+        let lx10 = _mm256_add_ps(c010, _mm256_mul_ps(v_ax, _mm256_sub_ps(c110, c010)));
+        _mm256_add_ps(lx00, _mm256_mul_ps(ay, _mm256_sub_ps(lx10, lx00)))
+    };
+
+    let ly1 = {
+        let c001 = _mm256_add_ps(_mm256_loadu_ps(pt_d[4].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[4].as_ptr()), rel));
+        let c101 = _mm256_add_ps(_mm256_loadu_ps(pt_d[5].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[5].as_ptr()), rel));
+        let lx01 = _mm256_add_ps(c001, _mm256_mul_ps(v_ax, _mm256_sub_ps(c101, c001)));
+        let c011 = _mm256_add_ps(_mm256_loadu_ps(pt_d[6].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[6].as_ptr()), one));
+        let c111 = _mm256_add_ps(_mm256_loadu_ps(pt_d[7].as_ptr()), _mm256_mul_ps(_mm256_loadu_ps(pt_gy[7].as_ptr()), one));
+        let lx11 = _mm256_add_ps(c011, _mm256_mul_ps(v_ax, _mm256_sub_ps(c111, c011)));
+        _mm256_add_ps(lx01, _mm256_mul_ps(ay, _mm256_sub_ps(lx11, lx01)))
+    };
+
+    let val = _mm256_add_ps(ly0, _mm256_mul_ps(v_az, _mm256_sub_ps(ly1, ly0)));
+    _mm256_storeu_ps(out.as_mut_ptr(), _mm256_mul_ps(v_amp, val));
+}
+
+/// Exact IEEE-754 4-wide SSE2 batch evaluation of 4 scattered `run_len == 1` Y points.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_point_sse2(
-    d: &[f32; 8],
-    gy: &[f32; 8],
+fn eval_points_4_sse2(
+    pt_d: &[[f32; 8]; 8],
+    pt_gy: &[[f32; 8]; 8],
+    pt_ay: &[f32; 8],
+    pt_rel: &[f32; 8],
+    offset: usize,
     ax: f32,
-    ay: f32,
     az: f32,
-    rel_y: f32,
-) -> f32 {
+    amp: f32,
+    out: &mut [f32; 4],
+) {
     use std::arch::x86_64::*;
-    let one = rel_y - 1.0;
     unsafe {
-        let d_lo = _mm_set_ps(d[6], d[4], d[2], d[0]);
-        let g_lo = _mm_set_ps(gy[6], gy[4], gy[2], gy[0]);
-        let d_hi = _mm_set_ps(d[7], d[5], d[3], d[1]);
-        let g_hi = _mm_set_ps(gy[7], gy[5], gy[3], gy[1]);
-        let r_vec = _mm_set_ps(one, rel_y, one, rel_y);
-
-        let lo_x = _mm_add_ps(d_lo, _mm_mul_ps(g_lo, r_vec));
-        let hi_x = _mm_add_ps(d_hi, _mm_mul_ps(g_hi, r_vec));
         let v_ax = _mm_set1_ps(ax);
-        let lx = _mm_add_ps(lo_x, _mm_mul_ps(v_ax, _mm_sub_ps(hi_x, lo_x)));
+        let v_az = _mm_set1_ps(az);
+        let v_amp = _mm_set1_ps(amp);
+        let v_ones = _mm_set1_ps(1.0);
+        let rel = _mm_loadu_ps(pt_rel.as_ptr().add(offset));
+        let ay = _mm_loadu_ps(pt_ay.as_ptr().add(offset));
+        let one = _mm_sub_ps(rel, v_ones);
 
-        let even = _mm_shuffle_ps(lx, lx, 0b10_00_10_00);
-        let odd = _mm_shuffle_ps(lx, lx, 0b11_01_11_01);
-        let v_ay = _mm_set1_ps(ay);
-        let ly = _mm_add_ps(even, _mm_mul_ps(v_ay, _mm_sub_ps(odd, even)));
-        let ly0 = _mm_cvtss_f32(ly);
-        let ly1 = _mm_cvtss_f32(_mm_shuffle_ps(ly, ly, 1));
-        ly0 + az * (ly1 - ly0)
+        let ly0 = {
+            let c000 = _mm_add_ps(_mm_loadu_ps(pt_d[0].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[0].as_ptr().add(offset)), rel));
+            let c100 = _mm_add_ps(_mm_loadu_ps(pt_d[1].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[1].as_ptr().add(offset)), rel));
+            let lx00 = _mm_add_ps(c000, _mm_mul_ps(v_ax, _mm_sub_ps(c100, c000)));
+            let c010 = _mm_add_ps(_mm_loadu_ps(pt_d[2].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[2].as_ptr().add(offset)), one));
+            let c110 = _mm_add_ps(_mm_loadu_ps(pt_d[3].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[3].as_ptr().add(offset)), one));
+            let lx10 = _mm_add_ps(c010, _mm_mul_ps(v_ax, _mm_sub_ps(c110, c010)));
+            _mm_add_ps(lx00, _mm_mul_ps(ay, _mm_sub_ps(lx10, lx00)))
+        };
+
+        let ly1 = {
+            let c001 = _mm_add_ps(_mm_loadu_ps(pt_d[4].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[4].as_ptr().add(offset)), rel));
+            let c101 = _mm_add_ps(_mm_loadu_ps(pt_d[5].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[5].as_ptr().add(offset)), rel));
+            let lx01 = _mm_add_ps(c001, _mm_mul_ps(v_ax, _mm_sub_ps(c101, c001)));
+            let c011 = _mm_add_ps(_mm_loadu_ps(pt_d[6].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[6].as_ptr().add(offset)), one));
+            let c111 = _mm_add_ps(_mm_loadu_ps(pt_d[7].as_ptr().add(offset)), _mm_mul_ps(_mm_loadu_ps(pt_gy[7].as_ptr().add(offset)), one));
+            let lx11 = _mm_add_ps(c011, _mm_mul_ps(v_ax, _mm_sub_ps(c111, c011)));
+            _mm_add_ps(lx01, _mm_mul_ps(ay, _mm_sub_ps(lx11, lx01)))
+        };
+
+        let val = _mm_add_ps(ly0, _mm_mul_ps(v_az, _mm_sub_ps(ly1, ly0)));
+        _mm_storeu_ps(out.as_mut_ptr(), _mm_mul_ps(v_amp, val));
     }
 }
 
-/// Shared body of `addToVolumeVanilla` with SoA Y-terms and exact IEEE-754 SIMD.
+#[derive(Default)]
+struct PointBatch {
+    n: usize,
+    idx: [usize; 8],
+    d: [[f32; 8]; 8],
+    gy: [[f32; 8]; 8],
+    ay: [f32; 8],
+    rel: [f32; 8],
+}
+
+impl PointBatch {
+    #[inline]
+    fn push(
+        &mut self,
+        col: &mut [f32],
+        col_idx: usize,
+        d: &[f32; 8],
+        gy: &[f32; 8],
+        ay: f32,
+        rel: f32,
+        ax: f32,
+        az: f32,
+        amp: f32,
+        avx2: bool,
+    ) {
+        let k = self.n;
+        self.idx[k] = col_idx;
+        for c in 0..8 {
+            self.d[c][k] = d[c];
+            self.gy[c][k] = gy[c];
+        }
+        self.ay[k] = ay;
+        self.rel[k] = rel;
+        self.n = k + 1;
+        #[cfg(target_arch = "x86_64")]
+        let cap = if avx2 { 8 } else { 4 };
+        #[cfg(not(target_arch = "x86_64"))]
+        let cap = 4;
+        if self.n == cap {
+            self.flush(col, ax, az, amp, avx2);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, col: &mut [f32], ax: f32, az: f32, amp: f32, avx2: bool) {
+        let n = self.n;
+        if n == 0 {
+            return;
+        }
+        self.n = 0;
+        let mut i = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        {
+            if n == 8 && avx2 {
+                let mut vals = [0.0f32; 8];
+                unsafe {
+                    eval_points_8_avx2(&self.d, &self.gy, &self.ay, &self.rel, ax, az, amp, &mut vals);
+                }
+                for m in 0..8 {
+                    let ci = self.idx[m];
+                    col[ci] = col[ci] + vals[m];
+                }
+                return;
+            }
+            if n - i >= 4 {
+                let mut vals = [0.0f32; 4];
+                eval_points_4_sse2(&self.d, &self.gy, &self.ay, &self.rel, i, ax, az, amp, &mut vals);
+                for m in 0..4 {
+                    let ci = self.idx[i + m];
+                    col[ci] = col[ci] + vals[m];
+                }
+                i += 4;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = avx2;
+        while i < n {
+            let rel_y = self.rel[i];
+            let one = rel_y - 1.0;
+            let value = lerp3(
+                ax,
+                self.ay[i],
+                az,
+                self.d[0][i] + self.gy[0][i] * rel_y,
+                self.d[1][i] + self.gy[1][i] * rel_y,
+                self.d[2][i] + self.gy[2][i] * one,
+                self.d[3][i] + self.gy[3][i] * one,
+                self.d[4][i] + self.gy[4][i] * rel_y,
+                self.d[5][i] + self.gy[5][i] * rel_y,
+                self.d[6][i] + self.gy[6][i] * one,
+                self.d[7][i] + self.gy[7][i] * one,
+            );
+            let ci = self.idx[i];
+            col[ci] = col[ci] + amp * value;
+            i += 1;
+        }
+    }
+}
+
+/// Shared body of `addToVolumeVanilla` with SoA Y-terms, column `dot_xz` LUTs, and zero-spill AVX2/SSE2.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn add_volume_body(
@@ -1089,26 +1306,53 @@ fn add_volume_body(
 
     #[cfg(target_arch = "x86_64")]
     let avx2 = has_avx2();
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
 
     for iz in 0..vol.sz {
         let z = wrap(vol.block_z(iz) as f64 * xz_scale) + base.offset_z;
         let floor_z = floor(z);
+        let fz = (floor_z & 0xFF) as usize;
         let rel_z = (z - floor_z as f64) as f32;
         let alpha_z = smoothstep(rel_z);
         for &(x0, x1, rel_x, alpha_x) in x_terms.iter() {
+            let (dot_00, dot_10, dot_01, dot_11) = dot_xz_luts(rel_x, rel_z);
             let mut prev_floor_y: Option<i32> = None;
             let mut d = [0f32; 8];
             let mut gy = [0f32; 8];
             let col = &mut out[index..index + sy];
+            let mut batch = PointBatch::default();
             let mut iy = 0usize;
             while iy < sy {
                 let floor_y = y_floor[iy];
                 match prev_floor_y {
                     Some(prev) if prev.wrapping_add(1) == floor_y => {
-                        step_corner_terms_y(base, x0, x1, floor_y, floor_z, rel_x, rel_z, &mut d, &mut gy);
+                        step_corner_terms_y_lut(
+                            base,
+                            x0 as usize,
+                            x1 as usize,
+                            floor_y,
+                            fz,
+                            &dot_00,
+                            &dot_10,
+                            &dot_01,
+                            &dot_11,
+                            &mut d,
+                            &mut gy,
+                        );
                     }
                     _ => {
-                        let (nd, ng) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
+                        let (nd, ng) = corner_terms_lut(
+                            base,
+                            x0 as usize,
+                            x1 as usize,
+                            floor_y,
+                            fz,
+                            &dot_00,
+                            &dot_10,
+                            &dot_01,
+                            &dot_11,
+                        );
                         d = nd;
                         gy = ng;
                     }
@@ -1120,6 +1364,21 @@ fn add_volume_body(
                     iy += 1;
                 }
                 let run_len = iy - run_start;
+                if run_len == 1 {
+                    batch.push(
+                        col,
+                        run_start,
+                        &d,
+                        &gy,
+                        y_alpha[run_start],
+                        y_rel[run_start],
+                        alpha_x,
+                        alpha_z,
+                        amplitude,
+                        avx2,
+                    );
+                    continue;
+                }
                 #[cfg(target_arch = "x86_64")]
                 {
                     if run_len >= 8 && avx2 {
@@ -1150,13 +1409,7 @@ fn add_volume_body(
                         );
                         continue;
                     }
-                    if run_len == 1 {
-                        let val = eval_point_sse2(&d, &gy, alpha_x, y_alpha[run_start], alpha_z, y_rel[run_start]);
-                        col[run_start] = col[run_start] + amplitude * val;
-                        continue;
-                    }
                 }
-                let _ = run_len;
                 for k in run_start..iy {
                     let rel_y = y_rel[k];
                     let one = rel_y - 1.0;
@@ -1176,26 +1429,53 @@ fn add_volume_body(
                     col[k] = col[k] + amplitude * value;
                 }
             }
+            batch.flush(col, alpha_x, alpha_z, amplitude, avx2);
             index += sy;
         }
     }
 }
 
-/// Masked `addToVolumeVanilla`: skips columns and Y points where `mask[i] != want`.
+#[inline]
+fn mask_matches<const BITMASK: bool>(m: u8, arg: u8) -> bool {
+    if BITMASK {
+        (m & arg) != 0
+    } else {
+        m == arg
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColSpan {
+    lo: u16,
+    hi: u16,
+}
+
+impl ColSpan {
+    const EMPTY: Self = Self { lo: u16::MAX, hi: 0 };
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.lo == u16::MAX
+    }
+}
+
+/// Masked `addToVolumeVanilla`: skips dead columns/Y spans and vectorizes active Y runs.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn add_volume_body_masked(
+fn add_volume_body_masked<const BITMASK: bool>(
     base: &GradientBase,
     out: &mut [f32],
     vol: &Vol,
     xz_scale: f64,
     amplitude: f32,
     y_const: bool,
+    y_lo: usize,
     y_floor: &[i32],
     y_alpha: &[f32],
     y_rel: &[f32],
     mask: &[u8],
-    want: u8,
+    arg: u8,
+    col_spans: &[ColSpan],
 ) {
     let sy = vol.sy as usize;
     let sx = vol.sx as usize;
@@ -1217,6 +1497,7 @@ fn add_volume_body_masked(
     }
 
     let mut index = 0usize;
+    let mut col_idx = 0usize;
     if y_const {
         let (floor_y, alpha_y, rel_y) = (y_floor[0], y_alpha[0], y_rel[0]);
         let one = rel_y - 1.0;
@@ -1226,11 +1507,14 @@ fn add_volume_body_masked(
             let rel_z = (z - floor_z as f64) as f32;
             let alpha_z = smoothstep(rel_z);
             for &(x0, x1, rel_x, alpha_x) in x_terms.iter() {
-                let m_col = &mask[index..index + sy];
-                if !m_col.contains(&want) {
+                let span = col_spans[col_idx];
+                col_idx += 1;
+                if span.is_empty() {
                     index += sy;
                     continue;
                 }
+                let lo = span.lo as usize;
+                let hi = span.hi as usize;
                 let (d, gy) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
                 let value = lerp3(
                     alpha_x,
@@ -1246,8 +1530,8 @@ fn add_volume_body_masked(
                     d[7] + gy[7] * one,
                 );
                 let delta = amplitude * value;
-                for (o, &m) in out[index..index + sy].iter_mut().zip(m_col) {
-                    if m == want {
+                for (o, &m) in out[index + lo..=index + hi].iter_mut().zip(&mask[index + lo..=index + hi]) {
+                    if mask_matches::<BITMASK>(m, arg) {
                         *o = *o + delta;
                     }
                 }
@@ -1257,54 +1541,150 @@ fn add_volume_body_masked(
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = has_avx2();
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+
     for iz in 0..vol.sz {
         let z = wrap(vol.block_z(iz) as f64 * xz_scale) + base.offset_z;
         let floor_z = floor(z);
+        let fz = (floor_z & 0xFF) as usize;
         let rel_z = (z - floor_z as f64) as f32;
         let alpha_z = smoothstep(rel_z);
         for &(x0, x1, rel_x, alpha_x) in x_terms.iter() {
-            let m_col = &mask[index..index + sy];
-            if !m_col.contains(&want) {
+            let span = col_spans[col_idx];
+            col_idx += 1;
+            if span.is_empty() {
                 index += sy;
                 continue;
             }
+            let lo = span.lo as usize;
+            let hi = span.hi as usize;
+            let m_col = &mask[index..index + sy];
+            let col = &mut out[index..index + sy];
+            let (dot_00, dot_10, dot_01, dot_11) = dot_xz_luts(rel_x, rel_z);
             let mut prev_floor_y: Option<i32> = None;
             let mut d = [0f32; 8];
             let mut gy = [0f32; 8];
-            let col = &mut out[index..index + sy];
-            for iy in 0..sy {
-                if m_col[iy] != want {
+            let mut batch = PointBatch::default();
+            let mut iy = lo;
+            while iy <= hi {
+                if !mask_matches::<BITMASK>(m_col[iy], arg) {
+                    iy += 1;
                     continue;
                 }
-                let floor_y = y_floor[iy];
+                let yt = iy - y_lo;
+                let floor_y = y_floor[yt];
                 match prev_floor_y {
+                    Some(prev) if prev == floor_y => {}
                     Some(prev) if prev.wrapping_add(1) == floor_y => {
-                        step_corner_terms_y(base, x0, x1, floor_y, floor_z, rel_x, rel_z, &mut d, &mut gy);
+                        step_corner_terms_y_lut(
+                            base,
+                            x0 as usize,
+                            x1 as usize,
+                            floor_y,
+                            fz,
+                            &dot_00,
+                            &dot_10,
+                            &dot_01,
+                            &dot_11,
+                            &mut d,
+                            &mut gy,
+                        );
                     }
                     _ => {
-                        let (nd, ng) = corner_terms(base, x0, x1, floor_y, floor_z, rel_x, rel_z);
+                        let (nd, ng) = corner_terms_lut(
+                            base,
+                            x0 as usize,
+                            x1 as usize,
+                            floor_y,
+                            fz,
+                            &dot_00,
+                            &dot_10,
+                            &dot_01,
+                            &dot_11,
+                        );
                         d = nd;
                         gy = ng;
                     }
                 }
                 prev_floor_y = Some(floor_y);
-                let rel_y = y_rel[iy];
-                let one = rel_y - 1.0;
-                let value = lerp3(
-                    alpha_x,
-                    y_alpha[iy],
-                    alpha_z,
-                    d[0] + gy[0] * rel_y,
-                    d[1] + gy[1] * rel_y,
-                    d[2] + gy[2] * one,
-                    d[3] + gy[3] * one,
-                    d[4] + gy[4] * rel_y,
-                    d[5] + gy[5] * rel_y,
-                    d[6] + gy[6] * one,
-                    d[7] + gy[7] * one,
-                );
-                col[iy] = col[iy] + amplitude * value;
+                let run_start = iy;
+                iy += 1;
+                while iy <= hi && mask_matches::<BITMASK>(m_col[iy], arg) && y_floor[iy - y_lo] == floor_y {
+                    iy += 1;
+                }
+                let run_len = iy - run_start;
+                let yt_start = run_start - y_lo;
+                let yt_end = iy - y_lo;
+                if run_len == 1 {
+                    batch.push(
+                        col,
+                        run_start,
+                        &d,
+                        &gy,
+                        y_alpha[yt_start],
+                        y_rel[yt_start],
+                        alpha_x,
+                        alpha_z,
+                        amplitude,
+                        avx2,
+                    );
+                    continue;
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if run_len >= 8 && avx2 {
+                        unsafe {
+                            add_y_run_avx2(
+                                &mut col[run_start..iy],
+                                &y_alpha[yt_start..yt_end],
+                                &y_rel[yt_start..yt_end],
+                                &d,
+                                &gy,
+                                alpha_x,
+                                alpha_z,
+                                amplitude,
+                            );
+                        }
+                        continue;
+                    }
+                    if run_len >= 4 {
+                        add_y_run_sse2(
+                            &mut col[run_start..iy],
+                            &y_alpha[yt_start..yt_end],
+                            &y_rel[yt_start..yt_end],
+                            &d,
+                            &gy,
+                            alpha_x,
+                            alpha_z,
+                            amplitude,
+                        );
+                        continue;
+                    }
+                }
+                for k in run_start..iy {
+                    let yt_k = k - y_lo;
+                    let rel_y = y_rel[yt_k];
+                    let one = rel_y - 1.0;
+                    let value = lerp3(
+                        alpha_x,
+                        y_alpha[yt_k],
+                        alpha_z,
+                        d[0] + gy[0] * rel_y,
+                        d[1] + gy[1] * rel_y,
+                        d[2] + gy[2] * one,
+                        d[3] + gy[3] * one,
+                        d[4] + gy[4] * rel_y,
+                        d[5] + gy[5] * rel_y,
+                        d[6] + gy[6] * one,
+                        d[7] + gy[7] * one,
+                    );
+                    col[k] = col[k] + amplitude * value;
+                }
             }
+            batch.flush(col, alpha_x, alpha_z, amplitude, avx2);
             index += sy;
         }
     }
@@ -1320,22 +1700,30 @@ fn run_with_y_terms(
     amplitude: f32,
     mut make_y: impl FnMut(i32) -> (i32, f32, f32),
 ) {
+    use std::mem::MaybeUninit;
     let sy = vol.sy as usize;
     let y_const = vol.sy == 1 || y_scale == 0.0;
     if y_const {
         let (f, a, r) = make_y(0);
         add_volume_body(base, out, vol, xz_scale, amplitude, true, &[f], &[a], &[r]);
     } else if sy <= 512 {
-        let mut f_stack = [0i32; 512];
-        let mut a_stack = [0f32; 512];
-        let mut r_stack = [0f32; 512];
+        let mut f_stack = [const { MaybeUninit::<i32>::uninit() }; 512];
+        let mut a_stack = [const { MaybeUninit::<f32>::uninit() }; 512];
+        let mut r_stack = [const { MaybeUninit::<f32>::uninit() }; 512];
         for iy in 0..sy {
             let (f, a, r) = make_y(iy as i32);
-            f_stack[iy] = f;
-            a_stack[iy] = a;
-            r_stack[iy] = r;
+            f_stack[iy].write(f);
+            a_stack[iy].write(a);
+            r_stack[iy].write(r);
         }
-        add_volume_body(base, out, vol, xz_scale, amplitude, false, &f_stack[..sy], &a_stack[..sy], &r_stack[..sy]);
+        let (f_slice, a_slice, r_slice) = unsafe {
+            (
+                std::slice::from_raw_parts(f_stack.as_ptr() as *const i32, sy),
+                std::slice::from_raw_parts(a_stack.as_ptr() as *const f32, sy),
+                std::slice::from_raw_parts(r_stack.as_ptr() as *const f32, sy),
+            )
+        };
+        add_volume_body(base, out, vol, xz_scale, amplitude, false, f_slice, a_slice, r_slice);
     } else {
         let mut f_vec = Vec::with_capacity(sy);
         let mut a_vec = Vec::with_capacity(sy);
@@ -1352,7 +1740,7 @@ fn run_with_y_terms(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn run_with_y_terms_masked(
+fn run_with_y_terms_masked<const BITMASK: bool>(
     base: &GradientBase,
     out: &mut [f32],
     vol: &Vol,
@@ -1360,36 +1748,89 @@ fn run_with_y_terms_masked(
     y_scale: f64,
     amplitude: f32,
     mask: &[u8],
-    want: u8,
+    arg: u8,
+    y_lo: usize,
+    y_hi: usize,
+    col_spans: &[ColSpan],
     mut make_y: impl FnMut(i32) -> (i32, f32, f32),
 ) {
-    let sy = vol.sy as usize;
+    use std::mem::MaybeUninit;
+    let sub_len = y_hi + 1 - y_lo;
     let y_const = vol.sy == 1 || y_scale == 0.0;
     if y_const {
         let (f, a, r) = make_y(0);
-        add_volume_body_masked(base, out, vol, xz_scale, amplitude, true, &[f], &[a], &[r], mask, want);
-    } else if sy <= 512 {
-        let mut f_stack = [0i32; 512];
-        let mut a_stack = [0f32; 512];
-        let mut r_stack = [0f32; 512];
-        for iy in 0..sy {
-            let (f, a, r) = make_y(iy as i32);
-            f_stack[iy] = f;
-            a_stack[iy] = a;
-            r_stack[iy] = r;
+        add_volume_body_masked::<BITMASK>(
+            base,
+            out,
+            vol,
+            xz_scale,
+            amplitude,
+            true,
+            0,
+            &[f],
+            &[a],
+            &[r],
+            mask,
+            arg,
+            col_spans,
+        );
+    } else if sub_len <= 512 {
+        let mut f_stack = [const { MaybeUninit::<i32>::uninit() }; 512];
+        let mut a_stack = [const { MaybeUninit::<f32>::uninit() }; 512];
+        let mut r_stack = [const { MaybeUninit::<f32>::uninit() }; 512];
+        for k in 0..sub_len {
+            let (f, a, r) = make_y((y_lo + k) as i32);
+            f_stack[k].write(f);
+            a_stack[k].write(a);
+            r_stack[k].write(r);
         }
-        add_volume_body_masked(base, out, vol, xz_scale, amplitude, false, &f_stack[..sy], &a_stack[..sy], &r_stack[..sy], mask, want);
+        let (f_slice, a_slice, r_slice) = unsafe {
+            (
+                std::slice::from_raw_parts(f_stack.as_ptr() as *const i32, sub_len),
+                std::slice::from_raw_parts(a_stack.as_ptr() as *const f32, sub_len),
+                std::slice::from_raw_parts(r_stack.as_ptr() as *const f32, sub_len),
+            )
+        };
+        add_volume_body_masked::<BITMASK>(
+            base,
+            out,
+            vol,
+            xz_scale,
+            amplitude,
+            false,
+            y_lo,
+            f_slice,
+            a_slice,
+            r_slice,
+            mask,
+            arg,
+            col_spans,
+        );
     } else {
-        let mut f_vec = Vec::with_capacity(sy);
-        let mut a_vec = Vec::with_capacity(sy);
-        let mut r_vec = Vec::with_capacity(sy);
-        for iy in 0..vol.sy {
-            let (f, a, r) = make_y(iy);
+        let mut f_vec = Vec::with_capacity(sub_len);
+        let mut a_vec = Vec::with_capacity(sub_len);
+        let mut r_vec = Vec::with_capacity(sub_len);
+        for iy in y_lo..=y_hi {
+            let (f, a, r) = make_y(iy as i32);
             f_vec.push(f);
             a_vec.push(a);
             r_vec.push(r);
         }
-        add_volume_body_masked(base, out, vol, xz_scale, amplitude, false, &f_vec, &a_vec, &r_vec, mask, want);
+        add_volume_body_masked::<BITMASK>(
+            base,
+            out,
+            vol,
+            xz_scale,
+            amplitude,
+            false,
+            y_lo,
+            &f_vec,
+            &a_vec,
+            &r_vec,
+            mask,
+            arg,
+            col_spans,
+        );
     }
 }
 
@@ -1413,7 +1854,7 @@ impl PerlinNoise {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn add_to_volume_masked(
+    fn add_to_volume_masked<const BITMASK: bool>(
         &self,
         out: &mut [f32],
         vol: &Vol,
@@ -1421,15 +1862,31 @@ impl PerlinNoise {
         y_scale: f64,
         amplitude: f32,
         mask: &[u8],
-        want: u8,
+        arg: u8,
+        y_lo: usize,
+        y_hi: usize,
+        col_spans: &[ColSpan],
     ) {
         let base = &self.base;
-        run_with_y_terms_masked(base, out, vol, xz_scale, y_scale, amplitude, mask, want, |iy| {
-            let y = wrap(vol.block_y(iy) as f64 * y_scale) + base.offset_y;
-            let floor_y = floor(y);
-            let rel_y = (y - floor_y as f64) as f32;
-            (floor_y, smoothstep(rel_y), rel_y)
-        });
+        run_with_y_terms_masked::<BITMASK>(
+            base,
+            out,
+            vol,
+            xz_scale,
+            y_scale,
+            amplitude,
+            mask,
+            arg,
+            y_lo,
+            y_hi,
+            col_spans,
+            |iy| {
+                let y = wrap(vol.block_y(iy) as f64 * y_scale) + base.offset_y;
+                let floor_y = floor(y);
+                let rel_y = (y - floor_y as f64) as f32;
+                (floor_y, smoothstep(rel_y), rel_y)
+            },
+        );
     }
 }
 
@@ -1456,7 +1913,7 @@ impl SmearedPerlinNoise {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn add_to_volume_masked(
+    fn add_to_volume_masked<const BITMASK: bool>(
         &self,
         out: &mut [f32],
         vol: &Vol,
@@ -1464,18 +1921,34 @@ impl SmearedPerlinNoise {
         y_scale: f64,
         amplitude: f32,
         mask: &[u8],
-        want: u8,
+        arg: u8,
+        y_lo: usize,
+        y_hi: usize,
+        col_spans: &[ColSpan],
     ) {
         let base = &self.base;
-        run_with_y_terms_masked(base, out, vol, xz_scale, y_scale, amplitude, mask, want, |iy| {
-            let original_y = vol.block_y(iy) as f64 * y_scale;
-            let y = wrap(original_y) + base.offset_y;
-            let floor_y = floor(y);
-            let rel_y = y - floor_y as f64;
-            let alpha_y = smoothstep(rel_y as f32);
-            let fudged = (rel_y - self.compute_fudge_y(original_y, rel_y)) as f32;
-            (floor_y, alpha_y, fudged)
-        });
+        run_with_y_terms_masked::<BITMASK>(
+            base,
+            out,
+            vol,
+            xz_scale,
+            y_scale,
+            amplitude,
+            mask,
+            arg,
+            y_lo,
+            y_hi,
+            col_spans,
+            |iy| {
+                let original_y = vol.block_y(iy) as f64 * y_scale;
+                let y = wrap(original_y) + base.offset_y;
+                let floor_y = floor(y);
+                let rel_y = y - floor_y as f64;
+                let alpha_y = smoothstep(rel_y as f32);
+                let fudged = (rel_y - self.compute_fudge_y(original_y, rel_y)) as f32;
+                (floor_y, alpha_y, fudged)
+            },
+        );
     }
 }
 
@@ -1488,10 +1961,22 @@ impl Octave {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn add_to_volume_masked(&self, out: &mut [f32], vol: &Vol, xz: f64, y: f64, amp: f32, mask: &[u8], want: u8) {
+    fn add_to_volume_masked<const BITMASK: bool>(
+        &self,
+        out: &mut [f32],
+        vol: &Vol,
+        xz: f64,
+        y: f64,
+        amp: f32,
+        mask: &[u8],
+        arg: u8,
+        y_lo: usize,
+        y_hi: usize,
+        col_spans: &[ColSpan],
+    ) {
         match self {
-            Octave::Perlin(p) => p.add_to_volume_masked(out, vol, xz, y, amp, mask, want),
-            Octave::Smeared(s) => s.add_to_volume_masked(out, vol, xz, y, amp, mask, want),
+            Octave::Perlin(p) => p.add_to_volume_masked::<BITMASK>(out, vol, xz, y, amp, mask, arg, y_lo, y_hi, col_spans),
+            Octave::Smeared(s) => s.add_to_volume_masked::<BITMASK>(out, vol, xz, y, amp, mask, arg, y_lo, y_hi, col_spans),
         }
     }
 }
@@ -1519,14 +2004,78 @@ impl NoiseStack {
         mask: &[u8],
         want: u8,
     ) {
-        if !mask.contains(&want) {
+        self.add_to_volume_masked_impl::<false>(out, vol, xz, y, amplitude, mask, want);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_to_volume_masked_bit(
+        &self,
+        out: &mut [f32],
+        vol: &Vol,
+        xz: f64,
+        y: f64,
+        amplitude: f32,
+        mask: &[u8],
+        bit: u8,
+    ) {
+        self.add_to_volume_masked_impl::<true>(out, vol, xz, y, amplitude, mask, bit);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_to_volume_masked_impl<const BITMASK: bool>(
+        &self,
+        out: &mut [f32],
+        vol: &Vol,
+        xz: f64,
+        y: f64,
+        amplitude: f32,
+        mask: &[u8],
+        arg: u8,
+    ) {
+        let cols = (vol.sx * vol.sz) as usize;
+        let sy = vol.sy as usize;
+        if cols == 0 || sy == 0 {
+            return;
+        }
+        let mut spans_stack = [ColSpan::EMPTY; 256];
+        let mut spans_heap = Vec::new();
+        let col_spans: &mut [ColSpan] = if cols <= 256 {
+            &mut spans_stack[..cols]
+        } else {
+            spans_heap.resize(cols, ColSpan::EMPTY);
+            &mut spans_heap
+        };
+        let mut y_lo = usize::MAX;
+        let mut y_hi = 0usize;
+        let mut any = false;
+        for (col_idx, span_slot) in col_spans.iter_mut().enumerate() {
+            let base = col_idx * sy;
+            let m_col = &mask[base..base + sy];
+            if let Some(lo) = m_col.iter().position(|&m| mask_matches::<BITMASK>(m, arg)) {
+                let hi = m_col.iter().rposition(|&m| mask_matches::<BITMASK>(m, arg)).expect("exists");
+                *span_slot = ColSpan { lo: lo as u16, hi: hi as u16 };
+                y_lo = y_lo.min(lo);
+                y_hi = y_hi.max(hi);
+                any = true;
+            }
+        }
+        if !any {
             return;
         }
         for layer in &self.layers {
             let f = layer.frequency;
-            layer
-                .noise
-                .add_to_volume_masked(out, vol, xz * f, y * f, amplitude * layer.amplitude, mask, want);
+            layer.noise.add_to_volume_masked::<BITMASK>(
+                out,
+                vol,
+                xz * f,
+                y * f,
+                amplitude * layer.amplitude,
+                mask,
+                arg,
+                y_lo,
+                y_hi,
+                col_spans,
+            );
         }
     }
 }

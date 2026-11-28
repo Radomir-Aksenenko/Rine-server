@@ -203,17 +203,68 @@ pub struct Ctx<'a, 'r> {
     pub decorations: JavaSet,
 }
 
+use std::cell::RefCell;
+
+struct CtxSetPool {
+    roots: JavaSet,
+    trunks: JavaSet,
+    foliage: JavaSet,
+    decorations: JavaSet,
+}
+
+impl Default for CtxSetPool {
+    fn default() -> Self {
+        Self {
+            roots: JavaSet::new(),
+            trunks: JavaSet::new(),
+            foliage: JavaSet::new(),
+            decorations: JavaSet::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CTX_SET_POOL: RefCell<Vec<CtxSetPool>> = const { RefCell::new(Vec::new()) };
+    static LEAF_BUCKETS_POOL: RefCell<Vec<[JavaSet; 7]>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Drop for Ctx<'_, '_> {
+    fn drop(&mut self) {
+        self.roots.clear();
+        self.trunks.clear();
+        self.foliage.clear();
+        self.decorations.clear();
+        let pool = CtxSetPool {
+            roots: std::mem::take(&mut self.roots),
+            trunks: std::mem::take(&mut self.trunks),
+            foliage: std::mem::take(&mut self.foliage),
+            decorations: std::mem::take(&mut self.decorations),
+        };
+        let _ = CTX_SET_POOL.try_with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() < 4 {
+                p.push(pool);
+            }
+        });
+    }
+}
+
 impl<'a, 'r> Ctx<'a, 'r> {
     pub fn new(region: &'a mut Region<'r>, env: &'a TreeEnv, rng: &'a mut WorldgenRng) -> Self {
+        let pool = CTX_SET_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         Ctx {
             region,
             env,
             rng,
             decorator: None,
-            roots: JavaSet::new(),
-            trunks: JavaSet::new(),
-            foliage: JavaSet::new(),
-            decorations: JavaSet::new(),
+            roots: pool.roots,
+            trunks: pool.trunks,
+            foliage: pool.foliage,
+            decorations: pool.decorations,
         }
     }
 
@@ -580,16 +631,20 @@ fn update_leaves(ctx: &mut Ctx<'_, '_>, bounds: Bounds) {
     ctx.decorations.for_each(&mut mark_shape);
     ctx.roots.for_each(&mut mark_shape);
 
-    let mut to_check: [JavaSet; 7] = std::array::from_fn(|_| JavaSet::new());
+    let mut to_check: [JavaSet; 7] = LEAF_BUCKETS_POOL
+        .try_with(|p| p.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| std::array::from_fn(|_| JavaSet::new()));
     ctx.trunks.for_each(|p| {
         to_check[0].insert(p);
     });
     let mut smallest = 0usize;
     let leaves_distance_tag = ctx.env.tags.prevents_nearby_leaf_decay;
-    loop {
+    'bfs: loop {
         while smallest >= 7 || !to_check[smallest].is_empty() {
             if smallest >= 7 {
-                return;
+                break 'bfs;
             }
             let pos = to_check[smallest].pop_first().expect("non-empty bucket");
             if bounds.inside(pos) {
@@ -620,6 +675,15 @@ fn update_leaves(ctx: &mut Ctx<'_, '_>, bounds: Bounds) {
         }
         smallest += 1;
     }
+    for b in &mut to_check {
+        b.clear();
+    }
+    let _ = LEAF_BUCKETS_POOL.try_with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < 4 {
+            p.push(to_check);
+        }
+    });
 }
 
 /// `LeavesBlock.getOptionalDistanceAt`: 0 for `prevents_nearby_leaf_decay` blocks (logs), else the

@@ -90,8 +90,8 @@ pub struct JavaSet {
     tab: Vec<u32>,
     nodes: Vec<Node>,
     free: Vec<u32>,
-    /// Key -> node index. Only an accelerator for `contains`/`remove`; the bin layout is the Java one.
-    index: FastMap<Pos, u32>,
+    len: usize,
+    first_bin: usize,
 }
 
 impl Default for JavaSet {
@@ -102,22 +102,58 @@ impl Default for JavaSet {
 
 impl JavaSet {
     pub fn new() -> Self {
-        JavaSet { tab: Vec::new(), nodes: Vec::new(), free: Vec::new(), index: FastMap::default() }
+        JavaSet { tab: Vec::new(), nodes: Vec::new(), free: Vec::new(), len: 0, first_bin: usize::MAX }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.len
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.tab.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.len = 0;
+        self.first_bin = usize::MAX;
+    }
+
+    #[inline]
+    fn find_node(&self, hash: u32, p: Pos) -> u32 {
+        if self.len == 0 {
+            return NIL;
+        }
+        let i = hash as usize & (self.tab.len() - 1);
+        let head = self.tab[i];
+        if head == NIL {
+            return NIL;
+        }
+        let hn = self.g(head);
+        if hn.hash == hash && hn.pos == p {
+            return head;
+        }
+        if hn.tree {
+            return self.tree_find(self.root_of(head), hash, p);
+        }
+        let mut cur = hn.next;
+        while cur != NIL {
+            let cn = self.g(cur);
+            if cn.hash == hash && cn.pos == p {
+                return cur;
+            }
+            cur = cn.next;
+        }
+        NIL
     }
 
     #[inline]
     pub fn contains(&self, p: &Pos) -> bool {
-        self.index.contains_key(p)
+        self.find_node(java_spread_hash(*p), *p) != NIL
     }
 
     #[inline]
@@ -641,7 +677,7 @@ impl JavaSet {
     fn resize(&mut self) {
         let old_cap = self.tab.len();
         if old_cap == 0 {
-            self.tab = vec![NIL; 16];
+            self.tab.resize(16, NIL);
             return;
         }
         let new_cap = old_cap * 2;
@@ -687,32 +723,39 @@ impl JavaSet {
                 }
             }
         }
+        self.first_bin = self.tab.iter().position(|&h| h != NIL).unwrap_or(usize::MAX);
     }
 
-    /// `HashMap.putVal` for a key that is known to be absent. Returns true (always inserts).
+    /// `HashMap.putVal`. Returns true if inserted, false if already present.
     pub fn insert(&mut self, p: Pos) -> bool {
-        if self.index.contains_key(&p) {
-            return false;
-        }
+        let h = java_spread_hash(p);
         if self.tab.is_empty() {
             self.resize();
         }
-        let h = java_spread_hash(p);
         let n = self.tab.len();
         let i = h as usize & (n - 1);
-        let node = self.alloc(h, p);
-        self.index.insert(p, node);
         let head = self.tab[i];
         if head == NIL {
+            let node = self.alloc(h, p);
             self.tab[i] = node;
+            self.first_bin = self.first_bin.min(i);
         } else if self.g(head).tree {
+            if self.find_node(h, p) != NIL {
+                return false;
+            }
+            let node = self.alloc(h, p);
             self.put_tree_val(head, node);
         } else {
             let mut bin_count = 0usize;
             let mut cur = head;
             loop {
-                let next = self.g(cur).next;
+                let c = self.g(cur);
+                if c.hash == h && c.pos == p {
+                    return false;
+                }
+                let next = c.next;
                 if next == NIL {
+                    let node = self.alloc(h, p);
                     self.m(cur).next = node;
                     if bin_count >= TREEIFY_THRESHOLD - 1 {
                         self.treeify_bin(h);
@@ -723,7 +766,8 @@ impl JavaSet {
                 bin_count += 1;
             }
         }
-        if self.index.len() > self.tab.len() * 3 / 4 {
+        self.len += 1;
+        if self.len > self.tab.len() * 3 / 4 {
             self.resize();
         }
         true
@@ -746,19 +790,25 @@ impl JavaSet {
             let nx = self.g(node).next;
             self.m(pred).next = nx;
         }
-        let pos = self.g(node).pos;
-        self.index.remove(&pos);
+        self.len -= 1;
+        if self.len == 0 {
+            self.first_bin = usize::MAX;
+        }
         self.free.push(node);
     }
 
     /// `HashSet.remove`.
     pub fn remove(&mut self, p: &Pos) -> bool {
-        match self.index.get(p).copied() {
-            Some(node) => {
-                self.remove_node(node, true);
-                true
-            }
-            None => false,
+        if self.len == 0 {
+            return false;
+        }
+        let h = java_spread_hash(*p);
+        let node = self.find_node(h, *p);
+        if node != NIL {
+            self.remove_node(node, true);
+            true
+        } else {
+            false
         }
     }
 
@@ -892,10 +942,18 @@ impl JavaSet {
 
     /// `iterator().next()` followed by `iterator.remove()`: the first element in iteration order.
     pub fn pop_first(&mut self) -> Option<Pos> {
-        if self.index.is_empty() {
+        if self.len == 0 {
             return None;
         }
-        let i = self.tab.iter().position(|&h| h != NIL)?;
+        let mut i = self.first_bin;
+        while i < self.tab.len() && self.tab[i] == NIL {
+            i += 1;
+        }
+        if i >= self.tab.len() {
+            self.first_bin = usize::MAX;
+            return None;
+        }
+        self.first_bin = i;
         let head = self.tab[i];
         let pos = self.g(head).pos;
         self.remove_node(head, false);
@@ -981,7 +1039,10 @@ impl JavaSet {
     }
 
     pub fn for_each(&self, mut f: impl FnMut(Pos)) {
-        for &head in &self.tab {
+        if self.len == 0 {
+            return;
+        }
+        for &head in &self.tab[self.first_bin.min(self.tab.len())..] {
             let mut i = head;
             while i != NIL {
                 let node = self.g(i);

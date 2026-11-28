@@ -221,6 +221,7 @@ pub struct Region<'a> {
     placed_in_biome: &'a [Vec<bool>],
     placed_biome_mask: &'a [[u128; 2]],
     present_biomes: [u128; 2],
+    present_biomes_complete: bool,
     uniform_biome: Option<u16>,
     /// `None` for the grower views (`grower_region`), which have no overworld biomes.
     biomes: Option<DecorationBiomes<'a>>,
@@ -241,7 +242,7 @@ impl<'a> Region<'a> {
     pub fn live(tags: &'a Tags, min_y: i32, height: i32, live: &'a mut dyn LiveRegion) -> Self {
         Self {
             tags, live: Some(live), level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(), min_y, height, cx: 0, cz: 0,
-            placed_in_biome: &[], placed_biome_mask: &[], present_biomes: [0; 2], uniform_biome: None, biomes: None, blocks: Vec::new(),
+            placed_in_biome: &[], placed_biome_mask: &[], present_biomes: [0; 2], present_biomes_complete: false, uniform_biome: None, biomes: None, blocks: Vec::new(),
             heights: None, log: None, run_stack: Vec::new(), run_out: Vec::new(),
         }
     }
@@ -346,6 +347,7 @@ impl<'a> Region<'a> {
             placed_in_biome: &[],
             placed_biome_mask: &[],
             present_biomes: [0; 2],
+            present_biomes_complete: false,
             uniform_biome: None,
             biomes: None,
             min_y,
@@ -447,6 +449,7 @@ impl<'a> Region<'a> {
             placed_in_biome,
             placed_biome_mask,
             present_biomes,
+            present_biomes_complete: all_biomes_in_mask && (present_biomes[0] | present_biomes[1]) != 0,
             uniform_biome,
             biomes,
             min_y,
@@ -512,21 +515,30 @@ impl<'a> Region<'a> {
     }
 
     #[inline]
+    pub(crate) fn chunk_coords(&self) -> (i32, i32) {
+        (self.cx, self.cz)
+    }
+
+    #[inline]
+    pub(crate) fn block_at_slot(&self, c: usize, idx: usize) -> u16 {
+        self.blocks[c][idx]
+    }
+
+    #[inline]
+    pub(crate) fn set_block_at_slot(&mut self, c: usize, idx: usize, pos: Pos, blk: u16) {
+        let old = self.blocks[c][idx];
+        self.remove_replaced_entity(c, pos, old, blk);
+        self.blocks[c][idx] = blk;
+        if let Some(log) = self.log.as_mut() {
+            log.push((pos.0, pos.1, pos.2, blk, None));
+        }
+    }
+
+    #[inline]
     pub fn is_adjacent_to_air(&self, x: i32, y: i32, z: i32) -> bool {
         if self.live.is_none() {
             if let Some((c, i)) = self.slot(x, y, z) {
-                let lx = x & 15;
-                let lz = z & 15;
-                if (1..=14).contains(&lx) && (1..=14).contains(&lz) && y > self.min_y && y < self.min_y + self.height - 1 {
-                    let b = &self.blocks[c];
-                    let t = self.tags;
-                    return t.is_air(b[i - 256])
-                        || t.is_air(b[i + 256])
-                        || t.is_air(b[i - 16])
-                        || t.is_air(b[i + 16])
-                        || t.is_air(b[i - 1])
-                        || t.is_air(b[i + 1]);
-                }
+                return self.is_adjacent_to_air_at(c, i, x, y, z);
             }
         }
         self.is_air(x, y - 1, z)
@@ -535,6 +547,39 @@ impl<'a> Region<'a> {
             || self.is_air(x, y, z + 1)
             || self.is_air(x - 1, y, z)
             || self.is_air(x + 1, y, z)
+    }
+
+    #[inline]
+    pub(crate) fn is_adjacent_to_air_at(&self, c: usize, i: usize, x: i32, y: i32, z: i32) -> bool {
+        let lx = x & 15;
+        let lz = z & 15;
+        if (1..=14).contains(&lx) && (1..=14).contains(&lz) && y > self.min_y && y < self.min_y + self.height - 1 {
+            let b = &self.blocks[c];
+            let t = self.tags;
+            return t.is_air(b[i - 256])
+                || t.is_air(b[i + 256])
+                || t.is_air(b[i - 16])
+                || t.is_air(b[i + 16])
+                || t.is_air(b[i - 1])
+                || t.is_air(b[i + 1]);
+        }
+        self.is_air(x, y - 1, z)
+            || self.is_air(x, y + 1, z)
+            || self.is_air(x, y, z - 1)
+            || self.is_air(x, y, z + 1)
+            || self.is_air(x - 1, y, z)
+            || self.is_air(x + 1, y, z)
+    }
+
+    #[inline]
+    pub(crate) fn present_biomes_for_chunk(&self, origin_x: i32, origin_z: i32) -> Option<(&Overworld, [u128; 2])> {
+        if !self.present_biomes_complete
+            || !self.in_biome_interior(origin_x, origin_z)
+            || !self.in_biome_interior(origin_x + 15, origin_z + 15)
+        {
+            return None;
+        }
+        self.biomes.as_ref().map(|b| (b.overworld, self.present_biomes))
     }
 
     #[inline]
@@ -594,7 +639,9 @@ impl<'a> Region<'a> {
                 self.blocks[c][i] = blk;
                 if old != blk {
                     self.remove_replaced_entity(c, (x, y, z), old, blk);
-                    self.update_heights(c, x, y, z, blk);
+                    if self.tags.opaque_mask(old) != self.tags.opaque_mask(blk) {
+                        self.update_heights(c, x, y, z, blk);
+                    }
                 }
                 if let Some(log) = self.log.as_mut() {
                     log.push((x, y, z, blk, flags));

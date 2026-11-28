@@ -19,6 +19,8 @@ pub struct Biomes {
     pub base_temperature: Vec<f32>,
     pub(crate) precipitation: Vec<bool>,
     pub modifier: Vec<TemperatureModifier>,
+    /// Max `(y - snow_level)` where `temperature >= 0.15` for all `(x, z)`, or `i32::MIN` if cold/frozen.
+    freeze_dy_threshold: Vec<i32>,
     pub list: ParameterList,
     /// Quantized parameter points in list order, with biome index (for tests).
     pub points: Vec<(Space, u16)>,
@@ -109,11 +111,31 @@ impl Biomes {
         }
         let (_, info_noise) = simplex_discard(2345);
 
+        let freeze_dy_threshold: Vec<i32> = base_temperature
+            .iter()
+            .zip(modifier.iter())
+            .map(|(&base, &m)| {
+                if m == TemperatureModifier::Frozen || base < 0.15f32 {
+                    i32::MIN
+                } else {
+                    let dy = ((base as f64 - 0.15) * 800.0 - 12.0).floor();
+                    if dy <= 0.0 {
+                        0
+                    } else if dy >= 1_000_000.0 {
+                        1_000_000
+                    } else {
+                        dy as i32
+                    }
+                }
+            })
+            .collect();
+
         Biomes {
             names,
             base_temperature,
             precipitation,
             modifier,
+            freeze_dy_threshold,
             list,
             points: points_copy,
             zoom_seed,
@@ -182,6 +204,42 @@ impl Biomes {
         } else {
             adjusted
         }
+    }
+
+    /// True if `biome` can reach `temperature < 0.15` at or below `y` for any `(x, z)`.
+    #[inline]
+    pub fn can_freeze_below(&self, biome: u16, y: i32, sea_level: i32) -> bool {
+        let th = self.freeze_dy_threshold[biome as usize];
+        th == i32::MIN || y > sea_level + 17 + th
+    }
+
+    /// True if `biome` can reach `temperature < 0.15` anywhere up to `max_y`.
+    #[inline]
+    pub fn can_freeze_in_world(&self, biome: u16, max_y: i32, sea_level: i32) -> bool {
+        let th = self.freeze_dy_threshold[biome as usize];
+        th == i32::MIN || max_y > sea_level + 17 + th
+    }
+
+    /// `(temperature(y - 1), temperature(y))`, sharing the modifier and simplex sample.
+    #[inline]
+    pub fn temperature_pair(&self, biome: u16, x: i32, y: i32, z: i32, sea_level: i32) -> (f32, f32) {
+        let i = biome as usize;
+        let adjusted = self.modify(self.modifier[i], x, z, self.base_temperature[i]);
+        let snow_level = sea_level + 17;
+        if y <= snow_level {
+            return (adjusted, adjusted);
+        }
+        let v = self
+            .temp_noise
+            .get((x as f32 / 8.0f32) as f64, (z as f32 / 8.0f32) as f64)
+            * 8.0f32;
+        let t_cur = adjusted - (v + y as f32 - snow_level as f32) * 0.05f32 / 40.0f32;
+        let t_below = if y - 1 > snow_level {
+            adjusted - (v + (y - 1) as f32 - snow_level as f32) * 0.05f32 / 40.0f32
+        } else {
+            adjusted
+        };
+        (t_below, t_cur)
     }
 
     /// `Biome.warmEnoughToRain`.

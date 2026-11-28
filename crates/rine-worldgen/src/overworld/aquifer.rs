@@ -346,33 +346,33 @@ impl<'a> Aquifer<'a> {
             self.cached_y_anchor = y_anchor;
         }
 
-        let mut d1 = i32::MAX;
-        let mut d2 = i32::MAX;
-        let mut d3 = i32::MAX;
-        let mut c1 = 0usize;
-        let mut c2 = 0usize;
-        let mut c3 = 0usize;
+        let mut dists = [0i32; 12];
         for slot in 0..12 {
-            let index = self.cell_idx[slot];
             let dy = self.cell_y[slot] - y;
-            let new_distance = self.cell_xz_sq[slot].wrapping_add(dy.wrapping_mul(dy));
-            if d1 >= new_distance {
-                c3 = c2;
-                c2 = c1;
-                c1 = index;
-                d3 = d2;
-                d2 = d1;
-                d1 = new_distance;
-            } else if d2 >= new_distance {
-                c3 = c2;
-                c2 = index;
-                d3 = d2;
-                d2 = new_distance;
-            } else if d3 >= new_distance {
-                c3 = index;
-                d3 = new_distance;
+            dists[slot] = self.cell_xz_sq[slot].wrapping_add(dy.wrapping_mul(dy));
+        }
+        let mut k1 = u32::MAX;
+        let mut k2 = u32::MAX;
+        let mut k3 = u32::MAX;
+        for (slot, &d) in dists.iter().enumerate() {
+            let key = ((d as u32) << 4) | (15 - slot as u32);
+            if key < k1 {
+                k3 = k2;
+                k2 = k1;
+                k1 = key;
+            } else if key < k2 {
+                k3 = k2;
+                k2 = key;
+            } else if key < k3 {
+                k3 = key;
             }
         }
+        let d1 = (k1 >> 4) as i32;
+        let d2 = (k2 >> 4) as i32;
+        let d3 = (k3 >> 4) as i32;
+        let c1 = self.cell_idx[(15 - (k1 & 15)) as usize];
+        let c2 = self.cell_idx[(15 - (k2 & 15)) as usize];
+        let c3 = self.cell_idx[(15 - (k3 & 15)) as usize];
 
         let status1 = self.aquifer_status(o, s, c1);
         let similarity12 = similarity(d1, d2);

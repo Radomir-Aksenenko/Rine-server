@@ -52,8 +52,15 @@ impl Kind {
     }
 
     /// Index among the four final types, if this is one.
+    #[inline]
     pub fn final_index(self) -> Option<usize> {
-        FINAL.iter().position(|&k| k == self)
+        match self {
+            Kind::WorldSurface => Some(0),
+            Kind::OceanFloor => Some(1),
+            Kind::MotionBlocking => Some(2),
+            Kind::MotionBlockingNoLeaves => Some(3),
+            Kind::WorldSurfaceWg | Kind::OceanFloorWg => None,
+        }
     }
 }
 
@@ -106,10 +113,14 @@ pub(crate) fn prime_proto_heights_packed(blocks: &[u16], tags: &Tags, min_y: i32
     let mut finals = Box::new([min_y; 1024]);
     let mut done = [0u8; 256];
     let mut remaining = 256u16;
+    let air_opaque = tags.opaque_mask(0);
 
     for rel in (0..height as usize).rev() {
-        let y1 = min_y + rel as i32 + 1;
         let layer = &blocks[rel * 256..(rel + 1) * 256];
+        if air_opaque == 0 && layer.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let y1 = min_y + rel as i32 + 1;
         for col in 0..256 {
             let new_bits = tags.opaque_mask(layer[col]) & !done[col] & 0x3F;
             if new_bits != 0 {
@@ -150,10 +161,14 @@ pub(crate) fn prime_final_heights(blocks: &[u16], tags: &Tags, min_y: i32, heigh
     let mut finals = Box::new([min_y; 1024]);
     let mut done = [0u8; 256];
     let mut remaining = 256u16;
+    let air_opaque = tags.opaque_mask(0);
 
     for rel in (0..height as usize).rev() {
-        let y1 = min_y + rel as i32 + 1;
         let layer = &blocks[rel * 256..(rel + 1) * 256];
+        if air_opaque == 0 && layer.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let y1 = min_y + rel as i32 + 1;
         for col in 0..256 {
             let new_bits = tags.opaque_mask(layer[col]) & !done[col] & 0x3C;
             if new_bits != 0 {

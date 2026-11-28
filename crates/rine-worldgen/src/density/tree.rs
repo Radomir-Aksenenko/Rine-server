@@ -731,9 +731,18 @@ impl Tree {
             | Node::MaxC(a, _)
             | Node::Unary(_, a)
             | Node::Clamp(a, _, _) => Self::compute_supports_masked(nodes, *a, memo),
-            Node::Add(a, b) | Node::Sub(a, b) | Node::Mul(a, b) => {
+            Node::Add(a, b)
+            | Node::Sub(a, b)
+            | Node::Mul(a, b)
+            | Node::Min(a, b, _)
+            | Node::Max(a, b, _) => {
                 Self::compute_supports_masked(nodes, *a, memo)
                     && Self::compute_supports_masked(nodes, *b, memo)
+            }
+            Node::RangeChoice { input, in_range, out_range, .. } => {
+                Self::compute_supports_masked(nodes, *input, memo)
+                    && Self::compute_supports_masked(nodes, *in_range, memo)
+                    && Self::compute_supports_masked(nodes, *out_range, memo)
             }
             Node::IntervalSelect { input, children, .. } => {
                 children.len() <= 64
@@ -741,10 +750,7 @@ impl Tree {
                     && children.iter().all(|&c| Self::compute_supports_masked(nodes, c, memo))
             }
             Node::Div(_, _)
-            | Node::Min(_, _, _)
-            | Node::Max(_, _, _)
             | Node::Lerp(_, _, _)
-            | Node::RangeChoice { .. }
             | Node::Spline { .. }
             | Node::ShiftedXz { .. }
             | Node::ShiftedXyz { .. }
@@ -754,6 +760,93 @@ impl Tree {
         };
         memo[id as usize] = Some(v);
         v
+    }
+
+    #[inline]
+    pub(crate) fn peel_passthrough(&self, mut id: u32) -> u32 {
+        while let Node::Passthrough(inner) = self.nodes[id as usize] {
+            id = inner;
+        }
+        id
+    }
+
+    #[inline]
+    pub(crate) fn peel_cache(&self, mut id: u32) -> u32 {
+        loop {
+            match self.nodes[id as usize] {
+                Node::Passthrough(inner) | Node::Cache { input: inner, .. } => id = inner,
+                _ => return id,
+            }
+        }
+    }
+
+    /// True when `prelim_id` is `Interpolated(16, 1, surf_id)` over `FindTopSurface`.
+    pub(crate) fn is_chunk_surface_from_aquifer(&self, prelim_id: u32, surf_id: u32) -> bool {
+        let p = self.peel_passthrough(prelim_id);
+        let s = self.peel_passthrough(surf_id);
+        let Node::Interpolated(info) = &self.nodes[p as usize] else {
+            return false;
+        };
+        info.cell_xz == 16
+            && info.cell_y == 1
+            && self.peel_passthrough(info.input) == s
+            && matches!(self.nodes[s as usize], Node::FindTopSurface { .. })
+    }
+
+    /// Evaluates the coarse input grid of a `Cache/Interpolated` toggle node over `vol` to prune
+    /// an entire ore vein before sampling any dense block arrays. Returns `None` if unsupported.
+    pub(crate) fn eval_toggle_coarse_active(
+        &self,
+        toggle_id: u32,
+        ctx: &mut Ctx,
+        vol: &Vol,
+        need_ge: bool,
+        threshold: f32,
+    ) -> Option<bool> {
+        let Node::Interpolated(info) = &self.nodes[self.peel_cache(toggle_id) as usize] else {
+            return None;
+        };
+        let cxz = info.cell_xz;
+        let cy = info.cell_y;
+        let min_cell_x = vol.mx.div_euclid(cxz);
+        let min_cell_y = vol.my.div_euclid(cy);
+        let min_cell_z = vol.mz.div_euclid(cxz);
+        let count_x = vol.max_block_x().div_euclid(cxz) - min_cell_x + 1;
+        let count_y = vol.max_block_y().div_euclid(cy) - min_cell_y + 1;
+        let count_z = vol.max_block_z().div_euclid(cxz) - min_cell_z + 1;
+        let extra = |max: i32, cell: i32, count: i32| {
+            if max.rem_euclid(cell) == 0 { count } else { count + 1 }
+        };
+        let cell_vol = Vol::with_step(
+            extra(vol.max_block_x(), cxz, count_x),
+            extra(vol.max_block_y(), cy, count_y),
+            extra(vol.max_block_z(), cxz, count_z),
+            min_cell_x * cxz,
+            min_cell_y * cy,
+            min_cell_z * cxz,
+            cxz,
+            cy,
+            cxz,
+        );
+        let mut buf = ctx.take_buf(cell_vol.size());
+        self.volume(info.input, ctx, &cell_vol, &mut buf);
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in &buf {
+            if !v.is_finite() {
+                ctx.put_buf(buf);
+                return Some(true);
+            }
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        ctx.put_buf(buf);
+        let eps = lo.abs().max(hi.abs()) * 1e-4 + 1e-4;
+        if need_ge {
+            Some(hi + eps >= threshold)
+        } else {
+            Some(lo - eps <= -threshold)
+        }
     }
 
     /// Whether node `id` gives the same value at every y of a column (no Y gradient, every noise sampled
@@ -1070,16 +1163,54 @@ impl Tree {
                 }
             }
             Node::Min(a, b, right_min) => {
+                if vol.stx == 1 && vol.sty == 1 && vol.stz == 1 {
+                    let pb = self.peel_passthrough(*b);
+                    if let Node::RangeChoice { input, min, max, in_range, out_range } = self.nodes[pb as usize] {
+                        if let Some(c_in) = self.const_val(in_range) {
+                            let (_, a_hi) = self.bounds[*a as usize];
+                            if c_in.is_finite()
+                                && a_hi.is_finite()
+                                && (c_in - a_hi) >= a_hi.abs() * 1e-4 + 1e-4
+                            {
+                                if let Some((info, _)) = self.peel_interp_info(input) {
+                                    if info.cell_xz * info.cell_y * info.cell_xz <= 128 {
+                                        let mut leaves = Vec::new();
+                                        let mut visited = 0usize;
+                                        if self.try_collect_cell_expr(out_range, info.cell_xz, info.cell_y, &mut leaves, &mut visited)
+                                            && !leaves.is_empty()
+                                            && leaves.len() <= 8
+                                        {
+                                            self.volume(*a, ctx, vol, out);
+                                            self.min_fused_coarse_range_choice(
+                                                &info,
+                                                min,
+                                                max,
+                                                out_range,
+                                                &leaves,
+                                                ctx,
+                                                vol,
+                                                out,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.volume(*a, ctx, vol, out);
                 let sy = vol.sy as usize;
                 let cols = (vol.sx * vol.sz) as usize;
                 if *right_min != f32::NEG_INFINITY {
                     let mut b_lo = vol.sy;
                     let mut b_hi = -1i32;
+                    let mut need_cnt = 0usize;
                     for col in 0..cols {
                         let base = col * sy;
                         for iy in 0..sy {
                             if !(out[base + iy] <= *right_min) {
+                                need_cnt += 1;
                                 let y_i = iy as i32;
                                 b_lo = b_lo.min(y_i);
                                 b_hi = b_hi.max(y_i);
@@ -1087,6 +1218,38 @@ impl Tree {
                         }
                     }
                     if b_hi < 0 {
+                        return;
+                    }
+                    let band_cells = cols * (b_hi - b_lo + 1) as usize;
+                    if self.supports_masked[*b as usize] && need_cnt * 5 < band_cells * 3 {
+                        let total = vol.size();
+                        let mut need_stack = [0u8; 2048];
+                        let mut need_heap = Vec::new();
+                        let need: &mut [u8] = if total <= 2048 {
+                            &mut need_stack[..total]
+                        } else {
+                            need_heap.resize(total, 0);
+                            &mut need_heap
+                        };
+                        for col in 0..cols {
+                            let base = col * sy;
+                            for iy in b_lo as usize..=b_hi as usize {
+                                if !(out[base + iy] <= *right_min) {
+                                    need[base + iy] = 1;
+                                }
+                            }
+                        }
+                        let mut r = ctx.take_buf(total);
+                        self.volume_masked(*b, ctx, vol, need, 1, &mut r);
+                        for col in 0..cols {
+                            let base = col * sy;
+                            for iy in b_lo as usize..=b_hi as usize {
+                                if need[base + iy] == 1 && r[base + iy] < out[base + iy] {
+                                    out[base + iy] = r[base + iy];
+                                }
+                            }
+                        }
+                        ctx.put_buf(r);
                         return;
                     }
                     if b_lo > 0 || b_hi < vol.sy - 1 {
@@ -1299,6 +1462,8 @@ impl Tree {
                 let mut f_hi = -1i32;
                 let mut s_lo = vol.sy;
                 let mut s_hi = -1i32;
+                let mut f_cnt = 0usize;
+                let mut s_cnt = 0usize;
                 for col in 0..cols {
                     let base = col * sy;
                     for iy in 0..sy {
@@ -1307,10 +1472,12 @@ impl Tree {
                         if a != 1.0 {
                             f_lo = f_lo.min(y_i);
                             f_hi = f_hi.max(y_i);
+                            f_cnt += 1;
                         }
                         if a != 0.0 {
                             s_lo = s_lo.min(y_i);
                             s_hi = s_hi.max(y_i);
+                            s_cnt += 1;
                         }
                     }
                 }
@@ -1374,19 +1541,55 @@ impl Tree {
                         ctx.put_buf(fb);
                     }
                     (None, None) => {
-                        let ((f_sub, fb), (s_sub, sb)) = if (f_hi - f_lo) >= (s_hi - s_lo) {
-                            let f = self.eval_y_band(*first, ctx, vol, f_lo, f_hi);
-                            let s = self.eval_y_band(*second, ctx, vol, s_lo, s_hi);
+                        let f_band = cols * (f_hi - f_lo + 1) as usize;
+                        let s_band = cols * (s_hi - s_lo + 1) as usize;
+                        let use_f_mask = self.supports_masked[*first as usize] && f_cnt * 4 < f_band * 3;
+                        let use_s_mask = self.supports_masked[*second as usize] && s_cnt * 4 < s_band * 3;
+                        let total = vol.size();
+                        let mut mask_stack = [0u8; 2048];
+                        let mut mask_heap = Vec::new();
+                        let lmask: &[u8] = if use_f_mask || use_s_mask {
+                            let buf: &mut [u8] = if total <= 2048 {
+                                &mut mask_stack[..total]
+                            } else {
+                                mask_heap.resize(total, 0);
+                                &mut mask_heap
+                            };
+                            for (dst, &a) in buf.iter_mut().zip(out.iter()) {
+                                let mut m = 0u8;
+                                if a != 1.0 {
+                                    m |= 1;
+                                }
+                                if a != 0.0 {
+                                    m |= 2;
+                                }
+                                *dst = m;
+                            }
+                            buf
+                        } else {
+                            &[]
+                        };
+                        let mut eval_branch = |id: u32, use_mask: bool, bit: u8, lo: i32, hi: i32| {
+                            if use_mask {
+                                let mut buf = ctx.take_buf(total);
+                                self.volume_masked_bit(id, ctx, vol, lmask, bit, &mut buf);
+                                (*vol, buf, 0usize)
+                            } else {
+                                let (sub, buf) = self.eval_y_band(id, ctx, vol, lo, hi);
+                                (sub, buf, lo as usize)
+                            }
+                        };
+                        let ((f_sub, fb, f_off), (s_sub, sb, s_off)) = if (f_hi - f_lo) >= (s_hi - s_lo) {
+                            let f = eval_branch(*first, use_f_mask, 1, f_lo, f_hi);
+                            let s = eval_branch(*second, use_s_mask, 2, s_lo, s_hi);
                             (f, s)
                         } else {
-                            let s = self.eval_y_band(*second, ctx, vol, s_lo, s_hi);
-                            let f = self.eval_y_band(*first, ctx, vol, f_lo, f_hi);
+                            let s = eval_branch(*second, use_s_mask, 2, s_lo, s_hi);
+                            let f = eval_branch(*first, use_f_mask, 1, f_lo, f_hi);
                             (f, s)
                         };
                         let f_sy = f_sub.sy as usize;
-                        let f_off = f_lo as usize;
                         let s_sy = s_sub.sy as usize;
-                        let s_off = s_lo as usize;
                         for col in 0..cols {
                             let base = col * sy;
                             let fb_col = col * f_sy;
@@ -1414,6 +1617,39 @@ impl Tree {
                 in_range,
                 out_range,
             } => {
+                if vol.stx == 1 && vol.sty == 1 && vol.stz == 1 {
+                    if let Some((info, _)) = self.peel_interp_info(*input) {
+                        if info.cell_xz * info.cell_y * info.cell_xz <= 128 {
+                            let pair = match (self.const_val(*in_range), self.const_val(*out_range)) {
+                                (Some(c), None) => Some((c, *out_range, false)),
+                                (None, Some(c)) => Some((c, *in_range, true)),
+                                _ => None,
+                            };
+                            if let Some((c_const, expr_id, expr_when_in)) = pair {
+                                let mut leaves = Vec::new();
+                                let mut visited = 0usize;
+                                if self.try_collect_cell_expr(expr_id, info.cell_xz, info.cell_y, &mut leaves, &mut visited)
+                                    && !leaves.is_empty()
+                                    && leaves.len() <= 8
+                                {
+                                    self.range_choice_coarse(
+                                        &info,
+                                        *min,
+                                        *max,
+                                        c_const,
+                                        expr_id,
+                                        expr_when_in,
+                                        &leaves,
+                                        ctx,
+                                        vol,
+                                        out,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
                 let inp = self.tmp(*input, ctx, vol);
                 let sy = vol.sy as usize;
                 let cols = (vol.sx * vol.sz) as usize;
@@ -1421,6 +1657,8 @@ impl Tree {
                 let mut in_hi = -1i32;
                 let mut out_lo = vol.sy;
                 let mut out_hi = -1i32;
+                let mut in_cnt = 0usize;
+                let mut out_cnt = 0usize;
                 for col in 0..cols {
                     let base = col * sy;
                     for iy in 0..sy {
@@ -1429,9 +1667,11 @@ impl Tree {
                         if v >= *min && v < *max {
                             in_lo = in_lo.min(y_i);
                             in_hi = in_hi.max(y_i);
+                            in_cnt += 1;
                         } else {
                             out_lo = out_lo.min(y_i);
                             out_hi = out_hi.max(y_i);
+                            out_cnt += 1;
                         }
                     }
                 }
@@ -1452,6 +1692,28 @@ impl Tree {
                         }
                     }
                     (Some(ic), None) => {
+                        let band_cells = cols * (out_hi - out_lo + 1) as usize;
+                        if self.supports_masked[*out_range as usize] && out_cnt * 5 < band_cells * 3 {
+                            let total = vol.size();
+                            let mut sel_stack = [0u8; 2048];
+                            let mut sel_heap = Vec::new();
+                            let sel: &mut [u8] = if total <= 2048 {
+                                &mut sel_stack[..total]
+                            } else {
+                                sel_heap.resize(total, 0);
+                                &mut sel_heap
+                            };
+                            for (i, &v) in inp.iter().enumerate() {
+                                if v >= *min && v < *max {
+                                    out[i] = ic;
+                                } else {
+                                    sel[i] = 1;
+                                }
+                            }
+                            ctx.put_buf(inp);
+                            self.volume_masked(*out_range, ctx, vol, sel, 1, out);
+                            return;
+                        }
                         let (o_sub, ob) = self.eval_y_band(*out_range, ctx, vol, out_lo, out_hi);
                         let o_sy = o_sub.sy as usize;
                         let o_off = out_lo as usize;
@@ -1470,6 +1732,28 @@ impl Tree {
                         ctx.put_buf(ob);
                     }
                     (None, Some(oc)) => {
+                        let band_cells = cols * (in_hi - in_lo + 1) as usize;
+                        if self.supports_masked[*in_range as usize] && in_cnt * 5 < band_cells * 3 {
+                            let total = vol.size();
+                            let mut sel_stack = [0u8; 2048];
+                            let mut sel_heap = Vec::new();
+                            let sel: &mut [u8] = if total <= 2048 {
+                                &mut sel_stack[..total]
+                            } else {
+                                sel_heap.resize(total, 0);
+                                &mut sel_heap
+                            };
+                            for (i, &v) in inp.iter().enumerate() {
+                                if v >= *min && v < *max {
+                                    sel[i] = 1;
+                                } else {
+                                    out[i] = oc;
+                                }
+                            }
+                            ctx.put_buf(inp);
+                            self.volume_masked(*in_range, ctx, vol, sel, 1, out);
+                            return;
+                        }
                         let (i_sub, ib) = self.eval_y_band(*in_range, ctx, vol, in_lo, in_hi);
                         let i_sy = i_sub.sy as usize;
                         let i_off = in_lo as usize;
@@ -1488,6 +1772,60 @@ impl Tree {
                         ctx.put_buf(ib);
                     }
                     (None, None) => {
+                        let i_band = cols * (in_hi - in_lo + 1) as usize;
+                        let o_band = cols * (out_hi - out_lo + 1) as usize;
+                        let use_i_mask = self.supports_masked[*in_range as usize] && in_cnt * 5 < i_band * 3;
+                        let use_o_mask = self.supports_masked[*out_range as usize] && out_cnt * 5 < o_band * 3;
+                        if use_i_mask || use_o_mask {
+                            let total = vol.size();
+                            let mut sel_stack = [0u8; 2048];
+                            let mut sel_heap = Vec::new();
+                            let sel: &mut [u8] = if total <= 2048 {
+                                &mut sel_stack[..total]
+                            } else {
+                                sel_heap.resize(total, 0);
+                                &mut sel_heap
+                            };
+                            for (i, &v) in inp.iter().enumerate() {
+                                sel[i] = if v >= *min && v < *max { 1 } else { 2 };
+                            }
+                            ctx.put_buf(inp);
+                            if use_i_mask {
+                                self.volume_masked(*in_range, ctx, vol, sel, 1, out);
+                            } else {
+                                let (i_sub, ib) = self.eval_y_band(*in_range, ctx, vol, in_lo, in_hi);
+                                let i_sy = i_sub.sy as usize;
+                                let i_off = in_lo as usize;
+                                for col in 0..cols {
+                                    let base = col * sy;
+                                    let ib_col = col * i_sy;
+                                    for iy in in_lo as usize..=in_hi as usize {
+                                        if sel[base + iy] == 1 {
+                                            out[base + iy] = ib[ib_col + iy - i_off];
+                                        }
+                                    }
+                                }
+                                ctx.put_buf(ib);
+                            }
+                            if use_o_mask {
+                                self.volume_masked(*out_range, ctx, vol, sel, 2, out);
+                            } else {
+                                let (o_sub, ob) = self.eval_y_band(*out_range, ctx, vol, out_lo, out_hi);
+                                let o_sy = o_sub.sy as usize;
+                                let o_off = out_lo as usize;
+                                for col in 0..cols {
+                                    let base = col * sy;
+                                    let ob_col = col * o_sy;
+                                    for iy in out_lo as usize..=out_hi as usize {
+                                        if sel[base + iy] == 2 {
+                                            out[base + iy] = ob[ob_col + iy - o_off];
+                                        }
+                                    }
+                                }
+                                ctx.put_buf(ob);
+                            }
+                            return;
+                        }
                         let ((i_sub, ib), (o_sub, ob)) = if (in_hi - in_lo) >= (out_hi - out_lo) {
                             let i = self.eval_y_band(*in_range, ctx, vol, in_lo, in_hi);
                             let o = self.eval_y_band(*out_range, ctx, vol, out_lo, out_hi);
@@ -1525,6 +1863,7 @@ impl Tree {
                 thresholds,
                 children,
             } => {
+                use std::mem::MaybeUninit;
                 let total = vol.size();
                 if children.len() <= 64 {
                     let mut inp = ctx.take_buf(total);
@@ -1534,26 +1873,40 @@ impl Tree {
                     let cols = (vol.sx * vol.sz) as usize;
                     let mut lo = [vol.sy; 64];
                     let mut hi = [-1i32; 64];
+                    let mut cnt = [0usize; 64];
                     let mut mask = 0u64;
-                    let mut sel_stack = [255u8; 2048];
+                    let mut sel_stack = [const { MaybeUninit::<u8>::uninit() }; 2048];
                     let mut sel_heap = Vec::new();
-                    let sel: &mut [u8] = if total <= 2048 {
-                        &mut sel_stack[..total]
+                    let sel: &[u8] = if total <= 2048 {
+                        for col in 0..cols {
+                            let base = col * sy;
+                            for iy in 0..sy {
+                                let ci = select_index(thresholds, count, inp[base + iy]);
+                                sel_stack[base + iy].write(ci as u8);
+                                mask |= 1u64 << ci;
+                                cnt[ci] += 1;
+                                let y_i = iy as i32;
+                                lo[ci] = lo[ci].min(y_i);
+                                hi[ci] = hi[ci].max(y_i);
+                            }
+                        }
+                        unsafe { std::slice::from_raw_parts(sel_stack.as_ptr() as *const u8, total) }
                     } else {
                         sel_heap.resize(total, 255);
-                        &mut sel_heap
-                    };
-                    for col in 0..cols {
-                        let base = col * sy;
-                        for iy in 0..sy {
-                            let ci = select_index(thresholds, count, inp[base + iy]);
-                            sel[base + iy] = ci as u8;
-                            mask |= 1u64 << ci;
-                            let y_i = iy as i32;
-                            lo[ci] = lo[ci].min(y_i);
-                            hi[ci] = hi[ci].max(y_i);
+                        for col in 0..cols {
+                            let base = col * sy;
+                            for iy in 0..sy {
+                                let ci = select_index(thresholds, count, inp[base + iy]);
+                                sel_heap[base + iy] = ci as u8;
+                                mask |= 1u64 << ci;
+                                cnt[ci] += 1;
+                                let y_i = iy as i32;
+                                lo[ci] = lo[ci].min(y_i);
+                                hi[ci] = hi[ci].max(y_i);
+                            }
                         }
-                    }
+                        &sel_heap
+                    };
                     ctx.put_buf(inp);
                     if mask.count_ones() == 1 {
                         let idx = mask.trailing_zeros() as usize;
@@ -1565,7 +1918,8 @@ impl Tree {
                             continue;
                         }
                         let ch = children[ci];
-                        if self.supports_masked[ch as usize] {
+                        let band_cells = cols * (hi[ci] - lo[ci] + 1) as usize;
+                        if self.supports_masked[ch as usize] && cnt[ci] * 5 < band_cells * 3 {
                             self.volume_masked(ch, ctx, vol, sel, ci as u8, out);
                         } else {
                             let (sub, buf) = self.eval_y_band(ch, ctx, vol, lo[ci], hi[ci]);
@@ -1759,9 +2113,36 @@ impl Tree {
     }
 
     /// Evaluates `id` only at elements where `mask[i] == want`, leaving other elements of `out` untouched.
+    #[inline]
     fn volume_masked(&self, id: u32, ctx: &mut Ctx, vol: &Vol, mask: &[u8], want: u8, out: &mut [f32]) {
+        self.volume_masked_impl::<false>(id, ctx, vol, mask, want, out);
+    }
+
+    #[inline]
+    fn volume_masked_bit(&self, id: u32, ctx: &mut Ctx, vol: &Vol, mask: &[u8], bit: u8, out: &mut [f32]) {
+        self.volume_masked_impl::<true>(id, ctx, vol, mask, bit, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn volume_masked_impl<const BITMASK: bool>(
+        &self,
+        id: u32,
+        ctx: &mut Ctx,
+        vol: &Vol,
+        mask: &[u8],
+        arg: u8,
+        out: &mut [f32],
+    ) {
         debug_assert_eq!(out.len(), vol.size());
         debug_assert_eq!(mask.len(), vol.size());
+        #[inline]
+        fn m_match<const BITMASK: bool>(m: u8, arg: u8) -> bool {
+            if BITMASK {
+                (m & arg) != 0
+            } else {
+                m == arg
+            }
+        }
         if !self.supports_masked[id as usize] {
             let sy = vol.sy as usize;
             let cols = (vol.sx * vol.sz) as usize;
@@ -1770,7 +2151,7 @@ impl Tree {
             for col in 0..cols {
                 let base = col * sy;
                 for iy in 0..sy {
-                    if mask[base + iy] == want {
+                    if m_match::<BITMASK>(mask[base + iy], arg) {
                         let yi = iy as i32;
                         y_lo = y_lo.min(yi);
                         y_hi = y_hi.max(yi);
@@ -1787,7 +2168,7 @@ impl Tree {
                 let base = col * sy;
                 let b_col = col * c_sy;
                 for iy in y_lo as usize..=y_hi as usize {
-                    if mask[base + iy] == want {
+                    if m_match::<BITMASK>(mask[base + iy], arg) {
                         out[base + iy] = buf[b_col + iy - c_off];
                     }
                 }
@@ -1798,105 +2179,109 @@ impl Tree {
         match &self.nodes[id as usize] {
             Node::Const(c) | Node::Opaque(c) => {
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = *c;
                     }
                 }
             }
-            Node::Passthrough(a) => self.volume_masked(*a, ctx, vol, mask, want, out),
+            Node::Passthrough(a) => self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out),
             Node::NoiseSample { noise, xz, y: ys } => {
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = 0.0;
                     }
                 }
-                self.noises[*noise].add_to_volume_masked(out, vol, *xz, *ys, 1.0, mask, want);
+                if BITMASK {
+                    self.noises[*noise].add_to_volume_masked_bit(out, vol, *xz, *ys, 1.0, mask, arg);
+                } else {
+                    self.noises[*noise].add_to_volume_masked(out, vol, *xz, *ys, 1.0, mask, arg);
+                }
             }
             Node::AddC(a, c) => {
-                self.volume_masked(*a, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = *o + c;
                     }
                 }
             }
             Node::SubC(c, r) => {
-                self.volume_masked(*r, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*r, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = c - *o;
                     }
                 }
             }
             Node::MulC(a, c) => {
-                self.volume_masked(*a, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = *o * c;
                     }
                 }
             }
             Node::DivC(c, r) => {
-                self.volume_masked(*r, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*r, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = c / *o;
                     }
                 }
             }
             Node::MinC(a, c) => {
-                self.volume_masked(*a, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want && *c < *o {
+                    if m_match::<BITMASK>(m, arg) && *c < *o {
                         *o = *c;
                     }
                 }
             }
             Node::MaxC(a, c) => {
-                self.volume_masked(*a, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want && *c > *o {
+                    if m_match::<BITMASK>(m, arg) && *c > *o {
                         *o = *c;
                     }
                 }
             }
             Node::Unary(op, a) => {
-                self.volume_masked(*a, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = op.apply(*o);
                     }
                 }
             }
             Node::Clamp(a, min, max) => {
-                self.volume_masked(*a, ctx, vol, mask, want, out);
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                 for (o, &m) in out.iter_mut().zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = clamp_f32(*o, *min, *max);
                     }
                 }
             }
             Node::Add(a, b) => {
                 if let Some(c) = self.const_val(*b) {
-                    self.volume_masked(*a, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                     for (o, &m) in out.iter_mut().zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = *o + c;
                         }
                     }
                 } else if let Some(c) = self.const_val(*a) {
-                    self.volume_masked(*b, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, out);
                     for (o, &m) in out.iter_mut().zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = c + *o;
                         }
                     }
                 } else {
-                    self.volume_masked(*a, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                     let mut r = ctx.take_buf(vol.size());
-                    self.volume_masked(*b, ctx, vol, mask, want, &mut r);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, &mut r);
                     for ((o, &rv), &m) in out.iter_mut().zip(&r).zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = *o + rv;
                         }
                     }
@@ -1905,25 +2290,25 @@ impl Tree {
             }
             Node::Sub(a, b) => {
                 if let Some(c) = self.const_val(*b) {
-                    self.volume_masked(*a, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                     for (o, &m) in out.iter_mut().zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = *o + (-c);
                         }
                     }
                 } else if let Some(c) = self.const_val(*a) {
-                    self.volume_masked(*b, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, out);
                     for (o, &m) in out.iter_mut().zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = c + (-*o);
                         }
                     }
                 } else {
-                    self.volume_masked(*a, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                     let mut r = ctx.take_buf(vol.size());
-                    self.volume_masked(*b, ctx, vol, mask, want, &mut r);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, &mut r);
                     for ((o, &rv), &m) in out.iter_mut().zip(&r).zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = *o + (-rv);
                         }
                     }
@@ -1932,35 +2317,151 @@ impl Tree {
             }
             Node::Mul(a, b) => {
                 if let Some(c) = self.const_val(*b) {
-                    self.volume_masked(*a, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                     for (o, &m) in out.iter_mut().zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = *o * c;
                         }
                     }
                 } else if let Some(c) = self.const_val(*a) {
-                    self.volume_masked(*b, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, out);
                     for (o, &m) in out.iter_mut().zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = c * *o;
                         }
                     }
                 } else {
-                    self.volume_masked(*a, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
                     let mut r = ctx.take_buf(vol.size());
-                    self.volume_masked(*b, ctx, vol, mask, want, &mut r);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, &mut r);
                     for ((o, &rv), &m) in out.iter_mut().zip(&r).zip(mask) {
-                        if m == want {
+                        if m_match::<BITMASK>(m, arg) {
                             *o = *o * rv;
                         }
                     }
                     ctx.put_buf(r);
                 }
             }
+            Node::Min(a, b, right_min) => {
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
+                let total = vol.size();
+                if *right_min != f32::NEG_INFINITY {
+                    let mut sub_stack = [0u8; 2048];
+                    let mut sub_heap = Vec::new();
+                    let sub_mask: &mut [u8] = if total <= 2048 {
+                        &mut sub_stack[..total]
+                    } else {
+                        sub_heap.resize(total, 0);
+                        &mut sub_heap
+                    };
+                    let mut needed = 0usize;
+                    for i in 0..total {
+                        if m_match::<BITMASK>(mask[i], arg) && !(out[i] <= *right_min) {
+                            sub_mask[i] = 1;
+                            needed += 1;
+                        }
+                    }
+                    if needed == 0 {
+                        return;
+                    }
+                    let mut r = ctx.take_buf(total);
+                    self.volume_masked_impl::<false>(*b, ctx, vol, sub_mask, 1, &mut r);
+                    for i in 0..total {
+                        if sub_mask[i] == 1 && r[i] < out[i] {
+                            out[i] = r[i];
+                        }
+                    }
+                    ctx.put_buf(r);
+                } else {
+                    let mut r = ctx.take_buf(total);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, &mut r);
+                    for ((o, &rv), &m) in out.iter_mut().zip(&r).zip(mask) {
+                        if m_match::<BITMASK>(m, arg) && rv < *o {
+                            *o = rv;
+                        }
+                    }
+                    ctx.put_buf(r);
+                }
+            }
+            Node::Max(a, b, right_max) => {
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
+                let total = vol.size();
+                if *right_max != f32::INFINITY {
+                    let mut sub_stack = [0u8; 2048];
+                    let mut sub_heap = Vec::new();
+                    let sub_mask: &mut [u8] = if total <= 2048 {
+                        &mut sub_stack[..total]
+                    } else {
+                        sub_heap.resize(total, 0);
+                        &mut sub_heap
+                    };
+                    let mut needed = 0usize;
+                    for i in 0..total {
+                        if m_match::<BITMASK>(mask[i], arg) && !(out[i] >= *right_max) {
+                            sub_mask[i] = 1;
+                            needed += 1;
+                        }
+                    }
+                    if needed == 0 {
+                        return;
+                    }
+                    let mut r = ctx.take_buf(total);
+                    self.volume_masked_impl::<false>(*b, ctx, vol, sub_mask, 1, &mut r);
+                    for i in 0..total {
+                        if sub_mask[i] == 1 && r[i] > out[i] {
+                            out[i] = r[i];
+                        }
+                    }
+                    ctx.put_buf(r);
+                } else {
+                    let mut r = ctx.take_buf(total);
+                    self.volume_masked_impl::<BITMASK>(*b, ctx, vol, mask, arg, &mut r);
+                    for ((o, &rv), &m) in out.iter_mut().zip(&r).zip(mask) {
+                        if m_match::<BITMASK>(m, arg) && rv > *o {
+                            *o = rv;
+                        }
+                    }
+                    ctx.put_buf(r);
+                }
+            }
+            Node::RangeChoice { input, min, max, in_range, out_range } => {
+                let total = vol.size();
+                let mut inp = ctx.take_buf(total);
+                self.volume_masked_impl::<BITMASK>(*input, ctx, vol, mask, arg, &mut inp);
+                let mut sel_stack = [0u8; 2048];
+                let mut sel_heap = Vec::new();
+                let sel: &mut [u8] = if total <= 2048 {
+                    &mut sel_stack[..total]
+                } else {
+                    sel_heap.resize(total, 0);
+                    &mut sel_heap
+                };
+                let mut in_cnt = 0usize;
+                let mut out_cnt = 0usize;
+                for i in 0..total {
+                    if m_match::<BITMASK>(mask[i], arg) {
+                        let v = inp[i];
+                        if v >= *min && v < *max {
+                            sel[i] = 1;
+                            in_cnt += 1;
+                        } else {
+                            sel[i] = 2;
+                            out_cnt += 1;
+                        }
+                    }
+                }
+                ctx.put_buf(inp);
+                if in_cnt > 0 {
+                    self.volume_masked_impl::<false>(*in_range, ctx, vol, sel, 1, out);
+                }
+                if out_cnt > 0 {
+                    self.volume_masked_impl::<false>(*out_range, ctx, vol, sel, 2, out);
+                }
+            }
             Node::IntervalSelect { input, thresholds, children } => {
                 let total = vol.size();
                 let mut inp = ctx.take_buf(total);
-                self.volume_masked(*input, ctx, vol, mask, want, &mut inp);
+                self.volume_masked_impl::<BITMASK>(*input, ctx, vol, mask, arg, &mut inp);
                 let count = children.len();
                 let mut child_mask = 0u64;
                 let mut sel_stack = [255u8; 2048];
@@ -1972,7 +2473,7 @@ impl Tree {
                     &mut sel_heap
                 };
                 for i in 0..total {
-                    if mask[i] == want {
+                    if m_match::<BITMASK>(mask[i], arg) {
                         let ci = select_index(thresholds, count, inp[i]);
                         sel[i] = ci as u8;
                         child_mask |= 1u64 << ci;
@@ -1981,7 +2482,7 @@ impl Tree {
                 ctx.put_buf(inp);
                 for (ci, &ch) in children.iter().enumerate() {
                     if (child_mask & (1u64 << ci)) != 0 {
-                        self.volume_masked(ch, ctx, vol, sel, ci as u8, out);
+                        self.volume_masked_impl::<false>(ch, ctx, vol, sel, ci as u8, out);
                     }
                 }
             }
@@ -2001,7 +2502,7 @@ impl Tree {
                 for col in 0..cols {
                     let base = col * sy;
                     for iy in 0..sy {
-                        if mask[base + iy] == want {
+                        if m_match::<BITMASK>(mask[base + iy], arg) {
                             let val = if sy <= 512 {
                                 if !computed[iy] {
                                     yv[iy] = gradient_value(node, 0, vol.block_y(iy as i32), 0);
@@ -2025,7 +2526,7 @@ impl Tree {
                         let base = vol.index(x, 0, z);
                         for y in 0..vol.sy {
                             let idx = base + y as usize;
-                            if mask[idx] == want {
+                            if m_match::<BITMASK>(mask[idx], arg) {
                                 out[idx] = gradient_value(node, bx, vol.block_y(y), bz);
                             }
                         }
@@ -2034,7 +2535,7 @@ impl Tree {
             }
             Node::Cache { id: cache_id, input } => {
                 if ctx.cells.is_none() {
-                    self.volume_masked(*input, ctx, vol, mask, want, out);
+                    self.volume_masked_impl::<BITMASK>(*input, ctx, vol, mask, arg, out);
                     return;
                 }
                 if self.cache_y_free[*cache_id] {
@@ -2059,7 +2560,7 @@ impl Tree {
                     for (col, &v) in cell.buffer.iter().enumerate() {
                         let start = col * sy;
                         for (o, &m) in out[start..start + sy].iter_mut().zip(&mask[start..start + sy]) {
-                            if m == want {
+                            if m_match::<BITMASK>(m, arg) {
                                 *o = v;
                             }
                         }
@@ -2071,7 +2572,7 @@ impl Tree {
                     if !cell.buffer.is_empty() {
                         if cell.volume == Some(*vol) {
                             for ((o, &cv), &m) in out.iter_mut().zip(&cell.buffer).zip(mask) {
-                                if m == want {
+                                if m_match::<BITMASK>(m, arg) {
                                     *o = cv;
                                 }
                             }
@@ -2101,7 +2602,7 @@ impl Tree {
                                         .zip(&cell.buffer[src..src + v_sy])
                                         .zip(&mask[dst..dst + v_sy])
                                     {
-                                        if m == want {
+                                        if m_match::<BITMASK>(m, arg) {
                                             *o = cv;
                                         }
                                     }
@@ -2118,7 +2619,7 @@ impl Tree {
                 buf.resize(vol.size(), 0.0);
                 self.volume(*input, ctx, vol, &mut buf);
                 for ((o, &cv), &m) in out.iter_mut().zip(&buf).zip(mask) {
-                    if m == want {
+                    if m_match::<BITMASK>(m, arg) {
                         *o = cv;
                     }
                 }
@@ -2127,6 +2628,692 @@ impl Tree {
                 cells[*cache_id].buffer = buf;
             }
             _ => unreachable!("guarded by supports_masked"),
+        }
+    }
+
+    fn peel_interp_info(&self, id: u32) -> Option<(InterpInfo, Option<usize>)> {
+        let mut cur = id;
+        let mut cache = None;
+        loop {
+            match &self.nodes[cur as usize] {
+                Node::Passthrough(inner) => cur = *inner,
+                Node::Cache { id: cid, input } if cache.is_none() => {
+                    cache = Some(*cid);
+                    cur = *input;
+                }
+                Node::Interpolated(info) => return Some((info.clone(), cache)),
+                _ => return None,
+            }
+        }
+    }
+
+    fn try_collect_cell_expr(
+        &self,
+        id: u32,
+        cxz: i32,
+        cy: i32,
+        leaves: &mut Vec<u32>,
+        visited: &mut usize,
+    ) -> bool {
+        *visited += 1;
+        if *visited > 32 {
+            return false;
+        }
+        match &self.nodes[id as usize] {
+            Node::Const(_) | Node::Opaque(_) => true,
+            Node::Passthrough(a)
+            | Node::AddC(a, _)
+            | Node::SubC(_, a)
+            | Node::MulC(a, _)
+            | Node::MinC(a, _)
+            | Node::MaxC(a, _)
+            | Node::Unary(_, a)
+            | Node::Clamp(a, _, _) => self.try_collect_cell_expr(*a, cxz, cy, leaves, visited),
+            Node::Add(a, b) | Node::Sub(a, b) | Node::Mul(a, b) | Node::Min(a, b, _) | Node::Max(a, b, _) => {
+                self.try_collect_cell_expr(*a, cxz, cy, leaves, visited)
+                    && self.try_collect_cell_expr(*b, cxz, cy, leaves, visited)
+            }
+            Node::Interpolated(info) => {
+                if info.cell_xz == cxz && info.cell_y == cy {
+                    if !leaves.contains(&id) {
+                        if leaves.len() >= 8 {
+                            return false;
+                        }
+                        leaves.push(id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_cell_expr_buf(
+        &self,
+        id: u32,
+        leaves: &[u32],
+        leaf_bufs: &[[f32; 128]],
+        len: usize,
+        dst: &mut [f32; 128],
+    ) {
+        match &self.nodes[id as usize] {
+            Node::Const(c) | Node::Opaque(c) => dst[..len].fill(*c),
+            Node::Passthrough(a) => self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst),
+            Node::Interpolated(_) => {
+                let li = leaves.iter().position(|&x| x == id).expect("collected leaf");
+                dst[..len].copy_from_slice(&leaf_bufs[li][..len]);
+            }
+            Node::AddC(a, c) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                for o in &mut dst[..len] {
+                    *o = *o + c;
+                }
+            }
+            Node::SubC(c, r) => {
+                self.eval_cell_expr_buf(*r, leaves, leaf_bufs, len, dst);
+                for o in &mut dst[..len] {
+                    *o = c - *o;
+                }
+            }
+            Node::MulC(a, c) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                for o in &mut dst[..len] {
+                    *o = *o * c;
+                }
+            }
+            Node::MinC(a, c) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                for o in &mut dst[..len] {
+                    if *c < *o {
+                        *o = *c;
+                    }
+                }
+            }
+            Node::MaxC(a, c) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                for o in &mut dst[..len] {
+                    if *c > *o {
+                        *o = *c;
+                    }
+                }
+            }
+            Node::Unary(op, a) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                for o in &mut dst[..len] {
+                    *o = op.apply(*o);
+                }
+            }
+            Node::Clamp(a, min, max) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                for o in &mut dst[..len] {
+                    *o = clamp_f32(*o, *min, *max);
+                }
+            }
+            Node::Add(a, b) => {
+                if let Some(c) = self.const_val(*b) {
+                    self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                    for o in &mut dst[..len] {
+                        *o = *o + c;
+                    }
+                } else if let Some(c) = self.const_val(*a) {
+                    self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, dst);
+                    for o in &mut dst[..len] {
+                        *o = c + *o;
+                    }
+                } else {
+                    self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                    let mut rhs = [0.0f32; 128];
+                    self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, &mut rhs);
+                    for i in 0..len {
+                        dst[i] = dst[i] + rhs[i];
+                    }
+                }
+            }
+            Node::Sub(a, b) => {
+                if let Some(c) = self.const_val(*b) {
+                    self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                    for o in &mut dst[..len] {
+                        *o = *o + (-c);
+                    }
+                } else if let Some(c) = self.const_val(*a) {
+                    self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, dst);
+                    for o in &mut dst[..len] {
+                        *o = c + (-*o);
+                    }
+                } else {
+                    self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                    let mut rhs = [0.0f32; 128];
+                    self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, &mut rhs);
+                    for i in 0..len {
+                        dst[i] = dst[i] + (-rhs[i]);
+                    }
+                }
+            }
+            Node::Mul(a, b) => {
+                if let Some(c) = self.const_val(*b) {
+                    self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                    for o in &mut dst[..len] {
+                        *o = *o * c;
+                    }
+                } else if let Some(c) = self.const_val(*a) {
+                    self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, dst);
+                    for o in &mut dst[..len] {
+                        *o = c * *o;
+                    }
+                } else {
+                    self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                    let mut rhs = [0.0f32; 128];
+                    self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, &mut rhs);
+                    for i in 0..len {
+                        dst[i] = dst[i] * rhs[i];
+                    }
+                }
+            }
+            Node::Min(a, b, _) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                let mut rhs = [0.0f32; 128];
+                self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, &mut rhs);
+                for i in 0..len {
+                    if rhs[i] < dst[i] {
+                        dst[i] = rhs[i];
+                    }
+                }
+            }
+            Node::Max(a, b, _) => {
+                self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst);
+                let mut rhs = [0.0f32; 128];
+                self.eval_cell_expr_buf(*b, leaves, leaf_bufs, len, &mut rhs);
+                for i in 0..len {
+                    if rhs[i] > dst[i] {
+                        dst[i] = rhs[i];
+                    }
+                }
+            }
+            _ => unreachable!("guarded by try_collect_cell_expr"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn coarse_grid_spec(vol: &Vol, cxz: i32, cy: i32) -> (Vol, i32, i32, i32) {
+        let min_cell_x = vol.mx.div_euclid(cxz);
+        let min_cell_y = vol.my.div_euclid(cy);
+        let min_cell_z = vol.mz.div_euclid(cxz);
+        let count_x = vol.max_block_x().div_euclid(cxz) - min_cell_x + 1;
+        let count_y = vol.max_block_y().div_euclid(cy) - min_cell_y + 1;
+        let count_z = vol.max_block_z().div_euclid(cxz) - min_cell_z + 1;
+        let extra = |max: i32, cell: i32, count: i32| {
+            if max.rem_euclid(cell) == 0 { count } else { count + 1 }
+        };
+        let cell_vol = Vol::with_step(
+            extra(vol.max_block_x(), cxz, count_x),
+            extra(vol.max_block_y(), cy, count_y),
+            extra(vol.max_block_z(), cxz, count_z),
+            min_cell_x * cxz,
+            min_cell_y * cy,
+            min_cell_z * cxz,
+            cxz,
+            cy,
+            cxz,
+        );
+        (cell_vol, count_x, count_y, count_z)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn range_choice_coarse(
+        &self,
+        info: &InterpInfo,
+        min: f32,
+        max: f32,
+        c_const: f32,
+        expr_id: u32,
+        expr_when_in: bool,
+        leaves: &[u32],
+        ctx: &mut Ctx,
+        vol: &Vol,
+        out: &mut [f32],
+    ) {
+        let (cell_vol, count_x, count_y, count_z) = Self::coarse_grid_spec(vol, info.cell_xz, info.cell_y);
+        let mut inp_coarse = ctx.take_buf(cell_vol.size());
+        self.volume(info.input, ctx, &cell_vol, &mut inp_coarse);
+
+        let n_cells = (count_x * count_y * count_z) as usize;
+        let mut cell_state_stack = [0u8; 1024];
+        let mut cell_state_heap = Vec::new();
+        let cell_state: &mut [u8] = if n_cells <= 1024 {
+            &mut cell_state_stack[..n_cells]
+        } else {
+            cell_state_heap.resize(n_cells, 0);
+            &mut cell_state_heap
+        };
+
+        let mut vmask_stack = [0u8; 2048];
+        let mut vmask_heap = Vec::new();
+        let v_size = cell_vol.size();
+        let vmask: &mut [u8] = if v_size <= 2048 {
+            &mut vmask_stack[..v_size]
+        } else {
+            vmask_heap.resize(v_size, 0);
+            &mut vmask_heap
+        };
+
+        let mut active_verts = 0usize;
+        let mut active_cells = 0usize;
+        let mut cell_idx = 0usize;
+        for cz in 0..count_z {
+            let next_z = (cz + 1).min(cell_vol.sz - 1);
+            for cx in 0..count_x {
+                let next_x = (cx + 1).min(cell_vol.sx - 1);
+                for cy_ in 0..count_y {
+                    let next_y = (cy_ + 1).min(cell_vol.sy - 1);
+                    let idxs = [
+                        cell_vol.index(cx, cy_, cz),
+                        cell_vol.index(next_x, cy_, cz),
+                        cell_vol.index(cx, next_y, cz),
+                        cell_vol.index(next_x, next_y, cz),
+                        cell_vol.index(cx, cy_, next_z),
+                        cell_vol.index(next_x, cy_, next_z),
+                        cell_vol.index(cx, next_y, next_z),
+                        cell_vol.index(next_x, next_y, next_z),
+                    ];
+                    let mut cmin = f32::INFINITY;
+                    let mut cmax = f32::NEG_INFINITY;
+                    let mut finite = true;
+                    for &k in &idxs {
+                        let v = inp_coarse[k];
+                        if !v.is_finite() {
+                            finite = false;
+                            break;
+                        }
+                        cmin = cmin.min(v);
+                        cmax = cmax.max(v);
+                    }
+                    let state = if finite {
+                        let eps = cmin.abs().max(cmax.abs()) * 1e-4 + 1e-5;
+                        if cmin - eps >= min && cmax + eps < max {
+                            if expr_when_in { 2 } else { 0 }
+                        } else if cmax + eps < min || cmin - eps >= max {
+                            if expr_when_in { 0 } else { 2 }
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    cell_state[cell_idx] = state;
+                    cell_idx += 1;
+                    if state != 0 {
+                        active_cells += 1;
+                        for &k in &idxs {
+                            if vmask[k] == 0 {
+                                vmask[k] = 1;
+                                active_verts += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if active_cells == 0 {
+            ctx.put_buf(inp_coarse);
+            out.fill(c_const);
+            return;
+        }
+
+        let mut leaf_infos = Vec::with_capacity(leaves.len());
+        let mut leaf_coarse = Vec::with_capacity(leaves.len());
+        let sparse = active_verts * 100 < v_size * 65;
+        for &lid in leaves {
+            let Node::Interpolated(linfo) = &self.nodes[lid as usize] else {
+                unreachable!("collected leaf")
+            };
+            let mut buf = ctx.take_buf(v_size);
+            if sparse && self.supports_masked[linfo.input as usize] {
+                self.volume_masked(linfo.input, ctx, &cell_vol, vmask, 1, &mut buf);
+            } else {
+                self.volume(linfo.input, ctx, &cell_vol, &mut buf);
+            }
+            leaf_infos.push(linfo.clone());
+            leaf_coarse.push(buf);
+        }
+
+        out.fill(c_const);
+        let mut in_cell = [0.0f32; 128];
+        let mut expr_cell = [0.0f32; 128];
+        let mut leaf_cells = [[0.0f32; 128]; 8];
+
+        let mut cell_idx = 0usize;
+        for cz in 0..count_z {
+            let next_z = (cz + 1).min(cell_vol.sz - 1);
+            let cout_z = cell_vol.block_z(cz) - vol.mz;
+            let bz0 = cout_z.max(0);
+            let bz1 = (cout_z + info.cell_xz.min(vol.sz - cout_z) - 1).min(vol.sz - 1);
+            let nz = bz1 - bz0 + 1;
+            for cx in 0..count_x {
+                let next_x = (cx + 1).min(cell_vol.sx - 1);
+                let cout_x = cell_vol.block_x(cx) - vol.mx;
+                let bx0 = cout_x.max(0);
+                let bx1 = (cout_x + info.cell_xz.min(vol.sx - cout_x) - 1).min(vol.sx - 1);
+                let nx = bx1 - bx0 + 1;
+                for cy_ in 0..count_y {
+                    let st = cell_state[cell_idx];
+                    cell_idx += 1;
+                    if st == 0 {
+                        continue;
+                    }
+                    let next_y = (cy_ + 1).min(cell_vol.sy - 1);
+                    let cout_y = cell_vol.block_y(cy_) - vol.my;
+                    let by0 = cout_y.max(0);
+                    let by1 = (cout_y + info.cell_y.min(vol.sy - cout_y) - 1).min(vol.sy - 1);
+                    let ny = by1 - by0 + 1;
+                    if nx <= 0 || ny <= 0 || nz <= 0 {
+                        continue;
+                    }
+                    let sub_vol = Vol::new(nx, ny, nz, vol.mx + bx0, vol.my + by0, vol.mz + bz0);
+                    let cell_len = (nx * ny * nz) as usize;
+                    let corners_of = |buf: &[f32]| -> [f32; 8] {
+                        [
+                            buf[cell_vol.index(cx, cy_, cz)],
+                            buf[cell_vol.index(next_x, cy_, cz)],
+                            buf[cell_vol.index(cx, next_y, cz)],
+                            buf[cell_vol.index(next_x, next_y, cz)],
+                            buf[cell_vol.index(cx, cy_, next_z)],
+                            buf[cell_vol.index(next_x, cy_, next_z)],
+                            buf[cell_vol.index(cx, next_y, next_z)],
+                            buf[cell_vol.index(next_x, next_y, next_z)],
+                        ]
+                    };
+                    for li in 0..leaves.len() {
+                        fill_cell(
+                            &mut leaf_cells[li][..cell_len],
+                            &sub_vol,
+                            &cell_vol,
+                            &leaf_infos[li],
+                            (cx, cy_, cz),
+                            corners_of(&leaf_coarse[li]),
+                        );
+                    }
+                    self.eval_cell_expr_buf(expr_id, leaves, &leaf_cells, cell_len, &mut expr_cell);
+                    if st == 1 {
+                        fill_cell(
+                            &mut in_cell[..cell_len],
+                            &sub_vol,
+                            &cell_vol,
+                            info,
+                            (cx, cy_, cz),
+                            corners_of(&inp_coarse),
+                        );
+                    }
+                    let nx_u = nx as usize;
+                    let ny_u = ny as usize;
+                    for z in 0..nz {
+                        let vz = bz0 + z;
+                        for x in 0..nx {
+                            let vbase = vol.index(bx0 + x, by0, vz);
+                            let sbase = ((z as usize) * nx_u + x as usize) * ny_u;
+                            for y in 0..ny_u {
+                                if st == 2 || ((in_cell[sbase + y] >= min && in_cell[sbase + y] < max) == expr_when_in) {
+                                    out[vbase + y] = expr_cell[sbase + y];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ctx.put_buf(inp_coarse);
+        for b in leaf_coarse {
+            ctx.put_buf(b);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn min_fused_coarse_range_choice(
+        &self,
+        info: &InterpInfo,
+        min: f32,
+        max: f32,
+        out_range: u32,
+        leaves: &[u32],
+        ctx: &mut Ctx,
+        vol: &Vol,
+        out: &mut [f32],
+    ) {
+        let (cell_vol, count_x, count_y, count_z) = Self::coarse_grid_spec(vol, info.cell_xz, info.cell_y);
+        let mut inp_coarse = ctx.take_buf(cell_vol.size());
+        self.volume(info.input, ctx, &cell_vol, &mut inp_coarse);
+
+        let (o_lo, _) = self.bounds[out_range as usize];
+        let o_thresh = if o_lo.is_finite() {
+            o_lo - (o_lo.abs() * 1e-4 + 1e-4)
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        let n_cells = (count_x * count_y * count_z) as usize;
+        let mut cell_state_stack = [0u8; 1024];
+        let mut cell_state_heap = Vec::new();
+        let cell_state: &mut [u8] = if n_cells <= 1024 {
+            &mut cell_state_stack[..n_cells]
+        } else {
+            cell_state_heap.resize(n_cells, 0);
+            &mut cell_state_heap
+        };
+
+        let mut vmask_stack = [0u8; 2048];
+        let mut vmask_heap = Vec::new();
+        let v_size = cell_vol.size();
+        let vmask: &mut [u8] = if v_size <= 2048 {
+            &mut vmask_stack[..v_size]
+        } else {
+            vmask_heap.resize(v_size, 0);
+            &mut vmask_heap
+        };
+
+        let mut active_verts = 0usize;
+        let mut active_cells = 0usize;
+        let mut cell_idx = 0usize;
+        for cz in 0..count_z {
+            let next_z = (cz + 1).min(cell_vol.sz - 1);
+            let cout_z = cell_vol.block_z(cz) - vol.mz;
+            let bz0 = cout_z.max(0);
+            let bz1 = (cout_z + info.cell_xz.min(vol.sz - cout_z) - 1).min(vol.sz - 1);
+            for cx in 0..count_x {
+                let next_x = (cx + 1).min(cell_vol.sx - 1);
+                let cout_x = cell_vol.block_x(cx) - vol.mx;
+                let bx0 = cout_x.max(0);
+                let bx1 = (cout_x + info.cell_xz.min(vol.sx - cout_x) - 1).min(vol.sx - 1);
+                for cy_ in 0..count_y {
+                    let next_y = (cy_ + 1).min(cell_vol.sy - 1);
+                    let idxs = [
+                        cell_vol.index(cx, cy_, cz),
+                        cell_vol.index(next_x, cy_, cz),
+                        cell_vol.index(cx, next_y, cz),
+                        cell_vol.index(next_x, next_y, cz),
+                        cell_vol.index(cx, cy_, next_z),
+                        cell_vol.index(next_x, cy_, next_z),
+                        cell_vol.index(cx, next_y, next_z),
+                        cell_vol.index(next_x, next_y, next_z),
+                    ];
+                    let mut cmin = f32::INFINITY;
+                    let mut cmax = f32::NEG_INFINITY;
+                    let mut finite = true;
+                    for &k in &idxs {
+                        let v = inp_coarse[k];
+                        if !v.is_finite() {
+                            finite = false;
+                            break;
+                        }
+                        cmin = cmin.min(v);
+                        cmax = cmax.max(v);
+                    }
+                    let mut state = if finite {
+                        let eps = cmin.abs().max(cmax.abs()) * 1e-4 + 1e-5;
+                        if cmin - eps >= min && cmax + eps < max {
+                            0
+                        } else if cmax + eps < min || cmin - eps >= max {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    if state != 0 && o_thresh != f32::NEG_INFINITY {
+                        let cout_y = cell_vol.block_y(cy_) - vol.my;
+                        let by0 = cout_y.max(0);
+                        let by1 = (cout_y + info.cell_y.min(vol.sy - cout_y) - 1).min(vol.sy - 1);
+                        let ny = (by1 - by0 + 1) as usize;
+                        let mut any_above = false;
+                        if ny > 0 {
+                            'scan: for z in bz0..=bz1 {
+                                for x in bx0..=bx1 {
+                                    let vbase = vol.index(x, by0, z);
+                                    for &ov in &out[vbase..vbase + ny] {
+                                        if !(ov <= o_thresh) {
+                                            any_above = true;
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !any_above {
+                            state = 0;
+                        }
+                    }
+                    cell_state[cell_idx] = state;
+                    cell_idx += 1;
+                    if state != 0 {
+                        active_cells += 1;
+                        for &k in &idxs {
+                            if vmask[k] == 0 {
+                                vmask[k] = 1;
+                                active_verts += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if active_cells == 0 {
+            ctx.put_buf(inp_coarse);
+            return;
+        }
+
+        let mut leaf_infos = Vec::with_capacity(leaves.len());
+        let mut leaf_coarse = Vec::with_capacity(leaves.len());
+        let sparse = active_verts * 100 < v_size * 65;
+        for &lid in leaves {
+            let Node::Interpolated(linfo) = &self.nodes[lid as usize] else {
+                unreachable!("collected leaf")
+            };
+            let mut buf = ctx.take_buf(v_size);
+            if sparse && self.supports_masked[linfo.input as usize] {
+                self.volume_masked(linfo.input, ctx, &cell_vol, vmask, 1, &mut buf);
+            } else {
+                self.volume(linfo.input, ctx, &cell_vol, &mut buf);
+            }
+            leaf_infos.push(linfo.clone());
+            leaf_coarse.push(buf);
+        }
+
+        let mut in_cell = [0.0f32; 128];
+        let mut expr_cell = [0.0f32; 128];
+        let mut leaf_cells = [[0.0f32; 128]; 8];
+
+        let mut cell_idx = 0usize;
+        for cz in 0..count_z {
+            let next_z = (cz + 1).min(cell_vol.sz - 1);
+            let cout_z = cell_vol.block_z(cz) - vol.mz;
+            let bz0 = cout_z.max(0);
+            let bz1 = (cout_z + info.cell_xz.min(vol.sz - cout_z) - 1).min(vol.sz - 1);
+            let nz = bz1 - bz0 + 1;
+            for cx in 0..count_x {
+                let next_x = (cx + 1).min(cell_vol.sx - 1);
+                let cout_x = cell_vol.block_x(cx) - vol.mx;
+                let bx0 = cout_x.max(0);
+                let bx1 = (cout_x + info.cell_xz.min(vol.sx - cout_x) - 1).min(vol.sx - 1);
+                let nx = bx1 - bx0 + 1;
+                for cy_ in 0..count_y {
+                    let st = cell_state[cell_idx];
+                    cell_idx += 1;
+                    if st == 0 {
+                        continue;
+                    }
+                    let next_y = (cy_ + 1).min(cell_vol.sy - 1);
+                    let cout_y = cell_vol.block_y(cy_) - vol.my;
+                    let by0 = cout_y.max(0);
+                    let by1 = (cout_y + info.cell_y.min(vol.sy - cout_y) - 1).min(vol.sy - 1);
+                    let ny = by1 - by0 + 1;
+                    if nx <= 0 || ny <= 0 || nz <= 0 {
+                        continue;
+                    }
+                    let sub_vol = Vol::new(nx, ny, nz, vol.mx + bx0, vol.my + by0, vol.mz + bz0);
+                    let cell_len = (nx * ny * nz) as usize;
+                    let corners_of = |buf: &[f32]| -> [f32; 8] {
+                        [
+                            buf[cell_vol.index(cx, cy_, cz)],
+                            buf[cell_vol.index(next_x, cy_, cz)],
+                            buf[cell_vol.index(cx, next_y, cz)],
+                            buf[cell_vol.index(next_x, next_y, cz)],
+                            buf[cell_vol.index(cx, cy_, next_z)],
+                            buf[cell_vol.index(next_x, cy_, next_z)],
+                            buf[cell_vol.index(cx, next_y, next_z)],
+                            buf[cell_vol.index(next_x, next_y, next_z)],
+                        ]
+                    };
+                    for li in 0..leaves.len() {
+                        fill_cell(
+                            &mut leaf_cells[li][..cell_len],
+                            &sub_vol,
+                            &cell_vol,
+                            &leaf_infos[li],
+                            (cx, cy_, cz),
+                            corners_of(&leaf_coarse[li]),
+                        );
+                    }
+                    self.eval_cell_expr_buf(out_range, leaves, &leaf_cells, cell_len, &mut expr_cell);
+                    if st == 1 {
+                        fill_cell(
+                            &mut in_cell[..cell_len],
+                            &sub_vol,
+                            &cell_vol,
+                            info,
+                            (cx, cy_, cz),
+                            corners_of(&inp_coarse),
+                        );
+                    }
+                    let nx_u = nx as usize;
+                    let ny_u = ny as usize;
+                    for z in 0..nz {
+                        let vz = bz0 + z;
+                        for x in 0..nx {
+                            let vbase = vol.index(bx0 + x, by0, vz);
+                            let sbase = ((z as usize) * nx_u + x as usize) * ny_u;
+                            for y in 0..ny_u {
+                                if st == 1 {
+                                    let iv = in_cell[sbase + y];
+                                    if iv >= min && iv < max {
+                                        continue;
+                                    }
+                                }
+                                let nv = expr_cell[sbase + y];
+                                if nv < out[vbase + y] {
+                                    out[vbase + y] = nv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ctx.put_buf(inp_coarse);
+        for b in leaf_coarse {
+            ctx.put_buf(b);
         }
     }
 

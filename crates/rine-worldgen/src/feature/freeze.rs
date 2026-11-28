@@ -33,12 +33,31 @@ impl Freeze {
     }
 
     pub fn place(&self, region: &mut Region, (origin_x, _, origin_z): Pos) -> bool {
+        if let Some((world, present)) = region.present_biomes_for_chunk(origin_x, origin_z) {
+            let max_y = region.min_y() + region.height();
+            let mut any_cold = present[1] != 0;
+            let mut w0 = present[0];
+            while w0 != 0 && !any_cold {
+                let b = w0.trailing_zeros() as u16;
+                w0 &= w0 - 1;
+                if world.biome_can_freeze_in_world(b, max_y) {
+                    any_cold = true;
+                }
+            }
+            if !any_cold {
+                return true;
+            }
+        }
         for x in origin_x..origin_x + 16 {
             for z in origin_z..origin_z + 16 {
                 let y = region.height_of(Kind::MotionBlocking, x, z);
                 let Some((world, biome)) = region.biome_at(x, y, z) else { continue };
-                let freeze = world.biome_temperature(biome, x, y - 1, z) < RAIN_TEMPERATURE;
-                let snow = world.biome_has_precipitation(biome) && world.biome_temperature(biome, x, y, z) < RAIN_TEMPERATURE;
+                if !world.biome_can_freeze_below(biome, y) {
+                    continue;
+                }
+                let (t_below, t_cur) = world.biome_temperature_pair(biome, x, y, z);
+                let freeze = t_below < RAIN_TEMPERATURE;
+                let snow = world.biome_has_precipitation(biome) && t_cur < RAIN_TEMPERATURE;
                 if freeze && !region.outside_build_height(y - 1) {
                     let below = region.get_block(x, y - 1, z);
                     if region.tags.fluid(below) == Fluid::Water && region.tags.is_block(below, self.water) {

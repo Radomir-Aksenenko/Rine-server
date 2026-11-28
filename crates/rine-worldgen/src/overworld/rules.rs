@@ -91,6 +91,7 @@ pub struct OreFastCheck {
     pub inner_max: f32,
     pub pos_val: f32,
     pub neg_val: f32,
+    pub toggle_coarse: Option<(u32, bool)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +108,62 @@ pub struct OreVein {
     pub y_max: i32,
     pub slot: u8,
     pub fast_check: Option<OreFastCheck>,
+}
+
+fn detect_toggle_coarse(nodes: &[crate::density::tree::Node], inner: u32, inner_min: f32, inner_max: f32) -> Option<(u32, bool)> {
+    use crate::density::tree::{Node, UnaryOp};
+    if inner_min != 0.0 || inner_max < 1000.0 {
+        return None;
+    }
+    let peel = |mut n: u32| -> u32 {
+        while let Node::Passthrough(x) = nodes[n as usize] {
+            n = x;
+        }
+        n
+    };
+    let is_interp_4x8 = |mut n: u32| -> bool {
+        loop {
+            match nodes[n as usize] {
+                Node::Passthrough(x) | Node::Cache { input: x, .. } => n = x,
+                Node::Interpolated(ref info) => return info.cell_xz == 4 && info.cell_y == 8,
+                _ => return false,
+            }
+        }
+    };
+    let is_nonpos_taper = |n: u32| -> bool {
+        let Node::AddC(mul_id, bias) = nodes[peel(n) as usize] else {
+            return false;
+        };
+        let Node::MulC(clamp_id, factor) = nodes[peel(mul_id) as usize] else {
+            return false;
+        };
+        let Node::Clamp(_, _, cmax) = nodes[peel(clamp_id) as usize] else {
+            return false;
+        };
+        cmax.is_finite() && factor.is_finite() && bias.is_finite() && (cmax * factor + bias) <= 1e-5
+    };
+    let Node::Add(l, r) = nodes[peel(inner) as usize] else {
+        return None;
+    };
+    let toggle_side = if is_nonpos_taper(r) {
+        l
+    } else if is_nonpos_taper(l) {
+        r
+    } else {
+        return None;
+    };
+    let Node::AddC(t_node, off) = nodes[peel(toggle_side) as usize] else {
+        return None;
+    };
+    if off > -0.39 {
+        return None;
+    }
+    let pt = peel(t_node);
+    if let Node::Unary(UnaryOp::Negate, raw_t) = nodes[pt as usize] {
+        is_interp_4x8(raw_t).then_some((raw_t, false))
+    } else {
+        is_interp_4x8(t_node).then_some((t_node, true))
+    }
 }
 
 fn detect_ore_fast_check(nodes: &[crate::density::tree::Node], id: u32) -> Option<OreFastCheck> {
@@ -161,6 +218,7 @@ fn detect_ore_fast_check(nodes: &[crate::density::tree::Node], id: u32) -> Optio
     if pos_val <= 0.0 {
         return None;
     }
+    let toggle_coarse = detect_toggle_coarse(nodes, inner, inner_min, inner_max);
     Some(OreFastCheck {
         outer,
         outer_min,
@@ -170,6 +228,7 @@ fn detect_ore_fast_check(nodes: &[crate::density::tree::Node], id: u32) -> Optio
         inner_max,
         pos_val,
         neg_val,
+        toggle_coarse,
     })
 }
 
@@ -217,6 +276,163 @@ pub enum Rule {
     Sequence(Vec<u32>),
     Condition { cond: u32, then: u32 },
     OreVein(OreVein),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RuleMeta {
+    pub y_min: i32,
+    pub y_max: i32,
+    pub biome_mask: u128,
+    pub has_biome_req: bool,
+    pub needs_above_prelim: bool,
+    pub needs_stone_below: bool,
+    pub ore_slot: Option<u8>,
+    pub uncond_below: Option<(i32, Blk)>,
+}
+
+pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
+    fn compute(
+        rules: &[Rule],
+        conds: &[Cond],
+        id: u32,
+        memo: &mut [Option<RuleMeta>],
+    ) -> RuleMeta {
+        if let Some(m) = memo[id as usize] {
+            return m;
+        }
+        let m = match &rules[id as usize] {
+            Rule::Block(_) | Rule::Bandlands => RuleMeta {
+                y_min: i32::MIN,
+                y_max: i32::MAX,
+                biome_mask: 0,
+                has_biome_req: false,
+                needs_above_prelim: false,
+                needs_stone_below: false,
+                ore_slot: None,
+                uncond_below: None,
+            },
+            Rule::OreVein(v) => RuleMeta {
+                y_min: v.y_min,
+                y_max: v.y_max.saturating_sub(1),
+                biome_mask: 0,
+                has_biome_req: false,
+                needs_above_prelim: false,
+                needs_stone_below: false,
+                ore_slot: Some(v.slot),
+                uncond_below: None,
+            },
+            Rule::Condition { cond, then } => {
+                let mut t = compute(rules, conds, *then, memo);
+                let mut c_ymin = i32::MIN;
+                let mut c_ymax = i32::MAX;
+                let mut c_has_biome = false;
+                let mut c_mask = 0u128;
+                let mut c_prelim = false;
+                let mut c_ceil = false;
+                let mut c_uncond: Option<i32> = None;
+                match &conds[*cond as usize] {
+                    Cond::Biome(set) if set.is_empty_extra() => {
+                        c_has_biome = true;
+                        c_mask = set.mask();
+                    }
+                    Cond::VerticalGradient { true_at, false_at, .. } if *true_at < *false_at => {
+                        c_ymax = false_at.saturating_sub(1);
+                        c_uncond = Some(*true_at);
+                    }
+                    Cond::YAbove { anchor, multiplier: 0, add_stone_depth: false } => {
+                        c_ymin = *anchor;
+                    }
+                    Cond::Not(inner) => {
+                        if let Cond::YAbove { anchor, multiplier: 0, add_stone_depth: false } = conds[*inner as usize] {
+                            c_ymax = anchor.saturating_sub(1);
+                        }
+                    }
+                    Cond::AbovePreliminary => c_prelim = true,
+                    Cond::StoneDepth { ceiling: true, .. } => c_ceil = true,
+                    _ => {}
+                }
+                t.y_min = t.y_min.max(c_ymin);
+                t.y_max = t.y_max.min(c_ymax);
+                match (c_has_biome, t.has_biome_req) {
+                    (true, true) => {
+                        t.biome_mask &= c_mask;
+                    }
+                    (true, false) => {
+                        t.has_biome_req = true;
+                        t.biome_mask = c_mask;
+                    }
+                    (false, _) => {}
+                }
+                t.needs_above_prelim |= c_prelim;
+                t.needs_stone_below |= c_ceil;
+                t.uncond_below = match (c_uncond, &rules[*then as usize]) {
+                    (Some(ty), Rule::Block(b)) => Some((ty, *b)),
+                    _ => None,
+                };
+                t
+            }
+            Rule::Sequence(kids) => {
+                if kids.is_empty() {
+                    RuleMeta {
+                        y_min: 1,
+                        y_max: 0,
+                        biome_mask: 0,
+                        has_biome_req: true,
+                        needs_above_prelim: false,
+                        needs_stone_below: false,
+                        ore_slot: None,
+                        uncond_below: None,
+                    }
+                } else {
+                    let mut y_min = i32::MAX;
+                    let mut y_max = i32::MIN;
+                    let mut has_biome_req = true;
+                    let mut biome_mask = 0u128;
+                    let mut needs_above_prelim = true;
+                    let mut needs_stone_below = false;
+                    let mut ore_slot: Option<u8> = None;
+                    let mut first_slot_set = false;
+                    for &k in kids {
+                        let km = compute(rules, conds, k, memo);
+                        y_min = y_min.min(km.y_min);
+                        y_max = y_max.max(km.y_max);
+                        has_biome_req &= km.has_biome_req;
+                        biome_mask |= km.biome_mask;
+                        needs_above_prelim &= km.needs_above_prelim;
+                        needs_stone_below |= km.needs_stone_below;
+                        if !first_slot_set {
+                            ore_slot = km.ore_slot;
+                            first_slot_set = true;
+                        } else if ore_slot != km.ore_slot {
+                            ore_slot = None;
+                        }
+                    }
+                    let uncond_below = if kids.len() == 1 {
+                        compute(rules, conds, kids[0], memo).uncond_below
+                    } else {
+                        None
+                    };
+                    RuleMeta {
+                        y_min,
+                        y_max,
+                        biome_mask,
+                        has_biome_req,
+                        needs_above_prelim,
+                        needs_stone_below,
+                        ore_slot,
+                        uncond_below,
+                    }
+                }
+            }
+        };
+        memo[id as usize] = Some(m);
+        m
+    }
+    let mut memo = vec![None; rules.len()];
+    for i in 0..rules.len() {
+        compute(rules, conds, i as u32, &mut memo);
+    }
+    memo.into_iter().map(|m| m.expect("computed")).collect()
 }
 
 pub struct RuleCompiler<'a> {

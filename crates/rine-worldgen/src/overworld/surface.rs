@@ -52,6 +52,7 @@ struct Eval<'a, 'b> {
     prelim_vol: Vol,
     prelim: &'b mut Option<Vec<f32>>,
     ore: [OreState; MAX_ORE_VEINS],
+    empty_ore_mask: u8,
     col_biomes: (&'b [u16], &'b [u16], &'b [u16], &'b [u16]),
     quart_masks: [u128; 36],
     all_under_128: bool,
@@ -158,12 +159,19 @@ impl<'a, 'b> Eval<'a, 'b> {
         v as i32
     }
 
-    fn update_xz(&mut self, bx: i32, bz: i32, gx: i32, gz: i32) {
+    fn update_xz(
+        &mut self,
+        bx: i32,
+        bz: i32,
+        gx: i32,
+        gz: i32,
+        col_biomes: (&'b [u16], &'b [u16], &'b [u16], &'b [u16]),
+    ) {
         self.block_x = bx;
         self.block_z = bz;
         self.grad_x = gx;
         self.grad_z = gz;
-        self.col_biomes = self.biomes.column_slices(bx, bz);
+        self.col_biomes = col_biomes;
         let ix = ((bx - 2) >> 2) - (self.cx * 4 - 1);
         let iz = ((bz - 2) >> 2) - (self.cz * 4 - 1);
         if self.all_under_128 && (0..=4).contains(&ix) && (0..=4).contains(&iz) {
@@ -200,7 +208,24 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
         if self.prelim.is_none() {
             let mut buf = self.s.ctx.take_buf(self.prelim_vol.size());
-            self.s.volume(self.o.router.preliminary_surface, &self.prelim_vol, &mut buf);
+            if self.o.prelim_from_surface_grid {
+                let v00 = self.o.chunk_surface_levels(self.cx, self.cz)[0] as f32;
+                let v10 = self.o.chunk_surface_levels(self.cx + 1, self.cz)[0] as f32;
+                let v01 = self.o.chunk_surface_levels(self.cx, self.cz + 1)[0] as f32;
+                let v11 = self.o.chunk_surface_levels(self.cx + 1, self.cz + 1)[0] as f32;
+                let inv_xz = 1.0f32 / 16.0f32;
+                for z in 0..16 {
+                    let az = z as f32 * inv_xz;
+                    let v0_ = crate::mth::lerp(az, v00, v01);
+                    let v1_ = crate::mth::lerp(az, v10, v11);
+                    for x in 0..16 {
+                        let ax = x as f32 * inv_xz;
+                        buf[(z * 16 + x) as usize] = crate::mth::lerp(ax, v0_, v1_);
+                    }
+                }
+            } else {
+                self.s.volume(self.o.router.preliminary_surface, &self.prelim_vol, &mut buf);
+            }
             *self.prelim = Some(buf);
         }
         let lx = self.block_x - self.cx * 16;
@@ -239,70 +264,82 @@ impl<'a, 'b> Eval<'a, 'b> {
         let y0 = self.narrow.my.max(v.y_min);
         let y1 = (self.narrow.my + self.narrow.sy).min(v.y_max);
         let state = if y0 >= y1 {
+            self.empty_ore_mask |= 1u8 << slot;
             OreState::Empty
         } else if let Some(fc) = v.fast_check {
             let ore_vol = Vol::new(self.narrow.sx, y1 - y0, self.narrow.sz, self.narrow.mx, y0, self.narrow.mz);
-            let mut inner_buf = self.s.ctx.take_buf(ore_vol.size());
-            self.s.volume(fc.inner, &ore_vol, &mut inner_buf);
-            let sy_full = ore_vol.sy as usize;
-            let cols = (ore_vol.sx * ore_vol.sz) as usize;
-            let mut lo_iy = ore_vol.sy;
-            let mut hi_iy = -1i32;
-            for col in 0..cols {
-                let base = col * sy_full;
-                for iy in 0..sy_full {
-                    let val = inner_buf[base + iy];
-                    if val >= fc.inner_min && val < fc.inner_max {
-                        let yi = iy as i32;
-                        lo_iy = lo_iy.min(yi);
-                        hi_iy = hi_iy.max(yi);
-                    }
-                }
-            }
-            if hi_iy < 0 {
-                self.s.ctx.put_buf(inner_buf);
+            let coarse_ok = fc
+                .toggle_coarse
+                .and_then(|(tid, need_ge)| self.s.tree.eval_toggle_coarse_active(tid, &mut self.s.ctx, &ore_vol, need_ge, 0.39))
+                .unwrap_or(true);
+            if !coarse_ok {
+                self.empty_ore_mask |= 1u8 << slot;
                 OreState::Empty
             } else {
-                let active_y_min = y0 + lo_iy;
-                let active_y_max = y0 + hi_iy + 1;
-                let active_vol = Vol::new(
-                    self.narrow.sx,
-                    active_y_max - active_y_min,
-                    self.narrow.sz,
-                    self.narrow.mx,
-                    active_y_min,
-                    self.narrow.mz,
-                );
-                let mut outer_buf = self.s.ctx.take_buf(active_vol.size());
-                self.s.volume(fc.outer, &active_vol, &mut outer_buf);
-                let sy_act = active_vol.sy as usize;
-                let off = lo_iy as usize;
-                let mut any_pos = false;
+                let mut inner_buf = self.s.ctx.take_buf(ore_vol.size());
+                self.s.volume(fc.inner, &ore_vol, &mut inner_buf);
+                let sy_full = ore_vol.sy as usize;
+                let cols = (ore_vol.sx * ore_vol.sz) as usize;
+                let mut lo_iy = ore_vol.sy;
+                let mut hi_iy = -1i32;
                 for col in 0..cols {
-                    let ib = col * sy_full + off;
-                    let ob = col * sy_act;
-                    for iy in 0..sy_act {
-                        let iv = inner_buf[ib + iy];
-                        let ov = outer_buf[ob + iy];
-                        if ov >= fc.outer_min && ov < fc.outer_max && iv >= fc.inner_min && iv < fc.inner_max {
-                            outer_buf[ob + iy] = fc.pos_val;
-                            any_pos = true;
-                        } else {
-                            outer_buf[ob + iy] = fc.neg_val;
+                    let base = col * sy_full;
+                    for iy in 0..sy_full {
+                        let val = inner_buf[base + iy];
+                        if val >= fc.inner_min && val < fc.inner_max {
+                            let yi = iy as i32;
+                            lo_iy = lo_iy.min(yi);
+                            hi_iy = hi_iy.max(yi);
                         }
                     }
                 }
-                self.s.ctx.put_buf(inner_buf);
-                if !any_pos {
-                    self.s.ctx.put_buf(outer_buf);
+                if hi_iy < 0 {
+                    self.s.ctx.put_buf(inner_buf);
+                    self.empty_ore_mask |= 1u8 << slot;
                     OreState::Empty
                 } else {
-                    OreState::Active {
-                        vol: active_vol,
-                        density: outer_buf,
-                        richness: None,
+                    let active_y_min = y0 + lo_iy;
+                    let active_y_max = y0 + hi_iy + 1;
+                    let active_vol = Vol::new(
+                        self.narrow.sx,
+                        active_y_max - active_y_min,
+                        self.narrow.sz,
+                        self.narrow.mx,
                         active_y_min,
-                        active_y_max,
+                        self.narrow.mz,
+                    );
+                    let mut outer_buf = self.s.ctx.take_buf(active_vol.size());
+                    self.s.volume(fc.outer, &active_vol, &mut outer_buf);
+                    let sy_act = active_vol.sy as usize;
+                    let off = lo_iy as usize;
+                    let mut any_pos = false;
+                    for col in 0..cols {
+                        let ib = col * sy_full + off;
+                        let ob = col * sy_act;
+                        for iy in 0..sy_act {
+                            let iv = inner_buf[ib + iy];
+                            let ov = outer_buf[ob + iy];
+                            if ov >= fc.outer_min && ov < fc.outer_max && iv >= fc.inner_min && iv < fc.inner_max {
+                                outer_buf[ob + iy] = fc.pos_val;
+                                any_pos = true;
+                            } else {
+                                outer_buf[ob + iy] = fc.neg_val;
+                            }
+                        }
+                    }
+                    self.s.ctx.put_buf(inner_buf);
+                    if !any_pos {
+                        self.s.ctx.put_buf(outer_buf);
+                        self.empty_ore_mask |= 1u8 << slot;
+                        OreState::Empty
+                    } else {
+                        OreState::Active {
+                            vol: active_vol,
+                            density: outer_buf,
+                            richness: None,
+                            active_y_min,
+                            active_y_max,
+                        }
                     }
                 }
             }
@@ -312,6 +349,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             self.s.volume(v.density, &ore_vol, &mut density);
             if !density.iter().any(|&d| d > 0.0) {
                 self.s.ctx.put_buf(density);
+                self.empty_ore_mask |= 1u8 << slot;
                 OreState::Empty
             } else {
                 OreState::Active {
@@ -455,6 +493,26 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
     }
 
+    #[inline]
+    fn rule_pruned(&self, r: u32, by: i32) -> bool {
+        let m = &self.o.rule_meta[r as usize];
+        if by < m.y_min || by > m.y_max {
+            return true;
+        }
+        if m.has_biome_req && self.col_biomes_mask != 0 && (self.col_biomes_mask & m.biome_mask) == 0 {
+            return true;
+        }
+        if m.needs_above_prelim && self.min_surface.is_some_and(|ms| by < ms) {
+            return true;
+        }
+        if let Some(slot) = m.ore_slot {
+            if (self.empty_ore_mask & (1u8 << slot)) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     /// `RuleEvaluator.tryApply` of rule `r` at a block.
     fn eval_rule(&mut self, r: u32, bx: i32, by: i32, bz: i32) -> Option<Blk> {
         let o = self.o;
@@ -463,6 +521,14 @@ impl<'a, 'b> Eval<'a, 'b> {
             Rule::Bandlands => Some(self.band(bx, by, bz)),
             Rule::Sequence(kids) => {
                 for &k in kids {
+                    if self.rule_pruned(k, by) {
+                        continue;
+                    }
+                    if let Some((ty, blk)) = o.rule_meta[k as usize].uncond_below {
+                        if by <= ty {
+                            return Some(blk);
+                        }
+                    }
                     if let Some(b) = self.eval_rule(k, bx, by, bz) {
                         return Some(b);
                     }
@@ -635,6 +701,7 @@ pub(crate) fn build<'a>(
         prelim_vol,
         prelim,
         ore: [const { OreState::Uninit }; MAX_ORE_VEINS],
+        empty_ore_mask: 0,
         col_biomes: (&[], &[], &[], &[]),
         quart_masks,
         all_under_128,
@@ -656,20 +723,28 @@ pub(crate) fn build<'a>(
     let root = o.root_rule;
     let frozen = o.frozen_ocean_ids();
     let eroded = o.eroded_badlands_id();
+    let non_prelim_needs_stone_below = match &o.rules[root as usize] {
+        Rule::Sequence(kids) => kids.iter().any(|&k| {
+            let km = &o.rule_meta[k as usize];
+            !km.needs_above_prelim && km.needs_stone_below
+        }),
+        _ => o.rule_meta[root as usize].needs_stone_below,
+    };
 
     for lx in 0..16 {
         for lz in 0..16 {
             let bx = cx * 16 + lx;
             let bz = cz * 16 + lz;
             let starting = e.height(lx, lz);
-            let surface_biome = e.biomes.fiddled(bx, starting, bz);
+            let col_slices = e.biomes.column_slices(bx, bz);
+            let surface_biome = e.biomes.fiddled_with_slices(bx, starting, bz, col_slices);
             if Some(surface_biome) == eroded {
                 e.eroded_badlands(bx, bz, starting);
             }
             let height = e.height(lx, lz);
             let gx = e.height((lx + 1).min(15), lz) - e.height((lx - 1).max(0), lz);
             let gz = e.height(lx, (lz + 1).min(15)) - e.height(lx, (lz - 1).max(0));
-            e.update_xz(bx, bz, gx, gz);
+            e.update_xz(bx, bz, gx, gz, col_slices);
 
             let mut stone_above = 0;
             let mut water_height = i32::MIN;
@@ -690,24 +765,72 @@ pub(crate) fn build<'a>(
                         water_height = y + 1;
                     }
                 } else {
-                    if next_ceiling >= y {
-                        next_ceiling = WAY_BELOW_MIN_Y;
-                        let mut la = y - 1;
-                        while la >= min_y - 1 {
-                            let ns = if la >= min_y {
-                                Blk(e.blocks[(la - min_y) as usize * 256 + xz_off])
-                            } else {
-                                AIR
-                            };
-                            if !is_stone(o, ns) {
-                                next_ceiling = la + 1;
+                    stone_above += 1;
+                    let below_prelim = e.min_surface.is_some_and(|ms| y < ms);
+                    if below_prelim {
+                        if let Rule::Sequence(kids) = &o.rules[root as usize] {
+                            let mut any_active = false;
+                            let mut uncond: Option<Blk> = None;
+                            for &k in kids {
+                                if e.rule_pruned(k, y) {
+                                    continue;
+                                }
+                                any_active = true;
+                                if let Some((ty, blk)) = o.rule_meta[k as usize].uncond_below {
+                                    if y <= ty {
+                                        uncond = Some(blk);
+                                    }
+                                    break;
+                                }
+                                if let Rule::Sequence(sub) = &o.rules[k as usize] {
+                                    for &sk in sub {
+                                        if e.rule_pruned(sk, y) {
+                                            continue;
+                                        }
+                                        if let Some((ty, blk)) = o.rule_meta[sk as usize].uncond_below {
+                                            if y <= ty {
+                                                uncond = Some(blk);
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
                                 break;
                             }
-                            la -= 1;
+                            if !any_active {
+                                y -= 1;
+                                continue;
+                            }
+                            if let Some(blk) = uncond {
+                                if y <= max_y {
+                                    e.blocks[(y - min_y) as usize * 256 + xz_off] = blk.0;
+                                }
+                                y -= 1;
+                                continue;
+                            }
                         }
                     }
-                    stone_above += 1;
-                    let stone_below = y - next_ceiling + 1;
+                    let stone_below = if below_prelim && !non_prelim_needs_stone_below {
+                        0
+                    } else {
+                        if next_ceiling >= y {
+                            next_ceiling = WAY_BELOW_MIN_Y;
+                            let mut la = y - 1;
+                            while la >= min_y - 1 {
+                                let ns = if la >= min_y {
+                                    Blk(e.blocks[(la - min_y) as usize * 256 + xz_off])
+                                } else {
+                                    AIR
+                                };
+                                if !is_stone(o, ns) {
+                                    next_ceiling = la + 1;
+                                    break;
+                                }
+                                la -= 1;
+                            }
+                        }
+                        y - next_ceiling + 1
+                    };
                     e.update_y(stone_above, stone_below, water_height, y);
                     if y <= max_y {
                         if let Some(st) = e.eval_rule(root, bx, y, bz) {
@@ -769,6 +892,7 @@ pub(crate) fn top_material<'a>(
         prelim_vol: Vol::new(16, 1, 16, cx * 16, 0, cz * 16),
         prelim,
         ore: [const { OreState::Uninit }; MAX_ORE_VEINS],
+        empty_ore_mask: 0,
         col_biomes: (&[], &[], &[], &[]),
         quart_masks: [0; 36],
         all_under_128: false,
@@ -791,7 +915,8 @@ pub(crate) fn top_material<'a>(
     let lz = bz - cz * 16;
     let gx = e.height((lx + 1).min(15), lz) - e.height((lx - 1).max(0), lz);
     let gz = e.height(lx, (lz + 1).min(15)) - e.height(lx, (lz - 1).max(0));
-    e.update_xz(bx, bz, gx, gz);
+    let col_slices = e.biomes.column_slices(bx, bz);
+    e.update_xz(bx, bz, gx, gz, col_slices);
     e.update_y(1, 1, if under_fluid { by + 1 } else { i32::MIN }, by);
     let out = e.eval_rule(o.root_rule, bx, by, bz);
     for state in &mut e.ore {
