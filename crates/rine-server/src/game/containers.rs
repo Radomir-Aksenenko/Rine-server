@@ -255,14 +255,17 @@ pub fn tick(g: &mut Game, runs: bool) {
         }
         st.dirty.remove(&p);
     }
+    let lut = container_lut();
+    let d_blocks = &rine_data::get().blocks;
     for p in std::mem::take(&mut g.world.be_added) {
         let state = g.world.get_block(p.x, p.y, p.z);
-        if rine_data::get().blocks.block_of(state).name == "minecraft:hopper" {
+        if d_blocks.state(state).block == lut.hopper_block {
             st.chests.entry(p).or_insert_with(|| vec![Stack::EMPTY; 5]);
             blockinv::add_hopper(&mut st, p, blockinv::Hopper { cooldown: -1, ticked: 0 });
         }
     }
-    let mut changed: Vec<BlockPos> = Vec::new();
+    let mut changed = std::mem::take(&mut st.changed_buf);
+    changed.clear();
     if runs {
         blockinv::tick_hoppers(g, &mut st, &mut changed);
     }
@@ -271,11 +274,21 @@ pub fn tick(g: &mut Game, runs: bool) {
     for p in &changed {
         refresh_viewers(g, &mut st, *p);
     }
-    for p in changed {
-        super::redstone::container_changed(&mut g.world, p);
+    for i in 0..changed.len() {
+        super::redstone::container_changed(&mut g.world, changed[i]);
     }
+    changed.clear();
+    st.changed_buf = changed;
     furnace_tick(g, &mut st);
     blockinv::flush(&mut st, &mut g.world);
+}
+
+struct FurnaceUpdate {
+    pos: BlockPos,
+    items: [(usize, Stack); 3],
+    items_len: u8,
+    data: [(i32, i32); 4],
+    data_len: u8,
 }
 
 fn furnace_tick(g: &mut Game, st: &mut State) {
@@ -283,45 +296,58 @@ fn furnace_tick(g: &mut Game, st: &mut State) {
         return;
     }
     sweep(st, g);
-    let blocks = &rine_data::get().blocks;
-    let mut updates: Vec<(BlockPos, Vec<(usize, Stack)>, Vec<(i32, i32)>)> = Vec::new();
-    let mut lit: Vec<(BlockPos, u16, bool)> = Vec::new();
+    let lut = container_lut();
+    let mut updates: Vec<FurnaceUpdate> = Vec::new();
+    let mut lit: Vec<(BlockPos, u16)> = Vec::new();
     let mut gone: Vec<BlockPos> = Vec::new();
     let mut idle: Vec<BlockPos> = Vec::new();
     let mut st_dirty: Vec<BlockPos> = Vec::new();
     for (&pos, f) in st.furnaces.iter_mut() {
-        if !g.world.chunks.contains_key(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) {
-            continue;
-        }
-        let cur = g.world.get_block(pos.x, pos.y, pos.z);
-        if furnace_kind(cur) != Some(f.kind) {
+        let Some(slot) = g.world.chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
+        let cur = slot.chunk.get(pos.x & 15, pos.y, pos.z & 15);
+        if lut.furnace_kind.get(cur as usize).copied().flatten() != Some(f.kind) {
             gone.push(pos);
             continue;
         }
         f.step();
         let want = f.burn_left > 0;
-        if (blocks.get_prop(cur, "lit") == Some("true")) != want {
-            lit.push((pos, cur, want));
+        let cur_lit = lut.furnace_lit.get(cur as usize).copied().unwrap_or(false);
+        if cur_lit != want {
+            let ns = lut.furnace_toggle_lit.get(cur as usize).copied().unwrap_or(cur);
+            if ns != cur {
+                lit.push((pos, ns));
+            }
         }
-        let items_changed: Vec<(usize, Stack)> = (0..3).filter(|&i| f.items[i] != f.sent_items[i]).map(|i| (i, f.items[i])).collect();
+        let mut items = [(0usize, Stack::EMPTY); 3];
+        let mut items_len = 0u8;
+        for i in 0..3 {
+            if f.items[i] != f.sent_items[i] {
+                items[items_len as usize] = (i, f.items[i]);
+                items_len += 1;
+            }
+        }
         let data = furnace_data(f);
-        let data_changed: Vec<(i32, i32)> = (0..4).filter(|&i| data[i] != f.sent_data[i]).map(|i| (i as i32, data[i])).collect();
-        if !items_changed.is_empty() || !data_changed.is_empty() {
+        let mut data_changed = [(0i32, 0i32); 4];
+        let mut data_len = 0u8;
+        for i in 0..4 {
+            if data[i] != f.sent_data[i] {
+                data_changed[data_len as usize] = (i as i32, data[i]);
+                data_len += 1;
+            }
+        }
+        if items_len > 0 || data_len > 0 {
             st_dirty.push(pos);
             f.sent_items = f.items;
             f.sent_data = data;
-            updates.push((pos, items_changed, data_changed));
+            updates.push(FurnaceUpdate { pos, items, items_len, data: data_changed, data_len });
         }
         if f.burn_left == 0 && f.items.iter().all(|s| s.is_empty()) {
             idle.push(pos);
         }
     }
     st.dirty.extend(st_dirty);
-    for (pos, cur, want) in lit {
-        let v = if want { "true" } else { "false" };
-        if let Some(ns) = blocks.with_prop(cur, "lit", v) {
-            g.world.set_block(pos, ns);
-        }
+    for (pos, ns) in lit {
+        g.world.set_block(pos, ns);
     }
     for pos in gone {
         for v in viewers_at(st, pos) {
@@ -336,20 +362,24 @@ fn furnace_tick(g: &mut Game, st: &mut State) {
             st.furnaces.remove(&pos);
         }
     }
-    for (pos, items, data) in updates {
-        if !items.is_empty() {
-            super::redstone::container_changed(&mut g.world, pos);
+    let has_open = !st.open.is_empty();
+    for u in &updates {
+        if u.items_len > 0 {
+            super::redstone::container_changed(&mut g.world, u.pos);
+        }
+        if !has_open {
+            continue;
         }
         for (slot, o) in st.open.iter_mut() {
-            if o.pos != pos || !matches!(o.lay, Lay::Furnace(_)) {
+            if o.pos != u.pos || !matches!(o.lay, Lay::Furnace(_)) {
                 continue;
             }
             let Some(p) = g.players.get_mut(*slot).and_then(|p| p.as_mut()) else { continue };
-            for &(i, s) in &items {
+            for &(i, s) in &u.items[..u.items_len as usize] {
                 o.state_id = bump(o.state_id);
                 p.send(out::container_slot(o.window, o.state_id, i as i16, &s));
             }
-            for &(id, v) in &data {
+            for &(id, v) in &u.data[..u.data_len as usize] {
                 p.send(data_pk(o.window, id, v));
             }
         }
@@ -469,6 +499,51 @@ impl Lay {
     }
 }
 
+struct ContainerLut {
+    hopper_block: u16,
+    shulker_item: Vec<bool>,
+    furnace_kind: Vec<Option<Fk>>,
+    furnace_lit: Vec<bool>,
+    furnace_toggle_lit: Vec<u16>,
+}
+
+static CONTAINER_LUT: OnceLock<ContainerLut> = OnceLock::new();
+
+fn container_lut() -> &'static ContainerLut {
+    CONTAINER_LUT.get_or_init(|| {
+        let d = rine_data::get();
+        let b = &d.blocks;
+        let n_states = b.states.len();
+        let mut furnace_kind = vec![None; n_states];
+        let mut furnace_lit = vec![false; n_states];
+        let mut furnace_toggle_lit = vec![0u16; n_states];
+        for s in 0..n_states {
+            let st = s as u16;
+            let fk = match b.block_of(st).name.as_str() {
+                "minecraft:furnace" => Some(Fk::Furnace),
+                "minecraft:smoker" => Some(Fk::Smoker),
+                "minecraft:blast_furnace" => Some(Fk::Blast),
+                _ => None,
+            };
+            furnace_kind[s] = fk;
+            if fk.is_some() {
+                let lit = b.get_prop(st, "lit") == Some("true");
+                furnace_lit[s] = lit;
+                furnace_toggle_lit[s] = b.with_prop(st, "lit", if lit { "false" } else { "true" }).unwrap_or(st);
+            }
+        }
+        let hopper_block = b.block("minecraft:hopper").map_or(u16::MAX, |bi| bi.id as u16);
+        let shulker_item = d.items.items.iter().map(|it| it.name.ends_with("shulker_box")).collect();
+        ContainerLut {
+            hopper_block,
+            shulker_item,
+            furnace_kind,
+            furnace_lit,
+            furnace_toggle_lit,
+        }
+    })
+}
+
 #[derive(Default)]
 pub(super) struct State {
     next_window: i32,
@@ -482,6 +557,7 @@ pub(super) struct State {
     /// (load / placement order, like the level's block entity tickers).
     pub(super) hoppers: AHashMap<BlockPos, super::blockinv::Hopper>,
     pub(super) hopper_order: Vec<BlockPos>,
+    pub(super) changed_buf: Vec<BlockPos>,
     /// Ender chest contents per player.
     pub(super) ender: AHashMap<Uuid, Vec<Stack>>,
     /// Containers changed since their block entity NBT was last written.
@@ -629,9 +705,7 @@ pub fn analog_signal(pos: BlockPos, state: u16) -> Option<u8> {
     if let Some(c) = st.chests.get(&pos) {
         if let Some(partner) = blockinv::chest_partner(pos, state) {
             if let Some(p) = st.chests.get(&partner) {
-                let mut all = c.clone();
-                all.extend_from_slice(p);
-                return Some(signal_of(&all));
+                return Some(signal_of_pair(c, p));
             }
         }
         Some(signal_of(c))
@@ -642,19 +716,25 @@ pub fn analog_signal(pos: BlockPos, state: u16) -> Option<u8> {
 
 /// `getRedstoneSignalFromContainer` for a list of slots.
 pub fn signal_of(items: &[Stack]) -> u8 {
-    if items.is_empty() {
+    signal_of_pair(items, &[])
+}
+
+/// Zero-allocation comparator signal across two container halves.
+pub fn signal_of_pair(a: &[Stack], b: &[Stack]) -> u8 {
+    let total = a.len() + b.len();
+    if total == 0 {
         return 0;
     }
     let mut fullness = 0f32;
     let mut any = false;
-    for s in items.iter().filter(|s| !s.is_empty()) {
+    for s in a.iter().chain(b.iter()).filter(|s| !s.is_empty()) {
         any = true;
         fullness += s.count as f32 / max_stack(s.item).max(1) as f32;
     }
     if !any {
         return 0;
     }
-    fullness /= items.len() as f32;
+    fullness /= total as f32;
     (fullness * 14.0).floor() as u8 + 1
 }
 
@@ -676,7 +756,7 @@ fn openers(open: &AHashMap<usize, Open>, pos: BlockPos) -> usize {
 }
 
 pub(super) fn is_shulker_box(item: u32) -> bool {
-    item_name(item).ends_with("shulker_box")
+    container_lut().shulker_item.get(item as usize).copied().unwrap_or(false)
 }
 
 pub(super) fn is_fuel(item: u32) -> bool {
@@ -922,12 +1002,7 @@ fn drop_at(g: &mut Game, pos: BlockPos, items: &[Stack]) {
 }
 
 fn furnace_kind(state: u16) -> Option<Fk> {
-    match rine_data::get().blocks.block_of(state).name.as_str() {
-        "minecraft:furnace" => Some(Fk::Furnace),
-        "minecraft:smoker" => Some(Fk::Smoker),
-        "minecraft:blast_furnace" => Some(Fk::Blast),
-        _ => None,
-    }
+    container_lut().furnace_kind.get(state as usize).copied().flatten()
 }
 
 fn furnace_data(f: &Furnace) -> [i32; 4] {
@@ -1991,6 +2066,82 @@ mod tests {
         assert_eq!(fuel_time(id("minecraft:coal")), 1600);
         assert_eq!(fuel_time(id("minecraft:lava_bucket")), 20000);
         assert_eq!(fuel_time(id("minecraft:stone")), 0);
+    }
+
+    #[test]
+    fn container_lut_and_signal_pair_parity() {
+        init();
+        let d = rine_data::get();
+        let lut = container_lut();
+        let furnace = d.blocks.default_state("minecraft:furnace");
+        let furnace_lit = d.blocks.with_prop(furnace, "lit", "true").unwrap();
+        assert_eq!(furnace_kind(furnace), Some(Fk::Furnace));
+        assert!(!lut.furnace_lit[furnace as usize]);
+        assert!(lut.furnace_lit[furnace_lit as usize]);
+        assert_eq!(lut.furnace_toggle_lit[furnace as usize], furnace_lit);
+        assert_eq!(lut.furnace_toggle_lit[furnace_lit as usize], furnace);
+        assert!(is_shulker_box(id("minecraft:shulker_box")));
+        assert!(is_shulker_box(id("minecraft:red_shulker_box")));
+        assert!(!is_shulker_box(id("minecraft:stone")));
+
+        let mut a = vec![Stack::EMPTY; 27];
+        let mut b = vec![Stack::EMPTY; 27];
+        a[0] = Stack::new(id("minecraft:stone"), 64);
+        b[3] = Stack::new(id("minecraft:ender_pearl"), 8);
+        let mut combined = a.clone();
+        combined.extend_from_slice(&b);
+        assert_eq!(signal_of_pair(&a, &b), signal_of(&combined));
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_furnace_tick_500() {
+        init();
+        let dir = std::env::temp_dir().join(format!("rine-furn-bench-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = crate::config::Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            ..crate::config::Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        let mut g = Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        for cx in 0..4 {
+            for cz in 0..4 {
+                g.world.request(ChunkPos::new(cx, cz));
+            }
+        }
+        while g.world.chunks.len() < 16 {
+            let t = g.tick;
+            g.world.collect_loaded(t);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let fstate = rine_data::get().blocks.default_state("minecraft:furnace");
+        let iron = id("minecraft:raw_iron");
+        let coal = id("minecraft:coal");
+        let mut st = State::default();
+        for i in 0..500 {
+            let p = BlockPos::new((i % 64) as i32, 64 + ((i / 64) as i32) * 2, ((i / 8) % 64) as i32);
+            g.world.set_block(p, fstate);
+            let mut f = Furnace::new(Fk::Furnace);
+            f.items[0] = Stack::new(iron, 64);
+            f.items[1] = Stack::new(coal, 64);
+            st.furnaces.insert(p, f);
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..200 {
+            furnace_tick(&mut g, &mut st);
+        }
+        let dt = t0.elapsed();
+        println!("furnace_tick 500 x 200 ticks: {dt:?} (active={})", st.furnaces.len());
     }
 }
 

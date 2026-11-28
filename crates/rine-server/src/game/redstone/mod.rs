@@ -31,7 +31,7 @@ use engine::{fl, Lvl};
 use parking_lot::RwLock;
 use rine_protocol::BlockPos;
 use rine_world::{ChunkPos, MAX_Y, MIN_Y};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// A block change waiting for its redstone side effects.
 #[derive(Clone, Copy, Debug)]
@@ -57,8 +57,12 @@ pub struct BlockHooks {
     pub tick: Option<Hook>,
 }
 
+const HOOK_WORDS: usize = 64;
+const HOOK_ZERO: AtomicU64 = AtomicU64::new(0);
 static HOOKS: RwLock<Vec<(u16, BlockHooks)>> = RwLock::new(Vec::new());
 static HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static HOOK_BITS: [AtomicU64; HOOK_WORDS] = [HOOK_ZERO; HOOK_WORDS];
+static HOOK_OVERFLOW: AtomicBool = AtomicBool::new(false);
 
 /// Register hooks for a block by name ("command_block" or
 /// "minecraft:command_block"). Returns false for an unknown block.
@@ -68,12 +72,26 @@ pub fn register_hooks(name: &str, hooks: BlockHooks) -> bool {
     let mut h = HOOKS.write();
     h.retain(|(b, _)| *b != id);
     h.push((id, hooks));
-    HOOK_COUNT.store(h.len(), Ordering::Relaxed);
+    HOOK_COUNT.store(h.len(), Ordering::Release);
+    let idx = id as usize;
+    if idx < HOOK_WORDS * 64 {
+        HOOK_BITS[idx >> 6].fetch_or(1u64 << (idx & 63), Ordering::Release);
+    } else {
+        HOOK_OVERFLOW.store(true, Ordering::Release);
+    }
     true
 }
 
 fn hooks_of(block: u16) -> Option<BlockHooks> {
-    if HOOK_COUNT.load(Ordering::Relaxed) == 0 {
+    if HOOK_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let idx = block as usize;
+    if idx < HOOK_WORDS * 64 {
+        if (HOOK_BITS[idx >> 6].load(Ordering::Acquire) >> (idx & 63)) & 1 == 0 {
+            return None;
+        }
+    } else if !HOOK_OVERFLOW.load(Ordering::Acquire) {
         return None;
     }
     HOOKS.read().iter().find(|(b, _)| *b == block).map(|(_, h)| *h)
@@ -357,15 +375,49 @@ pub fn tick_late(g: &mut Game) {
 /// Plate positions touched by players and entities this tick.
 fn entities_on_plates(g: &Game) -> Vec<BlockPos> {
     let mut out = Vec::new();
+    let mut seen: Option<ahash::AHashSet<BlockPos>> = None;
+    let mut last_cp = ChunkPos::new(i32::MIN, i32::MIN);
+    let mut last_chunk: Option<&rine_world::Chunk> = None;
     let mut visit = |min: [f64; 3], max: [f64; 3]| {
         let e = 1e-7;
-        for x in (min[0] + e).floor() as i32..=(max[0] - e).floor() as i32 {
-            for y in (min[1] + e).floor() as i32..=(max[1] - e).floor() as i32 {
-                for z in (min[2] + e).floor() as i32..=(max[2] - e).floor() as i32 {
-                    let st = g.world.get_block(x, y, z);
+        let x0 = (min[0] + e).floor() as i32;
+        let x1 = (max[0] - e).floor() as i32;
+        let y0 = MIN_Y.max((min[1] + e).floor() as i32);
+        let y1 = MAX_Y.min((max[1] - e).floor() as i32);
+        let z0 = (min[2] + e).floor() as i32;
+        let z1 = (max[2] - e).floor() as i32;
+        if y0 > y1 {
+            return;
+        }
+        for x in x0..=x1 {
+            let cx = x >> 4;
+            for y in y0..=y1 {
+                let si = ((y - MIN_Y) >> 4) as usize;
+                for z in z0..=z1 {
+                    let cp = ChunkPos::new(cx, z >> 4);
+                    if cp != last_cp {
+                        last_cp = cp;
+                        last_chunk = g.world.chunks.get(&cp).map(|s| &*s.chunk);
+                    }
+                    let Some(c) = last_chunk else { continue };
+                    let Some(sec) = c.sections.get(si) else { continue };
+                    if sec.non_air == 0 {
+                        continue;
+                    }
+                    let st = if sec.blocks.is_some() { c.get(x & 15, y, z & 15) } else { sec.single };
                     if matches!(kind(st), K::Plate { .. } | K::Weighted(_)) {
                         let p = BlockPos::new(x, y, z);
-                        if !out.contains(&p) {
+                        let is_new = match &mut seen {
+                            Some(set) => set.insert(p),
+                            None if out.len() >= 16 => {
+                                let mut set: ahash::AHashSet<BlockPos> = out.iter().copied().collect();
+                                let ins = set.insert(p);
+                                seen = Some(set);
+                                ins
+                            }
+                            None => !out.contains(&p),
+                        };
+                        if is_new {
                             out.push(p);
                         }
                     }
@@ -412,7 +464,13 @@ fn with_engine(g: &mut Game, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut 
     let mut rs = std::mem::take(&mut g.world.redstone);
     {
         let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut l = GameLvl { g, actor, rng: seed, cache: std::cell::Cell::new(NO_CHUNK) };
+        let mut l = GameLvl {
+            g,
+            actor,
+            rng: seed,
+            cache: std::cell::Cell::new(NO_CHUNK),
+            drop_buf: Vec::new(),
+        };
         f(&mut rs, &mut l);
     }
     // anything scheduled from hooks while the state was out
@@ -424,13 +482,32 @@ struct GameLvl<'a> {
     g: &'a mut Game,
     actor: Option<usize>,
     rng: u64,
-    /// Last chunk read by `get` (most reads of a block tick hit the same
+    /// Last chunk read by `chunk()` (most reads of a block tick hit the same
     /// chunk; skips the map lookup, about 2x per read). Cleared by every
     /// `&mut self` method, since those may change the chunk map.
     cache: std::cell::Cell<(rine_world::ChunkPos, *const rine_world::Chunk)>,
+    drop_buf: Vec<crate::stack::Stack>,
 }
 
 const NO_CHUNK: (rine_world::ChunkPos, *const rine_world::Chunk) = (rine_world::ChunkPos { x: i32::MIN, z: i32::MIN }, std::ptr::null());
+
+impl GameLvl<'_> {
+    #[inline]
+    fn chunk(&self, cp: ChunkPos) -> Option<&rine_world::Chunk> {
+        let (cpos, mut ptr) = self.cache.get();
+        if cpos != cp || ptr.is_null() {
+            ptr = self.g.world.chunks.get(&cp).map_or(std::ptr::null(), |s| &*s.chunk as *const rine_world::Chunk);
+            if ptr.is_null() {
+                return None;
+            }
+            self.cache.set((cp, ptr));
+        }
+        // SAFETY: `ptr` points into `self.g.world.chunks`, which only changes
+        // through `&mut self` (every such method clears the cache first), so
+        // the slot is still there and nothing mutable aliases it now.
+        Some(unsafe { &*ptr })
+    }
+}
 
 /// Sound event id by short name, cached so repeated sounds do not allocate.
 fn sound_id(name: &str) -> Option<u32> {
@@ -449,15 +526,7 @@ fn chunk_of(p: BlockPos) -> ChunkPos {
     ChunkPos::new(p.x >> 4, p.z >> 4)
 }
 
-fn read_sky(g: &Game, p: BlockPos) -> u8 {
-    if p.y > MAX_Y {
-        return 15;
-    }
-    if p.y < MIN_Y {
-        return 0;
-    }
-    let Some(slot) = g.world.chunks.get(&chunk_of(p)) else { return 0 };
-    let c = &slot.chunk;
+fn read_sky_in_chunk(c: &rine_world::Chunk, p: BlockPos) -> u8 {
     let si = ((p.y - MIN_Y) >> 4) as usize;
     let Some(sec) = c.sections.get(si) else { return 0 };
     let (lx, ly, lz) = ((p.x & 15) as usize, (p.y & 15) as usize, (p.z & 15) as usize);
@@ -468,22 +537,25 @@ fn read_sky(g: &Game, p: BlockPos) -> u8 {
         }
         None => {
             let h = c.motion_blocking[lx + lz * 16] as i32 + MIN_Y - 1;
-            if p.y >= h {
-                15
-            } else {
-                0
-            }
+            if p.y >= h { 15 } else { 0 }
         }
     }
 }
 
-fn read_block_light(g: &Game, p: BlockPos) -> u8 {
-    if !(MIN_Y..=MAX_Y).contains(&p.y) {
+fn read_sky(g: &Game, p: BlockPos) -> u8 {
+    if p.y > MAX_Y {
+        return 15;
+    }
+    if p.y < MIN_Y {
         return 0;
     }
     let Some(slot) = g.world.chunks.get(&chunk_of(p)) else { return 0 };
+    read_sky_in_chunk(&slot.chunk, p)
+}
+
+fn read_block_light_in_chunk(c: &rine_world::Chunk, p: BlockPos) -> u8 {
     let si = ((p.y - MIN_Y) >> 4) as usize;
-    let Some(sec) = slot.chunk.sections.get(si) else { return 0 };
+    let Some(sec) = c.sections.get(si) else { return 0 };
     match &sec.block_light {
         Some(arr) => {
             let i = rine_world::chunk::idx((p.x & 15) as usize, (p.y & 15) as usize, (p.z & 15) as usize);
@@ -494,9 +566,25 @@ fn read_block_light(g: &Game, p: BlockPos) -> u8 {
 }
 
 fn count_in(g: &Game, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize {
-    let mut n = g.players.iter().flatten().filter(|p| p.gamemode != 3 && intersects(player_box(p), min, max)).count();
+    let mut n = 0usize;
+    for p in g.players.iter().flatten() {
+        if p.gamemode != 3
+            && p.pos[0] + 0.3 > min[0]
+            && p.pos[0] - 0.3 < max[0]
+            && p.pos[2] + 0.3 > min[2]
+            && p.pos[2] - 0.3 < max[2]
+            && p.pos[1] < max[1]
+            && intersects(player_box(p), min, max)
+        {
+            n += 1;
+        }
+    }
     if !living_only {
-        n += g.entities.list.iter().filter(|e| !e.removed && intersects(entity_box(e), min, max)).count();
+        for e in &g.entities.list {
+            if !e.removed && e.pos[1] < max[1] && intersects(entity_box(e), min, max) {
+                n += 1;
+            }
+        }
     }
     n
 }
@@ -506,23 +594,11 @@ impl Lvl for GameLvl<'_> {
         if !(MIN_Y..=MAX_Y).contains(&p.y) {
             return 0;
         }
-        let cp = rine_world::ChunkPos::new(p.x >> 4, p.z >> 4);
-        let (cpos, mut ptr) = self.cache.get();
-        if cpos != cp || ptr.is_null() {
-            ptr = self.g.world.chunks.get(&cp).map_or(std::ptr::null(), |s| &*s.chunk as *const rine_world::Chunk);
-            if ptr.is_null() {
-                return 0;
-            }
-            self.cache.set((cp, ptr));
-        }
-        // SAFETY: `ptr` points into `self.g.world.chunks`, which only changes
-        // through `&mut self` (every such method clears the cache first), so
-        // the slot is still there and nothing mutable aliases it now.
-        unsafe { &*ptr }.get(p.x & 15, p.y, p.z & 15)
+        self.chunk(chunk_of(p)).map_or(0, |c| c.get(p.x & 15, p.y, p.z & 15))
     }
 
     fn loaded(&self, p: BlockPos) -> bool {
-        (MIN_Y..=MAX_Y).contains(&p.y) && self.g.world.is_loaded(p.x, p.z)
+        (MIN_Y..=MAX_Y).contains(&p.y) && self.chunk(chunk_of(p)).is_some()
     }
 
     fn raw_set(&mut self, p: BlockPos, st: u16) -> u16 {
@@ -543,7 +619,13 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn sky_light(&self, p: BlockPos) -> u8 {
-        read_sky(self.g, p)
+        if p.y > MAX_Y {
+            return 15;
+        }
+        if p.y < MIN_Y {
+            return 0;
+        }
+        self.chunk(chunk_of(p)).map_or(0, |c| read_sky_in_chunk(c, p))
     }
 
     fn level_event(&mut self, ev: i32, p: BlockPos, data: i32) {
@@ -575,7 +657,9 @@ impl Lvl for GameLvl<'_> {
 
     fn drop_block(&mut self, p: BlockPos, st: u16) {
         self.cache.set(NO_CHUNK);
-        for d in super::loot::block_drops(st, 0) {
+        super::loot::block_drops_into(st, 0, &mut self.drop_buf);
+        for i in 0..self.drop_buf.len() {
+            let d = self.drop_buf[i];
             let off = entity::rand_f64((p.x as u64) ^ ((p.z as u64) << 20) ^ ((p.y as u64) << 40) ^ self.g.tick);
             entity::spawn_item(
                 self.g,
@@ -611,7 +695,6 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn rand(&mut self) -> f32 {
-        self.cache.set(NO_CHUNK);
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
@@ -623,7 +706,10 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn block_light(&self, p: BlockPos) -> u8 {
-        read_block_light(self.g, p)
+        if !(MIN_Y..=MAX_Y).contains(&p.y) {
+            return 0;
+        }
+        self.chunk(chunk_of(p)).map_or(0, |c| read_block_light_in_chunk(c, p))
     }
 
     fn raining(&self) -> bool {
@@ -640,10 +726,7 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn biome(&self, p: BlockPos) -> u8 {
-        match self.g.world.chunks.get(&chunk_of(p)) {
-            Some(s) => s.chunk.biome_at(p.x, p.y, p.z),
-            None => 0,
-        }
+        self.chunk(chunk_of(p)).map_or(0, |c| c.biome_at(p.x, p.y, p.z))
     }
 
     fn bone_meal_biome(&self, p: BlockPos) -> u8 {
@@ -660,8 +743,8 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn height_motion_blocking(&self, x: i32, z: i32) -> i32 {
-        match self.g.world.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) {
-            Some(s) => s.chunk.motion_blocking[(x & 15) as usize + (z & 15) as usize * 16] as i32 + MIN_Y,
+        match self.chunk(ChunkPos::new(x >> 4, z >> 4)) {
+            Some(c) => c.motion_blocking[(x & 15) as usize + (z & 15) as usize * 16] as i32 + MIN_Y,
             None => MIN_Y,
         }
     }

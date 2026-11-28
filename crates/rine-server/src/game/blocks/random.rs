@@ -43,11 +43,13 @@ pub enum Hit {
 #[derive(Default)]
 pub struct State {
     /// Chunk of each player that holds simulation tickets, by player slot.
-    centers: AHashMap<usize, ChunkPos>,
+    centers: Vec<Option<ChunkPos>>,
     /// Number of players whose simulation square covers each chunk.
     refs: AHashMap<ChunkPos, u16>,
     /// Chunks with refs, sorted; rebuilt only when refs change.
     list: Vec<ChunkPos>,
+    hits_buf: Vec<Hit>,
+    group_bufs: Vec<Vec<Hit>>,
     dirty: bool,
     radius: i32,
 }
@@ -91,24 +93,25 @@ fn update_centers(g: &mut Game) {
     let spectators = int_rule(g, &SPECTATORS, "spectators_generate_chunks", 1) != 0;
     let mut st = std::mem::take(&mut g.blocks.random);
     if st.radius != radius {
-        st.centers.clear();
+        st.centers.fill(None);
         st.refs.clear();
         st.radius = radius;
         st.dirty = true;
     }
+    if st.centers.len() < g.players.len() {
+        st.centers.resize(g.players.len(), None);
+    }
     // players that left or stopped holding tickets
-    let gone: Vec<usize> = st
-        .centers
-        .keys()
-        .copied()
-        .filter(|&s| match g.players.get(s).and_then(|p| p.as_ref()) {
-            Some(p) => p.gamemode == 3 && !spectators,
-            None => true,
-        })
-        .collect();
-    for s in gone {
-        if let Some(c) = st.centers.remove(&s) {
-            add_square(&mut st, c, -1);
+    for s in 0..st.centers.len() {
+        let Some(old) = st.centers[s] else { continue };
+        let keep = g
+            .players
+            .get(s)
+            .and_then(|p| p.as_ref())
+            .is_some_and(|p| !(p.gamemode == 3 && !spectators));
+        if !keep {
+            st.centers[s] = None;
+            add_square(&mut st, old, -1);
         }
     }
     for p in g.players.iter().flatten() {
@@ -117,16 +120,16 @@ fn update_centers(g: &mut Game) {
             continue;
         }
         let c = ChunkPos::of_block(p.pos[0].floor() as i32, p.pos[2].floor() as i32);
-        match st.centers.get(&p.slot).copied() {
+        match st.centers[p.slot] {
             Some(old) if old == c => {}
             Some(old) => {
                 add_square(&mut st, old, -1);
                 add_square(&mut st, c, 1);
-                st.centers.insert(p.slot, c);
+                st.centers[p.slot] = Some(c);
             }
             None => {
                 add_square(&mut st, c, 1);
-                st.centers.insert(p.slot, c);
+                st.centers[p.slot] = Some(c);
             }
         }
     }
@@ -140,7 +143,12 @@ fn update_centers(g: &mut Game) {
 }
 
 /// Sample one chunk: the precipitation columns and randomly ticking blocks.
+#[cfg(test)]
 fn sample_chunk(c: &rine_world::Chunk, speed: i32, rng: &mut Rng, out: &mut Vec<Hit>) {
+    sample_chunk_with(c, speed, rng, &rine_data::get().blocks, out);
+}
+
+fn sample_chunk_with(c: &rine_world::Chunk, speed: i32, rng: &mut Rng, b: &rine_data::blocks::Blocks, out: &mut Vec<Hit>) {
     let (bx, bz) = (c.pos.x * 16, c.pos.z * 16);
     // `tickChunk`: ice and snow
     for _ in 0..speed {
@@ -149,12 +157,22 @@ fn sample_chunk(c: &rine_world::Chunk, speed: i32, rng: &mut Rng, out: &mut Vec<
             out.push(Hit::Precip(bx + (r & 15) as i32, bz + ((r >> 8) & 15) as i32));
         }
     }
-    let b = &rine_data::get().blocks;
     for (si, sec) in c.sections.iter().enumerate() {
         if sec.ticking == 0 {
             continue;
         }
         let y0 = MIN_Y + si as i32 * 16;
+        if sec.blocks.is_none() {
+            let st = sec.single;
+            let ticks = b.has(st, flag::RANDOM_TICK);
+            for _ in 0..speed {
+                let i = (rng.next_u32() & 4095) as usize;
+                if ticks {
+                    out.push(Hit::Block(BlockPos::new(bx + (i & 15) as i32, y0 + (i >> 8) as i32, bz + ((i >> 4) & 15) as i32), st));
+                }
+            }
+            continue;
+        }
         for _ in 0..speed {
             let i = (rng.next_u32() & 4095) as usize;
             let st = sec.get(i);
@@ -179,24 +197,46 @@ pub fn tick(g: &mut Game) {
         return;
     }
     let seed = g.blocks.seed ^ g.tick.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let b = &rine_data::get().blocks;
     let chunks = &g.world.chunks;
-    let run = |grp: &[ChunkPos]| -> Vec<Hit> {
-        let mut out = Vec::new();
-        for cp in grp {
+    if list.len() <= GROUP {
+        let mut hits = std::mem::take(&mut g.blocks.random.hits_buf);
+        hits.clear();
+        for cp in &list {
             if let Some(slot) = chunks.get(cp) {
                 let mut rng = Rng::derive(seed, cp.x as i64, cp.z as i64);
-                sample_chunk(&slot.chunk, speed, &mut rng, &mut out);
+                sample_chunk_with(&slot.chunk, speed, &mut rng, b, &mut hits);
             }
         }
-        out
-    };
-    let groups: Vec<Vec<Hit>> = if list.len() <= GROUP { vec![run(&list)] } else { list.par_chunks(GROUP).map(run).collect() };
-    g.blocks.random.list = list;
-    let mut rng = Rng::derive(seed, i64::MIN, 0);
-    for hits in groups {
+        g.blocks.random.list = list;
         if !hits.is_empty() {
+            let mut rng = Rng::derive(seed, i64::MIN, 0);
             crate::game::redstone::random_ticks(g, &hits, &mut rng);
         }
+        g.blocks.random.hits_buf = hits;
+    } else {
+        let n_groups = (list.len() + GROUP - 1) / GROUP;
+        let mut group_bufs = std::mem::take(&mut g.blocks.random.group_bufs);
+        if group_bufs.len() < n_groups {
+            group_bufs.resize_with(n_groups, Vec::new);
+        }
+        group_bufs[..n_groups].par_iter_mut().zip(list.par_chunks(GROUP)).for_each(|(out, grp)| {
+            out.clear();
+            for cp in grp {
+                if let Some(slot) = chunks.get(cp) {
+                    let mut rng = Rng::derive(seed, cp.x as i64, cp.z as i64);
+                    sample_chunk_with(&slot.chunk, speed, &mut rng, b, out);
+                }
+            }
+        });
+        g.blocks.random.list = list;
+        let mut rng = Rng::derive(seed, i64::MIN, 0);
+        for hits in &group_bufs[..n_groups] {
+            if !hits.is_empty() {
+                crate::game::redstone::random_ticks(g, hits, &mut rng);
+            }
+        }
+        g.blocks.random.group_bufs = group_bufs;
     }
 }
 
@@ -247,5 +287,46 @@ mod tests {
         assert_eq!(st.refs.len(), 25);
         add_square(&mut st, ChunkPos::new(1, 0), -1);
         assert!(st.refs.is_empty());
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_random_tick_441_chunks() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let wheat = b.default_state("wheat");
+        let stone = b.default_state("stone");
+        let mut chunks = Vec::with_capacity(441);
+        for cx in -10..=10 {
+            for cz in -10..=10 {
+                let mut c = rine_world::Chunk::new(ChunkPos::new(cx, cz));
+                c.sections[4].fill(stone);
+                c.sections[5].set(0, wheat);
+                c.sections[6].fill(wheat);
+                chunks.push(c);
+            }
+        }
+        let mut group_bufs: Vec<Vec<Hit>> = Vec::new();
+        let t0 = std::time::Instant::now();
+        let mut total_hits = 0usize;
+        for tick in 0..200u64 {
+            let seed = tick.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+            let n_groups = (chunks.len() + GROUP - 1) / GROUP;
+            if group_bufs.len() < n_groups {
+                group_bufs.resize_with(n_groups, Vec::new);
+            }
+            group_bufs[..n_groups].par_iter_mut().zip(chunks.par_chunks(GROUP)).for_each(|(out, grp)| {
+                out.clear();
+                for c in grp {
+                    let mut rng = Rng::derive(seed, c.pos.x as i64, c.pos.z as i64);
+                    sample_chunk_with(c, 3, &mut rng, b, out);
+                }
+            });
+            for h in &group_bufs[..n_groups] {
+                total_hits += h.len();
+            }
+        }
+        let dt = t0.elapsed();
+        println!("random_tick 441 chunks x 200 ticks: {dt:?} ({total_hits} hits)");
     }
 }

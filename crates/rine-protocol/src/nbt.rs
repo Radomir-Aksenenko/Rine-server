@@ -104,9 +104,8 @@ impl Tag {
             Tag::Double(v) => w.w_f64(*v),
             Tag::ByteArray(v) => {
                 w.w_i32(v.len() as i32);
-                for b in v {
-                    w.w_i8(*b);
-                }
+                // SAFETY: i8 and u8 have identical layout and alignment 1.
+                w.w_slice(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len()) });
             }
             Tag::String(s) => write_mutf8(w, s),
             Tag::List(l) => {
@@ -136,8 +135,25 @@ impl Tag {
                     v.payload_to(w, disk);
                 };
                 if disk && c.len() > 1 {
-                    for i in java_hash_order(c) {
-                        put(&c[i].0, &c[i].1);
+                    if c.len() <= 32 {
+                        let mut cap = 16usize;
+                        while c.len() * 4 > cap * 3 {
+                            cap *= 2;
+                        }
+                        let mask = cap - 1;
+                        let mut ord = [(0usize, 0usize); 32];
+                        let n = c.len();
+                        for (i, (k, _)) in c.iter().enumerate() {
+                            ord[i] = (java_bucket(java_string_hash(k), mask), i);
+                        }
+                        ord[..n].sort_by_key(|&(b, _)| b);
+                        for &(_, i) in &ord[..n] {
+                            put(&c[i].0, &c[i].1);
+                        }
+                    } else {
+                        for i in java_hash_order(c) {
+                            put(&c[i].0, &c[i].1);
+                        }
                     }
                 } else {
                     for (k, v) in c {
@@ -148,14 +164,22 @@ impl Tag {
             }
             Tag::IntArray(v) => {
                 w.w_i32(v.len() as i32);
-                for x in v {
-                    w.w_i32(*x);
+                let mut buf = [0u8; 512];
+                for chunk in v.chunks(128) {
+                    for (dst, &x) in buf.chunks_exact_mut(4).zip(chunk) {
+                        dst.copy_from_slice(&x.to_be_bytes());
+                    }
+                    w.w_slice(&buf[..chunk.len() * 4]);
                 }
             }
             Tag::LongArray(v) => {
                 w.w_i32(v.len() as i32);
-                for x in v {
-                    w.w_i64(*x);
+                let mut buf = [0u8; 512];
+                for chunk in v.chunks(64) {
+                    for (dst, &x) in buf.chunks_exact_mut(8).zip(chunk) {
+                        dst.copy_from_slice(&x.to_be_bytes());
+                    }
+                    w.w_slice(&buf[..chunk.len() * 8]);
                 }
             }
         }
@@ -163,10 +187,16 @@ impl Tag {
 }
 
 pub fn write_mutf8<W: Writer + ?Sized>(w: &mut W, s: &str) {
-    let fast = s.bytes().all(|b| b != 0) && !s.chars().any(|c| (c as u32) > 0xFFFF);
+    let bytes = s.as_bytes();
+    if bytes.iter().all(|&b| b != 0 && b < 0x80) {
+        w.w_u16(bytes.len() as u16);
+        w.w_slice(bytes);
+        return;
+    }
+    let fast = !bytes.contains(&0) && !s.chars().any(|c| (c as u32) > 0xFFFF);
     if fast {
-        w.w_u16(s.len() as u16);
-        w.w_slice(s.as_bytes());
+        w.w_u16(bytes.len() as u16);
+        w.w_slice(bytes);
         return;
     }
     let mut out = Vec::with_capacity(s.len() + 8);
@@ -188,6 +218,25 @@ pub fn write_mutf8<W: Writer + ?Sized>(w: &mut W, s: &str) {
     w.w_slice(&out);
 }
 
+#[inline]
+fn java_string_hash(k: &str) -> u32 {
+    let mut h = 0i32;
+    if k.is_ascii() {
+        for &b in k.as_bytes() {
+            h = h.wrapping_mul(31).wrapping_add(b as i32);
+        }
+    } else {
+        for u in k.encode_utf16() {
+            h = h.wrapping_mul(31).wrapping_add(u as i32);
+        }
+    }
+    h as u32
+}
+
+#[inline]
+fn java_bucket(hash: u32, mask: usize) -> usize {
+    ((hash ^ (hash >> 16)) as usize) & mask
+}
 
 /// Iteration order of a `CompoundTag` (a Java `HashMap` filled one key at a
 /// time): by bucket of `String.hashCode` in the table the map grew to, keys
@@ -197,13 +246,14 @@ pub fn java_hash_order(c: &[(String, Tag)]) -> Vec<usize> {
     while c.len() * 4 > cap * 3 {
         cap *= 2;
     }
-    let bucket = |k: &str| {
-        let h = k.encode_utf16().fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(u as i32)) as u32;
-        ((h ^ (h >> 16)) as usize) & (cap - 1)
-    };
-    let mut idx: Vec<usize> = (0..c.len()).collect();
-    idx.sort_by_key(|&i| bucket(&c[i].0));
-    idx
+    let mask = cap - 1;
+    let mut pairs: Vec<(usize, usize)> = c
+        .iter()
+        .enumerate()
+        .map(|(i, (k, _))| (java_bucket(java_string_hash(k), mask), i))
+        .collect();
+    pairs.sort_by_key(|&(b, _)| b);
+    pairs.into_iter().map(|(_, i)| i).collect()
 }
 
 /// `NbtAccounter`: byte quota and nesting limit applied while reading, with
@@ -290,6 +340,10 @@ pub mod read {
     fn mutf8(r: &mut Reader) -> Result<String, ProtoError> {
         let len = r.u16()? as usize;
         let b = r.bytes(len)?;
+        if b.is_ascii() {
+            // SAFETY: ASCII bytes are valid UTF-8 and contain no 0xC0 0x80 or 0xED bytes.
+            return Ok(unsafe { std::str::from_utf8_unchecked(b) }.to_owned());
+        }
         if let Ok(s) = std::str::from_utf8(b) {
             if !b.windows(2).any(|w| w == [0xC0, 0x80]) && !b.contains(&0xED) {
                 return Ok(s.to_string());
@@ -393,20 +447,22 @@ pub mod read {
                 acc.account(24)?;
                 let n = count(r, 4)?;
                 acc.account(4 * n as u64)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(r.i32()?);
-                }
+                let bytes = r.bytes(n * 4)?;
+                let v = bytes
+                    .chunks_exact(4)
+                    .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
                 Tag::IntArray(v)
             }
             LONG_ARRAY => {
                 acc.account(24)?;
                 let n = count(r, 8)?;
                 acc.account(8 * n as u64)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(r.i64()?);
-                }
+                let bytes = r.bytes(n * 8)?;
+                let v = bytes
+                    .chunks_exact(8)
+                    .map(|c| i64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
                 Tag::LongArray(v)
             }
             _ => return Err(ProtoError::Invalid("nbt tag type")),
@@ -831,5 +887,116 @@ mod tests {
         let u = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
         assert_eq!(uuid_from_tag(&uuid_tag(u)), Some(u));
         assert_eq!(uuid_from_tag(&Tag::IntArray(vec![1, 2, 3])), None);
+    }
+
+    #[test]
+    fn java_hash_order_and_arrays_roundtrip() {
+        let mut big = Tag::compound();
+        for i in 0..40 {
+            big = big.with(&format!("k_{i}"), Tag::Int(i));
+        }
+        big = big
+            .with("Ünïc", Tag::Byte(1))
+            .with("тест", Tag::Byte(2))
+            .with("\u{1F600}", Tag::Byte(3))
+            .with("z\0a", Tag::Byte(4))
+            .with("bytes", Tag::ByteArray((-128..=127).collect()))
+            .with("ints", Tag::IntArray((0..300).map(|i| i * 1009 - 500).collect()))
+            .with("longs", Tag::LongArray((0..150).map(|i| (i as i64) * 0x1_0001_0001).collect()));
+
+        let raw = io::write(&big);
+        let back = io::read(&raw, &mut Accounter::unlimited()).unwrap();
+        assert_eq!(back.entries().len(), big.entries().len());
+        for (k, v) in big.entries() {
+            assert_eq!(back.get(k), Some(v), "key={k}");
+        }
+
+        // Verify disk write preserves the exact same key order as java_hash_order
+        let small = Tag::compound()
+            .with("alpha", Tag::Int(1))
+            .with("Ünïc", Tag::Int(2))
+            .with("z\0a", Tag::Int(3))
+            .with("\u{1F600}", Tag::Int(4));
+        let disk_bytes = io::write(&small);
+        let disk_back = read::read_named(&mut Reader::new(&disk_bytes)).unwrap().unwrap().1;
+        let expected: Vec<&str> = java_hash_order(small.entries())
+            .into_iter()
+            .map(|i| small.entries()[i].0.as_str())
+            .collect();
+        let actual: Vec<&str> = disk_back.entries().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(actual, expected);
+
+        let mut net = Vec::new();
+        big.write_network(&mut net);
+        let net_back = read::read_network_with(&mut Reader::new(&net), &mut Accounter::unlimited())
+            .unwrap()
+            .unwrap();
+        assert_eq!(net_back, big);
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_nbt_chunk_roundtrip() {
+        let mut sections = Vec::with_capacity(16);
+        for y in -4..12 {
+            let mut palette = Vec::with_capacity(8);
+            for i in 0..8 {
+                let props = Tag::compound()
+                    .with("facing", Tag::String("north".into()))
+                    .with("waterlogged", Tag::String(if i % 2 == 0 { "false" } else { "true" }.into()));
+                palette.push(
+                    Tag::compound()
+                        .with("Name", Tag::String(format!("minecraft:block_{i}")))
+                        .with("Properties", props),
+                );
+            }
+            let block_states = Tag::compound()
+                .with("palette", Tag::List(palette))
+                .with("data", Tag::LongArray(vec![0x1234_5678_9ABC_DEF0u64 as i64; 256]));
+            sections.push(
+                Tag::compound()
+                    .with("Y", Tag::Byte(y))
+                    .with("block_states", block_states)
+                    .with("BlockLight", Tag::ByteArray(vec![0x55i8; 2048]))
+                    .with("SkyLight", Tag::ByteArray(vec![0x7Fi8; 2048])),
+            );
+        }
+        let mut bes = Vec::with_capacity(16);
+        for i in 0..16 {
+            bes.push(
+                Tag::compound()
+                    .with("id", Tag::String("minecraft:chest".into()))
+                    .with("x", Tag::Int(i))
+                    .with("y", Tag::Int(64))
+                    .with("z", Tag::Int(i))
+                    .with("keepPacked", Tag::Byte(0)),
+            );
+        }
+        let chunk = Tag::compound()
+            .with("DataVersion", Tag::Int(4325))
+            .with("xPos", Tag::Int(0))
+            .with("zPos", Tag::Int(0))
+            .with("yPos", Tag::Int(-4))
+            .with("Status", Tag::String("minecraft:full".into()))
+            .with("LastUpdate", Tag::Long(123456))
+            .with("InhabitedTime", Tag::Long(9000))
+            .with("sections", Tag::List(sections))
+            .with("block_entities", Tag::List(bes))
+            .with(
+                "Heightmaps",
+                Tag::compound()
+                    .with("MOTION_BLOCKING", Tag::LongArray(vec![0x5555_5555_5555_5555; 37]))
+                    .with("WORLD_SURFACE", Tag::LongArray(vec![0x3333_3333_3333_3333; 37])),
+            );
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..200 {
+            let raw = io::write(&chunk);
+            total_bytes += raw.len();
+            let back = io::read(&raw, &mut Accounter::unlimited()).unwrap();
+            std::hint::black_box(back);
+        }
+        let dt = t0.elapsed();
+        println!("nbt chunk roundtrip x200: {dt:?} ({} KiB written)", total_bytes / 1024);
     }
 }

@@ -418,8 +418,8 @@ fn comparator_subtract_mode() {
 fn hooks_register_by_name_and_get_ticks() {
     rine_data::init();
     let h = super::BlockHooks::default();
-    assert!(super::register_hooks("command_block", h));
-    assert!(super::register_hooks("minecraft:repeating_command_block", h));
+    assert!(super::register_hooks("structure_block", h));
+    assert!(super::register_hooks("minecraft:jigsaw", h));
     assert!(!super::register_hooks("no_such_block", h));
 
     let mut l = Grid::new();

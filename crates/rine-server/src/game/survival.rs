@@ -12,8 +12,8 @@ use super::interact;
 use crate::stack::Stack;
 use super::Game;
 use crate::out;
-use ahash::AHashMap;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 const MAX_FOOD: i32 = 20;
 const MAX_HEALTH: f32 = 20.0;
@@ -193,20 +193,87 @@ struct FoodProps {
     always: bool,
 }
 
+const F_WATER: u8 = 1;
+const F_LAVA: u8 = 2;
+const F_CLIMBABLE: u8 = 4;
+const F_HONEY: u8 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum LandKind {
+    Normal = 0,
+    Hay = 1,
+    Slime = 2,
+    Honey = 3,
+    PowderSnow = 4,
+    HalfFall = 5,
+}
+
+struct SurvivalLut {
+    flags: Vec<u8>,
+    land: Vec<LandKind>,
+    food: Vec<Option<FoodProps>>,
+    eat_ticks: Vec<u32>,
+}
+
+static SURVIVAL_LUT: OnceLock<SurvivalLut> = OnceLock::new();
+
+fn survival_lut() -> &'static SurvivalLut {
+    SURVIVAL_LUT.get_or_init(|| {
+        let d = rine_data::get();
+        let n_blocks = d.blocks.states.len();
+        let mut flags = vec![0u8; n_blocks];
+        let mut land = vec![LandKind::Normal; n_blocks];
+        for s in 0..n_blocks {
+            let st = s as u16;
+            let mut fl = 0u8;
+            if d.blocks.has(st, rine_data::blocks::flag::WATER) {
+                fl |= F_WATER;
+            }
+            if d.blocks.has(st, rine_data::blocks::flag::LAVA) {
+                fl |= F_LAVA;
+            }
+            let name = d.blocks.block_of(st).name.as_str();
+            if climbable(name) {
+                fl |= F_CLIMBABLE;
+            }
+            if name == "minecraft:honey_block" {
+                fl |= F_HONEY;
+            }
+            flags[s] = fl;
+            land[s] = match name {
+                "minecraft:hay_block" => LandKind::Hay,
+                "minecraft:slime_block" => LandKind::Slime,
+                "minecraft:honey_block" => LandKind::Honey,
+                "minecraft:powder_snow" => LandKind::PowderSnow,
+                n if n.ends_with("_bed") || n.contains("shelf_mushroom") => LandKind::HalfFall,
+                _ => LandKind::Normal,
+            };
+        }
+        let n_items = d.items.items.len();
+        let mut food = Vec::with_capacity(n_items);
+        let mut eat_ticks = Vec::with_capacity(n_items);
+        for it in &d.items.items {
+            let fp = it.food.as_ref().and_then(|v| {
+                let nutrition = v.get("nutrition")?.as_i64()? as i32;
+                let saturation = v.get("saturation")?.as_f64()? as f32;
+                let always = v.get("canAlwaysEat").and_then(|b| b.as_bool()).unwrap_or(false);
+                Some(FoodProps { nutrition, saturation, always })
+            });
+            food.push(fp);
+            eat_ticks.push(if it.name == "minecraft:dried_kelp" { 16 } else { 32 });
+        }
+        SurvivalLut { flags, land, food, eat_ticks }
+    })
+}
+
 /// Food data from the generated items table. `None` for non-food items.
 fn food_of(item: u32) -> Option<FoodProps> {
-    let v = rine_data::get().items.get(item)?.food.as_ref()?;
-    let nutrition = v.get("nutrition")?.as_i64()? as i32;
-    let saturation = v.get("saturation")?.as_f64()? as f32;
-    let always = v.get("canAlwaysEat").and_then(|b| b.as_bool()).unwrap_or(false);
-    Some(FoodProps { nutrition, saturation, always })
+    survival_lut().food.get(item as usize).copied().flatten()
 }
 
 fn eat_ticks(item: u32) -> u32 {
-    match rine_data::get().items.get(item) {
-        Some(i) if i.name == "minecraft:dried_kelp" => 16,
-        _ => 32,
-    }
+    survival_lut().eat_ticks.get(item as usize).copied().unwrap_or(32)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -260,25 +327,40 @@ impl PlayerSurvival {
 }
 
 thread_local! {
-    static STATE: RefCell<AHashMap<usize, PlayerSurvival>> = RefCell::new(AHashMap::new());
+    static STATE: RefCell<Vec<Option<PlayerSurvival>>> = RefCell::new(Vec::new());
 }
 
 fn take_state(slot: usize, eid: i32) -> PlayerSurvival {
-    STATE.with(|m| match m.borrow_mut().remove(&slot) {
-        Some(s) if s.eid == eid => s,
-        _ => PlayerSurvival::new(eid),
+    STATE.with(|m| {
+        let mut v = m.borrow_mut();
+        match v.get_mut(slot).and_then(|s| s.take()) {
+            Some(s) if s.eid == eid => s,
+            _ => PlayerSurvival::new(eid),
+        }
     })
 }
 
 fn put_state(slot: usize, st: PlayerSurvival) {
     STATE.with(|m| {
-        m.borrow_mut().insert(slot, st);
+        let mut v = m.borrow_mut();
+        if v.len() <= slot {
+            v.resize_with(slot + 1, || None);
+        }
+        v[slot] = Some(st);
     });
 }
 
 fn prune(g: &Game) {
     STATE.with(|m| {
-        m.borrow_mut().retain(|slot, s| g.players.get(*slot).and_then(|p| p.as_ref()).is_some_and(|p| p.eid == s.eid));
+        let mut v = m.borrow_mut();
+        for (slot, entry) in v.iter_mut().enumerate() {
+            if let Some(s) = entry.as_ref() {
+                let alive = g.players.get(slot).and_then(|p| p.as_ref()).is_some_and(|p| p.eid == s.eid);
+                if !alive {
+                    *entry = None;
+                }
+            }
+        }
     });
 }
 
@@ -288,22 +370,43 @@ struct Probe {
     eye_in_water: bool,
     feet_in_water: bool,
     feet_in_lava: bool,
+    feet_climbable: bool,
+    feet_honey: bool,
 }
 
 impl Probe {
     fn at(g: &Game, pos: [f64; 3], eye: [f64; 3]) -> Self {
-        let b = &rine_data::get().blocks;
-        let has = |p: [f64; 3], flag: u16| {
-            let y = p[1].floor() as i32;
-            if !(rine_world::MIN_Y..=rine_world::MAX_Y).contains(&y) {
-                return false;
+        let lut = survival_lut();
+        let (fx, fy, fz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+        let (ex, ey, ez) = (eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32);
+        let f_valid = (rine_world::MIN_Y..=rine_world::MAX_Y).contains(&fy);
+        let e_valid = (rine_world::MIN_Y..=rine_world::MAX_Y).contains(&ey);
+        let fcp = rine_world::ChunkPos::new(fx >> 4, fz >> 4);
+        let ecp = rine_world::ChunkPos::new(ex >> 4, ez >> 4);
+        let mut feet_fl = 0u8;
+        let mut eye_fl = 0u8;
+        if f_valid {
+            if let Some(fslot) = g.world.chunks.get(&fcp) {
+                let fst = fslot.chunk.get(fx & 15, fy, fz & 15);
+                feet_fl = lut.flags.get(fst as usize).copied().unwrap_or(0);
+                if e_valid && ecp == fcp {
+                    let est = fslot.chunk.get(ex & 15, ey, ez & 15);
+                    eye_fl = lut.flags.get(est as usize).copied().unwrap_or(0);
+                }
             }
-            b.has(g.world.get_block(p[0].floor() as i32, y, p[2].floor() as i32), flag)
-        };
+        }
+        if e_valid && (!f_valid || ecp != fcp) {
+            if let Some(eslot) = g.world.chunks.get(&ecp) {
+                let est = eslot.chunk.get(ex & 15, ey, ez & 15);
+                eye_fl = lut.flags.get(est as usize).copied().unwrap_or(0);
+            }
+        }
         Self {
-            eye_in_water: has(eye, rine_data::blocks::flag::WATER),
-            feet_in_water: has(pos, rine_data::blocks::flag::WATER),
-            feet_in_lava: has(pos, rine_data::blocks::flag::LAVA),
+            eye_in_water: eye_fl & F_WATER != 0,
+            feet_in_water: feet_fl & F_WATER != 0,
+            feet_in_lava: feet_fl & F_LAVA != 0,
+            feet_climbable: feet_fl & F_CLIMBABLE != 0,
+            feet_honey: feet_fl & F_HONEY != 0,
         }
     }
 }
@@ -371,7 +474,7 @@ pub fn release_use_item(g: &mut Game, slot: usize) {
 
 /// Exhaustion of the player in `slot` (0 when no state exists for `eid`).
 pub fn exhaustion_of(slot: usize, eid: i32) -> f32 {
-    STATE.with(|m| m.borrow().get(&slot).filter(|s| s.eid == eid).map_or(0.0, |s| s.exhaustion))
+    STATE.with(|m| m.borrow().get(slot).and_then(|s| s.as_ref()).filter(|s| s.eid == eid).map_or(0.0, |s| s.exhaustion))
 }
 
 /// Restores saved exhaustion for a player who just joined.
@@ -439,9 +542,8 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
     // Entity.updateFluidInteraction and baseTick, LivingEntity.handleOnClimbable,
     // HoneyBlock.entityInside and Player.tick: water, climbing, honey and flight
     // reset the fall, lava halves it
-    let feet = block_name_at(g, pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
     if let Some(p) = g.player(slot) {
-        if probe.feet_in_water || probe.eye_in_water || p.flying || climbable(&feet) || feet == "minecraft:honey_block" {
+        if probe.feet_in_water || probe.eye_in_water || p.flying || probe.feet_climbable || probe.feet_honey {
             p.fall_distance = 0.0;
         } else if probe.feet_in_lava {
             p.fall_distance *= 0.5;
@@ -600,19 +702,10 @@ fn climbable(name: &str) -> bool {
     )
 }
 
-/// Name of the block at integer coordinates; empty outside the world.
-fn block_name_at(g: &Game, x: i32, y: i32, z: i32) -> String {
-    if !(rine_world::MIN_Y..=rine_world::MAX_Y).contains(&y) {
-        return String::new();
-    }
-    rine_data::get().blocks.block_of(g.world.get_block(x, y, z)).name.clone()
-}
-
 /// `Player.canCriticalAttack` terrain part: not in water, not on a climbable block.
 pub fn crit_terrain_ok(g: &Game, pos: [f64; 3], eye: [f64; 3]) -> bool {
     let probe = Probe::at(g, pos, eye);
-    let feet = block_name_at(g, pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
-    !(probe.feet_in_water || probe.eye_in_water || climbable(&feet))
+    !(probe.feet_in_water || probe.eye_in_water || probe.feet_climbable)
 }
 
 /// `Entity.checkFallDamage` for one client move, as vanilla
@@ -637,32 +730,40 @@ pub fn check_fall(g: &mut Game, slot: usize, dy: f64, on_ground: bool) {
 
 /// `Block.fallOn` for the block under the feet (vanilla `getOnPosLegacy`, y - 0.2).
 fn land(g: &mut Game, slot: usize, fall: f64, pos: [f64; 3], sneaking: bool) {
-    let name = block_name_at(g, pos[0].floor() as i32, (pos[1] - 0.2).floor() as i32, pos[2].floor() as i32);
-    match name.as_str() {
-        "minecraft:hay_block" => {
+    let y = (pos[1] - 0.2).floor() as i32;
+    let state = if (rine_world::MIN_Y..=rine_world::MAX_Y).contains(&y) {
+        g.world.get_block(pos[0].floor() as i32, y, pos[2].floor() as i32)
+    } else {
+        0
+    };
+    let kind = survival_lut().land.get(state as usize).copied().unwrap_or(LandKind::Normal);
+    match kind {
+        LandKind::Hay => {
             cause_fall(g, slot, fall, 0.2);
         }
         // SlimeBlock.fallOn: sneaking skips the call, otherwise no damage
-        "minecraft:slime_block" => {
+        LandKind::Slime => {
             if !sneaking {
                 cause_fall(g, slot, fall, 0.0);
             }
         }
-        "minecraft:honey_block" => {
+        LandKind::Honey => {
             super::track::sound_near(g, HONEY_SLIDE, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
             cause_fall(g, slot, fall, 0.2);
         }
         // PowderSnowBlock.fallOn: sounds only, the snow takes no damage
-        "minecraft:powder_snow" => {
+        LandKind::PowderSnow => {
             if fall >= 4.0 {
                 let sound = if fall < 7.0 { SMALL_FALL } else { BIG_FALL };
                 super::track::sound_near(g, sound, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
             }
         }
         // Block.fallOn: beds halve the distance (fallDistanceReduction 0.5), modifier 1
-        n => {
-            let reduced = if n.ends_with("_bed") || n.contains("shelf_mushroom") { fall * 0.5 } else { fall };
-            cause_fall(g, slot, reduced, 1.0);
+        LandKind::HalfFall => {
+            cause_fall(g, slot, fall * 0.5, 1.0);
+        }
+        LandKind::Normal => {
+            cause_fall(g, slot, fall, 1.0);
         }
     }
 }
@@ -856,6 +957,71 @@ mod tests {
         assert_eq!(times, vec![0, 10, 20]);
         assert!(!env_tick(&mut cd, false));
         assert!(env_tick(&mut cd, true));
+    }
+
+    #[test]
+    fn survival_lut_parity() {
+        rine_data::init();
+        let d = rine_data::get();
+        let lut = survival_lut();
+        let ladder = d.blocks.default_state("minecraft:ladder");
+        assert_ne!(lut.flags[ladder as usize] & F_CLIMBABLE, 0);
+        let honey = d.blocks.default_state("minecraft:honey_block");
+        assert_ne!(lut.flags[honey as usize] & F_HONEY, 0);
+        assert_eq!(lut.land[honey as usize], LandKind::Honey);
+        assert_eq!(lut.land[d.blocks.default_state("minecraft:hay_block") as usize], LandKind::Hay);
+        assert_eq!(lut.land[d.blocks.default_state("minecraft:slime_block") as usize], LandKind::Slime);
+        assert_eq!(lut.land[d.blocks.default_state("minecraft:powder_snow") as usize], LandKind::PowderSnow);
+        assert_eq!(lut.land[d.blocks.default_state("minecraft:red_bed") as usize], LandKind::HalfFall);
+        let kelp = d.items.by_name("dried_kelp").unwrap().id;
+        assert_eq!(eat_ticks(kelp), 16);
+        let apple = d.items.by_name("apple").unwrap().id;
+        assert_eq!(eat_ticks(apple), 32);
+        assert_eq!(food_of(apple).map(|f| f.nutrition), Some(4));
+    }
+
+    #[ignore]
+    #[test]
+    fn bench_survival_probe_1000() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-surv-bench-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = crate::config::Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            ..crate::config::Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        let mut g = Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let cp = rine_world::ChunkPos::new(0, 0);
+        g.world.request(cp);
+        while !g.world.chunks.contains_key(&cp) {
+            let t = g.tick;
+            g.world.collect_loaded(t);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let pos = [8.5, 65.0, 8.5];
+        let eye = [8.5, 66.62, 8.5];
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..200 {
+            for _ in 0..1000 {
+                let pr = Probe::at(&g, pos, eye);
+                if pr.feet_in_water || pr.feet_climbable {
+                    hits += 1;
+                }
+            }
+        }
+        let dt = t0.elapsed();
+        println!("survival Probe::at x1000 x200 ticks: {dt:?} (hits={hits})");
     }
 }
 
