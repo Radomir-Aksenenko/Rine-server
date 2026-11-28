@@ -89,7 +89,38 @@ pub fn build_config_frames(threshold: i32) -> Vec<Bytes> {
     let tags = data.registries.tags_payload();
     let p = packet(cfg::C_UPDATE_TAGS, |b| b.w_slice(&tags));
     blob.extend_from_slice(&encode_frame(&p, threshold).0);
+    blob.extend_from_slice(&encode_frame(&packet(cfg::C_FINISH, |_| {}), threshold).0);
     vec![blob.freeze()]
+}
+
+fn config_start_blob(th: i32) -> Bytes {
+    let build = |mode_th: i32| -> Bytes {
+        let mut blob = BytesMut::with_capacity(256);
+        let p1 = packet(cfg::C_CUSTOM_PAYLOAD, |b| {
+            b.w_str("minecraft:brand");
+            b.w_str("Rine");
+        });
+        let p2 = packet(cfg::C_UPDATE_ENABLED_FEATURES, |b| {
+            b.w_varint(1);
+            b.w_str("minecraft:vanilla");
+        });
+        let p3 = packet(cfg::C_SELECT_KNOWN_PACKS, |b| {
+            b.w_varint(1);
+            b.w_str("minecraft");
+            b.w_str("core");
+            b.w_str(VERSION_NAME);
+        });
+        blob.extend_from_slice(&encode_frame(&p1, mode_th).0);
+        blob.extend_from_slice(&encode_frame(&p2, mode_th).0);
+        blob.extend_from_slice(&encode_frame(&p3, mode_th).0);
+        blob.freeze()
+    };
+    if th < 0 || th >= 256 {
+        static CACHE: std::sync::OnceLock<[Bytes; 2]> = std::sync::OnceLock::new();
+        let pair = CACHE.get_or_init(|| [build(-1), build(256)]);
+        return pair[usize::from(th >= 0)].clone();
+    }
+    build(th)
 }
 
 pub async fn listen(shared: Arc<Shared>) -> anyhow::Result<()> {
@@ -202,23 +233,7 @@ async fn handle(sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -> anyho
     }
 
     // ---- configuration
-    c.send(packet(cfg::C_CUSTOM_PAYLOAD, |b| {
-        b.w_str("minecraft:brand");
-        b.w_str("Rine");
-    }))
-    .await?;
-    c.send(packet(cfg::C_UPDATE_ENABLED_FEATURES, |b| {
-        b.w_varint(1);
-        b.w_str("minecraft:vanilla");
-    }))
-    .await?;
-    c.send(packet(cfg::C_SELECT_KNOWN_PACKS, |b| {
-        b.w_varint(1);
-        b.w_str("minecraft");
-        b.w_str("core");
-        b.w_str(VERSION_NAME);
-    }))
-    .await?;
+    c.wr.write_all(&config_start_blob(c.threshold)).await?;
 
     let mut info = ClientInfo { view_distance: 10, main_hand: 1, skin_parts: 0x7f, ..Default::default() };
     let mut sent_registries = false;
@@ -260,8 +275,8 @@ async fn handle(sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -> anyho
                             all.extend_from_slice(f);
                         }
                         c.wr.write_all(&all).await?;
+                        c.send(packet(cfg::C_FINISH, |_| {})).await?;
                     }
-                    c.send(packet(cfg::C_FINISH, |_| {})).await?;
                 }
             }
             cfg::S_FINISH => break,
@@ -330,8 +345,11 @@ async fn writer_task(mut wr: OwnedWriteHalf, mut rx: mpsc::UnboundedReceiver<Out
         if let Some(Out::Batch(v)) = &pending {
             if v.len() == 1 {
                 if let Ok(second) = rx.try_recv() {
-                    let first = pending.take().unwrap();
-                    let mut close = push(first, &mut scratch) | push(second, &mut scratch);
+                    let mut close = false;
+                    if let Some(first) = pending.take() {
+                        close |= push(first, &mut scratch);
+                    }
+                    close |= push(second, &mut scratch);
                     while scratch.len() <= (1 << 20) {
                         match rx.try_recv() {
                             Ok(o) => close |= push(o, &mut scratch),

@@ -18,13 +18,14 @@ use crate::game::cmd::commands::world::Respawn;
 use super::player::{max_stack, Player};
 use crate::stack::Stack;
 use super::Game;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 use rine_protocol::nbt::Tag;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -188,7 +189,18 @@ struct Pending {
 
 fn pending() -> MutexGuard<'static, AHashMap<Uuid, Pending>> {
     static P: OnceLock<Mutex<AHashMap<Uuid, Pending>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(AHashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+    P.get_or_init(|| Mutex::new(AHashMap::new())).lock()
+}
+
+fn ensure_dir(dir: &Path) -> std::io::Result<()> {
+    static DIRS: OnceLock<Mutex<AHashSet<PathBuf>>> = OnceLock::new();
+    let mut set = DIRS.get_or_init(|| Mutex::new(AHashSet::new())).lock();
+    if set.contains(dir) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    set.insert(dir.to_path_buf());
+    Ok(())
 }
 
 static GEN: AtomicU64 = AtomicU64::new(1);
@@ -216,11 +228,9 @@ pub fn read(world_dir: &str, uuid: Uuid) -> Option<PlayerData> {
     }
     let path = file_of(world_dir, uuid);
     for (i, f) in [path.clone(), path.with_extension("dat_old")].iter().enumerate() {
-        if !f.exists() {
-            continue;
-        }
         match rine_protocol::nbt::io::read_file_compressed(f) {
             Ok(t) => return Some(from_nbt(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 tracing::warn!("playerdata {} is unreadable ({e})", f.display());
                 if i == 0 {
@@ -268,7 +278,7 @@ fn item_of(t: &Tag) -> Option<ItemData> {
 /// and its parents that Rine models. The item on the cursor goes back into
 /// the inventory, as when the inventory menu closes (`placeItemBackInInventory`).
 pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
-    let mut main: Vec<(u8, Tag)> = Vec::new();
+    let mut main: Vec<(u8, Tag)> = Vec::with_capacity(d.slots.len());
     let mut equipment = Tag::compound();
     let mut used = [false; SLOTS];
     for s in &d.slots {
@@ -441,7 +451,7 @@ fn write_job(path: &Path, uuid: Uuid, gen: u64, data: &PlayerData) {
     let Some(dir) = path.parent() else { return };
     let tmp = dir.join(format!("{uuid}.{gen}.tmp"));
     let written = (|| -> std::io::Result<()> {
-        fs::create_dir_all(dir)?;
+        ensure_dir(dir)?;
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_data()?;
@@ -456,9 +466,7 @@ fn write_job(path: &Path, uuid: Uuid, gen: u64, data: &PlayerData) {
     let mut m = pending();
     if matches!(m.get(&uuid), Some(p) if p.gen == gen) {
         // Util.safeReplaceFile: the previous file becomes .dat_old
-        if path.exists() {
-            let _ = fs::rename(path, path.with_extension("dat_old"));
-        }
+        let _ = fs::rename(path, path.with_extension("dat_old"));
         match fs::rename(&tmp, path) {
             Ok(()) => {
                 m.remove(&uuid);
