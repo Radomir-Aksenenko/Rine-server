@@ -341,13 +341,22 @@ impl RegionPool {
 pub struct RegionStore {
     root: PathBuf,
     pool: RegionPool,
+    anvil: crate::anvil::AnvilStore,
 }
 
 impl RegionStore {
     pub fn open(dir: &str) -> Self {
         let root = PathBuf::from(dir).join("chunks");
         let _ = std::fs::create_dir_all(&root);
-        Self { root: root.clone(), pool: RegionPool::new(root, "rrg", REGION_MAGIC) }
+        Self {
+            root: root.clone(),
+            pool: RegionPool::new(root, "rrg", REGION_MAGIC),
+            anvil: crate::anvil::AnvilStore::open(dir),
+        }
+    }
+
+    pub fn anvil(&self) -> &crate::anvil::AnvilStore {
+        &self.anvil
     }
 
     fn legacy_path(&self, p: ChunkPos) -> PathBuf {
@@ -376,12 +385,16 @@ impl RegionStore {
         if loaded.is_some() {
             return loaded;
         }
-        let data = std::fs::read(self.legacy_path(p)).ok()?;
-        if data.len() < 8 || &data[..4] != MAGIC {
-            return None;
+        if let Ok(data) = std::fs::read(self.legacy_path(p)) {
+            if data.len() >= 8 && &data[..4] == MAGIC {
+                if let Ok(raw) = lz4_flex::decompress_size_prepended(&data[4..]) {
+                    if let Some(c) = decode(p, &raw) {
+                        return Some(c);
+                    }
+                }
+            }
         }
-        let raw = lz4_flex::decompress_size_prepended(&data[4..]).ok()?;
-        decode(p, &raw)
+        self.anvil.load_chunk(p)
     }
 
     pub fn save(&self, c: &Chunk) {

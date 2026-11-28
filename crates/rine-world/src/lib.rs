@@ -1,6 +1,7 @@
 //! World storage: flat sections, chunk encoding, lighting, generation, saves.
 
 pub mod chunk;
+pub mod anvil;
 pub mod encode;
 pub mod light;
 pub mod gen;

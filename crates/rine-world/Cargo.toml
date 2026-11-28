@@ -11,5 +11,6 @@ bytes.workspace = true
 rayon.workspace = true
 ahash.workspace = true
 lz4_flex.workspace = true
+flate2.workspace = true
 parking_lot.workspace = true
 rine-worldgen = { path = "../rine-worldgen" }
