@@ -20,50 +20,76 @@ use std::sync::OnceLock;
 
 struct T {
     supports_crops: Vec<bool>,
-    grows_crops: Vec<bool>,
     supports_stem: Vec<bool>,
     supports_stem_fruit: Vec<bool>,
     supports_wart: Vec<bool>,
     supports_cocoa: Vec<bool>,
     supports_berry: Vec<bool>,
-    farmland: u16,
+    /// Per-state soil score for `growth_speed` (0 none, 1 dry farmland, 3 wet farmland).
+    soil_bonus: Vec<u8>,
     beetroots: u16,
     torchflower_crop: u16,
-    torchflower: u16,
+    torchflower_default: u16,
     pitcher: u16,
     pumpkin_stem: u16,
     melon_stem: u16,
+    pumpkin_stem_age7: u16,
+    melon_stem_age7: u16,
     attached_pumpkin: u16,
     attached_melon: u16,
     pumpkin: u16,
     melon: u16,
+    pumpkin_default: u16,
+    melon_default: u16,
+    attached_pumpkin_default: u16,
+    attached_melon_default: u16,
     v_lower: u8,
     v_upper: u8,
 }
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T {
-        supports_crops: block_tag("supports_crops"),
-        grows_crops: block_tag("grows_crops"),
-        supports_stem: block_tag("supports_stem_crops"),
-        supports_stem_fruit: block_tag("supports_stem_fruit"),
-        supports_wart: block_tag("supports_nether_wart"),
-        supports_cocoa: block_tag("supports_cocoa"),
-        supports_berry: block_tag("supports_vegetation"),
-        farmland: super::block_id("farmland"),
-        beetroots: super::block_id("beetroots"),
-        torchflower_crop: super::block_id("torchflower_crop"),
-        torchflower: super::block_id("torchflower"),
-        pitcher: super::block_id("pitcher_crop"),
-        pumpkin_stem: super::block_id("pumpkin_stem"),
-        melon_stem: super::block_id("melon_stem"),
-        attached_pumpkin: super::block_id("attached_pumpkin_stem"),
-        attached_melon: super::block_id("attached_melon_stem"),
-        pumpkin: super::block_id("pumpkin"),
-        melon: super::block_id("melon"),
-        v_lower: vid("lower"),
-        v_upper: vid("upper"),
+    T_.get_or_init(|| {
+        let grows_crops = block_tag("grows_crops");
+        let b = &rine_data::get().blocks;
+        let mut soil_bonus = Vec::with_capacity(b.states.len());
+        for (st_u, sinfo) in b.states.iter().enumerate() {
+            let bonus = if grows_crops[sinfo.block as usize] {
+                if geti(st_u as u16, Pr::Moisture) > 0 { 3 } else { 1 }
+            } else {
+                0
+            };
+            soil_bonus.push(bonus);
+        }
+        let pumpkin_stem_def = default_state("pumpkin_stem");
+        let melon_stem_def = default_state("melon_stem");
+        T {
+            supports_crops: block_tag("supports_crops"),
+            supports_stem: block_tag("supports_stem_crops"),
+            supports_stem_fruit: block_tag("supports_stem_fruit"),
+            supports_wart: block_tag("supports_nether_wart"),
+            supports_cocoa: block_tag("supports_cocoa"),
+            supports_berry: block_tag("supports_vegetation"),
+            soil_bonus,
+            beetroots: super::block_id("beetroots"),
+            torchflower_crop: super::block_id("torchflower_crop"),
+            torchflower_default: default_state("torchflower"),
+            pitcher: super::block_id("pitcher_crop"),
+            pumpkin_stem: super::block_id("pumpkin_stem"),
+            melon_stem: super::block_id("melon_stem"),
+            pumpkin_stem_age7: seti(pumpkin_stem_def, Pr::Age, 7),
+            melon_stem_age7: seti(melon_stem_def, Pr::Age, 7),
+            attached_pumpkin: super::block_id("attached_pumpkin_stem"),
+            attached_melon: super::block_id("attached_melon_stem"),
+            pumpkin: super::block_id("pumpkin"),
+            melon: super::block_id("melon"),
+            pumpkin_default: default_state("pumpkin"),
+            melon_default: default_state("melon"),
+            attached_pumpkin_default: default_state("attached_pumpkin_stem"),
+            attached_melon_default: default_state("attached_melon_stem"),
+            v_lower: vid("lower"),
+            v_upper: vid("upper"),
+        }
     })
 }
 
@@ -97,10 +123,11 @@ fn max_age(blk: u16) -> i32 {
 }
 
 /// `CropBlock.getStateForAge`: the torchflower crop becomes a torchflower.
+#[inline]
 fn crop_state_for_age(st: u16, age: i32) -> u16 {
     let t = t();
     if block_of(st) == t.torchflower_crop && age == 2 {
-        return default_state("torchflower");
+        return t.torchflower_default;
     }
     seti(st, Pr::Age, age)
 }
@@ -113,15 +140,9 @@ pub fn growth_speed<L: Lvl>(l: &L, blk: u16, pos: BlockPos) -> f32 {
     for xx in -1..=1 {
         for zz in -1..=1 {
             let st = l.get(b.offset(xx, 0, zz));
-            let mut s = 0.0f32;
-            if t.grows_crops[block_of(st) as usize] {
-                s = 1.0;
-                if geti(st, Pr::Moisture) > 0 {
-                    s = 3.0;
-                }
-            }
+            let mut s = t.soil_bonus[st as usize] as f32;
             if xx != 0 || zz != 0 {
-                s /= 4.0;
+                s *= 0.25;
             }
             speed += s;
         }
@@ -130,9 +151,9 @@ pub fn growth_speed<L: Lvl>(l: &L, blk: u16, pos: BlockPos) -> f32 {
     let horizontal = is(-1, 0) || is(1, 0);
     let vertical = is(0, -1) || is(0, 1);
     if horizontal && vertical {
-        speed /= 2.0;
+        speed *= 0.5;
     } else if is(-1, -1) || is(1, -1) || is(1, 1) || is(-1, 1) {
-        speed /= 2.0;
+        speed *= 0.5;
     }
     speed
 }
@@ -220,9 +241,13 @@ fn stem_fruit<L: Lvl>(rs: &mut Rs, l: &mut L, blk: u16, pos: BlockPos, rng: &mut
     if !super::is_air(l.get(rel)) || !t.supports_stem_fruit[block_of(l.get(below(rel))) as usize] {
         return;
     }
-    let (fruit, attached) = if blk == t.pumpkin_stem { ("pumpkin", "attached_pumpkin_stem") } else { ("melon", "attached_melon_stem") };
-    set_all(rs, l, rel, default_state(fruit));
-    let a = data::set(default_state(attached), data::P::Facing, d);
+    let (fruit, attached) = if blk == t.pumpkin_stem {
+        (t.pumpkin_default, t.attached_pumpkin_default)
+    } else {
+        (t.melon_default, t.attached_melon_default)
+    };
+    set_all(rs, l, rel, fruit);
+    let a = data::set(attached, data::P::Facing, d);
     set_all(rs, l, pos, a);
 }
 
@@ -292,8 +317,7 @@ pub fn update_shape<L: Lvl>(_rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, dir
             // `AttachedStemBlock.updateShape`: the fruit went away
             let fruit = if blk == t.attached_pumpkin { t.pumpkin } else { t.melon };
             if block_of(nst) != fruit && dir == data::get(st, data::P::Facing) {
-                let stem = if blk == t.attached_pumpkin { "pumpkin_stem" } else { "melon_stem" };
-                return seti(default_state(stem), Pr::Age, 7);
+                return if blk == t.attached_pumpkin { t.pumpkin_stem_age7 } else { t.melon_stem_age7 };
             }
             if can_survive(l, st, pos) {
                 st

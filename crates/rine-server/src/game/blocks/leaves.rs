@@ -19,13 +19,32 @@ use std::sync::OnceLock;
 const ALL_DIRS: [u8; 6] = [DOWN, UP, NORTH, SOUTH, WEST, EAST];
 
 struct T {
-    /// `BlockTags.PREVENTS_NEARBY_LEAF_DECAY` (logs, stems, hyphae), by block id.
-    prevents_decay: Vec<bool>,
+    /// Per state id: bits 0..7 = effective distance (0 if #prevents_nearby_leaf_decay,
+    /// leaf distance prop for leaves, 7 otherwise); bit 7 = decaying leaf flag.
+    dist_state: Vec<u8>,
 }
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T { prevents_decay: block_tag("prevents_nearby_leaf_decay") })
+    T_.get_or_init(|| {
+        let prevents_decay = block_tag("prevents_nearby_leaf_decay");
+        let b = &rine_data::get().blocks;
+        let mut dist_state = Vec::with_capacity(b.states.len());
+        for (st_u, sinfo) in b.states.iter().enumerate() {
+            let st = st_u as u16;
+            let is_leaf = super::beh(st) == Beh::Leaves;
+            let d = if prevents_decay[sinfo.block as usize] {
+                0u8
+            } else if is_leaf {
+                geti(st, Pr::Distance) as u8
+            } else {
+                7u8
+            };
+            let dec = is_leaf && !getb(st, Pr::Persistent) && d == 7;
+            dist_state.push(d | ((dec as u8) << 7));
+        }
+        T { dist_state }
+    })
 }
 
 pub fn classify(n: &str) -> Option<Beh> {
@@ -52,15 +71,7 @@ pub fn classify(n: &str) -> Option<Beh> {
 /// distance property when the block has one, otherwise 7.
 #[inline]
 fn distance_at(st: u16) -> i32 {
-    if t().prevents_decay[block_of(st) as usize] {
-        0
-    } else if super::beh(st) == Beh::Leaves {
-        // vanilla compares the property object: scaffolding's `distance` is a
-        // different property and does not count
-        geti(st, Pr::Distance)
-    } else {
-        7
-    }
+    (t().dist_state[st as usize] & 0x7F) as i32
 }
 
 /// `LeavesBlock.updateDistance`: one more than the nearest support, capped at 7.
@@ -79,7 +90,7 @@ fn update_distance<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> u16 {
 /// `LeavesBlock.decaying`.
 #[inline]
 fn decaying(st: u16) -> bool {
-    !getb(st, Pr::Persistent) && geti(st, Pr::Distance) == 7
+    t().dist_state[st as usize] & 0x80 != 0
 }
 
 /// `LeavesBlock.updateShape`. Waterlogged leaves schedule their water tick in
@@ -87,7 +98,7 @@ fn decaying(st: u16) -> bool {
 /// water of waterlogged blocks in `fluids.rs`, so that part is not repeated here.
 pub fn update_shape<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, nst: u16) -> u16 {
     let dist = distance_at(nst) + 1;
-    if dist != 1 || geti(st, Pr::Distance) != dist {
+    if dist != 1 || distance_at(st) != dist {
         engine::schedule(rs, l, pos, block_of(st), 1, prio::NORMAL);
     }
     st
@@ -295,5 +306,19 @@ mod tests {
         // air
         let w = TW::new();
         assert!(!getb(placement(&w, s("oak_leaves"), p), Pr::Waterlogged));
+    }
+
+    #[test]
+    fn leaves_dist_state_lut_matches_vanilla() {
+        rine_data::init();
+        assert_eq!(distance_at(log()), 0);
+        assert_eq!(distance_at(0), 7);
+        assert_eq!(distance_at(s("scaffolding")), 7);
+        for d in 1..=7 {
+            assert_eq!(distance_at(leaf(d, false)), d);
+            assert_eq!(decaying(leaf(d, false)), d == 7);
+            assert_eq!(distance_at(leaf(d, true)), d);
+            assert!(!decaying(leaf(d, true)));
+        }
     }
 }

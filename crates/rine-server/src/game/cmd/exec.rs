@@ -10,7 +10,22 @@ use crate::game::Game;
 use rine_command::{CmdError, Chain};
 use rine_protocol::text::Text;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[inline]
+fn rule_int(rules: &super::rules::GameRules, slot: &OnceLock<Option<usize>>, name: &str, default: i32) -> i32 {
+    let idx = *slot.get_or_init(|| super::rules::GameRules::index(name));
+    match idx.map(|i| rules.get(i)) {
+        Some(super::rules::Value::Int(v)) => v,
+        Some(super::rules::Value::Bool(b)) => b as i32,
+        None => default,
+    }
+}
+
+#[inline]
+fn is_direct_exec(g: &Game, chain: &Chain) -> bool {
+    chain.modifiers.is_empty() && chain.executable.command.is_none_or(|n| !matches!(g.cmds.executor(n), Some(Executor::Custom(_))))
+}
 
 /// `CommandResultCallback`.
 pub type Callback = Option<Arc<dyn Fn(&mut Game, bool, i32) + Send + Sync>>;
@@ -175,12 +190,14 @@ impl ExecState {
 /// execution context, creating a top-level one (and running its queue)
 /// when none is active.
 pub fn in_context(g: &mut Game, setup: impl FnOnce(&mut Game)) {
+    static RULE_SEQ_LEN: OnceLock<Option<usize>> = OnceLock::new();
+    static RULE_FORK_LIMIT: OnceLock<Option<usize>> = OnceLock::new();
     if g.exec.active {
         setup(g);
         return;
     }
-    let chain_limit = (g.rules.int("max_command_sequence_length")).max(1) as i64;
-    let fork_limit = g.rules.int("max_command_forks");
+    let chain_limit = rule_int(&g.rules, &RULE_SEQ_LEN, "max_command_sequence_length", 65536).max(1) as i64;
+    let fork_limit = rule_int(&g.rules, &RULE_FORK_LIMIT, "max_command_forks", 65536);
     g.exec.active = true;
     g.exec.quota = chain_limit;
     g.exec.limit = chain_limit;
@@ -216,6 +233,10 @@ fn run_queue(g: &mut Game) {
 /// Queue a parsed command for `source` (`queueInitialCommandExecution`).
 pub fn queue_command(g: &mut Game, input: Arc<str>, chain: Arc<Chain>, source: Source, ret: Callback) {
     let frame = g.exec.top_frame(ret);
+    if is_direct_exec(g, &chain) {
+        g.exec.queue_next(Entry { frame, action: Action::Execute { input, mods: Mods::default(), chain, source } });
+        return;
+    }
     let sources = vec![source.clone()];
     g.exec.queue_next(Entry { frame, action: Action::Build { input, chain, stage: 0, mods: Mods::default(), original: source, sources } });
 }
@@ -233,21 +254,29 @@ fn run_entry(g: &mut Game, e: Entry) {
         Action::Build { input, chain, stage, mods, original, sources } => build(g, &frame, input, chain, stage, mods, original, sources),
         Action::Execute { input, mods, chain, source } => execute(g, &input, mods, &chain, source),
         Action::Lines { lines, index, source } => {
-            let line = lines.lines[index].clone();
+            let line = &lines.lines[index];
+            let (input, chain) = (line.input.clone(), line.chain.clone());
+            let direct = is_direct_exec(g, &chain);
             if index + 1 < lines.lines.len() {
                 // self entry first in new_top order: queued after the line
                 let me = Entry { frame: frame.clone(), action: Action::Lines { lines: lines.clone(), index: index + 1, source: source.clone() } };
-                let sources = vec![source.clone()];
-                g.exec.queue_next(Entry {
-                    frame: frame.clone(),
-                    action: Action::Build { input: line.input, chain: line.chain, stage: 0, mods: Mods::default(), original: source, sources },
-                });
+                if direct {
+                    g.exec.queue_next(Entry { frame, action: Action::Execute { input, mods: Mods::default(), chain, source } });
+                } else {
+                    let sources = vec![source.clone()];
+                    g.exec.queue_next(Entry {
+                        frame,
+                        action: Action::Build { input, chain, stage: 0, mods: Mods::default(), original: source, sources },
+                    });
+                }
                 g.exec.queue_next(me);
+            } else if direct {
+                g.exec.queue_next(Entry { frame, action: Action::Execute { input, mods: Mods::default(), chain, source } });
             } else {
                 let sources = vec![source.clone()];
                 g.exec.queue_next(Entry {
                     frame,
-                    action: Action::Build { input: line.input, chain: line.chain, stage: 0, mods: Mods::default(), original: source, sources },
+                    action: Action::Build { input, chain, stage: 0, mods: Mods::default(), original: source, sources },
                 });
             }
         }
@@ -282,9 +311,8 @@ fn build(g: &mut Game, frame: &Frame, input: Arc<str>, chain: Arc<Chain>, mut st
     let fork_limit = g.exec.fork_limit;
     while stage < chain.modifiers.len() {
         let ctx = &chain.modifiers[stage];
-        let node = ctx.last.expect("modifier context without node");
-        let tree = g.cmds.tree.clone();
-        if tree.node(node).redirect.is_some() && g.cmds.is_forking(node) {
+        let Some(node) = ctx.last else { return };
+        if g.cmds.tree.node(node).redirect.is_some() && g.cmds.is_forking(node) {
             mods = mods.set_forked();
         }
         match g.cmds.modifier_of(node) {
@@ -338,7 +366,7 @@ fn build(g: &mut Game, frame: &Frame, input: Arc<str>, chain: Arc<Chain>, mut st
         return;
     }
     let exe = &chain.executable;
-    let node = exe.command.expect("executable without command");
+    let Some(node) = exe.command else { return };
     match g.cmds.executor(node) {
         Some(Executor::Custom(f)) => {
             for s in sources {
@@ -353,14 +381,15 @@ fn build(g: &mut Game, frame: &Frame, input: Arc<str>, chain: Arc<Chain>, mut st
             }
             match sources.len() {
                 1 => {
-                    let s = sources.pop().unwrap();
-                    g.exec.queue_next(Entry { frame: frame.clone(), action: Action::Execute { input, mods, chain, source: s } });
+                    if let Some(s) = sources.pop() {
+                        g.exec.queue_next(Entry { frame: frame.clone(), action: Action::Execute { input, mods, chain, source: s } });
+                    }
                 }
                 2 => {
-                    let b = sources.pop().unwrap();
-                    let a = sources.pop().unwrap();
-                    g.exec.queue_next(Entry { frame: frame.clone(), action: Action::Execute { input: input.clone(), mods, chain: chain.clone(), source: a } });
-                    g.exec.queue_next(Entry { frame: frame.clone(), action: Action::Execute { input, mods, chain, source: b } });
+                    if let (Some(b), Some(a)) = (sources.pop(), sources.pop()) {
+                        g.exec.queue_next(Entry { frame: frame.clone(), action: Action::Execute { input: input.clone(), mods, chain: chain.clone(), source: a } });
+                        g.exec.queue_next(Entry { frame: frame.clone(), action: Action::Execute { input, mods, chain, source: b } });
+                    }
                 }
                 _ => {
                     g.exec.queue_next(Entry {
@@ -377,7 +406,7 @@ fn build(g: &mut Game, frame: &Frame, input: Arc<str>, chain: Arc<Chain>, mut st
 fn execute(g: &mut Game, _input: &str, mods: Mods, chain: &Arc<Chain>, source: Source) {
     g.exec.increment_cost();
     let exe = &chain.executable;
-    let node = exe.command.expect("executable without command");
+    let Some(node) = exe.command else { return };
     let Some(Executor::Simple(f)) = g.cmds.executor(node) else {
         let e = super::unimplemented_error(g, node);
         call_cb(g, &source.callback, false, 0);

@@ -11,10 +11,9 @@ use crate::game::cmd::{lit, Commands, Ctx};
 use crate::game::Game;
 use crate::out;
 use ahash::AHashMap;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use rine_command::error::java_double;
 use rine_command::{CmdError, CmdResult};
-use rine_protocol::frame::packet;
 use rine_protocol::ids::play::C_UPDATE_ATTRIBUTES;
 use rine_protocol::text::Text;
 use rine_protocol::Writer;
@@ -61,6 +60,8 @@ pub struct State {
     pub effects: AHashMap<i32, Vec<Effect>>,
     /// Indexed like `SPECS`, created on first use.
     pub attrs: AHashMap<i32, Vec<AttrInst>>,
+    /// Reusable buffer for expired effect removals in `tick`.
+    expired_buf: Vec<(i32, u32)>,
 }
 
 /// Attribute of the player supplier: registry path, default, range, and
@@ -193,7 +194,8 @@ pub fn tick(g: &mut Game) {
     if g.cs.effect.effects.is_empty() {
         return;
     }
-    let mut expired: Vec<(i32, String)> = Vec::new();
+    let mut expired = std::mem::take(&mut g.cs.effect.expired_buf);
+    expired.clear();
     for (&eid, list) in g.cs.effect.effects.iter_mut() {
         list.retain_mut(|e| {
             if e.dur < 0 {
@@ -201,7 +203,7 @@ pub fn tick(g: &mut Game) {
             }
             e.dur -= 1;
             if e.dur <= 0 {
-                expired.push((eid, e.id.clone()));
+                expired.push((eid, holder("minecraft:mob_effect", &e.id)));
                 false
             } else {
                 true
@@ -209,14 +211,17 @@ pub fn tick(g: &mut Game) {
         });
     }
     g.cs.effect.effects.retain(|_, v| !v.is_empty());
-    for (eid, id) in expired {
-        let f = out::frame(remove_pkt(eid, holder("minecraft:mob_effect", &id)));
+    for &(eid, hid) in &expired {
+        let f = remove_pkt(eid, hid);
         to_viewers(g, eid, f);
     }
+    expired.clear();
+    g.cs.effect.expired_buf = expired;
 }
 
 // ---- helpers ----
 
+#[inline]
 fn holder(registry: &str, id: &str) -> u32 {
     rine_data::get().registries.id(registry, id).unwrap_or(0)
 }
@@ -230,7 +235,7 @@ fn to_viewers(g: &mut Game, eid: i32, f: Bytes) {
     }
 }
 
-fn effect_pkt(eid: i32, holder: u32, e: &Effect) -> BytesMut {
+fn effect_pkt(eid: i32, holder: u32, e: &Effect) -> Bytes {
     let mut flags = 0u8;
     if e.ambient {
         flags |= FLAG_AMBIENT;
@@ -241,7 +246,7 @@ fn effect_pkt(eid: i32, holder: u32, e: &Effect) -> BytesMut {
     if e.show_icon {
         flags |= FLAG_SHOW_ICON;
     }
-    packet(C_UPDATE_MOB_EFFECT, |b| {
+    out::frame_packet(C_UPDATE_MOB_EFFECT, |b| {
         b.w_varint(eid);
         b.w_varint(holder as i32);
         b.w_varint(e.amp);
@@ -250,16 +255,16 @@ fn effect_pkt(eid: i32, holder: u32, e: &Effect) -> BytesMut {
     })
 }
 
-fn remove_pkt(eid: i32, holder: u32) -> BytesMut {
-    packet(C_REMOVE_MOB_EFFECT, |b| {
+fn remove_pkt(eid: i32, holder: u32) -> Bytes {
+    out::frame_packet(C_REMOVE_MOB_EFFECT, |b| {
         b.w_varint(eid);
         b.w_varint(holder as i32);
     })
 }
 
 /// `ClientboundUpdateAttributesPacket` with one attribute snapshot.
-fn attr_pkt(eid: i32, holder: u32, base: f64, mods: &[Modifier]) -> BytesMut {
-    packet(C_UPDATE_ATTRIBUTES, |b| {
+fn attr_pkt(eid: i32, holder: u32, base: f64, mods: &[Modifier]) -> Bytes {
+    out::frame_packet(C_UPDATE_ATTRIBUTES, |b| {
         b.w_varint(eid);
         b.w_varint(1);
         b.w_varint(holder as i32);
@@ -338,7 +343,7 @@ fn add_effect(g: &mut Game, eid: i32, new: Effect) -> bool {
         }
     };
     if changed {
-        let f = out::frame(effect_pkt(eid, holder("minecraft:mob_effect", &stored.id), &stored));
+        let f = effect_pkt(eid, holder("minecraft:mob_effect", &stored.id), &stored);
         to_viewers(g, eid, f);
     }
     changed
@@ -349,7 +354,7 @@ fn remove_one(g: &mut Game, eid: i32, id: &str) -> bool {
     let Some(list) = g.cs.effect.effects.get_mut(&eid) else { return false };
     let Some(i) = list.iter().position(|e| e.id == id) else { return false };
     list.remove(i);
-    let f = out::frame(remove_pkt(eid, holder("minecraft:mob_effect", id)));
+    let f = remove_pkt(eid, holder("minecraft:mob_effect", id));
     to_viewers(g, eid, f);
     true
 }
@@ -357,7 +362,7 @@ fn remove_one(g: &mut Game, eid: i32, id: &str) -> bool {
 fn remove_all(g: &mut Game, eid: i32) -> bool {
     let Some(list) = g.cs.effect.effects.remove(&eid) else { return false };
     for e in &list {
-        let f = out::frame(remove_pkt(eid, holder("minecraft:mob_effect", &e.id)));
+        let f = remove_pkt(eid, holder("minecraft:mob_effect", &e.id));
         to_viewers(g, eid, f);
     }
     !list.is_empty()
@@ -502,8 +507,11 @@ fn sync_attr(g: &mut Game, eid: i32, idx: usize) {
     if !SPECS[idx].sync {
         return;
     }
-    let inst = attrs_mut(g, eid)[idx].clone();
-    let f = out::frame(attr_pkt(eid, attr_holder(idx), inst.base, &inst.mods));
+    let f = {
+        let h = attr_holder(idx);
+        let inst = &attrs_mut(g, eid)[idx];
+        attr_pkt(eid, h, inst.base, &inst.mods)
+    };
     to_viewers(g, eid, f);
 }
 

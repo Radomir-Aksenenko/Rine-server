@@ -59,7 +59,9 @@ pub fn tick(g: &mut Game) {
             Action::Broadcast(s) => g.broadcast_msg(&Text::plain(s)),
             Action::Message { player, text } => {
                 if let Some(s) = g.find_player(&player) {
-                    g.player(s).unwrap().msg(&Text::plain(text));
+                    if let Some(p) = g.player(s) {
+                        p.msg(&Text::plain(text));
+                    }
                 }
             }
             Action::SetBlock { x, y, z, block } => {
@@ -69,17 +71,22 @@ pub fn tick(g: &mut Game) {
             }
             Action::Teleport { player, x, y, z } => {
                 if let Some(s) = g.find_player(&player) {
-                    let p = g.player(s).unwrap();
-                    let (yaw, pitch) = (p.yaw, p.pitch);
-                    p.teleport(x, y, z, yaw, pitch);
+                    if let Some(p) = g.player(s) {
+                        let (yaw, pitch) = (p.yaw, p.pitch);
+                        p.teleport(x, y, z, yaw, pitch);
+                    }
                 }
             }
             Action::Give { player, item, count } => {
                 if let (Some(s), Some(id)) = (g.find_player(&player), super::items::id(&item)) {
-                    let p = g.player(s).unwrap();
-                    let left = p.inv.add(crate::stack::Stack::new(id, count.max(1)));
-                    let inv = p.inventory_packet();
-                    p.send(inv);
+                    let left = if let Some(p) = g.player(s) {
+                        let left = p.inv.add(crate::stack::Stack::new(id, count.max(1)));
+                        let inv = p.inventory_packet();
+                        p.send(inv);
+                        left
+                    } else {
+                        0
+                    };
                     if left > 0 {
                         super::entity::drop_from_player(g, s, Stack::new(id, left.min(64)), false);
                     }
@@ -87,7 +94,9 @@ pub fn tick(g: &mut Game) {
             }
             Action::Kick { player, reason } => {
                 if let Some(s) = g.find_player(&player) {
-                    g.player(s).unwrap().kick = Some(reason);
+                    if let Some(p) = g.player(s) {
+                        p.kick = Some(reason);
+                    }
                 }
             }
             Action::RunCommand { player, line } => {

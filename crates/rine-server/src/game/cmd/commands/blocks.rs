@@ -46,45 +46,74 @@ fn paths(c: &Commands, prefix: &str) -> Vec<&'static str> {
 
 // ---- shared helpers ------------------------------------------------------
 
+struct Lut {
+    air: u16,
+    water: u16,
+    barrier: u16,
+    be_type: Vec<Option<u32>>,
+}
+
+fn lut() -> &'static Lut {
+    static LUT: std::sync::OnceLock<Lut> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let d = rine_data::get();
+        let blocks = &d.blocks;
+        let reg = d.registries.find("minecraft:block_entity_type");
+        let mut be_type = Vec::with_capacity(blocks.blocks.len());
+        for b in &blocks.blocks {
+            let s = b.name.strip_prefix("minecraft:").unwrap_or(&b.name);
+            let ty = if s.ends_with("hanging_sign") {
+                "hanging_sign"
+            } else if s.ends_with("_sign") {
+                "sign"
+            } else if s.ends_with("_banner") {
+                "banner"
+            } else if s.ends_with("_bed") {
+                "bed"
+            } else if s.ends_with("shulker_box") {
+                "shulker_box"
+            } else {
+                s
+            };
+            let id = reg.and_then(|r| {
+                r.id_with_default_ns(ty).or_else(|| r.id_with_default_ns(s))
+            });
+            be_type.push(id);
+        }
+        Lut {
+            air: blocks.default_state("minecraft:air"),
+            water: blocks.default_state("minecraft:water"),
+            barrier: blocks.default_state("minecraft:barrier"),
+            be_type,
+        }
+    })
+}
+
+#[inline]
 fn bp(p: [i32; 3]) -> BlockPos {
     BlockPos::new(p[0], p[1], p[2])
 }
 
+#[inline]
 fn in_world_y(y: i32) -> bool {
     (MIN_Y..=MAX_Y).contains(&y)
 }
 
+#[inline]
 fn is_air(state: u16) -> bool {
     rine_data::get().blocks.is_air(state)
 }
 
+#[inline]
 fn air_state() -> u16 {
-    rine_data::get().blocks.default_state("minecraft:air")
+    lut().air
 }
 
 /// `BlockEntityType` id for a block state, by vanilla type name. Only
 /// block entity types that exist in the registry are returned.
+#[inline]
 fn be_type_id(state: u16) -> Option<u32> {
-    let blocks = &rine_data::get().blocks;
-    let name = blocks.block_of(state).name.as_str();
-    let s = name.strip_prefix("minecraft:").unwrap_or(name);
-    let ty = if s.ends_with("hanging_sign") {
-        "hanging_sign"
-    } else if s.ends_with("_sign") {
-        "sign"
-    } else if s.ends_with("_banner") {
-        "banner"
-    } else if s.ends_with("_bed") {
-        "bed"
-    } else if s.ends_with("shulker_box") {
-        "shulker_box"
-    } else {
-        s
-    };
-    rine_data::get().registries.id("minecraft:block_entity_type", &format!("minecraft:{ty}")).or_else(|| {
-        // exact block name for types that match it (chest, furnace, command_block...)
-        rine_data::get().registries.id("minecraft:block_entity_type", &format!("minecraft:{s}"))
-    })
+    lut().be_type[rine_data::get().blocks.states[state as usize].block as usize]
 }
 
 /// Drop the keys `BlockEntity.loadCustomOnly` ignores (position and id).
@@ -97,6 +126,9 @@ fn clean_nbt(t: &Tag) -> Tag {
 
 fn remove_be(g: &mut Game, p: [i32; 3]) {
     let Some(slot) = g.world.chunks.get_mut(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return };
+    if slot.chunk.block_entities.is_empty() {
+        return;
+    }
     let (lx, lz, y) = ((p[0] & 15) as u8, (p[2] & 15) as u8, p[1] as i16);
     let before = slot.chunk.block_entities.len();
     slot.chunk.block_entities.retain(|b| !(b.x == lx && b.z == lz && b.y == y));
@@ -161,13 +193,22 @@ fn destroy_block(g: &mut Game, p: [i32; 3]) -> bool {
     if blocks.is_air(st) {
         return false;
     }
-    let water = blocks.get_prop(st, "waterlogged") == Some("true");
-    let new = if water { blocks.default_state("minecraft:water") } else { air_state() };
-    let f = out::frame(out::level_event(2001, bp(p), st as i32));
+    let water = crate::game::blocks::props::getb(st, crate::game::blocks::props::Pr::Waterlogged);
+    let l = lut();
+    let new = if water { l.water } else { l.air };
+    let f = out::frame_packet(rine_protocol::ids::play::C_LEVEL_EVENT, |b| {
+        use rine_protocol::Writer;
+        b.w_i32(2001);
+        b.w_pos(bp(p));
+        b.w_i32(st as i32);
+        b.w_bool(false);
+    });
     g.send_chunk_viewers(ChunkPos::new(p[0] >> 4, p[2] >> 4), &f);
     containers::block_removed(g, bp(p), st);
     set_state(g, p, new);
-    for (n, d) in loot::block_drops(st, 0).into_iter().enumerate() {
+    let mut drops = Vec::new();
+    loot::block_drops_into(st, 0, &mut drops);
+    for (n, d) in drops.into_iter().enumerate() {
         let off = entity::rand_f64((p[0] as u64) ^ ((p[2] as u64) << 20) ^ ((p[1] as u64) << 40) ^ g.tick ^ n as u64);
         entity::spawn_item(
             g,
@@ -311,7 +352,20 @@ fn fill_blocks(g: &mut Game, lo: [i32; 3], hi: [i32; 3], state: u16, nbt: Option
     let mut count = 0;
     for z in lo[2]..=hi[2] {
         for y in lo[1]..=hi[1] {
+            if !in_world_y(y) {
+                continue;
+            }
+            let mut last_cx = i32::MIN;
+            let mut chunk_loaded = false;
             for x in lo[0]..=hi[0] {
+                let cx = x >> 4;
+                if cx != last_cx {
+                    last_cx = cx;
+                    chunk_loaded = g.world.is_loaded(x, z);
+                }
+                if !chunk_loaded {
+                    continue;
+                }
                 let p = [x, y, z];
                 let pass = match filter {
                     FillFilter::None => true,
@@ -413,16 +467,20 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
         return Err(CmdError::key("argument.pos.unloaded"));
     }
 
+    let l = lut();
     let blocks = &rine_data::get().blocks;
-    let barrier = blocks.default_state("minecraft:barrier");
+    let barrier = l.barrier;
+    let air = l.air;
     let offset = [dest[0] - from_lo[0], dest[1] - from_lo[1], dest[2] - from_lo[2]];
 
     // (destination, state, block entity) in vanilla order: solid, block
     // entities, other blocks; `clear` lists the sources to empty for `move`.
-    let mut solid = Vec::new();
-    let mut with_be = Vec::new();
-    let mut other = Vec::new();
-    let mut clear = Vec::new();
+    let mut solid: Vec<([i32; 3], u16)> = Vec::new();
+    let mut with_be: Vec<([i32; 3], u16, u32, Tag)> = Vec::new();
+    let mut other: Vec<([i32; 3], u16)> = Vec::new();
+    let mut clear: Vec<[i32; 3]> = Vec::new();
+    let mut last_cp = ChunkPos::new(i32::MIN, i32::MIN);
+    let mut chunk_has_be = false;
     for z in from_lo[2]..=from_hi[2] {
         for y in from_lo[1]..=from_hi[1] {
             for x in from_lo[0]..=from_hi[0] {
@@ -437,13 +495,24 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
                 if !pass {
                     continue;
                 }
-                clear.push(src);
-                if let Some(be) = be_at(g, src) {
-                    with_be.push((dst, st, Some(be)));
-                } else if !blocks.has(st, rine_data::blocks::flag::OPAQUE) && !blocks.has(st, rine_data::blocks::flag::FULL_CUBE) {
-                    other.push((dst, st, None));
+                if mode == CloneMode::Move {
+                    clear.push(src);
+                }
+                let cp = ChunkPos::new(x >> 4, z >> 4);
+                if cp != last_cp {
+                    last_cp = cp;
+                    chunk_has_be = g.world.chunks.get(&cp).is_some_and(|s| !s.chunk.block_entities.is_empty());
+                }
+                if chunk_has_be {
+                    if let Some((ty, nbt)) = be_at(g, src) {
+                        with_be.push((dst, st, ty, nbt));
+                        continue;
+                    }
+                }
+                if !blocks.has(st, rine_data::blocks::flag::OPAQUE) && !blocks.has(st, rine_data::blocks::flag::FULL_CUBE) {
+                    other.push((dst, st));
                 } else {
-                    solid.push((dst, st, None));
+                    solid.push((dst, st));
                 }
             }
         }
@@ -451,25 +520,34 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
 
     let mark = g.world.touched.len();
     if mode == CloneMode::Move {
-        for &p in &clear {
-            set_state(g, p, air_state());
+        for p in clear {
+            set_state(g, p, air);
         }
     }
-    let placed: Vec<_> = solid.into_iter().chain(with_be).chain(other).collect();
     // vanilla counts a position when the copy differs from the barrier it
     // placed first, so a barrier copy is not counted
     let mut count = 0;
-    for (dst, st, _) in &placed {
-        if *st != barrier {
+    for &(dst, st) in &solid {
+        if st != barrier {
             count += 1;
         }
-        set_state(g, *dst, *st);
+        set_state(g, dst, st);
     }
-    for (dst, st, be) in &placed {
-        if let Some((ty, nbt)) = be {
-            if be_type_id(*st).is_some() {
-                set_be(g, *dst, *ty, nbt.clone());
-            }
+    for &(dst, st, _, _) in &with_be {
+        if st != barrier {
+            count += 1;
+        }
+        set_state(g, dst, st);
+    }
+    for &(dst, st) in &other {
+        if st != barrier {
+            count += 1;
+        }
+        set_state(g, dst, st);
+    }
+    for (dst, st, ty, nbt) in with_be {
+        if be_type_id(st).is_some() {
+            set_be(g, dst, ty, nbt);
         }
     }
     if strict {

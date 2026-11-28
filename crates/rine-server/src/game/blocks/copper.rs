@@ -54,6 +54,8 @@ enum Gate {
 struct T {
     /// Per block id: `WeatherState` ordinal (0 unaffected .. 3 oxidized).
     age: Vec<u8>,
+    /// Per state id: `WeatherState` ordinal (`NOT_WEATHERING` if none).
+    age_state: Vec<u8>,
     /// Per block id: `getNext(Block)`, NONE16 if none.
     next: Vec<u16>,
     /// Per block id: the `randomTick` condition of the class.
@@ -76,6 +78,7 @@ fn build() -> T {
     let nb = b.blocks.len();
     let mut t = T {
         age: vec![NOT_WEATHERING; nb],
+        age_state: Vec::new(),
         next: vec![NONE16; nb],
         gate: vec![Gate::None; nb],
         next_state: vec![NONE16; b.states.len()],
@@ -115,6 +118,7 @@ fn build() -> T {
             }
         }
     }
+    t.age_state = b.states.iter().map(|s| t.age[s.block as usize]).collect();
     t
 }
 
@@ -174,7 +178,7 @@ fn get_next_state<L: Lvl>(t: &T, l: &L, st: u16, pos: BlockPos, rng: &mut Rng) -
                 if dx == 0 && dy == 0 && dz == 0 {
                     continue;
                 }
-                let a = t.age[block_of(l.get(pos.offset(dx, dy, dz))) as usize];
+                let a = t.age_state[l.get(pos.offset(dx, dy, dz)) as usize];
                 if a == NOT_WEATHERING {
                     continue;
                 }

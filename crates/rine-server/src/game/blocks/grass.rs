@@ -23,29 +23,67 @@ use rine_data::blocks::flag;
 use rine_protocol::BlockPos;
 use std::sync::OnceLock;
 
+const F_STAY_ALIVE: u8 = 1;
+const F_PROPAGATE: u8 = 2;
+const F_SNOWY: u8 = 4;
+const F_NYLIUM_DIE: u8 = 8;
+
 struct T {
     dirt: u16,
     dirt_default: u16,
     grass_default: u16,
+    grass_snowy: u16,
     mycelium: u16,
     mycelium_default: u16,
+    mycelium_snowy: u16,
     netherrack_default: u16,
-    snow_layer: u16,
-    /// `BlockTags.SNOW` by block id.
-    snow_tag: Vec<bool>,
+    /// Per-state flags for the block directly above grass/mycelium/nylium (`F_*`).
+    flags_state: Vec<u8>,
 }
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T {
-        dirt: block_id("dirt"),
-        dirt_default: default_state("dirt"),
-        grass_default: default_state("grass_block"),
-        mycelium: block_id("mycelium"),
-        mycelium_default: default_state("mycelium"),
-        netherrack_default: default_state("netherrack"),
-        snow_layer: block_id("snow"),
-        snow_tag: block_tag("snow"),
+    T_.get_or_init(|| {
+        let snow_layer = block_id("snow");
+        let snow_tag = block_tag("snow");
+        let grass_default = default_state("grass_block");
+        let mycelium_default = default_state("mycelium");
+        let b = &rine_data::get().blocks;
+        let mut flags_state = Vec::with_capacity(b.states.len());
+        for (st_u, sinfo) in b.states.iter().enumerate() {
+            let st = st_u as u16;
+            let blk = sinfo.block as usize;
+            let damp = if (sinfo.flags & flag::OPAQUE != 0) && data::sturdy(st, DOWN) { 16 } else { sinfo.light_block };
+            let stay_alive = (blk as u16 == snow_layer && geti(st, Pr::Layers) == 1) || (sinfo.fluid_level != 8 && damp < 15);
+            let propagate = stay_alive && (sinfo.flags & flag::WATER == 0);
+            let snowy = snow_tag[blk];
+            let nylium_die = damp >= 15;
+            let mut f = 0u8;
+            if stay_alive {
+                f |= F_STAY_ALIVE;
+            }
+            if propagate {
+                f |= F_PROPAGATE;
+            }
+            if snowy {
+                f |= F_SNOWY;
+            }
+            if nylium_die {
+                f |= F_NYLIUM_DIE;
+            }
+            flags_state.push(f);
+        }
+        T {
+            dirt: block_id("dirt"),
+            dirt_default: default_state("dirt"),
+            grass_default,
+            grass_snowy: setb(grass_default, Pr::Snowy, true),
+            mycelium: block_id("mycelium"),
+            mycelium_default,
+            mycelium_snowy: setb(mycelium_default, Pr::Snowy, true),
+            netherrack_default: default_state("netherrack"),
+            flags_state,
+        }
     })
 }
 
@@ -61,42 +99,14 @@ pub fn classify(n: &str) -> Option<Beh> {
 /// `SnowyBlock.isSnowySetting`: the block above is in `#snow`.
 #[inline]
 fn is_snowy_setting(st: u16) -> bool {
-    t().snow_tag[block_of(st) as usize]
-}
-
-/// `LightEngine.getLightDampeningInto(.., UP, above.getLightDampening())`.
-#[inline]
-fn dampening_up(above: u16) -> u8 {
-    let b = &rine_data::get().blocks;
-    if b.has(above, flag::OPAQUE) && data::sturdy(above, DOWN) {
-        16
-    } else {
-        b.state(above).light_block
-    }
-}
-
-/// `FluidState.isFull()`: amount 8.
-#[inline]
-fn fluid_full(st: u16) -> bool {
-    rine_data::get().blocks.state(st).fluid_level == 8
+    t().flags_state[st as usize] & F_SNOWY != 0
 }
 
 /// `SpreadingSnowyBlock.canStayAlive` for the block at `pos`.
-fn can_stay_alive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
-    let t = t();
+#[inline]
+fn can_stay_alive<L: Lvl>(t: &T, l: &L, pos: BlockPos) -> bool {
     let above = l.get(pos.offset(0, 1, 0));
-    if block_of(above) == t.snow_layer && geti(above, Pr::Layers) == 1 {
-        return true;
-    }
-    if fluid_full(above) {
-        return false;
-    }
-    dampening_up(above) < 15
-}
-
-/// `SpreadingSnowyBlock.canPropagate` for a dirt block at `pos`.
-fn can_propagate<L: Lvl>(l: &L, pos: BlockPos) -> bool {
-    can_stay_alive(l, pos) && !rine_data::get().blocks.has(l.get(pos.offset(0, 1, 0)), flag::WATER)
+    t.flags_state[above as usize] & F_STAY_ALIVE != 0
 }
 
 #[inline]
@@ -109,8 +119,9 @@ pub fn random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: 
         Beh::Spreading => spread_tick(rs, l, st, pos, rng),
         Beh::Nylium => {
             // `NyliumBlock.randomTick`
-            if dampening_up(l.get(pos.offset(0, 1, 0))) >= 15 {
-                set_all(rs, l, pos, t().netherrack_default);
+            let t = t();
+            if t.flags_state[l.get(pos.offset(0, 1, 0)) as usize] & F_NYLIUM_DIE != 0 {
+                set_all(rs, l, pos, t.netherrack_default);
             }
         }
         _ => {}
@@ -120,14 +131,18 @@ pub fn random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: 
 /// `SpreadingSnowyBlock.randomTick` (grass and mycelium).
 fn spread_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut Rng) {
     let t = t();
-    if !can_stay_alive(l, pos) {
+    if !can_stay_alive(t, l, pos) {
         set_all(rs, l, pos, t.dirt_default);
         return;
     }
     if local_brightness(l, pos.offset(0, 1, 0)) < 9 {
         return;
     }
-    let me = if block_of(st) == t.mycelium { t.mycelium_default } else { t.grass_default };
+    let (me, me_snowy) = if block_of(st) == t.mycelium {
+        (t.mycelium_default, t.mycelium_snowy)
+    } else {
+        (t.grass_default, t.grass_snowy)
+    };
     for _ in 0..4 {
         // argument order as in vanilla: x, y, z
         let dx = rng.next_int(3) - 1;
@@ -137,11 +152,15 @@ fn spread_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut
         if tp == pos {
             continue;
         }
-        if block_of(l.get(tp)) != t.dirt || !can_propagate(l, tp) {
+        if block_of(l.get(tp)) != t.dirt {
             continue;
         }
-        let snowy = is_snowy_setting(l.get(tp.offset(0, 1, 0)));
-        set_all(rs, l, tp, setb(me, Pr::Snowy, snowy));
+        let above = l.get(tp.offset(0, 1, 0));
+        let af = t.flags_state[above as usize];
+        if af & F_PROPAGATE == 0 {
+            continue;
+        }
+        set_all(rs, l, tp, if af & F_SNOWY != 0 { me_snowy } else { me });
     }
 }
 
@@ -358,5 +377,33 @@ mod tests {
             ticks(&mut rs, &mut w, p, 1, &mut rng);
             assert_eq!(w.get(p), s("netherrack"), "{name} under stone");
         }
+    }
+
+    #[test]
+    fn grass_flags_state_matches_rules() {
+        rine_data::init();
+        let t = t();
+        let b = &rine_data::get().blocks;
+        let snow_layer = block_id("snow");
+        let snow_tag = block_tag("snow");
+        for st_u in 0..b.states.len() {
+            let st = st_u as u16;
+            let sinfo = b.state(st);
+            let blk = sinfo.block;
+            let damp = if b.has(st, flag::OPAQUE) && data::sturdy(st, DOWN) { 16 } else { sinfo.light_block };
+            let exp_stay = (blk == snow_layer && geti(st, Pr::Layers) == 1) || (sinfo.fluid_level != 8 && damp < 15);
+            let exp_prop = exp_stay && !b.has(st, flag::WATER);
+            let exp_snowy = snow_tag[blk as usize];
+            let exp_nylium = damp >= 15;
+            let f = t.flags_state[st_u];
+            assert_eq!(f & F_STAY_ALIVE != 0, exp_stay, "stay_alive st={st}");
+            assert_eq!(f & F_PROPAGATE != 0, exp_prop, "propagate st={st}");
+            assert_eq!(f & F_SNOWY != 0, exp_snowy, "snowy st={st}");
+            assert_eq!(f & F_NYLIUM_DIE != 0, exp_nylium, "nylium_die st={st}");
+        }
+        // Spot-check key snow/water edge cases.
+        assert_ne!(t.flags_state[seti_layers(1) as usize] & F_STAY_ALIVE, 0);
+        assert_eq!(t.flags_state[seti_layers(2) as usize] & F_STAY_ALIVE, 0);
+        assert_ne!(t.flags_state[seti_layers(2) as usize] & F_SNOWY, 0);
     }
 }

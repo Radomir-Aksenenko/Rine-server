@@ -44,12 +44,14 @@ impl Grid {
         let cs = radius as f64;
         let (cx, cz) = ((target[0] / cs).floor() as i32, (target[2] / cs).floor() as i32);
         let r = radius as f64;
+        let r2 = r * r;
         for dx in -1..=1 {
             for dz in -1..=1 {
                 let Some(v) = self.cells.get(&(cx + dx, cz + dz)) else { continue };
                 for p in v {
                     let (a, b, c) = (p[0] - target[0], p[1] - target[1], p[2] - target[2]);
-                    if (a * a + b * b + c * c).sqrt() < r {
+                    let d2 = a * a + b * b + c * c;
+                    if d2 < r2 && d2.sqrt() < r {
                         return true;
                     }
                 }

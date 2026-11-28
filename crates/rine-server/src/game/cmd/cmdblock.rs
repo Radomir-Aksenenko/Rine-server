@@ -123,14 +123,57 @@ impl Data {
     }
 }
 
+struct Lut {
+    /// Per state id: `0xFF` = not a command block, else `kind(0..3) | (cond << 2) | (dir << 3)`.
+    state_info: Vec<u8>,
+    be_type: u32,
+    rule_seq_len: Option<usize>,
+}
+
+fn lut() -> &'static Lut {
+    static LUT: std::sync::OnceLock<Lut> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let d = rine_data::get();
+        let blocks = &d.blocks;
+        let mut kind_by_blk = vec![0xFFu8; blocks.blocks.len()];
+        for (k, name) in KINDS.iter().enumerate() {
+            if let Some(b) = blocks.block(name) {
+                kind_by_blk[b.id as usize] = k as u8;
+            }
+        }
+        let mut state_info = vec![0xFFu8; blocks.states.len()];
+        for (st_u, sinfo) in blocks.states.iter().enumerate() {
+            let k = kind_by_blk[sinfo.block as usize];
+            if k == 0xFF {
+                continue;
+            }
+            let st = st_u as u16;
+            let cond = (blocks.get_prop(st, "conditional") == Some("true")) as u8;
+            let dir = match blocks.get_prop(st, "facing") {
+                Some("down") => 0u8,
+                Some("up") => 1,
+                Some("north") => 2,
+                Some("south") => 3,
+                Some("west") => 4,
+                _ => 5,
+            };
+            state_info[st_u] = k | (cond << 2) | (dir << 3);
+        }
+        let be_type = d.registries.find("minecraft:block_entity_type").and_then(|r| r.id("minecraft:command_block")).unwrap_or(0);
+        let rule_seq_len = super::rules::GameRules::index("max_command_sequence_length");
+        Lut { state_info, be_type, rule_seq_len }
+    })
+}
+
+#[inline]
 fn block_kind(g: &Game, pos: [i32; 3]) -> Option<(usize, u16)> {
     let s = g.world.get_block(pos[0], pos[1], pos[2]);
-    let name = rine_data::get().blocks.block_of(s).name.as_str();
-    let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    KINDS.iter().position(|k| *k == name).map(|i| (i, s))
+    let info = lut().state_info[s as usize];
+    if info == 0xFF { None } else { Some(((info & 3) as usize, s)) }
 }
 
 /// Mode from the block (`CommandBlockEntity.getMode`).
+#[inline]
 fn mode_of(kind: usize) -> Mode {
     match kind {
         1 => Mode::Sequence,
@@ -139,23 +182,35 @@ fn mode_of(kind: usize) -> Mode {
     }
 }
 
+#[inline]
 fn facing(s: u16) -> [i32; 3] {
-    match rine_data::get().blocks.get_prop(s, "facing") {
-        Some("down") => [0, -1, 0],
-        Some("up") => [0, 1, 0],
-        Some("north") => [0, 0, -1],
-        Some("south") => [0, 0, 1],
-        Some("west") => [-1, 0, 0],
+    match lut().state_info[s as usize] >> 3 {
+        0 => [0, -1, 0],
+        1 => [0, 1, 0],
+        2 => [0, 0, -1],
+        3 => [0, 0, 1],
+        4 => [-1, 0, 0],
         _ => [1, 0, 0],
     }
 }
 
+#[inline]
 fn is_conditional(s: u16) -> bool {
-    rine_data::get().blocks.get_prop(s, "conditional") == Some("true")
+    (lut().state_info[s as usize] & 4) != 0
 }
 
+#[inline]
 fn be_type_id() -> u32 {
-    rine_data::get().registries.find("minecraft:block_entity_type").and_then(|r| r.id("minecraft:command_block")).unwrap_or(0)
+    lut().be_type
+}
+
+#[inline]
+fn max_sequence_length(g: &Game) -> i32 {
+    match lut().rule_seq_len.map(|i| g.rules.get(i)) {
+        Some(super::rules::Value::Int(v)) => v,
+        Some(super::rules::Value::Bool(b)) => b as i32,
+        None => 65536,
+    }
 }
 
 /// Read the block entity (`None` when the block is not a command block).
@@ -373,7 +428,8 @@ fn execute(g: &mut Game, pos: [i32; 3], s: u16, d: &mut Data, has_command: bool)
     write(g, pos, d);
     let mut p = pos;
     let mut dir = facing(s);
-    let mut left = g.rules.int("max_command_sequence_length");
+    let max_len = max_sequence_length(g);
+    let mut left = max_len;
     while left > 0 {
         left -= 1;
         p = [p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]];
@@ -396,7 +452,7 @@ fn execute(g: &mut Game, pos: [i32; 3], s: u16, d: &mut Data, has_command: bool)
         dir = facing(ns);
     }
     if left <= 0 {
-        tracing::warn!("Command Block chain tried to execute more than {} steps!", g.rules.int("max_command_sequence_length").max(0));
+        tracing::warn!("Command Block chain tried to execute more than {} steps!", max_len.max(0));
     }
 }
 
@@ -441,6 +497,9 @@ fn scan(g: &mut Game) {
     let ty = be_type_id();
     let mut found = Vec::new();
     for (cp, slot) in g.world.chunks.iter() {
+        if slot.chunk.block_entities.is_empty() {
+            continue;
+        }
         for be in &slot.chunk.block_entities {
             if be.type_id == ty {
                 let pos = [cp.x * 16 + be.x as i32, be.y as i32, cp.z * 16 + be.z as i32];
