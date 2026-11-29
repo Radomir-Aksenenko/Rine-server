@@ -124,6 +124,16 @@ impl Lvl for World {
         }
         top
     }
+    fn height_world_surface(&self, x: i32, z: i32) -> i32 {
+        let b = &rine_data::get().blocks;
+        let mut top = rine_world::MIN_Y;
+        for (p, &s) in &self.cells {
+            if p.x == x && p.z == z && p.y + 1 > top && !b.is_air(s) {
+                top = p.y + 1;
+            }
+        }
+        top
+    }
     fn pop_resource(&mut self, p: BlockPos, item: u32, count: i32) {
         self.popped.push((p, item, count));
     }

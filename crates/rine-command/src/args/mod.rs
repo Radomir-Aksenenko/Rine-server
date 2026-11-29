@@ -215,7 +215,7 @@ pub enum Arg {
     HexColor(i32),
     /// component / style / nbt_tag / nbt_compound_tag: the parsed SNBT.
     Nbt(Box<Tag>),
-    NbtPath(Box<nbt_path::NbtPath>),
+    NbtPath(std::sync::Arc<nbt_path::NbtPath>),
     Operation(misc::Operation),
     Particle(Box<misc::ParticleArg>),
     Angle(misc::Angle),
@@ -311,7 +311,7 @@ pub fn parse(ty: &ArgType, r: &mut Reader, env: &ParseEnv) -> CmdResult<Arg> {
         ArgType::Style => Arg::Nbt(Box::new(component::parse_style(r)?)),
         ArgType::NbtCompound => Arg::Nbt(Box::new(snbt::parse_compound(r)?)),
         ArgType::NbtTag => Arg::Nbt(Box::new(snbt::parse_tag(r)?)),
-        ArgType::NbtPath => Arg::NbtPath(Box::new(nbt_path::parse(r)?)),
+        ArgType::NbtPath => Arg::NbtPath(std::sync::Arc::new(nbt_path::parse(r)?)),
         ArgType::Objective => Arg::Str(misc::parse_objective(r)?),
         ArgType::ObjectiveCriteria => Arg::Str(misc::parse_criteria(r)?),
         ArgType::Operation => Arg::Operation(misc::parse_operation(r)?),

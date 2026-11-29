@@ -39,14 +39,27 @@ const DELAY_FULL: u32 = 100;
 const SOUND_TILT_DOWN: &str = "block.big_dripleaf.tilt_down";
 const SOUND_TILT_UP: &str = "block.big_dripleaf.tilt_up";
 
+const DF_WATER_SOURCE: u8 = 1 << 0;
+const DF_WATER_ANY: u8 = 1 << 1;
+const DF_SUPPORTS_BIG: u8 = 1 << 2;
+const DF_SUPPORTS_SMALL: u8 = 1 << 3;
+const DF_SUPPORTS_VEG: u8 = 1 << 4;
+const DF_FREE_ABOVE: u8 = 1 << 5;
+const DF_CAN_GROW_INTO: u8 = 1 << 6;
+
 struct T {
     big: u16,
     stem: u16,
     small: u16,
     water: u16,
+    big_def: u16,
+    stem_def: u16,
+    small_def: u16,
+    water_def: u16,
     supports_big: Vec<bool>,
     supports_small: Vec<bool>,
     supports_veg: Vec<bool>,
+    flags_state: Vec<u8>,
     v_lower: u8,
     v_upper: u8,
     v_none: u8,
@@ -57,20 +70,69 @@ struct T {
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T {
-        big: block_id("big_dripleaf"),
-        stem: block_id("big_dripleaf_stem"),
-        small: block_id("small_dripleaf"),
-        water: block_id("water"),
-        supports_big: block_tag("supports_big_dripleaf"),
-        supports_small: block_tag("supports_small_dripleaf"),
-        supports_veg: block_tag("supports_vegetation"),
-        v_lower: vid("lower"),
-        v_upper: vid("upper"),
-        v_none: vid("none"),
-        v_unstable: vid("unstable"),
-        v_partial: vid("partial"),
-        v_full: vid("full"),
+    T_.get_or_init(|| {
+        let blocks = &rine_data::get().blocks;
+        let big = block_id("big_dripleaf");
+        let stem = block_id("big_dripleaf_stem");
+        let small = block_id("small_dripleaf");
+        let water = block_id("water");
+        let big_def = default_state("big_dripleaf");
+        let stem_def = default_state("big_dripleaf_stem");
+        let small_def = default_state("small_dripleaf");
+        let water_def = default_state("water");
+        let supports_big = block_tag("supports_big_dripleaf");
+        let supports_small = block_tag("supports_small_dripleaf");
+        let supports_veg = block_tag("supports_vegetation");
+        let mut flags_state = vec![0u8; blocks.states.len()];
+        for (st_idx, f) in flags_state.iter_mut().enumerate() {
+            let st = st_idx as u16;
+            let blk = block_of(st);
+            let mut m = 0u8;
+            if blk == water {
+                if geti(st, Pr::Level) == 0 {
+                    m |= DF_WATER_SOURCE;
+                }
+                m |= DF_WATER_ANY | DF_CAN_GROW_INTO;
+            } else if getb(st, Pr::Waterlogged) {
+                m |= DF_WATER_SOURCE | DF_WATER_ANY;
+            }
+            if supports_big[blk as usize] {
+                m |= DF_SUPPORTS_BIG;
+            }
+            if supports_small[blk as usize] {
+                m |= DF_SUPPORTS_SMALL;
+            }
+            if supports_veg[blk as usize] {
+                m |= DF_SUPPORTS_VEG;
+            }
+            if is_air(st) || blocks.has(st, flag::REPLACEABLE) {
+                m |= DF_FREE_ABOVE;
+            }
+            if is_air(st) || blk == small {
+                m |= DF_CAN_GROW_INTO;
+            }
+            *f = m;
+        }
+        T {
+            big,
+            stem,
+            small,
+            water,
+            big_def,
+            stem_def,
+            small_def,
+            water_def,
+            supports_big,
+            supports_small,
+            supports_veg,
+            flags_state,
+            v_lower: vid("lower"),
+            v_upper: vid("upper"),
+            v_none: vid("none"),
+            v_unstable: vid("unstable"),
+            v_partial: vid("partial"),
+            v_full: vid("full"),
+        }
     })
 }
 
@@ -96,42 +158,46 @@ fn up(p: BlockPos) -> BlockPos {
 // ------------------------------------------------------------ states
 
 fn big_state(wl: bool, facing: u8) -> u16 {
-    data::set(setb(default_state("big_dripleaf"), Pr::Waterlogged, wl), data::P::Facing, facing)
+    data::set(setb(t().big_def, Pr::Waterlogged, wl), data::P::Facing, facing)
 }
 
 fn stem_state(wl: bool, facing: u8) -> u16 {
-    data::set(setb(default_state("big_dripleaf_stem"), Pr::Waterlogged, wl), data::P::Facing, facing)
+    data::set(setb(t().stem_def, Pr::Waterlogged, wl), data::P::Facing, facing)
 }
 
 fn small_state(lower: bool, wl: bool, facing: u8) -> u16 {
     let t = t();
-    let st = setv(default_state("small_dripleaf"), Pr::Half, if lower { t.v_lower } else { t.v_upper });
+    let st = setv(t.small_def, Pr::Half, if lower { t.v_lower } else { t.v_upper });
     data::set(setb(st, Pr::Waterlogged, wl), data::P::Facing, facing)
 }
 
 // ------------------------------------------------------------ fluids
 
+#[inline]
+fn dhas(st: u16, mask: u8) -> bool {
+    (t().flags_state[st as usize] & mask) != 0
+}
+
 /// `FluidState.isSourceOfType(WATER)`: a water source block or a waterlogged block.
+#[inline]
 fn water_source(st: u16) -> bool {
-    if block_of(st) == t().water {
-        geti(st, Pr::Level) == 0
-    } else {
-        getb(st, Pr::Waterlogged)
-    }
+    dhas(st, DF_WATER_SOURCE)
 }
 
 /// `FluidState.is(WATER)` at any level, as `Level.isWaterAt`.
+#[inline]
 fn water_any(st: u16) -> bool {
-    block_of(st) == t().water || getb(st, Pr::Waterlogged)
+    dhas(st, DF_WATER_ANY)
 }
 
 /// `getFluidState(pos).createLegacyBlock()`: the water block that stays
 /// in a cell when its block is removed (air without water).
 fn legacy_fluid(st: u16) -> u16 {
-    if block_of(st) == t().water {
+    let t = t();
+    if block_of(st) == t.water {
         st
     } else if getb(st, Pr::Waterlogged) {
-        default_state("water")
+        t.water_def
     } else {
         0
     }
@@ -142,24 +208,27 @@ fn legacy_fluid(st: u16) -> u16 {
 /// `BigDripleafBlock.canSurvive`: a head, a stem or a supporting block below.
 fn big_survives<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     let t = t();
-    let b = block_of(l.get(down(pos)));
-    b == t.big || b == t.stem || t.supports_big[b as usize]
+    let st = l.get(down(pos));
+    let b = block_of(st);
+    b == t.big || b == t.stem || (t.flags_state[st as usize] & DF_SUPPORTS_BIG) != 0
 }
 
 /// `BigDripleafStemBlock.canSurvive`: a stem or support below, a stem or head above.
 fn stem_survives<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     let t = t();
-    let b = block_of(l.get(down(pos)));
+    let bst = l.get(down(pos));
+    let b = block_of(bst);
+    if b != t.stem && (t.flags_state[bst as usize] & DF_SUPPORTS_BIG) == 0 {
+        return false;
+    }
     let a = block_of(l.get(up(pos)));
-    (b == t.stem || t.supports_big[b as usize]) && (a == t.stem || a == t.big)
+    a == t.stem || a == t.big
 }
 
 /// `SmallDripleafBlock.mayPlaceOn` for the block below a lower half at `cell`.
 fn small_may_place_on<L: Lvl>(l: &L, below: BlockPos, cell: BlockPos) -> bool {
-    let t = t();
-    let b = block_of(l.get(below)) as usize;
-    // `level.getFluidState(belowPos.above()).isSourceOfType(WATER)`: the cell is the plant's own
-    t.supports_small[b] || (water_source(l.get(cell)) && t.supports_veg[b])
+    let f = t().flags_state[l.get(below) as usize];
+    (f & DF_SUPPORTS_SMALL) != 0 || ((f & DF_SUPPORTS_VEG) != 0 && water_source(l.get(cell)))
 }
 
 fn small_lower_survives<L: Lvl>(l: &L, pos: BlockPos) -> bool {
@@ -183,14 +252,13 @@ fn can_grow_into<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     if !(MIN_Y..=MAX_Y).contains(&pos.y) {
         return false;
     }
-    let st = l.get(pos);
-    let t = t();
-    is_air(st) || block_of(st) == t.water || block_of(st) == t.small
+    dhas(l.get(pos), DF_CAN_GROW_INTO)
 }
 
 /// `DoublePlantBlock.getStateForPlacement`: the cell above must be replaceable.
+#[inline]
 fn free_above(st: u16) -> bool {
-    is_air(st) || rine_data::get().blocks.has(st, flag::REPLACEABLE)
+    dhas(st, DF_FREE_ABOVE)
 }
 
 // ------------------------------------------------------------ placement
@@ -380,14 +448,29 @@ pub fn players_tilt(g: &mut Game) {
         if feet - y <= 0.6875 {
             continue;
         }
+        let y_i = y as i32;
+        if !(MIN_Y..=MAX_Y).contains(&y_i) {
+            continue;
+        }
         // box of width 0.6, deflated a little on the high side
         let (x0, x1) = ((p.pos[0] - 0.3).floor() as i32, (p.pos[0] + 0.3 - 1e-5).floor() as i32);
         let (z0, z1) = ((p.pos[2] - 0.3).floor() as i32, (p.pos[2] + 0.3 - 1e-5).floor() as i32);
-        for x in x0..=x1 {
-            for z in z0..=z1 {
-                // only big dripleaf heads matter: no work for players on slabs and the like
-                if super::beh(g.world.get_block(x, y as i32, z)) == Beh::BigDripleaf {
-                    hits.push((BlockPos::new(x, y as i32, z), feet));
+        if (x0 >> 4) == (x1 >> 4) && (z0 >> 4) == (z1 >> 4) {
+            let Some(slot) = g.world.chunks.get(&rine_world::ChunkPos::new(x0 >> 4, z0 >> 4)) else { continue };
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    if super::beh(slot.chunk.get(x & 15, y_i, z & 15)) == Beh::BigDripleaf {
+                        hits.push((BlockPos::new(x, y_i, z), feet));
+                    }
+                }
+            }
+        } else {
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    // only big dripleaf heads matter: no work for players on slabs and the like
+                    if super::beh(g.world.get_block(x, y_i, z)) == Beh::BigDripleaf {
+                        hits.push((BlockPos::new(x, y_i, z), feet));
+                    }
                 }
             }
         }
@@ -833,5 +916,26 @@ mod tests {
         assert_eq!(legacy_fluid(s("water")), s("water"));
         assert_eq!(legacy_fluid(s("small_dripleaf")), 0);
         assert_eq!(legacy_fluid(stem_state(true, 2)), s("water"));
+    }
+
+    #[test]
+    fn dripleaf_flags_state_matches_rules() {
+        rine_data::init();
+        let t = t();
+        let blocks = &rine_data::get().blocks;
+        for st_idx in 0..blocks.states.len() {
+            let st = st_idx as u16;
+            let blk = block_of(st);
+            let f = t.flags_state[st_idx];
+            let exp_ws = if blk == t.water { geti(st, Pr::Level) == 0 } else { getb(st, Pr::Waterlogged) };
+            let exp_wa = blk == t.water || getb(st, Pr::Waterlogged);
+            assert_eq!((f & DF_WATER_SOURCE) != 0, exp_ws, "water_source {st}");
+            assert_eq!((f & DF_WATER_ANY) != 0, exp_wa, "water_any {st}");
+            assert_eq!((f & DF_SUPPORTS_BIG) != 0, t.supports_big[blk as usize], "supports_big {st}");
+            assert_eq!((f & DF_SUPPORTS_SMALL) != 0, t.supports_small[blk as usize], "supports_small {st}");
+            assert_eq!((f & DF_SUPPORTS_VEG) != 0, t.supports_veg[blk as usize], "supports_veg {st}");
+            assert_eq!((f & DF_FREE_ABOVE) != 0, is_air(st) || blocks.has(st, flag::REPLACEABLE), "free_above {st}");
+            assert_eq!((f & DF_CAN_GROW_INTO) != 0, is_air(st) || blk == t.water || blk == t.small, "can_grow_into {st}");
+        }
     }
 }

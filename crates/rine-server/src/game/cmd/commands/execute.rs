@@ -385,12 +385,11 @@ fn count_test(x: &mut Ctx) -> CmdResult<i32> {
         "data" => {
             let kind = sub(x, 2);
             let target = data::target(x, kind, "source")?;
-            let tag = data::get_data(x.g, &target)?;
             let path = match x.c.arg("path").map(|a| &a.value) {
                 Some(Arg::NbtPath(p)) => &**p,
                 _ => return Ok(0),
             };
-            Ok(data::path_count(path, &tag))
+            Ok(data::with_data(x.g, &target, |tag| data::path_count(path, tag)))
         }
         // item containers on entities and blocks are not modelled yet
         _ => {
@@ -498,7 +497,7 @@ fn store_data(x: &mut Ctx) -> CmdResult<Vec<Source>> {
     let scale = x.double("scale");
     let target = data::target(x, kind, "target")?;
     let path = match x.arg("path") {
-        Arg::NbtPath(p) => (**p).clone(),
+        Arg::NbtPath(p) => Arc::clone(p),
         _ => unreachable!(),
     };
     let cb: Callback = Some(Arc::new(move |g, ok, v| {
@@ -511,10 +510,7 @@ fn store_data(x: &mut Ctx) -> CmdResult<Vec<Source>> {
             "double" => Tag::Double(v),
             _ => Tag::Byte(v as i32 as i8),
         };
-        let Ok(mut root) = data::get_data(g, &target) else { return };
-        if data::path_set(&path, &mut root, &tag) {
-            let _ = data::set_data(g, &target, root);
-        }
+        let _ = data::path_set_target(g, &target, &path, &tag);
     }));
     Ok(vec![chain_store(x.src, cb)])
 }

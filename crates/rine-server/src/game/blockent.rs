@@ -72,14 +72,22 @@ pub fn type_of_block(block_id: u32) -> Option<u32> {
     t.get(block_id as usize).copied().flatten()
 }
 
+/// Cached registry name of a block entity type id ("minecraft:chest").
+pub fn type_name_str(type_id: u32) -> &'static str {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        rine_data::get()
+            .registries
+            .find("minecraft:block_entity_type")
+            .map(|r| r.entries.iter().map(|s| s.as_str()).collect())
+            .unwrap_or_default()
+    });
+    names.get(type_id as usize).copied().unwrap_or("")
+}
+
 /// Registry name of a block entity type id ("minecraft:chest").
 pub fn type_name(type_id: u32) -> String {
-    rine_data::get()
-        .registries
-        .find("minecraft:block_entity_type")
-        .and_then(|r| r.entries.get(type_id as usize))
-        .map(|e| e.to_string())
-        .unwrap_or_default()
+    type_name_str(type_id).to_string()
 }
 
 pub fn find(c: &Chunk, pos: BlockPos) -> Option<&BlockEntity> {
@@ -105,15 +113,17 @@ pub fn items_tag(items: &[Stack]) -> Tag {
         if st.count <= 0 || st.item == 0 {
             continue;
         }
-        let mut c = Tag::compound();
+        let mut c = Vec::with_capacity(if st.damage > 0 { 4 } else { 3 });
         if st.damage > 0 {
-            c = c.with("components", Tag::compound().with("minecraft:damage", Tag::Int(i32::from(st.damage))));
+            c.push((
+                "components".to_string(),
+                Tag::Compound(vec![("minecraft:damage".to_string(), Tag::Int(i32::from(st.damage)))]),
+            ));
         }
-        c = c
-            .with("count", Tag::Int(st.count))
-            .with("Slot", Tag::Byte(i as i8))
-            .with("id", Tag::String(reg.name(st.item).unwrap_or("minecraft:air").to_string()));
-        v.push(c);
+        c.push(("count".to_string(), Tag::Int(st.count)));
+        c.push(("Slot".to_string(), Tag::Byte(i as i8)));
+        c.push(("id".to_string(), Tag::String(reg.name(st.item).unwrap_or("minecraft:air").to_string())));
+        v.push(Tag::Compound(c));
     }
     Tag::List(v)
 }
@@ -124,21 +134,38 @@ pub fn items_from_tag(t: &Tag, size: usize) -> Vec<Stack> {
     let mut out = vec![Stack::EMPTY; size];
     let Tag::List(l) = t else { return out };
     for e in l {
-        let slot = match e.get("Slot") {
-            Some(Tag::Byte(b)) => (*b as u8) as usize,
-            _ => continue,
-        };
-        let Some(Tag::String(id)) = e.get("id") else { continue };
+        let Tag::Compound(fields) = e else { continue };
+        let mut slot: Option<usize> = None;
+        let mut id: Option<&str> = None;
+        let mut count = 1i32;
+        let mut damage = 0u16;
+        for (k, val) in fields {
+            match k.as_str() {
+                "Slot" => {
+                    if let Tag::Byte(b) = val {
+                        slot = Some((*b as u8) as usize);
+                    }
+                }
+                "id" => {
+                    if let Tag::String(s) = val {
+                        id = Some(s.as_str());
+                    }
+                }
+                "count" => match val {
+                    Tag::Int(c) => count = *c,
+                    Tag::Byte(c) => count = i32::from(*c),
+                    _ => {}
+                },
+                "components" => {
+                    if let Some(Tag::Int(d)) = val.get("minecraft:damage") {
+                        damage = (*d).clamp(0, u16::MAX as i32) as u16;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (Some(slot), Some(id)) = (slot, id) else { continue };
         let Some(item) = reg.id(id) else { continue };
-        let count = match e.get("count") {
-            Some(Tag::Int(c)) => *c,
-            Some(Tag::Byte(c)) => i32::from(*c),
-            _ => 1,
-        };
-        let damage = match e.get("components").and_then(|c| c.get("minecraft:damage")) {
-            Some(Tag::Int(d)) => (*d).clamp(0, u16::MAX as i32) as u16,
-            _ => 0,
-        };
         if slot < size && count > 0 {
             out[slot] = Stack { item, count, damage };
         }

@@ -50,6 +50,19 @@ struct Plant {
     kind: Kind,
 }
 
+const PF_FULL_WATER: u16 = 1 << 0;
+const PF_LIQUID_BLOCK: u16 = 1 << 1;
+const PF_WATER: u16 = 1 << 2;
+const PF_LAVA: u16 = 1 << 3;
+const PF_SOLID: u16 = 1 << 4;
+const PF_OPAQUE: u16 = 1 << 5;
+const PF_SUPPORTS_CACTUS: u16 = 1 << 6;
+const PF_SUPPORTS_SUGAR: u16 = 1 << 7;
+const PF_SUGAR_ADJ: u16 = 1 << 8;
+const PF_SUPPORTS_BAMBOO: u16 = 1 << 9;
+const PF_NOT_KELP: u16 = 1 << 10;
+const PF_MUSH_OVERRIDE: u16 = 1 << 11;
+
 struct T {
     water: u16,
     lava: u16,
@@ -68,7 +81,6 @@ struct T {
     buds: [(u16, u16); 4],
     open_eye: u16,
     open_eye_def: u16,
-    closed_eye: u16,
     closed_eye_def: u16,
     vine: u16,
     vine_def: u16,
@@ -78,6 +90,14 @@ struct T {
     supports_bamboo: Vec<bool>,
     cannot_kelp: Vec<bool>,
     mush_override: Vec<bool>,
+    /// Per-block index into `plants`: `(idx << 1) | u8::from(is_head)`, or `u8::MAX`.
+    plant_by_block: Vec<u8>,
+    /// Per-block index into `buds`, or `u8::MAX`.
+    bud_by_block: Vec<u8>,
+    /// Per-state property/tag bitflags (`PF_*`).
+    flags_state: Vec<u16>,
+    /// Per-state face bitmask for `vine` (`Up=1, North=2, East=4, South=8, West=16`).
+    vine_faces_state: Vec<u8>,
     leaves_none: u8,
     leaves_small: u8,
     leaves_large: u8,
@@ -96,9 +116,93 @@ fn t() -> &'static T {
             kind,
         };
         let bud = |n: &str| (block_id(n), default_state(n));
+        let blocks = &rine_data::get().blocks;
+        let water = block_id("water");
+        let lava = block_id("lava");
+        let plants = [
+            plant("kelp", "kelp_plant", UP, 0.14, Kind::Kelp),
+            plant("weeping_vines", "weeping_vines_plant", DOWN, 0.1, Kind::Nether),
+            plant("twisting_vines", "twisting_vines_plant", UP, 0.1, Kind::Nether),
+            plant("cave_vines", "cave_vines_plant", DOWN, 0.1, Kind::Cave),
+        ];
+        let buds = [bud("small_amethyst_bud"), bud("medium_amethyst_bud"), bud("large_amethyst_bud"), bud("amethyst_cluster")];
+        let vine = block_id("vine");
+        let supports_cactus = block_tag("supports_cactus");
+        let supports_sugar = block_tag("supports_sugar_cane");
+        let sugar_adj = block_tag("supports_sugar_cane_adjacently");
+        let supports_bamboo = block_tag("supports_bamboo");
+        let cannot_kelp = block_tag("cannot_support_kelp");
+        let mush_override = block_tag("overrides_mushroom_light_requirement");
+
+        let mut plant_by_block = vec![u8::MAX; blocks.blocks.len()];
+        for (i, p) in plants.iter().enumerate() {
+            plant_by_block[p.head as usize] = ((i as u8) << 1) | 1;
+            plant_by_block[p.body as usize] = (i as u8) << 1;
+        }
+        let mut bud_by_block = vec![u8::MAX; blocks.blocks.len()];
+        for (i, &(b, _)) in buds.iter().enumerate() {
+            bud_by_block[b as usize] = i as u8;
+        }
+        let mut flags_state = vec![0u16; blocks.states.len()];
+        let mut vine_faces_state = vec![0u8; blocks.states.len()];
+        for st_idx in 0..blocks.states.len() {
+            let st = st_idx as u16;
+            let blk = block_of(st);
+            let blki = blk as usize;
+            let mut m = 0u16;
+            if blk == water {
+                m |= PF_LIQUID_BLOCK;
+                if blocks.state(st).fluid_level == 8 {
+                    m |= PF_FULL_WATER;
+                }
+            } else if blk == lava {
+                m |= PF_LIQUID_BLOCK;
+            }
+            if blocks.has(st, flag::WATER) {
+                m |= PF_WATER;
+            }
+            if blocks.has(st, flag::LAVA) {
+                m |= PF_LAVA;
+            }
+            if blocks.has(st, flag::SOLID) {
+                m |= PF_SOLID;
+            }
+            if blocks.has(st, flag::OPAQUE) {
+                m |= PF_OPAQUE;
+            }
+            if supports_cactus[blki] {
+                m |= PF_SUPPORTS_CACTUS;
+            }
+            if supports_sugar[blki] {
+                m |= PF_SUPPORTS_SUGAR;
+            }
+            if sugar_adj[blki] {
+                m |= PF_SUGAR_ADJ;
+            }
+            if supports_bamboo[blki] {
+                m |= PF_SUPPORTS_BAMBOO;
+            }
+            if cannot_kelp[blki] {
+                m |= PF_NOT_KELP;
+            }
+            if mush_override[blki] {
+                m |= PF_MUSH_OVERRIDE;
+            }
+            flags_state[st_idx] = m;
+            if blk == vine {
+                let mut f = 0u8;
+                if getb(st, Pr::Up) { f |= 1; }
+                if getb(st, Pr::North) { f |= 2; }
+                if getb(st, Pr::East) { f |= 4; }
+                if getb(st, Pr::South) { f |= 8; }
+                if getb(st, Pr::West) { f |= 16; }
+                vine_faces_state[st_idx] = f;
+            }
+        }
+
         T {
-            water: block_id("water"),
-            lava: block_id("lava"),
+            water,
+            lava,
             cactus: block_id("cactus"),
             cactus_def: default_state("cactus"),
             cactus_flower_def: default_state("cactus_flower"),
@@ -108,25 +212,23 @@ fn t() -> &'static T {
             bamboo_def: default_state("bamboo"),
             sapling: block_id("bamboo_sapling"),
             sapling_def: default_state("bamboo_sapling"),
-            plants: [
-                plant("kelp", "kelp_plant", UP, 0.14, Kind::Kelp),
-                plant("weeping_vines", "weeping_vines_plant", DOWN, 0.1, Kind::Nether),
-                plant("twisting_vines", "twisting_vines_plant", UP, 0.1, Kind::Nether),
-                plant("cave_vines", "cave_vines_plant", DOWN, 0.1, Kind::Cave),
-            ],
-            buds: [bud("small_amethyst_bud"), bud("medium_amethyst_bud"), bud("large_amethyst_bud"), bud("amethyst_cluster")],
+            plants,
+            buds,
             open_eye: block_id("open_eyeblossom"),
             open_eye_def: default_state("open_eyeblossom"),
-            closed_eye: block_id("closed_eyeblossom"),
             closed_eye_def: default_state("closed_eyeblossom"),
-            vine: block_id("vine"),
+            vine,
             vine_def: default_state("vine"),
-            supports_cactus: block_tag("supports_cactus"),
-            supports_sugar: block_tag("supports_sugar_cane"),
-            sugar_adj: block_tag("supports_sugar_cane_adjacently"),
-            supports_bamboo: block_tag("supports_bamboo"),
-            cannot_kelp: block_tag("cannot_support_kelp"),
-            mush_override: block_tag("overrides_mushroom_light_requirement"),
+            supports_cactus,
+            supports_sugar,
+            sugar_adj,
+            supports_bamboo,
+            cannot_kelp,
+            mush_override,
+            plant_by_block,
+            bud_by_block,
+            flags_state,
+            vine_faces_state,
             leaves_none: vid("none"),
             leaves_small: vid("small"),
             leaves_large: vid("large"),
@@ -182,6 +284,11 @@ fn inside(p: BlockPos) -> bool {
     (MIN_Y..=MAX_Y).contains(&p.y)
 }
 
+#[inline]
+fn phas(st: u16, mask: u16) -> bool {
+    (t().flags_state[st as usize] & mask) != 0
+}
+
 /// `FluidState.isFull()`: amount 8.
 #[inline]
 fn fluid_full(st: u16) -> bool {
@@ -191,33 +298,31 @@ fn fluid_full(st: u16) -> bool {
 /// `state.is(Blocks.WATER) && isFull`, the test of `canClusterGrowAtState`.
 #[inline]
 fn full_water_block(st: u16) -> bool {
-    block_of(st) == t().water && fluid_full(st)
+    phas(st, PF_FULL_WATER)
 }
 
 /// `BlockState.liquid()` for the water and lava blocks (not waterlogged).
 #[inline]
 fn liquid_block(st: u16) -> bool {
-    let b = block_of(st);
-    b == t().water || b == t().lava
+    phas(st, PF_LIQUID_BLOCK)
 }
 
 /// `Level.getRawBrightness(pos, 0) >= 9` style checks use `raw_brightness`.
 #[inline]
 fn fluid_water(st: u16) -> bool {
-    has(st, flag::WATER)
+    phas(st, PF_WATER)
 }
 
 /// Growing plant lookup: (plant, is_head). None for other blocks.
+#[inline]
 fn plant_of(blk: u16) -> Option<(&'static Plant, bool)> {
-    for p in t().plants.iter() {
-        if p.head == blk {
-            return Some((p, true));
-        }
-        if p.body == blk {
-            return Some((p, false));
-        }
+    let t = t();
+    let code = *t.plant_by_block.get(blk as usize)?;
+    if code == u8::MAX {
+        None
+    } else {
+        Some((&t.plants[(code >> 1) as usize], (code & 1) != 0))
     }
-    None
 }
 
 fn set_clients<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
@@ -250,12 +355,12 @@ fn break_if_dead<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, alive: bool) {
 }
 
 /// Count of `blk` in the 9x3x9 box around `pos` is at most 4
-/// (`findBlocksIn(...).atMostMatched(4)`).
+/// (`findBlocksIn(...).atMostMatched(4)`). Ordered by `(dz, dx, dy)` for chunk locality.
 fn spread_room<L: Lvl>(l: &L, pos: BlockPos, blk: u16) -> bool {
     let mut n = 0;
-    for dx in -4..=4 {
-        for dy in -1..=1 {
-            for dz in -4..=4 {
+    for dz in -4..=4 {
+        for dx in -4..=4 {
+            for dy in -1..=1 {
                 if block_of(l.get(pos.offset(dx, dy, dz))) == blk {
                     n += 1;
                     if n > 4 {
@@ -274,13 +379,12 @@ fn spread_room<L: Lvl>(l: &L, pos: BlockPos, blk: u16) -> bool {
 fn cactus_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     let t = t();
     for d in HORIZONTAL {
-        let n = l.get(at(pos, d));
-        if has(n, flag::SOLID) || has(n, flag::LAVA) {
+        if phas(l.get(at(pos, d)), PF_SOLID | PF_LAVA) {
             return false;
         }
     }
-    let below = block_of(l.get(down(pos, 1)));
-    (below == t.cactus || t.supports_cactus[below as usize]) && !liquid_block(l.get(up(pos, 1)))
+    let below = l.get(down(pos, 1));
+    (block_of(below) == t.cactus || phas(below, PF_SUPPORTS_CACTUS)) && !liquid_block(l.get(up(pos, 1)))
 }
 
 /// `CactusBlock.randomTick`.
@@ -323,14 +427,14 @@ fn cactus_update<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) -> u16 
 fn sugar_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     let t = t();
     let below = down(pos, 1);
-    let bb = block_of(l.get(below));
+    let bst = l.get(below);
+    let bb = block_of(bst);
     if bb == t.sugar {
         return true;
     }
-    if t.supports_sugar[bb as usize] {
+    if phas(bst, PF_SUPPORTS_SUGAR) {
         for d in HORIZONTAL {
-            let n = l.get(at(below, d));
-            if fluid_water(n) || t.sugar_adj[block_of(n) as usize] {
+            if phas(l.get(at(below, d)), PF_WATER | PF_SUGAR_ADJ) {
                 return true;
             }
         }
@@ -494,10 +598,10 @@ fn sapling_update<L: Lvl>(l: &L, st: u16, pos: BlockPos, dir: u8, nst: u16) -> u
 /// by an opaque block with a sturdy top face.
 fn mush_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     let below = l.get(down(pos, 1));
-    if t().mush_override[block_of(below) as usize] {
+    if phas(below, PF_MUSH_OVERRIDE) {
         return true;
     }
-    raw_brightness(l, pos) < 13 && has(below, flag::OPAQUE) && data::sturdy(below, UP)
+    raw_brightness(l, pos) < 13 && phas(below, PF_OPAQUE) && data::sturdy(below, UP)
 }
 
 /// Offset of `MushroomBlock.randomTick`: x, then the two y draws, then z.
@@ -532,11 +636,14 @@ fn mush_random<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut
 // ------------------------------------------------------------------ amethyst
 
 /// Index of a bud or cluster block in `T::buds`.
+#[inline]
 fn bud_index(blk: u16) -> Option<usize> {
-    t().buds.iter().position(|b| b.0 == blk)
+    let code = *t().bud_by_block.get(blk as usize)?;
+    (code != u8::MAX).then_some(code as usize)
 }
 
 /// `BuddingAmethystBlock.canClusterGrowAtState`.
+#[inline]
 fn can_cluster_grow(st: u16) -> bool {
     is_air(st) || full_water_block(st)
 }
@@ -618,7 +725,7 @@ fn eye_try<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut Rng
 /// same `eyeblossom_open` attribute, long switch sound (transform particles
 /// are not sent, as for the planted blossom).
 pub fn potted_eye_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
-    let (open, closed) = potted_eyes();
+    let (open, closed, open_def, closed_def) = potted_eyes();
     let blk = block_of(st);
     if blk != open && blk != closed {
         return;
@@ -629,14 +736,19 @@ pub fn potted_eye_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: Bloc
     if is_open == should_open {
         return;
     }
-    let to = if is_open { super::default_state("potted_closed_eyeblossom") } else { super::default_state("potted_open_eyeblossom") };
+    let to = if is_open { closed_def } else { open_def };
     set_all(rs, l, pos, to);
     eye_sound(l, pos, !is_open, true);
 }
 
-fn potted_eyes() -> (u16, u16) {
-    static P: OnceLock<(u16, u16)> = OnceLock::new();
-    *P.get_or_init(|| (super::block_id("potted_open_eyeblossom"), super::block_id("potted_closed_eyeblossom")))
+fn potted_eyes() -> (u16, u16, u16, u16) {
+    static P: OnceLock<(u16, u16, u16, u16)> = OnceLock::new();
+    *P.get_or_init(|| (
+        super::block_id("potted_open_eyeblossom"),
+        super::block_id("potted_closed_eyeblossom"),
+        super::default_state("potted_open_eyeblossom"),
+        super::default_state("potted_closed_eyeblossom"),
+    ))
 }
 
 fn eye_sound<L: Lvl>(l: &mut L, pos: BlockPos, open: bool, long: bool) {
@@ -661,12 +773,14 @@ fn face_pr(d: u8) -> Pr {
     }
 }
 
+#[inline]
 fn faces_count(st: u16) -> u32 {
-    [Pr::Up, Pr::North, Pr::East, Pr::South, Pr::West].iter().filter(|&&p| getb(st, p)).count() as u32
+    t().vine_faces_state[st as usize].count_ones()
 }
 
+#[inline]
 fn horiz_any(st: u16) -> bool {
-    getb(st, Pr::North) || getb(st, Pr::East) || getb(st, Pr::South) || getb(st, Pr::West)
+    (t().vine_faces_state[st as usize] & 0b11110) != 0
 }
 
 /// `MultifaceBlock.canAttachTo`: the neighbour's face toward us is sturdy.
@@ -868,10 +982,10 @@ fn vine_placement<L: Lvl>(l: &L, pos: BlockPos, ctx: &PlaceCtx) -> Option<u16> {
 
 // ------------------------------------------------------------------ growing plants
 
-/// `GrowingPlantBlock.canAttachTo`.
+#[inline]
 fn gp_can_attach(p: &Plant, att: u16) -> bool {
     match p.kind {
-        Kind::Kelp => !t().cannot_kelp[block_of(att) as usize],
+        Kind::Kelp => !phas(att, PF_NOT_KELP),
         _ => true,
     }
 }
@@ -1483,5 +1597,45 @@ mod tests {
         w.day_time = 13000;
         potted_eye_random_tick(&mut rs, &mut w, closed, p);
         assert_eq!(w.get(p), super::super::default_state("potted_open_eyeblossom"));
+    }
+
+    #[test]
+    fn plants_state_luts_match_rules() {
+        rine_data::init();
+        let t = t();
+        let blocks = &rine_data::get().blocks;
+        for blk_idx in 0..blocks.blocks.len() {
+            let blk = blk_idx as u16;
+            let expected_plant = t.plants.iter().find_map(|p| {
+                if p.head == blk { Some((p.head, true)) } else if p.body == blk { Some((p.head, false)) } else { None }
+            });
+            let actual_plant = plant_of(blk).map(|(p, h)| (p.head, h));
+            assert_eq!(actual_plant, expected_plant, "plant_of blk {blk}");
+            assert_eq!(bud_index(blk), t.buds.iter().position(|b| b.0 == blk), "bud_index blk {blk}");
+        }
+        for st_idx in 0..blocks.states.len() {
+            let st = st_idx as u16;
+            let blk = block_of(st);
+            let blki = blk as usize;
+            let f = t.flags_state[st_idx];
+            assert_eq!((f & PF_FULL_WATER) != 0, blk == t.water && fluid_full(st), "full_water {st}");
+            assert_eq!((f & PF_LIQUID_BLOCK) != 0, blk == t.water || blk == t.lava, "liquid {st}");
+            assert_eq!((f & PF_WATER) != 0, has(st, flag::WATER), "water {st}");
+            assert_eq!((f & PF_LAVA) != 0, has(st, flag::LAVA), "lava {st}");
+            assert_eq!((f & PF_SOLID) != 0, has(st, flag::SOLID), "solid {st}");
+            assert_eq!((f & PF_OPAQUE) != 0, has(st, flag::OPAQUE), "opaque {st}");
+            assert_eq!((f & PF_SUPPORTS_CACTUS) != 0, t.supports_cactus[blki], "supports_cactus {st}");
+            assert_eq!((f & PF_SUPPORTS_SUGAR) != 0, t.supports_sugar[blki], "supports_sugar {st}");
+            assert_eq!((f & PF_SUGAR_ADJ) != 0, t.sugar_adj[blki], "sugar_adj {st}");
+            assert_eq!((f & PF_SUPPORTS_BAMBOO) != 0, t.supports_bamboo[blki], "supports_bamboo {st}");
+            assert_eq!((f & PF_NOT_KELP) != 0, t.cannot_kelp[blki], "cannot_kelp {st}");
+            assert_eq!((f & PF_MUSH_OVERRIDE) != 0, t.mush_override[blki], "mush_override {st}");
+            if blk == t.vine {
+                let cnt = [Pr::Up, Pr::North, Pr::East, Pr::South, Pr::West].iter().filter(|&&p| getb(st, p)).count() as u32;
+                let ha = getb(st, Pr::North) || getb(st, Pr::East) || getb(st, Pr::South) || getb(st, Pr::West);
+                assert_eq!(faces_count(st), cnt, "vine faces_count {st}");
+                assert_eq!(horiz_any(st), ha, "vine horiz_any {st}");
+            }
+        }
     }
 }

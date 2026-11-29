@@ -16,15 +16,20 @@ use super::{block_id, block_of, default_state, is_air, Beh};
 use crate::game::redstone::data::{step, ALL};
 use crate::game::redstone::engine::{self, fl, Lvl, CAT_BLOCKS, UPDATE_LIMIT};
 use crate::game::redstone::Rs;
-use ahash::AHashSet;
 use rine_data::blocks::flag;
 use rine_protocol::BlockPos;
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 /// `SpongeBlock.MAX_DEPTH` and `MAX_COUNT`.
 const MAX_DEPTH: u32 = 6;
 const MAX_COUNT: usize = 65;
+
+const ACT_NONE: u8 = 0;
+const ACT_BUBBLE: u8 = 1;
+const ACT_WATER_SRC: u8 = 2;
+const ACT_WATER_FLOW: u8 = 3;
+const ACT_WATERLOGGED: u8 = 4;
+const ACT_KELP: u8 = 5;
 
 struct T {
     wet: u16,
@@ -33,16 +38,41 @@ struct T {
     air: u16,
     /// Kelp and seagrass: dropped and removed (not `BucketPickup`).
     kelp: [u16; 4],
+    /// Per-state sponge absorption action (`ACT_*`).
+    action_state: Vec<u8>,
+    /// Per-state un-waterlogged target state for `ACT_WATERLOGGED`.
+    unwaterlogged_state: Vec<u16>,
 }
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T {
-        wet: default_state("wet_sponge"),
-        water: block_id("water"),
-        bubble: block_id("bubble_column"),
-        air: default_state("air"),
-        kelp: [block_id("kelp"), block_id("kelp_plant"), block_id("seagrass"), block_id("tall_seagrass")],
+    T_.get_or_init(|| {
+        let blocks = &rine_data::get().blocks;
+        let wet = default_state("wet_sponge");
+        let water = block_id("water");
+        let bubble = block_id("bubble_column");
+        let air = default_state("air");
+        let kelp = [block_id("kelp"), block_id("kelp_plant"), block_id("seagrass"), block_id("tall_seagrass")];
+        let mut action_state = vec![ACT_NONE; blocks.states.len()];
+        let mut unwaterlogged_state = vec![0u16; blocks.states.len()];
+        for st_idx in 0..blocks.states.len() {
+            let st = st_idx as u16;
+            if !blocks.has(st, flag::WATER) {
+                continue;
+            }
+            let blk = block_of(st);
+            if blk == bubble {
+                action_state[st_idx] = ACT_BUBBLE;
+            } else if blk == water {
+                action_state[st_idx] = if blocks.has(st, flag::FLUID_SOURCE) { ACT_WATER_SRC } else { ACT_WATER_FLOW };
+            } else if has_prop(st, Pr::Waterlogged) && getb(st, Pr::Waterlogged) {
+                action_state[st_idx] = ACT_WATERLOGGED;
+                unwaterlogged_state[st_idx] = setb(st, Pr::Waterlogged, false);
+            } else if kelp.contains(&blk) {
+                action_state[st_idx] = ACT_KELP;
+            }
+        }
+        T { wet, water, bubble, air, kelp, action_state, unwaterlogged_state }
     })
 }
 
@@ -63,34 +93,31 @@ fn has(st: u16, f: u16) -> bool {
 /// whether the node is accepted, i.e. its water was taken.
 fn take_water<L: Lvl>(rs: &mut Rs, l: &mut L, p: BlockPos) -> bool {
     let st = l.get(p);
-    if !has(st, flag::WATER) {
-        return false; // not water: skipped, its neighbours are not visited
-    }
     let t = t();
-    let blk = block_of(st);
-    if blk == t.bubble {
-        // BubbleColumnBlock.pickupBlock: air, UPDATE_ALL_IMMEDIATE
-        engine::set_block(rs, l, p, t.air, fl::ALL | fl::IMMEDIATE, UPDATE_LIMIT);
-        return true;
+    match t.action_state[st as usize] {
+        ACT_BUBBLE => {
+            engine::set_block(rs, l, p, t.air, fl::ALL | fl::IMMEDIATE, UPDATE_LIMIT);
+            true
+        }
+        ACT_WATER_SRC => {
+            engine::set_block(rs, l, p, t.air, fl::ALL | fl::IMMEDIATE, UPDATE_LIMIT);
+            true
+        }
+        ACT_WATER_FLOW => {
+            engine::set_block(rs, l, p, t.air, fl::ALL, UPDATE_LIMIT);
+            true
+        }
+        ACT_WATERLOGGED => {
+            engine::set_block(rs, l, p, t.unwaterlogged_state[st as usize], fl::ALL, UPDATE_LIMIT);
+            true
+        }
+        ACT_KELP => {
+            engine::drop_resources(l, st, p);
+            engine::set_block(rs, l, p, t.air, fl::ALL, UPDATE_LIMIT);
+            true
+        }
+        _ => false,
     }
-    if blk == t.water {
-        // LiquidBlock.pickupBlock takes a source with UPDATE_ALL_IMMEDIATE;
-        // flowing water falls through to the LiquidBlock branch (UPDATE_ALL)
-        let flags = if has(st, flag::FLUID_SOURCE) { fl::ALL | fl::IMMEDIATE } else { fl::ALL };
-        engine::set_block(rs, l, p, t.air, flags, UPDATE_LIMIT);
-        return true;
-    }
-    if has_prop(st, Pr::Waterlogged) && getb(st, Pr::Waterlogged) {
-        // SimpleWaterloggedBlock.pickupBlock (the can't-survive destroy is not modelled)
-        engine::set_block(rs, l, p, setb(st, Pr::Waterlogged, false), fl::ALL, UPDATE_LIMIT);
-        return true;
-    }
-    if t.kelp.contains(&blk) {
-        engine::drop_resources(l, st, p);
-        engine::set_block(rs, l, p, t.air, fl::ALL, UPDATE_LIMIT);
-        return true;
-    }
-    false
 }
 
 /// `removeWaterBreadthFirstSearch`: true when more than the sponge was visited.
@@ -103,17 +130,28 @@ fn remove_water<L: Lvl>(rs: &mut Rs, l: &mut L, start: BlockPos) -> bool {
     if !wet_next {
         return false;
     }
-    // Local buffers: the changes below run neighbour updates, which can reach
-    // this sponge again (a nested search), so nothing is shared.
-    let mut queue: VecDeque<(BlockPos, u32)> = VecDeque::new();
-    let mut seen: AHashSet<BlockPos> = AHashSet::new();
-    queue.push_back((start, 0));
+    // Local stack buffers: the changes below run neighbour updates, which can reach
+    // this sponge again (a nested search), so nothing is shared across calls.
+    // All nodes stay within Manhattan distance <= 6, i.e. [-6..=6]^3 (2197 cells).
+    let mut seen = [0u64; 35];
+    let mark = |seen: &mut [u64; 35], dx: i8, dy: i8, dz: i8| -> bool {
+        let idx = (dx as i32 + 6) as usize * 169 + (dy as i32 + 6) as usize * 13 + (dz as i32 + 6) as usize;
+        let word = &mut seen[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        let was = (*word & bit) != 0;
+        *word |= bit;
+        !was
+    };
+    let mut queue = [(0i8, 0i8, 0i8, 0u8); 386];
+    let mut head = 0usize;
+    let mut tail = 1usize;
+    mark(&mut seen, 0, 0, 0);
     let mut count = 0usize;
-    while let Some((p, depth)) = queue.pop_front() {
-        if !seen.insert(p) {
-            continue;
-        }
-        let accepted = p == start || take_water(rs, l, p);
+    while head < tail {
+        let (dx, dy, dz, depth) = queue[head];
+        head += 1;
+        let p = start.offset(dx as i32, dy as i32, dz as i32);
+        let accepted = (dx == 0 && dy == 0 && dz == 0) || take_water(rs, l, p);
         if !accepted {
             continue;
         }
@@ -121,10 +159,15 @@ fn remove_water<L: Lvl>(rs: &mut Rs, l: &mut L, start: BlockPos) -> bool {
         if count >= MAX_COUNT {
             break;
         }
-        if depth < MAX_DEPTH {
+        if (depth as u32) < MAX_DEPTH {
+            let nd = depth + 1;
             for &d in &ALL {
-                let (dx, dy, dz) = step(d);
-                queue.push_back((p.offset(dx, dy, dz), depth + 1));
+                let (sx, sy, sz) = step(d);
+                let (nx, ny, nz) = (dx + sx as i8, dy + sy as i8, dz + sz as i8);
+                if mark(&mut seen, nx, ny, nz) {
+                    queue[tail] = (nx, ny, nz, nd);
+                    tail += 1;
+                }
             }
         }
     }
@@ -250,5 +293,33 @@ mod tests {
         engine::set_block(&mut rs, &mut w, p(0, 1, 0), s("wet_sponge"), fl::ALL, UPDATE_LIMIT);
         assert!(wet(&w, p(0, 1, 0)));
         assert!(w.sounds.is_empty());
+    }
+
+    #[test]
+    fn sponge_action_lut_matches_rules() {
+        rine_data::init();
+        let t = t();
+        let blocks = &rine_data::get().blocks;
+        for st_idx in 0..blocks.states.len() {
+            let st = st_idx as u16;
+            let expected = if !has(st, flag::WATER) {
+                ACT_NONE
+            } else {
+                let blk = block_of(st);
+                if blk == t.bubble {
+                    ACT_BUBBLE
+                } else if blk == t.water {
+                    if has(st, flag::FLUID_SOURCE) { ACT_WATER_SRC } else { ACT_WATER_FLOW }
+                } else if has_prop(st, Pr::Waterlogged) && getb(st, Pr::Waterlogged) {
+                    assert_eq!(t.unwaterlogged_state[st_idx], setb(st, Pr::Waterlogged, false), "unwaterlogged state {st}");
+                    ACT_WATERLOGGED
+                } else if t.kelp.contains(&blk) {
+                    ACT_KELP
+                } else {
+                    ACT_NONE
+                }
+            };
+            assert_eq!(t.action_state[st_idx], expected, "sponge action mismatch for state {st}");
+        }
     }
 }

@@ -126,6 +126,15 @@ pub trait Lvl {
     fn height_motion_blocking(&self, _x: i32, _z: i32) -> i32 {
         rine_world::MIN_Y
     }
+    /// Highest Y+1 of a non-air block in the column (`WORLD_SURFACE` heightmap).
+    fn height_world_surface(&self, x: i32, z: i32) -> i32 {
+        for y in (rine_world::MIN_Y..=rine_world::MAX_Y).rev() {
+            if !rine_data::get().blocks.is_air(self.get(BlockPos::new(x, y, z))) {
+                return y + 1;
+            }
+        }
+        rine_world::MIN_Y
+    }
     /// Game rules; None in tests (callers use vanilla defaults).
     fn rules(&self) -> Option<&crate::game::cmd::rules::GameRules> {
         None

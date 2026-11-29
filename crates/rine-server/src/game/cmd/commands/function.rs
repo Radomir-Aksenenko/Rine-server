@@ -704,20 +704,18 @@ fn function_args(g: &mut Game, src: &Source, chain: &Arc<Chain>) -> CmdResult<Op
     let n = chain.modifiers.len();
     let mut x = crate::game::cmd::Ctx { g, src, c: ctx, chain, stage: n };
     let target = data::target(&mut x, kind, "source")?;
-    let root = data::get_data(x.g, &target)?;
     match ctx.arg("path").map(|a| &a.value) {
-        None => Ok(Some(root)),
-        Some(Arg::NbtPath(p)) => {
-            let tags = data::path_get(p, &root)?;
-            if tags.len() > 1 {
-                return Err(CmdError::key("commands.data.get.multiple"));
+        None => Ok(Some(data::get_data(x.g, &target)?)),
+        Some(Arg::NbtPath(p)) => data::with_data(x.g, &target, |root| {
+            use rine_command::args::nbt_path::SingleHit;
+            match p.get_single(root)? {
+                SingleHit::Multiple => Err(CmdError::key("commands.data.get.multiple")),
+                SingleHit::Ref(t @ Tag::Compound(_)) => Ok(Some(t.clone())),
+                SingleHit::Ref(t) => Err(CmdError::tr("commands.function.error.argument_not_compound", vec![lit(tag_type_name(t))])),
+                SingleHit::Owned(t @ Tag::Compound(_)) => Ok(Some(t)),
+                SingleHit::Owned(t) => Err(CmdError::tr("commands.function.error.argument_not_compound", vec![lit(tag_type_name(&t))])),
             }
-            match tags.into_iter().next() {
-                Some(t @ Tag::Compound(_)) => Ok(Some(t)),
-                Some(t) => Err(CmdError::tr("commands.function.error.argument_not_compound", vec![lit(tag_type_name(&t))])),
-                None => Ok(None),
-            }
-        }
+        }),
         _ => Ok(None),
     }
 }

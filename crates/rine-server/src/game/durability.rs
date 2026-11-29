@@ -31,9 +31,14 @@ enum Family {
     Other,
 }
 
-fn family(item: u32) -> Family {
-    let Some(info) = items::info(item) else { return Family::Other };
-    let n = info.name.as_str();
+const FAM_OTHER: u8 = 0;
+const FAM_DIGGER: u8 = 1;
+const FAM_SWORD: u8 = 2;
+const FAM_HEAVY: u8 = 3;
+const FAM_SHEARS: u8 = 4;
+const ARMOR_BIT: u8 = 0x08;
+
+fn family_slow(n: &str) -> Family {
     if n == "minecraft:shears" {
         Family::Shears
     } else if n == "minecraft:mace" || n == "minecraft:trident" {
@@ -47,12 +52,47 @@ fn family(item: u32) -> Family {
     }
 }
 
-/// Armor pieces that wear when hit (`Equippable.damageOnHurt`, elytra excluded).
-fn is_armor(item: u32) -> bool {
-    items::info(item).is_some_and(|i| {
-        let n = i.name.as_str();
-        n.ends_with("_helmet") || n.ends_with("_chestplate") || n.ends_with("_leggings") || n.ends_with("_boots")
+fn is_armor_slow(n: &str) -> bool {
+    n.ends_with("_helmet") || n.ends_with("_chestplate") || n.ends_with("_leggings") || n.ends_with("_boots")
+}
+
+fn item_flags_lut() -> &'static [u8] {
+    static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        rine_data::get()
+            .items
+            .items
+            .iter()
+            .map(|info| {
+                let n = info.name.as_str();
+                let fam = match family_slow(n) {
+                    Family::Other => FAM_OTHER,
+                    Family::Digger => FAM_DIGGER,
+                    Family::Sword => FAM_SWORD,
+                    Family::Heavy => FAM_HEAVY,
+                    Family::Shears => FAM_SHEARS,
+                };
+                fam | if is_armor_slow(n) { ARMOR_BIT } else { 0 }
+            })
+            .collect()
     })
+}
+
+#[inline]
+fn family(item: u32) -> Family {
+    match item_flags_lut().get(item as usize).copied().unwrap_or(FAM_OTHER) & 0x07 {
+        FAM_DIGGER => Family::Digger,
+        FAM_SWORD => Family::Sword,
+        FAM_HEAVY => Family::Heavy,
+        FAM_SHEARS => Family::Shears,
+        _ => Family::Other,
+    }
+}
+
+/// Armor pieces that wear when hit (`Equippable.damageOnHurt`, elytra excluded).
+#[inline]
+fn is_armor(item: u32) -> bool {
+    (item_flags_lut().get(item as usize).copied().unwrap_or(0) & ARMOR_BIT) != 0
 }
 
 /// Wear for one block broken with `item` (`block` is the block name, `hardness`
@@ -151,8 +191,15 @@ pub fn hurt_armor(g: &mut Game, slot: usize, damage: f32) {
     }
     let n = (damage / 4.0).max(1.0) as i32;
     let Some(p) = g.player(slot) else { return };
-    let worn: Vec<usize> = [5usize, 6, 7, 8].into_iter().filter(|&i| is_armor(p.inv.slots[i].item)).collect();
-    for idx in worn {
+    let mut worn = [0usize; 4];
+    let mut wn = 0usize;
+    for i in [5usize, 6, 7, 8] {
+        if is_armor(p.inv.slots[i].item) {
+            worn[wn] = i;
+            wn += 1;
+        }
+    }
+    for &idx in &worn[..wn] {
         wear(g, slot, idx, n);
     }
 }
@@ -240,5 +287,15 @@ mod tests {
         assert_eq!(s.damage, 5);
         assert_eq!(s.count, 1);
         assert_eq!(r.pos, buf.len());
+    }
+
+    #[test]
+    fn durability_lut_matches_item_names() {
+        rine_data::init();
+        for (i, info) in rine_data::get().items.items.iter().enumerate() {
+            let id = i as u32;
+            assert_eq!(family(id), family_slow(info.name.as_str()), "family {}", info.name);
+            assert_eq!(is_armor(id), is_armor_slow(info.name.as_str()), "armor {}", info.name);
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::game::Game;
 use rine_command::args::misc::IdOrInline;
 use rine_command::args::nbt_path::{self, NbtPath};
 use rine_command::args::{coords, selector, snbt, Arg};
-use rine_command::{CmdError, CmdResult, Reader};
+use rine_command::{CmdError, CmdResult, Context, Reader};
 use rine_protocol::buf::{BlockPos, Writer};
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::{hover_text, Text};
@@ -36,6 +36,12 @@ pub fn register(c: &mut Commands) {
     }
 }
 
+fn has_block_entity(g: &Game, pos: [i32; 3]) -> bool {
+    let Some(slot) = g.world.chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4)) else { return false };
+    let (lx, lz) = ((pos[0] & 15) as u8, (pos[2] & 15) as u8);
+    slot.chunk.block_entities.iter().any(|b| b.x == lx && b.z == lz && b.y as i32 == pos[1])
+}
+
 /// `DataProvider.access(context)` for `kind` = "entity" | "block" |
 /// "storage" and the argument `arg` (entity selector, block pos or id).
 pub fn target(x: &mut Ctx, kind: &str, arg: &str) -> CmdResult<DataTarget> {
@@ -43,12 +49,25 @@ pub fn target(x: &mut Ctx, kind: &str, arg: &str) -> CmdResult<DataTarget> {
         "entity" => Ok(DataTarget::Entity(x.entity(arg)?)),
         "block" => {
             let p = x.block_pos(arg)?;
-            if block_entity_nbt(x.g, p).is_none() {
+            if !has_block_entity(x.g, p) {
                 return Err(CmdError::key("commands.data.block.invalid"));
             }
             Ok(DataTarget::Block(p))
         }
         _ => Ok(DataTarget::Storage(x.id(arg).to_string())),
+    }
+}
+
+/// Borrows `DataAccessor.getData()` without cloning storage compounds.
+pub fn with_data<R>(g: &Game, t: &DataTarget, f: impl FnOnce(&Tag) -> R) -> R {
+    static EMPTY: Tag = Tag::Compound(Vec::new());
+    match t {
+        DataTarget::Entity(e) => f(&entity_nbt(g, *e)),
+        DataTarget::Block(p) => {
+            let tag = block_entity_nbt(g, *p).unwrap_or_else(Tag::compound);
+            f(&tag)
+        }
+        DataTarget::Storage(id) => f(g.cs.storage.get(id).unwrap_or(&EMPTY)),
     }
 }
 
@@ -82,7 +101,7 @@ pub fn block_entity_nbt(g: &Game, pos: [i32; 3]) -> Option<Tag> {
     let slot = g.world.chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4))?;
     let be = slot.chunk.block_entities.iter().find(|b| b.x as i32 == pos[0] & 15 && b.z as i32 == pos[2] & 15 && b.y as i32 == pos[1])?;
     let mut t = be.nbt.clone().unwrap_or_else(Tag::compound);
-    let ty = rine_data::get().registries.find("minecraft:block_entity_type").and_then(|r| r.entries.get(be.type_id as usize)).map(|e| e.to_string()).unwrap_or_default();
+    let ty = crate::game::blockent::type_name_str(be.type_id);
     if let Tag::Compound(v) = &mut t {
         // `saveWithFullMetadata`: the block entity's components (empty when none)
         let comps = v.iter().find(|(k, _)| k == "components").map(|(_, c)| c.clone()).unwrap_or_else(Tag::compound);
@@ -127,7 +146,7 @@ pub fn block_entity_nbt(g: &Game, pos: [i32; 3]) -> Option<Tag> {
             }
         }
         // `saveMetadata` puts the id and position after the data
-        v.push(("id".into(), Tag::String(ty)));
+        v.push(("id".into(), Tag::String(ty.to_string())));
         v.push(("x".into(), Tag::Int(pos[0])));
         v.push(("y".into(), Tag::Int(pos[1])));
         v.push(("z".into(), Tag::Int(pos[2])));
@@ -280,14 +299,29 @@ pub fn path_count(path: &NbtPath, root: &Tag) -> i32 {
     path.count_matching(root)
 }
 
-/// `NbtPathArgument.NbtPath.set` succeeded (changed at least one tag).
-pub fn path_set(path: &NbtPath, root: &mut Tag, value: &Tag) -> bool {
-    path.set(root, value).is_ok_and(|n| n > 0)
-}
-
-/// `NbtPathArgument.NbtPath.get` (error `arguments.nbtpath.nothing_found`).
-pub fn path_get(path: &NbtPath, root: &Tag) -> CmdResult<Vec<Tag>> {
-    path.get(root)
+/// `NbtPathArgument.NbtPath.set` directly into `t` without cloning `DataTarget::Storage`.
+pub fn path_set_target(g: &mut Game, t: &DataTarget, path: &NbtPath, value: &Tag) -> bool {
+    if let DataTarget::Storage(id) = t {
+        let all_keys = path.nodes.iter().all(|n| matches!(n, nbt_path::Node::Key(_)));
+        if all_keys {
+            if let Some(root) = g.cs.storage.get_mut(id) {
+                return path.set(root, value).is_ok_and(|n| n > 0);
+            }
+            let mut root = Tag::compound();
+            if path.set(&mut root, value).is_ok_and(|n| n > 0) {
+                g.cs.storage.insert(id.clone(), root);
+                return true;
+            }
+            return false;
+        }
+    }
+    let Ok(mut root) = get_data(g, t) else { return false };
+    if path.set(&mut root, value).is_ok_and(|n| n > 0) {
+        let _ = set_data(g, t, root);
+        true
+    } else {
+        false
+    }
 }
 
 /// `Tag.toString()` (compact SNBT).
@@ -299,90 +333,152 @@ pub fn to_snbt(t: &Tag) -> String {
 // Executors
 // ---------------------------------------------------------------------------
 
-/// Names of the nodes of the current stage (literals and arguments).
-fn names(x: &Ctx) -> Vec<&'static str> {
-    let tree = x.g.cmds.tree.clone();
-    x.c.nodes.iter().map(|(id, _, _)| tree.node(*id).name).collect()
+/// Names of the nodes of the current stage on the stack (literals and arguments).
+fn stage_names(x: &Ctx) -> ([&'static str; 16], usize) {
+    let tree = &x.g.cmds.tree;
+    let mut out = [""; 16];
+    let n = x.c.nodes.len().min(16);
+    for (slot, (id, _, _)) in out[..n].iter_mut().zip(x.c.nodes.iter()) {
+        *slot = tree.node(*id).name;
+    }
+    (out, n)
 }
 
 fn run(x: &mut Ctx) -> CmdResult<i32> {
-    let s = names(x);
+    let (buf, n) = stage_names(x);
+    let s = &buf[..n];
     match s[1] {
-        "get" => get(x, &s),
-        "merge" => merge(x, &s),
-        "remove" => remove(x, &s),
-        _ => modify(x, &s),
+        "get" => get(x, s),
+        "merge" => merge(x, s),
+        "remove" => remove(x, s),
+        _ => modify(x, s),
     }
+}
+
+fn tag_len(tag: &Tag) -> Option<i32> {
+    Some(match tag {
+        Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_) | Tag::Float(_) | Tag::Double(_) => return None,
+        Tag::List(l) => l.len() as i32,
+        Tag::ByteArray(a) => a.len() as i32,
+        Tag::IntArray(a) => a.len() as i32,
+        Tag::LongArray(a) => a.len() as i32,
+        Tag::Compound(c) => c.len() as i32,
+        Tag::String(v) => v.encode_utf16().count() as i32,
+    })
 }
 
 /// `data get <kind> target [path [scale]]`.
 fn get(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
     let t = target(x, s[2], "target")?;
     if s.len() == 4 {
-        let tag = get_data(x.g, &t)?;
-        let msg = query_msg(x.g, &t, &tag);
-        x.success(msg, false);
+        let silent = x.src.silent;
+        let msg = with_data(x.g, &t, |tag| (!silent).then(|| query_msg(x.g, &t, tag)));
+        if let Some(msg) = msg {
+            x.success(msg, false);
+        }
         return Ok(1);
     }
-    let path = path_arg(x, "path")?;
-    let tag = get_data(x.g, &t)?;
-    let single = single_tag(&path, &tag)?;
-    if s.len() == 5 {
-        let n = match &single {
-            Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_) | Tag::Float(_) | Tag::Double(_) => numeric(&single).map_or(0, |v| v.floor() as i32),
-            Tag::List(l) => l.len() as i32,
-            Tag::ByteArray(a) => a.len() as i32,
-            Tag::IntArray(a) => a.len() as i32,
-            Tag::LongArray(a) => a.len() as i32,
-            Tag::Compound(c) => c.len() as i32,
-            Tag::String(v) => v.encode_utf16().count() as i32,
+    let scale = (s.len() != 5).then(|| x.double("scale"));
+    let silent = x.src.silent;
+    let path = path_ref(x.c, "path")?;
+    enum GetOut {
+        Msg(i32, Option<Text>),
+        InvalidPath,
+    }
+    let res = with_data(x.g, &t, |root| -> CmdResult<GetOut> {
+        let hit = path.get_single(root)?;
+        let single = match hit.as_tag() {
+            Some(tag) => tag,
+            None => return Err(CmdError::key("commands.data.get.multiple")),
         };
-        let msg = query_msg(x.g, &t, &single);
-        x.success(msg, false);
-        Ok(n)
-    } else {
-        let scale = x.double("scale");
-        let Some(v) = numeric(&single) else {
-            return Err(CmdError::tr("commands.data.get.invalid", vec![lit(&path.original)]));
-        };
-        let result = (v * scale).floor() as i32;
-        let msg = get_msg(x.g, &t, &path, scale, result);
-        x.success(msg, false);
-        Ok(result)
+        if let Some(sc) = scale {
+            let Some(v) = numeric(single) else {
+                return Ok(GetOut::InvalidPath);
+            };
+            let result = (v * sc).floor() as i32;
+            let msg = (!silent).then(|| get_msg(x.g, &t, path, sc, result));
+            Ok(GetOut::Msg(result, msg))
+        } else {
+            let n = tag_len(single).unwrap_or_else(|| numeric(single).map_or(0, |v| v.floor() as i32));
+            let msg = (!silent).then(|| query_msg(x.g, &t, single));
+            Ok(GetOut::Msg(n, msg))
+        }
+    })?;
+    match res {
+        GetOut::InvalidPath => Err(CmdError::tr("commands.data.get.invalid", vec![lit(&path.original)])),
+        GetOut::Msg(val, msg) => {
+            if let Some(msg) = msg {
+                x.success(msg, false);
+            }
+            Ok(val)
+        }
     }
 }
 
 /// `data merge <kind> target nbt`.
 fn merge(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
     let t = target(x, s[2], "target")?;
-    let nbt = x.nbt("nbt").clone();
-    let old = get_data(x.g, &t)?;
-    if too_deep(&nbt, 0) {
+    let nbt = nbt_ref(x.c, "nbt");
+    if too_deep(nbt, 0) {
         return Err(CmdError::key("arguments.nbtpath.too_deep"));
     }
-    let mut result = old.clone();
-    merge_compound(&mut result, &nbt);
-    if result == old {
+    let changed = match &t {
+        DataTarget::Storage(id) => {
+            if let Some(root) = x.g.cs.storage.get_mut(id) {
+                merge_compound_changed(root, nbt)
+            } else {
+                let mut fresh = Tag::compound();
+                let ch = merge_compound_changed(&mut fresh, nbt);
+                if ch {
+                    x.g.cs.storage.insert(id.clone(), fresh);
+                }
+                ch
+            }
+        }
+        _ => {
+            let mut root = get_data(x.g, &t)?;
+            let ch = merge_compound_changed(&mut root, nbt);
+            if ch {
+                set_data(x.g, &t, root)?;
+            }
+            ch
+        }
+    };
+    if !changed {
         return Err(CmdError::key("commands.data.merge.failed"));
     }
-    set_data(x.g, &t, result)?;
-    let msg = modified_msg(x.g, &t);
-    x.success(msg, true);
+    if !x.src.silent {
+        let msg = modified_msg(x.g, &t);
+        x.success(msg, true);
+    }
     Ok(1)
 }
 
 /// `data remove <kind> target path`.
 fn remove(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
     let t = target(x, s[2], "target")?;
-    let path = path_arg(x, "path")?;
-    let mut root = get_data(x.g, &t)?;
-    let count = path.remove(&mut root);
+    let path = path_ref(x.c, "path")?;
+    let count = match &t {
+        DataTarget::Storage(id) => match x.g.cs.storage.get_mut(id) {
+            Some(root) => path.remove(root),
+            None => 0,
+        },
+        _ => {
+            let mut root = get_data(x.g, &t)?;
+            let count = path.remove(&mut root);
+            if count > 0 {
+                set_data(x.g, &t, root)?;
+            }
+            count
+        }
+    };
     if count == 0 {
         return Err(CmdError::key("commands.data.merge.failed"));
     }
-    set_data(x.g, &t, root)?;
-    let msg = modified_msg(x.g, &t);
-    x.success(msg, true);
+    if !x.src.silent {
+        let msg = modified_msg(x.g, &t);
+        x.success(msg, true);
+    }
     Ok(count)
 }
 
@@ -393,6 +489,23 @@ enum Op {
     Append,
     Set,
     Merge,
+}
+
+enum ModifySource<'a> {
+    Slice(&'a [Tag]),
+    One([Tag; 1]),
+    Owned(Vec<Tag>),
+}
+
+impl ModifySource<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[Tag] {
+        match self {
+            ModifySource::Slice(s) => s,
+            ModifySource::One(a) => a,
+            ModifySource::Owned(v) => v,
+        }
+    }
 }
 
 /// `data modify <kind> target targetPath <op> <source>`.
@@ -407,34 +520,43 @@ fn modify(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
         _ => (Op::Insert(x.int("index")), 7),
     };
     // Sources are resolved before the target, as in `manipulateData`.
-    let source: Vec<Tag> = match s[i] {
-        "value" => vec![x.nbt("value").clone()],
+    let source: ModifySource<'_> = match s[i] {
+        "value" => ModifySource::Slice(std::slice::from_ref(nbt_ref(x.c, "value"))),
         "from" => {
             let src = target(x, s[i + 1], "source")?;
-            let root = get_data(x.g, &src)?;
             if s.len() > i + 3 {
-                path_arg(x, "sourcePath")?.get(&root)?
+                let sp = path_ref(x.c, "sourcePath")?;
+                ModifySource::Owned(with_data(x.g, &src, |root| sp.get(root))?)
             } else {
-                vec![root]
+                ModifySource::One([get_data(x.g, &src)?])
             }
         }
         "string" => {
             let src = target(x, s[i + 1], "source")?;
-            let root = get_data(x.g, &src)?;
-            let items = if s.len() > i + 3 { path_arg(x, "sourcePath")?.get(&root)? } else { vec![root] };
             let start = (s.len() > i + 4).then(|| x.int("start"));
             let end = (s.len() > i + 5).then(|| x.int("end"));
-            let mut out = Vec::with_capacity(items.len());
-            for t in &items {
-                let text = as_text(t)?;
+            let slice_text = |tag: &Tag| -> CmdResult<Tag> {
+                let text = as_text(tag)?;
                 let v = match (start, end) {
                     (None, _) => text,
                     (Some(a), None) => substring(&text, a, None)?,
                     (Some(a), Some(b)) => substring(&text, a, Some(b))?,
                 };
-                out.push(Tag::String(v));
+                Ok(Tag::String(v))
+            };
+            if s.len() > i + 3 {
+                let sp = path_ref(x.c, "sourcePath")?;
+                with_data(x.g, &src, |root| -> CmdResult<ModifySource<'_>> {
+                    let items = sp.get(root)?;
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in &items {
+                        out.push(slice_text(item)?);
+                    }
+                    Ok(ModifySource::Owned(out))
+                })?
+            } else {
+                ModifySource::One([with_data(x.g, &src, slice_text)?])
             }
-            out
         }
         _ => {
             // compute <context> [target] <float|integer> provider
@@ -457,23 +579,57 @@ fn modify(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
                 return Err(unimplemented(x));
             };
             if s[i] == "float" {
-                vec![Tag::Float(v as f32)]
+                ModifySource::One([Tag::Float(v as f32)])
             } else {
-                vec![Tag::Int(v as i32)]
+                ModifySource::One([Tag::Int(v as i32)])
             }
         }
     };
 
     let t = target(x, kind, "target")?;
-    let path = path_arg(x, "targetPath")?;
-    let mut root = get_data(x.g, &t)?;
-    let n = apply(op, &path, &mut root, &source)?;
+    let path = path_ref(x.c, "targetPath")?;
+    let src_slice = source.as_slice();
+    let n = if let DataTarget::Storage(id) = &t {
+        let all_keys = path.nodes.iter().all(|n| matches!(n, nbt_path::Node::Key(_)));
+        let non_empty_insert = !matches!(op, Op::Insert(_) | Op::Prepend | Op::Append) || !src_slice.is_empty();
+        let can_in_place = all_keys && non_empty_insert && match op {
+            Op::Merge => false, // validated inside apply below cleanly for empty compounds
+            _ => true,
+        };
+        if can_in_place {
+            if let Some(root) = x.g.cs.storage.get_mut(id) {
+                apply(op, path, root, src_slice)?
+            } else {
+                let mut root = Tag::compound();
+                let n = apply(op, path, &mut root, src_slice)?;
+                if n > 0 {
+                    x.g.cs.storage.insert(id.clone(), root);
+                }
+                n
+            }
+        } else {
+            let mut root = get_data(x.g, &t)?;
+            let n = apply(op, path, &mut root, src_slice)?;
+            if n > 0 {
+                set_data(x.g, &t, root)?;
+            }
+            n
+        }
+    } else {
+        let mut root = get_data(x.g, &t)?;
+        let n = apply(op, path, &mut root, src_slice)?;
+        if n > 0 {
+            set_data(x.g, &t, root)?;
+        }
+        n
+    };
     if n == 0 {
         return Err(CmdError::key("commands.data.merge.failed"));
     }
-    set_data(x.g, &t, root)?;
-    let msg = modified_msg(x.g, &t);
-    x.success(msg, true);
+    if !x.src.silent {
+        let msg = modified_msg(x.g, &t);
+        x.success(msg, true);
+    }
     Ok(n)
 }
 
@@ -496,7 +652,7 @@ fn apply(op: Op, path: &NbtPath, root: &mut Tag, source: &[Tag]) -> CmdResult<i3
                 if !matches!(t, Tag::Compound(_)) {
                     return Err(expected_object(t));
                 }
-                merge_compound(&mut combined, t);
+                let _ = merge_compound_changed(&mut combined, t);
             }
             let mut err = None;
             let n = path.modify_each_with(root, true, &Tag::compound(), &mut |target| {
@@ -504,9 +660,7 @@ fn apply(op: Op, path: &NbtPath, root: &mut Tag, source: &[Tag]) -> CmdResult<i3
                     err = Some(expected_object(target));
                     return 0;
                 }
-                let before = target.clone();
-                merge_compound(target, &combined);
-                i32::from(*target != before)
+                i32::from(merge_compound_changed(target, &combined))
             })?;
             match err {
                 Some(e) => Err(e),
@@ -520,20 +674,20 @@ fn apply(op: Op, path: &NbtPath, root: &mut Tag, source: &[Tag]) -> CmdResult<i3
 // Helpers for the executors
 // ---------------------------------------------------------------------------
 
-fn path_arg(x: &Ctx, name: &str) -> CmdResult<NbtPath> {
-    match x.arg(name) {
-        Arg::NbtPath(p) => Ok((**p).clone()),
+#[inline]
+fn path_ref<'a>(c: &'a Context, name: &str) -> CmdResult<&'a NbtPath> {
+    match c.arg(name).map(|a| &a.value) {
+        Some(Arg::NbtPath(p)) => Ok(p),
         _ => Err(CmdError::key("arguments.nbtpath.nothing_found")),
     }
 }
 
-/// `DataCommands.getSingleTag`.
-fn single_tag(path: &NbtPath, root: &Tag) -> CmdResult<Tag> {
-    let mut tags = path.get(root)?;
-    if tags.len() > 1 {
-        return Err(CmdError::key("commands.data.get.multiple"));
+#[inline]
+fn nbt_ref<'a>(c: &'a Context, name: &str) -> &'a Tag {
+    match c.arg(name).map(|a| &a.value) {
+        Some(Arg::Nbt(t)) => t,
+        a => panic!("{name}: not nbt: {a:?}"),
     }
-    tags.pop().ok_or_else(|| CmdError::key("arguments.nbtpath.nothing_found"))
 }
 
 fn numeric(t: &Tag) -> Option<f64> {
@@ -611,20 +765,29 @@ fn too_deep(t: &Tag, depth: usize) -> bool {
 }
 
 /// `CompoundTag.merge`: nested compounds merge, other values replace.
-fn merge_compound(dst: &mut Tag, src: &Tag) {
-    let (Tag::Compound(d), Tag::Compound(s)) = (dst, src) else { return };
+/// Returns true iff `dst` actually changed.
+fn merge_compound_changed(dst: &mut Tag, src: &Tag) -> bool {
+    let (Tag::Compound(d), Tag::Compound(s)) = (dst, src) else { return false };
+    let mut changed = false;
     for (k, v) in s {
         match d.iter_mut().find(|(n, _)| n == k) {
             Some((_, dv)) => {
                 if matches!(dv, Tag::Compound(_)) && matches!(v, Tag::Compound(_)) {
-                    merge_compound(dv, v);
-                } else {
+                    if merge_compound_changed(dv, v) {
+                        changed = true;
+                    }
+                } else if dv != v {
                     *dv = v.clone();
+                    changed = true;
                 }
             }
-            None => d.push((k.clone(), v.clone())),
+            None => {
+                d.push((k.clone(), v.clone()));
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 fn modified_msg(g: &Game, t: &DataTarget) -> Text {
@@ -762,11 +925,109 @@ fn set_block(g: &mut Game, pos: [i32; 3], tag: Tag) {
     let type_id = be.type_id;
     slot.chunk.dirty = true;
 
-    let pkt = rine_protocol::frame::packet(rine_protocol::ids::play::C_BLOCK_ENTITY_DATA, |b| {
+    let frame = crate::out::frame_packet(rine_protocol::ids::play::C_BLOCK_ENTITY_DATA, |b| {
         b.w_i64(BlockPos { x: pos[0], y: pos[1], z: pos[2] }.pack());
         b.w_varint(type_id as i32);
         nbt.write_network(b);
     });
-    g.broadcast.push(crate::out::frame(pkt));
+    g.broadcast.push(frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::cmd::exec;
+    use crate::game::cmd::source::Source;
+    use std::sync::{Arc, Mutex};
+
+    fn test_game(tag: &str) -> (Game, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rine_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = crate::config::Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            ..crate::config::Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        (Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))), dir)
+    }
+
+    #[test]
+    fn data_storage_fast_paths_parity() {
+        rine_data::init();
+        let (mut g, dir) = test_game("data_fast");
+        let base_src = Source::game_loop(&g);
+        let run_cmd = |g: &mut Game, line: &str| -> CmdResult<i32> {
+            let out = Arc::new(Mutex::new(Ok(0)));
+            let out2 = out.clone();
+            let s = base_src.with_callback(Some(Arc::new(move |_, ok, v| {
+                if let Ok(mut guard) = out2.lock() {
+                    *guard = if ok { Ok(v) } else { Err(CmdError::key("fail")) };
+                }
+            })));
+            let ch = g.cmds.parse(line, 4)?;
+            let inp: Arc<str> = Arc::from(line);
+            exec::in_context(g, |g| exec::queue_command(g, inp, ch, s, None));
+            let res = out.lock().unwrap().clone();
+            res
+        };
+        assert_eq!(run_cmd(&mut g, "data merge storage test:s {a:1,b:{x:2},list:[10,20]}").unwrap(), 1);
+        assert!(run_cmd(&mut g, "data merge storage test:s {a:1}").is_err());
+        assert_eq!(run_cmd(&mut g, "data get storage test:s a").unwrap(), 1);
+        assert_eq!(run_cmd(&mut g, "data get storage test:s b.x 2").unwrap(), 4);
+        assert_eq!(run_cmd(&mut g, "data modify storage test:s a set value 5").unwrap(), 1);
+        assert!(run_cmd(&mut g, "data modify storage test:s a set value 5").is_err());
+        assert_eq!(run_cmd(&mut g, "data modify storage test:s list append value 30").unwrap(), 1);
+        assert_eq!(run_cmd(&mut g, "data modify storage test:s list[-1] set value 99").unwrap(), 1);
+        assert_eq!(run_cmd(&mut g, "data get storage test:s list[-1]").unwrap(), 99);
+        assert_eq!(run_cmd(&mut g, "execute if data storage test:s b.x").unwrap(), 1);
+        assert!(run_cmd(&mut g, "execute if data storage test:s missing").is_err());
+        assert_eq!(run_cmd(&mut g, "execute store result storage test:s stored int 3 run data get storage test:s b.x").unwrap(), 2);
+        assert_eq!(run_cmd(&mut g, "data get storage test:s stored").unwrap(), 6);
+        assert_eq!(run_cmd(&mut g, "data remove storage test:s b.x").unwrap(), 1);
+        assert!(run_cmd(&mut g, "data remove storage test:s b.x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_datapack_data_storage_50k() {
+        rine_data::init();
+        let (mut g, dir) = test_game("data_bench");
+        let entries: Vec<(String, Tag)> = (0..500).map(|i| (format!("k{i:03}"), Tag::Int(i))).collect();
+        let mut root = Tag::Compound(entries);
+        merge_compound_changed(
+            &mut root,
+            &Tag::Compound(vec![("vars".into(), Tag::Compound(vec![("x".into(), Tag::Int(1)), ("y".into(), Tag::Int(0))]))]),
+        );
+        g.cs.storage.insert("bench:store".into(), root);
+        let src = Source::game_loop(&g);
+        let c1 = "data get storage bench:store vars.x";
+        let c2 = "data modify storage bench:store vars.y set from storage bench:store vars.x";
+        let c3 = "execute store result storage bench:store vars.y int 1 run data get storage bench:store vars.x";
+        let t0 = std::time::Instant::now();
+        for i in 0..50_000 {
+            let line = match i % 3 {
+                0 => c1,
+                1 => c2,
+                _ => c3,
+            };
+            let ch = g.cmds.parse(line, 4).unwrap();
+            let inp: Arc<str> = Arc::from(line);
+            exec::in_context(&mut g, |g| exec::queue_command(g, inp, ch, src.clone(), None));
+        }
+        let elapsed = t0.elapsed();
+        eprintln!("datapack data storage 50k cmds: {:?}", elapsed);
+        assert_eq!(g.cs.storage.get("bench:store").and_then(|t| t.get("vars")).and_then(|t| t.get("y")), Some(&Tag::Int(1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

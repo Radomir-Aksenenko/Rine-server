@@ -32,37 +32,46 @@ const NO_FLUID: u8 = 0;
 const WATER_F: u8 = 1;
 const LAVA_F: u8 = 2;
 
+const MF_MAINTAINS: u16 = 1 << 0;
+const MF_SAND: u16 = 1 << 1;
+const MF_SNIFFER_BOOST: u16 = 1 << 2;
+const MF_SUPPORTS_FLOWER: u16 = 1 << 3;
+const MF_SUPPORTS_PLANT: u16 = 1 << 4;
+const MF_SPELEOTHEM: u16 = 1 << 5;
+const MF_CAN_DRIP_THROUGH: u16 = 1 << 6;
+const MF_CHORUS: u16 = 1 << 7;
+const MF_STALACTITE: u16 = 1 << 8;
+const MF_STALAGMITE: u16 = 1 << 9;
+const MF_TIP: u16 = 1 << 10;
+const MF_TIP_OR_MERGED: u16 = 1 << 11;
+const MF_FREE_HANGING: u16 = 1 << 12;
+
 struct T {
-    redstone_ore: [u16; 2],
     farmland: u16,
-    dirt: u16,
-    turtle_egg: u16,
-    sniffer_egg: u16,
-    dried_ghast: u16,
+    dirt_def: u16,
     chorus_flower: u16,
     chorus_plant: u16,
     flower_def: u16,
     plant_def: u16,
     pointed: u16,
-    sulfur_spike: u16,
     pointed_def: u16,
     sulfur_spike_def: u16,
     dripstone_block: u16,
     sulfur: u16,
-    propagule: u16,
-    spore: u16,
     cauldron: u16,
     water_cauldron: u16,
-    lava_cauldron: u16,
+    water_cauldron_def: u16,
+    lava_cauldron_def: u16,
     water: u16,
     mud: u16,
-    clay: u16,
+    clay_def: u16,
     sand: Vec<bool>,
     maintains: Vec<bool>,
     supports_flower: Vec<bool>,
     supports_plant: Vec<bool>,
     speleothems: Vec<bool>,
     sniffer_boost: Vec<bool>,
+    flags_state: Vec<u16>,
     v_up: u8,
     v_down: u8,
     v_tip: u8,
@@ -72,46 +81,134 @@ struct T {
     v_base: u8,
 }
 
+fn can_drip_through_slow(blocks: &rine_data::blocks::Blocks, st: u16) -> bool {
+    if blocks.is_air(st) {
+        return true;
+    }
+    if blocks.has(st, flag::OPAQUE | flag::WATER | flag::LAVA) {
+        return false;
+    }
+    for bx in &blocks.shapes[blocks.state(st).shape as usize] {
+        if bx[3] > 0.375 && bx[0] < 0.625 && bx[5] > 0.375 && bx[2] < 0.625 && bx[4] > 0.0 && bx[1] < 1.0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T {
-        redstone_ore: [block_id("redstone_ore"), block_id("deepslate_redstone_ore")],
-        farmland: block_id("farmland"),
-        dirt: block_id("dirt"),
-        turtle_egg: block_id("turtle_egg"),
-        sniffer_egg: block_id("sniffer_egg"),
-        dried_ghast: block_id("dried_ghast"),
-        chorus_flower: block_id("chorus_flower"),
-        chorus_plant: block_id("chorus_plant"),
-        flower_def: default_state("chorus_flower"),
-        plant_def: default_state("chorus_plant"),
-        pointed: block_id("pointed_dripstone"),
-        sulfur_spike: block_id("sulfur_spike"),
-        pointed_def: default_state("pointed_dripstone"),
-        sulfur_spike_def: default_state("sulfur_spike"),
-        dripstone_block: block_id("dripstone_block"),
-        sulfur: block_id("sulfur"),
-        propagule: block_id("mangrove_propagule"),
-        spore: block_id("spore_blossom"),
-        cauldron: block_id("cauldron"),
-        water_cauldron: block_id("water_cauldron"),
-        lava_cauldron: block_id("lava_cauldron"),
-        water: block_id("water"),
-        mud: block_id("mud"),
-        clay: block_id("clay"),
-        sand: block_tag("sand"),
-        maintains: block_tag("maintains_farmland"),
-        supports_flower: block_tag("supports_chorus_flower"),
-        supports_plant: block_tag("supports_chorus_plant"),
-        speleothems: block_tag("speleothems"),
-        sniffer_boost: block_tag("sniffer_egg_hatch_boost"),
-        v_up: vid("up"),
-        v_down: vid("down"),
-        v_tip: vid("tip"),
-        v_tip_merge: vid("tip_merge"),
-        v_frustum: vid("frustum"),
-        v_middle: vid("middle"),
-        v_base: vid("base"),
+    T_.get_or_init(|| {
+        let blocks = &rine_data::get().blocks;
+        let farmland = block_id("farmland");
+        let dirt_def = default_state("dirt");
+        let chorus_flower = block_id("chorus_flower");
+        let chorus_plant = block_id("chorus_plant");
+        let flower_def = default_state("chorus_flower");
+        let plant_def = default_state("chorus_plant");
+        let pointed = block_id("pointed_dripstone");
+        let pointed_def = default_state("pointed_dripstone");
+        let sulfur_spike_def = default_state("sulfur_spike");
+        let dripstone_block = block_id("dripstone_block");
+        let sulfur = block_id("sulfur");
+        let cauldron = block_id("cauldron");
+        let water_cauldron = block_id("water_cauldron");
+        let water_cauldron_def = default_state("water_cauldron");
+        let lava_cauldron_def = default_state("lava_cauldron");
+        let water = block_id("water");
+        let mud = block_id("mud");
+        let clay_def = default_state("clay");
+        let sand = block_tag("sand");
+        let maintains = block_tag("maintains_farmland");
+        let supports_flower = block_tag("supports_chorus_flower");
+        let supports_plant = block_tag("supports_chorus_plant");
+        let speleothems = block_tag("speleothems");
+        let sniffer_boost = block_tag("sniffer_egg_hatch_boost");
+        let v_up = vid("up");
+        let v_down = vid("down");
+        let v_tip = vid("tip");
+        let v_tip_merge = vid("tip_merge");
+        let v_frustum = vid("frustum");
+        let v_middle = vid("middle");
+        let v_base = vid("base");
+
+        let mut flags_state = vec![0u16; blocks.states.len()];
+        for (st_idx, slot) in flags_state.iter_mut().enumerate() {
+            let st = st_idx as u16;
+            let blk = block_of(st) as usize;
+            let mut m = 0u16;
+            if maintains[blk] {
+                m |= MF_MAINTAINS;
+            }
+            if sand[blk] {
+                m |= MF_SAND;
+            }
+            if sniffer_boost[blk] {
+                m |= MF_SNIFFER_BOOST;
+            }
+            if supports_flower[blk] {
+                m |= MF_SUPPORTS_FLOWER;
+            }
+            if supports_plant[blk] {
+                m |= MF_SUPPORTS_PLANT;
+            }
+            if can_drip_through_slow(blocks, st) {
+                m |= MF_CAN_DRIP_THROUGH;
+            }
+            if blk as u16 == chorus_plant || blk as u16 == chorus_flower {
+                m |= MF_CHORUS;
+            }
+            if speleothems[blk] {
+                m |= MF_SPELEOTHEM;
+                let dir_up = getv(st, Pr::VerticalDirection) == v_up;
+                m |= if dir_up { MF_STALAGMITE } else { MF_STALACTITE };
+                let th = getv(st, Pr::Thickness);
+                if th == v_tip {
+                    m |= MF_TIP | MF_TIP_OR_MERGED;
+                    if !dir_up && !getb(st, Pr::Waterlogged) {
+                        m |= MF_FREE_HANGING;
+                    }
+                } else if th == v_tip_merge {
+                    m |= MF_TIP_OR_MERGED;
+                }
+            }
+            *slot = m;
+        }
+
+        T {
+            farmland,
+            dirt_def,
+            chorus_flower,
+            chorus_plant,
+            flower_def,
+            plant_def,
+            pointed,
+            pointed_def,
+            sulfur_spike_def,
+            dripstone_block,
+            sulfur,
+            cauldron,
+            water_cauldron,
+            water_cauldron_def,
+            lava_cauldron_def,
+            water,
+            mud,
+            clay_def,
+            sand,
+            maintains,
+            supports_flower,
+            supports_plant,
+            speleothems,
+            sniffer_boost,
+            flags_state,
+            v_up,
+            v_down,
+            v_tip,
+            v_tip_merge,
+            v_frustum,
+            v_middle,
+            v_base,
+        }
     })
 }
 
@@ -202,35 +299,32 @@ fn near_water<L: Lvl>(l: &L, pos: BlockPos) -> bool {
 
 /// `Level.isRainingAt`, without biome precipitation (Rine's biome data has none):
 /// raining and no non-air block from `pos` up to the build limit.
+#[inline]
 fn raining_at<L: Lvl>(l: &L, pos: BlockPos) -> bool {
-    if !l.raining() {
-        return false;
-    }
-    let mut y = pos.y;
-    while y <= MAX_Y {
-        if !is_air(l.get(BlockPos::new(pos.x, y, pos.z))) {
-            return false;
-        }
-        y += 1;
-    }
-    true
+    l.raining() && l.height_world_surface(pos.x, pos.z) <= pos.y
+}
+
+#[inline]
+fn mhas(st: u16, mask: u16) -> bool {
+    (t().flags_state[st as usize] & mask) != 0
 }
 
 /// `shouldMaintainFarmland`: the block above is in `#maintains_farmland`.
+#[inline]
 fn maintains<L: Lvl>(l: &L, pos: BlockPos) -> bool {
-    t().maintains[block_of(l.get(above(pos))) as usize]
+    mhas(l.get(above(pos)), MF_MAINTAINS)
 }
 
 /// `FarmlandBlock.canSurvive`.
 fn farmland_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     let a = l.get(above(pos));
-    !has(a, flag::SOLID) || maintains(l, pos)
+    !has(a, flag::SOLID) || mhas(a, MF_MAINTAINS)
 }
 
 /// `FarmlandBlock.turnToBaseBlock`. Vanilla pushes entities above the block
 /// first (`Block.pushEntitiesUp`); Rine has no entity push here yet.
 fn turn_to_dirt<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
-    set_all(rs, l, pos, default_state("dirt"));
+    set_all(rs, l, pos, t().dirt_def);
 }
 
 /// `FarmlandBlock.fallOn` trample: the caller decides when a fall tramples
@@ -241,7 +335,7 @@ pub fn trample<L: Lvl>(rs: &mut Rs, l: &mut L, _st: u16, pos: BlockPos) {
 
 fn farmland_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     let moisture = geti(st, Pr::Moisture);
-    if !near_water(l, pos) && !raining_at(l, above(pos)) {
+    if !raining_at(l, above(pos)) && !near_water(l, pos) {
         if moisture > 0 {
             set_clients(rs, l, pos, seti(st, Pr::Moisture, moisture - 1));
         } else if !maintains(l, pos) {
@@ -270,7 +364,7 @@ fn turtle_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rn
     let chance = turtle_hatch_chance(l.day_time());
     // vanilla: `shouldUpdateHatchLevel(level, pos) && onSand(level, pos)`
     let roll = chance > 0.0 && rng.next_float() < chance;
-    if !roll || !t().sand[block_of(l.get(below(pos))) as usize] {
+    if !roll || !mhas(l.get(below(pos)), MF_SAND) {
         return;
     }
     let hatch = geti(st, Pr::Hatch);
@@ -296,7 +390,7 @@ pub fn turtle_egg_decrease<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPo
 /// `SnifferEggBlock.onPlace`: schedule the first progression tick. Vanilla runs
 /// it on every state change, so each hatch stage reschedules itself.
 pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
-    let boosted = t().sniffer_boost[block_of(l.get(below(pos))) as usize];
+    let boosted = mhas(l.get(below(pos)), MF_SNIFFER_BOOST);
     if boosted {
         l.level_event(EV_EGG_CRACK, pos, 0);
     }
@@ -338,17 +432,16 @@ fn ghast_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
 
 // ------------------------------------------------------------------ chorus
 
+#[inline]
 fn plant_or_flower(st: u16) -> bool {
-    let t = t();
-    block_of(st) == t.chorus_plant || block_of(st) == t.chorus_flower
+    mhas(st, MF_CHORUS)
 }
 
 /// `ChorusPlantBlock.getStateWithConnections`: connections computed from the
 /// six neighbours of `pos`, starting from `base` (the plant's default state).
 pub fn chorus_connections<L: Lvl>(l: &L, pos: BlockPos, base: u16) -> u16 {
-    let t = t();
     let down = l.get(below(pos));
-    let mut s = setb(base, Pr::Down, plant_or_flower(down) || t.supports_plant[block_of(down) as usize]);
+    let mut s = setb(base, Pr::Down, mhas(down, MF_CHORUS | MF_SUPPORTS_PLANT));
     s = setb(s, Pr::Up, plant_or_flower(l.get(above(pos))));
     for d in HORIZONTAL {
         s = setb(s, dir_prop(d), plant_or_flower(l.get(rel(pos, d))));
@@ -516,44 +609,43 @@ fn propagule_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos,
 
 // ------------------------------------------------------------------ speleothems
 
-fn is_speleothem(st: u16) -> bool {
-    t().speleothems[block_of(st) as usize]
-}
-
 /// `BlockStateProperties.VERTICAL_DIRECTION` as a `Direction` (UP or DOWN).
+#[inline]
 fn tip_dir(st: u16) -> u8 {
-    if getv(st, Pr::VerticalDirection) == t().v_up {
+    if mhas(st, MF_STALAGMITE) {
         UP
     } else {
         DOWN
     }
 }
 
+#[inline]
 fn is_sp_dir(st: u16, d: u8) -> bool {
-    is_speleothem(st) && tip_dir(st) == d
+    mhas(st, if d == UP { MF_STALAGMITE } else { MF_STALACTITE })
 }
 
+#[inline]
 fn is_stalactite(st: u16) -> bool {
-    is_sp_dir(st, DOWN)
+    mhas(st, MF_STALACTITE)
 }
 
+#[inline]
 fn is_stalagmite(st: u16) -> bool {
-    is_sp_dir(st, UP)
+    mhas(st, MF_STALAGMITE)
 }
 
+#[inline]
 fn is_tip(st: u16, merged: bool) -> bool {
-    if !is_speleothem(st) {
-        return false;
-    }
-    let th = getv(st, Pr::Thickness);
-    th == t().v_tip || merged && th == t().v_tip_merge
+    mhas(st, if merged { MF_TIP_OR_MERGED } else { MF_TIP })
 }
 
 /// `SpeleothemBlock.isFreeHangingStalactite`.
+#[inline]
 fn is_free_hanging(st: u16) -> bool {
-    is_stalactite(st) && getv(st, Pr::Thickness) == t().v_tip && !getb(st, Pr::Waterlogged)
+    mhas(st, MF_FREE_HANGING)
 }
 
+#[inline]
 fn is_unmerged_tip(st: u16, d: u8, me: u16) -> bool {
     is_tip(st, false) && tip_dir(st) == d && block_of(st) == me
 }
@@ -659,21 +751,9 @@ fn fluid_above<L: Lvl>(l: &L, pos: BlockPos, st: u16) -> Option<(BlockPos, u8, u
 }
 
 /// `PointedDripstoneBlock.canDripThrough`.
+#[inline]
 fn can_drip_through(st: u16) -> bool {
-    if is_air(st) {
-        return true;
-    }
-    if has(st, flag::OPAQUE) || has(st, flag::WATER) || has(st, flag::LAVA) {
-        return false;
-    }
-    // collision shape against the 4/16 wide column of the drip check
-    let b = &rine_data::get().blocks;
-    for bx in &b.shapes[b.state(st).shape as usize] {
-        if bx[3] > 0.375 && bx[0] < 0.625 && bx[5] > 0.375 && bx[2] < 0.625 && bx[4] > 0.0 && bx[1] < 1.0 {
-            return false;
-        }
-    }
-    true
+    mhas(st, MF_CAN_DRIP_THROUGH)
 }
 
 /// `PointedDripstoneBlock.findFillableCauldronBelowStalactiteTip`.
@@ -710,7 +790,7 @@ pub fn pointed_transfer<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
     }
     let Some(tip) = find_tip(l, st, pos, 11, false) else { return };
     if block_of(src) == t().mud && fluid == WATER_F {
-        set_all(rs, l, fpos, default_state("clay"));
+        set_all(rs, l, fpos, t().clay_def);
         l.level_event(EV_DRIPSTONE_DRIP, tip, 0);
     } else if let Some(cpos) = find_fillable_cauldron(l, tip, fluid) {
         l.level_event(EV_DRIPSTONE_DRIP, tip, 0);
@@ -891,10 +971,10 @@ fn cauldron_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     }
     if block_of(st) == t.cauldron {
         if fluid == WATER_F {
-            set_all(rs, l, pos, default_state("water_cauldron"));
+            set_all(rs, l, pos, t.water_cauldron_def);
             l.level_event(EV_DRIP_WATER_INTO_CAULDRON, pos, 0);
         } else {
-            set_all(rs, l, pos, default_state("lava_cauldron"));
+            set_all(rs, l, pos, t.lava_cauldron_def);
             l.level_event(EV_DRIP_LAVA_INTO_CAULDRON, pos, 0);
         }
     } else if block_of(st) == t.water_cauldron && fluid == WATER_F {
@@ -1365,5 +1445,44 @@ mod tests {
         // the window is half-open: 21905 is already the low chance
         assert!(turtle_hatch_chance(21904) > 0.5);
         assert!(turtle_hatch_chance(21905) < 0.5);
+    }
+
+    #[test]
+    fn misc_state_luts_match_rules() {
+        rine_data::init();
+        let t = t();
+        let blocks = &rine_data::get().blocks;
+        for st_idx in 0..blocks.states.len() {
+            let st = st_idx as u16;
+            let blk = block_of(st);
+            let blki = blk as usize;
+            let f = t.flags_state[st_idx];
+            assert_eq!((f & MF_MAINTAINS) != 0, t.maintains[blki], "maintains {st}");
+            assert_eq!((f & MF_SAND) != 0, t.sand[blki], "sand {st}");
+            assert_eq!((f & MF_SNIFFER_BOOST) != 0, t.sniffer_boost[blki], "sniffer_boost {st}");
+            assert_eq!((f & MF_SUPPORTS_FLOWER) != 0, t.supports_flower[blki], "supports_flower {st}");
+            assert_eq!((f & MF_SUPPORTS_PLANT) != 0, t.supports_plant[blki], "supports_plant {st}");
+            assert_eq!((f & MF_SPELEOTHEM) != 0, t.speleothems[blki], "speleothem {st}");
+            assert_eq!((f & MF_CAN_DRIP_THROUGH) != 0, can_drip_through_slow(blocks, st), "drip_through {st}");
+            assert_eq!((f & MF_CHORUS) != 0, blk == t.chorus_plant || blk == t.chorus_flower, "chorus {st}");
+            if t.speleothems[blki] {
+                let dir_up = getv(st, Pr::VerticalDirection) == t.v_up;
+                let th = getv(st, Pr::Thickness);
+                assert_eq!((f & MF_STALAGMITE) != 0, dir_up, "stalagmite {st}");
+                assert_eq!((f & MF_STALACTITE) != 0, !dir_up, "stalactite {st}");
+                assert_eq!((f & MF_TIP) != 0, th == t.v_tip, "tip {st}");
+                assert_eq!((f & MF_TIP_OR_MERGED) != 0, th == t.v_tip || th == t.v_tip_merge, "tip_or_merged {st}");
+                assert_eq!((f & MF_FREE_HANGING) != 0, !dir_up && th == t.v_tip && !getb(st, Pr::Waterlogged), "free_hanging {st}");
+            }
+        }
+        let mut w = TW::new();
+        w.raining = true;
+        w.put(at(0, 64, 0), s("farmland"));
+        assert!(raining_at(&w, at(0, 65, 0)));
+        w.put(at(0, 65, 0), s("glass"));
+        assert!(!raining_at(&w, at(0, 65, 0)));
+        assert!(raining_at(&w, at(0, 66, 0)));
+        w.raining = false;
+        assert!(!raining_at(&w, at(0, 66, 0)));
     }
 }

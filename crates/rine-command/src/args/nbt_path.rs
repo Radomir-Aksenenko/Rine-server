@@ -53,6 +53,8 @@ pub struct NbtPath {
     pub nodes: Vec<Node>,
     /// End of each node within `original` (Java `nodeToOriginalPosition`).
     positions: Vec<usize>,
+    /// True when every node selects at most one child (no `[]` or `[{...}]`).
+    single_chain: bool,
 }
 
 /// `NbtPathArgument.parse`: reads nodes until a space or the end of input.
@@ -61,8 +63,12 @@ pub fn parse(r: &mut Reader) -> CmdResult<NbtPath> {
     let mut nodes = Vec::new();
     let mut positions = Vec::new();
     let mut first = true;
+    let mut single_chain = true;
     while r.can_read() && r.peek() != ' ' {
         let node = parse_node(r, first)?;
+        if matches!(node, Node::AllElements | Node::MatchElement(_)) {
+            single_chain = false;
+        }
         nodes.push(node);
         positions.push(r.cursor - start);
         first = false;
@@ -73,7 +79,7 @@ pub fn parse(r: &mut Reader) -> CmdResult<NbtPath> {
             }
         }
     }
-    Ok(NbtPath { original: r.slice(start, r.cursor).to_string(), nodes, positions })
+    Ok(NbtPath { original: r.slice(start, r.cursor).to_string(), nodes, positions, single_chain })
 }
 
 fn invalid_node(r: &Reader) -> CmdError {
@@ -701,17 +707,211 @@ fn nav_mut<'a>(root: &'a mut Tag, loc: &[usize]) -> Option<&'a mut Tag> {
     Some(cur)
 }
 
+/// Single-hit view returned by `NbtPath::get_single`.
+pub enum SingleHit<'a> {
+    Ref(&'a Tag),
+    Owned(Tag),
+    Multiple,
+}
+
+impl<'a> SingleHit<'a> {
+    #[inline]
+    pub fn as_tag(&self) -> Option<&Tag> {
+        match self {
+            SingleHit::Ref(t) => Some(t),
+            SingleHit::Owned(t) => Some(t),
+            SingleHit::Multiple => None,
+        }
+    }
+
+    #[inline]
+    pub fn into_tag(self) -> Option<Tag> {
+        match self {
+            SingleHit::Ref(t) => Some(t.clone()),
+            SingleHit::Owned(t) => Some(t),
+            SingleHit::Multiple => None,
+        }
+    }
+}
+
+enum MutTarget<'a> {
+    Tag(&'a mut Tag),
+    Elem(&'a mut Tag, usize),
+    NotFound(usize),
+}
+
 impl NbtPath {
+    #[inline]
+    fn prefix_single_chain(&self, len: usize) -> bool {
+        self.single_chain || self.nodes[..len].iter().all(|n| !matches!(n, Node::AllElements | Node::MatchElement(_)))
+    }
+
+    /// Zero-allocation read-only traversal when `self.single_chain` is true.
+    fn read_single<'a>(&self, root: &'a Tag) -> Result<RHit<'a>, usize> {
+        let mut cur = RHit::Ref(root);
+        for (i, node) in self.nodes.iter().enumerate() {
+            let RHit::Ref(parent) = cur else {
+                return Err(i);
+            };
+            cur = match node {
+                Node::Key(name) => match parent {
+                    Tag::Compound(c) => match position_key(c, name) {
+                        Some(p) => RHit::Ref(&c[p].1),
+                        None => return Err(i),
+                    },
+                    _ => return Err(i),
+                },
+                Node::MatchKey(name, pattern) => match parent {
+                    Tag::Compound(c) => match position_key(c, name) {
+                        Some(p) if compare(pattern, &c[p].1) => RHit::Ref(&c[p].1),
+                        _ => return Err(i),
+                    },
+                    _ => return Err(i),
+                },
+                Node::MatchRoot(pattern) => {
+                    if matches!(parent, Tag::Compound(_)) && compare(pattern, parent) {
+                        RHit::Ref(parent)
+                    } else {
+                        return Err(i);
+                    }
+                }
+                Node::Index(index) => {
+                    if !is_collection(parent) {
+                        return Err(i);
+                    }
+                    let size = coll_len(parent) as i64;
+                    let actual = if *index < 0 { size + *index as i64 } else { *index as i64 };
+                    if actual < 0 || actual >= size {
+                        return Err(i);
+                    }
+                    let idx = actual as usize;
+                    match parent {
+                        Tag::List(l) => RHit::Ref(&l[idx]),
+                        _ => match coll_view(parent, idx) {
+                            Some(v) => RHit::Val(v),
+                            None => return Err(i),
+                        },
+                    }
+                }
+                Node::AllElements | Node::MatchElement(_) => return Err(i),
+            };
+        }
+        Ok(cur)
+    }
+
+    /// Zero-allocation mutable traversal for the first `count` single-hit nodes.
+    fn walk_mut_single<'a>(&self, root: &'a mut Tag, create: bool, count: usize, leaf: &Tag) -> MutTarget<'a> {
+        let n = self.nodes.len();
+        let mut cur = root;
+        for i in 0..count {
+            let node = &self.nodes[i];
+            match node {
+                Node::Key(name) => {
+                    let Tag::Compound(c) = cur else {
+                        return MutTarget::NotFound(i);
+                    };
+                    if let Some(p) = position_key(c, name) {
+                        cur = &mut c[p].1;
+                    } else if create {
+                        let fill = if i + 1 < n { self.nodes[i + 1].preferred_parent() } else { leaf.clone() };
+                        c.push((name.clone(), fill));
+                        let last = c.len() - 1;
+                        cur = &mut c[last].1;
+                    } else {
+                        return MutTarget::NotFound(i);
+                    }
+                }
+                Node::MatchKey(name, pattern) => {
+                    let Tag::Compound(c) = cur else {
+                        return MutTarget::NotFound(i);
+                    };
+                    if let Some(p) = position_key(c, name) {
+                        if compare(pattern, &c[p].1) {
+                            cur = &mut c[p].1;
+                        } else {
+                            return MutTarget::NotFound(i);
+                        }
+                    } else if create {
+                        c.push((name.clone(), pattern.clone()));
+                        let last = c.len() - 1;
+                        cur = &mut c[last].1;
+                    } else {
+                        return MutTarget::NotFound(i);
+                    }
+                }
+                Node::MatchRoot(pattern) => {
+                    if !(matches!(cur, Tag::Compound(_)) && compare(pattern, cur)) {
+                        return MutTarget::NotFound(i);
+                    }
+                }
+                Node::Index(index) => {
+                    if !is_collection(cur) {
+                        return MutTarget::NotFound(i);
+                    }
+                    let size = coll_len(cur) as i64;
+                    let actual = if *index < 0 { size + *index as i64 } else { *index as i64 };
+                    if actual < 0 || actual >= size {
+                        return MutTarget::NotFound(i);
+                    }
+                    let idx = actual as usize;
+                    match cur {
+                        Tag::List(l) => cur = &mut l[idx],
+                        other => {
+                            if i + 1 == count {
+                                return MutTarget::Elem(other, idx);
+                            }
+                            return MutTarget::NotFound(i + 1);
+                        }
+                    }
+                }
+                Node::AllElements | Node::MatchElement(_) => return MutTarget::NotFound(i),
+            }
+        }
+        MutTarget::Tag(cur)
+    }
+
     /// `NbtPath.get`: every match; `nothing_found` when a level is empty.
     pub fn get(&self, root: &Tag) -> CmdResult<Vec<Tag>> {
+        if self.single_chain {
+            return match self.read_single(root) {
+                Ok(h) => Ok(vec![h.into_tag()]),
+                Err(node) => Err(self.not_found(node)),
+            };
+        }
         match self.read_walk(root) {
             Ok(hits) => Ok(hits.into_iter().map(RHit::into_tag).collect()),
             Err(node) => Err(self.not_found(node)),
         }
     }
 
+    /// Reads without allocating a `Vec` or cloning container branches when at most one tag matches.
+    pub fn get_single<'a>(&self, root: &'a Tag) -> CmdResult<SingleHit<'a>> {
+        if self.single_chain {
+            return match self.read_single(root) {
+                Ok(RHit::Ref(t)) => Ok(SingleHit::Ref(t)),
+                Ok(RHit::Val(v)) => Ok(SingleHit::Owned(v)),
+                Err(node) => Err(self.not_found(node)),
+            };
+        }
+        let mut hits = match self.read_walk(root) {
+            Ok(h) => h,
+            Err(node) => return Err(self.not_found(node)),
+        };
+        if hits.len() > 1 {
+            return Ok(SingleHit::Multiple);
+        }
+        match hits.pop() {
+            Some(RHit::Ref(t)) => Ok(SingleHit::Ref(t)),
+            Some(RHit::Val(v)) => Ok(SingleHit::Owned(v)),
+            None => Err(CmdError::key("arguments.nbtpath.nothing_found")),
+        }
+    }
+
     /// `NbtPath.countMatching`: number of matches, 0 when nothing matches.
     pub fn count_matching(&self, root: &Tag) -> i32 {
+        if self.single_chain {
+            return i32::from(self.read_single(root).is_ok());
+        }
         self.read_walk(root).map_or(0, |hits| hits.len() as i32)
     }
 
@@ -724,6 +924,19 @@ impl NbtPath {
         }
         if n == 0 {
             return Ok(0);
+        }
+        if self.prefix_single_chain(n - 1) {
+            return match self.walk_mut_single(root, true, n - 1, &Tag::List(Vec::new())) {
+                MutTarget::Tag(parent) => Ok(set_tag(&self.nodes[n - 1], parent, value)),
+                MutTarget::Elem(..) => Ok(0),
+                MutTarget::NotFound(i) => {
+                    if i < n - 1 {
+                        Err(self.not_found(i))
+                    } else {
+                        Ok(0)
+                    }
+                }
+            };
         }
         let parents = self.walk_mut(root, true, n - 1, n - 1, &Tag::List(Vec::new()))?;
         let last = &self.nodes[n - 1];
@@ -748,6 +961,38 @@ impl NbtPath {
         }
         if n == 0 {
             return Ok(0);
+        }
+        if self.single_chain {
+            let target = match self.walk_mut_single(root, true, n, &Tag::List(Vec::new())) {
+                MutTarget::Tag(t) => t,
+                MutTarget::Elem(arr, idx) => {
+                    let desc = coll_view(arr, idx).map(|v| snbt::to_snbt(&v)).unwrap_or_default();
+                    return Err(expected_list(desc));
+                }
+                MutTarget::NotFound(i) => {
+                    if i < n - 1 {
+                        return Err(self.not_found(i));
+                    }
+                    return Ok(0);
+                }
+            };
+            if !is_collection(target) {
+                return Err(expected_list(snbt::to_snbt(target)));
+            }
+            let size = coll_len(target) as i64;
+            let mut actual = if index < 0 { size + index as i64 + 1 } else { index as i64 };
+            let mut modified = false;
+            for v in values {
+                match coll_add(target, actual, v) {
+                    Ok(true) => {
+                        actual += 1;
+                        modified = true;
+                    }
+                    Ok(false) => {}
+                    Err(()) => return Err(CmdError::tr("commands.data.modify.invalid_index", vec![lit(actual)])),
+                }
+            }
+            return Ok(i32::from(modified));
         }
         let targets = self.walk_mut(root, true, n, n - 1, &Tag::List(Vec::new()))?;
         let mut modified_count = 0;
@@ -793,6 +1038,12 @@ impl NbtPath {
         if n == 0 {
             return 0;
         }
+        if self.prefix_single_chain(n - 1) {
+            return match self.walk_mut_single(root, false, n - 1, &Tag::List(Vec::new())) {
+                MutTarget::Tag(parent) => remove_tag(&self.nodes[n - 1], parent),
+                MutTarget::Elem(..) | MutTarget::NotFound(_) => 0,
+            };
+        }
         let parents = match self.walk_mut(root, false, n - 1, 0, &Tag::List(Vec::new())) {
             Ok(p) => p,
             Err(_) => return 0,
@@ -829,6 +1080,20 @@ impl NbtPath {
         let n = self.nodes.len();
         if n == 0 {
             return Ok(f(root));
+        }
+        if self.single_chain {
+            let throw_upto = if create { n - 1 } else { n };
+            return match self.walk_mut_single(root, create, n, leaf) {
+                MutTarget::Tag(t) => Ok(f(t)),
+                MutTarget::Elem(arr, idx) => Ok(coll_view(arr, idx).map_or(0, |mut v| f(&mut v))),
+                MutTarget::NotFound(i) => {
+                    if i < throw_upto {
+                        Err(self.not_found(i))
+                    } else {
+                        Ok(0)
+                    }
+                }
+            };
         }
         let hits = if create {
             self.walk_mut(root, true, n, n - 1, leaf)?
@@ -893,7 +1158,7 @@ impl NbtPath {
         let mut hits = vec![Hit::At(Vec::new())];
         for i in 0..count {
             let node = &self.nodes[i];
-            let fill = if i + 1 < n { self.nodes[i + 1].preferred_parent() } else { leaf.clone() };
+            let mut fill_buf: Option<Tag> = None;
             let mut next = Vec::new();
             for hit in hits {
                 let loc = match hit {
@@ -905,7 +1170,14 @@ impl NbtPath {
                     Some(p) => p,
                     None => continue,
                 };
-                let made = if create { ensure(node, parent, &fill) } else { None };
+                let made = if create {
+                    let fill = fill_buf.get_or_insert_with(|| {
+                        if i + 1 < n { self.nodes[i + 1].preferred_parent() } else { leaf.clone() }
+                    });
+                    ensure(node, parent, fill)
+                } else {
+                    None
+                };
                 let selected = match made {
                     Some(sel) => vec![sel],
                     None => sels(node, parent),
@@ -1111,5 +1383,129 @@ mod tests {
         }
         let mut r = root();
         assert!(path("a").set(&mut r, &deep).is_err());
+    }
+
+    #[test]
+    fn single_chain_fast_path_matches_general_walk() {
+        let sample = || {
+            compound(vec![
+                (
+                    "a",
+                    compound(vec![
+                        ("b", Tag::List(vec![Tag::Int(5), Tag::Int(6)])),
+                        ("m", compound(vec![("flag", Tag::Byte(1)), ("v", Tag::Int(7))])),
+                        ("arr", Tag::IntArray(vec![10, 20, 30])),
+                        ("bytes", Tag::ByteArray(vec![1, 2])),
+                    ]),
+                ),
+                ("c", Tag::Int(1)),
+            ])
+        };
+        let force_walk = |mut p: NbtPath| {
+            p.single_chain = false;
+            p
+        };
+        let paths = [
+            "",
+            "c",
+            "a.b[0]",
+            "a.b[-1]",
+            "a.b[9]",
+            "a.x.y",
+            "a.m{flag:1b}.v",
+            "a.m{flag:2b}.v",
+            "{c:1}.a.b[1]",
+            "{c:9}.a",
+            "a.arr[-1]",
+            "a.arr[1].sub",
+            "a.bytes[0]",
+        ];
+        let base = sample();
+        let norm = |r: CmdResult<Vec<Tag>>| r.map_err(|e| e.msg.plain_string());
+        let norm_i = |r: CmdResult<i32>| r.map_err(|e| e.msg.plain_string());
+        for ps in paths {
+            let p_fast = path(ps);
+            let p_gen = force_walk(p_fast.clone());
+            assert_eq!(norm(p_fast.get(&base)), norm(p_gen.get(&base)), "get {ps}");
+            assert_eq!(p_fast.count_matching(&base), p_gen.count_matching(&base), "count {ps}");
+
+            let gs = p_fast.get_single(&base).map(|h| h.into_tag().unwrap()).map_err(|e| e.msg.plain_string());
+            let exp = p_gen.get(&base).map(|mut v| v.pop().unwrap()).map_err(|e| e.msg.plain_string());
+            assert_eq!(gs, exp, "get_single {ps}");
+
+            let mut rf = sample();
+            let mut rg = sample();
+            assert_eq!(norm_i(p_fast.set(&mut rf, &Tag::Int(99))), norm_i(p_gen.set(&mut rg, &Tag::Int(99))), "set res {ps}");
+            assert_eq!(rf, rg, "set tag {ps}");
+
+            let mut rf = sample();
+            let mut rg = sample();
+            assert_eq!(
+                norm_i(p_fast.insert(0, &mut rf, &[Tag::Int(77)])),
+                norm_i(p_gen.insert(0, &mut rg, &[Tag::Int(77)])),
+                "insert res {ps}"
+            );
+            assert_eq!(rf, rg, "insert tag {ps}");
+
+            let mut rf = sample();
+            let mut rg = sample();
+            assert_eq!(p_fast.remove(&mut rf), p_gen.remove(&mut rg), "remove res {ps}");
+            assert_eq!(rf, rg, "remove tag {ps}");
+
+            for create in [false, true] {
+                let mut rf = sample();
+                let mut rg = sample();
+                let res_f = p_fast.modify_each_with(&mut rf, create, &Tag::compound(), &mut |t| {
+                    if let Tag::Int(n) = t {
+                        *n += 1;
+                        1
+                    } else {
+                        0
+                    }
+                });
+                let res_g = p_gen.modify_each_with(&mut rg, create, &Tag::compound(), &mut |t| {
+                    if let Tag::Int(n) = t {
+                        *n += 1;
+                        1
+                    } else {
+                        0
+                    }
+                });
+                assert_eq!(norm_i(res_f), norm_i(res_g), "modify_each({create}) res {ps}");
+                assert_eq!(rf, rg, "modify_each({create}) tag {ps}");
+            }
+        }
+        assert!(matches!(path("a.b[]").get_single(&base).unwrap(), SingleHit::Multiple));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_nbt_path_100k() {
+        let mut entries = Vec::with_capacity(500);
+        for i in 0..500 {
+            entries.push((format!("k{i:03}"), Tag::Int(i)));
+        }
+        entries.push((
+            "vars".to_string(),
+            compound(vec![
+                ("counter", Tag::Int(0)),
+                ("list", Tag::List((0..32).map(Tag::Int).collect())),
+            ]),
+        ));
+        let mut root = Tag::Compound(entries);
+        let p_get = path("vars.counter");
+        let p_list = path("vars.list[-1]");
+        let t0 = std::time::Instant::now();
+        let mut acc = 0i64;
+        for i in 0..100_000i32 {
+            let _ = p_get.set(&mut root, &Tag::Int(i));
+            if let Ok(hit) = p_list.get_single(&root) {
+                if let Some(Tag::Int(v)) = hit.as_tag() {
+                    acc += i64::from(*v);
+                }
+            }
+        }
+        eprintln!("nbt_path 100k set+get_single: {:?} (acc={acc})", t0.elapsed());
+        assert_eq!(acc, 3_100_000);
     }
 }

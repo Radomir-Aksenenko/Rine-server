@@ -749,6 +749,13 @@ impl Lvl for GameLvl<'_> {
         }
     }
 
+    fn height_world_surface(&self, x: i32, z: i32) -> i32 {
+        match self.chunk(ChunkPos::new(x >> 4, z >> 4)) {
+            Some(c) => c.world_surface[(x & 15) as usize + (z & 15) as usize * 16] as i32 + MIN_Y,
+            None => MIN_Y,
+        }
+    }
+
     fn rules(&self) -> Option<&crate::game::cmd::rules::GameRules> {
         Some(&self.g.rules)
     }
@@ -829,6 +836,12 @@ impl Lvl for View<'_> {
     }
     fn chest_viewers(&self, p: BlockPos) -> u8 {
         super::containers::viewers_at_pos(p)
+    }
+    fn height_world_surface(&self, x: i32, z: i32) -> i32 {
+        match self.g.world.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) {
+            Some(s) => s.chunk.world_surface[(x & 15) as usize + (z & 15) as usize * 16] as i32 + MIN_Y,
+            None => MIN_Y,
+        }
     }
     fn rand(&mut self) -> f32 {
         0.5
