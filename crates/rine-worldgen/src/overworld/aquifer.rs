@@ -175,6 +175,7 @@ impl<'a> Aquifer<'a> {
     /// `randomState.getOrCreateRandomFactory("minecraft:aquifer")`.
     pub(crate) fn new(
         o: &Overworld,
+        biomes: &super::BiomeMap<'a>,
         roots: &'a AquiferRoots,
         global: &'a GlobalFluid,
         rng: Positional,
@@ -231,6 +232,7 @@ impl<'a> Aquifer<'a> {
         };
         let max_adjusted = adjust_surface_level(aq.max_surface_level(
             o,
+            biomes,
             from_grid_x(min_grid_x, 0),
             from_grid_z(min_grid_z, 0),
             from_grid_x(max_grid_x, 9),
@@ -303,7 +305,7 @@ impl<'a> Aquifer<'a> {
         grid[((qi_z & 3) * 4 + (qi_x & 3)) as usize]
     }
 
-    fn max_surface_level(&mut self, o: &Overworld, min_bx: i32, min_bz: i32, max_bx: i32, max_bz: i32) -> i32 {
+    fn max_surface_level(&mut self, o: &Overworld, biomes: &super::BiomeMap<'a>, min_bx: i32, min_bz: i32, max_bx: i32, max_bz: i32) -> i32 {
         let min_qx = min_bx >> 2;
         let max_qx = max_bx >> 2;
         let min_qz = min_bz >> 2;
@@ -322,7 +324,14 @@ impl<'a> Aquifer<'a> {
             for gx in (min_qx >> 2)..=(max_qx >> 2) {
                 let qx0 = (gx << 2).max(min_qx);
                 let qx1 = ((gx << 2) + 3).min(max_qx);
-                let grid = o.chunk_surface_levels(gx, gz);
+                let owned_grid;
+                let grid = match biomes.surface_levels(gx, gz) {
+                    Some(g) => g,
+                    None => {
+                        owned_grid = o.chunk_surface_levels(gx, gz);
+                        &owned_grid
+                    }
+                };
                 for qz in qz0..=qz1 {
                     let row = ((qz - min_qz) * sx) as usize;
                     let g_row = ((qz & 3) * 4) as usize;
@@ -358,7 +367,15 @@ impl<'a> Aquifer<'a> {
         if global_fluid.at(y) == self.lava_state {
             return Some(self.lava_state);
         }
+        self.compute_substance_inner(o, s, x, y, z, density)
+    }
 
+    #[inline]
+    pub(crate) fn compute_substance_mid(&mut self, o: &Overworld, s: &mut Samplers, x: i32, y: i32, z: i32, density: f64) -> Option<Blk> {
+        self.compute_substance_inner(o, s, x, y, z, density)
+    }
+
+    fn compute_substance_inner(&mut self, o: &Overworld, s: &mut Samplers, x: i32, y: i32, z: i32, density: f64) -> Option<Blk> {
         if self.cached_x != x || self.cached_z != z || y < self.cached_y_lo || y > self.cached_y_hi {
             let y_anchor = grid_y(y + 1);
             let x_anchor = grid_x(x - 5);
@@ -399,15 +416,12 @@ impl<'a> Aquifer<'a> {
             self.cached_y_hi = y_anchor * 12 + 10;
         }
 
-        let mut dists = [0i32; 12];
-        for slot in 0..12 {
-            let dy = self.cell_y[slot] - y;
-            dists[slot] = self.cell_xz_sq[slot].wrapping_add(dy.wrapping_mul(dy));
-        }
         let mut k1 = u32::MAX;
         let mut k2 = u32::MAX;
         let mut k3 = u32::MAX;
-        for (slot, &d) in dists.iter().enumerate() {
+        for slot in 0..12 {
+            let dy = self.cell_y[slot] - y;
+            let d = self.cell_xz_sq[slot].wrapping_add(dy.wrapping_mul(dy));
             let key = ((d as u32) << 4) | (15 - slot as u32);
             if key < k1 {
                 k3 = k2;

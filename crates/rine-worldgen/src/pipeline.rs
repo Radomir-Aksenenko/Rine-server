@@ -223,11 +223,9 @@ impl Pipeline {
 
     /// The carved proto chunk and its worldgen heights. Not cached: the scheduler keeps each chunk once.
     pub fn proto(&self, cx: i32, cz: i32) -> Proto {
-        let (chunk, _mask) = self.overworld.generate_carved(cx, cz);
-        #[cfg(test)]
-        let (wg, heights) = self.decorator.proto_heights_packed(&chunk);
+        let (chunk, _mask, wg, heights, _) = self.overworld.generate_carved_with_heights(cx, cz, self.decorator.tags(), true);
         #[cfg(not(test))]
-        let (wg, _heights) = self.decorator.proto_heights_packed(&chunk);
+        let _ = heights;
         Proto {
             chunk,
             wg: [wg[..256].to_vec(), wg[256..512].to_vec()],
@@ -237,9 +235,9 @@ impl Pipeline {
     }
 
     fn proto_raw(&self, cx: i32, cz: i32) -> RawProto {
-        let (chunk, max_y) = self.overworld.generate_carved_raw_with_max_y(cx, cz);
-        let (wg, heights, max_ocean_floor_wg) = self.decorator.proto_heights_packed_from(&chunk, max_y);
-        let biome_mask = crate::feature::chunk_biome_mask(&chunk.biomes);
+        let (chunk, biome_mask, wg, heights, max_ocean_floor_wg) = self
+            .overworld
+            .generate_carved_with_heights(cx, cz, self.decorator.tags(), false);
         RawProto { chunk, biome_mask, wg, max_ocean_floor_wg, heights }
     }
 

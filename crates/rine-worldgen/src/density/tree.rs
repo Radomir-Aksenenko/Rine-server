@@ -793,16 +793,17 @@ impl Tree {
             && matches!(self.nodes[s as usize], Node::FindTopSurface { .. })
     }
 
-    /// Evaluates the coarse input grid of a `Cache/Interpolated` toggle node over `vol` to prune
-    /// an entire ore vein before sampling any dense block arrays. Returns `None` if unsupported.
-    pub(crate) fn eval_toggle_coarse_active(
+    /// Evaluates the coarse input grid of a `Cache/Interpolated` toggle node over `vol` to find the
+    /// active block Y range `[y0, y1)` where an ore vein can appear. Returns `None` if unsupported,
+    /// `Some(None)` if empty everywhere, or `Some(Some((y0, y1)))` for the active Y span.
+    pub(crate) fn eval_toggle_coarse_y_range(
         &self,
         toggle_id: u32,
         ctx: &mut Ctx,
         vol: &Vol,
         need_ge: bool,
         threshold: f32,
-    ) -> Option<bool> {
+    ) -> Option<Option<(i32, i32)>> {
         let Node::Interpolated(info) = &self.nodes[self.peel_cache(toggle_id) as usize] else {
             return None;
         };
@@ -835,17 +836,42 @@ impl Tree {
         for &v in &buf {
             if !v.is_finite() {
                 ctx.put_buf(buf);
-                return Some(true);
+                return Some(Some((vol.my, vol.my + vol.sy)));
             }
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        ctx.put_buf(buf);
         let eps = lo.abs().max(hi.abs()) * 1e-4 + 1e-4;
-        if need_ge {
-            Some(hi + eps >= threshold)
+        if (need_ge && hi + eps < threshold) || (!need_ge && lo - eps > -threshold) {
+            ctx.put_buf(buf);
+            return Some(None);
+        }
+        let cols = (cell_vol.sx * cell_vol.sz) as usize;
+        let sy = cell_vol.sy as usize;
+        let mut min_iy = cell_vol.sy;
+        let mut max_iy = -1i32;
+        for col in 0..cols {
+            let base = col * sy;
+            for iy in 0..sy {
+                let v = buf[base + iy];
+                let active = if need_ge { v + eps >= threshold } else { v - eps <= -threshold };
+                if active {
+                    let yi = iy as i32;
+                    min_iy = min_iy.min(yi);
+                    max_iy = max_iy.max(yi);
+                }
+            }
+        }
+        ctx.put_buf(buf);
+        if max_iy < 0 {
+            return Some(None);
+        }
+        let active_y0 = cell_vol.block_y((min_iy - 1).max(0)).max(vol.my);
+        let active_y1 = (cell_vol.block_y(max_iy) + cy).min(vol.my + vol.sy);
+        if active_y0 >= active_y1 {
+            Some(None)
         } else {
-            Some(lo - eps <= -threshold)
+            Some(Some((active_y0, active_y1)))
         }
     }
 
@@ -1222,23 +1248,22 @@ impl Tree {
                     }
                     let band_cells = cols * (b_hi - b_lo + 1) as usize;
                     if self.supports_masked[*b as usize] && need_cnt * 5 < band_cells * 3 {
+                        use std::mem::MaybeUninit;
                         let total = vol.size();
-                        let mut need_stack = [0u8; 2048];
+                        let mut need_stack = [const { MaybeUninit::<u8>::uninit() }; 2048];
                         let mut need_heap = Vec::new();
-                        let need: &mut [u8] = if total <= 2048 {
-                            &mut need_stack[..total]
-                        } else {
-                            need_heap.resize(total, 0);
-                            &mut need_heap
-                        };
-                        for col in 0..cols {
-                            let base = col * sy;
-                            for iy in b_lo as usize..=b_hi as usize {
-                                if !(out[base + iy] <= *right_min) {
-                                    need[base + iy] = 1;
-                                }
+                        let need: &[u8] = if total <= 2048 {
+                            for (dst, &v) in need_stack[..total].iter_mut().zip(out.iter()) {
+                                dst.write(u8::from(!(v <= *right_min)));
                             }
-                        }
+                            unsafe { std::slice::from_raw_parts(need_stack.as_ptr() as *const u8, total) }
+                        } else {
+                            need_heap.reserve_exact(total);
+                            for &v in out.iter() {
+                                need_heap.push(u8::from(!(v <= *right_min)));
+                            }
+                            &need_heap
+                        };
                         let mut r = ctx.take_buf(total);
                         self.volume_masked(*b, ctx, vol, need, 1, &mut r);
                         for col in 0..cols {
@@ -1703,22 +1728,32 @@ impl Tree {
                     (Some(ic), None) => {
                         let band_cells = cols * (out_hi - out_lo + 1) as usize;
                         if self.supports_masked[*out_range as usize] && out_cnt * 5 < band_cells * 3 {
+                            use std::mem::MaybeUninit;
                             let total = vol.size();
-                            let mut sel_stack = [0u8; 2048];
+                            let mut sel_stack = [const { MaybeUninit::<u8>::uninit() }; 2048];
                             let mut sel_heap = Vec::new();
-                            let sel: &mut [u8] = if total <= 2048 {
-                                &mut sel_stack[..total]
-                            } else {
-                                sel_heap.resize(total, 0);
-                                &mut sel_heap
-                            };
-                            for (i, &v) in inp.iter().enumerate() {
-                                if v >= *min && v < *max {
-                                    out[i] = ic;
-                                } else {
-                                    sel[i] = 1;
+                            let sel: &[u8] = if total <= 2048 {
+                                for ((dst, o), &v) in sel_stack[..total].iter_mut().zip(out.iter_mut()).zip(inp.iter()) {
+                                    if v >= *min && v < *max {
+                                        *o = ic;
+                                        dst.write(0);
+                                    } else {
+                                        dst.write(1);
+                                    }
                                 }
-                            }
+                                unsafe { std::slice::from_raw_parts(sel_stack.as_ptr() as *const u8, total) }
+                            } else {
+                                sel_heap.reserve_exact(total);
+                                for (o, &v) in out.iter_mut().zip(inp.iter()) {
+                                    if v >= *min && v < *max {
+                                        *o = ic;
+                                        sel_heap.push(0);
+                                    } else {
+                                        sel_heap.push(1);
+                                    }
+                                }
+                                &sel_heap
+                            };
                             ctx.put_buf(inp);
                             self.volume_masked(*out_range, ctx, vol, sel, 1, out);
                             return;
@@ -1743,22 +1778,32 @@ impl Tree {
                     (None, Some(oc)) => {
                         let band_cells = cols * (in_hi - in_lo + 1) as usize;
                         if self.supports_masked[*in_range as usize] && in_cnt * 5 < band_cells * 3 {
+                            use std::mem::MaybeUninit;
                             let total = vol.size();
-                            let mut sel_stack = [0u8; 2048];
+                            let mut sel_stack = [const { MaybeUninit::<u8>::uninit() }; 2048];
                             let mut sel_heap = Vec::new();
-                            let sel: &mut [u8] = if total <= 2048 {
-                                &mut sel_stack[..total]
-                            } else {
-                                sel_heap.resize(total, 0);
-                                &mut sel_heap
-                            };
-                            for (i, &v) in inp.iter().enumerate() {
-                                if v >= *min && v < *max {
-                                    sel[i] = 1;
-                                } else {
-                                    out[i] = oc;
+                            let sel: &[u8] = if total <= 2048 {
+                                for ((dst, o), &v) in sel_stack[..total].iter_mut().zip(out.iter_mut()).zip(inp.iter()) {
+                                    if v >= *min && v < *max {
+                                        dst.write(1);
+                                    } else {
+                                        *o = oc;
+                                        dst.write(0);
+                                    }
                                 }
-                            }
+                                unsafe { std::slice::from_raw_parts(sel_stack.as_ptr() as *const u8, total) }
+                            } else {
+                                sel_heap.reserve_exact(total);
+                                for (o, &v) in out.iter_mut().zip(inp.iter()) {
+                                    if v >= *min && v < *max {
+                                        sel_heap.push(1);
+                                    } else {
+                                        *o = oc;
+                                        sel_heap.push(0);
+                                    }
+                                }
+                                &sel_heap
+                            };
                             ctx.put_buf(inp);
                             self.volume_masked(*in_range, ctx, vol, sel, 1, out);
                             return;
@@ -1786,18 +1831,22 @@ impl Tree {
                         let use_i_mask = self.supports_masked[*in_range as usize] && in_cnt * 5 < i_band * 3;
                         let use_o_mask = self.supports_masked[*out_range as usize] && out_cnt * 5 < o_band * 3;
                         if use_i_mask || use_o_mask {
+                            use std::mem::MaybeUninit;
                             let total = vol.size();
-                            let mut sel_stack = [0u8; 2048];
+                            let mut sel_stack = [const { MaybeUninit::<u8>::uninit() }; 2048];
                             let mut sel_heap = Vec::new();
-                            let sel: &mut [u8] = if total <= 2048 {
-                                &mut sel_stack[..total]
+                            let sel: &[u8] = if total <= 2048 {
+                                for (dst, &v) in sel_stack[..total].iter_mut().zip(inp.iter()) {
+                                    dst.write(if v >= *min && v < *max { 1 } else { 2 });
+                                }
+                                unsafe { std::slice::from_raw_parts(sel_stack.as_ptr() as *const u8, total) }
                             } else {
-                                sel_heap.resize(total, 0);
-                                &mut sel_heap
+                                sel_heap.reserve_exact(total);
+                                for &v in inp.iter() {
+                                    sel_heap.push(if v >= *min && v < *max { 1 } else { 2 });
+                                }
+                                &sel_heap
                             };
-                            for (i, &v) in inp.iter().enumerate() {
-                                sel[i] = if v >= *min && v < *max { 1 } else { 2 };
-                            }
                             ctx.put_buf(inp);
                             if use_i_mask {
                                 self.volume_masked(*in_range, ctx, vol, sel, 1, out);
@@ -1982,6 +2031,49 @@ impl Tree {
                 self.volume(*shift_x, ctx, vol, out);
                 let sz_buf = self.tmp(*shift_z, ctx, vol);
                 let n = &self.noises[*noise];
+                if *ys == 0.0 && vol.sy == 1 {
+                    use std::mem::MaybeUninit;
+                    let total = vol.size();
+                    let mut xs_stack = [const { MaybeUninit::<f64>::uninit() }; 64];
+                    let mut zs_stack = [const { MaybeUninit::<f64>::uninit() }; 64];
+                    let mut xs_heap = Vec::new();
+                    let mut zs_heap = Vec::new();
+                    let (xs, zs): (&[f64], &[f64]) = if total <= 64 {
+                        let mut index = 0usize;
+                        for z in 0..vol.sz {
+                            let base_z = vol.block_z(z) as f64 * xz;
+                            for x in 0..vol.sx {
+                                let base_x = vol.block_x(x) as f64 * xz;
+                                xs_stack[index].write(base_x + out[index] as f64);
+                                zs_stack[index].write(base_z + sz_buf[index] as f64);
+                                index += 1;
+                            }
+                        }
+                        unsafe {
+                            (
+                                std::slice::from_raw_parts(xs_stack.as_ptr() as *const f64, total),
+                                std::slice::from_raw_parts(zs_stack.as_ptr() as *const f64, total),
+                            )
+                        }
+                    } else {
+                        xs_heap.reserve_exact(total);
+                        zs_heap.reserve_exact(total);
+                        let mut index = 0usize;
+                        for z in 0..vol.sz {
+                            let base_z = vol.block_z(z) as f64 * xz;
+                            for x in 0..vol.sx {
+                                let base_x = vol.block_x(x) as f64 * xz;
+                                xs_heap.push(base_x + out[index] as f64);
+                                zs_heap.push(base_z + sz_buf[index] as f64);
+                                index += 1;
+                            }
+                        }
+                        (&xs_heap, &zs_heap)
+                    };
+                    n.eval_points_y0(xs, zs, out);
+                    ctx.put_buf(sz_buf);
+                    return;
+                }
                 let mut index = 0usize;
                 for z in 0..vol.sz {
                     let base_z = vol.block_z(z) as f64 * xz;

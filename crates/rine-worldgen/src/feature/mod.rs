@@ -887,19 +887,6 @@ impl Decorator {
         heightmap::wg_heights(&chunk.blocks, &self.tags, self.min_y, self.height)
     }
 
-    pub(crate) fn proto_heights_packed(&self, chunk: &ChunkBlocks) -> (Arc<[i32; 512]>, Box<[i32; 1024]>) {
-        heightmap::prime_proto_heights_packed(&chunk.blocks, &self.tags, self.min_y, self.height)
-    }
-
-    pub(crate) fn proto_heights_packed_from(
-        &self,
-        chunk: &ChunkBlocks,
-        max_surface_y: i32,
-    ) -> (Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
-        let start_rel = (max_surface_y - self.min_y).clamp(0, self.height) as usize;
-        heightmap::prime_proto_heights_packed_from(&chunk.blocks, &self.tags, self.min_y, self.height, start_rel)
-    }
-
     /// Decorates the centre chunk of the 3x3 `chunks` (raster order, centre at index 4). Writes
     /// from the centre may land in all nine chunks; the nine are updated in place. `wg` holds the
     /// terrain-end worldgen heights of the nine chunks (`wg_heights` of their protos).

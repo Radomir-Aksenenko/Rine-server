@@ -162,28 +162,43 @@ fn sample_and_lerp(
     rz: f32,
     original_ry: f32,
 ) -> f32 {
-    let p = |v: i32| base.permute(v);
-    let x0 = p(x);
-    let x1 = p(x.wrapping_add(1));
-    let xy00 = p(x0.wrapping_add(y));
-    let xy01 = p(x0.wrapping_add(y).wrapping_add(1));
-    let xy10 = p(x1.wrapping_add(y));
-    let xy11 = p(x1.wrapping_add(y).wrapping_add(1));
+    let fx = (x & 0xFF) as usize;
+    let fy = (y & 0xFF) as usize;
+    let fz = (z & 0xFF) as usize;
+    let x0 = base.perms[fx] as usize;
+    let x1 = base.perms[fx + 1] as usize;
+    let a0 = (x0 + fy) & 0xFF;
+    let a1 = (x1 + fy) & 0xFF;
+    let xy00 = base.perms[a0] as usize;
+    let xy01 = base.perms[a0 + 1] as usize;
+    let xy10 = base.perms[a1] as usize;
+    let xy11 = base.perms[a1 + 1] as usize;
+    let i00 = (xy00 + fz) & 0xFF;
+    let i10 = (xy10 + fz) & 0xFF;
+    let i01 = (xy01 + fz) & 0xFF;
+    let i11 = (xy11 + fz) & 0xFF;
 
-    let dot = |g: (f32, f32, f32), dx: f32, dy: f32, dz: f32| g.0 * dx + g.1 * dy + g.2 * dz;
-    let d000 = dot(base.grad(xy00.wrapping_add(z)), rx, ry, rz);
-    let d100 = dot(base.grad(xy10.wrapping_add(z)), rx - 1.0, ry, rz);
-    let d010 = dot(base.grad(xy01.wrapping_add(z)), rx, ry - 1.0, rz);
-    let d110 = dot(base.grad(xy11.wrapping_add(z)), rx - 1.0, ry - 1.0, rz);
-    let d001 = dot(base.grad(xy00.wrapping_add(z).wrapping_add(1)), rx, ry, rz - 1.0);
-    let d101 = dot(base.grad(xy10.wrapping_add(z).wrapping_add(1)), rx - 1.0, ry, rz - 1.0);
-    let d011 = dot(base.grad(xy01.wrapping_add(z).wrapping_add(1)), rx, ry - 1.0, rz - 1.0);
-    let d111 = dot(
-        base.grad(xy11.wrapping_add(z).wrapping_add(1)),
-        rx - 1.0,
-        ry - 1.0,
-        rz - 1.0,
-    );
+    let g000 = GRADIENT_F32[(base.perms[i00] & 15) as usize];
+    let g100 = GRADIENT_F32[(base.perms[i10] & 15) as usize];
+    let g010 = GRADIENT_F32[(base.perms[i01] & 15) as usize];
+    let g110 = GRADIENT_F32[(base.perms[i11] & 15) as usize];
+    let g001 = GRADIENT_F32[(base.perms[i00 + 1] & 15) as usize];
+    let g101 = GRADIENT_F32[(base.perms[i10 + 1] & 15) as usize];
+    let g011 = GRADIENT_F32[(base.perms[i01 + 1] & 15) as usize];
+    let g111 = GRADIENT_F32[(base.perms[i11 + 1] & 15) as usize];
+
+    let rx1 = rx - 1.0;
+    let ry1 = ry - 1.0;
+    let rz1 = rz - 1.0;
+    let dot = |g: (f32, f32, f32), dx: f32, dy: f32, dz: f32| (g.0 * dx + g.1 * dy) + g.2 * dz;
+    let d000 = dot(g000, rx, ry, rz);
+    let d100 = dot(g100, rx1, ry, rz);
+    let d010 = dot(g010, rx, ry1, rz);
+    let d110 = dot(g110, rx1, ry1, rz);
+    let d001 = dot(g001, rx, ry, rz1);
+    let d101 = dot(g101, rx1, ry, rz1);
+    let d011 = dot(g011, rx, ry1, rz1);
+    let d111 = dot(g111, rx1, ry1, rz1);
 
     let xa = smoothstep(rx);
     let ya = smoothstep(original_ry);
@@ -408,6 +423,94 @@ impl NoiseStack {
             value += layer.amplitude * layer.noise.get_value_2d(x * f, y * f);
         }
         value
+    }
+
+    /// Evaluates `get_value(nx, 0.0, nz)` for a slice of arbitrary `(nx, nz)` points with octaves on the outer loop.
+    pub fn eval_points_y0(&self, xs: &[f64], zs: &[f64], out: &mut [f32]) {
+        debug_assert_eq!(xs.len(), zs.len());
+        debug_assert_eq!(xs.len(), out.len());
+        out.fill(0.0);
+        for layer in &self.layers {
+            let f = layer.frequency;
+            let amp = layer.amplitude;
+            match &layer.noise {
+                Octave::Perlin(p) => {
+                    let base = &p.base;
+                    let y = base.offset_y;
+                    let floor_y = floor(y);
+                    let fy = (floor_y & 0xFF) as usize;
+                    let ry = (y - floor_y as f64) as f32;
+                    let ry1 = ry - 1.0;
+                    let ya = smoothstep(ry);
+                    let mut gy0 = [0f32; 16];
+                    let mut gy1 = [0f32; 16];
+                    for h in 0..16 {
+                        let gy = GRAD_Y[h];
+                        gy0[h] = gy * ry;
+                        gy1[h] = gy * ry1;
+                    }
+                    for (o, (&nx, &nz)) in out.iter_mut().zip(xs.iter().zip(zs.iter())) {
+                        let x = wrap(nx * f) + base.offset_x;
+                        let z = wrap(nz * f) + base.offset_z;
+                        let floor_x = floor(x);
+                        let floor_z = floor(z);
+                        let rx = (x - floor_x as f64) as f32;
+                        let rx1 = rx - 1.0;
+                        let rz = (z - floor_z as f64) as f32;
+                        let rz1 = rz - 1.0;
+                        let fx = (floor_x & 0xFF) as usize;
+                        let fz = (floor_z & 0xFF) as usize;
+                        let x0 = base.perms[fx] as usize;
+                        let x1 = base.perms[fx + 1] as usize;
+                        let a0 = (x0 + fy) & 0xFF;
+                        let a1 = (x1 + fy) & 0xFF;
+                        let xy00 = base.perms[a0] as usize;
+                        let xy01 = base.perms[a0 + 1] as usize;
+                        let xy10 = base.perms[a1] as usize;
+                        let xy11 = base.perms[a1 + 1] as usize;
+                        let i00 = (xy00 + fz) & 0xFF;
+                        let i10 = (xy10 + fz) & 0xFF;
+                        let i01 = (xy01 + fz) & 0xFF;
+                        let i11 = (xy11 + fz) & 0xFF;
+                        let h0 = (base.perms[i00] & 15) as usize;
+                        let h1 = (base.perms[i10] & 15) as usize;
+                        let h2 = (base.perms[i01] & 15) as usize;
+                        let h3 = (base.perms[i11] & 15) as usize;
+                        let h4 = (base.perms[i00 + 1] & 15) as usize;
+                        let h5 = (base.perms[i10 + 1] & 15) as usize;
+                        let h6 = (base.perms[i01 + 1] & 15) as usize;
+                        let h7 = (base.perms[i11 + 1] & 15) as usize;
+                        let g0 = GRAD_XZ[h0];
+                        let g1 = GRAD_XZ[h1];
+                        let g2 = GRAD_XZ[h2];
+                        let g3 = GRAD_XZ[h3];
+                        let g4 = GRAD_XZ[h4];
+                        let g5 = GRAD_XZ[h5];
+                        let g6 = GRAD_XZ[h6];
+                        let g7 = GRAD_XZ[h7];
+                        let val = lerp3(
+                            smoothstep(rx),
+                            ya,
+                            smoothstep(rz),
+                            (g0.0 * rx + gy0[h0]) + g0.1 * rz,
+                            (g1.0 * rx1 + gy0[h1]) + g1.1 * rz,
+                            (g2.0 * rx + gy1[h2]) + g2.1 * rz,
+                            (g3.0 * rx1 + gy1[h3]) + g3.1 * rz,
+                            (g4.0 * rx + gy0[h4]) + g4.1 * rz1,
+                            (g5.0 * rx1 + gy0[h5]) + g5.1 * rz1,
+                            (g6.0 * rx + gy1[h6]) + g6.1 * rz1,
+                            (g7.0 * rx1 + gy1[h7]) + g7.1 * rz1,
+                        );
+                        *o = *o + amp * val;
+                    }
+                }
+                Octave::Smeared(_) => {
+                    for (o, (&nx, &nz)) in out.iter_mut().zip(xs.iter().zip(zs.iter())) {
+                        *o = *o + amp * layer.noise.get_value(nx * f, 0.0, nz * f);
+                    }
+                }
+            }
+        }
     }
 
     /// Sound upper bound on `|self.get_value(...)|` across all coordinates.

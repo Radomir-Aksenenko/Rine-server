@@ -201,6 +201,68 @@ pub(crate) fn prime_proto_heights_packed_from(
     (Arc::new(wg), finals, max_ocean)
 }
 
+/// Primes both worldgen heightmaps (`wg`) and all four `FINAL` heightmaps from column-major `col_blocks`
+/// (`col * h + rel`) using `heights` (`x * 16 + z`) as upper bound.
+pub(crate) fn prime_proto_heights_col_major(
+    col_blocks: &[u16],
+    heights: &[i32; 256],
+    tags: &Tags,
+    min_y: i32,
+    height: i32,
+) -> (Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
+    let mut wg = [min_y; 512];
+    let mut finals = Box::new([min_y; 1024]);
+    let h = height as usize;
+    let air_opaque = tags.opaque_mask(0);
+    let mut max_ocean = min_y;
+
+    for z in 0..16usize {
+        for x in 0..16usize {
+            let col = z * 16 + x;
+            let start_rel = if air_opaque == 0 {
+                (heights[x * 16 + z] - min_y).clamp(0, height) as usize
+            } else {
+                h
+            };
+            let slice = &col_blocks[col * h..col * h + start_rel];
+            let mut done = 0u8;
+            for rel in (0..start_rel).rev() {
+                let new_bits = tags.opaque_mask(slice[rel]) & !done & 0x3F;
+                if new_bits != 0 {
+                    let y1 = min_y + rel as i32 + 1;
+                    if new_bits & 1 != 0 {
+                        wg[col] = y1;
+                    }
+                    if new_bits & 2 != 0 {
+                        wg[256 + col] = y1;
+                        if y1 > max_ocean {
+                            max_ocean = y1;
+                        }
+                    }
+                    if new_bits & 4 != 0 {
+                        finals[col] = y1;
+                    }
+                    if new_bits & 8 != 0 {
+                        finals[256 + col] = y1;
+                    }
+                    if new_bits & 16 != 0 {
+                        finals[512 + col] = y1;
+                    }
+                    if new_bits & 32 != 0 {
+                        finals[768 + col] = y1;
+                    }
+                    done |= new_bits;
+                    if done == 0x3F {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (Arc::new(wg), finals, max_ocean)
+}
+
 /// Primes the four `FINAL` heightmaps in a single top-down pass.
 pub(crate) fn prime_final_heights(blocks: &[u16], tags: &Tags, min_y: i32, height: i32) -> Box<[i32; 1024]> {
     let mut finals = Box::new([min_y; 1024]);

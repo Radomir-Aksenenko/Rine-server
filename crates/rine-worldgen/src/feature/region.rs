@@ -2,8 +2,13 @@
 //! writes over nine chunks, the heightmaps of those chunks (`heightmap.rs` documents which are frozen and
 //! which are maintained), and the biome lookups used by `biome` placement filters.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+thread_local! {
+    static RUN_SCRATCH_POOL: RefCell<Vec<(Vec<((i32, i32, i32), usize)>, Vec<(i32, i32, i32)>)>> = const { RefCell::new(Vec::new()) };
+}
 
 use super::heightmap::{self, Kind, FINAL};
 #[cfg(test)]
@@ -442,6 +447,13 @@ impl<'a> Region<'a> {
         } else {
             None
         };
+        let (mut run_stack, mut run_out) = RUN_SCRATCH_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        run_stack.clear();
+        run_out.clear();
         let quarts = std::array::from_fn(|i| chunks[i].biomes.as_slice());
         let biomes = Some(DecorationBiomes { overworld, quarts });
         Region {
@@ -464,8 +476,8 @@ impl<'a> Region<'a> {
             heights: Some(ChunkHeights { wg, fin }),
             max_ocean_floor_wg,
             log: None,
-            run_stack: Vec::new(),
-            run_out: Vec::new(),
+            run_stack,
+            run_out,
         }
     }
 
@@ -488,7 +500,19 @@ impl<'a> Region<'a> {
         self.blocks.into_iter().collect()
     }
 
-    pub(crate) fn into_blocks_array(self) -> [Vec<u16>; 9] {
+    pub(crate) fn into_blocks_array(mut self) -> [Vec<u16>; 9] {
+        if self.run_stack.capacity() > 0 || self.run_out.capacity() > 0 {
+            let mut rs = std::mem::take(&mut self.run_stack);
+            let mut ro = std::mem::take(&mut self.run_out);
+            rs.clear();
+            ro.clear();
+            let _ = RUN_SCRATCH_POOL.try_with(|p| {
+                let mut p = p.borrow_mut();
+                if p.len() < 4 {
+                    p.push((rs, ro));
+                }
+            });
+        }
         self.blocks
     }
 
@@ -663,6 +687,7 @@ impl<'a> Region<'a> {
         self.set_chunk_block(x, y, z, blk, None)
     }
 
+    #[inline]
     fn set_chunk_block(&mut self, x: i32, y: i32, z: i32, blk: u16, flags: Option<u32>) -> bool {
         match self.slot(x, y, z) {
             Some((c, i)) => {

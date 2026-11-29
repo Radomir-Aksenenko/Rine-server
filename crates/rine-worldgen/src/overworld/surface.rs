@@ -227,10 +227,10 @@ impl<'a, 'b> Eval<'a, 'b> {
         if self.prelim.is_none() {
             let mut buf = self.s.ctx.take_buf(self.prelim_vol.size());
             if self.o.prelim_from_surface_grid {
-                let v00 = self.o.chunk_surface_levels(self.cx, self.cz)[0] as f32;
-                let v10 = self.o.chunk_surface_levels(self.cx + 1, self.cz)[0] as f32;
-                let v01 = self.o.chunk_surface_levels(self.cx, self.cz + 1)[0] as f32;
-                let v11 = self.o.chunk_surface_levels(self.cx + 1, self.cz + 1)[0] as f32;
+                let v00 = self.biomes.climates[4].surface[0] as f32;
+                let v10 = self.biomes.climates[5].surface[0] as f32;
+                let v01 = self.biomes.climates[7].surface[0] as f32;
+                let v11 = self.biomes.climates[8].surface[0] as f32;
                 let inv_xz = 1.0f32 / 16.0f32;
                 for z in 0..16 {
                     let az = z as f32 * inv_xz;
@@ -279,23 +279,30 @@ impl<'a, 'b> Eval<'a, 'b> {
         if !matches!(self.ore[slot], OreState::Uninit) {
             return slot;
         }
-        let y0 = self.narrow.my.max(v.y_min);
+        let mut y0 = self.narrow.my.max(v.y_min);
         let y1 = (self.narrow.my + self.narrow.sy).min(v.y_max);
         let state = if y0 >= y1 {
             self.empty_ore_mask |= 1u8 << slot;
             OreState::Empty
         } else if let Some(fc) = v.fast_check {
-            let ore_vol = Vol::new(self.narrow.sx, y1 - y0, self.narrow.sz, self.narrow.mx, y0, self.narrow.mz);
-            let coarse_ok = fc
+            let full_ore_vol = Vol::new(self.narrow.sx, y1 - y0, self.narrow.sz, self.narrow.mx, y0, self.narrow.mz);
+            let coarse_range = fc
                 .toggle_coarse
-                .and_then(|(tid, need_ge)| self.s.tree.eval_toggle_coarse_active(tid, &mut self.s.ctx, &ore_vol, need_ge, 0.39))
-                .unwrap_or(true);
-            if !coarse_ok {
-                self.empty_ore_mask |= 1u8 << slot;
-                OreState::Empty
-            } else {
-                let mut inner_buf = self.s.ctx.take_buf(ore_vol.size());
-                self.s.volume(fc.inner, &ore_vol, &mut inner_buf);
+                .and_then(|(tid, need_ge)| self.s.tree.eval_toggle_coarse_y_range(tid, &mut self.s.ctx, &full_ore_vol, need_ge, 0.39));
+            let ore_vol = match coarse_range {
+                Some(None) => {
+                    self.empty_ore_mask |= 1u8 << slot;
+                    self.ore[slot] = OreState::Empty;
+                    return slot;
+                }
+                Some(Some((ty0, ty1))) => {
+                    y0 = ty0;
+                    Vol::new(self.narrow.sx, ty1 - ty0, self.narrow.sz, self.narrow.mx, ty0, self.narrow.mz)
+                }
+                None => full_ore_vol,
+            };
+            let mut inner_buf = self.s.ctx.take_buf(ore_vol.size());
+            self.s.volume(fc.inner, &ore_vol, &mut inner_buf);
                 let sy_full = ore_vol.sy as usize;
                 let cols = (ore_vol.sx * ore_vol.sz) as usize;
                 let mut lo_iy = ore_vol.sy;
@@ -360,7 +367,6 @@ impl<'a, 'b> Eval<'a, 'b> {
                         }
                     }
                 }
-            }
         } else {
             let ore_vol = Vol::new(self.narrow.sx, y1 - y0, self.narrow.sz, self.narrow.mx, y0, self.narrow.mz);
             let mut density = self.s.ctx.take_buf(ore_vol.size());
@@ -710,28 +716,17 @@ pub(crate) fn build<'a>(
 
     let mut quart_masks = [0u128; 36];
     let mut all_under_128 = true;
-    let qy_count = (o.height() / 4) as usize;
     for qz_off in 0..6usize {
         let qz = cz * 4 - 1 + qz_off as i32;
-        let gz = qz >> 2;
+        let dz = ((qz >> 2) - cz + 1) as usize;
         let lz = (qz & 3) as usize;
-        let dz = (gz - cz + 1) as usize;
         for qx_off in 0..6usize {
             let qx = cx * 4 - 1 + qx_off as i32;
-            let gx = qx >> 2;
+            let dx = ((qx >> 2) - cx + 1) as usize;
             let lx = (qx & 3) as usize;
-            let dx = (gx - cx + 1) as usize;
-            let grid = &biomes.grids[dz * 3 + dx];
-            let off = (lx + lz * 4) * qy_count;
-            let mut m = 0u128;
-            for &b in &grid[off..off + qy_count] {
-                if b < 128 {
-                    m |= 1u128 << b;
-                } else {
-                    all_under_128 = false;
-                }
-            }
-            quart_masks[qz_off * 6 + qx_off] = m;
+            let climate = &biomes.climates[dz * 3 + dx];
+            all_under_128 &= climate.all_under_128;
+            quart_masks[qz_off * 6 + qx_off] = climate.quart_masks[lz * 4 + lx];
         }
     }
 

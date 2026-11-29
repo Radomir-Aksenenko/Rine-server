@@ -328,9 +328,15 @@ pub(super) fn modify_with(m: &Modifier, region: &mut Region, rng: &mut WorldgenR
                             let start = floor_data.len() as u32;
                             if !is_live {
                                 if let Some((c, xz_off)) = region.column_slot(x, z) {
-                                    let mut rel_y = (top - min_y) as usize;
-                                    let mut air = empty(region.block_at_slot(c, rel_y * 256 + xz_off));
-                                    for y in (min_y + 1..=top).rev() {
+                                    let height = region.height();
+                                    let clamped_top = top.min(min_y + height);
+                                    let mut rel_y = (clamped_top - min_y).clamp(0, height) as usize;
+                                    let mut air = if rel_y >= height as usize {
+                                        true
+                                    } else {
+                                        empty(region.block_at_slot(c, rel_y * 256 + xz_off))
+                                    };
+                                    for y in (min_y + 1..=clamped_top).rev() {
                                         rel_y -= 1;
                                         let state = region.block_at_slot(c, rel_y * 256 + xz_off);
                                         let below = empty(state);

@@ -130,15 +130,27 @@ pub struct Overworld {
     frozen_ocean: Option<u16>,
     deep_frozen_ocean: Option<u16>,
     /// Stored chunk biomes and aquifer surface levels by chunk position. Sharded across 16 RwLocks.
-    climate_grids: [RwLock<(AHashMap<(i32, i32), ChunkClimate>, VecDeque<(i32, i32)>)>; GRID_SHARDS],
+    climate_grids: [RwLock<(AHashMap<(i32, i32), Arc<ChunkClimate>>, VecDeque<(i32, i32)>)>; GRID_SHARDS],
     /// `Tree::y_free` of the six climate roots, in `compute_chunk_climate` order.
     climate_y_free: [bool; 6],
 }
 
-#[derive(Clone)]
-struct ChunkClimate {
-    biomes: Arc<[u16]>,
-    surface: [i32; 16],
+pub(crate) struct ChunkClimate {
+    pub(crate) biomes: Arc<[u16]>,
+    pub(crate) surface: [i32; 16],
+    pub(crate) quart_masks: [u128; 16],
+    pub(crate) all_under_128: bool,
+    pub(crate) biome_mask: [u128; 2],
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn any_gt_zero_8_avx2(ptr: *const f32) -> u32 {
+    use std::arch::x86_64::*;
+    let v = unsafe { _mm256_loadu_ps(ptr) };
+    let cmp = _mm256_cmp_ps(v, _mm256_setzero_ps(), _CMP_GT_OQ);
+    _mm256_movemask_ps(cmp) as u32
 }
 
 thread_local! {
@@ -175,12 +187,12 @@ pub(crate) struct BiomeMap<'a> {
     o: &'a Overworld,
     cx: i32,
     cz: i32,
-    grids: [Arc<[u16]>; 9],
+    pub(crate) climates: [Arc<ChunkClimate>; 9],
 }
 
 impl Overworld {
     #[inline]
-    fn chunk_climate_with<R>(&self, gx: i32, gz: i32, f: impl FnOnce(&ChunkClimate) -> R) -> R {
+    fn chunk_climate_with<R>(&self, gx: i32, gz: i32, f: impl FnOnce(&Arc<ChunkClimate>) -> R) -> R {
         let shard = &self.climate_grids[grid_shard(gx, gz)];
         if let Some(c) = shard.read().0.get(&(gx, gz)) {
             return f(c);
@@ -205,6 +217,11 @@ impl Overworld {
         out
     }
 
+    /// Cached biomes + surface levels of chunk `(gx, gz)`.
+    pub(crate) fn chunk_climate(&self, gx: i32, gz: i32) -> Arc<ChunkClimate> {
+        self.chunk_climate_with(gx, gz, Arc::clone)
+    }
+
     /// Stored biomes of chunk `(gx, gz)`, indexed by `grid_index`: `noise_biome` of every quart of its climate
     /// volume. Cached together with `chunk_surface_levels`.
     pub(crate) fn chunk_biomes(&self, gx: i32, gz: i32) -> Arc<[u16]> {
@@ -219,7 +236,7 @@ impl Overworld {
 
 /// Evaluates both `aquifer.surface_level` (4x1x4) and the 6 climate roots (sharing `y_free` cached noises)
 /// for chunk `(gx, gz)` in a single `Samplers` pass.
-fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> ChunkClimate {
+fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> Arc<ChunkClimate> {
     let mut ctx = o.take_samplers();
 
     let surf_vol = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, 0, gz * 16, 4, 1, 4);
@@ -328,13 +345,53 @@ fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> ChunkClimate {
         ctx.ctx.put_buf(b);
     }
     o.put_samplers(ctx);
-    ChunkClimate { biomes: Arc::from(out), surface }
+    let qy_usize = qy_count as usize;
+    let mut quart_masks = [0u128; 16];
+    let mut all_under_128 = true;
+    let mut biome_mask = [0u128; 2];
+    for lz in 0..QUARTS as usize {
+        for lx in 0..QUARTS as usize {
+            let off = (lx + lz * 4) * qy_usize;
+            let mut qm = 0u128;
+            for &b in &out[off..off + qy_usize] {
+                let idx = b as usize;
+                if idx < 128 {
+                    qm |= 1u128 << idx;
+                    biome_mask[0] |= 1u128 << idx;
+                } else {
+                    all_under_128 = false;
+                    if idx < 256 {
+                        biome_mask[1] |= 1u128 << (idx - 128);
+                    }
+                }
+            }
+            quart_masks[lz * 4 + lx] = qm;
+        }
+    }
+    Arc::new(ChunkClimate {
+        biomes: Arc::from(out),
+        surface,
+        quart_masks,
+        all_under_128,
+        biome_mask,
+    })
 }
 
 impl<'a> BiomeMap<'a> {
     pub(crate) fn new(o: &'a Overworld, cx: i32, cz: i32) -> Self {
-        let grids = std::array::from_fn(|i| o.chunk_biomes(cx + (i % 3) as i32 - 1, cz + (i / 3) as i32 - 1));
-        BiomeMap { o, cx, cz, grids }
+        let climates = std::array::from_fn(|i| o.chunk_climate(cx + (i % 3) as i32 - 1, cz + (i / 3) as i32 - 1));
+        BiomeMap { o, cx, cz, climates }
+    }
+
+    #[inline]
+    pub(crate) fn surface_levels(&self, gx: i32, gz: i32) -> Option<&[i32; 16]> {
+        let dx = gx - self.cx + 1;
+        let dz = gz - self.cz + 1;
+        if (dx as u32) < 3 && (dz as u32) < 3 {
+            Some(&self.climates[(dz * 3 + dx) as usize].surface)
+        } else {
+            None
+        }
     }
 
     /// `ChunkAccess.getNoiseBiome`: quart coordinates clamp to the chunk's vertical range.
@@ -346,7 +403,7 @@ impl<'a> BiomeMap<'a> {
         let gz = qz >> 2;
         let (dx, dz) = (gx - self.cx, gz - self.cz);
         debug_assert!((-1..=1).contains(&dx) && (-1..=1).contains(&dz), "quart outside the 3x3 chunk region");
-        let grid = &self.grids[((dz + 1) * 3 + (dx + 1)) as usize];
+        let grid = &self.climates[((dz + 1) * 3 + (dx + 1)) as usize].biomes;
         grid[grid_index(self.o.height / 4, qx & 3, qy - min_qy, qz & 3)]
     }
 
@@ -362,7 +419,7 @@ impl<'a> BiomeMap<'a> {
             let dx = gx - self.cx + 1;
             let dz = gz - self.cz + 1;
             debug_assert!((0..3).contains(&dx) && (0..3).contains(&dz));
-            let grid = &self.grids[(dz * 3 + dx) as usize];
+            let grid = &self.climates[(dz * 3 + dx) as usize].biomes;
             let off = grid_index(qy_count, qx & 3, 0, qz & 3);
             &grid[off..off + qy_count as usize]
         };
@@ -762,31 +819,51 @@ impl Overworld {
 
     /// `generate` plus `applyCarvers` (see `crate::carver`). Returns the carved chunk and its carving mask.
     pub fn generate_carved(&self, cx: i32, cz: i32) -> (ChunkBlocks, CarvingMask) {
-        let (chunk, mask, _) = self.generate_stages(cx, cz, true, true, true);
+        let (chunk, mask, _, _) = self.generate_stages(cx, cz, true, true, true);
         (chunk, mask.expect("carving mask"))
     }
 
-    pub(crate) fn generate_carved_raw_with_max_y(&self, cx: i32, cz: i32) -> (ChunkBlocks, i32) {
-        let (chunk, _, max_y) = self.generate_stages(cx, cz, true, false, false);
-        (chunk, max_y)
+    pub(crate) fn generate_carved_with_heights(
+        &self,
+        cx: i32,
+        cz: i32,
+        tags: &crate::feature::region::Tags,
+        include_palettes: bool,
+    ) -> (ChunkBlocks, [u128; 2], Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
+        let (chunk, _, biome_mask, primed) = self.generate_stages_inner(cx, cz, true, false, include_palettes, Some(tags));
+        let (wg, finals, max_ocean) = primed.expect("primed heights");
+        (chunk, biome_mask, wg, finals, max_ocean)
     }
 
-    /// Shared body of `generate` and `generate_carved`. With `carve`, the carver step runs after the
-    /// surface step, on the same blocks and heights (`ChunkGenerator.applyCarvers`).
-    pub(crate) fn generate_stages(
+    fn generate_stages(
         &self,
         cx: i32,
         cz: i32,
         carve: bool,
         keep_mask: bool,
         include_palettes: bool,
-    ) -> (ChunkBlocks, Option<CarvingMask>, i32) {
+    ) -> (ChunkBlocks, Option<CarvingMask>, [u128; 2], Option<(Arc<[i32; 512]>, Box<[i32; 1024]>, i32)>) {
+        self.generate_stages_inner(cx, cz, carve, keep_mask, include_palettes, None)
+    }
+
+    /// Shared body of `generate` and `generate_carved`. With `carve`, the carver step runs after the
+    /// surface step, on the same blocks and heights (`ChunkGenerator.applyCarvers`).
+    fn generate_stages_inner(
+        &self,
+        cx: i32,
+        cz: i32,
+        carve: bool,
+        keep_mask: bool,
+        include_palettes: bool,
+        height_tags: Option<&crate::feature::region::Tags>,
+    ) -> (ChunkBlocks, Option<CarvingMask>, [u128; 2], Option<(Arc<[i32; 512]>, Box<[i32; 1024]>, i32)>) {
         let mut samplers = self.take_samplers();
         let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
         let column_count = (self.height as usize) * 256;
+        let biome_map = BiomeMap::new(self, cx, cz);
 
         // NoiseChunk: the aquifer prefills its surface-level grid from cached per-chunk surface levels.
-        let mut aq = aquifer::Aquifer::new(self, &self.aquifer, &self.global_fluid, self.aquifer_rng, &full);
+        let mut aq = aquifer::Aquifer::new(self, &biome_map, &self.aquifer, &self.global_fluid, self.aquifer_rng, &full);
 
         // doFill: final density over the whole chunk, then the aquifer picks each block.
         let mut density = samplers.ctx.take_buf(full.size());
@@ -808,6 +885,8 @@ impl Overworld {
         let water = self.global_fluid.sea.state.0;
         let lava = self.ids.lava.0;
         let h_usize = self.height as usize;
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = crate::noise::has_avx2();
 
         for z in 0..16 {
             for x in 0..16 {
@@ -829,10 +908,35 @@ impl Overworld {
                 let mut y = max_y;
                 while y >= sky_start + 7 {
                     let rel = (y - min_y) as usize;
-                    let s = &col_dens[rel - 7..=rel];
-                    if s[0] > 0.0 || s[1] > 0.0 || s[2] > 0.0 || s[3] > 0.0 || s[4] > 0.0 || s[5] > 0.0 || s[6] > 0.0 || s[7] > 0.0 {
+                    #[cfg(target_arch = "x86_64")]
+                    let mask = if avx2 {
+                        unsafe { any_gt_zero_8_avx2(col_dens.as_ptr().add(rel - 7)) }
+                    } else {
+                        let s = &col_dens[rel - 7..=rel];
+                        ((s[0] > 0.0) as u32)
+                            | (((s[1] > 0.0) as u32) << 1)
+                            | (((s[2] > 0.0) as u32) << 2)
+                            | (((s[3] > 0.0) as u32) << 3)
+                            | (((s[4] > 0.0) as u32) << 4)
+                            | (((s[5] > 0.0) as u32) << 5)
+                            | (((s[6] > 0.0) as u32) << 6)
+                            | (((s[7] > 0.0) as u32) << 7)
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let mask = {
+                        let s = &col_dens[rel - 7..=rel];
+                        ((s[0] > 0.0) as u32)
+                            | (((s[1] > 0.0) as u32) << 1)
+                            | (((s[2] > 0.0) as u32) << 2)
+                            | (((s[3] > 0.0) as u32) << 3)
+                            | (((s[4] > 0.0) as u32) << 4)
+                            | (((s[5] > 0.0) as u32) << 5)
+                            | (((s[6] > 0.0) as u32) << 6)
+                            | (((s[7] > 0.0) as u32) << 7)
+                    };
+                    if mask != 0 {
                         for k in 0..8 {
-                            if s[7 - k] > 0.0 {
+                            if (mask & (1u32 << (7 - k))) != 0 {
                                 let yy = y - k as i32;
                                 col_slice[rel - k] = stone;
                                 if yy >= top_y {
@@ -860,8 +964,9 @@ impl Overworld {
                     if water_top >= top_y {
                         top_y = water_top + 1;
                     }
-                    for y in (water_bot..=water_top).rev() {
-                        let rel = (y - min_y) as usize;
+                    let r0 = (water_bot - min_y) as usize;
+                    let r1 = (water_top - min_y) as usize;
+                    for rel in r0..=r1 {
                         col_slice[rel] = if col_dens[rel] > 0.0 { stone } else { water };
                     }
                 }
@@ -877,7 +982,7 @@ impl Overworld {
                             if y >= top_y {
                                 top_y = y + 1;
                             }
-                        } else if let Some(st) = aq.compute_substance(self, &mut samplers, wx, y, wz, d as f64) {
+                        } else if let Some(st) = aq.compute_substance_mid(self, &mut samplers, wx, y, wz, d as f64) {
                             col_slice[rel] = st.0;
                             if st != AIR && y >= top_y {
                                 top_y = y + 1;
@@ -896,8 +1001,8 @@ impl Overworld {
                     if bot_top >= top_y {
                         top_y = bot_top + 1;
                     }
-                    for y in (min_y..=bot_top).rev() {
-                        let rel = (y - min_y) as usize;
+                    let r1 = (bot_top - min_y) as usize;
+                    for rel in 0..=r1 {
                         col_slice[rel] = if col_dens[rel] > 0.0 { stone } else { lava };
                     }
                 }
@@ -906,7 +1011,6 @@ impl Overworld {
         }
         samplers.ctx.put_buf(density);
 
-        let biome_map = BiomeMap::new(self, cx, cz);
         let mut prelim: Option<Vec<f32>> = None;
         surface::build(self, &mut samplers, &biome_map, cx, cz, &mut col_blocks, &mut heights, &mut prelim);
 
@@ -922,7 +1026,14 @@ impl Overworld {
         };
         let max_surface_y = heights.iter().copied().max().unwrap_or(min_y);
         let max_rel = (max_surface_y - min_y).clamp(0, self.height) as usize;
-        let mut blocks = vec![AIR.0; column_count];
+        let primed = height_tags.map(|tags| {
+            crate::feature::heightmap::prime_proto_heights_col_major(&col_blocks, &heights, tags, min_y, self.height)
+        });
+        let mut blocks = Vec::with_capacity(column_count);
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            blocks.set_len(column_count);
+        }
         let mut tile = [[0u16; 16]; 16];
         for c0 in (0..256).step_by(16) {
             for y0 in (0..max_rel).step_by(16) {
@@ -939,6 +1050,7 @@ impl Overworld {
                 }
             }
         }
+        blocks[max_rel * 256..column_count].fill(AIR.0);
         let _ = COL_BLOCKS_POOL.try_with(|p| {
             let mut p = p.borrow_mut();
             if p.len() < 4 {
@@ -953,7 +1065,8 @@ impl Overworld {
 
         // Output.
         let mut biomes = vec![0u16; (self.height as usize / 4) * 16];
-        let own = &biome_map.grids[4];
+        let own = &biome_map.climates[4].biomes;
+        let center_biome_mask = biome_map.climates[4].biome_mask;
         let qy_count = self.height / 4;
         for qy in 0..qy_count {
             for qz in 0..4 {
@@ -971,7 +1084,7 @@ impl Overworld {
             biome_palette: if include_palettes { self.biomes.names.clone() } else { Vec::new() },
             biomes,
         };
-        (chunk, mask, max_surface_y)
+        (chunk, mask, center_biome_mask, primed)
     }
 }
 
