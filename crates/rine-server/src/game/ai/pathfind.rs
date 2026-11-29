@@ -11,6 +11,9 @@ use crate::game::world::World;
 use rayon::prelude::*;
 use rine_world::{MAX_Y, MIN_Y};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 
 const FUDGING: f32 = 1.5;
 const NO_IDX: u32 = u32::MAX;
@@ -132,7 +135,9 @@ fn hash_u64(k: u64) -> usize {
 
 /// Reusable zero-alloc workspace held per worker thread.
 pub struct PathScratch {
-    gen: u32,
+    node_gen: u32,
+    type_gen: u32,
+    last_batch: u64,
     nodes: Vec<PathNode>,
     heap: Vec<u32>,
     node_table: Vec<KeyEntry>,
@@ -148,33 +153,42 @@ impl Default for PathScratch {
 impl PathScratch {
     pub fn new() -> Self {
         Self {
-            gen: 1,
+            node_gen: 1,
+            type_gen: 1,
+            last_batch: 0,
             nodes: Vec::with_capacity(2048),
             heap: Vec::with_capacity(1024),
             node_table: vec![KeyEntry { key: 0, gen: 0, idx: NO_IDX }; 4096],
-            type_table: vec![TypeEntry { key: 0, gen: 0, ty: PathType::Open }; 8192],
+            type_table: vec![TypeEntry { key: 0, gen: 0, ty: PathType::Open }; 16384],
         }
     }
 
-    fn reset(&mut self) {
+    fn reset_for(&mut self, batch_id: u64) {
         self.nodes.clear();
         self.heap.clear();
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
+        self.node_gen = self.node_gen.wrapping_add(1);
+        if self.node_gen == 0 {
             for e in &mut self.node_table {
                 e.gen = 0;
             }
-            for e in &mut self.type_table {
-                e.gen = 0;
+            self.node_gen = 1;
+        }
+        if batch_id == 0 || self.last_batch != batch_id {
+            self.type_gen = self.type_gen.wrapping_add(1);
+            if self.type_gen == 0 {
+                for e in &mut self.type_table {
+                    e.gen = 0;
+                }
+                self.type_gen = 1;
             }
-            self.gen = 1;
+            self.last_batch = batch_id;
         }
     }
 
     fn ensure_node_table_cap(&mut self) {
         if self.nodes.len() * 2 >= self.node_table.len() {
             let new_len = self.node_table.len() * 2;
-            let mut next = vec![KeyEntry { key: 0, gen: self.gen, idx: NO_IDX }; new_len];
+            let mut next = vec![KeyEntry { key: 0, gen: self.node_gen, idx: NO_IDX }; new_len];
             let mask = new_len - 1;
             for (i, n) in self.nodes.iter().enumerate() {
                 let key = pack_pos(n.x, n.y, n.z);
@@ -182,7 +196,7 @@ impl PathScratch {
                 while next[pos].idx != NO_IDX {
                     pos = (pos + 1) & mask;
                 }
-                next[pos] = KeyEntry { key, gen: self.gen, idx: i as u32 };
+                next[pos] = KeyEntry { key, gen: self.node_gen, idx: i as u32 };
             }
             self.node_table = next;
         }
@@ -195,9 +209,9 @@ impl PathScratch {
         let mut pos = hash_u64(key) & mask;
         loop {
             let e = self.node_table[pos];
-            if e.gen != self.gen {
+            if e.gen != self.node_gen {
                 let idx = self.nodes.len() as u32;
-                self.node_table[pos] = KeyEntry { key, gen: self.gen, idx };
+                self.node_table[pos] = KeyEntry { key, gen: self.node_gen, idx };
                 self.nodes.push(PathNode {
                     x,
                     y,
@@ -228,9 +242,9 @@ impl PathScratch {
         let mut probe = 0usize;
         while probe < 8 {
             let e = self.type_table[pos];
-            if e.gen != self.gen {
+            if e.gen != self.type_gen {
                 let ty = super::path_type::get_path_type_static(lookup, x, y, z);
-                self.type_table[pos] = TypeEntry { key, gen: self.gen, ty };
+                self.type_table[pos] = TypeEntry { key, gen: self.type_gen, ty };
                 return ty;
             }
             if e.key == key {
@@ -242,7 +256,7 @@ impl PathScratch {
         let ty = super::path_type::get_path_type_static(lookup, x, y, z);
         let slot = hash_u64(key) & mask;
         let _ = tb;
-        self.type_table[slot] = TypeEntry { key, gen: self.gen, ty };
+        self.type_table[slot] = TypeEntry { key, gen: self.type_gen, ty };
         ty
     }
 
@@ -752,7 +766,16 @@ pub fn solve_path_with<L: BlockLookup>(
     lookup: &mut L,
     req: &PathRequest,
 ) -> Option<PathResult> {
-    scratch.reset();
+    solve_path_with_batch(scratch, lookup, req, 0)
+}
+
+fn solve_path_with_batch<L: BlockLookup>(
+    scratch: &mut PathScratch,
+    lookup: &mut L,
+    req: &PathRequest,
+    batch_id: u64,
+) -> Option<PathResult> {
+    scratch.reset_for(batch_id);
     let tb = table();
     let target = find_surface_position(lookup, tb, req.target);
     let start_idx = find_start(scratch, lookup, tb, req.start, &req.params)?;
@@ -846,17 +869,29 @@ pub fn solve_paths_parallel(world: &World, requests: &[PathRequest]) -> Vec<Opti
     if requests.is_empty() {
         return Vec::new();
     }
-    let solve_one = |req: &PathRequest| -> Option<PathResult> {
+    let mut batch_id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
+    if batch_id == 0 {
+        batch_id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
+    }
+    if requests.len() < 4 {
         let mut cache = ChunkBlockCache::new(world);
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            solve_path_with(&mut scratch, &mut cache, req)
+            requests.iter().map(|req| solve_path_with_batch(&mut scratch, &mut cache, req, batch_id)).collect()
         })
-    };
-    if requests.len() < 4 {
-        requests.iter().map(solve_one).collect()
     } else {
-        requests.par_iter().map(solve_one).collect()
+        requests
+            .par_iter()
+            .map_init(
+                || ChunkBlockCache::new(world),
+                |cache, req| {
+                    SCRATCH.with(|cell| {
+                        let mut scratch = cell.borrow_mut();
+                        solve_path_with_batch(&mut scratch, cache, req, batch_id)
+                    })
+                },
+            )
+            .collect()
     }
 }
 
@@ -977,5 +1012,71 @@ mod tests {
         let res = solve_path_with(&mut scratch, &mut g, &req).unwrap();
         assert!(res.reached);
         assert!(res.nodes.iter().all(|n| n.ty != PathType::Lava));
+    }
+
+    #[test]
+    fn batch_warm_type_cache_matches_cold_solve_identically() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let stone = b.default_state("stone");
+        let fence = b.default_state("oak_fence");
+        let lava = b.parse_state("lava[level=0]").unwrap();
+        let mut w = World::new(0, &std::env::temp_dir().to_string_lossy(), false);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let mut c = rine_world::Chunk::new(rine_world::ChunkPos::new(cx, cz));
+                for lx in 0..16 {
+                    for lz in 0..16 {
+                        c.set_raw(lx, 63, lz, stone);
+                    }
+                }
+                if cx == 0 && cz == 0 {
+                    for z in 2..=10 {
+                        c.set_raw(6, 64, z, fence);
+                    }
+                    c.set_raw(9, 64, 5, lava);
+                    c.set_raw(9, 64, 6, lava);
+                    for x in 11..=14 {
+                        for z in 3..=8 {
+                            c.set_raw(x, 64, z, stone);
+                        }
+                    }
+                }
+                c.finish_bulk();
+                w.chunks.insert(rine_world::ChunkPos::new(cx, cz), crate::game::world::ChunkSlot {
+                    chunk: Box::new(c),
+                    frame: None,
+                    forget_frame: None,
+                    viewers: Vec::new(),
+                    idle_since: 0,
+                    uid: (cx + 2) as u64 * 10 + (cz + 2) as u64,
+                });
+            }
+        }
+        let mut reqs = Vec::with_capacity(48);
+        for i in 0..48 {
+            reqs.push(PathRequest {
+                ent_idx: i,
+                start: [1.5 + (i % 4) as f64, 64.0, 1.5 + ((i / 4) % 4) as f64],
+                target: [12 - (i % 3) as i32, if i % 5 == 0 { 65 } else { 64 }, 4 + (i % 7) as i32],
+                reach_range: 1,
+                max_visited: 400,
+                max_range: 32.0,
+                avoid_sun: false,
+                params: MobPathParams::default(),
+            });
+        }
+        let warm = solve_paths_parallel(&w, &reqs);
+        let mut cold_scratch = PathScratch::new();
+        let mut cold_cache = ChunkBlockCache::new(&w);
+        for (i, req) in reqs.iter().enumerate() {
+            let cold = solve_path_with(&mut cold_scratch, &mut cold_cache, req);
+            assert_eq!(warm[i].is_some(), cold.is_some(), "req {i} existence mismatch");
+            if let (Some(wr), Some(cr)) = (&warm[i], &cold) {
+                assert_eq!(wr.reached, cr.reached, "req {i} reached mismatch");
+                assert_eq!(wr.target, cr.target, "req {i} target mismatch");
+                assert_eq!(wr.nodes, cr.nodes, "req {i} nodes mismatch");
+            }
+        }
     }
 }

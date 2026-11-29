@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use rine_world::ChunkPos;
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 /// Entities a client may track at once. Nearest chunks are chosen first.
 pub const MAX_TRACKED: usize = 2000;
@@ -81,7 +81,6 @@ pub fn spawn_fresh(g: &mut Game) {
     let mut fresh = std::mem::take(&mut g.entities.fresh);
     fresh.truncate(FRESH_SCAN);
     let Game { entities, players, .. } = g;
-    let mut encoded: Vec<Bytes> = Vec::with_capacity(3);
     for eid in fresh {
         let Some(i) = entities.slot_of(eid) else { continue };
         let Some(e) = entities.list.get(i) else { continue };
@@ -90,7 +89,7 @@ pub fn spawn_fresh(g: &mut Game) {
         }
         let c = e.chunk();
         let range = e.track_range();
-        encoded.clear();
+        let mut encoded: Option<Bytes> = None;
         for p in players.iter_mut().flatten() {
             if p.tracked.contains(&eid) || p.tracked.len() >= MAX_TRACKED || p.spawned_tick >= SPAWN_PER_TICK || lagging(p) {
                 continue;
@@ -98,10 +97,8 @@ pub fn spawn_fresh(g: &mut Game) {
             if !in_view(c, p.chunk(), p.view, range) || !p.loaded.contains(&c) {
                 continue;
             }
-            if encoded.is_empty() {
-                entity::spawn_frames(e, &mut encoded);
-            }
-            p.out.extend(encoded.iter().cloned());
+            let frame = encoded.get_or_insert_with(|| entity::spawn_frame_packed(e));
+            p.out.push(frame.clone());
             p.tracked.insert(eid);
             p.spawned_tick += 1;
         }
@@ -113,17 +110,16 @@ const NONE: u32 = u32::MAX;
 /// Sparse frames grouped by entity id. Each active entity id gets one head
 /// index into `items` (a linked list): O(events) memory instead of O(next_eid),
 /// and frames of one id come back in push order without heap allocation up to 8.
+#[derive(Default)]
 struct FrameLists {
     head: AHashMap<i32, u32>,
     items: Vec<(u32, Bytes)>,
 }
 
 impl FrameLists {
-    fn new(cap: usize) -> Self {
-        Self {
-            head: AHashMap::with_capacity(cap),
-            items: Vec::with_capacity(cap),
-        }
+    fn clear(&mut self) {
+        self.head.clear();
+        self.items.clear();
     }
 
     fn push(&mut self, eid: i32, f: Bytes) {
@@ -175,10 +171,10 @@ impl FrameLists {
     }
 }
 
-/// Sharded per-tick cache of encoded spawn packets for non-player entities,
+/// Sharded per-tick cache of packed spawn packets for non-player entities,
 /// so an entity appearing to N viewers is encoded once instead of N times.
 struct SpawnCache {
-    shards: [parking_lot::Mutex<AHashMap<i32, Arc<[Bytes]>>>; 64],
+    shards: [parking_lot::Mutex<AHashMap<i32, Bytes>>; 64],
 }
 
 impl SpawnCache {
@@ -188,20 +184,18 @@ impl SpawnCache {
         }
     }
 
-    fn get_or_encode(&self, en: &entity::Ent) -> Arc<[Bytes]> {
+    fn get_or_encode(&self, en: &entity::Ent) -> Bytes {
         let shard = &self.shards[(en.eid as usize) & 63];
         if let Some(cached) = shard.lock().get(&en.eid) {
-            return Arc::clone(cached);
+            return cached.clone();
         }
-        let mut tmp = Vec::with_capacity(3);
-        entity::spawn_frames(en, &mut tmp);
-        let arc: Arc<[Bytes]> = tmp.into();
+        let packed = entity::spawn_frame_packed(en);
         let mut g = shard.lock();
-        Arc::clone(g.entry(en.eid).or_insert_with(|| Arc::clone(&arc)))
+        g.entry(en.eid).or_insert_with(|| packed.clone()).clone()
     }
 }
 
-/// Lightweight snapshot of a player for lazy spawn-packet encoding.
+/// Lightweight snapshot of a player for lazy packed spawn-packet encoding.
 struct PlayerSpawnEntry {
     eid: i32,
     uuid: uuid::Uuid,
@@ -215,7 +209,7 @@ struct PlayerSpawnEntry {
     main_hand: i32,
     skin_parts: u8,
     equip: [(u8, Stack); 6],
-    frames: OnceLock<Arc<[Bytes]>>,
+    frame: OnceLock<Bytes>,
 }
 
 impl PlayerSpawnEntry {
@@ -243,14 +237,27 @@ impl PlayerSpawnEntry {
             main_hand: p.info.main_hand.clamp(0, 1),
             skin_parts: p.info.skin_parts,
             equip: [(0, main), (1, off), (2, armor[0]), (3, armor[1]), (4, armor[2]), (5, armor[3])],
-            frames: OnceLock::new(),
+            frame: OnceLock::new(),
         }
     }
 
-    fn get_frames(&self) -> &[Bytes] {
-        self.frames.get_or_init(|| {
+    fn get_frame(&self) -> &Bytes {
+        self.frame.get_or_init(|| {
             use rine_protocol::Writer;
             let ty = super::entity_data::ids().player as u32;
+            let add = out::add_entity(
+                self.eid,
+                self.uuid,
+                ty,
+                self.pos[0],
+                self.pos[1],
+                self.pos[2],
+                (0.0, 0.0, 0.0),
+                self.pitch,
+                self.yaw,
+                self.yaw,
+                0,
+            );
             let meta = out::Meta::new(self.eid)
                 .byte(0, self.flags)
                 .pose(6, self.pose)
@@ -259,6 +266,7 @@ impl PlayerSpawnEntry {
                 .humanoid_arm(15, self.main_hand)
                 .byte(16, self.skin_parts)
                 .finish();
+            let head = out::head_rot(self.eid, self.yaw);
             let equip = rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_EQUIPMENT, |b| {
                 b.w_varint(self.eid);
                 for (i, (slot, it)) in self.equip.iter().enumerate() {
@@ -267,26 +275,25 @@ impl PlayerSpawnEntry {
                     out::write_stack(b, it);
                 }
             });
-            Arc::from([
-                out::frame(out::add_entity(
-                    self.eid,
-                    self.uuid,
-                    ty,
-                    self.pos[0],
-                    self.pos[1],
-                    self.pos[2],
-                    (0.0, 0.0, 0.0),
-                    self.pitch,
-                    self.yaw,
-                    self.yaw,
-                    0,
-                )),
-                out::frame(meta),
-                out::frame(out::head_rot(self.eid, self.yaw)),
-                out::frame(equip),
-            ])
+            let mut buf = bytes::BytesMut::with_capacity(256);
+            entity::push_framed(&mut buf, &add);
+            entity::push_framed(&mut buf, &meta);
+            entity::push_framed(&mut buf, &head);
+            entity::push_framed(&mut buf, &equip);
+            buf.freeze()
         })
     }
+}
+
+/// Reusable per-tick tracking scratch stored in `Entities` for zero-alloc ticks.
+#[derive(Default)]
+pub(super) struct TrackScratch {
+    moves: FrameLists,
+    extra_map: FrameLists,
+    removed: AHashSet<i32>,
+    player_chunk: AHashMap<i32, (ChunkPos, u32)>,
+    player_snaps: Vec<PlayerSpawnEntry>,
+    player_grid: AHashMap<ChunkPos, Vec<(i32, u32)>>,
 }
 
 pub fn tick(g: &mut Game) {
@@ -295,8 +302,17 @@ pub fn tick(g: &mut Game) {
     }
     spawn_fresh(g);
     let active_players = g.players.iter().flatten().count();
+    let mut sc = std::mem::take(&mut g.entities.track_scratch);
+    sc.moves.clear();
+    sc.removed.clear();
+    sc.extra_map.clear();
+    sc.player_chunk.clear();
+    sc.player_snaps.clear();
+    for bucket in sc.player_grid.values_mut() {
+        bucket.clear();
+    }
+
     // ---- 1. movement frames for players
-    let mut moves = FrameLists::new(active_players + g.entities.moves.len());
     for p in g.players.iter_mut().flatten() {
         let moved = p.pos != p.sent_pos;
         let rotated = (p.yaw, p.pitch) != p.sent_rot;
@@ -304,7 +320,6 @@ pub fn tick(g: &mut Game) {
         if !moved && !rotated && p.sync_timer < 60 {
             continue;
         }
-        let mut v = Vec::with_capacity(2);
         let old = (p.sent_pos[0], p.sent_pos[1], p.sent_pos[2]);
         let new = (p.pos[0], p.pos[1], p.pos[2]);
         let pk = if p.sync_timer >= 60 {
@@ -318,25 +333,27 @@ pub fn tick(g: &mut Game) {
             p.sync_timer = 0;
             out::position_sync(p.eid, new.0, new.1, new.2, p.yaw, p.pitch, p.on_ground)
         });
-        v.push(out::frame(pk));
         if rotated {
-            v.push(out::frame(out::head_rot(p.eid, p.yaw)));
+            let mut buf = bytes::BytesMut::with_capacity(64);
+            entity::push_framed(&mut buf, &pk);
+            entity::push_framed(&mut buf, &out::head_rot(p.eid, p.yaw));
+            sc.moves.push(p.eid, buf.freeze());
+        } else {
+            sc.moves.push(p.eid, out::frame(pk));
         }
         p.sent_pos = p.pos;
         p.sent_rot = (p.yaw, p.pitch);
-        for f in v {
-            moves.push(p.eid, f);
-        }
     }
     // non-player entity moves (encoded by the entity system)
     for (eid, f) in g.entities.moves.drain(..) {
-        moves.push(eid, f);
+        sc.moves.push(eid, f);
     }
-    let removed: AHashSet<i32> = g.entities.removed.drain(..).collect();
-    let any_removed = !removed.is_empty();
-    let mut extra_map = FrameLists::new(g.entities.extra.len());
-    for (e, f) in std::mem::take(&mut g.entities.extra) {
-        extra_map.push(e, f);
+    for eid in g.entities.removed.drain(..) {
+        sc.removed.insert(eid);
+    }
+    let any_removed = !sc.removed.is_empty();
+    for (e, f) in g.entities.extra.drain(..) {
+        sc.extra_map.push(e, f);
     }
 
     // ---- 2. spatial grid of entities, rebuilt on the periodic pass (reusing bucket capacities)
@@ -354,44 +371,43 @@ pub fn tick(g: &mut Game) {
         }
     }
     // players are indexed per tick; use a spatial grid when player count > 64
-    let mut player_chunk: AHashMap<i32, ChunkPos> = AHashMap::with_capacity(active_players);
-    for p in g.players.iter().flatten() {
-        player_chunk.insert(p.eid, p.chunk());
-    }
     let any_recompute = full || g.players.iter().flatten().any(|p| p.vis_chunk != Some(p.chunk()));
-    let mut player_snaps: Vec<PlayerSpawnEntry> = Vec::new();
-    let mut player_snap_by_eid: AHashMap<i32, usize> = AHashMap::new();
-    let mut player_grid: AHashMap<ChunkPos, Vec<i32>> = AHashMap::new();
     if any_recompute {
-        player_snaps.reserve(active_players);
-        player_snap_by_eid.reserve(active_players);
+        sc.player_snaps.reserve(active_players.saturating_sub(sc.player_snaps.len()));
         for p in g.players.iter().flatten() {
-            let idx = player_snaps.len();
-            player_snap_by_eid.insert(p.eid, idx);
-            player_snaps.push(PlayerSpawnEntry::from_player(p));
+            let idx = sc.player_snaps.len() as u32;
+            sc.player_chunk.insert(p.eid, (p.chunk(), idx));
+            sc.player_snaps.push(PlayerSpawnEntry::from_player(p));
         }
-        if player_chunk.len() > 64 {
-            for (&eid, &pc) in &player_chunk {
-                player_grid.entry(pc).or_default().push(eid);
+        if sc.player_chunk.len() > 64 {
+            for (&eid, &(pc, idx)) in &sc.player_chunk {
+                sc.player_grid.entry(pc).or_default().push((eid, idx));
             }
+            sc.player_grid.retain(|_, v| !v.is_empty());
+        }
+    } else {
+        for p in g.players.iter().flatten() {
+            sc.player_chunk.insert(p.eid, (p.chunk(), u32::MAX));
         }
     }
     let spawn_cache = SpawnCache::new();
-    let removed_ref = &removed;
-    let moves_ref = &moves;
-    let extra_ref = &extra_map;
+    let player_chunk = &sc.player_chunk;
+    let removed_ref = &sc.removed;
+    let moves_ref = &sc.moves;
+    let extra_ref = &sc.extra_map;
     let ents = &g.entities;
     let grid = &ents.grid;
-    let player_snaps_ref = &player_snaps;
-    let player_snap_idx_ref = &player_snap_by_eid;
-    let player_grid_ref = &player_grid;
+    let player_snaps_ref = &sc.player_snaps;
+    let player_grid_ref = &sc.player_grid;
     let spawn_cache_ref = &spawn_cache;
+    let has_moves = !moves_ref.is_empty();
+    let has_extra = !extra_ref.is_empty();
 
     // ---- 3. per-viewer pass in parallel
     g.players.par_iter_mut().flatten().for_each(|p| {
         let mut despawn: Vec<i32> = Vec::new();
         // removed entities
-        if any_removed {
+        if any_removed && !p.tracked.is_empty() {
             p.tracked.retain(|e| {
                 if removed_ref.contains(e) {
                     despawn.push(*e);
@@ -407,84 +423,103 @@ pub fn tick(g: &mut Game) {
             p.vis_chunk = Some(c);
             let loaded = &p.loaded;
             // despawn whatever left the view (checked at current positions)
-            p.tracked.retain(|&e| {
-                let at = match player_chunk.get(&e) {
-                    Some(&pc) => Some((pc, PLAYER_RANGE)),
-                    None => ents.slot_of(e).map(|i| {
-                        let en = &ents.list[i];
-                        (en.chunk(), en.track_range())
-                    }),
-                };
-                let keep = matches!(at, Some((q, r)) if in_view(q, c, view, r) && loaded.contains(&q));
-                if !keep {
-                    despawn.push(e);
-                }
-                keep
-            });
-            // players first: they are few and never count against the entity cap
-            if player_chunk.len() <= 64 {
-                for (&e, &pc) in player_chunk.iter() {
-                    if e == p.eid || p.tracked.contains(&e) || !in_view(pc, c, view, PLAYER_RANGE) || !p.loaded.contains(&pc) {
-                        continue;
+            if !p.tracked.is_empty() {
+                p.tracked.retain(|&e| {
+                    let at = match player_chunk.get(&e) {
+                        Some(&(pc, _)) => Some((pc, PLAYER_RANGE)),
+                        None => ents.slot_of(e).map(|i| {
+                            let en = &ents.list[i];
+                            (en.chunk(), en.track_range())
+                        }),
+                    };
+                    let keep = matches!(at, Some((q, r)) if in_view(q, c, view, r) && loaded.contains(&q));
+                    if !keep {
+                        despawn.push(e);
                     }
-                    if let Some(&idx) = player_snap_idx_ref.get(&e) {
-                        p.out.extend(player_snaps_ref[idx].get_frames().iter().cloned());
+                    keep
+                });
+            }
+            if !loaded.is_empty() {
+                // players first: they are few and never count against the entity cap
+                if player_chunk.len() <= 64 {
+                    for (&e, &(pc, idx)) in player_chunk.iter() {
+                        if e == p.eid || p.tracked.contains(&e) || !in_view(pc, c, view, PLAYER_RANGE) || !loaded.contains(&pc) {
+                            continue;
+                        }
+                        p.out.push(player_snaps_ref[idx as usize].get_frame().clone());
                         p.tracked.insert(e);
                     }
-                }
-            } else {
-                for &(dx, dz) in offsets(view.min(PLAYER_RANGE)).iter() {
-                    let q = ChunkPos::new(c.x + dx, c.z + dz);
-                    if !p.loaded.contains(&q) {
-                        continue;
-                    }
-                    if let Some(list) = player_grid_ref.get(&q) {
-                        for &e in list {
-                            if e == p.eid || p.tracked.contains(&e) {
+                } else {
+                    let p_offs = offsets(view.min(PLAYER_RANGE));
+                    if player_grid_ref.len() < p_offs.len() {
+                        for (&q, list) in player_grid_ref {
+                            if !in_view(q, c, view, PLAYER_RANGE) || !loaded.contains(&q) {
                                 continue;
                             }
-                            if let Some(&idx) = player_snap_idx_ref.get(&e) {
-                                p.out.extend(player_snaps_ref[idx].get_frames().iter().cloned());
+                            p.out.reserve(list.len());
+                            p.tracked.reserve(list.len());
+                            for &(e, idx) in list {
+                                if e == p.eid || p.tracked.contains(&e) {
+                                    continue;
+                                }
+                                p.out.push(player_snaps_ref[idx as usize].get_frame().clone());
                                 p.tracked.insert(e);
+                            }
+                        }
+                    } else {
+                        for &(dx, dz) in p_offs.iter() {
+                            let q = ChunkPos::new(c.x + dx, c.z + dz);
+                            if !loaded.contains(&q) {
+                                continue;
+                            }
+                            if let Some(list) = player_grid_ref.get(&q) {
+                                p.out.reserve(list.len());
+                                p.tracked.reserve(list.len());
+                                for &(e, idx) in list {
+                                    if e == p.eid || p.tracked.contains(&e) {
+                                        continue;
+                                    }
+                                    p.out.push(player_snaps_ref[idx as usize].get_frame().clone());
+                                    p.tracked.insert(e);
+                                }
                             }
                         }
                     }
                 }
-            }
-            // entities: budgeted, nearest chunks first
-            if !lagging(p) {
-                let entities_tracked = p.tracked.iter().filter(|e| !player_chunk.contains_key(e)).count();
-                let mut room = MAX_TRACKED.saturating_sub(entities_tracked).min(SPAWN_PER_TICK.saturating_sub(p.spawned_tick) as usize);
-                'scan: for &(dx, dz) in offsets(view).iter() {
-                    if room == 0 {
-                        break;
-                    }
-                    let q = ChunkPos::new(c.x + dx, c.z + dz);
-                    if !p.loaded.contains(&q) {
-                        continue;
-                    }
-                    if let Some(list) = grid.get(&q) {
-                        for &e in list {
-                            if room == 0 {
-                                break 'scan;
+                // entities: budgeted, nearest chunks first (skipped cleanly when world has 0 entities)
+                if !grid.is_empty() && !lagging(p) {
+                    let entities_tracked = p.tracked.iter().filter(|e| !player_chunk.contains_key(e)).count();
+                    let mut room = MAX_TRACKED.saturating_sub(entities_tracked).min(SPAWN_PER_TICK.saturating_sub(p.spawned_tick) as usize);
+                    'scan: for &(dx, dz) in offsets(view).iter() {
+                        if room == 0 {
+                            break;
+                        }
+                        let q = ChunkPos::new(c.x + dx, c.z + dz);
+                        if !loaded.contains(&q) {
+                            continue;
+                        }
+                        if let Some(list) = grid.get(&q) {
+                            for &e in list {
+                                if room == 0 {
+                                    break 'scan;
+                                }
+                                if p.tracked.contains(&e) {
+                                    continue;
+                                }
+                                let Some(i) = ents.slot_of(e) else { continue };
+                                let en = &ents.list[i];
+                                if en.removed {
+                                    continue;
+                                }
+                                let ca = en.chunk();
+                                if !in_view(ca, c, view, en.track_range()) || !loaded.contains(&ca) {
+                                    continue;
+                                }
+                                p.out.push(spawn_cache_ref.get_or_encode(en));
+                                p.tracked.insert(e);
+                                p.spawned_tick += 1;
+                                room -= 1;
                             }
-                            if p.tracked.contains(&e) {
-                                continue;
-                            }
-                            let Some(i) = ents.slot_of(e) else { continue };
-                            let en = &ents.list[i];
-                            if en.removed {
-                                continue;
-                            }
-                            let ca = en.chunk();
-                            if !in_view(ca, c, view, en.track_range()) || !p.loaded.contains(&ca) {
-                                continue;
-                            }
-                            let frames = spawn_cache_ref.get_or_encode(en);
-                            p.out.extend(frames.iter().cloned());
-                            p.tracked.insert(e);
-                            p.spawned_tick += 1;
-                            room -= 1;
                         }
                     }
                 }
@@ -494,13 +529,25 @@ pub fn tick(g: &mut Game) {
             p.out.push(out::frame(out::remove_entities(&despawn)));
         }
         // movement of tracked entities (skipped while the client is backlogged)
-        if !lagging(p) && (!moves_ref.is_empty() || !extra_ref.is_empty()) {
-            for e in p.tracked.iter() {
-                moves_ref.for_each(*e, |f| p.out.push(f.clone()));
-                extra_ref.for_each(*e, |f| p.out.push(f.clone()));
+        if !lagging(p) && !p.tracked.is_empty() {
+            if has_moves && has_extra {
+                for &e in p.tracked.iter() {
+                    moves_ref.for_each(e, |f| p.out.push(f.clone()));
+                    extra_ref.for_each(e, |f| p.out.push(f.clone()));
+                }
+            } else if has_moves {
+                for &e in p.tracked.iter() {
+                    moves_ref.for_each(e, |f| p.out.push(f.clone()));
+                }
+            } else if has_extra {
+                for &e in p.tracked.iter() {
+                    extra_ref.for_each(e, |f| p.out.push(f.clone()));
+                }
             }
         }
     });
+
+    g.entities.track_scratch = sc;
 }
 
 fn shared_flags(p: &super::player::Player) -> u8 {

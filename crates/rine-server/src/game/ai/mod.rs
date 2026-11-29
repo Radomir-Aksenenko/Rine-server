@@ -20,7 +20,6 @@ use self::goals::{
 use self::mobs::{next_f32, next_u64, profile, MobArchetype};
 use self::path_type::{table, BlockLookup, ChunkBlockCache, PT_CLIMBABLE, PT_COBWEB, PT_LAVA, PT_WATER};
 use self::pathfind::{PathRequest, PathResult};
-use crate::game::world::World;
 use crate::out;
 use crate::stack::Stack;
 use bytes::Bytes;
@@ -159,8 +158,8 @@ impl MobState {
         f
     }
 
-    /// Initial spawn metadata differences from vanilla defaults.
-    pub fn spawn_metadata(&self, eid: i32, outv: &mut Vec<Bytes>) {
+    /// Initial spawn metadata differences from vanilla defaults (unframed payload).
+    pub fn spawn_metadata_raw(&self, eid: i32) -> Option<bytes::BytesMut> {
         let p = profile(self.ty);
         let fire = self.fire_ticks > 0;
         let hp_diff = (self.health - self.max_health).abs() > 1e-4;
@@ -170,7 +169,7 @@ impl MobState {
         let no_ai_diff = self.no_ai || self.left_handed;
 
         if !fire && !hp_diff && !creeper_diff && !spider_diff && !baby_diff && !no_ai_diff {
-            return;
+            return None;
         }
         let mut b = out::Meta::new(eid);
         if fire {
@@ -202,7 +201,7 @@ impl MobState {
                 b = b.boolean(16, true);
             }
         }
-        outv.push(out::frame(b.finish()));
+        Some(b.finish())
     }
 }
 
@@ -418,7 +417,7 @@ fn move_relative(vel: &mut [f64; 3], speed: f32, xxa: f32, zza: f32, y_rot: f32)
 /// Runs one vanilla 26.3 tick for a `Kind::Mob` entity.
 #[allow(clippy::too_many_arguments)]
 pub fn tick_mob(
-    world: &World,
+    cache: &mut ChunkBlockCache<'_>,
     ent_idx: usize,
     eid: i32,
     pos: &mut [f64; 3],
@@ -505,7 +504,6 @@ pub fn tick_mob(
         }
     }
 
-    let mut cache = ChunkBlockCache::new(world);
     let tb = table();
     let bx = pos[0].floor() as i32;
     let by = pos[1].floor() as i32;
@@ -623,8 +621,8 @@ pub fn tick_mob(
                 attack_out: &mut attack_out,
                 shoot_out: &mut out.shoot_arrow,
             };
-            tick_selector(&mut mob.targets, &mut gm, &mut cache, players, tick, is_day);
-            tick_selector(&mut mob.goals, &mut gm, &mut cache, players, tick, is_day);
+            tick_selector(&mut mob.targets, &mut gm, cache, players, tick, is_day);
+            tick_selector(&mut mob.goals, &mut gm, cache, players, tick, is_day);
         }
 
         if let Some((pslot, dmg)) = attack_out {
@@ -636,7 +634,7 @@ pub fn tick_mob(
 
         let baby_speed = if mob.is_baby { 1.5 } else { 1.0 };
         mob.move_ctrl.tick(
-            &mut cache,
+            cache,
             *pos,
             &mut rot[0],
             width as f32,
@@ -674,7 +672,7 @@ pub fn tick_mob(
 
     if mob.in_water && !prof.no_gravity_travel {
         move_relative(vel, 0.02, mob.xxa, mob.zza, rot[0]);
-        let (_delta, hcol) = crate::game::entity::move_box(world, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
         mob.horizontal_collision = hcol;
         let slow = 0.8_f64;
         vel[0] *= slow;
@@ -682,7 +680,7 @@ pub fn tick_mob(
         vel[2] *= slow;
     } else if mob.in_lava && !prof.no_gravity_travel {
         move_relative(vel, 0.02, mob.xxa, mob.zza, rot[0]);
-        let (_delta, hcol) = crate::game::entity::move_box(world, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
         mob.horizontal_collision = hcol;
         vel[0] *= 0.5;
         vel[1] = (vel[1] - 0.02) * 0.5;
@@ -712,7 +710,7 @@ pub fn tick_mob(
             }
         }
         let prev_ground = *on_ground;
-        let (delta, hcol) = crate::game::entity::move_box(world, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        let (delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
         mob.horizontal_collision = hcol;
         if prof.archetype == MobArchetype::Spider {
             mob.climbing = hcol;

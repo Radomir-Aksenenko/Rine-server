@@ -3,9 +3,8 @@
 
 use super::mobs::{next_f64, next_int, next_u64, profile, MobCategory};
 use super::path_type::{table, PT_BLOCKS_LIGHT, PT_FENCE_OR_WALL, PT_LAVA, PT_NO_COLLISION, PT_WATER};
-use crate::game::entity::{spawn_mob, Kind};
+use crate::game::entity::{collect_chunks_near_players, spawn_mob, Kind};
 use crate::game::Game;
-use ahash::AHashSet;
 use rine_world::{Chunk, ChunkPos, MAX_Y, MIN_Y, SECTIONS};
 use std::sync::OnceLock;
 
@@ -294,12 +293,17 @@ pub fn tick_spawner(g: &mut Game) {
     let mut player_positions: [(f64, f64, f64); 64] = [(0.0, 0.0, 0.0); 64];
     let mut overflow_players: Vec<[f64; 3]> = Vec::new();
     let mut p_len = 0usize;
-    let mut player_chunks: AHashSet<ChunkPos> = AHashSet::new();
+    let mut sc = std::mem::take(&mut g.entities.spawn_near_scratch);
+    sc.player_chunks.clear();
+    sc.pc_vec.clear();
     for p in g.players.iter().flatten() {
         if p.dead || p.gamemode == 3 {
             continue;
         }
-        player_chunks.insert(p.chunk());
+        let pc = p.chunk();
+        if sc.player_chunks.insert(pc) {
+            sc.pc_vec.push(pc);
+        }
         if p_len < 64 {
             player_positions[p_len] = (p.pos[0], p.pos[1], p.pos[2]);
             p_len += 1;
@@ -308,31 +312,15 @@ pub fn tick_spawner(g: &mut Game) {
         }
     }
     if p_len == 0 {
+        g.entities.spawn_near_scratch = sc;
         return;
     }
 
-    // Spawnable chunks: loaded chunks within 8 chunks (~128 blocks) of any active player.
+    // Spawnable chunks: loaded chunks within 8 chunks (~128 blocks) of any active player in O(P + C).
     let mut spawn_chunks = std::mem::take(&mut g.entities.spawn_chunks);
     spawn_chunks.clear();
-    if g.world.chunks.len() <= player_chunks.len() * 289 {
-        for &cp in g.world.chunks.keys() {
-            if player_chunks.iter().any(|pc| (pc.x - cp.x).abs() <= 8 && (pc.z - cp.z).abs() <= 8) {
-                spawn_chunks.push(cp);
-            }
-        }
-    } else {
-        let mut seen = AHashSet::with_capacity(player_chunks.len() * 289);
-        for &pc in &player_chunks {
-            for dx in -8..=8 {
-                for dz in -8..=8 {
-                    let q = ChunkPos::new(pc.x + dx, pc.z + dz);
-                    if g.world.chunks.contains_key(&q) && seen.insert(q) {
-                        spawn_chunks.push(q);
-                    }
-                }
-            }
-        }
-    }
+    collect_chunks_near_players(&g.world, 8, &mut sc, |cp| spawn_chunks.push(cp));
+    g.entities.spawn_near_scratch = sc;
 
     let n_chunks = spawn_chunks.len() as i32;
     if n_chunks == 0 {
@@ -356,7 +344,8 @@ pub fn tick_spawner(g: &mut Game) {
     let mut rng = (g.tick.wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
     let _ = next_u64(&mut rng);
 
-    let mut to_spawn: Vec<(u16, [f64; 3], f32)> = Vec::new();
+    let mut to_spawn = std::mem::take(&mut g.entities.spawn_pending);
+    to_spawn.clear();
     let mut added_monsters = 0i32;
     let mut added_creatures = 0i32;
 
@@ -427,10 +416,32 @@ pub fn tick_spawner(g: &mut Game) {
                 gz += next_int(&mut rng, 6) - next_int(&mut rng, 6);
                 let cx = gx >> 4;
                 let cz = gz >> 4;
-                let Some(cslot) = g.world.chunks.get(&ChunkPos::new(cx, cz)) else { continue };
-                let c = &cslot.chunk;
+                let c = if cx == cp.x && cz == cp.z {
+                    chunk
+                } else {
+                    let Some(cslot) = g.world.chunks.get(&ChunkPos::new(cx, cz)) else { continue };
+                    &cslot.chunk
+                };
                 let clx = (gx & 15) as usize;
                 let clz = (gz & 15) as usize;
+
+                // Cheap block checks before geometry distances (no RNG used)
+                let st_below = c.get(clx as i32, y - 1, clz as i32);
+                let bf_below = tbl.block_flags.get(st_below as usize).copied().unwrap_or(0);
+                if (bf_below & SF_SOLID_TOP) == 0 {
+                    continue;
+                }
+                let st_feet = c.get(clx as i32, y, clz as i32);
+                let bf_feet = tbl.block_flags.get(st_feet as usize).copied().unwrap_or(0);
+                if (bf_feet & SF_VALID_EMPTY) == 0 {
+                    continue;
+                }
+                if need_two_tall {
+                    let st_head = c.get(clx as i32, y + 1, clz as i32);
+                    if (tbl.block_flags.get(st_head as usize).copied().unwrap_or(0) & SF_VALID_EMPTY) == 0 {
+                        continue;
+                    }
+                }
 
                 let px = gx as f64 + 0.5;
                 let py = y as f64;
@@ -461,20 +472,6 @@ pub fn tick_spawner(g: &mut Game) {
                     continue;
                 }
 
-                let st_below = c.get(clx as i32, y - 1, clz as i32);
-                let st_feet = c.get(clx as i32, y, clz as i32);
-                let bf_below = tbl.block_flags.get(st_below as usize).copied().unwrap_or(0);
-                let bf_feet = tbl.block_flags.get(st_feet as usize).copied().unwrap_or(0);
-                if (bf_below & SF_SOLID_TOP) == 0 || (bf_feet & SF_VALID_EMPTY) == 0 {
-                    continue;
-                }
-                if need_two_tall {
-                    let st_head = c.get(clx as i32, y + 1, clz as i32);
-                    if (tbl.block_flags.get(st_head as usize).copied().unwrap_or(0) & SF_VALID_EMPTY) == 0 {
-                        continue;
-                    }
-                }
-
                 let ok_light = if is_monster {
                     check_monster_light(c, clx, y, clz, darken, &mut rng)
                 } else {
@@ -498,7 +495,7 @@ pub fn tick_spawner(g: &mut Game) {
 
     g.entities.spawn_chunks = spawn_chunks;
 
-    for (ty, pos, yaw) in to_spawn {
+    for (ty, pos, yaw) in to_spawn.drain(..) {
         let eid = spawn_mob(g, ty, pos);
         if let Some(i) = g.entities.slot_of(eid) {
             let e = &mut g.entities.list[i];
@@ -512,6 +509,7 @@ pub fn tick_spawner(g: &mut Game) {
             }
         }
     }
+    g.entities.spawn_pending = to_spawn;
 }
 
 #[cfg(test)]

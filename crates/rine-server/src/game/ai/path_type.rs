@@ -383,7 +383,13 @@ impl BlockLookup for ChunkBlockCache<'_> {
 
     #[inline]
     fn is_chunk_loaded(&self, cx: i32, cz: i32) -> bool {
-        self.world.chunks.contains_key(&ChunkPos::new(cx, cz))
+        let cp = ChunkPos::new(cx, cz);
+        for &(ep, ch) in &self.entries {
+            if ep == cp {
+                return ch.is_some();
+            }
+        }
+        self.world.chunks.contains_key(&cp)
     }
 
     #[inline]
