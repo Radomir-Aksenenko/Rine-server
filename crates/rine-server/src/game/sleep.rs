@@ -182,6 +182,7 @@ fn start_sleep(g: &mut Game, slot: usize, head: BlockPos, facing: u8) {
         p.teleport(at[0], at[1], at[2], yaw, pitch);
     }
     track::flags_changed(g, slot);
+    g.check_slept_advancements(slot);
     if sleep_percentage(g) > 100 {
         overlay(g, slot, "sleep.not_possible");
     }

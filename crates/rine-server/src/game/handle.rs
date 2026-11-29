@@ -37,11 +37,14 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         S_KEEP_ALIVE => {
             let kid = r.i64()?;
             let Some(p) = g.player(slot) else { return Ok(()) };
-            if kid == p.ka_id {
+            if kid == p.ka_id && p.ka_sent.is_some() {
                 if let Some(t) = p.ka_sent.take() {
-                    p.ping_ms = t.elapsed().as_millis() as i32;
+                    let rtt = t.elapsed().as_millis() as i32;
+                    p.ping_ms = if p.ping_ms == 0 { rtt } else { (p.ping_ms * 3 + rtt) / 4 };
                 }
                 p.last_ka_reply = Instant::now();
+            } else {
+                super::cmd::commands::players::disconnect(g, slot, &Text::key("disconnect.timeout"));
             }
         }
         S_MOVE_PLAYER_POS => {
@@ -75,10 +78,16 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             }
         }
         S_CHAT => {
+            if let Some(p) = g.player(slot) {
+                p.last_action = Instant::now();
+            }
             let msg = r.string(256)?;
             chat(g, slot, msg);
         }
         S_CHAT_COMMAND | S_CHAT_COMMAND_SIGNED => {
+            if let Some(p) = g.player(slot) {
+                p.last_action = Instant::now();
+            }
             let cmd = r.string(32767)?;
             super::cmd::player_command(g, slot, cmd);
         }
@@ -146,7 +155,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             }
             let stack = if count > 0 {
                 let item = r.varint()? as u32;
-                // component patch (delimited): only the damage component is kept
+                // component patch (delimited)
                 super::durability::read_creative_stack(&mut r, item, count)?
             } else {
                 crate::stack::Stack::EMPTY
@@ -154,6 +163,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             if (0..46).contains(&s) {
                 p.inv.slots[s as usize] = stack;
                 super::track::equipment_changed(g, slot);
+                g.check_inventory_advancements(slot);
             } else if s == -1 && !stack.is_empty() {
                 super::entity::drop_from_player(g, slot, stack, true);
             }
@@ -226,7 +236,11 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let target = r.varint()?;
             super::interact::attack(g, slot, target);
         }
-        S_INTERACT => {}
+        S_INTERACT => {
+            let target = r.varint()?;
+            let hand = r.varint()?;
+            g.interact_entity(slot, target, hand);
+        }
         S_PLAYER_COMMAND => {
             let _eid = r.varint()?;
             let action = r.varint()?;
@@ -236,13 +250,20 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 return Ok(());
             }
             let Some(p) = g.player(slot) else { return Ok(()) };
-            let before = p.sprinting;
+            let before = (p.sprinting, p.fall_flying);
             match action {
                 1 => p.sprinting = true,
                 2 => p.sprinting = false,
+                6 => {
+                    // `ServerboundPlayerCommandPacket.Action.START_FALL_FLYING`
+                    if !p.on_ground && !p.flying && !p.dead && !p.fall_flying && crate::item_use::can_elytra_glide(&p.inv.slots[crate::item_use::SLOT_CHEST]) {
+                        p.fall_flying = true;
+                        p.fall_flying_ticks = 0;
+                    }
+                }
                 _ => {}
             }
-            if p.sprinting != before {
+            if (p.sprinting, p.fall_flying) != before {
                 super::track::flags_changed(g, slot);
             }
         }
@@ -259,6 +280,17 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         S_CHANGE_GAME_MODE => {
             let mode = r.varint()?;
             super::actions::change_game_mode(g, slot, mode);
+        }
+        S_SEEN_ADVANCEMENTS => {
+            let action = r.varint()?;
+            if action == 0 {
+                let tab = r.string(32767)?.to_string();
+                if let Some(p) = g.player(slot) {
+                    if let Some(pkt) = p.advancements.set_selected_tab(Some(&tab)) {
+                        p.send(pkt);
+                    }
+                }
+            }
         }
         S_PLAYER_INPUT => {
             let flags = r.u8()?;
@@ -289,18 +321,50 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             }
         }
         S_CLIENT_INFORMATION => {
-            let _lang = r.string(16)?;
+            let lang = r.string(16)?.to_string();
             let vd = r.i8()?;
-            let _chat = r.varint()?;
-            let _colors = r.bool()?;
+            let chat = r.varint()?;
+            let colors = r.bool()?;
             let skin = r.u8()?;
+            let main_hand = if r.remaining() > 0 { r.varint()? } else { 1 };
+            let text_filtering = if r.remaining() > 0 { r.bool()? } else { false };
+            let allows_listing = if r.remaining() > 0 { r.bool()? } else { true };
+            let particle_status = if r.remaining() > 0 { r.varint()? } else { 0 };
             let max = g.shared.config.view_distance as i32;
-            let Some(p) = g.player(slot) else { return Ok(()) };
-            p.info.skin_parts = skin;
-            let nv = (vd as i32).clamp(2, max);
-            if nv != p.view {
-                p.view = nv;
-                p.stream_dirty = true;
+            let (visual_changed, listing_changed, self_meta) = {
+                let Some(p) = g.player(slot) else { return Ok(()) };
+                let vis = p.info.skin_parts != skin || p.info.main_hand != main_hand;
+                let lst = p.info.allows_listing != allows_listing;
+                p.info.locale = lang;
+                p.info.view_distance = vd;
+                p.info.chat_mode = chat;
+                p.info.chat_colors = colors;
+                p.info.skin_parts = skin;
+                p.info.main_hand = main_hand;
+                p.info.text_filtering = text_filtering;
+                p.info.allows_listing = allows_listing;
+                p.info.particle_status = particle_status;
+                let nv = (vd as i32).clamp(2, max);
+                if nv != p.view {
+                    p.view = nv;
+                    p.stream_dirty = true;
+                }
+                let meta = vis.then(|| {
+                    out::Meta::new(p.eid)
+                        .humanoid_arm(15, p.info.main_hand.clamp(0, 1))
+                        .byte(16, p.info.skin_parts)
+                        .finish()
+                });
+                (vis, lst, meta)
+            };
+            if visual_changed {
+                if let (Some(meta), Some(p)) = (self_meta, g.player(slot)) {
+                    p.send(meta);
+                }
+                super::track::flags_changed(g, slot);
+            }
+            if listing_changed {
+                g.sync_player_snapshot();
             }
         }
         S_PING_REQUEST => {
@@ -332,6 +396,9 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
         let dx = x - p.pos[0];
         let dy = y - p.pos[1];
         let dz = z - p.pos[2];
+        if dx * dx + dy * dy + dz * dz > 1e-6 {
+            p.last_action = Instant::now();
+        }
         let d2 = dx * dx + dy * dy + dz * dz;
         // generous anti-teleport check (elytra/riptide can be fast)
         if d2 > 100.0 * 100.0 && p.gamemode != 1 {
@@ -351,12 +418,21 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
             }
         }
     }
+    let mut landed_elytra = false;
     let Some(p) = g.player(slot) else { return };
     if let Some((yaw, pitch)) = rot {
         p.yaw = yaw;
         p.pitch = pitch.clamp(-90.0, 90.0);
     }
     p.on_ground = on_ground;
+    if on_ground && p.fall_flying {
+        p.fall_flying = false;
+        p.fall_flying_ticks = 0;
+        landed_elytra = true;
+    }
+    if landed_elytra {
+        super::track::flags_changed(g, slot);
+    }
 }
 
 fn chat(g: &mut Game, slot: usize, msg: &str) {

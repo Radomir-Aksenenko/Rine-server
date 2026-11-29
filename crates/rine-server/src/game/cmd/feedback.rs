@@ -115,7 +115,7 @@ impl PlainResolved for Text {
 fn accepts_success(g: &Game, out: &Output) -> bool {
     match out {
         Output::Player(_) => g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK),
-        Output::Console => true,
+        Output::Console | Output::Rcon => true,
         Output::CommandBlock(pos) => g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK) && super::cmdblock::tracks_output(g, *pos),
         Output::Null => false,
     }
@@ -123,7 +123,7 @@ fn accepts_success(g: &Game, out: &Output) -> bool {
 
 fn accepts_failure(g: &Game, out: &Output) -> bool {
     match out {
-        Output::Player(_) | Output::Console => true,
+        Output::Player(_) | Output::Console | Output::Rcon => true,
         Output::CommandBlock(pos) => super::cmdblock::tracks_output(g, *pos),
         Output::Null => false,
     }
@@ -133,6 +133,7 @@ fn informs_admins(g: &Game, out: &Output) -> bool {
     match out {
         Output::Player(_) => true,
         Output::Console => g.shared.config.broadcast_console_to_ops,
+        Output::Rcon => g.shared.config.broadcast_rcon_to_ops,
         Output::CommandBlock(pos) => g.rules.bool_at(super::rules::IDX_COMMAND_BLOCK_OUTPUT) && super::cmdblock::tracks_output(g, *pos),
         Output::Null => false,
     }
@@ -149,6 +150,12 @@ pub fn output_message(g: &mut Game, out: &Output, t: &Text) {
             }
         }
         Output::Console => tracing::info!("{}", super::render_plain(t)),
+        Output::Rcon => {
+            if !g.rcon_buf.is_empty() {
+                g.rcon_buf.push('\n');
+            }
+            g.rcon_buf.push_str(&super::render_plain(t));
+        }
         Output::CommandBlock(pos) => super::cmdblock::set_last_output(g, *pos, t),
         Output::Null => {}
     }

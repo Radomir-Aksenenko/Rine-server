@@ -91,6 +91,9 @@ pub struct ItemData {
     pub count: i32,
     #[serde(skip_serializing_if = "is_zero")]
     pub damage: u16,
+    /// Full component patch persisted via vanilla NBT `<uuid>.dat`.
+    #[serde(skip)]
+    pub patch: Option<Arc<crate::components::ComponentPatch>>,
 }
 
 fn is_zero(v: &u16) -> bool {
@@ -116,14 +119,19 @@ pub struct RespawnData {
 impl ItemData {
     pub fn of(s: &Stack) -> Self {
         let id = rine_data::get().items.get(s.item).map(|i| i.name.clone()).unwrap_or_default();
-        Self { id, count: s.count, damage: s.damage }
+        Self { id, count: s.count, damage: s.damage, patch: s.patch.clone() }
     }
 
     /// `None` for names this server does not know.
     pub fn stack(&self) -> Option<Stack> {
         let info = rine_data::get().items.by_name(&self.id)?;
         let max = info.max_stack;
-        Some(Stack::damaged(info.id, self.count.clamp(1, max), self.damage))
+        Some(Stack {
+            item: info.id,
+            count: self.count.clamp(1, max),
+            damage: self.damage,
+            patch: self.patch.clone(),
+        })
     }
 }
 
@@ -492,7 +500,7 @@ mod tests {
 
     #[test]
     fn item_data_round_trips_damage_and_skips_zero() {
-        let d = ItemData { id: "minecraft:iron_pickaxe".into(), count: 1, damage: 0 };
+        let d = ItemData { id: "minecraft:iron_pickaxe".into(), count: 1, damage: 0, patch: None };
         let text = serde_json::to_string(&d).unwrap();
         assert!(!text.contains("damage"), "{text}");
         let back: ItemData = serde_json::from_str(r#"{"id":"minecraft:iron_pickaxe","count":1,"damage":37,"future":true}"#).unwrap();
@@ -506,7 +514,7 @@ mod tests {
         let dir = root.to_string_lossy().to_string();
         let uuid = Uuid::new_v4();
         let mut d = PlayerData { gamemode: 1, held: 3, health: 12.5, ..Default::default() };
-        d.slots.push(SlotData { slot: 39, item: ItemData { id: "minecraft:iron_pickaxe".into(), count: 1, damage: 9 } });
+        d.slots.push(SlotData { slot: 39, item: ItemData { id: "minecraft:iron_pickaxe".into(), count: 1, damage: 9, patch: None } });
         store_sync(&dir, uuid, d);
         // the pending map must not be the source of this read
         pending().remove(&uuid);
@@ -537,12 +545,12 @@ mod tests {
     fn nbt_round_trip_maps_slots_equipment_and_cursor() {
         rine_data::init();
         let uuid = Uuid::new_v4();
-        let pick = ItemData { id: "minecraft:iron_pickaxe".into(), count: 1, damage: 9 };
+        let pick = ItemData { id: "minecraft:iron_pickaxe".into(), count: 1, damage: 9, patch: None };
         let mut d = PlayerData { gamemode: 1, held: 2, health: 12.5, food: 17, pos: [1.5, 64.0, -3.0], yaw: 90.0, ..Default::default() };
         for slot in [36u8, 9, 5, 45] {
             d.slots.push(SlotData { slot, item: pick.clone() });
         }
-        d.cursor = Some(ItemData { id: "minecraft:stone".into(), count: 3, damage: 0 });
+        d.cursor = Some(ItemData { id: "minecraft:stone".into(), count: 3, damage: 0, patch: None });
         d.respawn = Some(RespawnData { dimension: "minecraft:overworld".into(), pos: [1, 2, 3], yaw: 0.0, pitch: 0.0, forced: false });
         let t = to_nbt(uuid, &d);
         let inv = t.get_list("Inventory");

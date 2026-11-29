@@ -342,6 +342,18 @@ pub fn check_login(g: &Game, name: &str, uuid: Uuid, ip: &str) -> Option<Text> {
     })
 }
 
+/// `DedicatedPlayerList.canBypassPlayerLimit`.
+pub fn bypasses_player_limit(uuid: Uuid) -> bool {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|st| st.ops.iter().any(|o| o.uuid == uuid && o.bypass))
+}
+
+/// `MinecraftServer.playerIdleTimeout` in minutes (0 = disabled).
+pub fn idle_timeout_minutes(default: i32) -> i32 {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or(default, |st| st.idle_timeout)
+}
+
 fn slot_of_uuid(g: &Game, uuid: Uuid) -> Option<usize> {
     g.players.iter().position(|p| p.as_ref().is_some_and(|p| p.uuid == uuid))
 }

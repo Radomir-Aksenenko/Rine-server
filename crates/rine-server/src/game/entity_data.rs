@@ -126,7 +126,18 @@ pub fn other_kind(ty: u16) -> Kind {
         "breeze_wind_charge" => return Kind::HurtingProj { kind: HurtingProjKind::BreezeWindCharge, owner_eid: 0 },
         "shulker_bullet" => return Kind::SpecialProj { kind: SpecialProjKind::ShulkerBullet { target_player: None, target_mob: None }, owner_eid: 0 },
         "evoker_fangs" => return Kind::SpecialProj { kind: SpecialProjKind::EvokerFangs { warmup: 0, life: 22, sent_event: false }, owner_eid: 0 },
-        "firework_rocket" => return Kind::SpecialProj { kind: SpecialProjKind::FireworkRocket { lifetime: 20 }, owner_eid: 0 },
+        "firework_rocket" => {
+            return Kind::SpecialProj {
+                kind: SpecialProjKind::FireworkRocket {
+                    lifetime: 20,
+                    shot_at_angle: false,
+                    attached_player: None,
+                    attached_eid: None,
+                    explosions: 0,
+                },
+                owner_eid: 0,
+            };
+        }
         "eye_of_ender" => return Kind::SpecialProj { kind: SpecialProjKind::EyeOfEnder { target_x: 0, target_z: 0, survive_after_death: true }, owner_eid: 0 },
         "fishing_bobber" => return Kind::SpecialProj { kind: SpecialProjKind::FishingBobber { in_water: false }, owner_eid: 0 },
         _ => {}
@@ -758,12 +769,382 @@ pub fn unload_chunk_entities(
     by_chunk.into_iter().collect()
 }
 
+/// Precomputed `item_id -> Option<entity_type_id>` for all `*_spawn_egg` items.
+fn spawn_egg_lut() -> &'static [Option<u16>] {
+    static LUT: OnceLock<Vec<Option<u16>>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let d = rine_data::get();
+        d.items
+            .items
+            .iter()
+            .map(|it| {
+                let short = it.name.strip_prefix("minecraft:").unwrap_or(&it.name);
+                let mob = short.strip_suffix("_spawn_egg")?;
+                d.entities.id(mob).map(|id| id as u16)
+            })
+            .collect()
+    })
+}
+
+/// True when `item` is a vanilla `SpawnEggItem`.
+#[inline]
+pub fn is_spawn_egg(item: u32) -> bool {
+    spawn_egg_lut().get(item as usize).copied().flatten().is_some()
+}
+
+/// `SpawnEggItem.getType(itemStack)`: `minecraft:entity_data.id` overrides the
+/// egg's default entity type.
+pub fn spawn_egg_entity_type(stack: &Stack) -> Option<u16> {
+    if !is_spawn_egg(stack.item) {
+        return None;
+    }
+    let c = crate::components::ids();
+    if let Some(ed) = stack.component_nbt(c.entity_data) {
+        if let Some(id) = ed.get_str("id") {
+            let short = id.strip_prefix("minecraft:").unwrap_or(id);
+            if let Some(eid) = rine_data::get().entities.id(short) {
+                return Some(eid as u16);
+            }
+        }
+    }
+    spawn_egg_lut().get(stack.item as usize).copied().flatten()
+}
+
+/// Spawns an entity from a spawn egg into `entities` / `ent_meta`, applying
+/// `minecraft:entity_data`, `minecraft:custom_name`, and optional baby flags.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_from_egg(
+    entities: &mut Entities,
+    ent_meta: &mut AHashMap<i32, EntMeta>,
+    eid: i32,
+    tick: u64,
+    peaceful: bool,
+    ty: u16,
+    pos: [f64; 3],
+    stack: &Stack,
+    is_op: bool,
+    baby: bool,
+) -> Option<i32> {
+    let info = rine_data::get().entities.get(ty as u32)?;
+    if !info.peaceful && peaceful {
+        return None;
+    }
+    let kind = other_kind(ty);
+    let seed = tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
+    let yaw = (super::entity::rand_f64(seed) as f32) * 360.0 - 180.0;
+    let mut e = Ent::new(eid, uuid::Uuid::new_v4(), ty, kind, pos, [0.0; 3]);
+    e.rot = [yaw, 0.0];
+    let mut meta = EntMeta::default();
+
+    let c = crate::components::ids();
+    let mut load_tag = Tag::compound();
+    let mut has_tag = false;
+
+    let op_only = matches!(info.name.as_str(), "command_block_minecart" | "spawner_minecart" | "marker");
+    if !op_only || is_op {
+        if let Some(Tag::Compound(fields)) = stack.component_nbt(c.entity_data) {
+            for (k, v) in fields {
+                if matches!(k.as_str(), "id" | "Pos" | "UUID") {
+                    continue;
+                }
+                super::blockent::put(&mut load_tag, k, v.clone());
+                has_tag = true;
+            }
+        }
+    }
+    if let Some(cn) = stack.component_nbt(c.custom_name) {
+        super::blockent::put(&mut load_tag, "CustomName", cn.clone());
+        has_tag = true;
+    }
+    if baby {
+        super::blockent::put(&mut load_tag, "Age", Tag::Int(-24000));
+        super::blockent::put(&mut load_tag, "IsBaby", Tag::Byte(1));
+        has_tag = true;
+    }
+    if has_tag {
+        load(&mut e, &mut meta, &load_tag);
+    }
+    e.pos = pos;
+    e.sent_pos = pos;
+    e.sent_vel = e.vel;
+    if let Kind::Mob(m) = &mut e.kind {
+        m.y_head_rot = e.rot[0];
+        m.y_body_rot = e.rot[0];
+        m.sent_rot = e.rot;
+        m.sent_head_rot = e.rot[0];
+    }
+    entities.spawn(e);
+    ent_meta.insert(eid, meta);
+    Some(eid)
+}
+
+/// Spawns a player-thrown projectile with custom pitch offset, speed, and optional item metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_throwable_with(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    kind: super::projectile::ThrowableKind,
+    owner_eid: i32,
+    eye: [f64; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    roll: f32,
+    speed: f32,
+    owner_vel: [f64; 3],
+    owner_on_ground: bool,
+    item_meta: Option<&Stack>,
+    seed: u64,
+) -> i32 {
+    let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, roll, speed, 1.0, owner_vel, owner_on_ground, seed);
+    let pos = [eye[0], eye[1] - 0.1, eye[2]];
+    let ents = &rine_data::get().entities;
+    let ids = ids();
+    let ty = match kind {
+        super::projectile::ThrowableKind::Snowball => ids.snowball,
+        super::projectile::ThrowableKind::Egg => ids.egg,
+        super::projectile::ThrowableKind::EnderPearl => ids.ender_pearl,
+        super::projectile::ThrowableKind::ExperienceBottle => ents.id("experience_bottle").map_or(ids.snowball, |v| v as u16),
+        super::projectile::ThrowableKind::SplashPotion { .. } => ents.id("splash_potion").map_or(ids.snowball, |v| v as u16),
+        super::projectile::ThrowableKind::LingeringPotion { .. } => ents.id("lingering_potion").map_or(ids.snowball, |v| v as u16),
+        super::projectile::ThrowableKind::LlamaSpit => ents.id("llama_spit").map_or(ids.snowball, |v| v as u16),
+    };
+    let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+    let eid = *next_eid;
+    *next_eid += 1;
+    let mut e = Ent::new(eid, uuid::Uuid::new_v4(), ty, Kind::Throwable { kind, owner_eid }, pos, vel);
+    e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
+    e.sent_pos = pos;
+    e.sent_vel = vel;
+    e.spawn_data = owner_eid;
+    if let Some(st) = item_meta {
+        e.spawn_meta = Some(crate::out::frame(crate::out::Meta::new(eid).item(8, st).finish()));
+    }
+    entities.spawn(e);
+    eid
+}
+
+/// Spawns a firework rocket with exact vanilla `FireworkRocketEntity` synched metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_firework_rocket(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    owner_eid: i32,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    stack: &Stack,
+    attached: Option<(usize, i32)>,
+    shot_at_angle: bool,
+    seed: u64,
+) -> i32 {
+    let (flight, explosions) = crate::item_use::firework_params(stack);
+    let lifetime = crate::item_use::firework_lifetime(flight, seed);
+    let ty = rine_data::get().entities.id("firework_rocket").unwrap_or(0) as u16;
+    let eid = *next_eid;
+    *next_eid += 1;
+    let attached_player = attached.map(|(s, _)| s);
+    let attached_eid = attached.map(|(_, id)| id);
+    let mut e = Ent::new(
+        eid,
+        uuid::Uuid::new_v4(),
+        ty,
+        Kind::SpecialProj {
+            kind: super::projectile::SpecialProjKind::FireworkRocket {
+                lifetime,
+                shot_at_angle,
+                attached_player,
+                attached_eid,
+                explosions,
+            },
+            owner_eid,
+        },
+        pos,
+        vel,
+    );
+    e.sent_pos = pos;
+    e.sent_vel = vel;
+    e.spawn_data = owner_eid;
+    let single = stack.with_count(1);
+    e.spawn_meta = Some(crate::out::frame(
+        crate::out::Meta::new(eid)
+            .item(8, &single)
+            .optional_uint(9, attached_eid)
+            .boolean(10, shot_at_angle)
+            .finish(),
+    ));
+    entities.spawn(e);
+    eid
+}
+
+/// Spawns a player-thrown `WindCharge` or other hurting projectile.
+pub fn spawn_hurting_proj(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    kind: super::projectile::HurtingProjKind,
+    owner_eid: i32,
+    pos: [f64; 3],
+    vel: [f64; 3],
+) -> i32 {
+    let name = match kind {
+        super::projectile::HurtingProjKind::WindCharge => "wind_charge",
+        super::projectile::HurtingProjKind::BreezeWindCharge => "breeze_wind_charge",
+        super::projectile::HurtingProjKind::SmallFireball => "small_fireball",
+        super::projectile::HurtingProjKind::LargeFireball { .. } => "fireball",
+        super::projectile::HurtingProjKind::DragonFireball => "dragon_fireball",
+        super::projectile::HurtingProjKind::WitherSkull { .. } => "wither_skull",
+    };
+    let ty = rine_data::get().entities.id(name).unwrap_or(0) as u16;
+    let eid = *next_eid;
+    *next_eid += 1;
+    let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+    let mut e = Ent::new(eid, uuid::Uuid::new_v4(), ty, Kind::HurtingProj { kind, owner_eid }, pos, vel);
+    e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
+    e.sent_pos = pos;
+    e.sent_vel = vel;
+    e.spawn_data = owner_eid;
+    entities.spawn(e);
+    eid
+}
+
+/// Spawns an arrow, spectral arrow, or trident along an explicit direction vector.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_directed_arrow(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    owner_eid: i32,
+    pos: [f64; 3],
+    dir: [f64; 3],
+    speed: f32,
+    damage: f32,
+    pickup: u8,
+    crit: bool,
+    kind: super::projectile::ArrowKind,
+) -> i32 {
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-6);
+    let s = speed as f64 / len;
+    let vel = [dir[0] * s, dir[1] * s, dir[2] * s];
+    let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+    let name = match kind {
+        super::projectile::ArrowKind::Normal => "arrow",
+        super::projectile::ArrowKind::Spectral => "spectral_arrow",
+        super::projectile::ArrowKind::Trident => "trident",
+    };
+    let ty = rine_data::get().entities.id(name).unwrap_or(ids().arrow as u32) as u16;
+    let eid = *next_eid;
+    *next_eid += 1;
+    let mut e = Ent::new(
+        eid,
+        uuid::Uuid::new_v4(),
+        ty,
+        Kind::Arrow { kind, owner_eid, damage, in_ground: false, in_ground_time: 0, pickup, crit },
+        pos,
+        vel,
+    );
+    e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
+    e.sent_pos = pos;
+    e.sent_vel = vel;
+    e.spawn_data = owner_eid;
+    entities.spawn(e);
+    eid
+}
+
+/// Spawns an `EyeOfEnder` projectile targeting `(target_x, target_z)`.
+pub fn spawn_eye_of_ender(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    owner_eid: i32,
+    pos: [f64; 3],
+    target_x: i32,
+    target_z: i32,
+    survive: bool,
+) -> i32 {
+    let ty = rine_data::get().entities.id("eye_of_ender").unwrap_or(0) as u16;
+    let eid = *next_eid;
+    *next_eid += 1;
+    let mut e = Ent::new(
+        eid,
+        uuid::Uuid::new_v4(),
+        ty,
+        Kind::SpecialProj {
+            kind: super::projectile::SpecialProjKind::EyeOfEnder { target_x, target_z, survive_after_death: survive },
+            owner_eid,
+        },
+        pos,
+        [0.0, 0.1, 0.0],
+    );
+    e.sent_pos = pos;
+    e.spawn_data = owner_eid;
+    entities.spawn(e);
+    eid
+}
+
+/// Spawns a `FishingBobber` projectile (`FishingHook`).
+pub fn spawn_fishing_bobber(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    owner_eid: i32,
+    eye: [f64; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    seed: u64,
+) -> i32 {
+    let ty = rine_data::get().entities.id("fishing_bobber").unwrap_or(0) as u16;
+    let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, 0.8, 1.0, [0.0; 3], true, seed);
+    let pos = [eye[0], eye[1] - 0.1, eye[2]];
+    let eid = *next_eid;
+    *next_eid += 1;
+    let mut e = Ent::new(
+        eid,
+        uuid::Uuid::new_v4(),
+        ty,
+        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::FishingBobber { in_water: false }, owner_eid },
+        pos,
+        vel,
+    );
+    e.sent_pos = pos;
+    e.sent_vel = vel;
+    e.spawn_data = owner_eid;
+    entities.spawn(e);
+    eid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn init() {
         rine_data::init();
+    }
+
+    #[test]
+    fn spawn_egg_lookup_and_custom_entity_data() {
+        init();
+        let d = rine_data::get();
+        let pig_egg = Stack::new(d.items.by_name("pig_spawn_egg").unwrap().id, 1);
+        let pig_ty = d.entities.id("pig").unwrap() as u16;
+        let zombie_ty = d.entities.id("zombie").unwrap() as u16;
+        assert_eq!(spawn_egg_entity_type(&pig_egg), Some(pig_ty));
+
+        let c = crate::components::ids();
+        let mut custom = pig_egg.clone();
+        custom.set_component_nbt(
+            c.entity_data,
+            Tag::compound()
+                .with("id", Tag::String("minecraft:zombie".into()))
+                .with("NoGravity", Tag::Byte(1)),
+        );
+        custom.set_component_nbt(c.custom_name, Tag::String("Boss".into()));
+        assert_eq!(spawn_egg_entity_type(&custom), Some(zombie_ty));
+
+        let mut ents = Entities::default();
+        let mut meta = AHashMap::new();
+        assert!(spawn_from_egg(&mut ents, &mut meta, 1, 10, true, zombie_ty, [0.0, 64.0, 0.0], &custom, false, true).is_none());
+        let id = spawn_from_egg(&mut ents, &mut meta, 2, 10, false, zombie_ty, [0.5, 64.0, 0.5], &custom, false, true).unwrap();
+        let ent = ents.get(id).unwrap();
+        assert_eq!(ent.ty, zombie_ty);
+        let saved = save(ent, meta.get(&id));
+        assert_eq!(saved.get("IsBaby"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("NoGravity"), Some(&Tag::Byte(1)));
+        assert_eq!(saved.get("CustomName"), Some(&Tag::String("Boss".into())));
     }
 
     #[test]

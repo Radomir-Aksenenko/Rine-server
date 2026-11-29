@@ -86,6 +86,7 @@ pub struct MobState {
     pub wither_invuln: i32,
     pub baby_age: i32,
     pub in_love: i32,
+    pub ambient_sound_time: i32,
     pub rng: u64,
     pub move_ctrl: MoveControl,
     pub look_ctrl: LookControl,
@@ -163,6 +164,7 @@ impl MobState {
             wither_invuln,
             baby_age: 0,
             in_love: 0,
+            ambient_sound_time: -mobs::mob_sounds(ty).ambient_interval,
             rng: seed | 1,
             move_ctrl: MoveControl::default(),
             look_ctrl: LookControl::default(),
@@ -287,6 +289,7 @@ pub struct MobTickOut {
     pub died: bool,
     pub poof: bool,
     pub hurt_event: Option<&'static str>,
+    pub sound: Option<(&'static str, i32, f32, f32)>,
     pub meta_frame: Option<Bytes>,
 }
 
@@ -366,6 +369,10 @@ pub fn hurt_mob(
     if let Some(slot) = attacker_player_slot {
         mob.last_hurt_by = Some(MobTarget::Player(slot));
         mob.last_hurt_by_timestamp = tick as i32;
+    }
+
+    if took_full {
+        mob.ambient_sound_time = -mobs::mob_sounds(mob.ty).ambient_interval;
     }
 
     if took_full && !matches!(cause, "fall" | "drown" | "on_fire" | "out_of_world" | "void") {
@@ -700,10 +707,16 @@ pub fn tick_mob(
     if prof.can_swim_only {
         if !mob.in_water {
             mob.air_supply = (mob.air_supply - 1).max(-20);
-            if *on_ground && next_int(&mut mob.rng, 10) == 0 {
+            if *on_ground {
                 vel[1] += 0.4;
-                vel[0] += (next_f32(&mut mob.rng) as f64 - 0.5) * 0.2;
-                vel[2] += (next_f32(&mut mob.rng) as f64 - 0.5) * 0.2;
+                vel[0] += (next_f32(&mut mob.rng) as f64 * 2.0 - 1.0) * 0.05;
+                vel[2] += (next_f32(&mut mob.rng) as f64 * 2.0 - 1.0) * 0.05;
+                *on_ground = false;
+                let ms = mobs::mob_sounds(mob.ty);
+                if let Some(flop) = ms.flop {
+                    let pitch = mobs::voice_pitch(mob.is_baby, &mut mob.rng);
+                    out.sound = Some((flop, ms.category, ms.volume, pitch));
+                }
             }
             if mob.air_supply <= -20 {
                 mob.air_supply = 0;
@@ -755,6 +768,21 @@ pub fn tick_mob(
     for v in vel.iter_mut() {
         if v.abs() < 0.003 {
             *v = 0.0;
+        }
+    }
+
+    // 5b. Vanilla `Mob.baseTick` ambient sound timer
+    if out.sound.is_none() && !mob.no_ai {
+        let cur = mob.ambient_sound_time;
+        mob.ambient_sound_time = cur.saturating_add(1);
+        if next_int(&mut mob.rng, 1000) < cur {
+            let ms = mobs::mob_sounds(mob.ty);
+            mob.ambient_sound_time = -ms.ambient_interval;
+            let snd = if mob.in_water { ms.ambient_water.or(ms.ambient) } else { ms.ambient };
+            if let Some(snd) = snd {
+                let pitch = mobs::voice_pitch(mob.is_baby, &mut mob.rng);
+                out.sound = Some((snd, ms.category, ms.volume, pitch));
+            }
         }
     }
 

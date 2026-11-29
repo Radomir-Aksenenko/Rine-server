@@ -12,6 +12,8 @@ pub enum Output {
     /// A player, by entity id (survives slot reuse; gone = dropped).
     Player(i32),
     Console,
+    /// Source RCON client (`RconConsoleSource`).
+    Rcon,
     /// A command block at a position.
     CommandBlock([i32; 3]),
     /// `CommandSource.NULL` (functions, `execute as` targets keep the
@@ -84,6 +86,23 @@ impl Source {
             level: 4,
             text_name: server_name(),
             display: server_display(),
+            entity: None,
+            silent: false,
+            anchor_eyes: false,
+            callback: None,
+        }
+    }
+
+    /// `RconConsoleSource.createCommandSourceStack` (level 4, captured output).
+    pub fn rcon(g: &Game) -> Source {
+        Source {
+            output: Output::Rcon,
+            pos: [g.spawn[0].floor(), g.spawn[1].floor(), g.spawn[2].floor()],
+            rot: [0.0, 0.0],
+            dim: OVERWORLD,
+            level: 4,
+            text_name: Arc::from("Rcon"),
+            display: Arc::new(Text::plain("Rcon")),
             entity: None,
             silent: false,
             anchor_eyes: false,

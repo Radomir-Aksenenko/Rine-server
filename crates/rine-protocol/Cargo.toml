@@ -9,6 +9,11 @@ bytes.workspace = true
 flate2.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
+aes.workspace = true
+cfb8.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true

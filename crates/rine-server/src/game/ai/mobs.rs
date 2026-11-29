@@ -1019,6 +1019,120 @@ pub fn next_int(state: &mut u64, bound: i32) -> i32 {
     (next_u64(state) % (bound as u64)) as i32
 }
 
+/// Precomputed vanilla 26.3 sound events per entity type (`Mob.getAmbientSound`,
+/// `LivingEntity.getHurtSound`, `LivingEntity.getDeathSound`, `AbstractFish.getFlopSound`).
+#[derive(Clone, Copy, Debug)]
+pub struct MobSounds {
+    pub ambient: Option<&'static str>,
+    pub ambient_water: Option<&'static str>,
+    pub hurt: Option<&'static str>,
+    pub death: Option<&'static str>,
+    pub flop: Option<&'static str>,
+    pub ambient_interval: i32,
+    /// Protocol `SoundSource`: 5 = hostile, 6 = neutral.
+    pub category: i32,
+    pub volume: f32,
+}
+
+fn leak_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+fn build_mob_sounds(ty: u16, name: &str, cat: MobCategory) -> MobSounds {
+    let sounds = rine_data::get().registries.reg("minecraft:sound_event");
+    let has = |k: &str| sounds.id(k).is_some();
+    let resolve = |cand: &str| -> Option<&'static str> {
+        if has(cand) {
+            Some(leak_str(cand.to_string()))
+        } else {
+            None
+        }
+    };
+
+    let stem = match name {
+        "pufferfish" => "puffer_fish",
+        "mooshroom" => "cow",
+        "cave_spider" => "spider",
+        "trader_llama" => "llama",
+        "giant" => "zombie",
+        other => other,
+    };
+
+    let ambient = match name {
+        "creeper" | "iron_golem" | "snow_golem" | "slime" | "magma_cube" | "cod" | "salmon"
+        | "tropical_fish" | "pufferfish" | "tadpole" | "armor_stand" | "mannequin" => None,
+        "allay" => resolve("minecraft:entity.allay.ambient_without_item"),
+        "axolotl" => resolve("minecraft:entity.axolotl.idle_air"),
+        "bee" => resolve("minecraft:entity.bee.loop"),
+        "breeze" => resolve("minecraft:entity.breeze.idle_ground"),
+        "sniffer" => resolve("minecraft:entity.sniffer.idle"),
+        "turtle" => resolve("minecraft:entity.turtle.ambient_land"),
+        _ => resolve(&format!("minecraft:entity.{stem}.ambient")),
+    };
+
+    let ambient_water = match name {
+        "axolotl" => resolve("minecraft:entity.axolotl.idle_water"),
+        "dolphin" => resolve("minecraft:entity.dolphin.ambient_water"),
+        "drowned" => resolve("minecraft:entity.drowned.ambient_water"),
+        "skeleton_horse" => resolve("minecraft:entity.skeleton_horse.ambient_water"),
+        _ => None,
+    };
+
+    let hurt = resolve(&format!("minecraft:entity.{stem}.hurt"));
+    let death = resolve(&format!("minecraft:entity.{stem}.death"));
+    let flop = resolve(&format!("minecraft:entity.{stem}.flop"));
+
+    let volume = match name {
+        "ghast" => 10.0,
+        "ender_dragon" => 5.0,
+        "warden" => 4.0,
+        "cow" | "mooshroom" => 0.4,
+        "bat" => 0.1,
+        _ => 1.0,
+    };
+    let category = if !cat.is_friendly() { 5 } else { 6 };
+    let ambient_interval = match name {
+        "villager" | "wandering_trader" | "pig" | "cow" | "sheep" | "chicken" => 80,
+        "cat" | "wolf" | "fox" | "horse" | "donkey" | "mule" | "llama" => 120,
+        _ => 80,
+    };
+    let _ = ty;
+
+    MobSounds { ambient, ambient_water, hurt, death, flop, ambient_interval, category, volume }
+}
+
+/// O(1) lookup of vanilla 26.3 sound events for entity type `ty`.
+#[inline]
+pub fn mob_sounds(ty: u16) -> &'static MobSounds {
+    static SOUNDS: OnceLock<Vec<MobSounds>> = OnceLock::new();
+    let table = SOUNDS.get_or_init(|| {
+        let ents = &rine_data::get().entities;
+        ents.list
+            .iter()
+            .enumerate()
+            .map(|(i, e)| build_mob_sounds(i as u16, &e.name, MobCategory::from_str_name(&e.category)))
+            .collect()
+    });
+    static EMPTY: MobSounds = MobSounds {
+        ambient: None,
+        ambient_water: None,
+        hurt: None,
+        death: None,
+        flop: None,
+        ambient_interval: 80,
+        category: 6,
+        volume: 1.0,
+    };
+    table.get(ty as usize).unwrap_or(&EMPTY)
+}
+
+/// Vanilla `LivingEntity.getVoicePitch()`: `(rand - rand) * 0.2 + (baby ? 1.5 : 1.0)`.
+#[inline]
+pub fn voice_pitch(is_baby: bool, rng: &mut u64) -> f32 {
+    let base = if is_baby { 1.5 } else { 1.0 };
+    (next_f32(rng) - next_f32(rng)) * 0.2 + base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,5 +1169,24 @@ mod tests {
         assert!(!item.is_mob);
         let stand = profile(e.id("armor_stand").unwrap() as u16);
         assert!(!stand.is_mob);
+
+        let tadpole = mob_sounds(e.id("tadpole").unwrap() as u16);
+        assert_eq!(tadpole.ambient, None);
+        assert_eq!(tadpole.flop, Some("minecraft:entity.tadpole.flop"));
+        assert_eq!(tadpole.hurt, Some("minecraft:entity.tadpole.hurt"));
+        assert_eq!(tadpole.death, Some("minecraft:entity.tadpole.death"));
+
+        let cow = mob_sounds(e.id("cow").unwrap() as u16);
+        assert_eq!(cow.ambient, Some("minecraft:entity.cow.ambient"));
+        assert_eq!(cow.hurt, Some("minecraft:entity.cow.hurt"));
+        assert_eq!(cow.death, Some("minecraft:entity.cow.death"));
+
+        let puff = mob_sounds(e.id("pufferfish").unwrap() as u16);
+        assert_eq!(puff.flop, Some("minecraft:entity.puffer_fish.flop"));
+        assert_eq!(puff.hurt, Some("minecraft:entity.puffer_fish.hurt"));
+
+        let z_snd = mob_sounds(e.id("zombie").unwrap() as u16);
+        assert_eq!(z_snd.ambient, Some("minecraft:entity.zombie.ambient"));
+        assert_eq!(z_snd.category, 5);
     }
 }

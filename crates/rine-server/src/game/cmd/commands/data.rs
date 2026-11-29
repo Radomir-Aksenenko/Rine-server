@@ -849,12 +849,12 @@ fn inventory_tag(slots: &[Stack; 46]) -> Tag {
     };
     for v in 0..36 {
         let i = if v < 9 { 36 + v } else { v };
-        push(v as i32, slots[i]);
+        push(v as i32, slots[i].clone());
     }
     for i in [8usize, 7, 6, 5] {
-        push(100 + (8 - i) as i32, slots[i]);
+        push(100 + (8 - i) as i32, slots[i].clone());
     }
-    push(150, slots[45]);
+    push(150, slots[45].clone());
     Tag::List(list)
 }
 

@@ -408,7 +408,7 @@ pub fn interact_block(g: &mut Game, _slot: usize, pos: BlockPos, state: u16, hel
                 if s.count <= 0 {
                     *s = Stack::EMPTY;
                 }
-                let (sid, it) = (p.inv.state_id, p.inv.slots[inv_slot]);
+                let (sid, it) = (p.inv.state_id, p.inv.slots[inv_slot].clone());
                 p.send(crate::out::container_slot(0, sid, inv_slot as i16, &it));
                 super::track::equipment_changed(g, _slot);
             }

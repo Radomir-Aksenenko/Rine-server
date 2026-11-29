@@ -559,6 +559,57 @@ impl ai::effects::EffectHost for Game {
         self.pending_blasts.extend(blasts);
         super::explosion::process_pending(self);
     }
+    #[inline] fn boost_player_elytra(&mut self, slot: usize) {
+        if let Some(p) = self.player(slot) {
+            if p.fall_flying {
+                p.vel = crate::item_use::firework_boost_velocity(p.vel, p.yaw, p.pitch);
+            }
+        }
+    }
+    #[inline] fn knock_player(&mut self, slot: usize, dv: [f64; 3]) {
+        if let Some(p) = self.player(slot) {
+            p.vel[0] += dv[0];
+            p.vel[1] += dv[1];
+            p.vel[2] += dv[2];
+            let (eid, vx, vy, vz) = (p.eid, p.vel[0], p.vel[1], p.vel[2]);
+            p.send(out::entity_motion(eid, vx, vy, vz));
+        }
+    }
+    #[inline] fn apply_splash_effect_player(&mut self, slot: usize, effect_code: u8, mult: f32) {
+        let Some(eid) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else { return };
+        if effect_code == 6 {
+            if let Some(p) = self.player(slot) {
+                p.health = (p.health + 4.0 * mult).min(20.0);
+                let (h, f, s) = (p.health, p.food, p.saturation);
+                p.send(out::set_health(h, f, s));
+            }
+            return;
+        }
+        let (id, dur) = match effect_code {
+            1 => ("minecraft:speed", 3600),
+            2 => ("minecraft:slowness", 1800),
+            5 => ("minecraft:strength", 3600),
+            8 => ("minecraft:jump_boost", 3600),
+            10 => ("minecraft:regeneration", 900),
+            12 => ("minecraft:fire_resistance", 3600),
+            13 => ("minecraft:water_breathing", 3600),
+            14 => ("minecraft:invisibility", 3600),
+            16 => ("minecraft:night_vision", 3600),
+            18 => ("minecraft:weakness", 1800),
+            19 => ("minecraft:poison", 900),
+            28 => ("minecraft:slow_falling", 1800),
+            _ => return,
+        };
+        let d = ((dur as f32) * mult).round() as i32;
+        if d >= 20 {
+            super::cmd::commands::effect::add_effect(self, eid, super::cmd::commands::effect::Effect::new(id, d, 0, false, true, true));
+        }
+    }
+    #[inline] fn send_entity_event_to_player(&mut self, slot: usize, eid: i32, ev: i8) {
+        if let Some(p) = self.player(slot) {
+            p.send(out::entity_event(eid, ev));
+        }
+    }
 }
 
 /// Drop an item from a player's view direction (Q key / creative drop).
@@ -1092,7 +1143,7 @@ pub fn tick(g: &mut Game) {
                 if let Kind::Mob(_) = e.kind {
                     let info = e.info();
                     let (width, height, eye_height) = (info.width as f64, info.height as f64, info.eye_height);
-                    let (glowing, invuln) = ent_meta.get(&e.eid).map_or((false, false), |m| (m.glowing, m.invulnerable));
+                    let (glowing, invuln, silent) = ent_meta.get(&e.eid).map_or((false, false, false), |m| (m.glowing, m.invulnerable, m.silent));
                     let mut pos = e.pos;
                     let mut vel = e.vel;
                     let mut rot = e.rot;
@@ -1169,9 +1220,8 @@ pub fn tick(g: &mut Game) {
                     if out.died {
                         fx.deaths.push((e.eid, e.ty, pos, mob.rng, mob.fire_ticks > 0, false, mob.slime_size));
                     }
-                    if out.poof {
-                        fx.poofs.push(e.eid);
-                    }
+                    if out.poof { fx.poofs.push(e.eid); }
+                    if !silent { if let Some((s, c, v, p)) = out.sound { fx.sounds.push((s, c, pos, v, p)); } }
                     return (fx, cache);
                 }
                 if let Kind::Arrow { kind, owner_eid, damage, in_ground, in_ground_time, crit, .. } = &mut e.kind {

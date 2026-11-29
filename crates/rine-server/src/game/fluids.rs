@@ -947,9 +947,10 @@ fn filled_result(g: &mut Game, slot: usize, inv_slot: usize, held: Stack, result
             p.inv.slots[inv_slot] = result;
         } else {
             p.inv.slots[inv_slot].count -= 1;
+            let item = result.item;
             let rest = p.inv.add(result);
             if rest > 0 {
-                leftover = Some(Stack::new(result.item, rest));
+                leftover = Some(Stack::new(item, rest));
             }
         }
         let inv = p.inventory_packet();
@@ -979,7 +980,7 @@ pub fn use_bucket(g: &mut Game, slot: usize, hand: i32) -> bool {
             return false;
         }
         let inv_slot = if hand == 1 { 45 } else { 36 + p.held as usize };
-        (inv_slot, p.inv.slots[inv_slot], p.eye(), look_dir(p.yaw, p.pitch), p.gamemode == 1, p.pos)
+        (inv_slot, p.inv.slots[inv_slot].clone(), p.eye(), look_dir(p.yaw, p.pitch), p.gamemode == 1, p.pos)
     };
     let content = if held.item == ids.bucket {
         Content::Empty
@@ -1018,6 +1019,7 @@ fn pick_up(g: &mut Game, slot: usize, inv_slot: usize, held: Stack, eye: [f64; 3
     // vanilla player.playSound: heard by everyone, the user included
     play(g, sound, SOUND_CATEGORY_PLAYERS, ppos, 1.0, None);
     filled_result(g, slot, inv_slot, held, Stack::new(item, 1));
+    g.check_bucket_advancements(slot, item);
 }
 
 /// `BucketItem.use` with a filled bucket: place the fluid on the clicked face.
@@ -1054,7 +1056,7 @@ fn fill(g: &mut Game, slot: usize, inv_slot: usize, held: Stack, kind: Kind, eye
     let at = [place.x as f64 + 0.5, place.y as f64 + 0.5, place.z as f64 + 0.5];
     // playEmptySound excludes the user: the client plays its own predicted sound
     play(g, sound, SOUND_CATEGORY_BLOCKS, at, 1.0, Some(slot));
-    let result = if creative { held } else { Stack::new(ids.bucket, 1) };
+    let result = if creative { held.clone() } else { Stack::new(ids.bucket, 1) };
     filled_result(g, slot, inv_slot, held, result);
 }
 

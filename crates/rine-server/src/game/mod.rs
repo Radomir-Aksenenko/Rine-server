@@ -96,6 +96,8 @@ pub struct Game {
     /// Block behaviour state (random ticks).
     pub blocks: blocks::State,
     pub world_seed: i64,
+    pub(crate) rcon_buf: String,
+    net: Option<crate::net::NetHandles>,
     center_cache: Option<(ChunkPos, i32, Bytes)>,
     stream_batch: Vec<ChunkPos>,
     stream_skipped: Vec<ChunkPos>,
@@ -166,14 +168,83 @@ impl Game {
             console_rx: None,
             blocks: Default::default(),
             world_seed,
+            rcon_buf: String::new(),
+            net: None,
             center_cache: None,
             stream_batch: Vec::new(),
             stream_skipped: Vec::new(),
         }
     }
 
+    pub fn sync_player_snapshot(&self) {
+        let Some(net) = &self.net else { return };
+        let list = self.players.iter().flatten().map(|p| crate::net::status::ListedPlayer {
+            uuid: p.uuid,
+            name: p.name.clone(),
+            allows_listing: p.info.allows_listing,
+        }).collect();
+        net.update_snapshot(list);
+    }
+
+    pub fn request_profile_lookup(&self, target_slot: Option<usize>, query: crate::net::ProfileQuery) -> bool {
+        self.net.as_ref().is_some_and(|n| n.lookup_profile(target_slot, query))
+    }
+
+    fn process_net_requests(&mut self) {
+        let (mut logins, mut rcons, mut profiles) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(net) = &self.net {
+            while let Some(req) = net.try_recv_login() { logins.push(req); }
+            while let Some(req) = net.try_recv_rcon() { rcons.push(req); }
+            while let Some(rep) = net.try_recv_profile() { profiles.push(rep); }
+        }
+        for req in logins {
+            let ip_str = req.ip.to_string();
+            let mut deny = cmd::commands::players::check_login(self, &req.name, req.uuid, &ip_str);
+            if deny.is_none()
+                && self.players.iter().flatten().count() >= self.shared.config.max_players as usize
+                && !cmd::commands::players::bypasses_player_limit(req.uuid)
+            {
+                deny = Some(Text::key("multiplayer.disconnect.server_full"));
+            }
+            if let Some(reason) = deny {
+                tracing::info!("Disconnecting {} ({}): {}", req.name, req.ip, cmd::render_plain(&reason));
+                let _ = req.reply.send(crate::net::LoginDecision::Deny(reason));
+            } else {
+                let online_like = self.shared.config.online_mode || self.shared.config.proxy_mode != crate::config::ProxyMode::None;
+                let dupes: Vec<usize> = self.players.iter().enumerate().filter_map(|(s, p)| {
+                    let p = p.as_ref()?;
+                    (p.uuid == req.uuid || (online_like && p.name.eq_ignore_ascii_case(&req.name))).then_some(s)
+                }).collect();
+                let dupe_msg = Text::key("multiplayer.disconnect.duplicate_login");
+                for old_slot in dupes { cmd::commands::players::disconnect(self, old_slot, &dupe_msg); }
+                let _ = req.reply.send(crate::net::LoginDecision::Allow);
+            }
+        }
+        for req in rcons {
+            tracing::info!("RCON ({}) issued server command: {}", req.addr, req.command);
+            self.rcon_buf.clear();
+            let src = cmd::source::Source::rcon(self);
+            cmd::perform(self, src, req.command.trim());
+            let _ = req.reply.send(std::mem::take(&mut self.rcon_buf));
+        }
+        for rep in profiles {
+            let (target_slot, msg) = cmd::commands::misc::fetch::format_profile_reply(rep);
+            if let Some(slot) = target_slot {
+                if let Some(p) = self.player(slot) { p.msg(&msg); }
+            } else {
+                tracing::info!("{}", cmd::render_plain(&msg));
+            }
+        }
+    }
+
     pub fn run_with_console(mut self, rx: crossbeam_channel::Receiver<String>) {
         self.console_rx = Some(rx);
+        self.run();
+    }
+
+    pub fn run_with_net(mut self, rx: crossbeam_channel::Receiver<String>, net: crate::net::NetHandles) {
+        self.console_rx = Some(rx);
+        self.net = Some(net);
         self.run();
     }
 
@@ -252,6 +323,7 @@ impl Game {
             }
         }
         playerdata::save_all(&self, true);
+        self.save_all_advancements(true);
         crate::playerdata::flush();
         let loaded_chunks: Vec<ChunkPos> = self.world.chunks.keys().copied().collect();
         for (cp, tags) in entity_data::snapshot_chunk_entities(&self.entities, &self.ent_meta, loaded_chunks) {
@@ -288,7 +360,8 @@ impl Game {
         }
         self.world.apply_loaded_entities(&mut self.entities, &mut self.next_eid, &mut self.ent_meta);
 
-        // 2. joins (batch simultaneous arrivals so tab-list/shared frames encode once)
+        // 2. login admission, RCON, profile replies, and joins
+        self.process_net_requests();
         let mut joining = Vec::new();
         while let Ok(np) = self.new_rx.try_recv() {
             joining.push(np);
@@ -409,6 +482,7 @@ impl Game {
     /// spawns) and flush. The tick end runs the same steps, so the order
     /// (block updates before acks) is the same either way.
     fn pump(&mut self) {
+        self.process_net_requests();
         for slot in 0..self.players.len() {
             handle::process_inbound(self, slot);
         }
@@ -480,17 +554,32 @@ impl Game {
     fn second(&mut self) {
         let time = out::frame(out::set_time(self.tick as i64, self.day_time, &self.clock_ids, 1.0));
         let ka_id = self.tick as i64;
-        let ka_frame = if self.tick % 200 == 0 { Some(out::frame(out::keep_alive(ka_id))) } else { None };
+        // Vanilla `ServerCommonPacketListenerImpl.LATENCY_CHECK_INTERVAL = 15000ms` (300 ticks).
+        let ka_frame = if self.tick % 300 == 0 { Some(out::frame(out::keep_alive(ka_id))) } else { None };
+        let idle_mins = cmd::commands::players::idle_timeout_minutes(self.shared.config.player_idle_timeout);
+        let idle_limit = (idle_mins > 0).then(|| Duration::from_secs(idle_mins as u64 * 60));
+        let mut to_kick: Vec<(usize, Text)> = Vec::new();
         for p in self.players.iter_mut().flatten() {
             p.out.push(time.clone());
-            if let (None, Some(f)) = (p.ka_sent, &ka_frame) {
+            if let Some(f) = &ka_frame {
+                if p.ka_sent.is_some() {
+                    to_kick.push((p.slot, Text::key("disconnect.timeout")));
+                    continue;
+                }
                 p.ka_id = ka_id;
                 p.ka_sent = Some(Instant::now());
                 p.out.push(f.clone());
             }
             if p.last_ka_reply.elapsed() > Duration::from_secs(30) {
-                p.kick = Some("Тайм-аут соединения".into());
+                to_kick.push((p.slot, Text::key("disconnect.timeout")));
+            } else if let Some(limit) = idle_limit {
+                if p.last_action.elapsed() > limit {
+                    to_kick.push((p.slot, Text::key("multiplayer.disconnect.idling")));
+                }
             }
+        }
+        for (slot, reason) in to_kick {
+            cmd::commands::players::disconnect(self, slot, &reason);
         }
         if self.tick % 100 == 0 && (!self.entities.list.is_empty() || self.players.iter().any(|p| p.is_some())) {
             tracing::info!(
@@ -503,8 +592,10 @@ impl Game {
                 self.world.chunks.len()
             );
         }
+        self.tick_advancements_second();
         if self.tick % (20 * 60 * 5) == 0 {
             playerdata::save_all(self, false);
+            self.save_all_advancements(false);
         }
         if self.tick % 100 == 0 {
             let lat: Vec<(uuid::Uuid, i32)> = self.players.iter().flatten().map(|p| (p.uuid, p.ping_ms)).collect();
@@ -587,6 +678,9 @@ impl Game {
             b.w_bool(false);
         });
         p.send(login);
+        if let Some(net) = &self.net {
+            p.send_frame(net.server_data_frame().clone());
+        }
         p.send_frame(cmd::commands::world::difficulty_frame(self));
         let ab = p.abilities_packet();
         p.send(ab);
@@ -655,6 +749,7 @@ impl Game {
         }
         self.by_eid.insert(eid, slot);
         self.players[slot] = Some(p);
+        self.sync_player_snapshot();
         sleep::update_status(self);
         cmd::commands::world::on_join(self, slot);
         track::equipment_changed(self, slot);
@@ -672,6 +767,7 @@ impl Game {
         }
         cmd::commands::scoreboard::on_join(self, slot);
         cmd::commands::bossbar::on_join(self, slot);
+        self.on_adv_join(slot);
         self.stream(slot);
     }
 
@@ -775,6 +871,9 @@ impl Game {
             })
             .0;
             p.send_frame(login);
+            if let Some(net) = &self.net {
+                p.send_frame(net.server_data_frame().clone());
+            }
             p.send_frame(f_diff.clone());
             if saved.is_none() && !p.flying {
                 let cached = match &f_abilities_default {
@@ -920,6 +1019,7 @@ impl Game {
             }
         }
 
+        self.sync_player_snapshot();
         sleep::update_status(self);
         for (slot, eid, saved) in accepted {
             if let Some(p) = self.players[slot].as_ref() {
@@ -944,6 +1044,7 @@ impl Game {
             }
             cmd::commands::scoreboard::on_join(self, slot);
             cmd::commands::bossbar::on_join(self, slot);
+            self.on_adv_join(slot);
             self.stream(slot);
         }
     }
@@ -954,10 +1055,11 @@ impl Game {
         }
         // a sleeper wakes up without a status update; the recount follows the removal below
         sleep::on_leave(self, slot);
-        let Some(p) = self.players.get_mut(slot).and_then(|p| p.take()) else { return };
+        let Some(mut p) = self.players.get_mut(slot).and_then(|p| p.take()) else { return };
         let xp = cmd::commands::experience::snapshot(p.eid);
         let fx = self.cs.effect.active_effects(p.eid);
         playerdata::save_player(&self.shared.config.world_dir, &p, survival::exhaustion_of(slot, p.eid), xp, fx, false);
+        crate::advancements::save_for(&self.shared.config.world_dir, p.uuid, &mut p.advancements, false, true);
         tracing::info!("{} left", p.name);
         plugins::post(self, rine_plugin::Event::Quit { name: p.name.clone() });
         self.by_eid.remove(&p.eid);
@@ -975,6 +1077,7 @@ impl Game {
             }
             o.out.push(left.clone());
         }
+        self.sync_player_snapshot();
         sleep::update_status(self);
     }
 
@@ -1299,5 +1402,565 @@ fn welcome_frame() -> Bytes {
         return pair[usize::from(th >= 0)].clone();
     }
     out::frame(make())
+}
+
+impl Game {
+    /// Copies block-entity & live container data from `pos` onto `stack`.
+    pub fn add_block_data_to_item(&self, pos: rine_protocol::BlockPos, state: u16, stack: &mut crate::stack::Stack) {
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let ch = self.world.chunks.get(&cp).map(|s| s.chunk.as_ref());
+        let live = containers::block_items(pos);
+        let timers = containers::furnace_timers(pos);
+        blockent::add_block_data_to_item(ch, pos, state, live, timers, stack);
+    }
+
+    /// Applies item data components (`block_state`, `block_entity_data`, `container`,
+    /// `custom_name`, `lock`, `sign_text_*`, `waxed`) onto a freshly placed block.
+    /// Returns `true` when sign text/waxed was populated (skip blank sign editor).
+    pub fn apply_item_to_placed_block(&mut self, slot: usize, target: rine_protocol::BlockPos, state: u16, stack: &crate::stack::Stack) -> bool {
+        if stack.patch.is_none() {
+            return false;
+        }
+        let is_op = self.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| self.op_level_of(&p.name) >= 2);
+        let cp = ChunkPos::new(target.x >> 4, target.z >> 4);
+        let applied = {
+            let ch = self.world.chunks.get_mut(&cp).map(|s| s.chunk.as_mut());
+            blockent::apply_item_to_placed_block(ch, target, state, stack, is_op)
+        };
+        if applied.new_state != state {
+            self.world.set_block(target, applied.new_state);
+        }
+        if let Some((bl, bt, ck, ct)) = applied.furnace_timers {
+            containers::set_furnace_timers(target, applied.new_state, bl, bt, ck, ct);
+        }
+        if let Some(items) = applied.live_items {
+            containers::set_block_items(self, target, items);
+        }
+        if let Some(pkt) = applied.be_packet {
+            let framed = out::frame(pkt);
+            self.send_chunk_viewers(cp, &framed);
+        }
+        applied.skip_sign_editor
+    }
+
+    /// Spawns an entity from a spawn egg, checking peaceful difficulty and allocating an entity id.
+    pub fn spawn_from_egg(&mut self, ty: u16, pos: [f64; 3], stack: &crate::stack::Stack, is_op: bool, baby: bool) -> Option<i32> {
+        let peaceful = cmd::commands::world::difficulty(self) == 0;
+        let eid = self.alloc_eid();
+        entity_data::spawn_from_egg(&mut self.entities, &mut self.ent_meta, eid, self.tick, peaceful, ty, pos, stack, is_op, baby)
+    }
+
+    fn consume_one_slot(&mut self, slot: usize, inv_slot: usize) {
+        let Some(p) = self.player(slot) else { return };
+        if p.gamemode == 1 {
+            return;
+        }
+        let s = &mut p.inv.slots[inv_slot];
+        s.count -= 1;
+        if s.count <= 0 {
+            *s = crate::stack::Stack::EMPTY;
+        }
+        let sid = p.inv.state_id;
+        let it = p.inv.slots[inv_slot].clone();
+        p.send(out::container_slot(0, sid, inv_slot as i16, &it));
+        track::equipment_changed(self, slot);
+    }
+
+    /// Vanilla `SpawnEggItem.useOn`: right-click on a block or mob spawner.
+    pub fn spawn_egg_use_on(&mut self, slot: usize, inv_slot: usize, pos: rine_protocol::BlockPos, face: u8, stack: &crate::stack::Stack) -> bool {
+        let Some(ty) = entity_data::spawn_egg_entity_type(stack) else { return false };
+        let Some((gm, is_op)) = self
+            .players
+            .get(slot)
+            .and_then(|o| o.as_ref())
+            .map(|p| (p.gamemode, self.op_level_of(&p.name) >= 2))
+        else {
+            return true;
+        };
+        if gm == 2 || gm == 3 {
+            return true;
+        }
+        let clicked = self.world.get_block(pos.x, pos.y, pos.z);
+        let b = &rine_data::get().blocks;
+        if b.block_of(clicked).name == "minecraft:spawner" {
+            let Some(ent_info) = rine_data::get().entities.get(ty as u32) else { return true };
+            let ent_id = format!("minecraft:{}", ent_info.name);
+            let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+            let pkt = self
+                .world
+                .chunks
+                .get_mut(&cp)
+                .and_then(|s| blockent::set_spawner_entity(&mut s.chunk, pos, clicked, ent_id, stack, is_op));
+            if let Some(pkt) = pkt {
+                let framed = out::frame(pkt);
+                self.send_chunk_viewers(cp, &framed);
+                self.consume_one_slot(slot, inv_slot);
+            }
+            return true;
+        }
+
+        let spawn_pos = if b.has(clicked, rine_data::blocks::flag::NO_COLLISION) { pos } else { pos.relative(face) };
+        let moved_up = spawn_pos != pos && face == 1;
+        let y_off = if !moved_up || b.has(clicked, rine_data::blocks::flag::NO_COLLISION) {
+            0.0
+        } else {
+            let name = b.block_of(clicked).name.as_str();
+            let short = name.strip_prefix("minecraft:").unwrap_or(name);
+            if short.ends_with("_fence") || short.ends_with("_wall") || short.ends_with("_fence_gate") {
+                0.5
+            } else if short.ends_with("_slab") && b.get_prop(clicked, "type") == Some("bottom") {
+                -0.5
+            } else if short.ends_with("_carpet") {
+                -15.0 / 16.0
+            } else if short == "snow" {
+                let layers = b.get_prop(clicked, "layers").and_then(|v| v.parse::<i32>().ok()).unwrap_or(1);
+                ((layers - 1).max(0) as f64) / 8.0 - 1.0
+            } else {
+                0.0
+            }
+        };
+        let at = [spawn_pos.x as f64 + 0.5, spawn_pos.y as f64 + y_off, spawn_pos.z as f64 + 0.5];
+        if self.spawn_from_egg(ty, at, stack, is_op, false).is_some() {
+            self.consume_one_slot(slot, inv_slot);
+        }
+        true
+    }
+
+    /// Vanilla `SpawnEggItem.use`: right-click in air aiming at a water or lava source.
+    pub fn spawn_egg_use_air(&mut self, slot: usize, hand: i32) -> bool {
+        let Some((inv_slot, stack, eye, yaw, pitch, reach, is_op)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+            let inv_slot = if hand == 1 { 45 } else { 36 + p.held as usize };
+            let reach = if p.gamemode == 1 { 5.0 } else { 4.5 };
+            (inv_slot, p.inv.slots[inv_slot].clone(), p.eye(), p.yaw, p.pitch, reach, self.op_level_of(&p.name) >= 2)
+        }) else {
+            return false;
+        };
+        let Some(ty) = entity_data::spawn_egg_entity_type(&stack) else { return false };
+        let yr = (yaw as f64).to_radians();
+        let pr = (pitch as f64).to_radians();
+        let dir = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
+        let b = &rine_data::get().blocks;
+        let mut prev = rine_protocol::BlockPos::new(eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32);
+        let steps = (reach / 0.1) as i32;
+        for i in 1..=steps {
+            let d = i as f64 * 0.1;
+            let bp = rine_protocol::BlockPos::new((eye[0] + dir[0] * d).floor() as i32, (eye[1] + dir[1] * d).floor() as i32, (eye[2] + dir[2] * d).floor() as i32);
+            if bp == prev {
+                continue;
+            }
+            prev = bp;
+            if !self.world.is_loaded(bp.x, bp.z) {
+                break;
+            }
+            let st = self.world.get_block(bp.x, bp.y, bp.z);
+            if b.is_air(st) {
+                continue;
+            }
+            let is_liquid = b.has(st, rine_data::blocks::flag::WATER) || b.has(st, rine_data::blocks::flag::LAVA);
+            if is_liquid && b.get_prop(st, "level") == Some("0") {
+                let at = [bp.x as f64 + 0.5, bp.y as f64, bp.z as f64 + 0.5];
+                if self.spawn_from_egg(ty, at, &stack, is_op, false).is_some() {
+                    self.consume_one_slot(slot, inv_slot);
+                    return true;
+                }
+            }
+            break;
+        }
+        false
+    }
+
+    /// Replaces or adds a filled container item (water bottle, honey bottle, milk bucket, stew).
+    pub fn give_or_drop_slot(&mut self, slot: usize, inv_slot: usize, item: crate::stack::Stack) {
+        let mut overflow = crate::stack::Stack::EMPTY;
+        if let Some(p) = self.player(slot) {
+            if p.gamemode == 1 {
+                if !p.inv.slots.iter().any(|s| s.same_kind(&item)) { let _ = p.inv.add(item); }
+            } else if p.inv.slots[inv_slot].count <= 1 {
+                p.inv.slots[inv_slot] = item;
+            } else {
+                p.inv.slots[inv_slot].count -= 1;
+                if p.inv.add(item.clone()) > 0 { overflow = item; }
+            }
+            let pkt = p.inventory_packet();
+            p.send(pkt);
+        }
+        if !overflow.is_empty() { entity::drop_from_player(self, slot, overflow, false); }
+        track::equipment_changed(self, slot);
+        self.check_inventory_advancements(slot);
+    }
+
+    fn spawn_placed_entity(&mut self, ty: u16, at: [f64; 3], yaw: f32, spawn_data: i32) -> i32 {
+        let id = self.alloc_eid();
+        let mut e = entity::Ent::new(id, uuid::Uuid::new_v4(), ty, entity_data::other_kind(ty), at, [0.0; 3]);
+        e.rot = [yaw, 0.0];
+        e.spawn_data = spawn_data;
+        e.sent_pos = at;
+        self.entities.spawn(e);
+        self.ent_meta.entry(id).or_default();
+        id
+    }
+
+    /// Vanilla block-targeted item uses: pumpkin carving, beehives, growing plants, fireworks,
+    /// ender eyes on portal frames, armor stands, end crystals, minecarts, and hanging entities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn use_special_item_on(&mut self, slot: usize, inv_slot: usize, pos: rine_protocol::BlockPos, face: u8, cursor: (f32, f32, f32), stack: &crate::stack::Stack, sneaking: bool) -> bool {
+        use crate::item_use::{self, ItemUseKind as Uk};
+        let Some((gm, yaw, eid)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.gamemode, p.yaw, p.eid)) else { return false };
+        if gm == 2 || gm == 3 { return false; }
+        let ukind = item_use::kind(stack.item);
+        let b = &rine_data::get().blocks;
+        let clicked = self.world.get_block(pos.x, pos.y, pos.z);
+        let bname = b.block_of(clicked).name.as_str();
+        let seed = self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
+        let center = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+
+        if !sneaking && ukind == Uk::Shears && bname == "minecraft:pumpkin" {
+            let dir = if face <= 1 {
+                ["north", "east", "south", "west"][(((yaw.rem_euclid(360.0) + 45.0) / 90.0).floor() as usize) & 3]
+            } else {
+                match face { 2 => "north", 3 => "south", 4 => "west", _ => "east" }
+            };
+            let (dx, dz) = match dir { "north" => (0.0, -1.0), "south" => (0.0, 1.0), "west" => (-1.0, 0.0), _ => (1.0, 0.0) };
+            let carved = b.default_state("carved_pumpkin");
+            self.world.set_block(pos, b.with_prop(carved, "facing", dir).unwrap_or(carved));
+            let at = [pos.x as f64 + 0.5 + dx * 0.65, pos.y as f64 + 0.1, pos.z as f64 + 0.5 + dz * 0.65];
+            let vel = [0.05 * dx + entity::rand_f64(seed) * 0.02, 0.05, 0.05 * dz + entity::rand_f64(seed ^ 9) * 0.02];
+            entity::spawn_item(self, at, vel, crate::stack::Stack::new(item_use::pumpkin_seeds_id(), 4), 10);
+            track::sound_near(self, "minecraft:block.pumpkin.carve", 4, center, 1.0, 1.0, None);
+            durability::wear(self, slot, inv_slot, 1);
+            return true;
+        }
+        if !sneaking && (bname == "minecraft:beehive" || bname == "minecraft:bee_nest") && b.get_prop(clicked, "honey_level") == Some("5") {
+            if ukind == Uk::Shears {
+                self.world.set_block(pos, b.with_prop(clicked, "honey_level", "0").unwrap_or(clicked));
+                entity::spawn_item(self, center, [0.0, 0.1, 0.0], crate::stack::Stack::new(item_use::honeycomb_id(), 3), 10);
+                track::sound_near(self, "minecraft:block.beehive.shear", 4, center, 1.0, 1.0, None);
+                durability::wear(self, slot, inv_slot, 1);
+                return true;
+            }
+            if ukind == Uk::GlassBottle {
+                self.world.set_block(pos, b.with_prop(clicked, "honey_level", "0").unwrap_or(clicked));
+                self.give_or_drop_slot(slot, inv_slot, crate::stack::Stack::new(item_use::honey_bottle_id(), 1));
+                track::sound_near(self, "minecraft:item.bottle.fill", 4, center, 1.0, 1.0, None);
+                return true;
+            }
+        }
+        if ukind == Uk::Shears && matches!(bname, "minecraft:kelp" | "minecraft:weeping_vines" | "minecraft:twisting_vines" | "minecraft:cave_vines") && b.get_prop(clicked, "age") != Some("25") {
+            self.world.set_block(pos, b.with_prop(clicked, "age", "25").unwrap_or(clicked));
+            track::sound_near(self, "minecraft:block.growing_plant.crop", 4, center, 1.0, 1.0, None);
+            durability::wear(self, slot, inv_slot, 1);
+            return true;
+        }
+        if ukind == Uk::FireworkRocket {
+            let (fx, fy, fz) = match face { 0 => (0.0, -1.0, 0.0), 1 => (0.0, 1.0, 0.0), 2 => (0.0, 0.0, -1.0), 3 => (0.0, 0.0, 1.0), 4 => (-1.0, 0.0, 0.0), _ => (1.0, 0.0, 0.0) };
+            let at = [pos.x as f64 + cursor.0 as f64 + fx * 0.15, pos.y as f64 + cursor.1 as f64 + fy * 0.15, pos.z as f64 + cursor.2 as f64 + fz * 0.15];
+            entity_data::spawn_firework_rocket(&mut self.entities, &mut self.next_eid, eid, at, item_use::firework_initial_vel(seed), stack, None, false, seed);
+            track::sound_near(self, "minecraft:entity.firework_rocket.launch", 9, at, 3.0, 1.0, None);
+            self.consume_one_slot(slot, inv_slot);
+            return true;
+        }
+        if ukind == Uk::EnderEye && bname == "minecraft:end_portal_frame" {
+            if b.get_prop(clicked, "eye") == Some("true") { return true; }
+            self.world.set_block(pos, b.with_prop(clicked, "eye", "true").unwrap_or(clicked));
+            self.consume_one_slot(slot, inv_slot);
+            let f = out::frame(out::level_event(1503, pos, 0));
+            self.send_chunk_viewers(ChunkPos::new(pos.x >> 4, pos.z >> 4), &f);
+            if let Some(nw) = item_use::match_end_portal_ring(pos, |bp| self.world.get_block(bp.x, bp.y, bp.z)) {
+                let portal = b.default_state("end_portal");
+                for dx in 0..3 { for dz in 0..3 { self.world.set_block(nw.offset(dx, 0, dz), portal); } }
+                let gpkt = out::frame(out::level_event_global(1038, nw.offset(1, 0, 1), 0));
+                for p in self.players.iter_mut().flatten() { p.out.push(gpkt.clone()); }
+            }
+            return true;
+        }
+        match ukind {
+            Uk::ArmorStand => {
+                if face == 0 { return true; }
+                let t = if b.has(clicked, rine_data::blocks::flag::REPLACEABLE) && !b.is_air(clicked) { pos } else { pos.relative(face) };
+                let ok = |s| b.is_air(s) || b.has(s, rine_data::blocks::flag::REPLACEABLE);
+                if ok(self.world.get_block(t.x, t.y, t.z)) && ok(self.world.get_block(t.x, t.y + 1, t.z)) {
+                    if let Some(ty) = rine_data::get().entities.id("armor_stand") {
+                        let at = [t.x as f64 + 0.5, t.y as f64, t.z as f64 + 0.5];
+                        self.spawn_placed_entity(ty as u16, at, (((yaw - 180.0 + 22.5) / 45.0).floor() * 45.0).rem_euclid(360.0), 0);
+                        track::sound_near(self, "minecraft:entity.armor_stand.place", 4, at, 0.75, 0.8, None);
+                        self.consume_one_slot(slot, inv_slot);
+                    }
+                }
+                true
+            }
+            Uk::EndCrystal => {
+                if (bname == "minecraft:obsidian" || bname == "minecraft:bedrock") && b.is_air(self.world.get_block(pos.x, pos.y + 1, pos.z)) {
+                    if let Some(ty) = rine_data::get().entities.id("end_crystal") {
+                        self.spawn_placed_entity(ty as u16, [pos.x as f64 + 0.5, pos.y as f64 + 1.0, pos.z as f64 + 0.5], 0.0, 0);
+                        self.consume_one_slot(slot, inv_slot);
+                    }
+                }
+                true
+            }
+            Uk::Minecart(mty) => {
+                if bname.ends_with("rail") {
+                    let y_off = if b.get_prop(clicked, "shape").unwrap_or("").starts_with("ascending_") { 0.5 } else { 0.0 };
+                    self.spawn_placed_entity(mty, [pos.x as f64 + 0.5, pos.y as f64 + 0.0625 + y_off, pos.z as f64 + 0.5], 0.0, 0);
+                    self.consume_one_slot(slot, inv_slot);
+                }
+                true
+            }
+            Uk::Hanging(hty) => {
+                let is_painting = rine_data::get().entities.get(hty as u32).is_some_and(|e| e.name == "painting");
+                if !is_painting || face >= 2 {
+                    let t = pos.relative(face);
+                    let at = [t.x as f64 + 0.5, t.y as f64 + 0.5, t.z as f64 + 0.5];
+                    self.spawn_placed_entity(hty, at, 0.0, face as i32);
+                    track::sound_near(self, if is_painting { "minecraft:entity.painting.place" } else { "minecraft:entity.item_frame.place" }, 4, at, 1.0, 1.0, None);
+                    self.consume_one_slot(slot, inv_slot);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Vanilla `CarvedPumpkinBlock.trySpawnGolem` & `WitherSkullBlock.checkSpawn`.
+    pub fn try_spawn_golem_at(&mut self, pos: rine_protocol::BlockPos, placed: u16) {
+        use crate::item_use::GolemSpawn as Gs;
+        let Some(m) = crate::item_use::match_golem_pattern(pos, placed, |bp| self.world.get_block(bp.x, bp.y, bp.z)) else { return };
+        if matches!(m, Gs::Wither { .. }) && self.cs.world.difficulty == Some(0) { return; }
+        let (ent_name, blocks, spawn_pos, chest, is_wither) = match m {
+            Gs::SnowGolem { blocks, spawn_pos } => ("snow_golem", blocks, spawn_pos, None, false),
+            Gs::IronGolem { blocks, spawn_pos } => ("iron_golem", blocks, spawn_pos, None, false),
+            Gs::CopperGolem { blocks, spawn_pos, chest_pos, chest_state } => ("copper_golem", blocks, spawn_pos, Some((chest_pos, chest_state)), false),
+            Gs::Wither { blocks, spawn_pos } => ("wither", blocks, spawn_pos, None, true),
+        };
+        for bp in blocks {
+            let old = self.world.get_block(bp.x, bp.y, bp.z);
+            self.world.set_block(bp, 0);
+            let f = out::frame(out::level_event(2001, bp, old as i32));
+            self.send_chunk_viewers(ChunkPos::new(bp.x >> 4, bp.z >> 4), &f);
+        }
+        if let Some((cp, cst)) = chest { self.world.set_block(cp, cst); }
+        let Some(ty) = rine_data::get().entities.id(ent_name) else { return };
+        let id = self.spawn_placed_entity(ty as u16, [spawn_pos.x as f64 + 0.5, spawn_pos.y as f64 + 0.05, spawn_pos.z as f64 + 0.5], 0.0, 0);
+        if is_wither {
+            if let Some(i) = self.entities.slot_of(id) {
+                if let entity::Kind::Mob(ref mut mob) = self.entities.list[i].kind { mob.wither_invuln = 220; }
+            }
+            let gpkt = out::frame(out::level_event_global(1023, spawn_pos, 0));
+            for p in self.players.iter_mut().flatten() { p.out.push(gpkt.clone()); }
+        }
+    }
+
+    /// Vanilla `Mob.mobInteract` (`S_INTERACT`): spawn eggs, name tags, shears, milking, stew, creeper ignition.
+    pub fn interact_entity(&mut self, slot: usize, eid: i32, hand: i32) {
+        use crate::item_use::{self, ItemUseKind as Uk};
+        let Some((inv_slot, stack, eye, creative, is_op)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+            let inv_slot = if hand == 1 { 45 } else { 36 + p.held as usize };
+            (inv_slot, p.inv.slots[inv_slot].clone(), p.eye(), p.gamemode == 1, self.op_level_of(&p.name) >= 2)
+        }) else { return };
+        let reach = if creative { 8.0 } else { 6.0 };
+        let Some((target_ty, pos)) = self.entities.get(eid).and_then(|e| {
+            let m = e.mid();
+            let d2 = (m[0] - eye[0]).powi(2) + (m[1] - eye[1]).powi(2) + (m[2] - eye[2]).powi(2);
+            (d2 <= reach * reach).then_some((e.ty, e.pos))
+        }) else { return };
+
+        if let Some(ty) = entity_data::spawn_egg_entity_type(&stack) {
+            if target_ty == ty && self.spawn_from_egg(ty, pos, &stack, is_op, true).is_some() {
+                self.consume_one_slot(slot, inv_slot);
+            }
+            return;
+        }
+        let ent_name = rine_data::get().entities.get(target_ty as u32).map_or("", |e| e.name.as_str());
+        match item_use::kind(stack.item) {
+            Uk::NameTag => {
+                let Some(cn) = stack.component_nbt(crate::components::ids().custom_name).cloned() else { return };
+                let tag = rine_protocol::nbt::Tag::compound().with("CustomName", cn).with("PersistenceRequired", rine_protocol::nbt::Tag::Byte(1));
+                let meta_pkt = self.entities.slot_of(eid).and_then(|i| {
+                    let meta = self.ent_meta.entry(eid).or_default();
+                    entity_data::load(&mut self.entities.list[i], meta, &tag);
+                    self.entities.list[i].spawn_meta.clone()
+                });
+                if let Some(pkt) = meta_pkt { track::send_to_trackers(self, eid, &pkt); }
+                self.consume_one_slot(slot, inv_slot);
+            }
+            Uk::Shears if ent_name == "sheep" => {
+                let ok = self.entities.slot_of(eid).is_some_and(|i| match &mut self.entities.list[i].kind {
+                    entity::Kind::Mob(m) if !m.sheared && m.baby_age >= 0 => { m.sheared = true; true }
+                    _ => false,
+                });
+                if ok {
+                    track::send_to_trackers(self, eid, &out::frame(out::Meta::new(eid).byte(17, 0x10).finish()));
+                    if let Some(w) = rine_data::get().items.by_name("white_wool") {
+                        let count = 1 + ((self.tick.wrapping_mul(31) ^ (eid as u64)) % 3) as i32;
+                        entity::spawn_item(self, [pos[0], pos[1] + 0.8, pos[2]], [0.0, 0.15, 0.0], crate::stack::Stack::new(w.id, count), 10);
+                    }
+                    track::sound_near(self, "minecraft:entity.sheep.shear", 7, pos, 1.0, 1.0, None);
+                    durability::wear(self, slot, inv_slot, 1);
+                }
+            }
+            Uk::Bucket if matches!(ent_name, "cow" | "mooshroom" | "goat") => {
+                self.give_or_drop_slot(slot, inv_slot, crate::stack::Stack::new(item_use::milk_bucket_id(), 1));
+                track::sound_near(self, "minecraft:entity.cow.milk", 7, pos, 1.0, 1.0, None);
+            }
+            Uk::Bowl if ent_name == "mooshroom" => {
+                self.give_or_drop_slot(slot, inv_slot, crate::stack::Stack::new(item_use::mushroom_stew_id(), 1));
+                track::sound_near(self, "minecraft:entity.mooshroom.milk", 7, pos, 1.0, 1.0, None);
+            }
+            Uk::FlintAndSteel | Uk::FireCharge if ent_name == "creeper" => {
+                let ok = self.entities.slot_of(eid).is_some_and(|i| match &mut self.entities.list[i].kind {
+                    entity::Kind::Mob(m) if !m.ignited => { m.ignited = true; true }
+                    _ => false,
+                });
+                if ok {
+                    track::sound_near(self, "minecraft:item.flintandsteel.use", 7, pos, 1.0, 1.0, None);
+                    if item_use::kind(stack.item) == Uk::FlintAndSteel { durability::wear(self, slot, inv_slot, 1); } else { self.consume_one_slot(slot, inv_slot); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies completed advancements: chat announcements, XP rewards, and packet flush.
+    pub fn finish_advancements(&mut self, slot: usize, completed: Vec<crate::advancements::Completed>, show_toasts: bool) {
+        let show_msgs = self.rules.bool("show_advancement_messages");
+        let tick = self.tick as i64;
+        let reg = crate::advancements::registry();
+        let mut announcements = Vec::new();
+        let mut total_xp = 0i32;
+
+        let Some((eid, pname)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.eid, p.name.clone())) else {
+            return;
+        };
+        for c in completed {
+            total_xp += c.xp_reward;
+            if c.announce && show_msgs {
+                if let Some(def) = reg.get(c.adv_idx) {
+                    announcements.push(def.announcement(Text::plain(pname.clone())));
+                }
+            }
+        }
+        if total_xp > 0 {
+            let (xp_pkt, _) = cmd::commands::experience::award_points_pure(eid, total_xp, tick);
+            if let Some(p) = self.player(slot) {
+                p.send(xp_pkt);
+            }
+        }
+        if let Some(p) = self.player(slot) {
+            if let Some(pkt) = p.advancements.flush_packet(show_toasts) {
+                p.send(pkt);
+            }
+        }
+        for msg in announcements {
+            self.broadcast_msg(&msg);
+        }
+    }
+
+    pub fn on_adv_join(&mut self, slot: usize) {
+        let Some(p) = self.player(slot) else { return };
+        p.advancements = crate::advancements::PlayerAdvancements::take_preloaded(p.uuid);
+        if let Some(pkt) = p.advancements.flush_packet(false) {
+            p.send(pkt);
+        }
+    }
+
+    pub fn save_all_advancements(&mut self, sync: bool) {
+        let dir = self.shared.config.world_dir.clone();
+        for p in self.players.iter_mut().flatten() {
+            crate::advancements::save_for(&dir, p.uuid, &mut p.advancements, sync, false);
+        }
+    }
+
+    fn flush_adv(&mut self, slot: usize, completed: Vec<crate::advancements::Completed>) {
+        if !completed.is_empty() {
+            self.finish_advancements(slot, completed, true);
+        } else if let Some(p) = self.player(slot) {
+            if let Some(pkt) = p.advancements.flush_packet(true) { p.send(pkt); }
+        }
+    }
+
+    pub fn check_inventory_advancements(&mut self, slot: usize) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let slots = p.inv.slots.clone();
+        let c = p.advancements.on_inventory_changed(&slots);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_kill_advancements(&mut self, slot: usize, entity_type: u16) {
+        let Some(info) = rine_data::get().entities.get(entity_type as u32) else { return };
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_kill_entity(info.name.as_str());
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_placed_block_advancements(&mut self, slot: usize, state: u16) {
+        let name = rine_data::get().blocks.block_of(state).name.as_str();
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_placed_block(name);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_consume_advancements(&mut self, slot: usize, item: u32) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_consume_item(item);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_bucket_advancements(&mut self, slot: usize, item: u32) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_filled_bucket(item);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_slept_advancements(&mut self, slot: usize) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_slept_in_bed();
+        if !c.is_empty() { self.finish_advancements(slot, c, true); }
+    }
+
+    pub fn check_totem_advancements(&mut self, slot: usize) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_used_totem();
+        if !c.is_empty() { self.finish_advancements(slot, c, true); }
+    }
+
+    pub fn tick_advancements_second(&mut self) {
+        let slots: Vec<usize> = self
+            .players
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.as_ref().filter(|p| !p.dead && p.gamemode != 3).map(|_| i))
+            .collect();
+        for slot in slots {
+            let pos = match self.players.get(slot).and_then(|o| o.as_ref()) {
+                Some(p) => p.pos,
+                None => continue,
+            };
+            let (bx, by, bz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+            let st = self.world.get_block(bx, by, bz);
+            let bname = rine_data::get().blocks.block_of(st).name.as_str();
+            let biome_id = self
+                .world
+                .chunks
+                .get(&ChunkPos::new(bx >> 4, bz >> 4))
+                .map(|c| c.chunk.biome_at(bx & 15, by, bz & 15));
+            let biome_name = biome_id
+                .and_then(|id| rine_data::get().registries.find("minecraft:worldgen/biome").and_then(|r| r.name(id as u32)))
+                .unwrap_or("minecraft:plains");
+            let mut completed = Vec::new();
+            if let Some(p) = self.player(slot) {
+                completed.extend(p.advancements.on_tick());
+                completed.extend(p.advancements.on_location(biome_name, "minecraft:overworld"));
+                if !rine_data::get().blocks.is_air(st) {
+                    completed.extend(p.advancements.on_enter_block(bname));
+                }
+            }
+            if !completed.is_empty() {
+                self.finish_advancements(slot, completed, true);
+            } else if let Some(p) = self.player(slot) {
+                if let Some(pkt) = p.advancements.flush_packet(true) {
+                    p.send(pkt);
+                }
+            }
+        }
+    }
 }
 

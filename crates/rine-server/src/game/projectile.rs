@@ -43,7 +43,13 @@ pub enum HurtingProjKind {
 pub enum SpecialProjKind {
     ShulkerBullet { target_player: Option<usize>, target_mob: Option<i32> },
     EvokerFangs { warmup: i16, life: i16, sent_event: bool },
-    FireworkRocket { lifetime: i16 },
+    FireworkRocket {
+        lifetime: i16,
+        shot_at_angle: bool,
+        attached_player: Option<usize>,
+        attached_eid: Option<i32>,
+        explosions: u8,
+    },
     EyeOfEnder { target_x: i32, target_z: i32, survive_after_death: bool },
     FishingBobber { in_water: bool },
 }
@@ -86,7 +92,14 @@ pub enum SpecialProjOut {
     },
     EvokerFangsStart { eid: i32 },
     EvokerFangsBite { pos: [f64; 3], owner_eid: i32 },
-    FireworkExplode { eid: i32, pos: [f64; 3] },
+    FireworkBoost { slot: usize },
+    FireworkExplode {
+        eid: i32,
+        pos: [f64; 3],
+        owner_eid: i32,
+        attached_player: Option<usize>,
+        explosions: u8,
+    },
     EyeDrop { pos: [f64; 3], survive: bool },
 }
 
@@ -576,16 +589,84 @@ pub fn step_special_proj(
             }
             SpecialProjOut::None
         }
-        SpecialProjKind::FireworkRocket { lifetime } => {
-            vel[0] *= 1.15;
-            vel[1] += 0.04;
-            vel[2] *= 1.15;
-            pos[0] += vel[0];
-            pos[1] += vel[1];
-            pos[2] += vel[2];
+        SpecialProjKind::FireworkRocket { lifetime, shot_at_angle, attached_player, attached_eid: _, explosions } => {
+            if let Some(pslot) = *attached_player {
+                if let Some(ppos) = target_pos_lookup(Some(pslot), None) {
+                    *pos = ppos;
+                }
+                if age >= *lifetime as i32 {
+                    *removed = true;
+                    return SpecialProjOut::FireworkExplode {
+                        eid,
+                        pos: *pos,
+                        owner_eid,
+                        attached_player: *attached_player,
+                        explosions: *explosions,
+                    };
+                }
+                return SpecialProjOut::FireworkBoost { slot: pslot };
+            }
+            if !*shot_at_angle {
+                vel[0] *= 1.15;
+                vel[1] += 0.04;
+                vel[2] *= 1.15;
+            }
+            let start = *pos;
+            let v = *vel;
+            let bt = raycast_block(start, v, &mut get_block);
+            let max_t = bt.unwrap_or(1.0);
+            let skip = if age < 4 { owner_eid } else { 0 };
+            let bp = raycast_player(start, v, max_t, skip);
+            let bm = raycast_mob(start, v, max_t, skip);
+            if bp.is_some() || bm.is_some() {
+                let t = match (bp, bm) {
+                    (Some((_, pt)), Some((_, mt))) => pt.min(mt),
+                    (Some((_, pt)), None) => pt,
+                    (None, Some((_, mt))) => mt,
+                    _ => 0.0,
+                };
+                pos[0] = start[0] + v[0] * t;
+                pos[1] = start[1] + v[1] * t;
+                pos[2] = start[2] + v[2] * t;
+                *removed = true;
+                return SpecialProjOut::FireworkExplode {
+                    eid,
+                    pos: *pos,
+                    owner_eid,
+                    attached_player: None,
+                    explosions: *explosions,
+                };
+            }
+            if let Some(t) = bt {
+                pos[0] = start[0] + v[0] * t;
+                pos[1] = start[1] + v[1] * t;
+                pos[2] = start[2] + v[2] * t;
+                if *explosions > 0 {
+                    *removed = true;
+                    return SpecialProjOut::FireworkExplode {
+                        eid,
+                        pos: *pos,
+                        owner_eid,
+                        attached_player: None,
+                        explosions: *explosions,
+                    };
+                }
+                vel[0] = 0.0;
+                vel[2] = 0.0;
+            } else {
+                pos[0] += v[0];
+                pos[1] += v[1];
+                pos[2] += v[2];
+            }
             if age >= *lifetime as i32 {
                 *removed = true;
-                return SpecialProjOut::FireworkExplode { eid, pos: *pos };
+                return SpecialProjOut::FireworkExplode {
+                    eid,
+                    pos: *pos,
+                    owner_eid,
+                    attached_player: None,
+                    explosions: *explosions,
+                };
             }
             SpecialProjOut::None
         }

@@ -44,6 +44,10 @@ pub trait EffectHost {
     fn spawn_item_at(&mut self, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32);
     fn spawn_xp_at(&mut self, pos: [f64; 3], amount: i32, seed: u64);
     fn process_blasts(&mut self, blasts: Vec<[f64; 3]>);
+    fn boost_player_elytra(&mut self, slot: usize);
+    fn knock_player(&mut self, slot: usize, dv: [f64; 3]);
+    fn apply_splash_effect_player(&mut self, slot: usize, effect_code: u8, mult: f32);
+    fn send_entity_event_to_player(&mut self, slot: usize, eid: i32, ev: i8);
 }
 
 /// Collected side effects from parallel entity ticking, drained deterministically on main thread.
@@ -74,6 +78,7 @@ pub struct EntityFx {
     pub poofs: Vec<i32>,
     pub hurt_events: Vec<(i32, &'static str)>,
     pub meta_frames: Vec<(i32, bytes::Bytes)>,
+    pub sounds: Vec<(&'static str, i32, [f64; 3], f32, f32)>,
 }
 
 impl EntityFx {
@@ -103,6 +108,7 @@ impl EntityFx {
         self.poofs.extend(b.poofs);
         self.hurt_events.extend(b.hurt_events);
         self.meta_frames.extend(b.meta_frames);
+        self.sounds.extend(b.sounds);
         self
     }
 }
@@ -234,6 +240,9 @@ pub fn handle_mob_death<H: EffectHost>(
 pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSpatialGrid) {
     if !fx.meta_frames.is_empty() {
         h.entities_mut().extra.extend(fx.meta_frames);
+    }
+    for (sound, cat, pos, vol, pitch) in fx.sounds {
+        h.sound_near(sound, cat, pos, vol, pitch);
     }
     for (eid, cause) in fx.hurt_events {
         h.broadcast_entity_damage(eid, cause, None);
@@ -486,19 +495,45 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             ThrowableKind::ExperienceBottle => {
                 let xp = 3 + ((hit.seed % 5) as i32) + (((hit.seed >> 4) % 5) as i32);
                 h.spawn_xp_at(hit.hit_pos, xp, hit.seed);
+                let bp = BlockPos::new(hit.hit_pos[0].floor() as i32, hit.hit_pos[1].floor() as i32, hit.hit_pos[2].floor() as i32);
+                h.send_level_event_chunk(2002, bp, 0x385DC6);
                 h.sound_near("minecraft:entity.splash_potion.break", 7, hit.hit_pos, 1.0, 1.0);
             }
             ThrowableKind::SplashPotion { effect } => {
-                let dmg = if effect == 7 { 6.0 } else { 2.0 };
-                if let Some(pslot) = hit.hit_player {
-                    h.damage_player_from_proj(pslot, dmg, hit.owner_eid, hit.hit_pos);
-                }
-                if let Some(midx) = hit.hit_mob {
-                    hurt_mob_by_idx(h, midx, dmg, "magic", hit.owner_eid, Some(hit.hit_pos));
-                }
+                let bp = BlockPos::new(hit.hit_pos[0].floor() as i32, hit.hit_pos[1].floor() as i32, hit.hit_pos[2].floor() as i32);
+                h.send_level_event_chunk(2002, bp, 0x385DC6);
                 h.sound_near("minecraft:entity.splash_potion.break", 7, hit.hit_pos, 1.0, 1.0);
+                // AoE splash (vanilla 4.0 block radius with distance falloff)
+                for pslot in 0..h.player_count() {
+                    if let Some(ppos) = h.player_pos_if_vulnerable(pslot) {
+                        let d2 = dist_sq(ppos, hit.hit_pos);
+                        if d2 < 16.0 {
+                            let mult = if hit.hit_player == Some(pslot) { 1.0 } else { (1.0 - (d2.sqrt() / 4.0)) as f32 };
+                            if effect == 7 {
+                                h.damage_player_from_proj(pslot, (6.0 * mult).max(1.0), hit.owner_eid, hit.hit_pos);
+                            } else {
+                                h.apply_splash_effect_player(pslot, effect, mult);
+                            }
+                        }
+                    }
+                }
+                if effect == 7 || effect == 19 {
+                    let dmg = if effect == 7 { 6.0 } else { 2.0 };
+                    let mut victims = Vec::new();
+                    spatial_grid.for_each_in_radius(hit.hit_pos, 4.0, u64::MAX, 0, |s, _| victims.push((s.eid, s.pos)));
+                    for (veid, mpos) in victims {
+                        let d2 = dist_sq(mpos, hit.hit_pos);
+                        if d2 < 16.0 {
+                            let mult = (1.0 - (d2.sqrt() / 4.0)) as f32;
+                            hurt_mob_by_eid(h, veid, (dmg * mult).max(1.0), "magic", Some(hit.owner_eid), Some(hit.hit_pos));
+                        }
+                    }
+                }
             }
             ThrowableKind::LingeringPotion { effect } => {
+                let bp = BlockPos::new(hit.hit_pos[0].floor() as i32, hit.hit_pos[1].floor() as i32, hit.hit_pos[2].floor() as i32);
+                h.send_level_event_chunk(2007, bp, 0x385DC6);
+                h.sound_near("minecraft:entity.lingering_potion.throw", 7, hit.hit_pos, 1.0, 1.0);
                 spawn_utility_ent(
                     h,
                     "area_effect_cloud",
@@ -578,16 +613,32 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     hurt_mob_by_idx(h, midx, 1.0, "wind_charge", hit.owner_eid, Some(hit.hit_pos));
                 }
                 let radius = if hit.kind == HurtingProjKind::BreezeWindCharge { 3.0 } else { 1.2 };
+                let knock_scale = if hit.kind == HurtingProjKind::BreezeWindCharge { 0.6 } else { 1.22 };
                 let mut pushed_eids = Vec::new();
-                spatial_grid.for_each_in_radius(hit.hit_pos, radius, u64::MAX, 0, |s, _| pushed_eids.push((s.eid, s.pos)));
+                spatial_grid.for_each_in_radius(hit.hit_pos, radius * 2.0, u64::MAX, 0, |s, _| pushed_eids.push((s.eid, s.pos)));
                 for (eid, mpos) in pushed_eids {
                     if let Some(si) = h.entities().slot_of(eid) {
                         let (dx, dy, dz) = (mpos[0] - hit.hit_pos[0], mpos[1] - hit.hit_pos[1] + 0.5, mpos[2] - hit.hit_pos[2]);
                         let len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.2);
+                        let falloff = (1.0 - (len / (radius * 2.0))).max(0.0);
                         let e = &mut h.entities_mut().list[si];
-                        e.vel[0] += dx / len * 0.6;
-                        e.vel[1] += (dy / len * 0.6).max(0.45);
-                        e.vel[2] += dz / len * 0.6;
+                        e.vel[0] += dx / len * 0.6 * knock_scale * falloff;
+                        e.vel[1] += (dy / len * 0.6 * knock_scale * falloff).max(0.45);
+                        e.vel[2] += dz / len * 0.6 * knock_scale * falloff;
+                    }
+                }
+                // Push players (including shooter, enabling vanilla wind-charge jumping)
+                let p_rad = radius * 2.0;
+                for pslot in 0..h.player_count() {
+                    if let Some((ppos, _, _)) = h.player_pose_if_alive(pslot) {
+                        let (dx, dy, dz) = (ppos[0] - hit.hit_pos[0], ppos[1] + 0.5 - hit.hit_pos[1], ppos[2] - hit.hit_pos[2]);
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist <= p_rad {
+                            let inv = 1.0 / dist.max(0.1);
+                            let str_k = (1.0 - dist / p_rad) * knock_scale;
+                            let dv = [dx * inv * str_k, (dy * inv * str_k).max(0.58 * str_k.max(0.5)), dz * inv * str_k];
+                            h.knock_player(pslot, dv);
+                        }
                     }
                 }
                 h.sound_near("minecraft:entity.wind_charge.wind_burst", 7, hit.hit_pos, 1.0, 1.0);
@@ -639,9 +690,47 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     hurt_mob_by_eid(h, veid, 6.0, "indirect_magic", Some(owner_eid), Some(pos));
                 }
             }
-            SpecialProjOut::FireworkExplode { eid, pos } => {
+            SpecialProjOut::FireworkBoost { slot } => {
+                h.boost_player_elytra(slot);
+            }
+            SpecialProjOut::FireworkExplode { eid, pos, owner_eid, attached_player, explosions } => {
                 h.entities_mut().extra.push((eid, out::frame(out::entity_event(eid, 17))));
-                h.sound_near("minecraft:entity.firework_rocket.blast", 7, pos, 3.0, 1.0);
+                if let Some(slot) = attached_player {
+                    h.send_entity_event_to_player(slot, eid, 17);
+                }
+                let base_dmg = crate::item_use::firework_damage(explosions);
+                if base_dmg > 0.0 {
+                    if let Some(slot) = attached_player {
+                        h.damage_player(slot, base_dmg, "fireworks");
+                    }
+                    for pslot in 0..h.player_count() {
+                        if attached_player == Some(pslot) {
+                            continue;
+                        }
+                        if let Some(ppos) = h.player_pos_if_vulnerable(pslot) {
+                            let d2 = dist_sq(ppos, pos);
+                            if d2 <= 25.0 {
+                                let dist = d2.sqrt();
+                                let dmg = base_dmg * ((5.0 - dist) / 5.0).max(0.0).sqrt() as f32;
+                                if dmg > 0.0 {
+                                    h.damage_player(pslot, dmg, "fireworks");
+                                }
+                            }
+                        }
+                    }
+                    let mut victims = Vec::new();
+                    spatial_grid.for_each_in_radius(pos, 5.0, u64::MAX, 0, |s, _| victims.push((s.eid, s.pos)));
+                    for (veid, mpos) in victims {
+                        let d2 = dist_sq(mpos, pos);
+                        if d2 <= 25.0 {
+                            let dist = d2.sqrt();
+                            let dmg = base_dmg * ((5.0 - dist) / 5.0).max(0.0).sqrt() as f32;
+                            if dmg > 0.0 {
+                                hurt_mob_by_eid(h, veid, dmg, "fireworks", Some(owner_eid), Some(pos));
+                            }
+                        }
+                    }
+                }
             }
             SpecialProjOut::EyeDrop { pos, survive } => {
                 if survive {

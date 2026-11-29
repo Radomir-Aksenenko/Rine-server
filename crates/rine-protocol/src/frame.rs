@@ -176,6 +176,15 @@ impl FrameDecoder {
         self.buf.extend_from_slice(data);
     }
 
+    /// Transforms any already-buffered unread bytes in place (used when
+    /// enabling AES/CFB8 mid-stream if the peer pipelined encrypted bytes).
+    #[inline]
+    pub fn map_buffered(&mut self, f: impl FnOnce(&mut [u8])) {
+        if !self.buf.is_empty() {
+            f(&mut self.buf);
+        }
+    }
+
     /// Returns the next decoded `id+body` payload, if a full frame is buffered.
     pub fn next(&mut self) -> Result<Option<BytesMut>, ProtoError> {
         let mut r = Reader::new(&self.buf);

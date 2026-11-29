@@ -148,6 +148,15 @@ pub fn level_event(ty: i32, pos: BlockPos, data: i32) -> BytesMut {
     })
 }
 
+pub fn level_event_global(ty: i32, pos: BlockPos, data: i32) -> BytesMut {
+    packet(C_LEVEL_EVENT, |b| {
+        b.w_i32(ty);
+        b.w_pos(pos);
+        b.w_i32(data);
+        b.w_bool(true);
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn add_entity(eid: i32, uuid: Uuid, ty: u32, x: f64, y: f64, z: f64, vel: (f64, f64, f64), pitch: f32, yaw: f32, head: f32, data: i32) -> BytesMut {
     packet(C_ADD_ENTITY, |b| {
@@ -338,6 +347,13 @@ impl Meta {
         }
         self
     }
+    /// `OPTIONAL_UNSIGNED_INT` (serializer 19): VarInt `0` for empty, `v + 1` for present.
+    pub fn optional_uint(mut self, idx: u8, v: Option<i32>) -> Self {
+        self.0.w_u8(idx);
+        self.0.w_varint(19);
+        self.0.w_varint(v.map_or(0, |x| x + 1));
+        self
+    }
     pub fn finish(mut self) -> BytesMut {
         self.0.w_u8(0xFF);
         self.0
@@ -350,10 +366,15 @@ pub fn damage_component_id() -> u32 {
     *ID.get_or_init(|| rine_data::get().registries.id("minecraft:data_component_type", "minecraft:damage").expect("minecraft:damage component"))
 }
 
-/// ItemStack (OPTIONAL_STREAM_CODEC). Count, item id, then the component
-/// patch: a damaged stack adds one `minecraft:damage` value (VAR_INT).
+/// ItemStack (OPTIONAL_STREAM_CODEC). Count, item id, then full `DataComponentPatch`.
 pub fn write_stack(b: &mut BytesMut, s: &Stack) {
-    write_stack_with(b, s, damage_component_id());
+    if s.is_empty() {
+        b.w_varint(0);
+        return;
+    }
+    b.w_varint(s.count);
+    b.w_varint(s.item as i32);
+    crate::components::write_patch(b, s.damage, s.patch.as_deref());
 }
 
 fn write_stack_with(b: &mut BytesMut, s: &Stack, damage_id: u32) {
@@ -361,17 +382,30 @@ fn write_stack_with(b: &mut BytesMut, s: &Stack, damage_id: u32) {
         b.w_varint(0);
         return;
     }
-    b.w_varint(s.count);
-    b.w_varint(s.item as i32);
-    if s.damage > 0 {
-        b.w_varint(1); // added components
-        b.w_varint(0); // removed components
-        b.w_varint(damage_id as i32);
-        b.w_varint(s.damage as i32);
-    } else {
-        b.w_varint(0);
-        b.w_varint(0);
+    if s.patch.is_none() {
+        b.w_varint(s.count);
+        b.w_varint(s.item as i32);
+        if s.damage > 0 {
+            b.w_varint(1);
+            b.w_varint(0);
+            b.w_varint(damage_id as i32);
+            b.w_varint(s.damage as i32);
+        } else {
+            b.w_varint(0);
+            b.w_varint(0);
+        }
+        return;
     }
+    write_stack(b, s);
+}
+
+/// `ClientboundBlockEntityDataPacket`: position, block entity type id, NBT tag.
+pub fn block_entity_data(pos: BlockPos, type_id: u32, tag: &Tag) -> BytesMut {
+    packet(C_BLOCK_ENTITY_DATA, |b| {
+        b.w_pos(pos);
+        b.w_varint(type_id as i32);
+        tag.write_network(b);
+    })
 }
 
 pub fn set_health(health: f32, food: i32, sat: f32) -> BytesMut {

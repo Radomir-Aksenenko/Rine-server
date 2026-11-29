@@ -216,14 +216,23 @@ impl PlayerSpawnEntry {
     fn from_player(p: &Player) -> Self {
         let pose = if p.sleep.is_some() {
             super::sleep::POSE_SLEEPING
+        } else if p.fall_flying {
+            1
+        } else if p.spin_attack_ticks > 0 {
+            4
         } else if p.sneaking && !p.flying {
             5
         } else {
             0
         };
         let main = p.inv.hotbar(p.held);
-        let off = p.inv.slots[45];
-        let armor = [p.inv.slots[8], p.inv.slots[7], p.inv.slots[6], p.inv.slots[5]];
+        let off = p.inv.slots[45].clone();
+        let [a0, a1, a2, a3] = [
+            p.inv.slots[8].clone(),
+            p.inv.slots[7].clone(),
+            p.inv.slots[6].clone(),
+            p.inv.slots[5].clone(),
+        ];
         Self {
             eid: p.eid,
             uuid: p.uuid,
@@ -236,7 +245,7 @@ impl PlayerSpawnEntry {
             sleep: p.sleep,
             main_hand: p.info.main_hand.clamp(0, 1),
             skin_parts: p.info.skin_parts,
-            equip: [(0, main), (1, off), (2, armor[0]), (3, armor[1]), (4, armor[2]), (5, armor[3])],
+            equip: [(0, main), (1, off), (2, a0), (3, a1), (4, a2), (5, a3)],
             frame: OnceLock::new(),
         }
     }
@@ -567,6 +576,9 @@ fn shared_flags(p: &super::player::Player) -> u8 {
     if p.glowing {
         f |= 0x40;
     }
+    if p.fall_flying {
+        f |= 0x80;
+    }
     f
 }
 
@@ -574,6 +586,10 @@ fn meta_for(p: &super::player::Player) -> bytes::BytesMut {
     // sleeping beats crouching (`Player.getDesiredPose`)
     let pose = if p.sleep.is_some() {
         super::sleep::POSE_SLEEPING
+    } else if p.fall_flying {
+        1
+    } else if p.spin_attack_ticks > 0 {
+        4
     } else if p.sneaking && !p.flying {
         5
     } else {
@@ -594,12 +610,17 @@ fn equipment_packet(p: &super::player::Player) -> bytes::BytesMut {
     use rine_protocol::Writer;
     // set_equipment: VarInt eid, then entries (u8 slot | 0x80 if more follow, ItemStack)
     let main = p.inv.hotbar(p.held);
-    let off = p.inv.slots[45];
-    let armor = [p.inv.slots[8], p.inv.slots[7], p.inv.slots[6], p.inv.slots[5]];
+    let off = p.inv.slots[45].clone();
+    let [a0, a1, a2, a3] = [
+        p.inv.slots[8].clone(),
+        p.inv.slots[7].clone(),
+        p.inv.slots[6].clone(),
+        p.inv.slots[5].clone(),
+    ];
     rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_EQUIPMENT, |b| {
         b.w_varint(p.eid);
         // slots: 0 mainhand, 1 offhand, 2 feet, 3 legs, 4 chest, 5 head
-        let entries: [(u8, Stack); 6] = [(0, main), (1, off), (2, armor[0]), (3, armor[1]), (4, armor[2]), (5, armor[3])];
+        let entries: [(u8, Stack); 6] = [(0, main), (1, off), (2, a0), (3, a1), (4, a2), (5, a3)];
         for (i, (slot, it)) in entries.iter().enumerate() {
             let more = if i + 1 < entries.len() { 0x80 } else { 0 };
             b.w_u8(*slot | more);

@@ -38,7 +38,7 @@ impl Default for Inventory {
 
 impl Inventory {
     pub fn hotbar(&self, held: u8) -> Stack {
-        self.slots[36 + held as usize]
+        self.slots[36 + held as usize].clone()
     }
     /// Add a stack, filling existing matching stacks first (hotbar, then main).
     /// Returns the leftover count. The wear of `stack` is kept on every
@@ -105,6 +105,7 @@ pub struct Player {
     pub sync_timer: u32,
     pub gamemode: u8,
     pub flying: bool,
+    pub fall_flying: bool,
     pub sneaking: bool,
     pub sprinting: bool,
 
@@ -114,6 +115,8 @@ pub struct Player {
     pub ka_sent: Option<Instant>,
     pub ping_ms: i32,
     pub last_ka_reply: Instant,
+    /// `ServerPlayer.lastActionTime`: reset on player activity for `player-idle-timeout`.
+    pub last_action: Instant,
 
     pub view: i32,
     pub center: ChunkPos,
@@ -174,6 +177,16 @@ pub struct Player {
     pub sleep_timer: i32,
     /// Respawn point (`ServerPlayer.respawnConfig`), from a bed or `/spawnpoint`.
     pub respawn: Option<crate::game::cmd::commands::world::Respawn>,
+    /// Vanilla 26.3 advancements progress (`PlayerAdvancements`).
+    pub advancements: crate::advancements::PlayerAdvancements,
+    /// Ticks spent fall-flying (for 1 durability / 20 ticks elytra wear).
+    pub fall_flying_ticks: u32,
+    /// Riptide trident auto-spin-attack remaining ticks (`Pose.SPIN_ATTACK` = 4).
+    pub spin_attack_ticks: u16,
+    /// Active `FishingBobber` entity id when cast.
+    pub fishing_bobber: Option<i32>,
+    /// Per-item cooldown ready tick (`ItemCooldowns`).
+    pub cooldowns: ahash::AHashMap<u32, u64>,
 }
 
 impl Player {
@@ -199,6 +212,7 @@ impl Player {
             sync_timer: 0,
             gamemode,
             flying: false,
+            fall_flying: false,
             sneaking: false,
             sprinting: false,
             tp_id: 0,
@@ -207,6 +221,7 @@ impl Player {
             ka_sent: None,
             ping_ms: 0,
             last_ka_reply: Instant::now(),
+            last_action: Instant::now(),
             view,
             center: ChunkPos::new((spawn[0].floor() as i32) >> 4, (spawn[2].floor() as i32) >> 4),
             stream_prev: None,
@@ -245,6 +260,11 @@ impl Player {
             sleep: None,
             sleep_timer: 0,
             respawn: None,
+            advancements: crate::advancements::PlayerAdvancements::new(),
+            fall_flying_ticks: 0,
+            spin_attack_ticks: 0,
+            fishing_bobber: None,
+            cooldowns: ahash::AHashMap::new(),
         }
     }
 

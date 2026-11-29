@@ -53,7 +53,7 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     sweep(&mut st, g);
     let inv_state = g.player(slot).map_or(0, |p| p.inv.state_id);
     let (lay, src, grid, expected, cur) = match st.open.get(&slot) {
-        Some(o) => (o.lay, o.src, o.grid, o.window, o.state_id),
+        Some(o) => (o.lay, o.src, o.grid.clone(), o.window, o.state_id),
         None => (Lay::Inv, Src::None, [Stack::EMPTY; 9], 0, inv_state),
     };
     if window != expected {
@@ -70,14 +70,14 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     let mut fx = Fx::default();
     let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else { return Ok(()) };
     let mut win = load(&p.inv, lay, &container);
-    let mut cursor = p.inv.cursor;
+    let mut cursor = p.inv.cursor.clone();
     apply_click(lay, &mut win, &mut cursor, &mut drag, sslot, button, mode, creative, &mut fx);
     store_inv(&mut p.inv, lay, &win);
     p.inv.cursor = cursor;
     let after = container_of(lay, &win);
     let mut throws = std::mem::take(&mut fx.throw);
     for s in fx.give {
-        let left = p.inv.add(s);
+        let left = p.inv.add(s.clone());
         if left > 0 {
             throws.push(s.with_count(left));
         }
@@ -120,17 +120,18 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
         st.drags.insert(slot, drag);
     }
     super::track::equipment_changed(g, slot);
+    g.check_inventory_advancements(slot);
 
     match lay {
         Lay::Table => {
             if let Some(o) = st.open.get_mut(&slot) {
-                o.grid.copy_from_slice(&after);
+                o.grid.clone_from_slice(&after);
             }
         }
         Lay::Stonecutter(_) => {
             if let Some(o) = st.open.get_mut(&slot) {
-                o.grid[0] = after.first().copied().unwrap_or(Stack::EMPTY);
-                o.grid[1] = if stonecut_input_changed { Stack::EMPTY } else { after.get(1).copied().unwrap_or(Stack::EMPTY) };
+                o.grid[0] = after.first().cloned().unwrap_or(Stack::EMPTY);
+                o.grid[1] = if stonecut_input_changed { Stack::EMPTY } else { after.get(1).cloned().unwrap_or(Stack::EMPTY) };
             }
         }
         Lay::Store { .. } => {
@@ -150,8 +151,8 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
                         pop_xp = f.stored_xp;
                         f.stored_xp = 0.0;
                     }
-                    f.items.copy_from_slice(&after);
-                    f.sent_items = f.items;
+                    f.items.clone_from_slice(&after);
+                    f.sent_items = f.items.clone();
                 }
                 if after != container {
                     st.dirty.insert(pos);
@@ -371,11 +372,11 @@ fn furnace_tick(g: &mut Game, st: &mut State) {
                 lit.push((pos, ns));
             }
         }
-        let mut items = [(0usize, Stack::EMPTY); 3];
+        let mut items: [(usize, Stack); 3] = [(0, Stack::EMPTY), (0, Stack::EMPTY), (0, Stack::EMPTY)];
         let mut items_len = 0u8;
         for i in 0..3 {
             if f.items[i] != f.sent_items[i] {
-                items[items_len as usize] = (i, f.items[i]);
+                items[items_len as usize] = (i, f.items[i].clone());
                 items_len += 1;
             }
         }
@@ -390,7 +391,7 @@ fn furnace_tick(g: &mut Game, st: &mut State) {
         }
         if items_len > 0 || data_len > 0 {
             st_dirty.push(pos);
-            f.sent_items = f.items;
+            f.sent_items = f.items.clone();
             f.sent_data = data;
             updates.push(FurnaceUpdate { pos, items, items_len, data: data_changed, data_len });
         }
@@ -428,9 +429,9 @@ fn furnace_tick(g: &mut Game, st: &mut State) {
                 continue;
             }
             let Some(p) = g.players.get_mut(*slot).and_then(|p| p.as_mut()) else { continue };
-            for &(i, s) in &u.items[..u.items_len as usize] {
+            for (i, s) in &u.items[..u.items_len as usize] {
                 o.state_id = bump(o.state_id);
-                p.send(out::container_slot(o.window, o.state_id, i as i16, &s));
+                p.send(out::container_slot(o.window, o.state_id, *i as i16, s));
             }
             for &(id, v) in &u.data[..u.data_len as usize] {
                 p.send(data_pk(o.window, id, v));
@@ -439,15 +440,19 @@ fn furnace_tick(g: &mut Game, st: &mut State) {
     }
 }
 
-/// A block was removed: drop its container contents and close open windows.
-pub fn block_removed(g: &mut Game, pos: BlockPos, _old_state: u16) {
+/// A block was removed: drop its container contents (except shulker boxes, which
+/// keep their contents on the dropped shulker item) and close open windows.
+pub fn block_removed(g: &mut Game, pos: BlockPos, old_state: u16) {
+    let shulker = rine_data::get().blocks.block_of(old_state).name.ends_with("shulker_box");
     let mut st = lock_state();
     for v in viewers_at(&st, pos) {
         close_open(g, v, &mut st, true);
     }
     let mut drops: Vec<Stack> = Vec::new();
     if let Some(items) = st.chests.remove(&pos) {
-        drops.extend(items);
+        if !shulker {
+            drops.extend(items);
+        }
     }
     let mut furnace_xp = 0.0f32;
     if let Some(f) = st.furnaces.remove(&pos) {
@@ -578,7 +583,7 @@ pub fn apply_button_click(slot: usize, window: i32, button_id: i32, inv: &Invent
     if o.window != window || !matches!(o.lay, Lay::Stonecutter(_)) {
         return None;
     }
-    let input = o.grid[0];
+    let input = o.grid[0].clone();
     if input.is_empty() {
         return None;
     }
@@ -728,8 +733,8 @@ impl Furnace {
         let smelt = if self.items[0].is_empty() { None } else { smelt_for(self.kind, self.items[0].item) };
         let can = match smelt {
             Some(s) => {
-                let out = self.items[2];
-                out.is_empty() || (out.item == s.result.item && out.count + s.result.count <= max_stack(out.item))
+                let out = &self.items[2];
+                out.is_empty() || (out.same_kind(&s.result) && out.count + s.result.count <= max_stack(out.item))
             }
             None => false,
         };
@@ -761,7 +766,7 @@ impl Furnace {
                     norm(&mut self.items[0]);
                     let out = &mut self.items[2];
                     if out.is_empty() {
-                        *out = s.result;
+                        *out = s.result.clone();
                     } else {
                         out.count += s.result.count;
                     }
@@ -874,7 +879,7 @@ fn container_items(st: &State, lay: Lay, src: Src, grid: &[Stack; 9]) -> Vec<Sta
     match lay {
         Lay::Inv => Vec::new(),
         Lay::Table => grid.to_vec(),
-        Lay::Stonecutter(_) => vec![grid[0], grid[1]],
+        Lay::Stonecutter(_) => vec![grid[0].clone(), grid[1].clone()],
         Lay::Store { n, .. } => read_src(st, src, n as usize),
         Lay::Furnace(_) => match src {
             Src::One(pos) => st.furnaces.get(&pos).map_or_else(|| vec![Stack::EMPTY; 3], |f| f.items.to_vec()),
@@ -927,16 +932,16 @@ pub(super) fn write_src(st: &mut State, src: Src, items: &[Stack]) {
 fn load(inv: &Inventory, lay: Lay, container: &[Stack]) -> Vec<Stack> {
     let mut win = vec![Stack::EMPTY; lay.work_len()];
     if lay == Lay::Inv {
-        win.copy_from_slice(&inv.slots);
+        win.clone_from_slice(&inv.slots);
     } else {
         for w in 0..lay.size() {
             if let Some(i) = lay.to_inv(w) {
-                win[w] = inv.slots[i];
+                win[w] = inv.slots[i].clone();
             }
         }
         let off = lay.container_offset();
-        win[off..off + container.len()].copy_from_slice(container);
-        win[lay.offhand()] = inv.slots[45];
+        win[off..off + container.len()].clone_from_slice(container);
+        win[lay.offhand()] = inv.slots[45].clone();
     }
     refresh(lay, &mut win);
     win
@@ -944,15 +949,15 @@ fn load(inv: &Inventory, lay: Lay, container: &[Stack]) -> Vec<Stack> {
 
 fn store_inv(inv: &mut Inventory, lay: Lay, win: &[Stack]) {
     if lay == Lay::Inv {
-        inv.slots.copy_from_slice(&win[..46]);
+        inv.slots.clone_from_slice(&win[..46]);
         return;
     }
     for w in 0..lay.size() {
         if let Some(i) = lay.to_inv(w) {
-            inv.slots[i] = win[w];
+            inv.slots[i] = win[w].clone();
         }
     }
-    inv.slots[45] = win[lay.offhand()];
+    inv.slots[45] = win[lay.offhand()].clone();
 }
 
 fn container_of(lay: Lay, win: &[Stack]) -> Vec<Stack> {
@@ -965,7 +970,7 @@ fn container_of(lay: Lay, win: &[Stack]) -> Vec<Stack> {
 
 pub(super) fn resync(g: &mut Game, slot: usize, st: &mut State) {
     let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else { return };
-    let open = st.open.get(&slot).map(|o| (o.lay, o.src, o.grid, o.window));
+    let open = st.open.get(&slot).map(|o| (o.lay, o.src, o.grid.clone(), o.window));
     let pk = match open {
         None => p.inventory_packet(),
         Some((lay, src, grid, window)) => {
@@ -1016,13 +1021,12 @@ fn return_to_player(g: &mut Game, slot: usize, mut items: Vec<Stack>, extra: Vec
     {
         let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else { return };
         let had_cursor = !p.inv.cursor.is_empty();
-        items.push(p.inv.cursor);
-        p.inv.cursor = Stack::EMPTY;
+        items.push(std::mem::replace(&mut p.inv.cursor, Stack::EMPTY));
         for s in items {
             if s.is_empty() {
                 continue;
             }
-            let left = p.inv.add(s);
+            let left = p.inv.add(s.clone());
             if left > 0 {
                 drops.push(s.with_count(left));
             }
@@ -1063,7 +1067,7 @@ fn close_open(g: &mut Game, slot: usize, st: &mut State, notify: bool) {
     let items = if o.lay == Lay::Table {
         o.grid.to_vec()
     } else if matches!(o.lay, Lay::Stonecutter(_)) {
-        vec![o.grid[0]]
+        vec![o.grid[0].clone()]
     } else {
         Vec::new()
     };
@@ -1080,8 +1084,7 @@ fn close_inventory(g: &mut Game, slot: usize) {
         let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else { return };
         let mut back = Vec::new();
         for i in 1..5 {
-            back.push(p.inv.slots[i]);
-            p.inv.slots[i] = Stack::EMPTY;
+            back.push(std::mem::replace(&mut p.inv.slots[i], Stack::EMPTY));
         }
         p.inv.slots[0] = Stack::EMPTY;
         back
@@ -1098,7 +1101,7 @@ fn drop_at(g: &mut Game, pos: BlockPos, items: &[Stack]) {
         let a = entity::rand_f64(seed);
         let b = entity::rand_f64(seed ^ 0xA5A5_5A5A);
         let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
-        entity::spawn_item(g, at, [(a - 0.5) * 0.2, 0.2, (b - 0.5) * 0.2], *s, 10);
+        entity::spawn_item(g, at, [(a - 0.5) * 0.2, 0.2, (b - 0.5) * 0.2], s.clone(), 10);
     }
 }
 
@@ -1397,12 +1400,12 @@ pub fn craft_result(width: usize, grid: &[Stack]) -> Stack {
                     continue;
                 }
                 if shaped_ok(grid, width, (r0, c0), (*w, *h), cells, false) || shaped_ok(grid, width, (r0, c0), (*w, *h), cells, true) {
-                    return rec.result;
+                    return rec.result.clone();
                 }
             }
             Pat::Shapeless(ings) => {
                 if ings.len() == items.len() && assign(ings, &items, &mut vec![false; items.len()], 0) {
-                    return rec.result;
+                    return rec.result.clone();
                 }
             }
         }
@@ -1415,7 +1418,7 @@ fn shaped_ok(grid: &[Stack], width: usize, origin: (usize, usize), size: (usize,
     for i in 0..h {
         for j in 0..w {
             let jj = if mirror { w - 1 - j } else { j };
-            let g = grid[(origin.0 + i) * width + origin.1 + j];
+            let g = &grid[(origin.0 + i) * width + origin.1 + j];
             match &cells[i * w + jj] {
                 None => {
                     if !g.is_empty() {
@@ -1484,7 +1487,7 @@ fn smelting() -> &'static Smelting {
             let t = t.max(1);
             let xp = r.get("experience").and_then(Value::as_f64).unwrap_or(0.0) as f32;
             for id in ing {
-                table.entry(id).or_insert(Smelt { result, time: t, xp });
+                table.entry(id).or_insert_with(|| Smelt { result: result.clone(), time: t, xp });
             }
         }
         s
@@ -1517,8 +1520,7 @@ pub fn apply_click(lay: Lay, win: &mut [Stack], cursor: &mut Stack, drag: &mut D
                 if slot == -999 {
                     if !cursor.is_empty() {
                         if button == 0 {
-                            fx.throw.push(*cursor);
-                            *cursor = Stack::EMPTY;
+                            fx.throw.push(std::mem::replace(cursor, Stack::EMPTY));
                         } else {
                             fx.throw.push(cursor.with_count(1));
                             cursor.count -= 1;
@@ -1563,21 +1565,21 @@ pub fn apply_click(lay: Lay, win: &mut [Stack], cursor: &mut Stack, drag: &mut D
     refresh(lay, win);
 }
 
-fn can_replace(s: Stack, c: Stack) -> bool {
-    s.is_empty() || (s.item == c.item && s.count <= max_stack(c.item))
+fn can_replace(s: &Stack, c: &Stack) -> bool {
+    s.is_empty() || (s.same_kind(c) && s.count <= max_stack(c.item))
 }
 
 fn pickup(lay: Lay, win: &mut [Stack], cursor: &mut Stack, w: usize, primary: bool, fx: &mut Fx) {
     if lay.craft() && lay.result() == Some(w) {
         // Right-click takes the whole result too (vanilla takes half and still
         // consumes one craft; not modelled).
-        let r = win[w];
+        let r = win[w].clone();
         if r.is_empty() {
             return;
         }
         if cursor.is_empty() {
             *cursor = r;
-        } else if cursor.item == r.item && cursor.count + r.count <= max_stack(r.item) {
+        } else if cursor.same_kind(&r) && cursor.count + r.count <= max_stack(r.item) {
             cursor.count += r.count;
         } else {
             return;
@@ -1585,7 +1587,7 @@ fn pickup(lay: Lay, win: &mut [Stack], cursor: &mut Stack, w: usize, primary: bo
         consume_craft(lay, win, fx);
         return;
     }
-    let clicked = win[w];
+    let clicked = win[w].clone();
     if clicked.is_empty() {
         if !cursor.is_empty() && may_place(lay, w, cursor.item) {
             let want = if primary { cursor.count } else { 1 };
@@ -1600,7 +1602,7 @@ fn pickup(lay: Lay, win: &mut [Stack], cursor: &mut Stack, w: usize, primary: bo
         win[w].count -= amount;
         norm(&mut win[w]);
     } else if may_place(lay, w, cursor.item) {
-        if clicked.item == cursor.item {
+        if clicked.same_kind(cursor) {
             let amount = if primary { cursor.count } else { 1 };
             let room = max_for(lay, w, clicked.item) - clicked.count;
             let n = amount.min(room).min(cursor.count).max(0);
@@ -1610,7 +1612,7 @@ fn pickup(lay: Lay, win: &mut [Stack], cursor: &mut Stack, w: usize, primary: bo
         } else if cursor.count <= max_for(lay, w, cursor.item) {
             std::mem::swap(&mut win[w], cursor);
         }
-    } else if clicked.item == cursor.item {
+    } else if clicked.same_kind(cursor) {
         let room = max_stack(cursor.item) - cursor.count;
         let n = clicked.count.min(room).max(0);
         cursor.count += n;
@@ -1627,26 +1629,26 @@ fn quick_move(lay: Lay, win: &mut [Stack], w: usize, fx: &mut Fx) {
     if lay.craft() && lay.result() == Some(w) {
         // Vanilla repeats while the result keeps its item: craft as many as fit.
         for _ in 0..64 {
-            let before = win[w];
+            let before = win[w].clone();
             if before.is_empty() {
                 break;
             }
             let mut tmp = win.to_vec();
-            let mut s = tmp[w];
+            let mut s = tmp[w].clone();
             if !route(lay, &mut tmp, w, &mut s) || !s.is_empty() {
                 break;
             }
             tmp[w] = Stack::EMPTY;
             consume(lay, &mut tmp, fx);
             refresh(lay, &mut tmp);
-            win.copy_from_slice(&tmp);
+            win.clone_from_slice(&tmp);
             if win[w].item != before.item {
                 break;
             }
         }
         return;
     }
-    let mut s = win[w];
+    let mut s = win[w].clone();
     if route(lay, win, w, &mut s) {
         win[w] = s;
         norm(&mut win[w]);
@@ -1756,7 +1758,7 @@ fn mv(lay: Lay, win: &mut [Stack], s: &mut Stack, start: usize, end: usize, back
         if s.is_empty() {
             break;
         }
-        if !win[i].is_empty() && win[i].item == item {
+        if !win[i].is_empty() && win[i].same_kind(s) {
             let room = max_for(lay, i, item) - win[i].count;
             let n = room.min(s.count).max(0);
             if n > 0 {
@@ -1794,7 +1796,7 @@ fn swap(lay: Lay, win: &mut [Stack], w: usize, button: i32, fx: &mut Fx) {
     if src == w {
         return;
     }
-    let (source, target) = (win[src], win[w]);
+    let (source, target) = (win[src].clone(), win[w].clone());
     if source.is_empty() && target.is_empty() {
         return;
     }
@@ -1838,7 +1840,7 @@ fn throw_slot(lay: Lay, win: &mut [Stack], w: usize, button: i32, fx: &mut Fx) {
     if win[w].is_empty() {
         return;
     }
-    let s = win[w];
+    let s = win[w].clone();
     let n = if button == 0 { 1 } else { s.count };
     if lay.craft() && lay.result() == Some(w) {
         fx.throw.push(s.with_count(n));
@@ -1865,8 +1867,8 @@ fn pickup_all(lay: Lay, win: &mut [Stack], cursor: &mut Stack, w: usize, first: 
             if lay.result() == Some(i) {
                 continue;
             }
-            let t = win[i];
-            if t.is_empty() || t.item != cursor.item {
+            let t = &win[i];
+            if t.is_empty() || !t.same_kind(cursor) {
                 continue;
             }
             if pass == 0 && t.count == max_stack(t.item) {
@@ -1908,10 +1910,9 @@ fn quick_craft(lay: Lay, win: &mut [Stack], cursor: &mut Stack, drag: &mut Drag,
         1 => {
             if slot >= 0 && (slot as usize) < lay.size() {
                 let w = slot as usize;
-                let cur = *cursor;
-                if can_replace(win[w], cur)
-                    && may_place(lay, w, cur.item)
-                    && (drag.ty == 2 || cur.count > drag.slots.len() as i32)
+                if can_replace(&win[w], cursor)
+                    && may_place(lay, w, cursor.item)
+                    && (drag.ty == 2 || cursor.count > drag.slots.len() as i32)
                     && !drag.slots.contains(&w)
                 {
                     drag.slots.push(w);
@@ -1931,12 +1932,11 @@ fn quick_craft(lay: Lay, win: &mut [Stack], cursor: &mut Stack, drag: &mut Drag,
                 }
                 return;
             }
-            let source = *cursor;
+            let source = cursor.clone();
             let mut remaining = cursor.count;
             let mut dragged: Vec<(usize, Stack)> = Vec::new();
             for &w in &slots {
-                let cur = *cursor;
-                if can_replace(win[w], cur) && may_place(lay, w, cur.item) && (ty == 2 || cur.count >= slots.len() as i32) {
+                if can_replace(&win[w], cursor) && may_place(lay, w, cursor.item) && (ty == 2 || cursor.count >= slots.len() as i32) {
                     let carry = if win[w].is_empty() { 0 } else { win[w].count };
                     let max_size = max_stack(source.item).min(max_for(lay, w, source.item));
                     let place = match ty {
@@ -2040,7 +2040,7 @@ mod tests {
     fn four_planks_make_crafting_table() {
         init();
         let p = st("minecraft:oak_planks", 1);
-        let r = craft_result(2, &[p; 4]);
+        let r = craft_result(2, &[p.clone(), p.clone(), p.clone(), p]);
         assert_eq!(r.item, id("minecraft:crafting_table"));
         assert_eq!(r.count, 1);
     }
@@ -2057,7 +2057,7 @@ mod tests {
     fn two_planks_vertical_make_sticks() {
         init();
         let p = st("minecraft:oak_planks", 1);
-        let r = craft_result(2, &[p, Stack::EMPTY, p, Stack::EMPTY]);
+        let r = craft_result(2, &[p.clone(), Stack::EMPTY, p, Stack::EMPTY]);
         assert_eq!(r.item, id("minecraft:stick"));
         assert_eq!(r.count, 4);
     }
@@ -2067,7 +2067,7 @@ mod tests {
         init();
         let p = st("minecraft:oak_planks", 1);
         let s = st("minecraft:stick", 1);
-        let grid = [p, p, p, Stack::EMPTY, s, Stack::EMPTY, Stack::EMPTY, s, Stack::EMPTY];
+        let grid = [p.clone(), p.clone(), p, Stack::EMPTY, s.clone(), Stack::EMPTY, Stack::EMPTY, s, Stack::EMPTY];
         let r = craft_result(3, &grid);
         assert_eq!(r.item, id("minecraft:wooden_pickaxe"));
         assert_eq!(r.count, 1);
@@ -2078,11 +2078,10 @@ mod tests {
         init();
         // Wooden axe: "##", "#|", " |" (stick column on the right of the head).
         // Its mirror image must match as well.
-        let p = st("minecraft:oak_planks", 1);
-        let s = st("minecraft:stick", 1);
-        let e = Stack::EMPTY;
-        let normal = [p, p, e, p, s, e, e, s, e];
-        let mirrored = [e, p, p, e, s, p, e, s, e];
+        let p = || st("minecraft:oak_planks", 1);
+        let s = || st("minecraft:stick", 1);
+        let normal = [p(), p(), Stack::EMPTY, p(), s(), Stack::EMPTY, Stack::EMPTY, s(), Stack::EMPTY];
+        let mirrored = [Stack::EMPTY, p(), p(), Stack::EMPTY, s(), p(), Stack::EMPTY, s(), Stack::EMPTY];
         assert_eq!(craft_result(3, &normal).item, id("minecraft:wooden_axe"));
         assert_eq!(craft_result(3, &mirrored).item, id("minecraft:wooden_axe"));
     }
@@ -2214,7 +2213,7 @@ mod tests {
         let p = st("minecraft:oak_planks", 1);
         let mut win = inv();
         for i in 1..5 {
-            win[i] = p;
+            win[i] = p.clone();
         }
         refresh(Lay::Inv, &mut win);
         assert_eq!(win[0].item, id("minecraft:crafting_table"));
@@ -2331,12 +2330,15 @@ pub fn block_items(pos: BlockPos) -> Option<Vec<Stack>> {
 }
 
 /// Replaces the slots of the container block at `pos` (`/data merge block`,
-/// `/item`); open windows and comparators see the change.
+/// `/item`, or placing an item with `minecraft:container`); open windows and
+/// comparators see the change.
 pub fn set_block_items(g: &mut Game, pos: BlockPos, items: Vec<Stack>) {
+    let state = g.world.get_block(pos.x, pos.y, pos.z);
     let mut st = lock_state();
-    if let Some(f) = st.furnaces.get_mut(&pos) {
-        for (i, s) in items.iter().take(3).enumerate() {
-            f.items[i] = *s;
+    if let Some(fk) = furnace_kind(state) {
+        let f = st.furnaces.entry(pos).or_insert_with(|| Furnace::new(fk));
+        for i in 0..3 {
+            f.items[i] = items.get(i).cloned().unwrap_or(Stack::EMPTY);
         }
     } else {
         st.chests.insert(pos, items);
@@ -2345,4 +2347,22 @@ pub fn set_block_items(g: &mut Game, pos: BlockPos, items: Vec<Stack>) {
     refresh_viewers(g, &mut st, pos);
     drop(st);
     super::redstone::container_changed(&mut g.world, pos);
+}
+
+/// Live furnace timers `(lit_time_remaining, lit_total_time, cooking_time_spent, cooking_total_time)`.
+pub fn furnace_timers(pos: BlockPos) -> Option<(i32, i32, i32, i32)> {
+    let st = lock_state();
+    st.furnaces.get(&pos).map(|f| (f.burn_left, f.burn_total, f.cook, f.cook_total))
+}
+
+/// Loads furnace timers when a furnace is placed with `minecraft:block_entity_data`.
+pub fn set_furnace_timers(pos: BlockPos, state: u16, burn_left: i32, burn_total: i32, cook: i32, cook_total: i32) {
+    let Some(fk) = furnace_kind(state) else { return };
+    let mut st = lock_state();
+    let f = st.furnaces.entry(pos).or_insert_with(|| Furnace::new(fk));
+    f.burn_left = burn_left;
+    f.burn_total = burn_total;
+    f.cook = cook;
+    f.cook_total = cook_total;
+    st.dirty.insert(pos);
 }

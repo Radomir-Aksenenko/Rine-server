@@ -133,11 +133,14 @@ pub fn wear(g: &mut Game, slot: usize, idx: usize, amount: i32) {
     if !(p.gamemode == 0 || p.gamemode == 2) {
         return;
     }
-    let s = p.inv.slots[idx];
+    let s = &p.inv.slots[idx];
     let max = match items::info(s.item) {
         Some(i) if i.max_damage > 0 && !s.is_empty() => i.max_damage,
         _ => return,
     };
+    if s.component_nbt(crate::components::ids().unbreakable).is_some() {
+        return;
+    }
     let eid = p.eid;
     let sid = p.inv.state_id;
     let total = s.damage as i32 + amount;
@@ -150,7 +153,7 @@ pub fn wear(g: &mut Game, slot: usize, idx: usize, amount: i32) {
         p.inv.slots[idx].damage = total as u16;
     }
     let Some(p) = g.player(slot) else { return };
-    let it = p.inv.slots[idx];
+    let it = p.inv.slots[idx].clone();
     p.send(out::container_slot(0, sid, idx as i16, &it));
     super::track::equipment_changed(g, slot);
 }
@@ -205,30 +208,12 @@ pub fn hurt_armor(g: &mut Game, slot: usize, damage: f32) {
 }
 
 /// Reads an ItemStack body from a creative slot packet (the untrusted,
-/// length-prefixed component patch) and keeps the damage component.
+/// length-prefixed component patch) preserving all data components.
 pub fn read_creative_stack(r: &mut Reader, item: u32, count: i32) -> Result<Stack, ProtoError> {
-    let added = r.varint()?;
-    let removed = r.varint()?;
-    let damage_id = out::damage_component_id();
-    let mut damage = 0i32;
-    for _ in 0..added.clamp(0, 256) {
-        let ty = r.varint()?;
-        let len = r.varint()?;
-        if len < 0 {
-            return Err(ProtoError::Invalid("negative component length"));
-        }
-        let body = r.bytes(len as usize)?;
-        if ty >= 0 && ty as u32 == damage_id {
-            let mut br = Reader { data: body, pos: 0 };
-            damage = br.varint()?;
-        }
-    }
-    for _ in 0..removed.clamp(0, 256) {
-        r.varint()?;
-    }
+    let (raw_damage, patch) = crate::components::read_delimited_patch(r)?;
     let max = items::info(item).map_or(0, |i| i.max_damage);
-    let damage = if max > 0 { damage.clamp(0, max - 1) as u16 } else { 0 };
-    Ok(Stack::damaged(item, count.min(99), damage))
+    let damage = if max > 0 { raw_damage.min((max - 1).max(0) as u16) } else { raw_damage };
+    Ok(Stack::with_patch(item, count.min(99), damage, patch))
 }
 
 #[cfg(test)]

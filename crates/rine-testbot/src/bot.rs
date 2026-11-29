@@ -106,6 +106,8 @@ struct Bot {
     opts: BotOpts,
     state: State,
     dec: FrameDecoder,
+    enc: Option<rine_protocol::AesCfb8Enc>,
+    dec_cipher: Option<rine_protocol::AesCfb8Dec>,
     threshold: i32,
     registries: u32,
     registry_log: Vec<(String, u32)>,
@@ -140,6 +142,8 @@ impl Bot {
             opts,
             state: State::Connect,
             dec: FrameDecoder::default(),
+            enc: None,
+            dec_cipher: None,
             threshold: -1,
             registries: 0,
             registry_log: Vec::new(),
@@ -166,16 +170,22 @@ impl Bot {
         }
     }
 
-    /// Frames a packet with the current compression threshold and writes it.
+    /// Frames a packet with the current compression threshold and encryption, then writes it.
     async fn send_pkt(
-        &self,
+        &mut self,
         wr: &mut OwnedWriteHalf,
         id: i32,
         f: impl FnOnce(&mut BytesMut),
     ) -> Result<()> {
         let body = packet(id, f);
         let frame = encode_frame(&body, self.threshold);
-        wr.write_all(&frame.0).await?;
+        if let Some(enc) = &mut self.enc {
+            let mut out = frame.0.to_vec();
+            enc.encrypt(&mut out);
+            wr.write_all(&out).await?;
+        } else {
+            wr.write_all(&frame.0).await?;
+        }
         Ok(())
     }
 
@@ -203,6 +213,29 @@ impl Bot {
     async fn on_login(&mut self, wr: &mut OwnedWriteHalf, id: i32, body: &[u8]) -> Result<bool> {
         let mut r = Reader::new(body);
         match id {
+            lid::C_HELLO => {
+                let _server_id = r.string(20)?;
+                let pub_der = r.byte_array(4096)?;
+                let challenge = r.byte_array(64)?;
+                let _should_auth = r.bool()?;
+                let secret = rine_protocol::crypt::random_secret_key();
+                let enc_secret = rine_protocol::crypt::encrypt_pkcs1_der(pub_der, &secret)
+                    .map_err(|e| anyhow::anyhow!("rsa encrypt secret: {e}"))?;
+                let enc_challenge = rine_protocol::crypt::encrypt_pkcs1_der(pub_der, challenge)
+                    .map_err(|e| anyhow::anyhow!("rsa encrypt challenge: {e}"))?;
+                self.send_pkt(wr, lid::S_KEY, |b| {
+                    b.w_varint(enc_secret.len() as i32);
+                    b.w_slice(&enc_secret);
+                    b.w_varint(enc_challenge.len() as i32);
+                    b.w_slice(&enc_challenge);
+                })
+                .await?;
+                let mut dec = rine_protocol::AesCfb8Dec::new(&secret);
+                self.dec.map_buffered(|b| dec.decrypt(b));
+                self.enc = Some(rine_protocol::AesCfb8Enc::new(&secret));
+                self.dec_cipher = Some(dec);
+                println!("[{}] login: encryption enabled (AES-128/CFB8)", self.name);
+            }
             lid::C_COMPRESSION => {
                 let threshold = r.varint()?;
                 // Both directions switch once the server has sent this packet.
@@ -226,7 +259,7 @@ impl Bot {
         Ok(true)
     }
 
-    async fn send_client_information(&self, wr: &mut OwnedWriteHalf) -> Result<()> {
+    async fn send_client_information(&mut self, wr: &mut OwnedWriteHalf) -> Result<()> {
         self.send_pkt(wr, cid::S_CLIENT_INFORMATION, |b| {
             b.w_str("en_us");
             b.w_i8(10);
@@ -305,6 +338,24 @@ impl Bot {
                     }
                 }
                 ensure!(r.remaining() == 0, "update_tags: {} trailing bytes", r.remaining());
+            }
+            cid::C_CODE_OF_CONDUCT => {
+                let _text = r.string(32767)?;
+                self.send_pkt(wr, cid::S_ACCEPT_CODE_OF_CONDUCT, |_| {}).await?;
+            }
+            cid::C_RESOURCE_PACK_PUSH => {
+                let id = r.uuid()?;
+                let _url = r.string(32767)?;
+                let _hash = r.string(40)?;
+                let _required = r.bool()?;
+                if r.bool()? {
+                    let _ = read_text_component(&mut r)?;
+                }
+                self.send_pkt(wr, cid::S_RESOURCE_PACK, |b| {
+                    b.w_uuid(id);
+                    b.w_varint(0); // SUCCESSFULLY_LOADED
+                })
+                .await?;
             }
             cid::C_FINISH => {
                 self.send_pkt(wr, cid::S_FINISH, |_| {}).await?;
@@ -655,6 +706,9 @@ impl Bot {
                         break;
                     }
                     self.bytes_rx += n as u64;
+                    if let Some(c) = &mut self.dec_cipher {
+                        c.decrypt(&mut buf);
+                    }
                     self.dec.feed(&buf);
                     buf.clear();
                     while let Some(pkt) = self.dec.next()? {

@@ -87,7 +87,7 @@ pub fn player_action(g: &mut Game, slot: usize, action: i32, pos: BlockPos, dir:
         4 | 5 => {
             // drop all / drop one from hand
             let held = 36 + p.held as usize;
-            let s = p.inv.slots[held];
+            let s = p.inv.slots[held].clone();
             if s.is_empty() {
                 return;
             }
@@ -97,7 +97,7 @@ pub fn player_action(g: &mut Game, slot: usize, action: i32, pos: BlockPos, dir:
                 p.inv.slots[held] = Stack::EMPTY;
             }
             let sid = p.inv.state_id;
-            let item = p.inv.slots[held];
+            let item = p.inv.slots[held].clone();
             p.send(out::container_slot(0, sid, held as i16, &item));
             entity::drop_from_player(g, slot, s.with_count(n), true);
             super::track::equipment_changed(g, slot);
@@ -197,6 +197,23 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
         }
         return;
     }
+    // Shulker boxes keep their contents on the dropped item (`ShulkerBoxBlock.playerWillDestroy`).
+    let is_shulker = b.block_of(st).name.ends_with("shulker_box");
+    let shulker_drop = if is_shulker {
+        let item = b.state(st).item;
+        let mut s = Stack::new(item, 1);
+        g.add_block_data_to_item(pos, st, &mut s);
+        let has_data = s.has_components();
+        // Drop in survival always (when block_drops is true); drop in creative only if non-empty/named.
+        if (drops && g.rules.bool("block_drops")) || (!drops && has_data) {
+            Some(s)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // two-block structures (doors, tall plants, beds) break together
     let other = super::interact::other_half(st, pos);
     g.world.set_block(pos, 0);
@@ -214,7 +231,9 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
     // already played the particles and sound when it predicted the break
     let skip = if eid != 0 { Some(slot) } else { None };
     g.send_chunk_viewers_except(cp, &f, skip);
-    if drops && g.rules.bool("block_drops") {
+    if let Some(s) = shulker_drop {
+        entity::spawn_item(g, [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5], [0.0, 0.2, 0.0], s, 10);
+    } else if drops && g.rules.bool("block_drops") {
         let tool = g.player(slot).map(|p| p.inv.hotbar(p.held)).unwrap_or(Stack::EMPTY);
         let item_drops = super::loot::block_drops(st, tool.item);
         let seed = (pos.x as u64) ^ ((pos.z as u64) << 20) ^ ((pos.y as u64) << 40) ^ g.tick;
@@ -255,7 +274,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
         return;
     }
     let inv_slot = if hand == 1 { 45 } else { 36 + p.held as usize };
-    let stack = p.inv.slots[inv_slot];
+    let stack = p.inv.slots[inv_slot].clone();
     let (yaw, pitch, sneaking, gm) = (p.yaw, p.pitch, p.sneaking, p.gamemode);
     let clicked = g.world.get_block(pos.x, pos.y, pos.z);
     let b = &rine_data::get().blocks;
@@ -274,7 +293,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
             }
             return;
         }
-        if super::place::interact_block(g, slot, pos, clicked, stack, inv_slot) {
+        if super::place::interact_block(g, slot, pos, clicked, stack.clone(), inv_slot) {
             if let Some(p) = g.player(slot) {
                 p.ack(seq);
             }
@@ -340,6 +359,13 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
         }
     }
 
+    if !stack.is_empty() && (g.spawn_egg_use_on(slot, inv_slot, pos, face, &stack) || g.use_special_item_on(slot, inv_slot, pos, face, cursor, &stack, sneaking)) {
+        if let Some(p) = g.player(slot) {
+            p.ack(seq);
+        }
+        return;
+    }
+
     let place_state = super::items::places(stack.item);
     if stack.is_empty() || place_state == 0 {
         if let Some(p) = g.player(slot) {
@@ -378,8 +404,13 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
     }
     g.world.set_block(target, st);
     super::place::after_place(g, target, st);
-    super::blocks::signs::on_placed(g, slot, target);
+    let skip_sign_editor = g.apply_item_to_placed_block(slot, target, st, &stack);
+    if !skip_sign_editor {
+        super::blocks::signs::on_placed(g, slot, target);
+    }
     super::redstone::placed(g, target);
+    g.check_placed_block_advancements(slot, st);
+    g.try_spawn_golem_at(target, st);
     let p = g.player(slot).unwrap();
     if gm != 1 {
         p.inv.slots[inv_slot].count -= 1;
@@ -387,7 +418,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
             p.inv.slots[inv_slot] = Stack::EMPTY;
         }
         let sid = p.inv.state_id;
-        let it = p.inv.slots[inv_slot];
+        let it = p.inv.slots[inv_slot].clone();
         p.send(out::container_slot(0, sid, inv_slot as i16, &it));
         super::track::equipment_changed(g, slot);
     }
@@ -419,7 +450,7 @@ fn apply_use(g: &mut Game, slot: usize, inv_slot: usize, o: super::blocks::UseOu
                 let result = Stack::new(item, 1);
                 if p.gamemode == 1 {
                     if !p.inv.slots.iter().any(|s| s.item == item && !s.is_empty()) {
-                        let left = p.inv.add(result);
+                        let left = p.inv.add(result.clone());
                         if left > 0 {
                             drop.push(result.with_count(left));
                         }
@@ -430,7 +461,7 @@ fn apply_use(g: &mut Game, slot: usize, inv_slot: usize, o: super::blocks::UseOu
                     if s.count <= 0 {
                         *s = result;
                     } else {
-                        let left = p.inv.add(result);
+                        let left = p.inv.add(result.clone());
                         if left > 0 {
                             drop.push(result.with_count(left));
                         }
@@ -447,7 +478,7 @@ fn apply_use(g: &mut Game, slot: usize, inv_slot: usize, o: super::blocks::UseOu
     if let Some((item, count)) = o.give {
         if let Some(p) = g.player(slot) {
             let st = Stack::new(item, count);
-            let left = p.inv.add(st);
+            let left = p.inv.add(st.clone());
             if left > 0 {
                 drop.push(st.with_count(left));
             }
@@ -552,18 +583,16 @@ pub fn container_close(g: &mut Game, slot: usize) {
     let mut back = Vec::new();
     for i in 1..5 {
         if !p.inv.slots[i].is_empty() {
-            back.push(p.inv.slots[i]);
-            p.inv.slots[i] = Stack::EMPTY;
+            back.push(std::mem::replace(&mut p.inv.slots[i], Stack::EMPTY));
         }
     }
     p.inv.slots[0] = Stack::EMPTY;
     if !p.inv.cursor.is_empty() {
-        back.push(p.inv.cursor);
-        p.inv.cursor = Stack::EMPTY;
+        back.push(std::mem::replace(&mut p.inv.cursor, Stack::EMPTY));
     }
     let mut drop = Vec::new();
     for s in back {
-        let left = p.inv.add(s);
+        let left = p.inv.add(s.clone());
         if left > 0 {
             drop.push(s.with_count(left));
         }
@@ -616,6 +645,19 @@ pub fn broadcast_entity_damage(g: &mut Game, eid: i32, cause: &str, attacker: Op
                     a.out.push(hurt_f);
                 }
             }
+        }
+    }
+    if !g.ent_meta.get(&eid).is_some_and(|m| m.silent) {
+        let snd = g.entities.get(eid).and_then(|e| {
+            let entity::Kind::Mob(m) = &e.kind else { return None };
+            let ms = entity::ai::mobs::mob_sounds(e.ty);
+            let name = if m.dead { ms.death } else { ms.hurt }?;
+            let mut seed = g.tick ^ (eid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let pitch = entity::ai::mobs::voice_pitch(m.is_baby, &mut seed);
+            Some((name, ms.category, e.pos, ms.volume, pitch))
+        });
+        if let Some((name, cat, pos, vol, pitch)) = snd {
+            super::track::sound_near(g, name, cat, pos, vol, pitch, None);
         }
     }
 }
@@ -821,6 +863,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                     g.entities.spawn_xp_orbs(&mut g.next_eid, m_pos_exact, xp, rng_seed);
                 }
             }
+            g.check_kill_advancements(slot, mty);
         }
         if sweep {
             let hw = m_size.0 * 0.5;
@@ -950,6 +993,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                         g.entities.spawn_xp_orbs(&mut g.next_eid, m_pos_exact, xp, rng_seed);
                     }
                 }
+                g.check_kill_advancements(slot, mty);
             }
         }
 
@@ -1180,7 +1224,7 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
                     *sl = Stack::EMPTY;
                 }
                 let sid = p.inv.state_id;
-                let it = p.inv.slots[tslot];
+                let it = p.inv.slots[tslot].clone();
                 p.send(out::container_slot(0, sid, tslot as i16, &it));
                 p.health = 1.0;
                 p.fire_ticks = 0;
@@ -1208,6 +1252,7 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
                 super::cmd::commands::effect::Effect::new("minecraft:fire_resistance", 800, 0, false, true, true),
             );
             super::track::flags_changed(g, slot);
+            g.check_totem_advancements(slot);
             return true;
         }
     }
@@ -1265,7 +1310,7 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
             let (xp_pkt, drop_xp) = super::cmd::commands::experience::reset_on_death(eid);
             let items: Vec<Stack> = if let Some(p) = g.player(slot) {
                 p.send(xp_pkt);
-                let it: Vec<Stack> = p.inv.slots.iter().filter(|s| !s.is_empty()).copied().collect();
+                let it: Vec<Stack> = p.inv.slots.iter().filter(|s| !s.is_empty()).cloned().collect();
                 p.inv = Default::default();
                 let inv = p.inventory_packet();
                 p.send(inv);
@@ -1553,8 +1598,10 @@ mod combat_tests {
         let pos0 = g.players[s0].as_ref().unwrap().pos;
         g.players[s1].as_mut().unwrap().pos = [pos0[0] + 20.0, pos0[1], pos0[2]];
         let sc = rine_world::ChunkPos::of_block(pos0[0] as i32, pos0[2] as i32);
+        let wc = rine_world::ChunkPos::of_block(pos0[0] as i32, pos0[2].floor() as i32 + 8);
         g.world.request(sc);
-        while !g.world.chunks.contains_key(&sc) {
+        g.world.request(wc);
+        while !g.world.chunks.contains_key(&sc) || !g.world.chunks.contains_key(&wc) {
             let t = g.tick;
             g.world.collect_loaded(t);
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1676,6 +1723,150 @@ mod combat_tests {
             "expected 3.0 border damage, hp={}",
             g.players[s0].as_ref().unwrap().health
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pumpkin_carving_equip_and_golems() {
+        let (mut g, s0, _s1, _rxs, _txs, dir) = make_game("pumpkins");
+        let b = &rine_data::get().blocks;
+        let items = &rine_data::get().items;
+        let shears = items.by_name("shears").unwrap().id;
+        let carved_item = items.by_name("carved_pumpkin").unwrap().id;
+        let elytra_item = items.by_name("elytra").unwrap().id;
+        let seeds_id = crate::item_use::pumpkin_seeds_id();
+
+        let pos0 = g.players[s0].as_ref().unwrap().pos;
+        let base = BlockPos::new(pos0[0].floor() as i32 + 2, pos0[1].floor() as i32, pos0[2].floor() as i32);
+        let sc = rine_world::ChunkPos::of_block(base.x, base.z);
+        g.world.request(sc);
+        while !g.world.chunks.contains_key(&sc) {
+            let t = g.tick;
+            g.world.collect_loaded(t);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // 1. Carve pumpkin with shears on south face (face=3 -> facing=south)
+        g.world.set_block(base, b.default_state("pumpkin"));
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.held = 0;
+            p.inv.slots[36] = Stack::new(shears, 1);
+        }
+        use_item_on(&mut g, s0, 0, base, 3, (0.5, 0.5, 1.0), 1);
+        let st = g.world.get_block(base.x, base.y, base.z);
+        assert_eq!(b.block_of(st).name, "minecraft:carved_pumpkin");
+        assert_eq!(b.get_prop(st, "facing"), Some("south"));
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[36].damage, 1);
+        assert!(
+            g.entities.list.iter().any(|e| matches!(&e.kind, entity::Kind::Item { stack, .. } if stack.item == seeds_id && stack.count == 4)),
+            "expected 4 dropped pumpkin seeds"
+        );
+
+        // 2. Right-click equip carved_pumpkin onto head (slot 5) and elytra onto chest (slot 6)
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.inv.slots[36] = Stack::new(carved_item, 1);
+            p.inv.slots[37] = Stack::new(elytra_item, 1);
+        }
+        super::super::survival::use_item(&mut g, s0, 0, 2);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[5].item, carved_item);
+        assert!(g.players[s0].as_ref().unwrap().inv.slots[36].is_empty());
+        g.players[s0].as_mut().unwrap().held = 1;
+        super::super::survival::use_item(&mut g, s0, 0, 3);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[6].item, elytra_item);
+
+        // 3. Placing carved_pumpkin atop 2 snow_blocks spawns snow_golem; atop copper_block spawns copper_golem + copper_chest
+        let sp = base.offset(0, 0, 2);
+        g.world.set_block(sp, b.default_state("snow_block"));
+        g.world.set_block(sp.offset(0, 1, 0), b.default_state("snow_block"));
+        g.world.set_block(sp.offset(0, 2, 0), b.default_state("carved_pumpkin"));
+        g.try_spawn_golem_at(sp.offset(0, 2, 0), b.default_state("carved_pumpkin"));
+        let snow_ty = rine_data::get().entities.id("snow_golem").unwrap() as u16;
+        assert!(b.is_air(g.world.get_block(sp.x, sp.y, sp.z)));
+        assert!(g.entities.list.iter().any(|e| e.ty == snow_ty));
+
+        let cp = base.offset(0, 0, -2);
+        g.world.set_block(cp, b.default_state("copper_block"));
+        let head = b.default_state("carved_pumpkin");
+        g.world.set_block(cp.offset(0, 1, 0), head);
+        g.try_spawn_golem_at(cp.offset(0, 1, 0), head);
+        let cg_ty = rine_data::get().entities.id("copper_golem").unwrap() as u16;
+        assert_eq!(b.block_of(g.world.get_block(cp.x, cp.y, cp.z)).name, "minecraft:copper_chest");
+        assert!(g.entities.list.iter().any(|e| e.ty == cg_ty));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fireworks_crossbow_and_wind_charge_mechanics() {
+        let (mut g, s0, _s1, _rxs, _txs, dir) = make_game("fw_xbow_wc");
+        let b = &rine_data::get().blocks;
+        let items = &rine_data::get().items;
+        let fw_id = items.by_name("firework_rocket").unwrap().id;
+        let xbow_id = items.by_name("crossbow").unwrap().id;
+        let arrow_id = items.by_name("arrow").unwrap().id;
+        let wc_id = items.by_name("wind_charge").unwrap().id;
+        let elytra_id = items.by_name("elytra").unwrap().id;
+
+        let pos0 = g.players[s0].as_ref().unwrap().pos;
+        let ground = BlockPos::new(pos0[0].floor() as i32 + 1, pos0[1].floor() as i32 - 1, pos0[2].floor() as i32);
+        g.world.set_block(ground, b.default_state("stone"));
+        g.world.set_block(ground.offset(0, 1, 0), 0);
+
+        // 1. Ground firework launch via use_item_on
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.held = 0;
+            p.inv.slots[36] = Stack::new(fw_id, 3);
+        }
+        use_item_on(&mut g, s0, 0, ground, 1, (0.5, 1.0, 0.5), 1);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[36].count, 2);
+        let fw_ty = rine_data::get().entities.id("firework_rocket").unwrap() as u16;
+        assert!(g.entities.list.iter().any(|e| e.ty == fw_ty && e.spawn_meta.is_some()));
+
+        // 2. Elytra boost firework in air while fall_flying
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.inv.slots[6] = Stack::new(elytra_id, 1);
+            p.fall_flying = true;
+            p.on_ground = false;
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+            p.vel = [0.0, 0.0, 0.0];
+        }
+        super::super::survival::use_item(&mut g, s0, 0, 2);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[36].count, 1);
+        g.do_tick();
+        assert!(g.players[s0].as_ref().unwrap().vel[2] > 0.5, "elytra firework must boost forward velocity");
+
+        // 3. Crossbow charge (25 ticks) -> stores charged_projectiles -> second right-click fires arrow
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.fall_flying = false;
+            p.held = 1;
+            p.inv.slots[37] = Stack::new(xbow_id, 1);
+            p.inv.slots[38] = Stack::new(arrow_id, 4);
+        }
+        super::super::survival::use_item(&mut g, s0, 0, 3);
+        for _ in 0..26 { g.do_tick(); }
+        assert!(!crate::item_use::crossbow_charged(&g.players[s0].as_ref().unwrap().inv.slots[37]).is_empty());
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[38].count, 3);
+        super::super::survival::use_item(&mut g, s0, 0, 4);
+        assert!(crate::item_use::crossbow_charged(&g.players[s0].as_ref().unwrap().inv.slots[37]).is_empty());
+        assert!(g.entities.list.iter().any(|e| matches!(e.kind, entity::Kind::Arrow { .. })));
+
+        // 4. Wind charge throw + 10-tick cooldown
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.held = 2;
+            p.inv.slots[38] = Stack::new(wc_id, 2);
+        }
+        super::super::survival::use_item(&mut g, s0, 0, 5);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[38].count, 1);
+        super::super::survival::use_item(&mut g, s0, 0, 6);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[38].count, 1, "wind charge 10-tick cooldown must hold");
+        assert!(g.entities.list.iter().any(|e| matches!(e.kind, entity::Kind::HurtingProj { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

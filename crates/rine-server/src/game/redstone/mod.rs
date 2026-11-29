@@ -659,7 +659,7 @@ impl Lvl for GameLvl<'_> {
         self.cache.set(NO_CHUNK);
         super::loot::block_drops_into(st, 0, &mut self.drop_buf);
         for i in 0..self.drop_buf.len() {
-            let d = self.drop_buf[i];
+            let d = self.drop_buf[i].clone();
             let off = entity::rand_f64((p.x as u64) ^ ((p.z as u64) << 20) ^ ((p.y as u64) << 40) ^ self.g.tick);
             entity::spawn_item(
                 self.g,

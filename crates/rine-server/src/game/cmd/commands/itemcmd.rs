@@ -106,13 +106,13 @@ impl Provider {
             Mode::Of | Mode::OrEmpty => {
                 if self.pos < self.items.len() {
                     self.pos += 1;
-                    self.items[self.pos - 1]
+                    self.items[self.pos - 1].clone()
                 } else {
                     Stack::EMPTY
                 }
             }
             Mode::Cycle => {
-                let s = self.items[self.pos % self.items.len()];
+                let s = self.items[self.pos % self.items.len()].clone();
                 self.pos += 1;
                 s
             }
@@ -194,11 +194,11 @@ fn entity_slots(g: &Game, eid: i32, ids: &[i32]) -> Vec<Slot> {
 
 fn get_slot(g: &Game, s: Slot) -> Stack {
     match s {
-        Slot::Inv { player, idx, .. } => player_ref(g, player).map(|p| p.inv.slots[idx]).unwrap_or(Stack::EMPTY),
-        Slot::Cursor { player } => player_ref(g, player).map(|p| p.inv.cursor).unwrap_or(Stack::EMPTY),
+        Slot::Inv { player, idx, .. } => player_ref(g, player).map(|p| p.inv.slots[idx].clone()).unwrap_or(Stack::EMPTY),
+        Slot::Cursor { player } => player_ref(g, player).map(|p| p.inv.cursor.clone()).unwrap_or(Stack::EMPTY),
         Slot::Virtual => Stack::EMPTY,
         Slot::Contents { eid } => match g.entities.slot_of(eid).map(|i| &g.entities.list[i].kind) {
-            Some(Kind::Item { stack, .. }) => *stack,
+            Some(Kind::Item { stack, .. }) => stack.clone(),
             _ => Stack::EMPTY,
         },
     }
@@ -231,8 +231,9 @@ fn set_slot(g: &mut Game, s: Slot, v: Stack) -> bool {
             let Some(i) = g.entities.slot_of(eid) else { return false };
             let e = &mut g.entities.list[i];
             let Kind::Item { stack, .. } = &mut e.kind else { return false };
-            *stack = v;
-            if v.is_empty() {
+            let empty = v.is_empty();
+            *stack = v.clone();
+            if empty {
                 // ItemEntity with an empty stack is discarded on its next tick.
                 e.removed = true;
             } else {
@@ -332,49 +333,29 @@ fn item_display(s: &Stack) -> Text {
     if s.is_empty() {
         t
     } else {
-        let comps = (s.damage > 0).then(|| Tag::compound().with("minecraft:damage", Tag::Int(i32::from(s.damage))));
+        let comps = crate::components::patch_to_nbt(s.damage, s.patch.as_deref());
         t.color("white").on_hover(hover_item(name, s.count, comps))
     }
 }
 
-/// `ItemArgument.createItemStack(count)`: component data is not stored.
-fn plain_stack(name: &str, plain: bool, count: i32) -> CmdResult<Stack> {
-    if !plain {
-        return Err(unmodelled("item data components"));
-    }
-    stack_with(name, 0, count)
-}
-
-/// `minecraft:damage` is the one component stacks carry; others are not modelled.
-fn damage_component(comps: &[(String, Option<Tag>)]) -> CmdResult<u16> {
-    let mut damage = 0u16;
-    for (k, v) in comps {
-        let k = k.strip_prefix("minecraft:").unwrap_or(k);
-        match (k, v) {
-            ("damage", Some(Tag::Int(d))) => damage = (*d).clamp(0, u16::MAX as i32) as u16,
-            ("damage", None) => damage = 0,
-            _ => return Err(unmodelled("item data components")),
-        }
-    }
-    Ok(damage)
-}
-
-fn stack_with(name: &str, damage: u16, count: i32) -> CmdResult<Stack> {
+fn stack_with_comps(name: &str, comps: &[(String, Option<Tag>)], count: i32) -> CmdResult<Stack> {
     let id = items::id(name).ok_or_else(|| CmdError::tr("argument.item.id.invalid", vec![lit(name)]))?;
     let max = max_stack(id);
     if count > max {
         let full = rine_data::get().items.get(id).map(|i| i.name.clone()).unwrap_or_default();
         return Err(CmdError::tr("arguments.item.overstacked", vec![lit(full), lit(max)]));
     }
-    Ok(Stack::damaged(id, count, damage))
+    let (damage, patch) = crate::components::patch_from_cmd_args(comps)
+        .map_err(|bad| CmdError::tr("arguments.item.component.unknown", vec![lit(bad)]))?;
+    Ok(Stack::with_patch(id, count, damage, patch))
 }
 
 fn with_item(x: &Ctx) -> CmdResult<Stack> {
-    let (name, damage) = match x.arg("item") {
-        Arg::Item(i) => (i.item.clone(), damage_component(&i.components)?),
+    let (name, comps) = match x.arg("item") {
+        Arg::Item(i) => (i.item.clone(), i.components.clone()),
         _ => return Err(CmdError::key("argument.item.id.invalid")),
     };
-    stack_with(&name, damage, x.int_or("count", 1))
+    stack_with_comps(&name, &comps, x.int_or("count", 1))
 }
 
 // ---------------------------------------------------------------------------
@@ -574,13 +555,17 @@ fn run(f: &Func, s: Stack, rng: &mut u64) -> Stack {
             let v = eval_f(value, rng) as f32;
             let pct = 1.0f32 - (v + base).clamp(0.0, 1.0);
             let dmg = ((pct * maxf).floor() as i32).clamp(0, max);
-            Stack::damaged(s.item, s.count, dmg as u16)
+            let mut out = s;
+            out.damage = dmg as u16;
+            out
         }
         Func::SetItem(id) => {
             if s.is_empty() {
                 s
             } else {
-                Stack::damaged(*id, s.count, s.damage)
+                let mut out = s;
+                out.item = *id;
+                out
             }
         }
         Func::Discard => Stack::EMPTY,
@@ -636,7 +621,7 @@ fn item_set(x: &mut Ctx, verb: &str, kind: &str, from: Option<&str>) -> CmdResul
         Some(sk) => (source_items(x, sk, &slot)?, None),
         None => {
             let s = with_item(x)?;
-            (vec![s], Some(s))
+            (vec![s.clone()], Some(s))
         }
     };
     let mode = match verb {
@@ -746,7 +731,7 @@ fn source_items(x: &mut Ctx, kind: &str, slot: &SlotName) -> CmdResult<Vec<Stack
         let all = block_slots(pos, size);
         for &id in &slot.ids {
             if id >= 0 && (id as usize) < size {
-                items.push(all[id as usize]);
+                items.push(all[id as usize].clone());
             }
         }
     }
@@ -800,7 +785,7 @@ fn item_modify(x: &mut Ctx, kind: &str) -> CmdResult<i32> {
                     continue;
                 }
                 selected += 1;
-                let new = apply_modifier(&m, items[id as usize], &mut rng);
+                let new = apply_modifier(&m, items[id as usize].clone(), &mut rng);
                 if new != items[id as usize] {
                     updated += 1;
                 }
@@ -892,11 +877,11 @@ fn loot_source(x: &mut Ctx, w: &[&str], at: usize) -> CmdResult<(Vec<Stack>, Opt
 /// The tool argument, or the hand named by a literal after `pos` (`pos_i`).
 fn tool_arg(x: &mut Ctx, w: &[&str], pos_i: usize) -> CmdResult<Stack> {
     if x.has("tool") {
-        let (name, plain) = match x.arg("tool") {
-            Arg::Item(i) => (i.item.clone(), i.components.is_empty()),
+        let (name, comps) = match x.arg("tool") {
+            Arg::Item(i) => (i.item.clone(), i.components.clone()),
             _ => return Err(CmdError::key("argument.item.id.invalid")),
         };
-        return plain_stack(&name, plain, 1);
+        return stack_with_comps(&name, &comps, 1);
     }
     match w.get(pos_i + 1).copied() {
         Some("mainhand") => hand(x, false),
@@ -910,7 +895,7 @@ fn hand(x: &mut Ctx, offhand: bool) -> CmdResult<Stack> {
     let eid = x.source_entity()?;
     if let Some(&p) = x.g.by_eid.get(&eid) {
         if let Some(pl) = player_ref(x.g, p) {
-            return Ok(if offhand { pl.inv.slots[45] } else { pl.inv.hotbar(pl.held) });
+            return Ok(if offhand { pl.inv.slots[45].clone() } else { pl.inv.hotbar(pl.held) });
         }
     }
     Err(CmdError::tr("commands.drop.no_held_items", vec![x.name_of(eid)]))
@@ -968,9 +953,9 @@ fn replace_entity(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdR
     let count = if x.has("count") { x.int("count") } else { drops.len() as i32 };
     for eid in eids {
         for i in 0..count {
-            let item = drops.get(i as usize).copied().unwrap_or(Stack::EMPTY);
+            let item = drops.get(i as usize).cloned().unwrap_or(Stack::EMPTY);
             if let Some(s) = entity_slot(x.g, eid, start + i) {
-                if set_slot(x.g, s, item) {
+                if set_slot(x.g, s, item.clone()) {
                     tr.track(item, 1);
                 }
             }
@@ -1012,9 +997,9 @@ fn give_players(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdRes
     for d in drops {
         for &p in &players {
             let Some(pl) = x.g.player(p) else { continue };
-            let left = pl.inv.add(*d);
+            let left = pl.inv.add(d.clone());
             if left < d.count {
-                tr.track(*d, 1);
+                tr.track(d.clone(), 1);
                 if !changed.contains(&p) {
                     changed.push(p);
                 }
@@ -1033,8 +1018,8 @@ fn spawn_drops(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) {
     let mut rng = rng_seed(x.g);
     for d in drops {
         let vel = [rnd(&mut rng) * 0.2 - 0.1, 0.2, rnd(&mut rng) * 0.2 - 0.1];
-        entity::spawn_item(x.g, pos, vel, *d, 10);
-        tr.track(*d, 1);
+        entity::spawn_item(x.g, pos, vel, d.clone(), 10);
+        tr.track(d.clone(), 1);
     }
 }
 

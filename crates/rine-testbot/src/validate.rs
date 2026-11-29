@@ -352,6 +352,17 @@ fn dispatch(id: i32, p: &mut P, ctx: &mut Ctx) -> R<bool> {
                 p.varlong()?;
             }
         }
+        87 => {
+            if p.bool()? {
+                p.string(32767)?; // selected advancement tab identifier
+            }
+        }
+        88 => {
+            p.component()?; // server MOTD
+            if p.bool()? {
+                p.byte_array(1 << 20)?; // optional server-icon PNG bytes
+            }
+        }
         89 => p.component()?,
         96 => {
             p.varint()?;
@@ -433,6 +444,7 @@ fn dispatch(id: i32, p: &mut P, ctx: &mut Ctx) -> R<bool> {
         131 => {
             p.varint()?; // tick steps
         }
+        133 => update_advancements(p)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -881,6 +893,70 @@ fn item_stack(p: &mut P) -> R<()> {
     patch(p)
 }
 
+/// ItemStackTemplate STREAM_CODEC: holder id + count + DataComponentPatch.
+fn item_stack_template(p: &mut P) -> R<()> {
+    p.varint()?; // item registry id (plain)
+    let o = p.pos();
+    let count = p.varint()?;
+    if count <= 0 {
+        return p.bad(o, format!("item stack template count {count} <= 0"));
+    }
+    patch(p)
+}
+
+/// ClientboundUpdateAdvancementsPacket (ID 133, Minecraft 26.3).
+fn update_advancements(p: &mut P) -> R<()> {
+    p.bool()?; // shouldReset
+    let added = p.count(1 << 14)?;
+    for _ in 0..added {
+        p.string(32767)?; // id
+        if p.bool()? {
+            p.string(32767)?; // parent
+        }
+        if p.bool()? {
+            p.component()?; // title
+            p.component()?; // description
+            item_stack_template(p)?; // icon
+            let fo = p.pos();
+            let frame = p.varint()?;
+            if !(0..=2).contains(&frame) {
+                return p.bad(fo, format!("advancement frame {frame} is not 0..=2"));
+            }
+            let flags = p.i32()?;
+            if flags & 1 != 0 {
+                p.string(32767)?; // background texture
+            }
+        }
+        let reqs = p.count(1 << 12)?;
+        for _ in 0..reqs {
+            let group = p.count(1 << 12)?;
+            for _ in 0..group {
+                p.string(32767)?;
+            }
+        }
+        p.bool()?; // sendsTelemetryEvent
+        p.f32()?; // x
+        p.f32()?; // y
+    }
+    let removed = p.count(1 << 14)?;
+    for _ in 0..removed {
+        p.string(32767)?;
+    }
+    let progress = p.count(1 << 14)?;
+    for _ in 0..progress {
+        p.string(32767)?; // advancement id
+        let crits = p.count(1 << 12)?;
+        for _ in 0..crits {
+            p.string(32767)?; // criterion name
+            if p.bool()? {
+                p.i64()?; // obtained epoch millis
+            }
+        }
+    }
+    p.bool()?; // showAdvancements
+    Ok(())
+}
+
 /// DataComponentPatch: VarInt set count, VarInt removed count, then values.
 /// Only the empty patch is decoded.
 fn patch(p: &mut P) -> R<()> {
@@ -1081,5 +1157,50 @@ mod tests {
     fn chunk_batch_start_is_empty() {
         assert_eq!(run(12, &[]).unwrap(), Outcome::Ok);
         assert!(run(12, &[0x00]).is_err());
+    }
+
+    #[test]
+    fn advancements_packets_validate() {
+        use bytes::BytesMut;
+        use rine_protocol::Writer;
+
+        // C_SELECT_ADVANCEMENTS_TAB (87): none and some
+        assert_eq!(run(87, &[0]).unwrap(), Outcome::Ok);
+        let mut tab = BytesMut::new();
+        tab.w_bool(true);
+        tab.w_str("minecraft:story/root");
+        assert_eq!(run(87, &tab).unwrap(), Outcome::Ok);
+
+        // C_UPDATE_ADVANCEMENTS (133): 1 positioned advancement + 1 progress entry
+        let mut b = BytesMut::new();
+        b.w_bool(true); // shouldReset
+        b.w_varint(1); // added
+        b.w_str("minecraft:story/root");
+        b.w_bool(false); // no parent
+        b.w_bool(true); // has display
+        rine_protocol::nbt::Tag::String("Minecraft".into()).write_network(&mut b);
+        rine_protocol::nbt::Tag::String("Heart".into()).write_network(&mut b);
+        b.w_varint(1); // icon item id
+        b.w_varint(1); // icon count
+        b.w_varint(0); // patch added
+        b.w_varint(0); // patch removed
+        b.w_varint(0); // frame = task
+        b.w_i32(1); // flags = has background
+        b.w_str("minecraft:gui/advancements/backgrounds/stone");
+        b.w_varint(1); // 1 requirement group
+        b.w_varint(1); // 1 criterion name
+        b.w_str("crafting_table");
+        b.w_bool(false); // sendsTelemetryEvent
+        b.w_f32(0.0); // x
+        b.w_f32(0.0); // y
+        b.w_varint(0); // removed
+        b.w_varint(1); // progress entries
+        b.w_str("minecraft:story/root");
+        b.w_varint(1);
+        b.w_str("crafting_table");
+        b.w_bool(true);
+        b.w_i64(1_700_000_000_000);
+        b.w_bool(false); // showAdvancements
+        assert_eq!(run(133, &b).unwrap(), Outcome::Ok);
     }
 }

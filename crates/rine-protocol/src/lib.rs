@@ -7,12 +7,14 @@
 //! `Bytes` is cloned (refcount bump) into every viewer's outbound queue.
 
 pub mod buf;
+pub mod crypt;
 pub mod frame;
 pub mod nbt;
 pub mod ids;
 pub mod text;
 
 pub use buf::{Reader, Writer, ProtoError, BlockPos};
+pub use crypt::{AesCfb8Dec, AesCfb8Enc, CryptError, ServerKeyPair};
 pub use frame::{Frame, FrameDecoder, encode_frame};
 
 pub const PROTOCOL_VERSION: i32 = 777;

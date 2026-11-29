@@ -39,4 +39,5 @@ pub fn get() -> &'static Data {
 pub mod raw {
     pub const BLOCK_LOOT: &str = include_str!("../assets/block_loot.json");
     pub const RECIPES: &str = include_str!("../assets/recipes.json");
+    pub const ADVANCEMENTS: &str = include_str!("../assets/advancements.json");
 }

@@ -1,8 +1,11 @@
 //! Rine: Minecraft Java Edition 26.3 server.
 
+mod advancements;
 mod combat_data;
+mod components;
 mod config;
 mod game;
+mod item_use;
 mod net;
 mod out;
 mod playerdata;
@@ -26,6 +29,7 @@ fn main() -> anyhow::Result<()> {
 
     let (new_tx, new_rx) = crossbeam_channel::unbounded();
     let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+    let (net_svc, mut net_handles) = net::NetServices::new(&config, wake_tx.clone())?;
     let shared = Arc::new(net::Shared {
         config: config.clone(),
         online: AtomicUsize::new(0),
@@ -39,14 +43,19 @@ fn main() -> anyhow::Result<()> {
         let r = running.clone();
         let _ = ctrlc_hook(move || r.store(false, Ordering::Relaxed));
     }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("net").build()?;
+    net_handles.set_runtime(rt.handle().clone());
+
     let game = game::Game::new(shared.clone(), new_rx, wake_rx, running.clone());
     let (console_tx, console_rx) = crossbeam_channel::unbounded::<String>();
     tracing::info!("spawn at {:?}", game.spawn);
-    let game_thread = std::thread::Builder::new().name("game".into()).spawn(move || game.run_with_console(console_rx))?;
+    let game_thread = std::thread::Builder::new()
+        .name("game".into())
+        .spawn(move || game.run_with_net(console_rx, net_handles))?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("net").build()?;
+    net_svc.spawn_auxiliary(&rt, &config, shared.wake.clone());
     rt.spawn(async move {
-        if let Err(e) = net::listen(shared).await {
+        if let Err(e) = net::listen(shared, net_svc).await {
             tracing::error!("listener: {e}");
             std::process::exit(1);
         }

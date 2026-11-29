@@ -31,9 +31,13 @@ pub mod config {
     pub const C_FINISH: i32 = 3;
     pub const C_KEEP_ALIVE: i32 = 4;
     pub const C_REGISTRY_DATA: i32 = 7;
+    pub const C_RESOURCE_PACK_POP: i32 = 8;
+    pub const C_RESOURCE_PACK_PUSH: i32 = 9;
     pub const C_UPDATE_ENABLED_FEATURES: i32 = 13;
     pub const C_UPDATE_TAGS: i32 = 14;
     pub const C_SELECT_KNOWN_PACKS: i32 = 15;
+    pub const C_SERVER_LINKS: i32 = 17;
+    pub const C_CODE_OF_CONDUCT: i32 = 20;
 
     pub const S_CLIENT_INFORMATION: i32 = 0;
     pub const S_CUSTOM_PAYLOAD: i32 = 2;
@@ -95,9 +99,12 @@ pub mod play {
     pub const C_PLAYER_ROTATION: i32 = 74;
     pub const C_REMOVE_ENTITIES: i32 = 78;
     pub const C_REMOVE_MOB_EFFECT: i32 = 79;
+    pub const C_RESOURCE_PACK_POP: i32 = 81;
+    pub const C_RESOURCE_PACK_PUSH: i32 = 82;
     pub const C_RESPAWN: i32 = 84;
     pub const C_ROTATE_HEAD: i32 = 85;
     pub const C_SECTION_BLOCKS_UPDATE: i32 = 86;
+    pub const C_SELECT_ADVANCEMENTS_TAB: i32 = 87;
     pub const C_SERVER_DATA: i32 = 88;
     pub const C_SET_ACTION_BAR_TEXT: i32 = 89;
     pub const C_SET_CHUNK_CACHE_CENTER: i32 = 96;
@@ -121,6 +128,7 @@ pub mod play {
     pub const C_TELEPORT_ENTITY: i32 = 128;
     pub const C_TICKING_STATE: i32 = 130;
     pub const C_TICKING_STEP: i32 = 131;
+    pub const C_UPDATE_ADVANCEMENTS: i32 = 133;
     pub const C_UPDATE_ATTRIBUTES: i32 = 134;
     pub const C_UPDATE_MOB_EFFECT: i32 = 135;
     pub const C_UPDATE_RECIPES: i32 = 136;
@@ -159,6 +167,7 @@ pub mod play {
     pub const S_PLAYER_LOADED: i32 = 44;
     pub const S_PONG: i32 = 45;
     pub const S_PUNCH: i32 = 46;
+    pub const S_SEEN_ADVANCEMENTS: i32 = 51;
     pub const S_SET_CARRIED_ITEM: i32 = 54;
     pub const S_SET_CREATIVE_MODE_SLOT: i32 = 57;
     pub const S_SIGN_UPDATE: i32 = 62;

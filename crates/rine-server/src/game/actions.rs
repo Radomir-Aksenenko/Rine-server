@@ -2,12 +2,16 @@
 //! `ServerGamePacketListenerImpl.tryPickItem`) and the F3+F4 game mode
 //! switcher (`handleChangeGameMode`).
 
+use super::blockent;
 use super::entity::{Ent, Kind};
 use super::player::Inventory;
+use crate::components;
 use crate::stack::Stack;
 use super::{track, Game};
 use crate::out;
+use rine_protocol::nbt::Tag;
 use rine_protocol::BlockPos;
+use rine_world::ChunkPos;
 
 /// Window-0 slot of the first hotbar slot (vanilla `items[0]`).
 const HOTBAR: usize = 36;
@@ -46,19 +50,20 @@ fn vanilla_slot(i: usize) -> usize {
 }
 
 /// Vanilla `Inventory.findSlotMatchingItem`: scans hotbar then main, never offhand or armor.
-fn find_matching(inv: &Inventory, item: u32) -> Option<usize> {
-    (0..36).map(vanilla_slot).find(|&s| !inv.slots[s].is_empty() && inv.slots[s].item == item)
+/// Matches item AND all data components (`ItemStack.isSameItemSameComponents`).
+fn find_matching(inv: &Inventory, stack: &Stack) -> Option<usize> {
+    (0..36).map(vanilla_slot).find(|&s| !inv.slots[s].is_empty() && inv.slots[s].same_kind(stack))
 }
 
-/// Core of `tryPickItem` for the non-entity-data case. Updates `inv` and the
-/// selected hotbar index. Returns `(new_held, inventory_changed)`.
+/// Core of `tryPickItem`. Updates `inv` and the selected hotbar index.
+/// Returns `(new_held, inventory_changed)`.
 ///
 /// Found in hotbar: just select it. Found in main: swap it into the suitable
 /// hotbar slot and select that. Not found: creative puts the stack into the
 /// suitable slot (moving the old occupant to the first free slot); survival
 /// changes nothing.
 pub fn pick_into(inv: &mut Inventory, held: u8, stack: Stack, creative: bool) -> (u8, bool) {
-    if let Some(src) = find_matching(inv, stack.item) {
+    if let Some(src) = find_matching(inv, &stack) {
         if src >= HOTBAR {
             return ((src - HOTBAR) as u8, false);
         }
@@ -74,10 +79,10 @@ pub fn pick_into(inv: &mut Inventory, held: u8, stack: Stack, creative: bool) ->
     if !inv.slots[dst].is_empty() {
         // vanilla addAndPickItem: move the old stack to the first free slot in items order
         if let Some(free) = (0..36).map(vanilla_slot).find(|&s| inv.slots[s].is_empty()) {
-            inv.slots[free] = inv.slots[dst];
+            inv.slots[free] = std::mem::replace(&mut inv.slots[dst], Stack::EMPTY);
         }
     }
-    inv.slots[dst] = Stack::new(stack.item, stack.count);
+    inv.slots[dst] = stack;
     (target, true)
 }
 
@@ -99,8 +104,8 @@ fn apply_pick(g: &mut Game, slot: usize, stack: Stack) {
     }
 }
 
-/// Serverbound `pick_item_from_block` (middle click on a block).
-pub fn pick_block(g: &mut Game, slot: usize, pos: BlockPos, _include_data: bool) {
+/// Serverbound `pick_item_from_block` (middle click / Ctrl+middle click on a block).
+pub fn pick_block(g: &mut Game, slot: usize, pos: BlockPos, include_data: bool) {
     let Some(p) = g.player(slot) else { return };
     let creative = p.gamemode == 1;
     let reach = if creative { BLOCK_REACH_CREATIVE } else { BLOCK_REACH_SURVIVAL };
@@ -108,28 +113,56 @@ pub fn pick_block(g: &mut Game, slot: usize, pos: BlockPos, _include_data: bool)
     if dist2_to_block(eye, pos) > reach * reach {
         return;
     }
-    // unloaded chunks read as air, which has no item
+    if !g.world.is_loaded(pos.x, pos.z) {
+        return;
+    }
     let st = g.world.get_block(pos.x, pos.y, pos.z);
     let item = rine_data::get().blocks.state(st).item;
     if item == 0 {
         return;
     }
-    // Block-entity NBT (includeData) is not modelled; the picked stack is a plain count-1 item.
-    apply_pick(g, slot, Stack::new(item, 1));
+    let mut stack = Stack::new(item, 1);
+    if creative && include_data {
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let ch = g.world.chunks.get(&cp).map(|s| s.chunk.as_ref());
+        let live = super::containers::block_items(pos);
+        let timers = super::containers::furnace_timers(pos);
+        blockent::add_block_data_to_item(ch, pos, st, live, timers, &mut stack);
+    }
+    apply_pick(g, slot, stack);
 }
 
-/// Serverbound `pick_item_from_entity` (middle click on an entity).
-pub fn pick_entity(g: &mut Game, slot: usize, eid: i32, _include_data: bool) {
+/// Serverbound `pick_item_from_entity` (middle click / Ctrl+middle click on an entity).
+pub fn pick_entity(g: &mut Game, slot: usize, eid: i32, include_data: bool) {
     let Some(p) = g.player(slot) else { return };
     let creative = p.gamemode == 1;
     let reach = if creative { ENTITY_REACH_CREATIVE } else { ENTITY_REACH_SURVIVAL };
     let eye = p.eye();
     let Some(e) = g.entities.get(eid) else { return };
-    let Some(stack) = entity_pick_result(e) else { return };
+    let Some(mut stack) = entity_pick_result(e) else { return };
+    let entity_name = e.info().name.clone();
     let m = e.mid();
     let d2 = (m[0] - eye[0]).powi(2) + (m[1] - eye[1]).powi(2) + (m[2] - eye[2]).powi(2);
     if d2 > reach * reach {
         return;
+    }
+    if creative && include_data {
+        let mut nbt = super::cmd::commands::data::entity_nbt(g, eid);
+        let c = components::ids();
+        if let Some(custom_name) = nbt.get("CustomName").cloned() {
+            stack.set_component_nbt(c.custom_name, custom_name);
+        }
+        if let Tag::Compound(fields) = &mut nbt {
+            fields.retain(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "Pos" | "Motion" | "Rotation" | "UUID" | "OnGround" | "fall_distance" | "PortalCooldown" | "Air" | "Fire" | "id" | "CustomName"
+                )
+            });
+            let mut data = Tag::Compound(fields.clone());
+            blockent::put(&mut data, "id", Tag::String(format!("minecraft:{entity_name}")));
+            stack.set_component_nbt(c.entity_data, data);
+        }
     }
     apply_pick(g, slot, stack);
 }
@@ -202,7 +235,7 @@ mod tests {
     #[test]
     fn hotbar_hit_only_selects() {
         let mut inv = inv_with(&[(38, 7, 3)]);
-        let before = inv.slots;
+        let before = inv.slots.clone();
         let (held, changed) = pick_into(&mut inv, 0, Stack::new(7, 1), true);
         assert_eq!((held, changed), (2, false));
         assert_eq!(inv.slots, before);
@@ -234,9 +267,25 @@ mod tests {
     #[test]
     fn survival_miss_changes_nothing() {
         let mut inv = inv_with(&[(36, 5, 1)]);
-        let before = inv.slots;
+        let before = inv.slots.clone();
         let (held, changed) = pick_into(&mut inv, 3, Stack::new(9, 1), false);
         assert_eq!((held, changed), (3, false));
         assert_eq!(inv.slots, before);
+    }
+
+    #[test]
+    fn pick_into_distinguishes_container_components() {
+        rine_data::init();
+        let barrel = rine_data::get().items.by_name("barrel").unwrap().id;
+        let diamond = rine_data::get().items.by_name("diamond").unwrap().id;
+        let c = components::ids();
+        let mut inv = inv_with(&[(36, barrel, 1)]);
+        let mut filled = Stack::new(barrel, 1);
+        filled.set_component_nbt(c.container, Stack::container_tag(&[Stack::new(diamond, 5)]));
+        let (held, changed) = pick_into(&mut inv, 0, filled.clone(), true);
+        // Must not select the empty barrel in slot 0; places filled barrel in empty hotbar slot 1.
+        assert_eq!((held, changed), (1, true));
+        assert_eq!(inv.slots[37], filled);
+        assert_eq!(inv.slots[36], Stack::new(barrel, 1));
     }
 }

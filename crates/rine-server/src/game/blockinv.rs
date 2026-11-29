@@ -405,7 +405,7 @@ pub fn chunk_loaded(g: &mut Game, cp: ChunkPos) {
             if let Some(t) = nbt {
                 if let Some(items) = t.get("Items") {
                     let v = blockent::items_from_tag(items, 3);
-                    f.items.copy_from_slice(&v);
+                    f.items.clone_from_slice(&v);
                 }
                 f.burn_left = blockent::int_of(t, "lit_time_remaining").unwrap_or(0);
                 f.burn_total = blockent::int_of(t, "lit_total_time").unwrap_or(0);
@@ -538,7 +538,7 @@ fn ct_read<'a>(st: &State, c: Ct, buf: &'a mut [Stack; 54]) -> &'a [Stack] {
             buf[..n].fill(Stack::EMPTY);
             if let Some(v) = st.chests.get(&p) {
                 let copy = v.len().min(n);
-                buf[..copy].copy_from_slice(&v[..copy]);
+                buf[..copy].clone_from_slice(&v[..copy]);
             }
             &buf[..n]
         }
@@ -548,11 +548,11 @@ fn ct_read<'a>(st: &State, c: Ct, buf: &'a mut [Stack; 54]) -> &'a [Stack] {
             buf[..n].fill(Stack::EMPTY);
             if let Some(v) = st.chests.get(&a) {
                 let copy = v.len().min(h);
-                buf[..copy].copy_from_slice(&v[..copy]);
+                buf[..copy].clone_from_slice(&v[..copy]);
             }
             if let Some(v) = st.chests.get(&b) {
                 let copy = v.len().min(n - h);
-                buf[h..h + copy].copy_from_slice(&v[..copy]);
+                buf[h..h + copy].clone_from_slice(&v[..copy]);
             }
             &buf[..n]
         }
@@ -561,7 +561,7 @@ fn ct_read<'a>(st: &State, c: Ct, buf: &'a mut [Stack; 54]) -> &'a [Stack] {
             buf[..n].fill(Stack::EMPTY);
             if let Some(v) = st.ender.get(&u) {
                 let copy = v.len().min(n);
-                buf[..copy].copy_from_slice(&v[..copy]);
+                buf[..copy].clone_from_slice(&v[..copy]);
             }
             &buf[..n]
         }
@@ -569,7 +569,7 @@ fn ct_read<'a>(st: &State, c: Ct, buf: &'a mut [Stack; 54]) -> &'a [Stack] {
         Ct::Furnace(p) => {
             buf[..3].fill(Stack::EMPTY);
             if let Some(f) = st.furnaces.get(&p) {
-                buf[..3].copy_from_slice(&f.items);
+                buf[..3].clone_from_slice(&f.items);
             }
             &buf[..3]
         }
@@ -656,7 +656,7 @@ fn can_take(c: Ct, slot: usize, item: u32) -> bool {
 }
 
 fn same(a: &Stack, b: &Stack) -> bool {
-    a.item == b.item && a.damage == b.damage
+    a.same_kind(b)
 }
 
 fn mutate_slice(c: Ct, slot: usize, new_stack: Stack, st: &mut State) {
@@ -714,14 +714,13 @@ fn add_item(st: &mut State, now: u64, from: Option<BlockPos>, c: Ct, mut stack: 
         if !can_place(c, &buf[..len], slot, stack.item, face) {
             continue;
         }
-        let cur = buf[slot];
         let mut success = false;
-        if cur.is_empty() {
+        if buf[slot].is_empty() {
             buf[slot] = stack;
             stack = Stack::EMPTY;
             success = true;
-        } else if cur.count <= max_stack(cur.item) && same(&cur, &stack) {
-            let space = max_stack(stack.item) - cur.count;
+        } else if buf[slot].count <= max_stack(buf[slot].item) && same(&buf[slot], &stack) {
+            let space = max_stack(stack.item) - buf[slot].count;
             let n = stack.count.min(space).max(0);
             stack.count -= n;
             buf[slot].count += n;
@@ -731,7 +730,7 @@ fn add_item(st: &mut State, now: u64, from: Option<BlockPos>, c: Ct, mut stack: 
             success = n > 0;
         }
         if success {
-            mutate_slice(c, slot, buf[slot], st);
+            mutate_slice(c, slot, buf[slot].clone(), st);
             if let Ct::Store { hopper: Some(h), .. } = c {
                 if was_empty {
                     let ticked = st.hoppers.get(&h).map(|x| x.ticked).unwrap_or(0);
@@ -825,7 +824,7 @@ fn eject(g: &Game, st: &mut State, now: u64, pos: BlockPos, f: [i32; 3], _me: Ct
     let mut mine = [Stack::EMPTY; 5];
     if let Some(v) = st.chests.get(&pos) {
         for (dst, src) in mine.iter_mut().zip(v.iter()) {
-            *dst = *src;
+            *dst = src.clone();
         }
     }
     for (slot, s) in mine.iter().enumerate() {
@@ -866,7 +865,7 @@ fn suck(
         let mut buf = [Stack::EMPTY; 54];
         let len = ct_read(st, src, &mut buf).len();
         for slot in slots_for(src, len, Some(0)) {
-            let s = buf[slot];
+            let s = buf[slot].clone();
             if s.is_empty() || !can_take(src, slot, s.item) {
                 continue;
             }
@@ -927,22 +926,24 @@ fn suck(
         if e.removed {
             continue;
         }
-        let Kind::Item { stack, .. } = e.kind else { continue };
+        let Kind::Item { ref stack, .. } = e.kind else { continue };
         let (x, y, z) = (e.pos[0], e.pos[1], e.pos[2]);
         let inside = x - 0.125 < maxx && x + 0.125 > minx && y < maxy && y + 0.25 > miny && z - 0.125 < maxz && z + 0.125 > minz;
         if !inside {
             continue;
         }
-        let left = add_item(st, now, None, me, stack, None);
+        let orig_count = stack.count;
+        let left = add_item(st, now, None, me, stack.clone(), None);
         let eid = e.eid;
         let ent = &mut g.entities.list[i];
         if left.is_empty() {
             ent.removed = true;
             return true;
         }
-        if left.count != stack.count {
-            ent.kind = Kind::Item { stack: left, pickup_delay: match ent.kind { Kind::Item { pickup_delay, .. } => pickup_delay, _ => 0 } };
+        if left.count != orig_count {
+            let pd = match ent.kind { Kind::Item { pickup_delay, .. } => pickup_delay, _ => 0 };
             g.entities.extra.push((eid, out::frame(out::Meta::new(eid).item(8, &left).finish())));
+            ent.kind = Kind::Item { stack: left, pickup_delay: pd };
         }
     }
     false
@@ -974,7 +975,7 @@ pub fn dispense(g: &mut Game, pos: BlockPos, state: u16) {
         return;
     }
     let slot = pick as usize;
-    let stack = items[slot];
+    let stack = items[slot].clone();
     let facing = blocks().get_prop(state, "facing").unwrap_or("north");
     let f = dir_of(facing);
     let mut changed: Vec<BlockPos> = vec![pos];
@@ -994,15 +995,79 @@ pub fn dispense(g: &mut Game, pos: BlockPos, state: u16) {
                 }
             }
             None => {
-                drop_one(g, pos, f, stack);
+                drop_one(g, pos, f, stack.clone());
                 let mut r = stack;
                 r.count -= 1;
                 r
             }
         }
+    } else if let Some(ty) = super::entity_data::spawn_egg_entity_type(&stack) {
+        // `SpawnEggItemBehavior`: spawn mob in front of the dispenser
+        let at_blk = rel(pos, f);
+        let at = [at_blk.x as f64 + 0.5, at_blk.y as f64, at_blk.z as f64 + 0.5];
+        drop(st);
+        let spawned = g.spawn_from_egg(ty, at, &stack, false, false).is_some();
+        let ev = out::frame(out::level_event(if spawned { 1000 } else { 1001 }, pos, 0));
+        g.send_chunk_viewers(ChunkPos::new(pos.x >> 4, pos.z >> 4), &ev);
+        st = lock_state();
+        let mut r = stack;
+        if spawned { r.count -= 1; }
+        r
+    } else if matches!(
+        crate::item_use::kind(stack.item),
+        crate::item_use::ItemUseKind::FireworkRocket
+            | crate::item_use::ItemUseKind::WindCharge
+            | crate::item_use::ItemUseKind::ExperienceBottle
+            | crate::item_use::ItemUseKind::SplashPotion
+            | crate::item_use::ItemUseKind::LingeringPotion
+    ) || crate::combat_data::item(stack.item).is_snowball()
+        || crate::combat_data::item(stack.item).is_egg()
+    {
+        let at = [pos.x as f64 + 0.5 + 0.7 * f[0] as f64, pos.y as f64 + 0.5 + 0.7 * f[1] as f64, pos.z as f64 + 0.5 + 0.7 * f[2] as f64];
+        let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pos.x as u64);
+        let (yaw, pitch) = match f {
+            [0, 1, 0] => (0.0f32, -90.0f32),
+            [0, -1, 0] => (0.0, 90.0),
+            [0, 0, -1] => (180.0, 0.0),
+            [0, 0, 1] => (0.0, 0.0),
+            [-1, 0, 0] => (90.0, 0.0),
+            _ => (-90.0, 0.0),
+        };
+        let uk = crate::item_use::kind(stack.item);
+        drop(st);
+        let ev_id = match uk {
+            crate::item_use::ItemUseKind::FireworkRocket => {
+                let vel = [f[0] as f64 * 0.5, f[1] as f64 * 0.5, f[2] as f64 * 0.5];
+                super::entity_data::spawn_firework_rocket(&mut g.entities, &mut g.next_eid, 0, at, vel, &stack, None, true, seed);
+                1004
+            }
+            crate::item_use::ItemUseKind::WindCharge => {
+                let vel = [f[0] as f64 * 1.5, f[1] as f64 * 1.5, f[2] as f64 * 1.5];
+                super::entity_data::spawn_hurting_proj(&mut g.entities, &mut g.next_eid, super::projectile::HurtingProjKind::WindCharge, 0, at, vel);
+                1051
+            }
+            _ => {
+                let (tk, spd, meta_item) = match uk {
+                    crate::item_use::ItemUseKind::ExperienceBottle => (super::entity::ThrowableKind::ExperienceBottle, 1.375f32, false),
+                    crate::item_use::ItemUseKind::SplashPotion => (super::entity::ThrowableKind::SplashPotion { effect: crate::item_use::potion_effect_code(&stack) }, 1.375, true),
+                    crate::item_use::ItemUseKind::LingeringPotion => (super::entity::ThrowableKind::LingeringPotion { effect: crate::item_use::potion_effect_code(&stack) }, 1.375, true),
+                    _ if crate::combat_data::item(stack.item).is_snowball() => (super::entity::ThrowableKind::Snowball, 1.1, false),
+                    _ => (super::entity::ThrowableKind::Egg, 1.1, false),
+                };
+                let ms = meta_item.then(|| stack.with_count(1));
+                super::entity_data::spawn_throwable_with(&mut g.entities, &mut g.next_eid, tk, 0, at, yaw, pitch, 0.0, spd, [0.0; 3], true, ms.as_ref(), seed);
+                1002
+            }
+        };
+        let ev = out::frame(out::level_event(ev_id, pos, 0));
+        g.send_chunk_viewers(ChunkPos::new(pos.x >> 4, pos.z >> 4), &ev);
+        st = lock_state();
+        let mut r = stack;
+        r.count -= 1;
+        r
     } else {
         // dispenser: items without a special behaviour are dropped
-        drop_one(g, pos, f, stack);
+        drop_one(g, pos, f, stack.clone());
         let mut r = stack;
         r.count -= 1;
         r

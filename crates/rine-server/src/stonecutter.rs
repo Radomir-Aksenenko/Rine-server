@@ -134,7 +134,7 @@ fn lut() -> &'static StonecutterLut {
         let mut by_input: AHashMap<u32, Vec<Stack>> = AHashMap::new();
         for (_, ing, res) in raw_stonecut {
             for &id in &ing {
-                by_input.entry(id).or_default().push(res);
+                by_input.entry(id).or_default().push(res.clone());
             }
             entries.push(StonecutEntry { ingredients: ing, result: res });
         }
@@ -152,7 +152,7 @@ pub fn recipes_for(input_item: u32) -> &'static [Stack] {
 /// Output stack for `(input_item, selected_index)` if valid.
 #[inline]
 pub fn recipe_at(input_item: u32, idx: usize) -> Option<Stack> {
-    recipes_for(input_item).get(idx).copied()
+    recipes_for(input_item).get(idx).cloned()
 }
 
 /// True when `input_item` has at least one stonecutting recipe.
