@@ -158,6 +158,8 @@ pub struct Player {
     pub last_hurt: f32,
     /// `Player.attackStrengthTicker`, ticks since the last attack.
     pub attack_ticks: u32,
+    /// `Player.takeXpDelay`, ticks before the next `ExperienceOrb` pickup.
+    pub xp_pickup_cooldown: u8,
     pub dead: bool,
     pub digging: Option<Dig>,
     /// Highest block-change sequence to acknowledge at the end of the tick (-1 = none).
@@ -233,6 +235,7 @@ impl Player {
             hurt_cooldown: 0,
             last_hurt: 0.0,
             attack_ticks: 0,
+            xp_pickup_cooldown: 0,
             dead: false,
             digging: None,
             ack_seq: -1,

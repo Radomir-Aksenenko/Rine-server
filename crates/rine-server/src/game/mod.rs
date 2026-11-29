@@ -634,12 +634,26 @@ impl Game {
         plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
         if let Some(d) = &saved {
             survival::set_exhaustion(slot, eid, d.exhaustion);
+            let xp_pkt = cmd::commands::experience::restore(eid, d.xp_level, d.xp_progress, d.xp_total);
+            p.send(xp_pkt);
         }
         self.by_eid.insert(eid, slot);
         self.players[slot] = Some(p);
         sleep::update_status(self);
         cmd::commands::world::on_join(self, slot);
         track::equipment_changed(self, slot);
+        if let Some(d) = &saved {
+            for e in &d.effects {
+                cmd::commands::effect::add_effect(
+                    self,
+                    eid,
+                    cmd::commands::effect::Effect::new(e.id.clone(), e.duration, e.amplifier, e.ambient, e.show_particles, e.show_icon),
+                );
+            }
+            if d.absorption > 0.0 || d.fire_ticks > 0 {
+                track::flags_changed(self, slot);
+            }
+        }
         cmd::commands::scoreboard::on_join(self, slot);
         cmd::commands::bossbar::on_join(self, slot);
         self.stream(slot);
@@ -683,7 +697,7 @@ impl Game {
         let mut f_starter_inv: Option<Bytes> = None;
 
         let prev_slots: Vec<usize> = self.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|_| i)).collect();
-        let mut accepted: Vec<(usize, i32, Option<f32>)> = Vec::with_capacity(batch.len());
+        let mut accepted: Vec<(usize, i32, Option<crate::playerdata::PlayerData>)> = Vec::with_capacity(batch.len());
         let mut joined_frames: Vec<Bytes> = Vec::with_capacity(batch.len());
         let mut slot_cursor = 0usize;
 
@@ -829,7 +843,11 @@ impl Game {
                 &Text::tr("multiplayer.player.joined", vec![Text::plain(p.name.clone()).insertion(p.name.clone())]).color("yellow"),
                 false,
             )));
-            accepted.push((slot, eid, saved.as_ref().map(|d| d.exhaustion)));
+            if let Some(d) = &saved {
+                let xp_pkt = cmd::commands::experience::restore(eid, d.xp_level, d.xp_progress, d.xp_total);
+                p.send(xp_pkt);
+            }
+            accepted.push((slot, eid, saved));
             self.by_eid.insert(eid, slot);
             self.players[slot] = Some(p);
         }
@@ -856,8 +874,8 @@ impl Game {
 
         let entries_new: Vec<out::InfoEntry> = accepted
             .iter()
-            .filter_map(|&(s, _, _)| {
-                self.players[s].as_ref().map(|o| out::InfoEntry {
+            .filter_map(|(s, _, _)| {
+                self.players[*s].as_ref().map(|o| out::InfoEntry {
                     uuid: o.uuid,
                     name: &o.name,
                     props: &o.props,
@@ -875,8 +893,8 @@ impl Game {
                 o.out.extend(joined_frames.iter().cloned());
             }
         }
-        for (idx, &(slot, _, _)) in accepted.iter().enumerate() {
-            if let Some(p) = self.players[slot].as_mut() {
+        for (idx, (slot, _, _)) in accepted.iter().enumerate() {
+            if let Some(p) = self.players[*slot].as_mut() {
                 p.out.push(all_info.clone());
                 p.out.push(f_welcome.clone());
                 if idx + 1 < joined_frames.len() {
@@ -886,15 +904,27 @@ impl Game {
         }
 
         sleep::update_status(self);
-        for &(slot, eid, exhaustion) in &accepted {
+        for (slot, eid, saved) in accepted {
             if let Some(p) = self.players[slot].as_ref() {
                 plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
             }
-            if let Some(ex) = exhaustion {
-                survival::set_exhaustion(slot, eid, ex);
+            if let Some(d) = &saved {
+                survival::set_exhaustion(slot, eid, d.exhaustion);
             }
             cmd::commands::world::on_join(self, slot);
             track::equipment_changed(self, slot);
+            if let Some(d) = &saved {
+                for e in &d.effects {
+                    cmd::commands::effect::add_effect(
+                        self,
+                        eid,
+                        cmd::commands::effect::Effect::new(e.id.clone(), e.duration, e.amplifier, e.ambient, e.show_particles, e.show_icon),
+                    );
+                }
+                if d.absorption > 0.0 || d.fire_ticks > 0 {
+                    track::flags_changed(self, slot);
+                }
+            }
             cmd::commands::scoreboard::on_join(self, slot);
             cmd::commands::bossbar::on_join(self, slot);
             self.stream(slot);
@@ -908,7 +938,9 @@ impl Game {
         // a sleeper wakes up without a status update; the recount follows the removal below
         sleep::on_leave(self, slot);
         let Some(p) = self.players.get_mut(slot).and_then(|p| p.take()) else { return };
-        playerdata::save_player(&self.shared.config.world_dir, &p, survival::exhaustion_of(slot, p.eid), false);
+        let xp = cmd::commands::experience::snapshot(p.eid);
+        let fx = self.cs.effect.active_effects(p.eid);
+        playerdata::save_player(&self.shared.config.world_dir, &p, survival::exhaustion_of(slot, p.eid), xp, fx, false);
         tracing::info!("{} left", p.name);
         plugins::post(self, rine_plugin::Event::Quit { name: p.name.clone() });
         self.by_eid.remove(&p.eid);

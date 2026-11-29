@@ -214,10 +214,13 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
     // already played the particles and sound when it predicted the break
     let skip = if eid != 0 { Some(slot) } else { None };
     g.send_chunk_viewers_except(cp, &f, skip);
-    if drops {
+    if drops && g.rules.bool("block_drops") {
         let tool = g.player(slot).map(|p| p.inv.hotbar(p.held)).unwrap_or(Stack::EMPTY);
-        for d in super::loot::block_drops(st, tool.item) {
-            let off = entity::rand_f64((pos.x as u64) ^ ((pos.z as u64) << 20) ^ g.tick);
+        let item_drops = super::loot::block_drops(st, tool.item);
+        let seed = (pos.x as u64) ^ ((pos.z as u64) << 20) ^ ((pos.y as u64) << 40) ^ g.tick;
+        let had_drops = !item_drops.is_empty();
+        for d in item_drops {
+            let off = entity::rand_f64(seed);
             entity::spawn_item(
                 g,
                 [pos.x as f64 + 0.25 + off * 0.5, pos.y as f64 + 0.25, pos.z as f64 + 0.25 + (1.0 - off) * 0.5],
@@ -225,6 +228,10 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
                 d,
                 10,
             );
+        }
+        let xp = crate::combat_data::block_xp_drop(st, seed);
+        if xp > 0 && (had_drops || b.block_of(st).name == "minecraft:spawner") {
+            g.entities.spawn_xp_orbs(&mut g.next_eid, [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5], xp, seed);
         }
     }
     // wear is applied after the drops, which use the tool as it was
@@ -809,6 +816,10 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                         10,
                     );
                 }
+                let xp = crate::combat_data::mob_xp_drop(mty, rng_seed);
+                if xp > 0 {
+                    g.entities.spawn_xp_orbs(&mut g.next_eid, m_pos_exact, xp, rng_seed);
+                }
             }
         }
         if sweep {
@@ -933,6 +944,10 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                             st,
                             10,
                         );
+                    }
+                    let xp = crate::combat_data::mob_xp_drop(mty, rng_seed);
+                    if xp > 0 {
+                        g.entities.spawn_xp_orbs(&mut g.next_eid, m_pos_exact, xp, rng_seed);
                     }
                 }
             }
@@ -1244,7 +1259,9 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
         }
 
         if !g.rules.bool("keep_inventory") {
+            let (xp_pkt, drop_xp) = super::cmd::commands::experience::reset_on_death(eid);
             let items: Vec<Stack> = if let Some(p) = g.player(slot) {
+                p.send(xp_pkt);
                 let it: Vec<Stack> = p.inv.slots.iter().filter(|s| !s.is_empty()).copied().collect();
                 p.inv = Default::default();
                 let inv = p.inventory_packet();
@@ -1257,6 +1274,9 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
             for (i, s) in items.into_iter().enumerate() {
                 let a = i as f64 * 0.7;
                 entity::spawn_item(g, [pos[0], pos[1] + 1.0, pos[2]], [a.sin() * 0.2, 0.3, a.cos() * 0.2], s, 40);
+            }
+            if drop_xp > 0 {
+                g.entities.spawn_xp_orbs(&mut g.next_eid, pos, drop_xp, g.tick ^ (eid as u64));
             }
         }
 
@@ -1481,6 +1501,39 @@ mod combat_tests {
         super::super::cmd::commands::effect::tick(&mut g);
         assert!(!g.players[s0].as_ref().unwrap().dead);
         assert!((g.players[s0].as_ref().unwrap().health - 1.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xp_orbs_spawn_and_pickup_awards_levels() {
+        let (mut g, s0, _s1, _rxs, _txs, dir) = make_game("xp");
+        let (eid0, pos0) = {
+            let p = g.players[s0].as_ref().unwrap();
+            (p.eid, p.pos)
+        };
+        let sc = rine_world::ChunkPos::of_block(pos0[0] as i32, pos0[2] as i32);
+        g.world.request(sc);
+        while !g.world.chunks.contains_key(&sc) {
+            let t = g.tick;
+            g.world.collect_loaded(t);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Spawn 17 XP right on alice (exact tier: 1 orb of value 17 -> level 2 + 1 pt)
+        g.entities.spawn_xp_orbs(&mut g.next_eid, pos0, 17, 42);
+        assert!(g.entities.list.iter().any(|e| matches!(e.kind, entity::Kind::XpOrb { value: 17, .. })));
+        for e in &mut g.entities.list {
+            if matches!(e.kind, entity::Kind::XpOrb { .. }) {
+                e.pos = pos0;
+                e.vel = [0.0; 3];
+            }
+        }
+        g.do_tick();
+        let (lvl, _prog, total) = super::super::cmd::commands::experience::snapshot(eid0);
+        assert_eq!(total, 17, "expected 17 XP picked up, got {total}");
+        assert_eq!(lvl, 2, "17 XP should reach level 2 (7 + 9 = 16)");
+        assert_eq!(g.players[s0].as_ref().unwrap().xp_pickup_cooldown, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

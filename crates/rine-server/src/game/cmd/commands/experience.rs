@@ -43,6 +43,54 @@ pub fn forget(eid: i32) {
     XP.lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
 }
 
+/// Snapshot `(level, progress, total)` for playerdata persistence.
+pub fn snapshot(eid: i32) -> (i32, f32, i32) {
+    with(eid, |xp| (xp.level, xp.progress, xp.total))
+}
+
+/// Restore saved XP and return the `C_SET_EXPERIENCE` packet to send on join.
+pub fn restore(eid: i32, level: i32, progress: f32, total: i32) -> bytes::BytesMut {
+    let xp = with(eid, |xp| {
+        xp.level = level.max(0);
+        xp.progress = progress.clamp(0.0, 1.0);
+        xp.total = total.max(0);
+        *xp
+    });
+    xp_packet(xp)
+}
+
+/// Reset a player's XP to 0 on death and return the `C_SET_EXPERIENCE` packet
+/// plus the vanilla death XP orb reward (`min(level * 7, 100)`).
+pub fn reset_on_death(eid: i32) -> (bytes::BytesMut, i32) {
+    let (xp, drop_xp) = with(eid, |xp| {
+        let drop_xp = (xp.level.saturating_mul(7)).min(100).max(0);
+        xp.level = 0;
+        xp.progress = 0.0;
+        xp.total = 0;
+        (*xp, drop_xp)
+    });
+    (xp_packet(xp), drop_xp)
+}
+
+/// Award XP points (e.g. from picking up an `ExperienceOrb`) without requiring
+/// `&mut Game`. Returns `(C_SET_EXPERIENCE packet, levelup_sound_levels)`.
+pub fn award_points_pure(eid: i32, amount: i32, tick: i64) -> (bytes::BytesMut, Vec<i32>) {
+    let mut sounds = Vec::new();
+    let xp = with(eid, |xp| {
+        xp.give_points(amount, tick, &mut sounds);
+        *xp
+    });
+    (xp_packet(xp), sounds)
+}
+
+fn xp_packet(xp: Xp) -> bytes::BytesMut {
+    packet(C_SET_EXPERIENCE, |b| {
+        b.w_f32(xp.progress);
+        b.w_varint(xp.level);
+        b.w_varint(xp.total);
+    })
+}
+
 /// `Player.getXpNeededForNextLevel`.
 fn xp_needed(level: i32) -> i32 {
     if level >= 30 {

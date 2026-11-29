@@ -50,6 +50,29 @@ pub struct PlayerData {
     /// Respawn point, as the vanilla `respawn` compound (`RespawnConfig`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub respawn: Option<RespawnData>,
+    /// Vanilla `XpLevel`, `XpP`, `XpTotal`.
+    pub xp_level: i32,
+    pub xp_progress: f32,
+    pub xp_total: i32,
+    /// Vanilla `AbsorptionAmount`.
+    pub absorption: f32,
+    /// Vanilla `Fire` (`remainingFireTicks`; <= 0 when not burning).
+    pub fire_ticks: i16,
+    /// Vanilla `active_effects` (`MobEffectInstance`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<EffectData>,
+}
+
+/// Serializable `MobEffectInstance` (`active_effects` list entry).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectData {
+    pub id: String,
+    pub amplifier: i32,
+    pub duration: i32,
+    pub ambient: bool,
+    pub show_particles: bool,
+    pub show_icon: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -244,13 +267,17 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
         .with("Rotation", Tag::floats(&[d.yaw, d.pitch]))
         .with("fall_distance", Tag::Double(0.0))
         // remainingFireTicks starts at -getFireImmuneTicks() (20 for players)
-        .with("Fire", Tag::Short(-20))
+        .with("Fire", Tag::Short(if d.fire_ticks > 0 { d.fire_ticks } else { -20 }))
         .with("Air", Tag::Short(300))
         .with("OnGround", Tag::bool(false))
         .with("Invulnerable", Tag::bool(false))
         .with("PortalCooldown", Tag::Int(0))
         .with("UUID", rine_protocol::nbt::uuid_tag(uuid))
         .with("Health", Tag::Float(d.health))
+        .with("AbsorptionAmount", Tag::Float(d.absorption.max(0.0)))
+        .with("XpLevel", Tag::Int(d.xp_level))
+        .with("XpP", Tag::Float(d.xp_progress))
+        .with("XpTotal", Tag::Int(d.xp_total))
         .with("foodLevel", Tag::Int(d.food))
         .with("foodSaturationLevel", Tag::Float(d.saturation))
         .with("foodExhaustionLevel", Tag::Float(d.exhaustion))
@@ -273,6 +300,22 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
         .with("Dimension", Tag::String("minecraft:overworld".into()));
     if !equipment.entries().is_empty() {
         t.put("equipment", equipment);
+    }
+    if !d.effects.is_empty() {
+        let fx_list: Vec<Tag> = d
+            .effects
+            .iter()
+            .map(|e| {
+                Tag::compound()
+                    .with("id", Tag::String(e.id.clone()))
+                    .with("amplifier", Tag::Byte(e.amplifier.clamp(0, 255) as i8))
+                    .with("duration", Tag::Int(e.duration))
+                    .with("ambient", Tag::bool(e.ambient))
+                    .with("show_particles", Tag::bool(e.show_particles))
+                    .with("show_icon", Tag::bool(e.show_icon))
+            })
+            .collect();
+        t.put("active_effects", Tag::List(fx_list));
     }
     if let Some(r) = &d.respawn {
         let mut c = Tag::compound()
@@ -327,6 +370,27 @@ pub fn from_nbt(t: &Tag) -> PlayerData {
             forced: r.get_bool_or("forced", false),
         })
     });
+    let effects = t
+        .get_list("active_effects")
+        .iter()
+        .filter_map(|e| {
+            let id = e.get_str("id")?.to_string();
+            let duration = e.get_int_or("duration", 0);
+            if duration == 0 {
+                return None;
+            }
+            let show_particles = e.get_bool_or("show_particles", true);
+            Some(EffectData {
+                id,
+                amplifier: (e.get_byte_or("amplifier", 0) as u8) as i32,
+                duration,
+                ambient: e.get_bool_or("ambient", false),
+                show_particles,
+                show_icon: e.get_bool_or("show_icon", show_particles),
+            })
+        })
+        .collect();
+    let fire_raw = t.get_short_or("Fire", -20);
     PlayerData {
         version: VERSION,
         pos,
@@ -342,6 +406,12 @@ pub fn from_nbt(t: &Tag) -> PlayerData {
         cursor: None,
         ender,
         respawn,
+        xp_level: t.get_int_or("XpLevel", 0).max(0),
+        xp_progress: t.get_float_or("XpP", 0.0).clamp(0.0, 1.0),
+        xp_total: t.get_int_or("XpTotal", 0).max(0),
+        absorption: t.get_float_or("AbsorptionAmount", 0.0).max(0.0),
+        fire_ticks: fire_raw.max(0),
+        effects,
     }
 }
 
@@ -521,5 +591,38 @@ mod tests {
         assert_eq!(d.gamemode, 1);
         assert!(d.slots.is_empty());
         assert!(d.cursor.is_none());
+    }
+
+    #[test]
+    fn xp_absorption_fire_and_effects_round_trip_in_nbt() {
+        rine_data::init();
+        let d = PlayerData {
+            health: 18.0,
+            xp_level: 12,
+            xp_progress: 0.45,
+            xp_total: 230,
+            absorption: 8.0,
+            fire_ticks: 120,
+            effects: vec![EffectData {
+                id: "minecraft:speed".into(),
+                amplifier: 1,
+                duration: 600,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+            }],
+            ..Default::default()
+        };
+        let t = to_nbt(Uuid::new_v4(), &d);
+        assert_eq!(t.get_int_or("XpLevel", 0), 12);
+        assert_eq!(t.get_int_or("XpTotal", 0), 230);
+        assert!((t.get_float_or("AbsorptionAmount", 0.0) - 8.0).abs() < 1e-5);
+        assert_eq!(t.get_short_or("Fire", 0), 120);
+        assert_eq!(t.get_list("active_effects").len(), 1);
+        let back = from_nbt(&t);
+        assert_eq!((back.xp_level, back.xp_total, back.fire_ticks), (12, 230, 120));
+        assert!((back.xp_progress - 0.45).abs() < 1e-5);
+        assert!((back.absorption - 8.0).abs() < 1e-5);
+        assert_eq!(back.effects, d.effects);
     }
 }

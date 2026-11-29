@@ -119,8 +119,13 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
             }
         }
         Lay::Furnace(_) => {
+            let mut pop_xp = 0.0f32;
             if let Src::One(pos) = src {
                 if let Some(f) = st.furnaces.get_mut(&pos) {
+                    if after.len() >= 3 && container.len() >= 3 && after[2].count < container[2].count {
+                        pop_xp = f.stored_xp;
+                        f.stored_xp = 0.0;
+                    }
                     f.items.copy_from_slice(&after);
                     f.sent_items = f.items;
                 }
@@ -128,6 +133,15 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
                     st.dirty.insert(pos);
                     notify_viewers(g, &mut st, slot, src);
                     super::redstone::container_changed(&mut g.world, pos);
+                }
+            }
+            if pop_xp > 0.0 {
+                let ppos = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.pos);
+                if let Some(ppos) = ppos {
+                    let seed = g.tick ^ ((slot as u64) << 16);
+                    let whole = pop_xp.floor() as i32;
+                    let extra = if (entity::rand_f64(seed) as f32) < (pop_xp - whole as f32) { 1 } else { 0 };
+                    g.entities.spawn_xp_orbs(&mut g.next_eid, ppos, whole + extra, seed);
                 }
             }
         }
@@ -396,13 +410,21 @@ pub fn block_removed(g: &mut Game, pos: BlockPos, _old_state: u16) {
     if let Some(items) = st.chests.remove(&pos) {
         drops.extend(items);
     }
+    let mut furnace_xp = 0.0f32;
     if let Some(f) = st.furnaces.remove(&pos) {
         drops.extend(f.items);
+        furnace_xp = f.stored_xp;
     }
     st.hoppers.remove(&pos);
     st.dirty.remove(&pos);
     drop(st);
     drop_at(g, pos, &drops);
+    if furnace_xp > 0.0 {
+        let seed = g.tick ^ ((pos.x as u64) << 20) ^ (pos.z as u64);
+        let whole = furnace_xp.floor() as i32;
+        let extra = if (entity::rand_f64(seed) as f32) < (furnace_xp - whole as f32) { 1 } else { 0 };
+        g.entities.spawn_xp_orbs(&mut g.next_eid, [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5], whole + extra, seed);
+    }
 }
 
 // ------------------------------------------------------------------ state
@@ -613,6 +635,7 @@ pub(super) struct Furnace {
     pub(super) burn_total: i32,
     pub(super) cook: i32,
     pub(super) cook_total: i32,
+    pub(super) stored_xp: f32,
     sent_items: [Stack; 3],
     sent_data: [i32; 4],
 }
@@ -626,6 +649,7 @@ impl Furnace {
             burn_total: 0,
             cook: 0,
             cook_total: 0,
+            stored_xp: 0.0,
             sent_items: [Stack::EMPTY; 3],
             sent_data: [0; 4],
         }
@@ -672,6 +696,7 @@ impl Furnace {
                     } else {
                         out.count += s.result.count;
                     }
+                    self.stored_xp += s.xp;
                 }
             }
         } else if self.cook > 0 {
@@ -1352,6 +1377,7 @@ fn assign(ings: &[Vec<u32>], items: &[u32], used: &mut [bool], k: usize) -> bool
 struct Smelt {
     result: Stack,
     time: i32,
+    xp: f32,
 }
 
 #[derive(Default)]
@@ -1380,8 +1406,9 @@ fn smelting() -> &'static Smelting {
                 t = (t + 1) / 2;
             }
             let t = t.max(1);
+            let xp = r.get("experience").and_then(Value::as_f64).unwrap_or(0.0) as f32;
             for id in ing {
-                table.entry(id).or_insert(Smelt { result, time: t });
+                table.entry(id).or_insert(Smelt { result, time: t, xp });
             }
         }
         s

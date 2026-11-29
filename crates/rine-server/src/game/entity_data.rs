@@ -23,6 +23,7 @@ pub struct Ids {
     pub falling_block: u16,
     pub player: u16,
     pub arrow: u16,
+    pub experience_orb: u16,
 }
 
 pub fn ids() -> &'static Ids {
@@ -30,7 +31,14 @@ pub fn ids() -> &'static Ids {
     IDS.get_or_init(|| {
         let t = &rine_data::get().entities;
         let id = |n: &str| t.id(n).map_or(0, |v| v as u16);
-        Ids { item: id("item"), tnt: id("tnt"), falling_block: id("falling_block"), player: id("player"), arrow: id("arrow") }
+        Ids {
+            item: id("item"),
+            tnt: id("tnt"),
+            falling_block: id("falling_block"),
+            player: id("player"),
+            arrow: id("arrow"),
+            experience_orb: id("experience_orb"),
+        }
     })
 }
 
@@ -91,6 +99,9 @@ pub fn other_kind(ty: u16) -> Kind {
             pickup: 1,
             crit: false,
         };
+    }
+    if ty == ids().experience_orb {
+        return Kind::XpOrb { value: 1, count: 1 };
     }
     if super::entity::ai::mobs::profile(ty).is_mob {
         return Kind::Mob(Box::new(super::entity::ai::MobState::new(ty)));
@@ -309,6 +320,12 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "pickup", Tag::Byte(*pickup as i8));
             put(&mut c, "crit", Tag::bool(*crit));
         }
+        Kind::XpOrb { value, count } => {
+            put(&mut c, "Age", Tag::Short(e.age as i16));
+            put(&mut c, "Health", Tag::Short(5));
+            put(&mut c, "Value", Tag::Int(*value));
+            put(&mut c, "Count", Tag::Int(*count as i32));
+        }
         Kind::Other { .. } => {}
     }
     let mut out = Tag::Compound(c);
@@ -446,6 +463,12 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             *in_ground_time = t.get_short_or("life", 0).max(0) as u16;
             *pickup = t.get("pickup").and_then(Tag::as_byte).unwrap_or(0).clamp(0, 2) as u8;
             *crit = t.get_bool_or("crit", false);
+        }
+        Kind::XpOrb { value, count } => {
+            own = &["Age", "Health", "Value", "Count"];
+            e.age = t.get_short_or("Age", 0) as i32;
+            *value = t.get_int_or("Value", 1).max(0);
+            *count = t.get_int_or("Count", 1).clamp(1, u16::MAX as i32) as u16;
         }
         Kind::Other { .. } => {}
     }

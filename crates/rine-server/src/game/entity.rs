@@ -30,6 +30,8 @@ pub enum Kind {
     Falling { state: u16 },
     /// Simulated arrow projectile (`AbstractArrow`).
     Arrow { owner_eid: i32, damage: f32, in_ground: bool, in_ground_time: u16, pickup: u8, crit: bool },
+    /// Simulated experience orb (`ExperienceOrb`).
+    XpOrb { value: i32, count: u16 },
     /// Simulated living mob with vanilla AI, pathfinding, and combat state.
     Mob(Box<ai::MobState>),
     /// Non-mob types (or non-AI living entities such as armor stands / mannequins).
@@ -279,6 +281,29 @@ impl Entities {
             }
         }
     }
+
+    /// Vanilla `ExperienceOrb.award`: splits `amount` into orb tiers and spawns
+    /// each orb at `pos` with vanilla random outward velocity.
+    pub fn spawn_xp_orbs(&mut self, next_eid: &mut i32, pos: [f64; 3], mut amount: i32, mut seed: u64) {
+        if amount <= 0 {
+            return;
+        }
+        let ty = super::entity_data::ids().experience_orb;
+        while amount > 0 {
+            let val = crate::combat_data::xp_orb_split(amount);
+            amount -= val;
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let r1 = rand_f64(seed);
+            let r2 = rand_f64(seed ^ 0x5555_AAAA);
+            let r3 = rand_f64(seed ^ 0xAAAA_5555);
+            let vel = [(r1 * 0.2 - 0.1) * 2.0, r2 * 0.2 * 2.0, (r3 * 0.2 - 0.1) * 2.0];
+            let eid = *next_eid;
+            *next_eid += 1;
+            let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::XpOrb { value: val, count: 1 }, pos, vel);
+            e.rot[0] = (r1 * 360.0) as f32;
+            self.spawn(e);
+        }
+    }
 }
 
 /// Packs spawn + metadata frames for an entity into a single contiguous `Bytes` buffer.
@@ -307,6 +332,9 @@ pub fn spawn_frame_packed(e: &Ent) -> Bytes {
             if let Some(raw) = m.spawn_metadata_raw(e.eid) {
                 push_framed(&mut buf, &raw);
             }
+        }
+        Kind::XpOrb { value, .. } => {
+            push_framed(&mut buf, &out::Meta::new(e.eid).varint(8, *value).finish());
         }
         Kind::Falling { .. } | Kind::Arrow { .. } | Kind::Other { .. } => {}
     }
@@ -1065,6 +1093,48 @@ pub fn tick(g: &mut Game) {
                         *pickup_delay -= 1;
                     }
                 }
+                if let Kind::XpOrb { .. } = e.kind {
+                    use ai::path_type::BlockLookup as _;
+                    let bx = e.pos[0].floor() as i32;
+                    let by = (e.pos[1] + 0.25).floor() as i32;
+                    let bz = e.pos[2].floor() as i32;
+                    let in_water = rine_data::get().blocks.has(cache.get_block(bx, by, bz), rine_data::blocks::flag::WATER);
+                    if in_water {
+                        e.vel[0] *= 0.99;
+                        e.vel[1] = (e.vel[1] + 0.0005).min(0.06);
+                        e.vel[2] *= 0.99;
+                    } else if !e.no_gravity {
+                        e.vel[1] -= 0.03;
+                    }
+                    if let Some((ps, _d2)) = player_idx.nearest_player(e.pos, 8.0, false) {
+                        let ppos = ps.pos;
+                        let dx = ppos[0] - e.pos[0];
+                        let dy = ppos[1] + 0.81 - e.pos[1];
+                        let dz = ppos[2] - e.pos[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 > 1e-8 && d2 < 64.0 {
+                            let dist = d2.sqrt();
+                            let power = 1.0 - dist / 8.0;
+                            let scale = power * power * 0.1 / dist;
+                            e.vel[0] += dx * scale;
+                            e.vel[1] += dy * scale;
+                            e.vel[2] += dz * scale;
+                        }
+                    }
+                    let fall_speed = e.vel[1];
+                    let _ = move_box_cached(&mut cache, &mut e.pos, &mut e.vel, e.rot[0], 0.5, 0.5, &mut e.on_ground, 0.0);
+                    let fr = if e.on_ground { 0.6 * 0.98 } else { 0.98 };
+                    e.vel[0] *= fr;
+                    e.vel[1] *= 0.98;
+                    e.vel[2] *= fr;
+                    if e.on_ground && fall_speed < -0.03 {
+                        e.vel[1] = -fall_speed * 0.4;
+                    }
+                    if e.age >= 6000 {
+                        e.removed = true;
+                    }
+                    return (fx, cache);
+                }
                 if let Kind::Other { living } = e.kind {
                     if living {
                         super::entity_data::travel_no_ai(world, e);
@@ -1118,7 +1188,7 @@ pub fn tick(g: &mut Game) {
                             fx.land.push((BlockPos::new(cell.x, y, cell.z), *state, e.eid));
                         }
                     }
-                    Kind::Mob(_) | Kind::Arrow { .. } | Kind::Other { .. } => {}
+                    Kind::Mob(_) | Kind::Arrow { .. } | Kind::XpOrb { .. } | Kind::Other { .. } => {}
                 }
                 // TNT on the ground with no velocity is at rest: sleep it
                 if matches!(e.kind, Kind::Tnt { .. }) && !e.removed && e.on_ground && e.vel == [0.0; 3] {
@@ -1336,7 +1406,7 @@ fn item_cell(p: [f64; 3]) -> [i32; 3] {
 fn fill_item_cells(cells: &mut Vec<([i32; 3], usize)>, list: &[Ent]) {
     cells.clear();
     for (i, e) in list.iter().enumerate() {
-        if !e.removed && matches!(e.kind, Kind::Item { .. }) {
+        if !e.removed && matches!(e.kind, Kind::Item { .. } | Kind::XpOrb { .. }) {
             cells.push((item_cell(e.pos), i));
         }
     }
@@ -1380,6 +1450,35 @@ fn mergeable(e: &Ent) -> Option<(Stack, i32, [f64; 3])> {
 /// pickup delay and the younger age, and its count is sent as metadata.
 fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize>) {
     for i in 0..ents.list.len() {
+        if let Kind::XpOrb { value: vi, .. } = ents.list[i].kind {
+            if ents.list[i].removed {
+                continue;
+            }
+            let pos = ents.list[i].pos;
+            let eidi = ents.list[i].eid;
+            scratch.clear();
+            idx.range(item_cell([pos[0] - 0.5, pos[1] - 0.5, pos[2] - 0.5]), item_cell([pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5]), |j| scratch.push(j));
+            for &j in scratch.iter() {
+                if j <= i || ents.list[i].removed || ents.list[j].removed {
+                    continue;
+                }
+                let Kind::XpOrb { value: vj, count: cj } = ents.list[j].kind else { continue };
+                if vi != vj || (ents.list[j].eid - eidi).rem_euclid(40) != 0 {
+                    continue;
+                }
+                let pj = ents.list[j].pos;
+                if (pj[0] - pos[0]).abs() > 0.5 || (pj[1] - pos[1]).abs() > 0.5 || (pj[2] - pos[2]).abs() > 0.5 {
+                    continue;
+                }
+                let age_j = ents.list[j].age;
+                ents.list[j].removed = true;
+                if let Kind::XpOrb { count: ci, .. } = &mut ents.list[i].kind {
+                    *ci = ci.saturating_add(cj);
+                }
+                ents.list[i].age = ents.list[i].age.min(age_j);
+            }
+            continue;
+        }
         let Some((_, _, pos)) = mergeable(&ents.list[i]) else { continue };
         scratch.clear();
         idx.range(item_cell([pos[0] - 0.5, pos[1] - 0.25, pos[2] - 0.5]), item_cell([pos[0] + 0.5, pos[1] + 0.25, pos[2] + 0.5]), |j| scratch.push(j));
@@ -1422,13 +1521,18 @@ fn donor_delay(e: &Ent) -> i32 {
 }
 
 fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
+    for p in g.players.iter_mut().flatten() {
+        p.xp_pickup_cooldown = p.xp_pickup_cooldown.saturating_sub(1);
+    }
     let mut picks: Vec<(usize, i32, Stack)> = Vec::new();
+    let mut xp_picks: Vec<(usize, i32, i32)> = Vec::new();
     {
         let ents = &g.entities;
         for p in g.players.iter().flatten() {
             if p.dead || p.gamemode == 3 {
                 continue;
             }
+            let can_xp = p.xp_pickup_cooldown == 0;
             let lo = item_cell([p.pos[0] - 1.425, p.pos[1] - 0.6, p.pos[2] - 1.425]);
             let hi = item_cell([p.pos[0] + 1.425, p.pos[1] + 2.4, p.pos[2] + 1.425]);
             idx.range(lo, hi, |i| {
@@ -1436,16 +1540,27 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
                 if e.removed {
                     return;
                 }
-                if let Kind::Item { stack, pickup_delay } = &e.kind {
-                    if *pickup_delay > 0 {
-                        return;
+                match &e.kind {
+                    Kind::Item { stack, pickup_delay } => {
+                        if *pickup_delay > 0 {
+                            return;
+                        }
+                        let dx = e.pos[0] - p.pos[0];
+                        let dy = e.pos[1] - (p.pos[1] + 0.9);
+                        let dz = e.pos[2] - p.pos[2];
+                        if dx.abs() < 1.425 && dy.abs() < 1.5 && dz.abs() < 1.425 {
+                            picks.push((p.slot, e.eid, *stack));
+                        }
                     }
-                    let dx = e.pos[0] - p.pos[0];
-                    let dy = e.pos[1] - (p.pos[1] + 0.9);
-                    let dz = e.pos[2] - p.pos[2];
-                    if dx.abs() < 1.425 && dy.abs() < 1.5 && dz.abs() < 1.425 {
-                        picks.push((p.slot, e.eid, *stack));
+                    Kind::XpOrb { value, .. } if can_xp => {
+                        let dx = e.pos[0] - p.pos[0];
+                        let dy = e.pos[1] - p.pos[1];
+                        let dz = e.pos[2] - p.pos[2];
+                        if dx.abs() < 0.85 && dy >= -0.35 && dy <= 2.1 && dz.abs() < 0.85 {
+                            xp_picks.push((p.slot, e.eid, *value));
+                        }
                     }
+                    _ => {}
                 }
             });
         }
@@ -1477,7 +1592,6 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
                 if let Kind::Item { stack: s, .. } = &mut e.kind {
                     *s = rest;
                 }
-                // partial pickup: trackers see the smaller stack
                 g.entities.extra.push((eid, out::frame(out::Meta::new(eid).item(8, &rest).finish())));
                 taken.remove(&eid);
             } else {
@@ -1485,6 +1599,48 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
             }
         }
         super::track::equipment_changed(g, slot);
+    }
+
+    // `ExperienceOrb.playerTouch`: takeXpDelay = 2, take packet, award XP, pickup sound
+    for (slot, orb_eid, val) in xp_picks {
+        let Some((peid, ppos)) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| {
+            if !p.dead && p.gamemode != 3 && p.xp_pickup_cooldown == 0 {
+                Some((p.eid, p.pos))
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+        let Some(orb_idx) = g.entities.slot_of(orb_eid) else { continue };
+        {
+            let e = &mut g.entities.list[orb_idx];
+            if e.removed {
+                continue;
+            }
+            if let Kind::XpOrb { count, .. } = &mut e.kind {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    e.removed = true;
+                }
+            } else {
+                continue;
+            }
+        }
+        let (xp_pkt, level_sounds) = super::cmd::commands::experience::award_points_pure(peid, val, g.tick as i64);
+        let take_f = out::frame(out::take_item(orb_eid, peid, 1));
+        g.entities.extra.push((orb_eid, take_f.clone()));
+        if let Some(p) = g.player(slot) {
+            p.xp_pickup_cooldown = 2;
+            p.out.push(take_f);
+            p.send(xp_pkt);
+        }
+        let pitch = 0.55 + (rand_f64(g.tick ^ (orb_eid as u64)) as f32) * 0.7;
+        super::track::sound_near(g, "minecraft:entity.experience_orb.pickup", 7, ppos, 0.1, pitch, None);
+        for lvl in level_sounds {
+            let vol = if lvl > 30 { 1.0 } else { lvl as f32 / 30.0 };
+            super::track::sound_near(g, "minecraft:entity.player.levelup", 7, ppos, vol * 0.75, 1.0, None);
+        }
     }
 }
 

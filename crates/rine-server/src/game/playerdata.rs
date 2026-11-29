@@ -3,12 +3,14 @@
 
 use super::player::Player;
 use super::Game;
+use crate::game::cmd::commands::effect::Effect;
 use crate::game::cmd::commands::world::Respawn;
-use crate::playerdata::{ItemData, PlayerData, RespawnData, SlotData, SLOTS, VERSION};
+use crate::playerdata::{EffectData, ItemData, PlayerData, RespawnData, SlotData, SLOTS, VERSION};
 use crate::stack::Stack;
 
-/// Snapshot of `p` on the game thread. `exhaustion` comes from survival.
-pub fn capture(p: &Player, exhaustion: f32) -> PlayerData {
+/// Snapshot of `p` on the game thread. `exhaustion`, XP and active effects come
+/// from the survival/command subsystems.
+pub fn capture(p: &Player, exhaustion: f32, xp: (i32, f32, i32), active_effects: &[Effect]) -> PlayerData {
     let slots = p
         .inv
         .slots
@@ -16,6 +18,17 @@ pub fn capture(p: &Player, exhaustion: f32) -> PlayerData {
         .enumerate()
         .filter(|(_, s)| !s.is_empty())
         .map(|(i, s)| SlotData { slot: i as u8, item: ItemData::of(s) })
+        .collect();
+    let effects = active_effects
+        .iter()
+        .map(|e| EffectData {
+            id: e.id.clone(),
+            amplifier: e.amp,
+            duration: e.dur,
+            ambient: e.ambient,
+            show_particles: e.visible,
+            show_icon: e.show_icon,
+        })
         .collect();
     PlayerData {
         version: VERSION,
@@ -43,6 +56,12 @@ pub fn capture(p: &Player, exhaustion: f32) -> PlayerData {
             .filter(|(_, s)| !s.is_empty())
             .map(|(i, s)| SlotData { slot: i as u8, item: ItemData::of(s) })
             .collect(),
+        xp_level: xp.0,
+        xp_progress: xp.1,
+        xp_total: xp.2,
+        absorption: p.absorption,
+        fire_ticks: p.fire_ticks,
+        effects,
     }
 }
 
@@ -60,7 +79,9 @@ pub fn apply(p: &mut Player, d: &PlayerData) {
     }
     p.respawn = d.respawn.as_ref().map(|r| Respawn { pos: r.pos, yaw: r.yaw, pitch: r.pitch, forced: r.forced });
     p.gamemode = d.gamemode;
-    p.health = if d.health > 0.0 { d.health.min(20.0) } else { 20.0 };
+    p.health = if d.health > 0.0 { d.health.max(0.0) } else { 20.0 };
+    p.absorption = d.absorption.max(0.0);
+    p.fire_ticks = d.fire_ticks.max(0);
     p.food = d.food.clamp(0, 20);
     p.saturation = d.saturation.clamp(0.0, 20.0);
     p.held = d.held.min(8);
@@ -84,9 +105,9 @@ pub fn apply(p: &mut Player, d: &PlayerData) {
     super::containers::set_ender(p.uuid, ender);
 }
 
-/// Saves one player. `exhaustion` is the survival value for its slot.
-pub fn save_player(world_dir: &str, p: &Player, exhaustion: f32, sync: bool) {
-    let data = capture(p, exhaustion);
+/// Saves one player. `exhaustion`, XP and active effects are captured synchronously.
+pub fn save_player(world_dir: &str, p: &Player, exhaustion: f32, xp: (i32, f32, i32), active_effects: &[Effect], sync: bool) {
+    let data = capture(p, exhaustion, xp, active_effects);
     if sync {
         crate::playerdata::store_sync(world_dir, p.uuid, data);
     } else {
@@ -101,6 +122,8 @@ pub fn save_all(g: &Game, sync: bool) {
     let dir = &g.shared.config.world_dir;
     for p in g.players.iter().flatten() {
         let exh = super::survival::exhaustion_of(p.slot, p.eid);
-        save_player(dir, p, exh, sync);
+        let xp = super::cmd::commands::experience::snapshot(p.eid);
+        let fx = g.cs.effect.active_effects(p.eid);
+        save_player(dir, p, exh, xp, fx, sync);
     }
 }

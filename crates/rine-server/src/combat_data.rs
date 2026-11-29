@@ -108,6 +108,8 @@ pub struct ConsumeSpec {
 struct CombatLut {
     items: Vec<ItemCombat>,
     consume: Vec<Option<ConsumeSpec>>,
+    block_xp: Vec<(u8, u8)>,
+    mob_xp: Vec<(u8, u8)>,
 }
 
 static LUT: OnceLock<CombatLut> = OnceLock::new();
@@ -161,7 +163,50 @@ fn build_lut() -> CombatLut {
         consume.push(classify_consume(short, bowl_id, bucket_id, bottle_id));
     }
 
-    CombatLut { items, consume }
+    // Block XP ranges (`Blocks.java` `DropExperienceBlock`, `RedStoneOreBlock`, `SpawnerBlock`, `Sculk*`)
+    let mut block_xp = Vec::with_capacity(data.blocks.states.len());
+    for s in 0..data.blocks.states.len() {
+        let name = data.blocks.block_of(s as u16).name.as_str();
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        let range = match short {
+            "coal_ore" | "deepslate_coal_ore" => (0, 2),
+            "nether_gold_ore" => (0, 1),
+            "lapis_ore" | "deepslate_lapis_ore" | "nether_quartz_ore" => (2, 5),
+            "diamond_ore" | "deepslate_diamond_ore" | "emerald_ore" | "deepslate_emerald_ore" => (3, 7),
+            "redstone_ore" | "deepslate_redstone_ore" => (1, 5),
+            "spawner" => (15, 43),
+            "sculk" => (1, 1),
+            "sculk_catalyst" | "sculk_sensor" | "calibrated_sculk_sensor" | "sculk_shrieker" => (5, 5),
+            _ => (0, 0),
+        };
+        block_xp.push(range);
+    }
+
+    // Mob base XP reward ranges (`Mob.java`, `Monster.java`, `Animal.java`)
+    let mut mob_xp = Vec::with_capacity(data.entities.list.len());
+    for ent in &data.entities.list {
+        let short = ent.name.strip_prefix("minecraft:").unwrap_or(&ent.name);
+        let range = match short {
+            "blaze" | "guardian" | "elder_guardian" | "evoker" => (10, 10),
+            "ravager" | "piglin_brute" => (20, 20),
+            "wither" => (50, 50),
+            "ender_dragon" => (255, 255),
+            "zombie" | "skeleton" | "creeper" | "spider" | "cave_spider" | "enderman" | "witch"
+            | "drowned" | "husk" | "stray" | "bogged" | "parched" | "pillager" | "vindicator"
+            | "slime" | "magma_cube" | "phantom" | "silverfish" | "endermite" | "ghast" | "shulker"
+            | "breeze" | "warden" | "piglin" | "zombified_piglin" | "hoglin" | "zoglin"
+            | "wither_skeleton" | "vex" | "creaking" | "zombie_villager" => (5, 5),
+            "cow" | "pig" | "sheep" | "chicken" | "rabbit" | "horse" | "donkey" | "mule"
+            | "llama" | "trader_llama" | "fox" | "wolf" | "cat" | "ocelot" | "parrot"
+            | "polar_bear" | "panda" | "turtle" | "bee" | "goat" | "axolotl" | "frog"
+            | "camel" | "sniffer" | "armadillo" | "mooshroom" | "squid" | "glow_squid"
+            | "cod" | "salmon" | "pufferfish" | "tropical_fish" | "dolphin" | "strider" => (1, 3),
+            _ => (0, 0),
+        };
+        mob_xp.push(range);
+    }
+
+    CombatLut { items, consume, block_xp, mob_xp }
 }
 
 fn classify_item(n: &str) -> ItemCombat {
@@ -310,6 +355,73 @@ pub fn item(item_id: u32) -> ItemCombat {
 pub fn consume(item_id: u32) -> Option<ConsumeSpec> {
     let lut = LUT.get_or_init(build_lut);
     lut.consume.get(item_id as usize).copied().flatten()
+}
+
+/// Vanilla `ExperienceOrb.getExperienceValue(maxValue)` tier splitter.
+#[inline]
+pub fn xp_orb_split(max_value: i32) -> i32 {
+    if max_value >= 2477 {
+        2477
+    } else if max_value >= 1237 {
+        1237
+    } else if max_value >= 617 {
+        617
+    } else if max_value >= 307 {
+        307
+    } else if max_value >= 149 {
+        149
+    } else if max_value >= 73 {
+        73
+    } else if max_value >= 37 {
+        37
+    } else if max_value >= 17 {
+        17
+    } else if max_value >= 7 {
+        7
+    } else if max_value >= 3 {
+        3
+    } else {
+        1
+    }
+}
+
+/// O(1) rolled block-break XP reward (`DropExperienceBlock`, `RedStoneOreBlock`,
+/// `SpawnerBlock`, `Sculk*`). Returns 0 for blocks that drop no XP.
+#[inline]
+pub fn block_xp_drop(state_id: u16, seed: u64) -> i32 {
+    let lut = LUT.get_or_init(build_lut);
+    let (lo, hi) = lut.block_xp.get(state_id as usize).copied().unwrap_or((0, 0));
+    if hi == 0 {
+        return 0;
+    }
+    if lo == 15 && hi == 43 {
+        let a = (seed % 15) as i32;
+        let b = ((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % 15) as i32;
+        return 15 + a + b;
+    }
+    if lo == hi {
+        return lo as i32;
+    }
+    let span = (hi - lo) as u64 + 1;
+    lo as i32 + (seed % span) as i32
+}
+
+/// O(1) rolled mob XP reward (`Mob.getBaseExperienceReward`).
+#[inline]
+pub fn mob_xp_drop(entity_ty: u16, seed: u64) -> i32 {
+    let lut = LUT.get_or_init(build_lut);
+    let (lo, hi) = lut.mob_xp.get(entity_ty as usize).copied().unwrap_or((0, 0));
+    if hi == 0 {
+        return 0;
+    }
+    if lo == 255 {
+        return 500;
+    }
+    if lo == hi {
+        return lo as i32;
+    }
+    let span = (hi - lo) as u64 + 1;
+    lo as i32 + (seed % span) as i32
 }
 
 /// Vanilla `CombatRules.getDamageAfterAbsorb`.
@@ -500,5 +612,24 @@ mod tests {
 
         let gapple = consume(data.items.by_name("golden_apple").unwrap().id).unwrap();
         assert_eq!(gapple.effects.len(), 2);
+
+        // XP orb tiers & drops
+        assert_eq!(xp_orb_split(2500), 2477);
+        assert_eq!(xp_orb_split(10), 7);
+        assert_eq!(xp_orb_split(2), 1);
+        let dia_ore = data.blocks.default_state("diamond_ore");
+        let stone = data.blocks.default_state("stone");
+        let spawner = data.blocks.default_state("spawner");
+        for s in 0..20 {
+            assert!((3..=7).contains(&block_xp_drop(dia_ore, s)));
+            assert_eq!(block_xp_drop(stone, s), 0);
+            assert!((15..=43).contains(&block_xp_drop(spawner, s)));
+        }
+        let zombie_ty = data.entities.id("zombie").unwrap() as u16;
+        let cow_ty = data.entities.id("cow").unwrap() as u16;
+        let villager_ty = data.entities.id("villager").unwrap() as u16;
+        assert_eq!(mob_xp_drop(zombie_ty, 0), 5);
+        assert!((1..=3).contains(&mob_xp_drop(cow_ty, 1)));
+        assert_eq!(mob_xp_drop(villager_ty, 0), 0);
     }
 }
