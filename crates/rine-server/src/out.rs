@@ -414,6 +414,42 @@ pub fn action_bar(t: &Text) -> BytesMut {
     packet(C_SET_ACTION_BAR_TEXT, |b| write_text(b, t))
 }
 
+/// `ClientboundCooldownPacket` (26.3): cooldown group identifier + duration in ticks.
+pub fn cooldown(group: &str, ticks: i32) -> BytesMut {
+    packet(C_COOLDOWN, |b| {
+        b.w_str(group);
+        b.w_varint(ticks);
+    })
+}
+
+/// `ClientboundPlayerCombatKillPacket` (26.3): shows the death screen with message.
+pub fn combat_kill(player_eid: i32, msg: &Text) -> BytesMut {
+    packet(C_PLAYER_COMBAT_KILL, |b| {
+        b.w_varint(player_eid);
+        write_text(b, msg);
+    })
+}
+
+/// `ClientboundLevelParticlesPacket` (26.3) with `RandomizationType.DEFAULT`.
+pub fn level_particles(type_id: u32, force: bool, pos: [f64; 3], delta: [f32; 3], speed: f32, count: i32) -> BytesMut {
+    packet(C_LEVEL_PARTICLES, |b| {
+        b.w_varint(type_id as i32);
+        b.w_bool(force);
+        b.w_bool(false);
+        b.w_f64(pos[0]);
+        b.w_f64(pos[1]);
+        b.w_f64(pos[2]);
+        b.w_f32(delta[0]);
+        b.w_f32(delta[1]);
+        b.w_f32(delta[2]);
+        b.w_f32(speed);
+        b.w_f32(speed);
+        b.w_f32(speed);
+        b.w_varint(count);
+        b.w_varint(0);
+    })
+}
+
 pub fn info_remove(uuids: &[Uuid]) -> BytesMut {
     packet(C_PLAYER_INFO_REMOVE, |b| {
         b.w_varint(uuids.len() as i32);

@@ -92,6 +92,12 @@ pub fn add_exhaustion(s: &mut Stats, amount: f32) {
 
 /// One tick of vanilla `FoodData.tick` for NORMAL difficulty.
 pub fn food_tick(s: &mut Stats) -> HungerOut {
+    food_tick_with(s, MAX_HEALTH, true)
+}
+
+/// Vanilla `FoodData.tick` parameterized by player `max_health` and the
+/// `natural_health_regeneration` gamerule.
+pub fn food_tick_with(s: &mut Stats, max_health: f32, natural_regen: bool) -> HungerOut {
     let mut out = HungerOut::default();
     if s.exhaustion > EXHAUSTION_DROP {
         s.exhaustion -= EXHAUSTION_DROP;
@@ -101,19 +107,19 @@ pub fn food_tick(s: &mut Stats) -> HungerOut {
             s.food = (s.food - 1).max(0);
         }
     }
-    let hurt = s.health < MAX_HEALTH;
+    let hurt = natural_regen && s.health < max_health;
     if hurt && s.food >= MAX_FOOD && s.saturation > 0.0 {
         s.timer += 1;
         if s.timer >= HEAL_TICKS_SATURATED {
             let spent = s.saturation.min(6.0);
-            s.health = (s.health + spent / 6.0).min(MAX_HEALTH);
+            s.health = (s.health + spent / 6.0).min(max_health);
             add_exhaustion(s, spent);
             s.timer = 0;
         }
     } else if hurt && s.food >= HEAL_LEVEL {
         s.timer += 1;
         if s.timer >= HEAL_TICKS {
-            s.health = (s.health + 1.0).min(MAX_HEALTH);
+            s.health = (s.health + 1.0).min(max_health);
             add_exhaustion(s, EXHAUSTION_HEAL);
             s.timer = 0;
         }
@@ -193,10 +199,21 @@ struct FoodProps {
     always: bool,
 }
 
-const F_WATER: u8 = 1;
-const F_LAVA: u8 = 2;
-const F_CLIMBABLE: u8 = 4;
-const F_HONEY: u8 = 8;
+const F_WATER: u16 = 1 << 0;
+const F_LAVA: u16 = 1 << 1;
+const F_CLIMBABLE: u16 = 1 << 2;
+const F_HONEY: u16 = 1 << 3;
+const F_FIRE: u16 = 1 << 4;
+const F_SOUL_FIRE: u16 = 1 << 5;
+const F_CAMPFIRE_LIT: u16 = 1 << 6;
+const F_SOUL_CAMPFIRE_LIT: u16 = 1 << 7;
+const F_MAGMA: u16 = 1 << 8;
+const F_CACTUS: u16 = 1 << 9;
+const F_BERRY_BUSH: u16 = 1 << 10;
+const F_POWDER_SNOW: u16 = 1 << 11;
+
+const SHIELD_BLOCK_DELAY_TICKS: u64 = 5;
+pub const SHIELD_DISABLE_SOUND: &str = "minecraft:item.shield.break";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -210,7 +227,7 @@ enum LandKind {
 }
 
 struct SurvivalLut {
-    flags: Vec<u8>,
+    flags: Vec<u16>,
     land: Vec<LandKind>,
     food: Vec<Option<FoodProps>>,
     eat_ticks: Vec<u32>,
@@ -222,11 +239,11 @@ fn survival_lut() -> &'static SurvivalLut {
     SURVIVAL_LUT.get_or_init(|| {
         let d = rine_data::get();
         let n_blocks = d.blocks.states.len();
-        let mut flags = vec![0u8; n_blocks];
+        let mut flags = vec![0u16; n_blocks];
         let mut land = vec![LandKind::Normal; n_blocks];
         for s in 0..n_blocks {
             let st = s as u16;
-            let mut fl = 0u8;
+            let mut fl = 0u16;
             if d.blocks.has(st, rine_data::blocks::flag::WATER) {
                 fl |= F_WATER;
             }
@@ -237,8 +254,17 @@ fn survival_lut() -> &'static SurvivalLut {
             if climbable(name) {
                 fl |= F_CLIMBABLE;
             }
-            if name == "minecraft:honey_block" {
-                fl |= F_HONEY;
+            match name {
+                "minecraft:honey_block" => fl |= F_HONEY,
+                "minecraft:fire" => fl |= F_FIRE,
+                "minecraft:soul_fire" => fl |= F_SOUL_FIRE,
+                "minecraft:campfire" if d.blocks.get_prop(st, "lit") == Some("true") => fl |= F_CAMPFIRE_LIT,
+                "minecraft:soul_campfire" if d.blocks.get_prop(st, "lit") == Some("true") => fl |= F_SOUL_CAMPFIRE_LIT,
+                "minecraft:magma_block" => fl |= F_MAGMA,
+                "minecraft:cactus" => fl |= F_CACTUS,
+                "minecraft:sweet_berry_bush" if d.blocks.get_prop(st, "age") != Some("0") => fl |= F_BERRY_BUSH,
+                "minecraft:powder_snow" => fl |= F_POWDER_SNOW,
+                _ => {}
             }
             flags[s] = fl;
             land[s] = match name {
@@ -261,7 +287,14 @@ fn survival_lut() -> &'static SurvivalLut {
                 Some(FoodProps { nutrition, saturation, always })
             });
             food.push(fp);
-            eat_ticks.push(if it.name == "minecraft:dried_kelp" { 16 } else { 32 });
+            let ticks = if it.name == "minecraft:dried_kelp" {
+                16
+            } else if it.name == "minecraft:honey_bottle" {
+                40
+            } else {
+                32
+            };
+            eat_ticks.push(ticks);
         }
         SurvivalLut { flags, land, food, eat_ticks }
     })
@@ -276,8 +309,15 @@ fn eat_ticks(item: u32) -> u32 {
     survival_lut().eat_ticks.get(item as usize).copied().unwrap_or(32)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UseKind {
+    Consume,
+    Shield,
+}
+
 #[derive(Clone, Copy, Debug)]
-struct Eating {
+struct ActiveUse {
+    kind: UseKind,
     inv_slot: usize,
     item: u32,
     off_hand: bool,
@@ -288,7 +328,8 @@ struct Eating {
 #[derive(Debug)]
 struct PlayerSurvival {
     eid: i32,
-    eating: Option<Eating>,
+    using: Option<ActiveUse>,
+    shield_cooldown_until: u64,
     exhaustion: f32,
     timer: u32,
     last_pos: Option<[f64; 3]>,
@@ -296,13 +337,15 @@ struct PlayerSurvival {
     air: i32,
     air_sent: i32,
     env_cooldown: u32,
+    hazard_cooldown: u32,
 }
 
 impl PlayerSurvival {
     fn new(eid: i32) -> Self {
         Self {
             eid,
-            eating: None,
+            using: None,
+            shield_cooldown_until: 0,
             exhaustion: 0.0,
             timer: 0,
             last_pos: None,
@@ -310,19 +353,22 @@ impl PlayerSurvival {
             air: MAX_AIR,
             air_sent: MAX_AIR,
             env_cooldown: 0,
+            hazard_cooldown: 0,
         }
     }
 
     /// Called while dead. `air_sent` is kept so the client gets the new air
     /// value after respawn.
     fn reset(&mut self) {
-        self.eating = None;
+        self.using = None;
+        self.shield_cooldown_until = 0;
         self.exhaustion = 0.0;
         self.timer = 0;
         self.last_pos = None;
         self.prev_on_ground = false;
         self.air = MAX_AIR;
         self.env_cooldown = 0;
+        self.hazard_cooldown = 0;
     }
 }
 
@@ -372,6 +418,14 @@ struct Probe {
     feet_in_lava: bool,
     feet_climbable: bool,
     feet_honey: bool,
+    feet_fire: bool,
+    feet_soul_fire: bool,
+    feet_campfire: bool,
+    feet_soul_campfire: bool,
+    feet_cactus: bool,
+    feet_berry_bush: bool,
+    feet_powder_snow: bool,
+    below_magma: bool,
 }
 
 impl Probe {
@@ -379,23 +433,30 @@ impl Probe {
         let lut = survival_lut();
         let (fx, fy, fz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
         let (ex, ey, ez) = (eye[0].floor() as i32, eye[1].floor() as i32, eye[2].floor() as i32);
+        let by = (pos[1] - 0.2).floor() as i32;
         let f_valid = (rine_world::MIN_Y..=rine_world::MAX_Y).contains(&fy);
         let e_valid = (rine_world::MIN_Y..=rine_world::MAX_Y).contains(&ey);
+        let b_valid = (rine_world::MIN_Y..=rine_world::MAX_Y).contains(&by);
         let fcp = rine_world::ChunkPos::new(fx >> 4, fz >> 4);
         let ecp = rine_world::ChunkPos::new(ex >> 4, ez >> 4);
-        let mut feet_fl = 0u8;
-        let mut eye_fl = 0u8;
-        if f_valid {
-            if let Some(fslot) = g.world.chunks.get(&fcp) {
+        let mut feet_fl = 0u16;
+        let mut eye_fl = 0u16;
+        let mut below_fl = 0u16;
+        if let Some(fslot) = g.world.chunks.get(&fcp) {
+            if f_valid {
                 let fst = fslot.chunk.get(fx & 15, fy, fz & 15);
                 feet_fl = lut.flags.get(fst as usize).copied().unwrap_or(0);
-                if e_valid && ecp == fcp {
-                    let est = fslot.chunk.get(ex & 15, ey, ez & 15);
-                    eye_fl = lut.flags.get(est as usize).copied().unwrap_or(0);
-                }
+            }
+            if b_valid {
+                let bst = fslot.chunk.get(fx & 15, by, fz & 15);
+                below_fl = lut.flags.get(bst as usize).copied().unwrap_or(0);
+            }
+            if e_valid && ecp == fcp {
+                let est = fslot.chunk.get(ex & 15, ey, ez & 15);
+                eye_fl = lut.flags.get(est as usize).copied().unwrap_or(0);
             }
         }
-        if e_valid && (!f_valid || ecp != fcp) {
+        if e_valid && ecp != fcp {
             if let Some(eslot) = g.world.chunks.get(&ecp) {
                 let est = eslot.chunk.get(ex & 15, ey, ez & 15);
                 eye_fl = lut.flags.get(est as usize).copied().unwrap_or(0);
@@ -407,6 +468,14 @@ impl Probe {
             feet_in_lava: feet_fl & F_LAVA != 0,
             feet_climbable: feet_fl & F_CLIMBABLE != 0,
             feet_honey: feet_fl & F_HONEY != 0,
+            feet_fire: feet_fl & F_FIRE != 0,
+            feet_soul_fire: feet_fl & F_SOUL_FIRE != 0,
+            feet_campfire: feet_fl & F_CAMPFIRE_LIT != 0,
+            feet_soul_campfire: feet_fl & F_SOUL_CAMPFIRE_LIT != 0,
+            feet_cactus: feet_fl & F_CACTUS != 0,
+            feet_berry_bush: feet_fl & F_BERRY_BUSH != 0,
+            feet_powder_snow: feet_fl & F_POWDER_SNOW != 0,
+            below_magma: below_fl & F_MAGMA != 0,
         }
     }
 }
@@ -447,29 +516,77 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
     if stack.is_empty() {
         return;
     }
-    let Some(food) = food_of(stack.item) else { return };
-    // vanilla canEat: hungry, or the item can always be eaten
-    if p.food >= MAX_FOOD && !food.always {
+    let eid = p.eid;
+    let ic = crate::combat_data::item(stack.item);
+
+    // Shield raise (`ShieldItem.use` + `BlocksAttacks`, 5-tick block delay)
+    if ic.is_shield() {
+        let mut st = take_state(slot, eid);
+        if now < st.shield_cooldown_until {
+            put_state(slot, st);
+            return;
+        }
+        st.using = Some(ActiveUse { kind: UseKind::Shield, inv_slot, item: stack.item, off_hand, start: now, ticks: u32::MAX });
+        put_state(slot, st);
+        let flags = LIVING_FLAG_HAND_ACTIVE | if off_hand { LIVING_FLAG_OFF_HAND } else { 0 };
+        set_living_flags(g, slot, flags);
         return;
     }
-    let eid = p.eid;
-    let eating = Eating { inv_slot, item: stack.item, off_hand, start: now, ticks: eat_ticks(stack.item) };
+
+    // Milk bucket & honey bottle are always drinkable even at full hunger
+    let consume_spec = crate::combat_data::consume(stack.item);
+    let can_drink = consume_spec.is_some_and(|c| c.is_drink);
+    if !can_drink {
+        let Some(food) = food_of(stack.item) else { return };
+        // vanilla canEat: hungry, creative, or the item can always be eaten
+        if p.gamemode != 1 && p.food >= MAX_FOOD && !food.always {
+            return;
+        }
+    }
+    let ticks = consume_spec.map_or_else(|| eat_ticks(stack.item), |c| c.drink_ticks);
     let mut st = take_state(slot, eid);
-    st.eating = Some(eating);
+    st.using = Some(ActiveUse { kind: UseKind::Consume, inv_slot, item: stack.item, off_hand, start: now, ticks });
     put_state(slot, st);
     let flags = LIVING_FLAG_HAND_ACTIVE | if off_hand { LIVING_FLAG_OFF_HAND } else { 0 };
     set_living_flags(g, slot, flags);
 }
 
-/// player_action RELEASE_USE_ITEM (6): cancels the current meal.
+/// player_action RELEASE_USE_ITEM (6): cancels eating/drinking or lowers shield.
 pub fn release_use_item(g: &mut Game, slot: usize) {
     let Some(eid) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.eid) else { return };
     let mut st = take_state(slot, eid);
-    let was_eating = st.eating.take().is_some();
+    let was_using = st.using.take().is_some();
     put_state(slot, st);
-    if was_eating {
+    if was_using {
         set_living_flags(g, slot, 0);
     }
+}
+
+/// True when `slot` has held a shield up for at least `SHIELD_BLOCK_DELAY_TICKS` (5 ticks).
+pub fn is_blocking(slot: usize, eid: i32, now: u64) -> Option<usize> {
+    STATE.with(|m| {
+        let v = m.borrow();
+        let st = v.get(slot)?.as_ref()?;
+        if st.eid != eid {
+            return None;
+        }
+        let u = st.using?;
+        if u.kind == UseKind::Shield && now >= u.start + SHIELD_BLOCK_DELAY_TICKS {
+            Some(u.inv_slot)
+        } else {
+            None
+        }
+    })
+}
+
+/// Sets shield cooldown and stops active shield use (pure state update, no `Game`).
+/// Returns `true` if the player was actively holding the shield.
+pub fn disable_shield_state(slot: usize, eid: i32, now: u64, ticks: u32) -> bool {
+    let mut st = take_state(slot, eid);
+    st.shield_cooldown_until = now.saturating_add(ticks as u64);
+    let was_using = st.using.take().is_some();
+    put_state(slot, st);
+    was_using
 }
 
 /// Exhaustion of the player in `slot` (0 when no state exists for `eid`).
@@ -527,15 +644,16 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
     let on_ground = p.on_ground;
     let sprinting = p.sprinting;
     let held_slot = 36 + p.held as usize;
-    let mut cancel_eat = false;
-    let mut finish_eat = false;
-    if let Some(e) = st.eating {
-        let stack = p.inv.slots[e.inv_slot];
-        let slot_ok = e.off_hand || e.inv_slot == held_slot;
-        if gm == 3 || !slot_ok || stack.is_empty() || stack.item != e.item {
-            cancel_eat = true;
-        } else if now >= e.start + e.ticks as u64 {
-            finish_eat = true;
+    let sneaking = p.sneaking;
+    let mut cancel_use = false;
+    let mut finish_consume = false;
+    if let Some(u) = st.using {
+        let stack = p.inv.slots[u.inv_slot];
+        let slot_ok = u.off_hand || u.inv_slot == held_slot;
+        if gm == 3 || !slot_ok || stack.is_empty() || stack.item != u.item {
+            cancel_use = true;
+        } else if u.kind == UseKind::Consume && now >= u.start + u.ticks as u64 {
+            finish_consume = true;
         }
     }
     let probe = Probe::at(g, pos, eye);
@@ -550,31 +668,34 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
         }
     }
 
-    if cancel_eat {
-        st.eating = None;
+    if cancel_use {
+        st.using = None;
         set_living_flags(g, slot, 0);
     }
-    if finish_eat {
+    if finish_consume {
         complete_meal(g, slot, st);
     }
 
     // survival and adventure have hunger, drowning and exposure damage
     let mortal = gm == 0 || gm == 2;
+    let max_hp = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_MAX_HEALTH) as f32;
+    let natural_regen = g.rules.bool("natural_health_regeneration");
+    let fx_sum = g.cs.effect.summary(eid);
 
+    let mut moved_dist = 0.0f64;
     let Some(p) = g.player(slot) else { return };
     let before = (p.health, p.food, p.saturation);
     let mut s = Stats { health: p.health, food: p.food, saturation: p.saturation, exhaustion: st.exhaustion, timer: st.timer };
 
-    if mortal {
-        if let Some(prev) = st.last_pos {
-            let (dx, dy, dz) = (pos[0] - prev[0], pos[1] - prev[1], pos[2] - prev[2]);
-            let horiz = (dx * dx + dz * dz).sqrt();
-            let dist = (horiz * horiz + dy * dy).sqrt();
-            if dist <= TELEPORT_DIST {
-                add_exhaustion(&mut s, move_exhaustion(sprinting, probe.eye_in_water, probe.feet_in_water, horiz, dist));
-                if st.prev_on_ground && !on_ground && dy > 0.0 {
-                    add_exhaustion(&mut s, jump_exhaustion(sprinting));
-                }
+    if let Some(prev) = st.last_pos {
+        let (dx, dy, dz) = (pos[0] - prev[0], pos[1] - prev[1], pos[2] - prev[2]);
+        let horiz = (dx * dx + dz * dz).sqrt();
+        let dist = (horiz * horiz + dy * dy).sqrt();
+        moved_dist = dist;
+        if mortal && dist <= TELEPORT_DIST {
+            add_exhaustion(&mut s, move_exhaustion(sprinting, probe.eye_in_water, probe.feet_in_water, horiz, dist));
+            if st.prev_on_ground && !on_ground && dy > 0.0 {
+                add_exhaustion(&mut s, jump_exhaustion(sprinting));
             }
         }
     }
@@ -583,7 +704,7 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
 
     let mut starve = false;
     if mortal {
-        starve = food_tick(&mut s).starve;
+        starve = food_tick_with(&mut s, max_hp, natural_regen).starve;
     }
     st.exhaustion = s.exhaustion;
     st.timer = s.timer;
@@ -600,13 +721,73 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
         interact::damage(g, slot, 1.0, "starve");
     }
 
+    // Fire ticks & extinguishment (`Entity.baseTick` + `BaseFireBlock` + `LavaFluid`)
     if mortal {
+        let in_water_or_snow = probe.feet_in_water || probe.eye_in_water || probe.feet_powder_snow;
+        let mut fire_burn_hit = false;
+        let mut fire_flag_changed = false;
+        if let Some(p) = g.player(slot) {
+            let was_on_fire = p.fire_ticks > 0;
+            if in_water_or_snow {
+                p.fire_ticks = 0;
+            } else {
+                if probe.feet_in_lava {
+                    p.fire_ticks = p.fire_ticks.max(300);
+                } else if probe.feet_fire || probe.feet_soul_fire {
+                    p.fire_ticks = p.fire_ticks.max(160);
+                }
+                if p.fire_ticks > 0 {
+                    if p.fire_ticks % 20 == 0 && !probe.feet_in_lava {
+                        fire_burn_hit = true;
+                    }
+                    p.fire_ticks -= 1;
+                }
+            }
+            let now_on_fire = p.fire_ticks > 0;
+            fire_flag_changed = was_on_fire != now_on_fire;
+        }
+        if fire_flag_changed {
+            super::track::flags_changed(g, slot);
+        }
+        if fire_burn_hit {
+            interact::damage(g, slot, 1.0, "on_fire");
+        }
+
         let void = pos[1] < VOID_Y;
         if env_tick(&mut st.env_cooldown, void || probe.feet_in_lava) {
             let cause = if void { "void" } else { "lava" };
             interact::damage(g, slot, ENV_DAMAGE, cause);
         }
-        if air_tick(&mut st.air, probe.eye_in_water) {
+
+        // Contact block hazards: fire, campfire, magma, cactus, mature sweet berry bush
+        let hazard: Option<(&'static str, f32)> = if probe.feet_soul_fire {
+            Some(("in_fire", 2.0))
+        } else if probe.feet_fire {
+            Some(("in_fire", 1.0))
+        } else if probe.feet_soul_campfire {
+            Some(("campfire", 2.0))
+        } else if probe.feet_campfire {
+            Some(("campfire", 1.0))
+        } else if on_ground && !sneaking && probe.below_magma {
+            Some(("hot_floor", 1.0))
+        } else if probe.feet_cactus {
+            Some(("cactus", 1.0))
+        } else if probe.feet_berry_bush && moved_dist > 0.003 && moved_dist <= TELEPORT_DIST {
+            Some(("sweet_berry_bush", 1.0))
+        } else {
+            None
+        };
+        if let Some((cause, dmg)) = hazard {
+            if env_tick(&mut st.hazard_cooldown, true) {
+                interact::damage(g, slot, dmg, cause);
+            }
+        } else {
+            st.hazard_cooldown = 0;
+        }
+
+        // Drowning (skipped under Water Breathing / Conduit Power / Breath of the Nautilus)
+        let underwater_lose_air = probe.eye_in_water && !fx_sum.water_breathing();
+        if air_tick(&mut st.air, underwater_lose_air) {
             interact::damage(g, slot, DROWN_DAMAGE, "drown");
         }
     }
@@ -644,28 +825,48 @@ pub fn can_eat(p: &super::player::Player) -> bool {
     p.gamemode == 1 || p.food < MAX_FOOD
 }
 
-/// Finishes the eaten item: applies nutrition, consumes one item (not in
-/// creative), and sends the use-complete event.
+/// Finishes the eaten or drunk item: applies nutrition, status effects,
+/// remainder container (`bowl`/`bucket`/`glass_bottle`), consumes one item
+/// (not in creative), and plays vanilla sounds.
 fn complete_meal(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
-    let Some(e) = st.eating.take() else { return };
+    let Some(e) = st.using.take() else { return };
     set_living_flags(g, slot, 0);
-    let Some(food) = food_of(e.item) else { return };
+    let consume_spec = crate::combat_data::consume(e.item);
+    let food = food_of(e.item);
+    if food.is_none() && consume_spec.is_none() {
+        return;
+    }
     let Some(p) = g.player(slot) else { return };
     let eid = p.eid;
     let mut s = Stats { health: p.health, food: p.food, saturation: p.saturation, exhaustion: st.exhaustion, timer: st.timer };
-    apply_food(&mut s, food.nutrition, food.saturation);
-    p.health = s.health;
-    p.food = s.food;
-    p.saturation = s.saturation;
-    st.exhaustion = s.exhaustion;
-    st.timer = s.timer;
+    if let Some(food) = food {
+        apply_food(&mut s, food.nutrition, food.saturation);
+        p.health = s.health;
+        p.food = s.food;
+        p.saturation = s.saturation;
+        st.exhaustion = s.exhaustion;
+        st.timer = s.timer;
+    }
 
     let consumed = p.gamemode != 1;
+    let mut drop_remainder = Stack::EMPTY;
     if consumed {
         let sl = &mut p.inv.slots[e.inv_slot];
         sl.count -= 1;
         if sl.count <= 0 {
-            *sl = Stack::EMPTY;
+            if let Some(rem) = consume_spec.map(|c| c.remainder_item).filter(|&r| r != 0) {
+                *sl = Stack::new(rem, 1);
+            } else {
+                *sl = Stack::EMPTY;
+            }
+        } else if let Some(rem) = consume_spec.map(|c| c.remainder_item).filter(|&r| r != 0) {
+            let rem_st = Stack::new(rem, 1);
+            if p.inv.add(rem_st) == 0 {
+                let inv_pkt = p.inventory_packet();
+                p.send(inv_pkt);
+            } else {
+                drop_remainder = rem_st;
+            }
         }
         let sid = p.inv.state_id;
         let it = p.inv.slots[e.inv_slot];
@@ -674,18 +875,42 @@ fn complete_meal(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
     p.send(out::set_health(s.health, s.food, s.saturation));
     // ServerPlayer.completeUsingItem: the use-complete event goes to the eater only
     p.out.push(out::frame(out::entity_event(eid, ENTITY_EVENT_USE_COMPLETE)));
+    if !drop_remainder.is_empty() {
+        super::entity::drop_from_player(g, slot, drop_remainder, false);
+    }
     if consumed {
         super::track::equipment_changed(g, slot);
     }
-    let Some(at) = g.player(slot).map(|p| p.pos) else { return };
+
+    // Apply consumable status effects (`Consumables.java`)
     let seed = g.tick ^ ((eid as u64) << 20);
     let rnd = |k: u64| super::entity::rand_f64(seed.wrapping_add(k));
-    // Consumable.emitParticlesAndSounds: eat sound, volume 0.5 or 1.0, pitch 1 +- 0.2
-    let vol = if rnd(1) < 0.5 { 0.5 } else { 1.0 };
-    super::track::sound_near(g, EAT_SOUND, SOUND_NEUTRAL, at, vol, (1.0 + 0.2 * (rnd(2) - rnd(3))) as f32, None);
-    // FoodProperties.onConsume: the consumable sound again (pitch 1 +- 0.4), then the burp
-    super::track::sound_near(g, EAT_SOUND, SOUND_NEUTRAL, at, 1.0, (1.0 + 0.4 * (rnd(4) - rnd(5))) as f32, None);
-    super::track::sound_near(g, BURP_SOUND, SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
+    if let Some(spec) = consume_spec {
+        if spec.clear_all {
+            super::cmd::commands::effect::remove_all(g, eid);
+        }
+        if let Some(rem_eff) = spec.remove_effect {
+            super::cmd::commands::effect::remove_one(g, eid, rem_eff);
+        }
+        for (i, fx) in spec.effects.iter().enumerate() {
+            if fx.probability >= 1.0 || (rnd(10 + i as u64) as f32) < fx.probability {
+                let eff = super::cmd::commands::effect::Effect::new(fx.effect_id, fx.duration, fx.amplifier, false, true, true);
+                super::cmd::commands::effect::add_effect(g, eid, eff);
+            }
+        }
+    }
+
+    let Some(at) = g.player(slot).map(|p| p.pos) else { return };
+    if let Some(spec) = consume_spec.filter(|c| c.is_drink) {
+        super::track::sound_near(g, spec.drink_sound, SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
+    } else {
+        // Consumable.emitParticlesAndSounds: eat sound, volume 0.5 or 1.0, pitch 1 +- 0.2
+        let vol = if rnd(1) < 0.5 { 0.5 } else { 1.0 };
+        super::track::sound_near(g, EAT_SOUND, SOUND_NEUTRAL, at, vol, (1.0 + 0.2 * (rnd(2) - rnd(3))) as f32, None);
+        // FoodProperties.onConsume: the consumable sound again (pitch 1 +- 0.4), then the burp
+        super::track::sound_near(g, EAT_SOUND, SOUND_NEUTRAL, at, 1.0, (1.0 + 0.4 * (rnd(4) - rnd(5))) as f32, None);
+        super::track::sound_near(g, BURP_SOUND, SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
+    }
 }
 
 /// `LivingEntity.calculateFallDamage` (26.3): the fall beyond the safe distance,
@@ -768,10 +993,16 @@ fn land(g: &mut Game, slot: usize, fall: f64, pos: [f64; 3], sneaking: bool) {
     }
 }
 
-/// `LivingEntity.causeFallDamage`: the hit, then the fall sound once it landed.
-/// `playBlockFallSound` is not played: rine-data has no block sound types.
+/// `LivingEntity.causeFallDamage`: respects `slow_falling`, `safe_fall_distance`,
+/// and `fall_damage_multiplier` attributes, then plays the fall sound.
 fn cause_fall(g: &mut Game, slot: usize, distance: f64, modifier: f32) -> bool {
-    let dmg = fall_damage(distance, modifier);
+    let Some(eid) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.eid) else { return false };
+    if g.cs.effect.summary(eid).slow_falling() {
+        return false;
+    }
+    let safe_dist = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_SAFE_FALL_DISTANCE);
+    let attr_mult = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_FALL_DAMAGE_MULT) as f32;
+    let dmg = ((distance + 1e-6 - safe_dist) * (modifier * attr_mult) as f64).floor() as i32;
     if dmg <= 0 || !interact::damage(g, slot, dmg as f32, "fall") {
         return false;
     }

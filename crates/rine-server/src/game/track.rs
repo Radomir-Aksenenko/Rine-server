@@ -552,11 +552,20 @@ pub fn tick(g: &mut Game) {
 
 fn shared_flags(p: &super::player::Player) -> u8 {
     let mut f = 0u8;
+    if p.fire_ticks > 0 {
+        f |= 0x01;
+    }
     if p.sneaking {
         f |= 0x02;
     }
     if p.sprinting {
         f |= 0x08;
+    }
+    if p.invisible {
+        f |= 0x20;
+    }
+    if p.glowing {
+        f |= 0x40;
     }
     f
 }
@@ -577,6 +586,7 @@ fn meta_for(p: &super::player::Player) -> bytes::BytesMut {
         .optional_block_pos(14, p.sleep)
         .humanoid_arm(15, p.info.main_hand.clamp(0, 1))
         .byte(16, p.info.skin_parts)
+        .float(17, p.absorption.max(0.0))
         .finish()
 }
 
@@ -632,15 +642,34 @@ pub fn sound_near(g: &mut Game, name: &str, category: i32, at: [f64; 3], volume:
 }
 
 pub fn equipment_changed(g: &mut Game, slot: usize) {
-    let Some(p) = g.player(slot) else { return };
-    let eid = p.eid;
-    let f = out::frame(equipment_packet(p));
+    let Some((eid, armor_items, held_item, f)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+        (
+            p.eid,
+            [p.inv.slots[5].item, p.inv.slots[6].item, p.inv.slots[7].item, p.inv.slots[8].item],
+            p.inv.hotbar(p.held).item,
+            out::frame(equipment_packet(p)),
+        )
+    }) else {
+        return;
+    };
     send_to_trackers(g, eid, &f);
+    let dirty = g.cs.effect.update_equipment_mods(eid, armor_items, held_item);
+    for (changed, idx) in dirty {
+        if changed {
+            if let Some(af) = g.cs.effect.attr_frame(eid, idx) {
+                if let Some(p) = g.player(slot) {
+                    p.out.push(af.clone());
+                }
+                send_to_trackers(g, eid, &af);
+            }
+        }
+    }
 }
 
 pub fn flags_changed(g: &mut Game, slot: usize) {
     let Some(p) = g.player(slot) else { return };
     let eid = p.eid;
     let f = out::frame(meta_for(p));
+    p.out.push(f.clone());
     send_to_trackers(g, eid, &f);
 }

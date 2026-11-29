@@ -639,6 +639,7 @@ impl Game {
         self.players[slot] = Some(p);
         sleep::update_status(self);
         cmd::commands::world::on_join(self, slot);
+        track::equipment_changed(self, slot);
         cmd::commands::scoreboard::on_join(self, slot);
         cmd::commands::bossbar::on_join(self, slot);
         self.stream(slot);
@@ -893,6 +894,7 @@ impl Game {
                 survival::set_exhaustion(slot, eid, ex);
             }
             cmd::commands::world::on_join(self, slot);
+            track::equipment_changed(self, slot);
             cmd::commands::scoreboard::on_join(self, slot);
             cmd::commands::bossbar::on_join(self, slot);
             self.stream(slot);

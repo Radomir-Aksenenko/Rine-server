@@ -5,7 +5,6 @@ use super::player::{Dig, Player};
 use crate::stack::Stack;
 use super::Game;
 use crate::out;
-use rine_protocol::text::Text;
 use rine_protocol::{BlockPos, ProtoError, Reader};
 
 pub fn player_action(g: &mut Game, slot: usize, action: i32, pos: BlockPos, dir: u8, seq: i32) {
@@ -569,12 +568,6 @@ pub fn container_close(g: &mut Game, slot: usize) {
     }
 }
 
-/// Attack speed 4 gives the 5-tick strength cycle; weapon attribute modifiers
-/// (damage, speed) are not in rine-data, so every item uses bare-hand values.
-const ATTACK_DAMAGE: f32 = 1.0;
-const ATTACK_DELAY_TICKS: f32 = 5.0;
-/// `Player.isSweepAttack`: horizontal speed below 0.1 * 2.5, squared.
-const SWEEP_SPEED_SQ: f64 = 0.0625;
 /// `LivingEntity.DAMAGE_COOLDOWN_DURATION`.
 const INVULN_TICKS: i32 = 20;
 const KNOCKBACK_SOUND: &str = "minecraft:entity.player.attack.knockback";
@@ -583,42 +576,17 @@ const STRONG_SOUND: &str = "minecraft:entity.player.attack.strong";
 const WEAK_SOUND: &str = "minecraft:entity.player.attack.weak";
 const NODAMAGE_SOUND: &str = "minecraft:entity.player.attack.nodamage";
 const SWEEP_SOUND: &str = "minecraft:entity.player.attack.sweep";
+const SHIELD_BLOCK_SOUND: &str = "minecraft:item.shield.block";
 
-fn weapon_damage(item_id: u32) -> f32 {
-    static LUT: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    let tbl = LUT.get_or_init(|| {
-        let items = &rine_data::get().items;
-        items
-            .items
-            .iter()
-            .map(|info| {
-                let n = info.name.strip_prefix("minecraft:").unwrap_or(&info.name);
-                match n {
-                    "wooden_sword" | "golden_sword" => 4.0,
-                    "stone_sword" | "copper_sword" => 5.0,
-                    "iron_sword" => 6.0,
-                    "diamond_sword" => 7.0,
-                    "netherite_sword" => 8.0,
-                    "wooden_axe" | "golden_axe" => 7.0,
-                    "stone_axe" | "copper_axe" | "diamond_axe" | "trident" => 9.0,
-                    "iron_axe" => 9.0,
-                    "netherite_axe" => 10.0,
-                    "wooden_pickaxe" | "golden_pickaxe" => 2.0,
-                    "stone_pickaxe" | "copper_pickaxe" => 3.0,
-                    "iron_pickaxe" => 4.0,
-                    "diamond_pickaxe" => 5.0,
-                    "netherite_pickaxe" | "mace" => 6.0,
-                    "wooden_shovel" | "golden_shovel" => 2.5,
-                    "stone_shovel" | "copper_shovel" => 3.5,
-                    "iron_shovel" => 4.5,
-                    "diamond_shovel" => 5.5,
-                    "netherite_shovel" => 6.5,
-                    _ => ATTACK_DAMAGE,
-                }
-            })
-            .collect()
-    });
-    tbl.get(item_id as usize).copied().unwrap_or(ATTACK_DAMAGE)
+/// `Player.getCurrentItemAttackStrengthDelay`: `20.0 / attack_speed`.
+#[inline]
+fn attack_delay_ticks(fx: &super::cmd::commands::effect::State, eid: i32) -> f32 {
+    let spd = fx.attr_value(eid, super::cmd::commands::effect::ATTR_ATTACK_SPEED) as f32;
+    if spd <= 0.001 {
+        20.0
+    } else {
+        20.0 / spd
+    }
 }
 
 /// Broadcasts `C_DAMAGE_EVENT` for any entity to its trackers (and attacker if out of tracker range).
@@ -691,29 +659,37 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
     let (sprinting, on_ground, fall, ticks) = (a.sprinting, a.on_ground, a.fall_distance, a.attack_ticks);
     let vel_sq = a.vel[0] * a.vel[0] + a.vel[2] * a.vel[2];
     let held = a.inv.hotbar(a.held).item;
-    let sword = rine_data::get().items.get(held).is_some_and(|i| i.name.ends_with("_sword"));
-    let base_dmg = weapon_damage(held);
+    let held_info = crate::combat_data::item(held);
+    let sword = held_info.is_sword();
+    let base_dmg = g.cs.effect.attr_value(aeid, super::cmd::commands::effect::ATTR_ATTACK_DAMAGE) as f32;
+    let delay = attack_delay_ticks(&g.cs.effect, aeid);
+    let move_spd = g.cs.effect.attr_value(aeid, super::cmd::commands::effect::ATTR_MOVEMENT_SPEED);
+    let sweep_speed_sq = (move_spd * 2.5) * (move_spd * 2.5);
+
+    let mut sweep_target: Option<(i32, ([f64; 3], [f64; 3]), f32, f32)> = None;
 
     // 1. Player target branch
     if let Some(&ts) = g.by_eid.get(&target) {
-        if ts == slot {
+        if ts == slot || !g.rules.bool("pvp") {
             return;
         }
         let Some(t) = g.players[ts].as_ref() else { return };
-        let d2: f64 = (0..3).map(|i| (t.pos[i] - apos[i]).powi(2)).sum();
+        let tpos = t.pos;
+        let d2: f64 = (0..3).map(|i| (tpos[i] - apos[i]).powi(2)).sum();
         if d2 > 36.0 || t.gamemode == 3 {
             return;
         }
         let teid = t.eid;
-        let scale = ((ticks as f32 + 0.5) / ATTACK_DELAY_TICKS).clamp(0.0, 1.0);
+        let scale = ((ticks as f32 + 0.5) / delay).clamp(0.0, 1.0);
         let full = scale > 0.9;
         let sprint_hit = sprinting && full;
         let crit = full && !sprinting && fall > 0.0 && !on_ground && super::survival::crit_terrain_ok(g, apos, eye);
-        let mut dmg = base_dmg * (0.2 + scale * scale * 0.8);
+        let scaled_base = base_dmg * (0.2 + scale * scale * 0.8);
+        let mut dmg = scaled_base;
         if crit {
             dmg *= 1.5;
         }
-        let sweep = full && !crit && !sprint_hit && on_ground && sword && vel_sq < SWEEP_SPEED_SQ;
+        let sweep = full && !crit && !sprint_hit && on_ground && sword && vel_sq < sweep_speed_sq;
 
         if let Some(a) = g.player(slot) {
             a.attack_ticks = 0;
@@ -727,8 +703,12 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
         }
         if sprint_hit {
             let yaw = ayaw.to_radians() as f64;
-            if let Some(v) = g.players[ts].as_mut() {
-                knock(v, 0.5, yaw.sin(), -yaw.cos());
+            let kb_res = g.cs.effect.attr_value(teid, super::cmd::commands::effect::ATTR_KNOCKBACK_RES);
+            let power = 0.5 * (1.0 - kb_res).max(0.0);
+            if power > 0.0 {
+                if let Some(v) = g.players[ts].as_mut() {
+                    knock(v, power, yaw.sin(), -yaw.cos());
+                }
             }
             if let Some(a) = g.player(slot) {
                 a.sprinting = false;
@@ -740,7 +720,8 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             v.send(out::entity_motion(teid, m[0], m[1], m[2]));
         }
         if sweep {
-            attack_sound(g, SWEEP_SOUND, apos);
+            let tbox = ([tpos[0] - 0.3, tpos[1], tpos[2] - 0.3], [tpos[0] + 0.3, tpos[1] + 1.8, tpos[2] + 0.3]);
+            sweep_target = Some((teid, tbox, scaled_base, scale));
         }
         if crit {
             attack_sound(g, CRIT_SOUND, apos);
@@ -754,98 +735,224 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
         }
         super::durability::on_attack(g, slot);
         super::survival::exhaust(g, slot, super::survival::EXHAUSTION_ATTACK);
-        return;
-    }
-
-    // 2. Non-player mob target branch
-    let Some(idx) = g.entities.slot_of(target) else { return };
-    let (mid, mpos, mty, on_g) = {
-        let e = &g.entities.list[idx];
-        if e.removed || !matches!(e.kind, entity::Kind::Mob(_)) {
+    } else {
+        // 2. Non-player mob target branch
+        let Some(idx) = g.entities.slot_of(target) else { return };
+        let (mid, mpos, m_exact, m_size, mty, on_g) = {
+            let e = &g.entities.list[idx];
+            if e.removed || !matches!(e.kind, entity::Kind::Mob(_)) {
+                return;
+            }
+            (e.eid, e.mid(), e.pos, e.size(), e.ty, e.on_ground)
+        };
+        let d2: f64 = (0..3).map(|i| (mpos[i] - apos[i]).powi(2)).sum();
+        if d2 > 36.0 {
             return;
         }
-        (e.eid, e.mid(), e.ty, e.on_ground)
-    };
-    let d2: f64 = (0..3).map(|i| (mpos[i] - apos[i]).powi(2)).sum();
-    if d2 > 36.0 {
-        return;
-    }
-    let scale = ((ticks as f32 + 0.5) / ATTACK_DELAY_TICKS).clamp(0.0, 1.0);
-    let full = scale > 0.9;
-    let sprint_hit = sprinting && full;
-    let crit = full && !sprinting && fall > 0.0 && !on_ground && super::survival::crit_terrain_ok(g, apos, eye);
-    let mut dmg = base_dmg * (0.2 + scale * scale * 0.8);
-    if crit {
-        dmg *= 1.5;
-    }
-    let sweep = full && !crit && !sprint_hit && on_ground && sword && vel_sq < SWEEP_SPEED_SQ;
-
-    if let Some(a) = g.player(slot) {
-        a.attack_ticks = 0;
-    }
-    if sprint_hit {
-        attack_sound(g, KNOCKBACK_SOUND, apos);
-    }
-
-    let tick_now = g.tick;
-    let invuln = g.ent_meta.get(&mid).is_some_and(|m| m.invulnerable);
-    let (res, m_pos_exact, mut rng_seed) = {
-        let e = &mut g.entities.list[idx];
-        let p = e.pos;
-        let mut v = e.vel;
-        let entity::Kind::Mob(mob) = &mut e.kind else { return };
-        let res = entity::ai::hurt_mob(mob, p, &mut v, on_g, invuln, dmg, "player_attack", Some(slot), Some(apos), tick_now);
-        if res.applied && sprint_hit {
-            let yaw = ayaw.to_radians() as f64;
-            entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.5, yaw.sin(), -yaw.cos());
+        let scale = ((ticks as f32 + 0.5) / delay).clamp(0.0, 1.0);
+        let full = scale > 0.9;
+        let sprint_hit = sprinting && full;
+        let crit = full && !sprinting && fall > 0.0 && !on_ground && super::survival::crit_terrain_ok(g, apos, eye);
+        let scaled_base = base_dmg * (0.2 + scale * scale * 0.8);
+        let mut dmg = scaled_base;
+        if crit {
+            dmg *= 1.5;
         }
-        e.vel = v;
-        (res, p, mob.rng)
-    };
+        let sweep = full && !crit && !sprint_hit && on_ground && sword && vel_sq < sweep_speed_sq;
 
-    if !res.applied {
-        attack_sound(g, NODAMAGE_SOUND, apos);
-        return;
-    }
-    if sprint_hit {
         if let Some(a) = g.player(slot) {
-            a.sprinting = false;
+            a.attack_ticks = 0;
         }
-        super::track::flags_changed(g, slot);
-    }
-    if res.took_full {
-        broadcast_entity_damage(g, mid, "player", Some(aeid));
-        g.entities.extra.push((mid, out::frame(out::entity_motion(mid, res.knock_vel[0], res.knock_vel[1], res.knock_vel[2]))));
-    }
-    if res.died {
-        g.entities.extra.push((mid, out::frame(out::entity_event(mid, 3))));
-        if g.rules.bool("mob_drops") {
-            for st in entity::ai::mob_drops(mty, &mut rng_seed) {
-                entity::spawn_item(
-                    g,
-                    [m_pos_exact[0], m_pos_exact[1] + 0.5, m_pos_exact[2]],
-                    [(entity::rand_f64(rng_seed) - 0.5) * 0.2, 0.2, (entity::rand_f64(rng_seed ^ 1) - 0.5) * 0.2],
-                    st,
-                    10,
-                );
+        if sprint_hit {
+            attack_sound(g, KNOCKBACK_SOUND, apos);
+        }
+
+        let tick_now = g.tick;
+        let invuln = g.ent_meta.get(&mid).is_some_and(|m| m.invulnerable);
+        let (res, m_pos_exact, mut rng_seed) = {
+            let e = &mut g.entities.list[idx];
+            let p = e.pos;
+            let mut v = e.vel;
+            let entity::Kind::Mob(mob) = &mut e.kind else { return };
+            let res = entity::ai::hurt_mob(mob, p, &mut v, on_g, invuln, dmg, "player_attack", Some(slot), Some(apos), tick_now);
+            if res.applied && sprint_hit {
+                let yaw = ayaw.to_radians() as f64;
+                entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.5, yaw.sin(), -yaw.cos());
+            }
+            e.vel = v;
+            (res, p, mob.rng)
+        };
+
+        if !res.applied {
+            attack_sound(g, NODAMAGE_SOUND, apos);
+            return;
+        }
+        if sprint_hit {
+            if let Some(a) = g.player(slot) {
+                a.sprinting = false;
+            }
+            super::track::flags_changed(g, slot);
+        }
+        if res.took_full {
+            broadcast_entity_damage(g, mid, "player", Some(aeid));
+            g.entities.extra.push((mid, out::frame(out::entity_motion(mid, res.knock_vel[0], res.knock_vel[1], res.knock_vel[2]))));
+        }
+        if res.died {
+            g.entities.extra.push((mid, out::frame(out::entity_event(mid, 3))));
+            if g.rules.bool("mob_drops") {
+                for st in entity::ai::mob_drops(mty, &mut rng_seed) {
+                    entity::spawn_item(
+                        g,
+                        [m_pos_exact[0], m_pos_exact[1] + 0.5, m_pos_exact[2]],
+                        [(entity::rand_f64(rng_seed) - 0.5) * 0.2, 0.2, (entity::rand_f64(rng_seed ^ 1) - 0.5) * 0.2],
+                        st,
+                        10,
+                    );
+                }
             }
         }
-    }
-    if sweep {
-        attack_sound(g, SWEEP_SOUND, apos);
-    }
-    if crit {
-        attack_sound(g, CRIT_SOUND, apos);
-        let f = out::frame(out::animate(mid, 1));
-        super::track::send_to_trackers(g, aeid, &f);
-        if let Some(a) = g.player(slot) {
-            a.out.push(f);
+        if sweep {
+            let hw = m_size.0 * 0.5;
+            let tbox = ([m_exact[0] - hw, m_exact[1], m_exact[2] - hw], [m_exact[0] + hw, m_exact[1] + m_size.1, m_exact[2] + hw]);
+            sweep_target = Some((mid, tbox, scaled_base, scale));
         }
-    } else if !sweep {
-        attack_sound(g, if full { STRONG_SOUND } else { WEAK_SOUND }, apos);
+        if crit {
+            attack_sound(g, CRIT_SOUND, apos);
+            let f = out::frame(out::animate(mid, 1));
+            super::track::send_to_trackers(g, aeid, &f);
+            if let Some(a) = g.player(slot) {
+                a.out.push(f);
+            }
+        } else if !sweep {
+            attack_sound(g, if full { STRONG_SOUND } else { WEAK_SOUND }, apos);
+        }
+        super::durability::on_attack(g, slot);
+        super::survival::exhaust(g, slot, super::survival::EXHAUSTION_ATTACK);
     }
-    super::durability::on_attack(g, slot);
-    super::survival::exhaust(g, slot, super::survival::EXHAUSTION_ATTACK);
+
+    // `Player.doSweepAttack`: AoE damage + SWEEP_ATTACK particle
+    if let Some((target_eid, target_box, scaled_base, scale)) = sweep_target {
+        attack_sound(g, SWEEP_SOUND, apos);
+        let sweep_ratio = g.cs.effect.attr_value(aeid, super::cmd::commands::effect::ATTR_SWEEPING_DAMAGE_RATIO) as f32;
+        let sweep_dmg = (1.0 + sweep_ratio * scaled_base) * scale;
+        let bmin = [target_box.0[0] - 1.0, target_box.0[1] - 0.25, target_box.0[2] - 1.0];
+        let bmax = [target_box.1[0] + 1.0, target_box.1[1] + 0.25, target_box.1[2] + 1.0];
+        let yaw_rad = ayaw.to_radians() as f64;
+        let (kx, kz) = (yaw_rad.sin(), -yaw_rad.cos());
+
+        if g.rules.bool("pvp") {
+            let mut hit_players: Vec<usize> = Vec::new();
+            for (ps, op) in g.players.iter().enumerate() {
+                let Some(p) = op.as_ref() else { continue };
+                if ps == slot || p.eid == target_eid || p.dead || p.gamemode == 1 || p.gamemode == 3 {
+                    continue;
+                }
+                let d2 = (p.pos[0] - apos[0]).powi(2) + (p.pos[1] - apos[1]).powi(2) + (p.pos[2] - apos[2]).powi(2);
+                if d2 < 9.0
+                    && p.pos[0] + 0.3 >= bmin[0]
+                    && p.pos[0] - 0.3 <= bmax[0]
+                    && p.pos[1] + 1.8 >= bmin[1]
+                    && p.pos[1] <= bmax[1]
+                    && p.pos[2] + 0.3 >= bmin[2]
+                    && p.pos[2] - 0.3 <= bmax[2]
+                {
+                    hit_players.push(ps);
+                }
+            }
+            for ps in hit_players {
+                if hurt(g, ps, sweep_dmg, "player", Some((aeid, apos))) {
+                    if let Some(v) = g.players[ps].as_mut() {
+                        knock(v, 0.4, kx, kz);
+                        let (veid, m) = (v.eid, v.vel);
+                        v.send(out::entity_motion(veid, m[0], m[1], m[2]));
+                    }
+                }
+            }
+        }
+
+        let tick_now = g.tick;
+        let mob_drops_on = g.rules.bool("mob_drops");
+        let mut hit_mobs: Vec<usize> = Vec::new();
+        for (idx, e) in g.entities.list.iter().enumerate() {
+            if e.removed || e.eid == target_eid || !matches!(e.kind, entity::Kind::Mob(_)) {
+                continue;
+            }
+            let d2 = (e.pos[0] - apos[0]).powi(2) + (e.pos[1] - apos[1]).powi(2) + (e.pos[2] - apos[2]).powi(2);
+            if d2 >= 9.0 {
+                continue;
+            }
+            let (w, h) = e.size();
+            let hw = w * 0.5;
+            if e.pos[0] + hw >= bmin[0]
+                && e.pos[0] - hw <= bmax[0]
+                && e.pos[1] + h >= bmin[1]
+                && e.pos[1] <= bmax[1]
+                && e.pos[2] + hw >= bmin[2]
+                && e.pos[2] - hw <= bmax[2]
+            {
+                hit_mobs.push(idx);
+            }
+        }
+        for idx in hit_mobs {
+            let (mid, mty, on_g) = {
+                let e = &g.entities.list[idx];
+                if e.removed {
+                    continue;
+                }
+                (e.eid, e.ty, e.on_ground)
+            };
+            let invuln = g.ent_meta.get(&mid).is_some_and(|m| m.invulnerable);
+            let (res, m_pos_exact, mut rng_seed) = {
+                let e = &mut g.entities.list[idx];
+                let p = e.pos;
+                let mut v = e.vel;
+                let entity::Kind::Mob(mob) = &mut e.kind else { continue };
+                let res = entity::ai::hurt_mob(mob, p, &mut v, on_g, invuln, sweep_dmg, "player_attack", Some(slot), Some(apos), tick_now);
+                if res.applied {
+                    entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.4, kx, kz);
+                }
+                e.vel = v;
+                (res, p, mob.rng)
+            };
+            if !res.applied {
+                continue;
+            }
+            if res.took_full {
+                broadcast_entity_damage(g, mid, "player", Some(aeid));
+                let v = g.entities.list[idx].vel;
+                g.entities.extra.push((mid, out::frame(out::entity_motion(mid, v[0], v[1], v[2]))));
+            }
+            if res.died {
+                g.entities.extra.push((mid, out::frame(out::entity_event(mid, 3))));
+                if mob_drops_on {
+                    for st in entity::ai::mob_drops(mty, &mut rng_seed) {
+                        entity::spawn_item(
+                            g,
+                            [m_pos_exact[0], m_pos_exact[1] + 0.5, m_pos_exact[2]],
+                            [(entity::rand_f64(rng_seed) - 0.5) * 0.2, 0.2, (entity::rand_f64(rng_seed ^ 1) - 0.5) * 0.2],
+                            st,
+                            10,
+                        );
+                    }
+                }
+            }
+        }
+
+        static SWEEP_PARTICLE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(pid) = *SWEEP_PARTICLE.get_or_init(|| rine_data::get().registries.id("minecraft:particle_type", "minecraft:sweep_attack")) {
+            let dx = -yaw_rad.sin();
+            let dz = yaw_rad.cos();
+            let f = out::frame(out::level_particles(
+                pid,
+                false,
+                [apos[0] + dx, apos[1] + 0.9, apos[2] + dz],
+                [dx as f32, 0.0, dz as f32],
+                0.0,
+                0,
+            ));
+            super::track::send_near(g, apos, 32.0, None, &f);
+        }
+    }
 }
 
 /// `Level.playSound(null, ...)` at the attacker: heard by the attacker too (distance 0).
@@ -879,23 +986,107 @@ fn damage_type_id(cause: &str) -> i32 {
     reg.id(&format!("minecraft:{name}")).or_else(|| reg.id("minecraft:generic")).unwrap_or(0) as i32
 }
 
-/// `LivingEntity.hurtServer` for a player: invulnerability window, the
-/// attacker's 0.4 knockback, health, the damage event and death. Returns
-/// whether damage was applied: a hit inside the window, a zero hit, and a hit on
-/// a creative or spectator player do not count.
+fn attacker_display_name(
+    players: &[Option<Player>],
+    by_eid: &ahash::AHashMap<i32, usize>,
+    entities: &entity::Entities,
+    att_eid: i32,
+) -> Option<String> {
+    if let Some(&si) = by_eid.get(&att_eid) {
+        return players.get(si).and_then(|o| o.as_ref()).map(|p| p.name.clone());
+    }
+    entities.slot_of(att_eid).and_then(|idx| {
+        let e = entities.list.get(idx)?;
+        let n = e.info().name.strip_prefix("minecraft:").unwrap_or(&e.info().name);
+        Some(n.replace('_', " "))
+    })
+}
+
+/// `LivingEntity.hurtServer` for a player: gamerule gates, fire immunity,
+/// shield blocking, invulnerability window, armor & resistance reduction,
+/// absorption hearts, knockback resistance, totem protection, and death.
 pub fn damage(g: &mut Game, slot: usize, amount: f32, cause: &str) -> bool {
     hurt(g, slot, amount, cause, None)
 }
 
 fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i32, [f64; 3])>) -> bool {
-    let Some(p) = g.player(slot) else { return false };
+    let Some(p) = g.players.get(slot).and_then(|o| o.as_ref()) else { return false };
     if p.dead || p.health <= 0.0 || p.gamemode == 1 || p.gamemode == 3 {
         return false;
     }
+    let (eid, ppos, pyaw) = (p.eid, p.pos, p.yaw);
+
+    // Gamerule damage gates (`ServerPlayer.hurtServer` / `LivingEntity.isInvulnerableTo`)
+    if crate::combat_data::is_fire(cause) {
+        if !g.rules.bool("fire_damage") || g.cs.effect.summary(eid).fire_resistance() {
+            return false;
+        }
+    } else if crate::combat_data::is_fall(cause) && !g.rules.bool("fall_damage") {
+        return false;
+    } else if cause == "drown" && !g.rules.bool("drowning_damage") {
+        return false;
+    }
+
     let amount = amount.max(0.0);
+    if amount <= 0.0 {
+        return false;
+    }
+
+    // Shield blocking before invulnerability/armor (`LivingEntity.applyItemBlocking`)
+    if !crate::combat_data::bypasses_shield(cause) {
+        if let (Some(shield_slot), Some((att_eid, from))) = (super::survival::is_blocking(slot, eid, g.tick), attacker) {
+            let yaw_rad = pyaw.to_radians() as f64;
+            let (vx, vz) = (-yaw_rad.sin(), yaw_rad.cos());
+            let (dx, dz) = (from[0] - ppos[0], from[2] - ppos[2]);
+            let len = (dx * dx + dz * dz).sqrt();
+            if len <= 1e-6 || (vx * dx + vz * dz) / len >= 0.0 {
+                super::track::sound_near(g, SHIELD_BLOCK_SOUND, super::survival::SOUND_NEUTRAL, ppos, 1.0, 0.9, None);
+                if amount >= 3.0 {
+                    let wear = (1.0 + amount).floor() as i32;
+                    super::durability::wear(g, slot, shield_slot, wear);
+                }
+                if !crate::combat_data::is_projectile(cause) {
+                    if let Some(&att_slot) = g.by_eid.get(&att_eid) {
+                        let disables = g.players[att_slot]
+                            .as_ref()
+                            .is_some_and(|ap| crate::combat_data::item(ap.inv.hotbar(ap.held).item).disables_shield());
+                        if disables {
+                            if super::survival::disable_shield_state(slot, eid, g.tick, 100) {
+                                super::survival::release_use_item(g, slot);
+                            }
+                            if let Some(dp) = g.player(slot) {
+                                dp.send(out::cooldown("minecraft:shield", 100));
+                            }
+                            super::track::sound_near(g, super::survival::SHIELD_DISABLE_SOUND, 7, ppos, 0.8, 0.9, None);
+                        }
+                        if let Some(ap) = g.players[att_slot].as_mut() {
+                            knock(ap, 0.5, ppos[0] - from[0], ppos[2] - from[2]);
+                            let (ae, m) = (ap.eid, ap.vel);
+                            ap.send(out::entity_motion(ae, m[0], m[1], m[2]));
+                        }
+                    } else if let Some(midx) = g.entities.slot_of(att_eid) {
+                        let e = &mut g.entities.list[midx];
+                        if !e.removed {
+                            let on_g = e.on_ground;
+                            let mut v = e.vel;
+                            if let entity::Kind::Mob(mob) = &mut e.kind {
+                                entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.5, ppos[0] - from[0], ppos[2] - from[2]);
+                                e.vel = v;
+                                g.entities.extra.push((att_eid, out::frame(out::entity_motion(att_eid, v[0], v[1], v[2]))));
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    let Some(p) = g.player(slot) else { return false };
     let mut dmg = amount;
-    // inside the window only a bigger hit lands, and only its excess; the void bypasses it
-    if p.hurt_cooldown > INVULN_TICKS / 2 && cause != "void" {
+    // inside the window only a bigger hit lands, and only its excess; void/generic_kill bypass it
+    let bypass_invuln = crate::combat_data::bypasses_invulnerability(cause);
+    if p.hurt_cooldown > INVULN_TICKS / 2 && !bypass_invuln {
         if amount <= p.last_hurt {
             return false;
         }
@@ -908,29 +1099,108 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
     if dmg <= 0.0 {
         return false;
     }
+
     // LivingEntity.hurtServer: a sleeper wakes up when hurt
     if p.sleep.is_some() {
         super::sleep::stop_sleep(g, slot, true, true);
     }
-    let Some(p) = g.player(slot) else { return true };
-    p.health = (p.health - dmg).max(0.0);
-    if let Some((_, from)) = attacker {
-        // dealDefaultKnockback: away from the attacker's position
-        let (xd, zd) = (from[0] - p.pos[0], from[2] - p.pos[2]);
-        knock(p, 0.4, xd, zd);
-    }
-    // armor takes wear unless the damage type bypasses armor (vanilla
-    // `bypasses_armor` tag); only the melee and explosion causes are wired
-    if matches!(cause, "player" | "explosion") {
+
+    // Armor wear & armor reduction (`LivingEntity.getDamageAfterArmorAbsorb`)
+    if !crate::combat_data::bypasses_armor(cause) {
         super::durability::hurt_armor(g, slot, dmg);
+        let armor = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_ARMOR) as f32;
+        let tough = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_ARMOR_TOUGHNESS) as f32;
+        dmg = crate::combat_data::damage_after_armor(dmg, armor, tough);
     }
+
+    // Resistance effect reduction (`LivingEntity.getDamageAfterMagicAbsorb`)
+    if !crate::combat_data::bypasses_effects(cause) && !crate::combat_data::bypasses_resistance(cause) {
+        let res_amp = g.cs.effect.summary(eid).resistance_amp();
+        dmg = crate::combat_data::damage_after_resistance(dmg, res_amp);
+    }
+
+    // Absorption hearts absorb damage before health (`LivingEntity.actuallyHurt`)
+    let mut abs_changed = false;
+    if let Some(p) = g.player(slot) {
+        if p.absorption > 0.0 && dmg > 0.0 {
+            let absorbed = dmg.min(p.absorption);
+            p.absorption = (p.absorption - absorbed).max(0.0);
+            dmg -= absorbed;
+            abs_changed = true;
+        }
+    }
+    if abs_changed {
+        super::track::flags_changed(g, slot);
+    }
+
+    let kb_res = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_KNOCKBACK_RES);
+    let Some(p) = g.player(slot) else { return true };
+    let new_health = (p.health - dmg).max(0.0);
+    if let Some((_, from)) = attacker {
+        let power = 0.4 * (1.0 - kb_res).max(0.0);
+        if power > 0.0 {
+            let (xd, zd) = (from[0] - p.pos[0], from[2] - p.pos[2]);
+            knock(p, power, xd, zd);
+        }
+    }
+    p.health = new_health;
+
+    // Totem of Undying (`LivingEntity.checkTotemDeathProtection`)
+    if new_health <= 0.0 && !bypass_invuln {
+        let totem_slot = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| {
+            let main_slot = 36 + p.held as usize;
+            if crate::combat_data::item(p.inv.slots[main_slot].item).is_totem() {
+                Some(main_slot)
+            } else if crate::combat_data::item(p.inv.slots[45].item).is_totem() {
+                Some(45)
+            } else {
+                None
+            }
+        });
+        if let Some(tslot) = totem_slot {
+            if let Some(p) = g.player(slot) {
+                let sl = &mut p.inv.slots[tslot];
+                sl.count -= 1;
+                if sl.count <= 0 {
+                    *sl = Stack::EMPTY;
+                }
+                let sid = p.inv.state_id;
+                let it = p.inv.slots[tslot];
+                p.send(out::container_slot(0, sid, tslot as i16, &it));
+                p.health = 1.0;
+                p.fire_ticks = 0;
+                let (h, f, s) = (p.health, p.food, p.saturation);
+                p.send(out::set_health(h, f, s));
+                let ev = out::frame(out::entity_event(eid, 35));
+                p.out.push(ev.clone());
+                super::track::send_to_trackers(g, eid, &ev);
+            }
+            super::track::equipment_changed(g, slot);
+            super::cmd::commands::effect::remove_all(g, eid);
+            super::cmd::commands::effect::add_effect(
+                g,
+                eid,
+                super::cmd::commands::effect::Effect::new("minecraft:regeneration", 900, 1, false, true, true),
+            );
+            super::cmd::commands::effect::add_effect(
+                g,
+                eid,
+                super::cmd::commands::effect::Effect::new("minecraft:absorption", 100, 1, false, true, true),
+            );
+            super::cmd::commands::effect::add_effect(
+                g,
+                eid,
+                super::cmd::commands::effect::Effect::new("minecraft:fire_resistance", 800, 0, false, true, true),
+            );
+            super::track::flags_changed(g, slot);
+            return true;
+        }
+    }
+
     super::survival::exhaust(g, slot, super::survival::EXHAUSTION_DAMAGE);
     let Some(p) = g.player(slot) else { return true };
     let (h, f, s, eid) = (p.health, p.food, p.saturation, p.eid);
     p.send(out::set_health(h, f, s));
-    // damage_event: the client plays the hurt animation and the hurt sound for
-    // this damage type itself (LivingEntity.handleDamageEvent). The attacker ids
-    // are its entity id + 1 (cause and direct entity are both the attacker).
     let ty = damage_type_id(cause);
     let (cause_id, direct_id) = attacker.map_or((0, 0), |(e, _)| (e + 1, e + 1));
     let hurt_f = out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_DAMAGE_EVENT, |b| {
@@ -939,11 +1209,10 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
         b.w_varint(ty);
         b.w_varint(cause_id);
         b.w_varint(direct_id);
-        b.w_bool(false); // no source position
+        b.w_bool(false);
     }));
     p.out.push(hurt_f.clone());
     super::track::send_to_trackers(g, eid, &hurt_f);
-    // the attacker gets it too unless it already tracks the victim
     if let Some((ae, _)) = attacker {
         if let Some(&si) = g.by_eid.get(&ae) {
             if let Some(a) = g.players[si].as_mut() {
@@ -954,22 +1223,45 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
         }
     }
     if h <= 0.0 {
-        let p = g.player(slot).unwrap();
-        p.dead = true;
-        let name = p.name.clone();
+        let Some((name, pos)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.name.clone(), p.pos)) else {
+            return true;
+        };
+        let att_name = attacker.and_then(|(ae, _)| attacker_display_name(&g.players, &g.by_eid, &g.entities, ae));
+        let death_msg = crate::combat_data::death_message(&name, cause, att_name.as_deref());
+
+        if let Some(p) = g.player(slot) {
+            p.dead = true;
+            p.fire_ticks = 0;
+            p.absorption = 0.0;
+            p.send(out::combat_kill(eid, &death_msg));
+        }
+        super::cmd::commands::effect::remove_all(g, eid);
         let f = out::frame(out::entity_event(eid, 3));
         super::track::send_to_trackers(g, eid, &f);
-        g.broadcast_msg(&Text::plain(format!("{name} погиб")).color("red"));
-        // drop inventory
-        let p = g.player(slot).unwrap();
-        let items: Vec<Stack> = p.inv.slots.iter().filter(|s| !s.is_empty()).copied().collect();
-        p.inv = Default::default();
-        let pos = p.pos;
-        let inv = p.inventory_packet();
-        p.send(inv);
-        for (i, s) in items.into_iter().enumerate() {
-            let a = i as f64 * 0.7;
-            entity::spawn_item(g, [pos[0], pos[1] + 1.0, pos[2]], [a.sin() * 0.2, 0.3, a.cos() * 0.2], s, 40);
+
+        if g.rules.bool("show_death_messages") {
+            g.broadcast_msg(&death_msg);
+        }
+
+        if !g.rules.bool("keep_inventory") {
+            let items: Vec<Stack> = if let Some(p) = g.player(slot) {
+                let it: Vec<Stack> = p.inv.slots.iter().filter(|s| !s.is_empty()).copied().collect();
+                p.inv = Default::default();
+                let inv = p.inventory_packet();
+                p.send(inv);
+                it
+            } else {
+                Vec::new()
+            };
+            super::track::equipment_changed(g, slot);
+            for (i, s) in items.into_iter().enumerate() {
+                let a = i as f64 * 0.7;
+                entity::spawn_item(g, [pos[0], pos[1] + 1.0, pos[2]], [a.sin() * 0.2, 0.3, a.cos() * 0.2], s, 40);
+            }
+        }
+
+        if g.rules.bool("immediate_respawn") {
+            respawn(g, slot);
         }
     }
     true
@@ -980,12 +1272,16 @@ pub fn respawn(g: &mut Game, slot: usize) {
     let (spawn, spawn_yaw, spawn_pitch) = if g.player(slot).is_some_and(|p| p.dead) { super::sleep::spawn_for(g, slot) } else { (g.spawn, 0.0, 0.0) };
     let dim = g.dim_type_id;
     let seed = g.shared.config.seed;
+    let Some(eid) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else { return };
+    let max_hp = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_MAX_HEALTH) as f32;
     let Some(p) = g.player(slot) else { return };
     if !p.dead {
         return;
     }
     p.dead = false;
-    p.health = 20.0;
+    p.health = max_hp;
+    p.absorption = 0.0;
+    p.fire_ticks = 0;
     p.food = 20;
     p.saturation = 5.0;
     let gm = p.gamemode;
@@ -1013,7 +1309,7 @@ pub fn respawn(g: &mut Game, slot: usize) {
     let c = p.chunk();
     p.center = c;
     p.send(out::chunk_center(c.x, c.z));
-    p.send(out::set_health(20.0, 20, 5.0));
+    p.send(out::set_health(max_hp, 20, 5.0));
     let ab = p.abilities_packet();
     p.send(ab);
     let inv = p.inventory_packet();
@@ -1022,5 +1318,170 @@ pub fn respawn(g: &mut Game, slot: usize) {
         if let Some(s) = g.world.chunks.get_mut(&q) {
             s.viewers.retain(|v| *v != slot);
         }
+    }
+    super::track::equipment_changed(g, slot);
+    super::track::flags_changed(g, slot);
+}
+
+#[cfg(test)]
+mod combat_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::game::cmd::commands::effect::{add_effect, remove_all, Effect};
+    use crate::net::{offline_uuid, ClientInfo, NewPlayer, Out, Shared};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+
+    fn make_game(
+        tag: &str,
+    ) -> (
+        Game,
+        usize,
+        usize,
+        Vec<tokio::sync::mpsc::UnboundedReceiver<Out>>,
+        Vec<crossbeam_channel::Sender<bytes::BytesMut>>,
+        std::path::PathBuf,
+    ) {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-combat-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let config = Config { world_dir: dir.to_string_lossy().into_owned(), plugins_dir: dir.join("plugins").to_string_lossy().into_owned(), ..Config::default() };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
+        let mut g = Game::new(shared.clone(), new_rx, wake_rx, Arc::new(AtomicBool::new(true)));
+
+        let mut out_rxs = Vec::new();
+        let mut in_txs = Vec::new();
+        for name in ["alice", "bob"] {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+            let (in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
+            out_rxs.push(rx);
+            in_txs.push(in_tx);
+            let _ = shared.new_players.send(NewPlayer {
+                uuid: offline_uuid(name),
+                name: name.to_string(),
+                properties: Vec::new(),
+                info: ClientInfo { view_distance: 2, ..Default::default() },
+                addr: "127.0.0.1:1".parse().unwrap(),
+                inbound: in_rx,
+                outbound: tx,
+                alive: Arc::new(AtomicBool::new(true)),
+                backlog: Arc::new(AtomicUsize::new(0)),
+                saved: None,
+            });
+        }
+        g.do_tick();
+        let mut slots = g.players.iter().flatten().map(|p| p.slot);
+        let s0 = slots.next().unwrap();
+        let s1 = slots.next().unwrap();
+        (g, s0, s1, out_rxs, in_txs, dir)
+    }
+
+    #[test]
+    fn armor_resistance_absorption_fire_res_shield_and_totem() {
+        let (mut g, s0, s1, _rxs, _txs, dir) = make_game("all");
+        let items = &rine_data::get().items;
+        let eid0 = g.players[s0].as_ref().unwrap().eid;
+        let eid1 = g.players[s1].as_ref().unwrap().eid;
+
+        // 1. Equip full diamond armor (20 armor, 8 toughness) on alice
+        {
+            let p = g.player(s0).unwrap();
+            p.inv.slots[5] = Stack::new(items.by_name("diamond_helmet").unwrap().id, 1);
+            p.inv.slots[6] = Stack::new(items.by_name("diamond_chestplate").unwrap().id, 1);
+            p.inv.slots[7] = Stack::new(items.by_name("diamond_leggings").unwrap().id, 1);
+            p.inv.slots[8] = Stack::new(items.by_name("diamond_boots").unwrap().id, 1);
+        }
+        super::super::track::equipment_changed(&mut g, s0);
+        assert!(damage(&mut g, s0, 10.0, "mob_attack"));
+        let hp = g.players[s0].as_ref().unwrap().health;
+        // 10 damage through full diamond armor = 3.0 damage -> 17.0 HP
+        assert!((hp - 17.0).abs() < 1e-4, "expected 17.0 HP after diamond armor, got {hp}");
+
+        // 2. Add Resistance II (amp 1 = -40%) + clear cooldown
+        g.player(s0).unwrap().hurt_cooldown = 0;
+        add_effect(&mut g, eid0, Effect::new("minecraft:resistance", 200, 1, false, true, true));
+        assert!(damage(&mut g, s0, 10.0, "mob_attack"));
+        let hp2 = g.players[s0].as_ref().unwrap().health;
+        // 3.0 * 0.6 = 1.8 damage -> 15.2 HP
+        assert!((hp2 - 15.2).abs() < 1e-4, "expected 15.2 HP after diamond + Res II, got {hp2}");
+
+        // 3. Absorption I grants 4 golden hearts and absorbs magic damage before HP
+        remove_all(&mut g, eid0);
+        g.player(s0).unwrap().hurt_cooldown = 0;
+        g.player(s0).unwrap().health = 15.0;
+        add_effect(&mut g, eid0, Effect::new("minecraft:absorption", 200, 0, false, true, true));
+        assert!((g.players[s0].as_ref().unwrap().absorption - 4.0).abs() < 1e-4);
+        assert!(damage(&mut g, s0, 5.0, "magic"));
+        assert!((g.players[s0].as_ref().unwrap().absorption - 0.0).abs() < 1e-4);
+        assert!((g.players[s0].as_ref().unwrap().health - 14.0).abs() < 1e-4);
+
+        // 4. Fire Resistance blocks lava & on_fire
+        add_effect(&mut g, eid0, Effect::new("minecraft:fire_resistance", 200, 0, false, true, true));
+        g.player(s0).unwrap().hurt_cooldown = 0;
+        assert!(!damage(&mut g, s0, 4.0, "lava"));
+        assert!(!damage(&mut g, s0, 1.0, "on_fire"));
+
+        // 5. Shield blocks frontal attack after 5-tick delay; axe disables shield
+        let shield_id = items.by_name("shield").unwrap().id;
+        let axe_id = items.by_name("diamond_axe").unwrap().id;
+        {
+            let p0 = g.player(s0).unwrap();
+            p0.inv.slots[45] = Stack::new(shield_id, 1);
+            p0.pos = [0.0, 64.0, 0.0];
+            p0.yaw = 0.0; // looking +Z
+            p0.hurt_cooldown = 0;
+            p0.health = 14.0;
+        }
+        {
+            let p1 = g.player(s1).unwrap();
+            p1.inv.slots[36] = Stack::new(axe_id, 1);
+            p1.held = 0;
+            p1.pos = [0.0, 64.0, 2.0]; // in front of alice (+Z)
+        }
+        super::super::survival::use_item(&mut g, s0, 1, 1);
+        g.tick += 6; // past 5-tick shield raise delay
+        assert!(!hurt(&mut g, s0, 9.0, "player", Some((eid1, [0.0, 64.0, 2.0]))));
+        assert!((g.players[s0].as_ref().unwrap().health - 14.0).abs() < 1e-4);
+        // Shield took floor(1 + 9) = 10 durability wear AND was disabled by diamond axe!
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[45].damage, 10);
+        assert!(super::super::survival::is_blocking(s0, eid0, g.tick).is_none());
+
+        // 6. Totem of Undying saves from lethal hit
+        let totem_id = items.by_name("totem_of_undying").unwrap().id;
+        {
+            let p0 = g.player(s0).unwrap();
+            p0.inv.slots[45] = Stack::new(totem_id, 1);
+            p0.hurt_cooldown = 0;
+            p0.health = 2.0;
+        }
+        assert!(damage(&mut g, s0, 50.0, "magic"));
+        let p0 = g.players[s0].as_ref().unwrap();
+        assert!(!p0.dead);
+        assert!((p0.health - 1.0).abs() < 1e-4);
+        assert!(p0.inv.slots[45].is_empty());
+        assert!((p0.absorption - 8.0).abs() < 1e-4); // Absorption II from totem
+        assert!(g.cs.effect.summary(eid0).fire_resistance());
+
+        // 7. Regeneration heals & Poison stops at 1.0 HP
+        remove_all(&mut g, eid0);
+        g.player(s0).unwrap().health = 5.0;
+        g.player(s0).unwrap().absorption = 0.0;
+        g.player(s0).unwrap().hurt_cooldown = 0;
+        add_effect(&mut g, eid0, Effect::new("minecraft:regeneration", 50, 0, false, true, true));
+        super::super::cmd::commands::effect::tick(&mut g);
+        assert!((g.players[s0].as_ref().unwrap().health - 6.0).abs() < 1e-4);
+
+        remove_all(&mut g, eid0);
+        g.player(s0).unwrap().health = 1.0;
+        g.player(s0).unwrap().hurt_cooldown = 0;
+        add_effect(&mut g, eid0, Effect::new("minecraft:poison", 25, 0, false, true, true));
+        super::super::cmd::commands::effect::tick(&mut g);
+        assert!(!g.players[s0].as_ref().unwrap().dead);
+        assert!((g.players[s0].as_ref().unwrap().health - 1.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

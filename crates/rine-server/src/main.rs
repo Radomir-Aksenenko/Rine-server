@@ -1,5 +1,6 @@
 //! Rine: Minecraft Java Edition 26.3 server.
 
+mod combat_data;
 mod config;
 mod game;
 mod net;

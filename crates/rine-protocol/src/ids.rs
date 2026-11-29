@@ -65,6 +65,7 @@ pub mod play {
     pub const C_CONTAINER_SET_CONTENT: i32 = 18;
     pub const C_CONTAINER_SET_DATA: i32 = 19;
     pub const C_CONTAINER_SET_SLOT: i32 = 20;
+    pub const C_COOLDOWN: i32 = 22;
     pub const C_DAMAGE_EVENT: i32 = 25;
     pub const C_DISCONNECT: i32 = 32;
     pub const C_ENTITY_EVENT: i32 = 34;
@@ -87,11 +88,13 @@ pub mod play {
     pub const C_OPEN_SIGN_EDITOR: i32 = 61;
     pub const C_PLAYER_ABILITIES: i32 = 65;
     pub const C_PLAYER_CHAT: i32 = 66;
+    pub const C_PLAYER_COMBAT_KILL: i32 = 69;
     pub const C_PLAYER_INFO_REMOVE: i32 = 70;
     pub const C_PLAYER_INFO_UPDATE: i32 = 71;
     pub const C_PLAYER_POSITION: i32 = 73;
     pub const C_PLAYER_ROTATION: i32 = 74;
     pub const C_REMOVE_ENTITIES: i32 = 78;
+    pub const C_REMOVE_MOB_EFFECT: i32 = 79;
     pub const C_RESPAWN: i32 = 84;
     pub const C_ROTATE_HEAD: i32 = 85;
     pub const C_SECTION_BLOCKS_UPDATE: i32 = 86;
@@ -119,6 +122,7 @@ pub mod play {
     pub const C_TICKING_STATE: i32 = 130;
     pub const C_TICKING_STEP: i32 = 131;
     pub const C_UPDATE_ATTRIBUTES: i32 = 134;
+    pub const C_UPDATE_MOB_EFFECT: i32 = 135;
     pub const C_UPDATE_RECIPES: i32 = 136;
 
     // serverbound

@@ -138,8 +138,16 @@ pub struct Player {
     pub inv: Inventory,
     pub held: u8,
     pub health: f32,
+    /// `Player.DATA_PLAYER_ABSORPTION_ID` (index 17): golden absorption hearts.
+    pub absorption: f32,
     pub food: i32,
     pub saturation: f32,
+    /// `Entity.remainingFireTicks`: > 0 while burning.
+    pub fire_ticks: i16,
+    /// Active `minecraft:invisibility` status flag (shared flag bit 5).
+    pub invisible: bool,
+    /// Active `minecraft:glowing` status flag (shared flag bit 6).
+    pub glowing: bool,
     /// Vanilla `Entity.fallDistance`: downward travel since the last landing.
     pub fall_distance: f64,
     /// Velocity estimate (last move delta); vanilla `deltaMovement` for knockback.
@@ -214,8 +222,12 @@ impl Player {
             inv: Inventory::default(),
             held: 0,
             health: 20.0,
+            absorption: 0.0,
             food: 20,
             saturation: 5.0,
+            fire_ticks: 0,
+            invisible: false,
+            glowing: false,
             fall_distance: 0.0,
             vel: [0.0; 3],
             hurt_cooldown: 0,
