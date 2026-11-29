@@ -59,6 +59,22 @@ impl CompressScratch {
             }
         }
     }
+
+    fn finish_compressed(&mut self, payload: &[u8]) -> Frame {
+        if self.compress(payload).is_err() {
+            return write_uncompressed_with_zero_dl(payload);
+        }
+        let dl = payload.len() as i32;
+        let frame_len = varint_len(dl) + self.buf.len();
+        let mut out = BytesMut::with_capacity(varint_len(frame_len as i32) + frame_len);
+        out.w_varint(frame_len as i32);
+        out.w_varint(dl);
+        out.w_slice(&self.buf);
+        if self.buf.capacity() > SCRATCH_CAP_CAP {
+            self.buf = Vec::with_capacity(SCRATCH_CAP_KEEP);
+        }
+        Frame(out.freeze())
+    }
 }
 
 thread_local! {
@@ -107,22 +123,6 @@ fn write_uncompressed_with_zero_dl(payload: &[u8]) -> Frame {
     Frame(out.freeze())
 }
 
-fn finish_compressed(payload: &[u8], scratch: &mut CompressScratch) -> Frame {
-    if scratch.compress(payload).is_err() {
-        return write_uncompressed_with_zero_dl(payload);
-    }
-    let dl = payload.len() as i32;
-    let frame_len = varint_len(dl) + scratch.buf.len();
-    let mut out = BytesMut::with_capacity(varint_len(frame_len as i32) + frame_len);
-    out.w_varint(frame_len as i32);
-    out.w_varint(dl);
-    out.w_slice(&scratch.buf);
-    if scratch.buf.capacity() > SCRATCH_CAP_CAP {
-        scratch.buf = Vec::with_capacity(SCRATCH_CAP_KEEP);
-    }
-    Frame(out.freeze())
-}
-
 /// Frame a raw `id+body` payload. `threshold < 0` means compression disabled.
 pub fn encode_frame(payload: &[u8], threshold: i32) -> Frame {
     if threshold < 0 {
@@ -136,10 +136,10 @@ pub fn encode_frame(payload: &[u8], threshold: i32) -> Frame {
         return write_uncompressed_with_zero_dl(payload);
     }
     COMPRESS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut scratch) => finish_compressed(payload, &mut scratch),
+        Ok(mut scratch) => scratch.finish_compressed(payload),
         Err(_) => {
             let mut local = CompressScratch::new();
-            finish_compressed(payload, &mut local)
+            local.finish_compressed(payload)
         }
     })
 }
@@ -147,7 +147,7 @@ pub fn encode_frame(payload: &[u8], threshold: i32) -> Frame {
 /// Incremental decoder for inbound bytes (already decrypted).
 pub struct FrameDecoder {
     buf: BytesMut,
-    pub threshold: i32,
+    threshold: i32,
     decomp: Option<Decompress>,
     decomp_buf: Vec<u8>,
 }
@@ -164,6 +164,14 @@ impl Default for FrameDecoder {
 }
 
 impl FrameDecoder {
+    #[inline]
+    pub fn set_compression(&mut self, threshold: i32) {
+        self.threshold = threshold;
+        if threshold < 0 {
+            self.decomp = None;
+        }
+    }
+
     pub fn feed(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
     }

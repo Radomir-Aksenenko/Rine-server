@@ -1,0 +1,131 @@
+# Архитектурный долг (`deslop-please`)
+
+Реестр структурного долга workspace `Rine-server`, отслеживаемого линтером [`deslop-please`](https://github.com/deterministic-machines/deslop-please) (принцип *глубоких модулей и узких интерфейсов*, см. [PHILOSOPHY.md](PHILOSOPHY.md)).
+
+## Команды проверки
+
+```bash
+# Обязательная проверка перед коммитом (0 новых ошибок):
+deslop-please --lang rust --allow .deslop-please.allow
+
+# Полный аудит без suppress-списка:
+deslop-please --lang rust
+
+# Проверка одного крейта или модуля:
+deslop-please --lang rust rine-server
+
+# Сужение baseline после закрытия существующего долга:
+deslop-please --lang rust --update-allow .deslop-please.allow
+```
+
+## Приоритет законов
+
+1. **Ванильный паритет 26.3 и точный ванильный порядок выполнения** в сложных системах (редстоун, фазы тика, события, блоки, генерация/декорация).
+2. **Скорость под капотом** (плоские структуры данных, LUT, SoA, zero-alloc горячие пути, параллельность с детерминированным слиянием, I/O вне тика).
+3. **Глубокие модули и узкие интерфейсы** — строятся бесплатными абстракциями (`#[inline]`, статическая диспетчеризация `<T: Trait>`, владение данными на правильном слое) и не имеют права нарушать пункты 1 и 2.
+
+Если какой-то элемент из `.deslop-please.allow` нельзя переделать без ущерба для паритета, ванильного порядка выполнения или производительности, он помечается в этом документе как осознанное исключение с обоснованием.
+
+## История сокращения долга
+
+| Волна | Дата | Всего | `module-cycle` | `tangle` | `field-leak` | `shallow-module` | `wide-directory` | `long-file` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Базовый срез | 2026-11-29 | 105 | 9 | 7 | 74 | 6 | 4 | 5 |
+| Волна 1 (ядро) | 2026-11-29 | **76** (-29) | **5** (-4) | **4** (-3) | **52** (-22) | 6 | 4 | 5 |
+
+### Волна 1 (2026-11-29): базовые слои и чистые границы (-29 диагностик)
+
+Закрытые циклы и tangle (схемы «до и после»):
+
+1. **`rine-command`: `error <-> reader` (`module-cycle` + `tangle` на 17 элементов)**
+   ```text
+   ДО:     error ──(Reader, cursor, input_arc)──▶ reader ──(CmdResult, builtin::*)──▶ error
+   ПОСЛЕ:  reader ──(impl ErrorContext, CmdResult, builtin::*)──▶ error (trait ErrorContext)
+   ```
+   Инверсия зависимости через zero-cost трейт `ErrorContext`: модуль ошибок больше не знает о состоянии лексера.
+
+2. **`rine-server`: `net <-> game` (`module-cycle` + `tangle` `NewPlayer/PlayerData/Player`)**
+   ```text
+   ДО:     net ──(game::playerdata::{PlayerData, read})──▶ game ──(NewPlayer, Out, Shared)──▶ net
+           NewPlayer ──▶ PlayerData::capture ──▶ Player::new ──▶ NewPlayer
+   ПОСЛЕ:  net ──▶ crate::playerdata (чистое хранилище) ◀── game::playerdata ◀── game ──▶ net
+   ```
+   Слой персистентности вынесен на верхний уровень (`crates/rine-server/src/playerdata.rs`) рядом с `config`, `out`, `stack`; `game::playerdata` стал тонким адаптером `capture`/`apply`.
+
+3. **`rine-server::game::blocks`: 6-модульный цикл (`bed, cauldron, interact, signs, tools, uses`)**
+   ```text
+   ДО:     interact (типы + диспетчер) ◀──▶ {bed, cauldron, signs, tools, uses}
+   ПОСЛЕ:  interact (диспетчер) ──▶ {bed, cauldron, signs, tools, uses} ──▶ blocks (UseCtx, Res, UseOut, ItemOp)
+   ```
+   Общие типы протокола взаимодействия перенесены в родительский модуль `blocks`, `interact` остался чистым диспетчером.
+
+4. **`rine-server::game`: `World <-> blockinv` (`tangle` на 4 элемента)**
+   ```text
+   ДО:     World::{unload_idle, save_chunks} ──▶ blockinv::{chunk_unloading, flush_all} ──▶ World::chunks
+   ПОСЛЕ:  World (impl ChunkAccess) ──▶ blockinv::{chunk_unloading, flush_all}<W: ChunkAccess>
+   ```
+   Статическая диспетчеризация по узкому трейту `ChunkAccess` без аллокаций и без обратной связи `blockinv -> World`.
+
+5. **`rine-worldgen::feature`: 4-модульный цикл (`column, placement, predicate, state_provider`)**
+   ```text
+   ДО:     column ──▶ state_provider ──▶ predicate ──(direction_of)──▶ column
+   ПОСЛЕ:  {column, predicate, feature::mod} ──▶ shape::{DIRECTIONS, direction_of}
+   ```
+   Разбор направлений `direction_of` перенесён в `shape.rs` рядом с константой `DIRECTIONS`.
+
+6. **Инкапсуляция `field-leak` из первых принципов (-22 утечки):**
+   - `rine-world` (**0 ошибок в крейте**): `last_touch: AtomicU64` перенесён из `RegionFile` / `AnvilRegionFile` в кэш-обёртки пула `CachedRegion` / `CachedAnvilRegion` (бонус: lock-free LRU eviction вместо `try_lock`), инкапсулированы `file`, `offsets`, `entries`, `Noises::{cheese, tun_a, tun_b}`.
+   - `rine-testbot` (**0 ошибок в крейте**): `session` стал методом `Bot::run_session`, инкапсулированы `bytes_rx`, `dec`, `next_cmd_at`, `state`.
+   - `rine-protocol` (**0 `field-leak`**): `CompressScratch::finish_compressed`, `FrameDecoder::set_compression`.
+   - `rine-server`: `Loot::{drops_into, destroy_progress}`, `TimerQueue::pop_due`, `PlayerIndex::{nearest_tempting, raycast_player}`, `Game::run_with_console`.
+
+## Оставшийся baseline (76 записей в `.deslop-please.allow`) и план следующих волн
+
+### Волна 2: локальные циклы и утечки без затрагивания `Game`-оркестратора
+
+- **`module-cycle` в `rine_server::game::redstone` (`engine, piston, rails`)**:
+  - `engine` одновременно определяет базовый контекст (`Lvl`, `Rs`, флаги обновлений) и диспетчеризует в `piston`/`rails`.
+  - План: вынести базовые типы (`Lvl`, `Rs`, константы флагов) в нижний слой `redstone::core` / `redstone`, сохранив точный ванильный порядок `CollectingNeighborUpdater` и `LevelTicks` в `engine`.
+- **`module-cycle` в `rine_server::game::cmd` (`cmdblock, commands, exec, feedback, select, source`)**:
+  - `source` и `cmdblock` зависят от `exec::Callback`, а `exec` от `feedback`.
+  - План: вынести `Callback` и `Source` на базовый уровень `cmd`, оставить `exec` и `commands` верхним слоем.
+- **`tangle` в `rine_command::args::component` (9 функций взаимной рекурсии валидатора)**:
+  - Валидатор JSON/SNBT текстовых компонентов рекурсивно проверяет вложенные `extra`/`hoverEvent`/`translate`.
+  - План: объединить рекурсивный обход в одном типе-валидаторе (или стек без взаимной россыпи 9 свободных функций), сохранив точные ванильные ошибки Brigadier.
+- **`field-leak` в `rine_server::game::entity::ai::pathfind::PathScratch::nodes`** (14 мест в 1 модуле):
+  - Перенести операции над открытым списком / узлами внутрь `impl PathScratch`.
+
+### Волна 3: `rine-worldgen` (циклы, tangle и утечки `Region`/`VegTable`)
+
+- **`module-cycle` в `rine_worldgen` (`carver, feature, overworld`)** и `tangle` (20 элементов):
+  - `overworld` вызывает `feature::prime_proto_heights_col_major` и `carver::apply_carvers`, которые тянут `Overworld`.
+  - План: отделить данные конфигурации мира (`OverworldSpec` / `Heightmap`) от оркестратора стадий `Overworld::generate_stages_inner`.
+- **`module-cycle` в `rine_worldgen::feature` (`block_entity, heightmap, moss_carpet, region, vegetation`)** и `tangle` (70 элементов):
+  - `region` содержит `Pos`/`Tags`/`Region`, а также ссылается вверх на `VegTable`, `BlockEntity`, `heightmap`.
+  - План: выделить базовые примитивы (`Pos`, `Tags`) отдельно от `Region`, а `Region::tags` / `Region::run_*` инкапсулировать методами.
+- **`wide-directory`**: `crates/rine-worldgen/src/feature/` (44 файла) — сгруппировать по категориям фич (`ore/`, `cave/`, `surface/`, `veg/`).
+- **`long-file`**: `density/tree.rs` (3912 строк), `noise.rs` (2337 строк) — разделить по логическим блокам без потери SIMD/inlining и с нулевыми расхождениями golden-тестов.
+
+### Волна 4: ядро `rine-server::game` (`Game`, `World`, `blocks/`, `commands/`)
+
+- **`module-cycle` (19 модулей в `rine_server::game`)** и **`tangle` на `Game` (1198 элементов)**:
+  - Корневая причина: `Game` — монолитный контейнер состояния, который передаётся целиком (`&mut Game`) в каждую подсистему, а сам `Game::do_tick` вызывает эти же подсистемы.
+  - План: постепенно переводить подсистемы с `&mut Game` на узкие контексты/срезы нужных подструктур (как сделано с `ChunkAccess` для `blockinv`), **строго сохраняя порядок фаз в `Game::do_tick`**.
+- **`World` `field-leak` (13 полей: `chunks`, `redstone`, `rs_*`, `fluids`, `touched`, `be_*`, `generator`, `wake`)**:
+  - Подсистемы редстоуна, жидкостей и контейнеров напрямую мутируют поля `World`.
+  - План: дать `World` узкие предметные методы для каждого протокола (с `#[inline]`, без накладных расходов).
+- **`wide-directory`**:
+  - `crates/rine-server/src/game/` (29 файлов)
+  - `crates/rine-server/src/game/blocks/` (29 файлов)
+  - `crates/rine-server/src/game/cmd/commands/` (27 файлов)
+- **`long-file`**:
+  - `cmd/commands/scoreboard.rs` (2764 строки)
+  - `redstone/engine.rs` (2338 строк)
+  - `containers.rs` (2182 строки)
+
+### Осознанные кандидаты на пересмотр (`shallow-module` и data-таблицы)
+
+Часть записей в `.deslop-please.allow` — это чисто табличные крейты и низкоуровневые кодеки, где широкий набор полей/конструкторов обусловлен спецификацией протокола или сгенерированных реестров Minecraft 26.3:
+- `rine_data` (`Blocks`, `Items`, `EntityTypes`, `Registries`, `Registry`, `shallow-module` `rine_data` и `rine_data::blocks`): статические таблицы из `vanilla-data` с прямым O(1)-доступом. Перед инкапсуляцией проверяем, что `#[inline]`-методы дают идентичный машинный код без замедления горячих циклов.
+- `rine_protocol` (`shallow-module` `rine_protocol` и `rine_protocol::nbt`) и `rine_command::error` (`shallow-module`): библиотека примитивов протокола / ошибок Brigadier с большим числом публичных конструкторов по спецификации 26.3.
+- `rine_server::game::redstone::data` (`shallow-module`): таблица свойств редстоун-блоков.

@@ -171,6 +171,11 @@ impl Game {
         }
     }
 
+    pub fn run_with_console(mut self, rx: crossbeam_channel::Receiver<String>) {
+        self.console_rx = Some(rx);
+        self.run();
+    }
+
     /// Op permission level of a player name (0 when not an operator).
     pub fn op_level_of(&self, name: &str) -> u8 {
         cmd::commands::players::op_level(self, name).unwrap_or(0)
@@ -246,7 +251,7 @@ impl Game {
             }
         }
         playerdata::save_all(&self, true);
-        playerdata::flush();
+        crate::playerdata::flush();
         self.world.save_all_blocking();
             cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
         tracing::info!("world saved");
@@ -530,7 +535,7 @@ impl Game {
         let online_mode = self.shared.config.online_mode;
         let gm = self.default_gamemode;
         // Disk read already ran on a blocking worker in `net::handle`; only check pending async saves here.
-        let saved = playerdata::read_pending(np.uuid).or_else(|| np.saved.take());
+        let saved = crate::playerdata::read_pending(np.uuid).or_else(|| np.saved.take());
         let gm = saved.as_ref().map_or(gm, |d| d.gamemode);
         let mut p = Player::new(np, slot, eid, self.spawn, gm, view_dist);
         if let Some(d) = &saved {
@@ -702,7 +707,7 @@ impl Game {
                 }
             };
             let eid = self.alloc_eid();
-            let saved = playerdata::read_pending(np.uuid).or_else(|| np.saved.take());
+            let saved = crate::playerdata::read_pending(np.uuid).or_else(|| np.saved.take());
             let gm = saved.as_ref().map_or(default_gm, |d| d.gamemode);
             let mut p = Player::new(np, slot, eid, spawn, gm, view_dist);
             if let Some(d) = &saved {

@@ -816,7 +816,7 @@ fn save_all(x: &mut Ctx, flush: bool) -> CmdResult<i32> {
     playerdata::save_all(x.g, false);
     if flush {
         x.g.world.save_all_blocking();
-        playerdata::flush();
+        crate::playerdata::flush();
     } else {
         x.g.world.save_all();
     }

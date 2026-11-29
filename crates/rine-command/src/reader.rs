@@ -14,6 +14,17 @@ pub struct Reader {
     pub cursor: usize,
 }
 
+impl crate::error::ErrorContext for Reader {
+    #[inline]
+    fn input_arc(&self) -> Arc<str> {
+        self.input.clone()
+    }
+    #[inline]
+    fn cursor(&self) -> usize {
+        self.cursor
+    }
+}
+
 impl Reader {
     pub fn new(s: &str) -> Self {
         Self { input: Arc::from(s), cursor: 0 }

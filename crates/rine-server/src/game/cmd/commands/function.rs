@@ -412,6 +412,14 @@ impl TimerQueue {
         v.dedup();
         v
     }
+    /// Pops the next event due at or before `now`.
+    pub fn pop_due(&mut self, now: u64) -> Option<Timer> {
+        let (&k, _) = self.queue.first_key_value()?;
+        if k.0 > now {
+            return None;
+        }
+        self.queue.pop_first().map(|(_, (_, t))| t)
+    }
 }
 
 /// `ServerFunctionLibrary.reload` + `ServerFunctionManager.replaceLibrary`.
@@ -579,11 +587,7 @@ pub fn tick_functions(g: &mut Game) {
 /// `TimerQueue.tick(server, gameTime)`.
 pub fn tick_schedule(g: &mut Game) {
     let now = g.tick;
-    while let Some((&k, _)) = g.cs.function.timers.queue.first_key_value() {
-        if k.0 > now {
-            return;
-        }
-        let Some((_, (_, t))) = g.cs.function.timers.queue.pop_first() else { return };
+    while let Some(t) = g.cs.function.timers.pop_due(now) {
         match t {
             Timer::Function(id) => {
                 if let Some(f) = g.cs.function.functions.get(&id).cloned() {

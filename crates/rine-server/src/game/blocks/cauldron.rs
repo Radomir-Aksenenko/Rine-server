@@ -13,7 +13,7 @@
 //! Drips from stalactites are `misc.rs` (`cauldron_tick`), rain and snow are
 //! `snow.rs` (`handle_precipitation`); both act on the same `Beh::Cauldron`.
 
-use super::interact::{ItemOp, Res, UseCtx, UseOut};
+use super::{ItemOp, Res, UseCtx, UseOut};
 use super::props::{geti, seti, Pr};
 use super::{block_id, block_of, default_state, item_id, Beh, Rng};
 use crate::game::redstone::engine::{self, fl, Lvl, CAT_BLOCKS, UPDATE_LIMIT};
@@ -164,7 +164,7 @@ pub fn use_item_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
 
 #[cfg(test)]
 mod tests {
-    use super::super::interact::ItemOp;
+    use super::super::ItemOp;
     use super::super::testw::World as TW;
     use super::*;
 

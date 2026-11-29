@@ -24,49 +24,14 @@ pub fn block_drops(state: u16, tool_item: u32) -> Vec<Stack> {
 /// Drops of a block broken in `state` by `tool_item`, reusing `out`.
 pub fn block_drops_into(state: u16, tool_item: u32, out: &mut Vec<Stack>) {
     out.clear();
-    let d = rine_data::get();
-    let lt = loot();
-    let block = d.blocks.state(state).block as u32;
-    let Some(Some(table)) = lt.tables.get(block as usize) else {
-        return;
-    };
-    if d.blocks.has(state, flag::TOOL_REQUIRED) && !lt.tool_correct(block, tool_item) {
-        return;
-    }
-    let ctx = Ctx { d, state, block, tool: tool_item, shears: lt.shears };
-    table.run(&ctx, out);
-    out.retain(|s| !s.is_empty());
+    loot().drops_into(rine_data::get(), state, tool_item, out);
 }
 
 /// Per-tick break progress of `state` mined by `tool_item`, as vanilla's
 /// `BlockState.getDestroyProgress` (no enchantments or effects; the player is
 /// assumed on the ground and dry). A value >= 1 means instant break.
 pub fn destroy_progress(state: u16, tool_item: u32) -> f32 {
-    let d = rine_data::get();
-    let st = d.blocks.state(state);
-    let hard = st.hardness;
-    if hard < 0.0 {
-        return 0.0;
-    }
-    if hard == 0.0 {
-        return 1.0;
-    }
-    let lt = loot();
-    let block = st.block as u32;
-    let mut speed = 1.0f32;
-    if tool_item == lt.shears {
-        speed = lt.shears_speed.get(&block).copied().unwrap_or(1.0);
-    } else if let Some(info) = lt.tools.get(tool_item as usize) {
-        if let Some(kind) = info.kind {
-            if lt.mineable[kind].binary_search(&block).is_ok() {
-                // wooden, stone, copper, iron, golden, diamond, netherite
-                const SPEED: [f32; 7] = [2.0, 4.0, 5.0, 6.0, 12.0, 8.0, 9.0];
-                speed = info.tier.map(|t| SPEED[t]).unwrap_or(1.0);
-            }
-        }
-    }
-    let harvest = !d.blocks.has(state, flag::TOOL_REQUIRED) || lt.tool_correct(block, tool_item);
-    speed / hard / if harvest { 30.0 } else { 100.0 }
+    loot().destroy_progress(rine_data::get(), state, tool_item)
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +156,45 @@ impl Loot {
             Some(tier) => self.incorrect[tier].binary_search(&block).is_err(),
             None => true,
         }
+    }
+
+    fn drops_into(&self, d: &'static Data, state: u16, tool_item: u32, out: &mut Vec<Stack>) {
+        let block = d.blocks.state(state).block as u32;
+        let Some(Some(table)) = self.tables.get(block as usize) else {
+            return;
+        };
+        if d.blocks.has(state, flag::TOOL_REQUIRED) && !self.tool_correct(block, tool_item) {
+            return;
+        }
+        let ctx = Ctx { d, state, block, tool: tool_item, shears: self.shears };
+        table.run(&ctx, out);
+        out.retain(|s| !s.is_empty());
+    }
+
+    fn destroy_progress(&self, d: &Data, state: u16, tool_item: u32) -> f32 {
+        let st = d.blocks.state(state);
+        let hard = st.hardness;
+        if hard < 0.0 {
+            return 0.0;
+        }
+        if hard == 0.0 {
+            return 1.0;
+        }
+        let block = st.block as u32;
+        let mut speed = 1.0f32;
+        if tool_item == self.shears {
+            speed = self.shears_speed.get(&block).copied().unwrap_or(1.0);
+        } else if let Some(info) = self.tools.get(tool_item as usize) {
+            if let Some(kind) = info.kind {
+                if self.mineable[kind].binary_search(&block).is_ok() {
+                    // wooden, stone, copper, iron, golden, diamond, netherite
+                    const SPEED: [f32; 7] = [2.0, 4.0, 5.0, 6.0, 12.0, 8.0, 9.0];
+                    speed = info.tier.map(|t| SPEED[t]).unwrap_or(1.0);
+                }
+            }
+        }
+        let harvest = !d.blocks.has(state, flag::TOOL_REQUIRED) || self.tool_correct(block, tool_item);
+        speed / hard / if harvest { 30.0 } else { 100.0 }
     }
 }
 

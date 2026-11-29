@@ -63,6 +63,11 @@ impl Noises {
             self.humid.get(x, z) * 1.6,
         ]
     }
+
+    #[inline]
+    fn cave_sample(&self, wx: f32, wy: f32, wz: f32) -> [f32; 3] {
+        [self.cheese.get(wx, wy, wz), self.tun_a.get(wx, wy, wz), self.tun_b.get(wx, wy, wz)]
+    }
 }
 
 /// Continentalness to base ground height.
@@ -274,7 +279,7 @@ pub fn carve(n: &Noises, grid: &mut Grid, ids: &Ids, ox: i32, oz: i32, ext: &[i3
             for i in 0..5 {
                 let wx = (ox + 4 * i as i32) as f32;
                 let wz = (oz + 4 * j as i32) as f32;
-                nodes[(k * 5 + j) * 5 + i] = [n.cheese.get(wx, wy, wz), n.tun_a.get(wx, wy, wz), n.tun_b.get(wx, wy, wz)];
+                nodes[(k * 5 + j) * 5 + i] = n.cave_sample(wx, wy, wz);
             }
         }
     }

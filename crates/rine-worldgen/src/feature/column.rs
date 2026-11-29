@@ -21,19 +21,6 @@ pub struct BlockColumn {
     pub prioritize_tip: bool,
 }
 
-/// `Direction` by name, as the configs spell it.
-pub fn direction_of(name: &str) -> Result<(i32, i32, i32), String> {
-    Ok(match name {
-        "up" => (0, 1, 0),
-        "down" => (0, -1, 0),
-        "north" => (0, 0, -1),
-        "south" => (0, 0, 1),
-        "west" => (-1, 0, 0),
-        "east" => (1, 0, 0),
-        other => return Err(format!("unknown direction {other}")),
-    })
-}
-
 impl BlockColumn {
     /// Returns whether the feature reported success (`true` once any height was drawn).
     pub fn place(&self, region: &mut Region, rng: &mut WorldgenRng, origin: (i32, i32, i32)) -> bool {

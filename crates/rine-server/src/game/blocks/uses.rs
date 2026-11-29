@@ -12,7 +12,7 @@
 //! which Rine does not model), composter hopper input and output, the bell's
 //! raid glow and resonance, arrows hitting bells, particles and game events.
 
-use super::interact::{ItemOp, Res, UseCtx, UseOut};
+use super::{ItemOp, Res, UseCtx, UseOut};
 use super::props::{geti, getb, getv, seti, setb, vid, Pr};
 use super::{block_of, Beh, Rng};
 use crate::stack::Stack;

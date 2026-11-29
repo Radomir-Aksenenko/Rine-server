@@ -171,8 +171,8 @@ pub enum UseStep {
 
 /// Run one step of a right click on the block at `pos` through the block
 /// families. Effects on the player come back in the result.
-pub fn blocks_use(g: &mut Game, slot: usize, pos: BlockPos, ctx: &crate::game::blocks::interact::UseCtx, step: UseStep) -> crate::game::blocks::interact::Res {
-    use crate::game::blocks::interact::{self as bi, Res};
+pub fn blocks_use(g: &mut Game, slot: usize, pos: BlockPos, ctx: &crate::game::blocks::UseCtx, step: UseStep) -> crate::game::blocks::Res {
+    use crate::game::blocks::{interact as bi, Res};
     process(g);
     let seed = g.blocks.seed ^ g.tick.wrapping_mul(0x2545_F491_4F6C_DD1D);
     let mut rng = crate::game::blocks::Rng::derive(seed, pos.x as i64, ((pos.y as i64) << 32) ^ pos.z as i64);

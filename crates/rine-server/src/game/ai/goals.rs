@@ -59,7 +59,7 @@ pub struct PlayerSnap {
 
 /// Fast spatial lookup of alive non-spectator players for AI targeting and despawn checks.
 pub struct PlayerIndex {
-    pub list: Vec<PlayerSnap>,
+    list: Vec<PlayerSnap>,
     grid: Option<AHashMap<ChunkPos, Vec<usize>>>,
 }
 
@@ -89,6 +89,48 @@ impl PlayerIndex {
             None
         };
         Self { list, grid }
+    }
+
+    /// Nearest alive non-spectator player holding an item matching `food_mask` within `max_dist_sq`.
+    pub fn nearest_tempting(&self, pos: [f64; 3], food_mask: u8, max_dist_sq: f64) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        for p in &self.list {
+            if p.dead || p.gamemode == 3 {
+                continue;
+            }
+            let held = tempt_food_mask(p.held_main) | tempt_food_mask(p.held_off);
+            if (held & food_mask) == 0 {
+                continue;
+            }
+            let d2 = dist_sq(pos, p.pos);
+            if d2 <= max_dist_sq && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((p.slot, d2));
+            }
+        }
+        best.map(|(slot, _)| slot)
+    }
+
+    /// Earliest ray hit against alive non-spectator player bounding boxes up to `max_t`.
+    pub fn raycast_player(
+        &self,
+        start: [f64; 3],
+        vel: [f64; 3],
+        max_t: f64,
+        ray_aabb_t: impl Fn([f64; 3], [f64; 3], [f64; 6]) -> Option<f64>,
+    ) -> Option<(usize, f64)> {
+        let mut best: Option<(usize, f64)> = None;
+        for p in &self.list {
+            if p.dead || p.gamemode == 3 {
+                continue;
+            }
+            let bb = [p.pos[0] - 0.6, p.pos[1] - 0.3, p.pos[2] - 0.6, p.pos[0] + 0.6, p.pos[1] + 2.1, p.pos[2] + 0.6];
+            if let Some(t) = ray_aabb_t(start, vel, bb) {
+                if t <= max_t && best.is_none_or(|(_, bt)| t < bt) {
+                    best = Some((p.slot, t));
+                }
+            }
+        }
+        best
     }
 
     #[inline]
@@ -720,21 +762,7 @@ fn can_use<L: BlockLookup>(
                 *calm_down = (*calm_down - 2).max(0);
                 return false;
             }
-            let mut best: Option<(usize, f64)> = None;
-            for p in &players.list {
-                if p.dead || p.gamemode == 3 {
-                    continue;
-                }
-                let held = tempt_food_mask(p.held_main) | tempt_food_mask(p.held_off);
-                if (held & *food_mask) == 0 {
-                    continue;
-                }
-                let d2 = dist_sq(mob.pos, p.pos);
-                if d2 <= 100.0 && best.is_none_or(|(_, bd)| d2 < bd) {
-                    best = Some((p.slot, d2));
-                }
-            }
-            if let Some((slot, _)) = best {
+            if let Some(slot) = players.nearest_tempting(mob.pos, *food_mask, 100.0) {
                 *target_slot = Some(slot);
                 true
             } else {

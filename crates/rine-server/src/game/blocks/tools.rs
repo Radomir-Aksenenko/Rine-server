@@ -28,7 +28,7 @@ use super::fire;
 use super::bonemeal;
 use super::growth;
 use super::sapling;
-use super::interact::{ItemOp, Res, UseCtx, UseOut};
+use super::{ItemOp, Res, UseCtx, UseOut};
 use super::plants;
 use super::props::{getb, getv, has, setb, vid, Pr};
 use super::{block_id, block_of, block_tag, item_id, Rng};

@@ -424,15 +424,20 @@ pub(super) fn add_hopper(st: &mut State, pos: BlockPos, h: Hopper) {
     }
 }
 
+/// Narrow chunk lookup interface so `blockinv` flushes dirty containers without
+/// depending on `World`.
+pub trait ChunkAccess {
+    fn chunk_mut(&mut self, cp: ChunkPos) -> Option<&mut rine_world::chunk::Chunk>;
+}
+
 /// Writes changed containers into their chunks' block entity NBT.
-pub(super) fn flush(st: &mut State, world: &mut super::world::World) {
+pub(super) fn flush<W: ChunkAccess>(st: &mut State, world: &mut W) {
     if st.dirty.is_empty() {
         return;
     }
     let dirty: Vec<BlockPos> = st.dirty.drain().collect();
     for pos in dirty {
-        let Some(slot) = world.chunks.get_mut(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
-        let ch = &mut slot.chunk;
+        let Some(ch) = world.chunk_mut(ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
         let state = ch.get(pos.x & 15, pos.y, pos.z & 15);
         let ty = blockent::type_of_block(blocks().block_of(state).id);
         let Some(ty) = ty else { continue };
@@ -461,7 +466,7 @@ pub(super) fn flush(st: &mut State, world: &mut super::world::World) {
 }
 
 /// Before a chunk is saved and dropped: write its containers, then forget them.
-pub fn chunk_unloading(world: &mut super::world::World, cp: ChunkPos) {
+pub fn chunk_unloading<W: ChunkAccess>(world: &mut W, cp: ChunkPos) {
     let mut st = lock_state();
     flush(&mut st, world);
     let inside = |p: &BlockPos| (p.x >> 4) == cp.x && (p.z >> 4) == cp.z;
@@ -472,7 +477,7 @@ pub fn chunk_unloading(world: &mut super::world::World, cp: ChunkPos) {
 }
 
 /// Before every chunk is saved.
-pub fn flush_all(world: &mut super::world::World) {
+pub fn flush_all<W: ChunkAccess>(world: &mut W) {
     let mut st = lock_state();
     flush(&mut st, world);
 }

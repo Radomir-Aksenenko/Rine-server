@@ -4,6 +4,7 @@ mod config;
 mod game;
 mod net;
 mod out;
+mod playerdata;
 mod stack;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,11 +36,10 @@ fn main() -> anyhow::Result<()> {
         let r = running.clone();
         let _ = ctrlc_hook(move || r.store(false, Ordering::Relaxed));
     }
-    let mut game = game::Game::new(shared.clone(), new_rx, wake_rx, running.clone());
+    let game = game::Game::new(shared.clone(), new_rx, wake_rx, running.clone());
     let (console_tx, console_rx) = crossbeam_channel::unbounded::<String>();
-    game.console_rx = Some(console_rx);
     tracing::info!("spawn at {:?}", game.spawn);
-    let game_thread = std::thread::Builder::new().name("game".into()).spawn(move || game.run())?;
+    let game_thread = std::thread::Builder::new().name("game".into()).spawn(move || game.run_with_console(console_rx))?;
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("net").build()?;
     rt.spawn(async move {

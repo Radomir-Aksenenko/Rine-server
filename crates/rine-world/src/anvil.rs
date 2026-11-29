@@ -131,7 +131,6 @@ struct AnvilRegionFile {
     timestamps: [u32; 1024],
     used: Vec<bool>,
     free_hint: usize,
-    last_touch: u64,
 }
 
 impl AnvilRegionFile {
@@ -175,7 +174,7 @@ impl AnvilRegionFile {
         }
         let free_hint = (HEADER_SECTORS..used.len()).find(|&i| !used[i]).unwrap_or(used.len());
         let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        Some(Self { file, dir, writable, offsets, timestamps, used, free_hint, last_touch: 0 })
+        Some(Self { file, dir, writable, offsets, timestamps, used, free_hint })
     }
 
     fn open_or_create(path: &Path) -> Option<Self> {
@@ -199,7 +198,6 @@ impl AnvilRegionFile {
             timestamps: [0u32; 1024],
             used: vec![true; HEADER_SECTORS],
             free_hint: HEADER_SECTORS,
-            last_touch: 0,
         })
     }
 
@@ -357,6 +355,24 @@ impl AnvilRegionFile {
         self.used.resize(off + need, false);
         off
     }
+
+    fn sync_if_writable(&self) {
+        if self.writable {
+            let _ = self.file.sync_data();
+        }
+    }
+
+    fn allocated_chunks(&self, rx: i32, rz: i32) -> Vec<ChunkPos> {
+        let mut out = Vec::new();
+        for slot in 0..1024 {
+            if self.offsets[slot] != 0 {
+                let lx = (slot & 31) as i32;
+                let lz = (slot >> 5) as i32;
+                out.push(ChunkPos::new(rx * 32 + lx, rz * 32 + lz));
+            }
+        }
+        out
+    }
 }
 
 fn read_up_to(file: &mut File, buf: &mut [u8]) -> Option<usize> {
@@ -439,10 +455,21 @@ fn decompress_lz4_java(src: &[u8], dst: &mut Vec<u8>) -> bool {
     !dst.is_empty()
 }
 
+struct CachedAnvilRegion {
+    file: Mutex<AnvilRegionFile>,
+    last_touch: AtomicU64,
+}
+
+impl CachedAnvilRegion {
+    fn new(file: AnvilRegionFile) -> Self {
+        Self { file: Mutex::new(file), last_touch: AtomicU64::new(0) }
+    }
+}
+
 /// Thread-safe bounded cache of open vanilla Anvil `.mca` region files.
 pub struct AnvilStore {
     dirs: Vec<PathBuf>,
-    regions: RwLock<AHashMap<(i32, i32), Option<Arc<Mutex<AnvilRegionFile>>>>>,
+    regions: RwLock<AHashMap<(i32, i32), Option<Arc<CachedAnvilRegion>>>>,
     clock: AtomicU64,
 }
 
@@ -490,7 +517,7 @@ impl AnvilStore {
         self.dirs[0].join(name)
     }
 
-    fn get_region(&self, key: (i32, i32), create: bool) -> Option<Arc<Mutex<AnvilRegionFile>>> {
+    fn get_region(&self, key: (i32, i32), create: bool) -> Option<Arc<CachedAnvilRegion>> {
         if !create {
             if let Some(entry) = self.regions.read().get(&key) {
                 return entry.clone();
@@ -514,7 +541,7 @@ impl AnvilStore {
                 .iter()
                 .filter_map(|(k, v)| v.as_ref().map(|arc| (*k, arc)))
                 .filter(|(_, arc)| Arc::strong_count(arc) == 1)
-                .min_by_key(|(_, arc)| arc.try_lock().map_or(u64::MAX, |r| r.last_touch))
+                .min_by_key(|(_, arc)| arc.last_touch.load(Ordering::Relaxed))
                 .map(|(k, _)| k);
             if let Some(k) = victim {
                 map.remove(&k);
@@ -523,11 +550,11 @@ impl AnvilStore {
 
         let opened = if create {
             let path = self.resolve_write_path(key);
-            AnvilRegionFile::open_or_create(&path).map(|rf| Arc::new(Mutex::new(rf)))
+            AnvilRegionFile::open_or_create(&path).map(|rf| Arc::new(CachedAnvilRegion::new(rf)))
         } else {
             self.resolve_existing_path(key)
                 .and_then(|path| AnvilRegionFile::open_existing(&path))
-                .map(|rf| Arc::new(Mutex::new(rf)))
+                .map(|rf| Arc::new(CachedAnvilRegion::new(rf)))
         };
         let ret = opened.clone();
         map.insert(key, opened);
@@ -540,9 +567,8 @@ impl AnvilStore {
         with_anvil_scratch(|sc| {
             let ok = {
                 let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-                let mut g = rf.lock();
-                g.last_touch = touch;
-                g.read_chunk_nbt(pos, sc)
+                rf.last_touch.store(touch, Ordering::Relaxed);
+                rf.file.lock().read_chunk_nbt(pos, sc)
             };
             if !ok {
                 return None;
@@ -564,20 +590,16 @@ impl AnvilStore {
             sc.raw.clear();
             tag.write_named(&mut sc.raw, "");
             let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut g = rf.lock();
-            g.last_touch = touch;
-            g.write_chunk_nbt(chunk.pos, &sc.raw, &mut sc.comp)
+            rf.last_touch.store(touch, Ordering::Relaxed);
+            rf.file.lock().write_chunk_nbt(chunk.pos, &sc.raw, &mut sc.comp)
         })
     }
 
     /// Flushes any writable open `.mca` region files to disk.
     pub fn flush(&self) {
-        let open: Vec<Arc<Mutex<AnvilRegionFile>>> = self.regions.read().values().filter_map(|v| v.as_ref().cloned()).collect();
+        let open: Vec<Arc<CachedAnvilRegion>> = self.regions.read().values().filter_map(|v| v.as_ref().cloned()).collect();
         for rf in open {
-            let g = rf.lock();
-            if g.writable {
-                let _ = g.file.sync_data();
-            }
+            rf.file.lock().sync_if_writable();
         }
     }
 
@@ -587,15 +609,7 @@ impl AnvilStore {
         let Some(rf) = self.get_region(region_key(probe), false) else {
             return Vec::new();
         };
-        let g = rf.lock();
-        let mut out = Vec::new();
-        for slot in 0..1024 {
-            if g.offsets[slot] != 0 {
-                let lx = (slot & 31) as i32;
-                let lz = (slot >> 5) as i32;
-                out.push(ChunkPos::new(rx * 32 + lx, rz * 32 + lz));
-            }
-        }
+        let out = rf.file.lock().allocated_chunks(rx, rz);
         out
     }
 }

@@ -557,6 +557,13 @@ impl World {
     }
 }
 
+impl super::blockinv::ChunkAccess for World {
+    #[inline]
+    fn chunk_mut(&mut self, cp: ChunkPos) -> Option<&mut Chunk> {
+        self.chunks.get_mut(&cp).map(|s| &mut *s.chunk)
+    }
+}
+
 #[inline]
 fn light_snapshot(c: &Chunk) -> Chunk {
     let mut tmp = Chunk::new(c.pos);

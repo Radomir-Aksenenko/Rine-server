@@ -66,7 +66,8 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::overworld::{ChunkBlocks, Overworld};
-use column::{direction_of, BlockColumn, Layer};
+use column::{BlockColumn, Layer};
+use shape::direction_of;
 use heightmap::WgHeights;
 use disk::Disk;
 use ice::BlueIce;

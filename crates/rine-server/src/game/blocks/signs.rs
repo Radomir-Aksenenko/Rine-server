@@ -11,7 +11,7 @@
 //! `sign_update` packet, the editor packet and block entity updates. The
 //! caller applies `SignOp` effects from `UseOut` (see `game/interact.rs`).
 
-use super::interact::{ItemOp, Res, UseCtx, UseOut};
+use super::{ItemOp, Res, UseCtx, UseOut};
 use super::props::{self, Pr};
 use super::{block_of, block_tag, default_state, item_id, Beh, PlaceCtx, Rng};
 use crate::game::redstone::data::{self as rd, DOWN, EAST, NORTH, SOUTH, UP, WEST};
@@ -985,7 +985,7 @@ pub fn handle_update(g: &mut Game, slot: usize, pos: BlockPos, lines: Vec<String
 #[cfg(test)]
 mod tests {
     use super::super::testw::World;
-    use super::super::interact::UseCtx;
+    use super::super::UseCtx;
     use super::*;
 
     fn bp(x: i32, y: i32, z: i32) -> BlockPos {

@@ -106,6 +106,7 @@ struct Bot {
     opts: BotOpts,
     state: State,
     dec: FrameDecoder,
+    threshold: i32,
     registries: u32,
     registry_log: Vec<(String, u32)>,
     tag_registries: u32,
@@ -139,6 +140,7 @@ impl Bot {
             opts,
             state: State::Connect,
             dec: FrameDecoder::default(),
+            threshold: -1,
             registries: 0,
             registry_log: Vec::new(),
             tag_registries: 0,
@@ -172,7 +174,7 @@ impl Bot {
         f: impl FnOnce(&mut BytesMut),
     ) -> Result<()> {
         let body = packet(id, f);
-        let frame = encode_frame(&body, self.dec.threshold);
+        let frame = encode_frame(&body, self.threshold);
         wr.write_all(&frame.0).await?;
         Ok(())
     }
@@ -204,7 +206,8 @@ impl Bot {
             lid::C_COMPRESSION => {
                 let threshold = r.varint()?;
                 // Both directions switch once the server has sent this packet.
-                self.dec.threshold = threshold;
+                self.threshold = threshold;
+                self.dec.set_compression(threshold);
                 println!("[{}] login: compression threshold {threshold}", self.name);
             }
             lid::C_FINISHED => {
@@ -602,85 +605,87 @@ fn print_login(name: &str, r: &mut Reader) -> Result<()> {
     Ok(())
 }
 
-async fn session(bot: &mut Bot, addr: &str, seconds: f64) -> Result<()> {
-    let (host, port_str) = addr.rsplit_once(':').context("address must be host:port")?;
-    let port: u16 = port_str.parse().context("bad port")?;
+impl Bot {
+    async fn run_session(&mut self, addr: &str, seconds: f64) -> Result<()> {
+        let (host, port_str) = addr.rsplit_once(':').context("address must be host:port")?;
+        let port: u16 = port_str.parse().context("bad port")?;
 
-    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-        .await
-        .context("connect timeout")??;
-    stream.set_nodelay(true)?;
-    let (mut rd, mut wr) = stream.into_split();
+        let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
+            .await
+            .context("connect timeout")??;
+        stream.set_nodelay(true)?;
+        let (mut rd, mut wr) = stream.into_split();
 
-    // The run window starts at connect.
-    let deadline = TokioInstant::now() + Duration::from_secs_f64(seconds);
-    let sleep = tokio::time::sleep_until(deadline);
-    tokio::pin!(sleep);
-    let mut ticker = tokio::time::interval(MOVE_INTERVAL);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // The run window starts at connect.
+        let deadline = TokioInstant::now() + Duration::from_secs_f64(seconds);
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        let mut ticker = tokio::time::interval(MOVE_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    bot.send_pkt(&mut wr, 0, |b| {
-        b.w_varint(rine_protocol::PROTOCOL_VERSION);
-        b.w_str(host);
-        b.w_u16(port);
-        b.w_varint(2); // intent: LOGIN
-    })
-    .await?;
-    bot.state = State::Login;
+        self.send_pkt(&mut wr, 0, |b| {
+            b.w_varint(rine_protocol::PROTOCOL_VERSION);
+            b.w_str(host);
+            b.w_u16(port);
+            b.w_varint(2); // intent: LOGIN
+        })
+        .await?;
+        self.state = State::Login;
 
-    let name = bot.name.clone();
-    bot.send_pkt(&mut wr, lid::S_HELLO, |b| {
-        b.w_str(&name);
-        b.w_uuid(Uuid::new_v4());
-    })
-    .await?;
+        let name = self.name.clone();
+        self.send_pkt(&mut wr, lid::S_HELLO, |b| {
+            b.w_str(&name);
+            b.w_uuid(Uuid::new_v4());
+        })
+        .await?;
 
-    let mut buf = BytesMut::with_capacity(16 * 1024);
-    loop {
-        // Deadline for the next queued command; far away when none is pending.
-        let cmd_at = bot
-            .next_cmd_at
-            .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86_400));
-        let cmd_sleep = tokio::time::sleep_until(cmd_at);
-        tokio::pin!(cmd_sleep);
-        tokio::select! {
-            res = rd.read_buf(&mut buf) => {
-                let n = res?;
-                if n == 0 {
-                    bot.note_once("connection closed by server".to_string());
-                    break;
-                }
-                bot.bytes_rx += n as u64;
-                bot.dec.feed(&buf);
-                buf.clear();
-                while let Some(pkt) = bot.dec.next()? {
-                    let id = Reader::new(&pkt).varint().unwrap_or(-1);
-                    let st = bot.state;
-                    let keep = bot
-                        .on_packet(&mut wr, &pkt)
-                        .await
-                        .with_context(|| format!("{st:?} packet id={id} len={}", pkt.len()))?;
-                    if !keep {
-                        return Ok(());
+        let mut buf = BytesMut::with_capacity(16 * 1024);
+        loop {
+            // Deadline for the next queued command; far away when none is pending.
+            let cmd_at = self
+                .next_cmd_at
+                .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86_400));
+            let cmd_sleep = tokio::time::sleep_until(cmd_at);
+            tokio::pin!(cmd_sleep);
+            tokio::select! {
+                res = rd.read_buf(&mut buf) => {
+                    let n = res?;
+                    if n == 0 {
+                        self.note_once("connection closed by server".to_string());
+                        break;
+                    }
+                    self.bytes_rx += n as u64;
+                    self.dec.feed(&buf);
+                    buf.clear();
+                    while let Some(pkt) = self.dec.next()? {
+                        let id = Reader::new(&pkt).varint().unwrap_or(-1);
+                        let st = self.state;
+                        let keep = self
+                            .on_packet(&mut wr, &pkt)
+                            .await
+                            .with_context(|| format!("{st:?} packet id={id} len={}", pkt.len()))?;
+                        if !keep {
+                            return Ok(());
+                        }
                     }
                 }
+                _ = ticker.tick(), if self.state == State::Play && self.teleported => {
+                    self.tick_move(&mut wr).await?;
+                }
+                _ = &mut cmd_sleep, if self.next_cmd_at.is_some() => {
+                    self.fire_cmd(&mut wr).await?;
+                }
+                _ = &mut sleep => break,
             }
-            _ = ticker.tick(), if bot.state == State::Play && bot.teleported => {
-                bot.tick_move(&mut wr).await?;
-            }
-            _ = &mut cmd_sleep, if bot.next_cmd_at.is_some() => {
-                bot.fire_cmd(&mut wr).await?;
-            }
-            _ = &mut sleep => break,
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Runs one bot until `seconds` elapse or the server disconnects it.
 pub async fn run_bot(addr: String, name: String, opts: BotOpts, seconds: f64) -> Report {
     let mut bot = Bot::new(name, opts);
-    if let Err(e) = session(&mut bot, &addr, seconds).await {
+    if let Err(e) = bot.run_session(&addr, seconds).await {
         bot.note_once(format!("error: {e:#}"));
     }
     bot.report()

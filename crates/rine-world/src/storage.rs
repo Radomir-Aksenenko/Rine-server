@@ -53,7 +53,6 @@ struct RegionFile {
     entries: [(u32, u32); 1024],
     used: Vec<bool>,
     free_hint: usize,
-    last_touch: u64,
 }
 
 impl RegionFile {
@@ -86,7 +85,7 @@ impl RegionFile {
             }
         }
         let free_hint = (HEADER_SECTORS as usize..used.len()).find(|&i| !used[i]).unwrap_or(used.len());
-        Some(Self { file, entries, used, free_hint, last_touch: 0 })
+        Some(Self { file, entries, used, free_hint })
     }
 
     fn open_or_create(path: &Path, magic: &[u8; 8]) -> Option<Self> {
@@ -107,7 +106,6 @@ impl RegionFile {
             entries: [(0, 0); 1024],
             used: vec![true; HEADER_SECTORS as usize],
             free_hint: HEADER_SECTORS as usize,
-            last_touch: 0,
         })
     }
 
@@ -224,13 +222,38 @@ impl RegionFile {
         }
         self.entries[slot] = (0, 0);
     }
+
+    #[inline]
+    fn slot_flag(&self, slot: usize) -> Option<bool> {
+        let (off, word) = self.entries[slot];
+        if off >= HEADER_SECTORS && (word & LEN_MASK) > 0 {
+            Some((word & FLAG_BIT) != 0)
+        } else {
+            None
+        }
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
+}
+
+struct CachedRegion {
+    file: Mutex<RegionFile>,
+    last_touch: AtomicU64,
+}
+
+impl CachedRegion {
+    fn new(file: RegionFile) -> Self {
+        Self { file: Mutex::new(file), last_touch: AtomicU64::new(0) }
+    }
 }
 
 pub(crate) struct RegionPool {
     root: PathBuf,
     ext: &'static str,
     magic: [u8; 8],
-    regions: RwLock<AHashMap<(i32, i32), Arc<Mutex<RegionFile>>>>,
+    regions: RwLock<AHashMap<(i32, i32), Arc<CachedRegion>>>,
     clock: AtomicU64,
 }
 
@@ -253,7 +276,7 @@ impl RegionPool {
         self.root.join(format!("r.{rx}.{rz}.{}", self.ext))
     }
 
-    fn get_region(&self, key: (i32, i32), create: bool) -> Option<Arc<Mutex<RegionFile>>> {
+    fn get_region(&self, key: (i32, i32), create: bool) -> Option<Arc<CachedRegion>> {
         if let Some(rf) = self.regions.read().get(&key).cloned() {
             return Some(rf);
         }
@@ -269,14 +292,14 @@ impl RegionPool {
             let victim = map
                 .iter()
                 .filter(|(_, v)| Arc::strong_count(v) == 1)
-                .min_by_key(|(_, v)| v.try_lock().map_or(u64::MAX, |r| r.last_touch))
+                .min_by_key(|(_, v)| v.last_touch.load(Ordering::Relaxed))
                 .map(|(k, _)| *k);
             if let Some(k) = victim {
                 map.remove(&k);
             }
         }
         let rf = if create { RegionFile::open_or_create(&path, &self.magic)? } else { RegionFile::open_existing(&path, &self.magic)? };
-        let arc = Arc::new(Mutex::new(rf));
+        let arc = Arc::new(CachedRegion::new(rf));
         map.insert(key, arc.clone());
         Some(arc)
     }
@@ -284,17 +307,16 @@ impl RegionPool {
     pub(crate) fn load_slot(&self, p: ChunkPos, out: &mut Vec<u8>) -> bool {
         let Some(rf) = self.get_region(Self::key(p), false) else { return false };
         let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut g = rf.lock();
-        g.last_touch = touch;
-        g.read_chunk(Self::slot(p), out)
+        rf.last_touch.store(touch, Ordering::Relaxed);
+        let ok = rf.file.lock().read_chunk(Self::slot(p), out);
+        ok
     }
 
     pub(crate) fn save_slot(&self, p: ChunkPos, payload: &[u8], flag: bool) {
         let Some(rf) = self.get_region(Self::key(p), true) else { return };
         let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut g = rf.lock();
-        g.last_touch = touch;
-        let _ = g.write_chunk(Self::slot(p), payload, flag);
+        rf.last_touch.store(touch, Ordering::Relaxed);
+        let _ = rf.file.lock().write_chunk(Self::slot(p), payload, flag);
     }
 
     pub(crate) fn save_slot_padded(&self, p: ChunkPos, buf: &mut Vec<u8>, payload_len: usize, flag: bool) {
@@ -304,36 +326,29 @@ impl RegionPool {
             buf.resize(padded_len, 0);
         }
         let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut g = rf.lock();
-        g.last_touch = touch;
-        let _ = g.write_chunk_padded(Self::slot(p), &buf[..padded_len], payload_len, flag);
+        rf.last_touch.store(touch, Ordering::Relaxed);
+        let _ = rf.file.lock().write_chunk_padded(Self::slot(p), &buf[..padded_len], payload_len, flag);
     }
 
     pub(crate) fn slot_flag(&self, p: ChunkPos) -> Option<bool> {
         let rf = self.get_region(Self::key(p), false)?;
         let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut g = rf.lock();
-        g.last_touch = touch;
-        let (off, word) = g.entries[Self::slot(p)];
-        if off >= HEADER_SECTORS && (word & LEN_MASK) > 0 {
-            Some((word & FLAG_BIT) != 0)
-        } else {
-            None
-        }
+        rf.last_touch.store(touch, Ordering::Relaxed);
+        let flag = rf.file.lock().slot_flag(Self::slot(p));
+        flag
     }
 
     pub(crate) fn clear_slot(&self, p: ChunkPos) {
         let Some(rf) = self.get_region(Self::key(p), false) else { return };
         let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut g = rf.lock();
-        g.last_touch = touch;
-        g.clear_slot(Self::slot(p));
+        rf.last_touch.store(touch, Ordering::Relaxed);
+        rf.file.lock().clear_slot(Self::slot(p));
     }
 
     pub(crate) fn flush(&self) {
-        let open: Vec<Arc<Mutex<RegionFile>>> = self.regions.read().values().cloned().collect();
+        let open: Vec<Arc<CachedRegion>> = self.regions.read().values().cloned().collect();
         for rf in open {
-            let _ = rf.lock().file.sync_data();
+            let _ = rf.file.lock().sync_data();
         }
     }
 }

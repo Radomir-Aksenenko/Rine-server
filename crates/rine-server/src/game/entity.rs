@@ -1011,18 +1011,7 @@ pub fn tick(g: &mut Game) {
                         }
                     }
                     let max_t = best_block_t.unwrap_or(1.0);
-                    let mut best_player: Option<(usize, f64)> = None;
-                    for p in &player_idx.list {
-                        if p.dead || p.gamemode == 3 {
-                            continue;
-                        }
-                        let bb = [p.pos[0] - 0.6, p.pos[1] - 0.3, p.pos[2] - 0.6, p.pos[0] + 0.6, p.pos[1] + 2.1, p.pos[2] + 0.6];
-                        if let Some(t) = ray_aabb_t(start, vel, bb) {
-                            if t <= max_t && best_player.is_none_or(|(_, bt)| t < bt) {
-                                best_player = Some((p.slot, t));
-                            }
-                        }
-                    }
+                    let best_player = player_idx.raycast_player(start, vel, max_t, ray_aabb_t);
                     if let Some((slot, _t)) = best_player {
                         let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
                         let final_dmg = (speed * f64::from(*damage)).ceil().max(1.0) as f32;

@@ -285,7 +285,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
         }
         _ => Default::default(),
     };
-    let uctx = super::blocks::interact::UseCtx {
+    let uctx = super::blocks::UseCtx {
         item: stack.item,
         count: stack.count,
         damage: stack.damage,
@@ -301,7 +301,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
         sign,
     };
     {
-        use super::blocks::interact::Res;
+        use super::blocks::Res;
         use super::redstone::UseStep;
         let mut res = Res::Pass;
         if !sneaking || stack.is_empty() {
@@ -390,9 +390,9 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
     }
 }
 
-/// Effects of a block use on the player (`blocks::interact::UseOut`).
-fn apply_use(g: &mut Game, slot: usize, inv_slot: usize, o: super::blocks::interact::UseOut) {
-    use super::blocks::interact::ItemOp;
+/// Effects of a block use on the player (`blocks::UseOut`).
+fn apply_use(g: &mut Game, slot: usize, inv_slot: usize, o: super::blocks::UseOut) {
+    use super::blocks::ItemOp;
     let mut drop: Vec<Stack> = Vec::new();
     match o.item {
         ItemOp::Keep => {}

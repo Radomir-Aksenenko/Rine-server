@@ -7,7 +7,7 @@
 //! The player side (range, obstruction, sleep timer, wake up, status
 //! messages) lives in `game/sleep.rs`.
 
-use super::interact::Res;
+use super::Res;
 use super::props::{getb, name, setb, Pr};
 use super::{block_of, Beh};
 use crate::game::redstone::data::{self, EAST, NORTH, SOUTH, WEST};

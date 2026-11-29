@@ -92,7 +92,7 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<Block
         "minecraft:replaceable" => Ok(BlockPredicate::Replaceable(offset_of(v)?)),
         "minecraft:inside_world_bounds" => Ok(BlockPredicate::InsideBuildHeight(offset_of(v)?[1])),
         "minecraft:has_sturdy_face" => {
-            let direction = super::column::direction_of(v["direction"].as_str().ok_or("direction")?)?;
+            let direction = super::shape::direction_of(v["direction"].as_str().ok_or("direction")?)?;
             let face = super::shape::DIRECTIONS.iter().position(|&d| d == direction).ok_or("invalid face")?;
             Ok(BlockPredicate::SturdyFace { offset: offset_of(v)?, face })
         }
