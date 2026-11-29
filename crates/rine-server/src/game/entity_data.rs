@@ -24,6 +24,12 @@ pub struct Ids {
     pub player: u16,
     pub arrow: u16,
     pub experience_orb: u16,
+    pub snowball: u16,
+    pub egg: u16,
+    pub ender_pearl: u16,
+    pub chicken: u16,
+    pub endermite: u16,
+    pub blaze: u16,
 }
 
 pub fn ids() -> &'static Ids {
@@ -38,6 +44,12 @@ pub fn ids() -> &'static Ids {
             player: id("player"),
             arrow: id("arrow"),
             experience_orb: id("experience_orb"),
+            snowball: id("snowball"),
+            egg: id("egg"),
+            ender_pearl: id("ender_pearl"),
+            chicken: id("chicken"),
+            endermite: id("endermite"),
+            blaze: id("blaze"),
         }
     })
 }
@@ -102,6 +114,15 @@ pub fn other_kind(ty: u16) -> Kind {
     }
     if ty == ids().experience_orb {
         return Kind::XpOrb { value: 1, count: 1 };
+    }
+    if ty == ids().snowball {
+        return Kind::Throwable { kind: super::entity::ThrowableKind::Snowball, owner_eid: 0 };
+    }
+    if ty == ids().egg {
+        return Kind::Throwable { kind: super::entity::ThrowableKind::Egg, owner_eid: 0 };
+    }
+    if ty == ids().ender_pearl {
+        return Kind::Throwable { kind: super::entity::ThrowableKind::EnderPearl, owner_eid: 0 };
     }
     if super::entity::ai::mobs::profile(ty).is_mob {
         return Kind::Mob(Box::new(super::entity::ai::MobState::new(ty)));
@@ -326,7 +347,7 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Value", Tag::Int(*value));
             put(&mut c, "Count", Tag::Int(*count as i32));
         }
-        Kind::Other { .. } => {}
+        Kind::Throwable { .. } | Kind::Other { .. } => {}
     }
     let mut out = Tag::Compound(c);
     for (k, v) in m.extra.iter().flat_map(Tag::entries) {
@@ -470,7 +491,7 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             *value = t.get_int_or("Value", 1).max(0);
             *count = t.get_int_or("Count", 1).clamp(1, u16::MAX as i32) as u16;
         }
-        Kind::Other { .. } => {}
+        Kind::Throwable { .. } | Kind::Other { .. } => {}
     }
 
     // Keys the type does not know are dropped, as vanilla drops them.

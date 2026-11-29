@@ -313,6 +313,7 @@ fn eat_ticks(item: u32) -> u32 {
 enum UseKind {
     Consume,
     Shield,
+    Bow,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -330,6 +331,7 @@ struct PlayerSurvival {
     eid: i32,
     using: Option<ActiveUse>,
     shield_cooldown_until: u64,
+    pearl_cooldown_until: u64,
     exhaustion: f32,
     timer: u32,
     last_pos: Option<[f64; 3]>,
@@ -346,6 +348,7 @@ impl PlayerSurvival {
             eid,
             using: None,
             shield_cooldown_until: 0,
+            pearl_cooldown_until: 0,
             exhaustion: 0.0,
             timer: 0,
             last_pos: None,
@@ -362,6 +365,7 @@ impl PlayerSurvival {
     fn reset(&mut self) {
         self.using = None;
         self.shield_cooldown_until = 0;
+        self.pearl_cooldown_until = 0;
         self.exhaustion = 0.0;
         self.timer = 0;
         self.last_pos = None;
@@ -370,6 +374,24 @@ impl PlayerSurvival {
         self.env_cooldown = 0;
         self.hazard_cooldown = 0;
     }
+}
+
+/// Vanilla `Player.getProjectile` search order for arrows: offhand -> hotbar -> main inventory.
+fn find_arrow_slot(inv: &super::player::Inventory) -> Option<usize> {
+    if crate::combat_data::item(inv.slots[45].item).is_arrow() && !inv.slots[45].is_empty() {
+        return Some(45);
+    }
+    for s in 36..45 {
+        if !inv.slots[s].is_empty() && crate::combat_data::item(inv.slots[s].item).is_arrow() {
+            return Some(s);
+        }
+    }
+    for s in 9..36 {
+        if !inv.slots[s].is_empty() && crate::combat_data::item(inv.slots[s].item).is_arrow() {
+            return Some(s);
+        }
+    }
+    None
 }
 
 thread_local! {
@@ -533,6 +555,64 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
         return;
     }
 
+    // Bow draw (`BowItem.use`)
+    if ic.is_bow() {
+        let has_ammo = p.gamemode == 1 || find_arrow_slot(&p.inv).is_some();
+        if !has_ammo {
+            return;
+        }
+        let mut st = take_state(slot, eid);
+        st.using = Some(ActiveUse { kind: UseKind::Bow, inv_slot, item: stack.item, off_hand, start: now, ticks: 72000 });
+        put_state(slot, st);
+        let flags = LIVING_FLAG_HAND_ACTIVE | if off_hand { LIVING_FLAG_OFF_HAND } else { 0 };
+        set_living_flags(g, slot, flags);
+        return;
+    }
+
+    // Throwables (`SnowballItem`, `EggItem`, `EnderpearlItem`)
+    let throwable = if ic.is_snowball() {
+        Some((super::entity::ThrowableKind::Snowball, "minecraft:entity.snowball.throw"))
+    } else if ic.is_egg() {
+        Some((super::entity::ThrowableKind::Egg, "minecraft:entity.egg.throw"))
+    } else if ic.is_ender_pearl() {
+        Some((super::entity::ThrowableKind::EnderPearl, "minecraft:entity.ender_pearl.throw"))
+    } else {
+        None
+    };
+    if let Some((tkind, sound)) = throwable {
+        if tkind == super::entity::ThrowableKind::EnderPearl {
+            let mut st = take_state(slot, eid);
+            if now < st.pearl_cooldown_until {
+                put_state(slot, st);
+                return;
+            }
+            st.pearl_cooldown_until = now.saturating_add(20);
+            put_state(slot, st);
+        }
+        let (eye, yaw, pitch, vel, on_ground, creative) = (p.eye(), p.yaw, p.pitch, p.vel, p.on_ground, p.gamemode == 1);
+        if !creative {
+            let s = &mut p.inv.slots[inv_slot];
+            s.count -= 1;
+            if s.count <= 0 {
+                *s = crate::stack::Stack::EMPTY;
+            }
+            let sid = p.inv.state_id;
+            let cur = p.inv.slots[inv_slot];
+            p.send(out::container_slot(0, sid, inv_slot as i16, &cur));
+        }
+        if tkind == super::entity::ThrowableKind::EnderPearl {
+            p.send(out::cooldown("minecraft:ender_pearl", 20));
+        }
+        let seed = now.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
+        g.entities.spawn_throwable(&mut g.next_eid, tkind, eid, eye, yaw, pitch, vel, on_ground, seed);
+        let pitch_snd = 0.4 / (super::entity::rand_f64(seed) as f32 * 0.4 + 0.8);
+        super::track::sound_near(g, sound, SOUND_NEUTRAL, eye, 0.5, pitch_snd, None);
+        if !creative {
+            super::track::equipment_changed(g, slot);
+        }
+        return;
+    }
+
     // Milk bucket & honey bottle are always drinkable even at full hunger
     let consume_spec = crate::combat_data::consume(stack.item);
     let can_drink = consume_spec.is_some_and(|c| c.is_drink);
@@ -551,14 +631,53 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
     set_living_flags(g, slot, flags);
 }
 
-/// player_action RELEASE_USE_ITEM (6): cancels eating/drinking or lowers shield.
+/// player_action RELEASE_USE_ITEM (6): releases bow, cancels eating/drinking, or lowers shield.
 pub fn release_use_item(g: &mut Game, slot: usize) {
+    let now = g.tick;
     let Some(eid) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.eid) else { return };
     let mut st = take_state(slot, eid);
-    let was_using = st.using.take().is_some();
+    let active = st.using.take();
     put_state(slot, st);
-    if was_using {
-        set_living_flags(g, slot, 0);
+    let Some(u) = active else { return };
+    set_living_flags(g, slot, 0);
+
+    // `BowItem.releaseUsing`
+    if u.kind == UseKind::Bow {
+        let charge = now.saturating_sub(u.start) as u32;
+        let power = crate::combat_data::bow_power_for_time(charge);
+        if power < 0.1 {
+            return;
+        }
+        let Some((eye, yaw, pitch, vel, on_ground, creative, ammo_slot)) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| {
+            if p.dead || p.gamemode == 3 || p.inv.slots[u.inv_slot].item != u.item {
+                return None;
+            }
+            let creative = p.gamemode == 1;
+            let ammo = if creative { None } else { Some(find_arrow_slot(&p.inv)?) };
+            Some((p.eye(), p.yaw, p.pitch, p.vel, p.on_ground, creative, ammo))
+        }) else {
+            return;
+        };
+        if let Some(aslot) = ammo_slot {
+            if let Some(p) = g.player(slot) {
+                let s = &mut p.inv.slots[aslot];
+                s.count -= 1;
+                if s.count <= 0 {
+                    *s = crate::stack::Stack::EMPTY;
+                }
+                let sid = p.inv.state_id;
+                let cur = p.inv.slots[aslot];
+                p.send(out::container_slot(0, sid, aslot as i16, &cur));
+            }
+            super::track::equipment_changed(g, slot);
+        }
+        let pickup = if creative { 2 } else { 1 };
+        let crit = power >= 1.0;
+        let seed = now.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
+        g.entities.spawn_player_arrow(&mut g.next_eid, eid, eye, yaw, pitch, vel, on_ground, power, pickup, crit, seed);
+        super::durability::wear(g, slot, u.inv_slot, 1);
+        let snd_pitch = 1.0 / (super::entity::rand_f64(seed) as f32 * 0.4 + 1.2) + power * 0.5;
+        super::track::sound_near(g, "minecraft:entity.arrow.shoot", SOUND_PLAYERS, eye, 1.0, snd_pitch, None);
     }
 }
 

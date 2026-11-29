@@ -111,7 +111,12 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let hand = r.varint()?;
             let seq = r.varint()?;
             let (yaw, pitch) = (r.f32()?, r.f32()?);
-            let _ = (yaw, pitch);
+            if yaw.is_finite() && pitch.is_finite() {
+                if let Some(p) = g.player(slot) {
+                    p.yaw = yaw;
+                    p.pitch = pitch;
+                }
+            }
             super::survival::use_item(g, slot, hand, seq);
         }
         S_SIGN_UPDATE => {

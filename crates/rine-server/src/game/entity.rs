@@ -23,6 +23,9 @@ use uuid::Uuid;
 #[path = "ai/mod.rs"]
 pub mod ai;
 
+pub use super::projectile::ThrowableKind;
+use super::projectile::{ArrowStepOut, MobHitSnap, ThrowableHit};
+
 #[derive(Clone, Debug)]
 pub enum Kind {
     Item { stack: Stack, pickup_delay: i32 },
@@ -30,6 +33,8 @@ pub enum Kind {
     Falling { state: u16 },
     /// Simulated arrow projectile (`AbstractArrow`).
     Arrow { owner_eid: i32, damage: f32, in_ground: bool, in_ground_time: u16, pickup: u8, crit: bool },
+    /// Simulated thrown projectile (`Snowball`, `ThrownEgg`, `ThrownEnderpearl`).
+    Throwable { kind: ThrowableKind, owner_eid: i32 },
     /// Simulated experience orb (`ExperienceOrb`).
     XpOrb { value: i32, count: u16 },
     /// Simulated living mob with vanilla AI, pathfinding, and combat state.
@@ -237,6 +242,8 @@ pub struct Entities {
     pub(super) spawn_chunks: Vec<ChunkPos>,
     pub(super) spawn_pending: Vec<(u16, [f64; 3], f32)>,
     pub(super) track_scratch: super::track::TrackScratch,
+    /// Reusable snapshot of alive mobs for projectile raycasts (empty when no projectiles are airborne).
+    mob_hit_snaps: Vec<MobHitSnap>,
 }
 
 impl Entities {
@@ -304,6 +311,90 @@ impl Entities {
             self.spawn(e);
         }
     }
+
+    /// Vanilla `BowItem.releaseUsing` -> `Projectile.shootFromRotation` for player-fired arrows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_player_arrow(
+        &mut self,
+        next_eid: &mut i32,
+        owner_eid: i32,
+        eye: [f64; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+        owner_vel: [f64; 3],
+        owner_on_ground: bool,
+        power: f32,
+        pickup: u8,
+        crit: bool,
+        seed: u64,
+    ) -> i32 {
+        let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, power * 3.0, 1.0, owner_vel, owner_on_ground, seed);
+        let pos = [eye[0], eye[1] - 0.1, eye[2]];
+        let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+        let yaw = vel[0].atan2(vel[2]).to_degrees() as f32;
+        let pitch = vel[1].atan2(horiz).to_degrees() as f32;
+        let eid = *next_eid;
+        *next_eid += 1;
+        let mut e = Ent::new(
+            eid,
+            Uuid::new_v4(),
+            super::entity_data::ids().arrow,
+            Kind::Arrow { owner_eid, damage: 2.0, in_ground: false, in_ground_time: 0, pickup, crit },
+            pos,
+            vel,
+        );
+        e.rot = [yaw, pitch];
+        e.sent_pos = pos;
+        e.sent_vel = vel;
+        e.spawn_data = owner_eid;
+        self.spawn(e);
+        eid
+    }
+
+    /// Vanilla `SnowballItem`/`EggItem`/`EnderpearlItem.use` -> `Projectile.shootFromRotation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_throwable(
+        &mut self,
+        next_eid: &mut i32,
+        kind: ThrowableKind,
+        owner_eid: i32,
+        eye: [f64; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+        owner_vel: [f64; 3],
+        owner_on_ground: bool,
+        seed: u64,
+    ) -> i32 {
+        let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, 1.5, 1.0, owner_vel, owner_on_ground, seed);
+        let pos = [eye[0], eye[1] - 0.1, eye[2]];
+        let ids = super::entity_data::ids();
+        let ty = match kind {
+            ThrowableKind::Snowball => ids.snowball,
+            ThrowableKind::Egg => ids.egg,
+            ThrowableKind::EnderPearl => ids.ender_pearl,
+        };
+        let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+        let yaw = vel[0].atan2(vel[2]).to_degrees() as f32;
+        let pitch = vel[1].atan2(horiz).to_degrees() as f32;
+        let eid = *next_eid;
+        *next_eid += 1;
+        let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::Throwable { kind, owner_eid }, pos, vel);
+        e.rot = [yaw, pitch];
+        e.sent_pos = pos;
+        e.sent_vel = vel;
+        e.spawn_data = owner_eid;
+        self.spawn(e);
+        eid
+    }
+
+    /// Discards all in-flight ender pearls belonging to `owner_eid` (`ender_pearls_vanish_on_death`).
+    pub fn discard_ender_pearls_of(&mut self, owner_eid: i32) {
+        for e in &mut self.list {
+            if !e.removed && matches!(e.kind, Kind::Throwable { kind: ThrowableKind::EnderPearl, owner_eid: oe } if oe == owner_eid) {
+                e.removed = true;
+            }
+        }
+    }
 }
 
 /// Packs spawn + metadata frames for an entity into a single contiguous `Bytes` buffer.
@@ -336,7 +427,10 @@ pub fn spawn_frame_packed(e: &Ent) -> Bytes {
         Kind::XpOrb { value, .. } => {
             push_framed(&mut buf, &out::Meta::new(e.eid).varint(8, *value).finish());
         }
-        Kind::Falling { .. } | Kind::Arrow { .. } | Kind::Other { .. } => {}
+        Kind::Arrow { crit: true, .. } => {
+            push_framed(&mut buf, &out::Meta::new(e.eid).byte(8, 1).finish());
+        }
+        Kind::Falling { .. } | Kind::Arrow { .. } | Kind::Throwable { .. } | Kind::Other { .. } => {}
     }
     if let Some(m) = &e.spawn_meta {
         buf.extend_from_slice(m);
@@ -789,34 +883,6 @@ pub(super) fn push_framed(dst: &mut BytesMut, payload: &[u8]) {
     }
 }
 
-#[inline]
-fn ray_aabb_t(origin: [f64; 3], dir: [f64; 3], bb: [f64; 6]) -> Option<f64> {
-    let mut tmin = 0.0_f64;
-    let mut tmax = 1.0_f64;
-    for axis in 0..3 {
-        let d = dir[axis];
-        let o = origin[axis];
-        if d.abs() < 1e-12 {
-            if o < bb[axis] || o > bb[axis + 3] {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / d;
-            let mut t1 = (bb[axis] - o) * inv;
-            let mut t2 = (bb[axis + 3] - o) * inv;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-    Some(tmin)
-}
-
 pub fn tick(g: &mut Game) {
     let mut pt = Instant::now();
     let mut pf: Vec<(&'static str, f64)> = Vec::new();
@@ -893,6 +959,25 @@ pub fn tick(g: &mut Game) {
     };
     let ent_meta = &g.ent_meta;
 
+    let mut mob_snaps = std::mem::take(&mut g.entities.mob_hit_snaps);
+    mob_snaps.clear();
+    let has_airborne_proj = g.entities.list.iter().any(|e| {
+        !e.removed && matches!(e.kind, Kind::Arrow { in_ground: false, .. } | Kind::Throwable { .. })
+    });
+    if has_airborne_proj {
+        for (idx, e) in g.entities.list.iter().enumerate() {
+            if e.removed {
+                continue;
+            }
+            if let Kind::Mob(m) = &e.kind {
+                if !m.dead && m.health > 0.0 {
+                    let (w, h) = e.size();
+                    mob_snaps.push(MobHitSnap { ent_idx: idx, eid: e.eid, pos: e.pos, hw: w * 0.5 + 0.3, h: h + 0.3 });
+                }
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Fx {
         explode: Vec<[f64; 3]>,
@@ -901,7 +986,9 @@ pub fn tick(g: &mut Game) {
         mob_attacks: Vec<(usize, f32, i32, [f64; 3])>,
         shoot_arrows: Vec<(i32, ai::goals::ArrowShoot)>,
         arrow_hits_player: Vec<(usize, f32, i32, [f64; 3])>,
+        arrow_hits_mob: Vec<(usize, f32, i32, [f64; 3], [f64; 3])>,
         arrow_block_hits: Vec<[f64; 3]>,
+        throwable_hits: Vec<ThrowableHit>,
         deaths: Vec<(i32, u16, [f64; 3], u64)>,
         poofs: Vec<i32>,
         hurt_events: Vec<(i32, &'static str)>,
@@ -989,84 +1076,60 @@ pub fn tick(g: &mut Game) {
                     }
                     return (fx, cache);
                 }
-                if let Kind::Arrow { owner_eid, damage, in_ground, in_ground_time, .. } = &mut e.kind {
+                if let Kind::Arrow { owner_eid, damage, in_ground, in_ground_time, crit, .. } = &mut e.kind {
                     use ai::path_type::BlockLookup as _;
-                    let blocks = &rine_data::get().blocks;
-                    if *in_ground {
-                        let bx = e.pos[0].floor() as i32;
-                        let by = e.pos[1].floor() as i32;
-                        let bz = e.pos[2].floor() as i32;
-                        let st = cache.get_block(bx, by, bz);
-                        if blocks.shapes[blocks.state(st).shape as usize].is_empty() {
-                            *in_ground = false;
-                            *in_ground_time = 0;
-                            e.vel = [0.0; 3];
-                        } else {
-                            *in_ground_time += 1;
-                            if *in_ground_time >= 1200 {
-                                e.removed = true;
+                    let vel_before = e.vel;
+                    let pos_before = e.pos;
+                    let out = super::projectile::step_arrow(
+                        e.eid,
+                        e.age,
+                        e.no_gravity,
+                        &mut e.pos,
+                        &mut e.vel,
+                        &mut e.rot,
+                        &mut e.removed,
+                        *owner_eid,
+                        *damage,
+                        in_ground,
+                        in_ground_time,
+                        crit,
+                        tick_num,
+                        &mob_snaps,
+                        |x, y, z| cache.get_block(x, y, z),
+                        |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
+                        |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
+                    );
+                    match out {
+                        ArrowStepOut::None => {}
+                        ArrowStepOut::HitPlayer { slot, damage } => fx.arrow_hits_player.push((slot, damage, *owner_eid, pos_before)),
+                        ArrowStepOut::HitMob { ent_idx, damage } => fx.arrow_hits_mob.push((ent_idx, damage, *owner_eid, pos_before, vel_before)),
+                        ArrowStepOut::HitBlock { pos, cleared_crit } => {
+                            if cleared_crit {
+                                fx.meta_frames.push((e.eid, out::frame(out::Meta::new(e.eid).byte(8, 0).finish())));
                             }
-                        }
-                        return (fx, cache);
-                    }
-                    let start = e.pos;
-                    let vel = e.vel;
-                    let mut best_block_t: Option<f64> = None;
-                    let steps = 4usize;
-                    for s in 1..=steps {
-                        let t = s as f64 / steps as f64;
-                        let px = start[0] + vel[0] * t;
-                        let py = start[1] + vel[1] * t;
-                        let pz = start[2] + vel[2] * t;
-                        let bx = px.floor() as i32;
-                        let by = py.floor() as i32;
-                        let bz = pz.floor() as i32;
-                        let st = cache.get_block(bx, by, bz);
-                        let shape = blocks.state(st).shape as usize;
-                        if shape != 0 {
-                            let lx = px - bx as f64;
-                            let ly = py - by as f64;
-                            let lz = pz - bz as f64;
-                            let hit_shape = if shape == 1 {
-                                true
-                            } else {
-                                blocks.shapes[shape].iter().any(|bb| lx >= bb[0] as f64 && lx <= bb[3] as f64 && ly >= bb[1] as f64 && ly <= bb[4] as f64 && lz >= bb[2] as f64 && lz <= bb[5] as f64)
-                            };
-                            if hit_shape {
-                                best_block_t = Some(t);
-                                break;
-                            }
+                            fx.arrow_block_hits.push(pos);
                         }
                     }
-                    let max_t = best_block_t.unwrap_or(1.0);
-                    let best_player = player_idx.raycast_player(start, vel, max_t, ray_aabb_t);
-                    if let Some((slot, _t)) = best_player {
-                        let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
-                        let final_dmg = (speed * f64::from(*damage)).ceil().max(1.0) as f32;
-                        fx.arrow_hits_player.push((slot, final_dmg, *owner_eid, e.pos));
-                        e.removed = true;
-                        return (fx, cache);
-                    }
-                    if let Some(t) = best_block_t {
-                        e.pos = [start[0] + vel[0] * t, start[1] + vel[1] * t, start[2] + vel[2] * t];
-                        e.vel = [0.0; 3];
-                        *in_ground = true;
-                        *in_ground_time = 0;
-                        fx.arrow_block_hits.push(e.pos);
-                        return (fx, cache);
-                    }
-                    e.pos = [start[0] + vel[0], start[1] + vel[1], start[2] + vel[2]];
-                    let cur_st = cache.get_block(e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32);
-                    let in_water = (ai::path_type::table().flags(cur_st) & ai::path_type::PT_WATER) != 0;
-                    let drag = if in_water { 0.6 } else { 0.99 };
-                    e.vel[0] *= drag;
-                    e.vel[1] = e.vel[1] * drag - if e.no_gravity { 0.0 } else { 0.05 };
-                    e.vel[2] *= drag;
-                    let horiz = (e.vel[0] * e.vel[0] + e.vel[2] * e.vel[2]).sqrt();
-                    e.rot[0] = (e.vel[0].atan2(e.vel[2]).to_degrees()) as f32;
-                    e.rot[1] = (e.vel[1].atan2(horiz).to_degrees()) as f32;
-                    if e.pos[1] < (rine_world::MIN_Y - 64) as f64 {
-                        e.removed = true;
+                    return (fx, cache);
+                }
+                if let Kind::Throwable { kind, owner_eid } = e.kind {
+                    use ai::path_type::BlockLookup as _;
+                    if let Some(hit) = super::projectile::step_throwable(
+                        e.eid,
+                        e.age,
+                        e.no_gravity,
+                        &mut e.pos,
+                        &mut e.vel,
+                        &mut e.removed,
+                        kind,
+                        owner_eid,
+                        tick_num,
+                        &mob_snaps,
+                        |x, y, z| cache.get_block(x, y, z),
+                        |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
+                        |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
+                    ) {
+                        fx.throwable_hits.push(hit);
                     }
                     return (fx, cache);
                 }
@@ -1188,7 +1251,7 @@ pub fn tick(g: &mut Game) {
                             fx.land.push((BlockPos::new(cell.x, y, cell.z), *state, e.eid));
                         }
                     }
-                    Kind::Mob(_) | Kind::Arrow { .. } | Kind::XpOrb { .. } | Kind::Other { .. } => {}
+                    Kind::Mob(_) | Kind::Arrow { .. } | Kind::Throwable { .. } | Kind::XpOrb { .. } | Kind::Other { .. } => {}
                 }
                 // TNT on the ground with no velocity is at rest: sleep it
                 if matches!(e.kind, Kind::Tnt { .. }) && !e.removed && e.on_ground && e.vel == [0.0; 3] {
@@ -1205,7 +1268,9 @@ pub fn tick(g: &mut Game) {
             a.mob_attacks.extend(b.mob_attacks);
             a.shoot_arrows.extend(b.shoot_arrows);
             a.arrow_hits_player.extend(b.arrow_hits_player);
+            a.arrow_hits_mob.extend(b.arrow_hits_mob);
             a.arrow_block_hits.extend(b.arrow_block_hits);
+            a.throwable_hits.extend(b.throwable_hits);
             a.deaths.extend(b.deaths);
             a.poofs.extend(b.poofs);
             a.hurt_events.extend(b.hurt_events);
@@ -1216,6 +1281,7 @@ pub fn tick(g: &mut Game) {
     g.entities.wakes_scratch = wakes;
     g.entities.near_scratch = near_sc;
     g.entities.sim_chunks_scratch = sim_chunks;
+    g.entities.mob_hit_snaps = mob_snaps;
 
     pf.push(("physics", lap_ms(&mut pt)));
 
@@ -1263,8 +1329,144 @@ pub fn tick(g: &mut Game) {
         super::interact::damage_from_projectile(g, pslot, dmg, owner_eid, pos);
         super::track::sound_near(g, "minecraft:entity.arrow.hit_player", 0, pos, 1.0, 1.2, None);
     }
+    for (midx, dmg, owner_eid, pos, _vel) in fx.arrow_hits_mob {
+        let shooter_slot = g.by_eid.get(&owner_eid).copied();
+        let tick_now = g.tick;
+        let Some((mid, mty, mpos, mut rng_seed, res)) = g.entities.list.get_mut(midx).and_then(|e| {
+            if e.removed {
+                return None;
+            }
+            let mid = e.eid;
+            let mty = e.ty;
+            let mpos = e.pos;
+            let on_g = e.on_ground;
+            let mut v = e.vel;
+            let inv = g.ent_meta.get(&mid).is_some_and(|m| m.invulnerable);
+            let Kind::Mob(mob) = &mut e.kind else { return None };
+            let res = ai::hurt_mob(mob, mpos, &mut v, on_g, inv, dmg, "arrow", shooter_slot, Some(pos), tick_now);
+            e.vel = v;
+            Some((mid, mty, mpos, mob.rng, res))
+        }) else {
+            continue;
+        };
+        if res.applied {
+            if res.took_full {
+                super::interact::broadcast_entity_damage(g, mid, "arrow", (owner_eid != 0).then_some(owner_eid));
+                g.entities.extra.push((mid, out::frame(out::entity_motion(mid, res.knock_vel[0], res.knock_vel[1], res.knock_vel[2]))));
+            }
+            if res.died {
+                g.entities.extra.push((mid, out::frame(out::entity_event(mid, 3))));
+                if mob_loot {
+                    for st in ai::mob_drops(mty, &mut rng_seed) {
+                        spawn_item(
+                            g,
+                            [mpos[0], mpos[1] + 0.5, mpos[2]],
+                            [(rand_f64(rng_seed) - 0.5) * 0.2, 0.2, (rand_f64(rng_seed ^ 1) - 0.5) * 0.2],
+                            st,
+                            10,
+                        );
+                    }
+                    if shooter_slot.is_some() {
+                        let xp = crate::combat_data::mob_xp_drop(mty, rng_seed);
+                        if xp > 0 {
+                            g.entities.spawn_xp_orbs(&mut g.next_eid, mpos, xp, rng_seed);
+                        }
+                    }
+                }
+            }
+        }
+        super::track::sound_near(g, "minecraft:entity.arrow.hit", 0, pos, 1.0, 1.2, None);
+    }
     for pos in fx.arrow_block_hits {
         super::track::sound_near(g, "minecraft:entity.arrow.hit", 0, pos, 1.0, 1.2, None);
+    }
+    let ids = super::entity_data::ids();
+    for hit in fx.throwable_hits {
+        match hit.kind {
+            ThrowableKind::Snowball => {
+                g.entities.extra.push((hit.eid, out::frame(out::entity_event(hit.eid, 3))));
+                if let Some(midx) = hit.hit_mob {
+                    let shooter_slot = g.by_eid.get(&hit.owner_eid).copied();
+                    let tick_now = g.tick;
+                    if let Some((mid, mty, mpos, mut rng_seed, res)) = g.entities.list.get_mut(midx).and_then(|e| {
+                        if e.removed {
+                            return None;
+                        }
+                        let dmg = if e.ty == ids.blaze { 3.0 } else { 0.0 };
+                        let mid = e.eid;
+                        let mty = e.ty;
+                        let mpos = e.pos;
+                        let on_g = e.on_ground;
+                        let mut v = e.vel;
+                        let inv = g.ent_meta.get(&mid).is_some_and(|m| m.invulnerable);
+                        let Kind::Mob(mob) = &mut e.kind else { return None };
+                        let res = ai::hurt_mob(mob, mpos, &mut v, on_g, inv, dmg, "thrown", shooter_slot, Some(hit.hit_pos), tick_now);
+                        e.vel = v;
+                        Some((mid, mty, mpos, mob.rng, res))
+                    }) {
+                        if res.applied && res.took_full {
+                            super::interact::broadcast_entity_damage(g, mid, "thrown", (hit.owner_eid != 0).then_some(hit.owner_eid));
+                            g.entities.extra.push((mid, out::frame(out::entity_motion(mid, res.knock_vel[0], res.knock_vel[1], res.knock_vel[2]))));
+                        }
+                        if res.died {
+                            g.entities.extra.push((mid, out::frame(out::entity_event(mid, 3))));
+                            if mob_loot {
+                                for st in ai::mob_drops(mty, &mut rng_seed) {
+                                    spawn_item(g, [mpos[0], mpos[1] + 0.5, mpos[2]], [(rand_f64(rng_seed) - 0.5) * 0.2, 0.2, (rand_f64(rng_seed ^ 1) - 0.5) * 0.2], st, 10);
+                                }
+                                if shooter_slot.is_some() {
+                                    let xp = crate::combat_data::mob_xp_drop(mty, rng_seed);
+                                    if xp > 0 {
+                                        g.entities.spawn_xp_orbs(&mut g.next_eid, mpos, xp, rng_seed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ThrowableKind::Egg => {
+                g.entities.extra.push((hit.eid, out::frame(out::entity_event(hit.eid, 3))));
+                // Vanilla `ThrownEgg.onHit`: 1/8 chance to hatch 1 baby chicken; 1/32 of that -> 4 baby chickens
+                if (hit.seed % 8) == 0 && ids.chicken != 0 {
+                    let count = if ((hit.seed >> 3) % 32) == 0 { 4 } else { 1 };
+                    for _ in 0..count {
+                        let cid = spawn_mob(g, ids.chicken, hit.hit_pos);
+                        if let Some(slot_i) = g.entities.slot_of(cid) {
+                            if let Kind::Mob(m) = &mut g.entities.list[slot_i].kind {
+                                m.is_baby = true;
+                            }
+                        }
+                    }
+                }
+            }
+            ThrowableKind::EnderPearl => {
+                let Some(&owner_slot) = g.by_eid.get(&hit.owner_eid) else { continue };
+                let Some((pre_pos, yaw, pitch)) = g.players.get(owner_slot).and_then(|o| o.as_ref()).and_then(|p| {
+                    if !p.dead && p.gamemode != 3 {
+                        Some((p.pos, p.yaw, p.pitch))
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+                if let Some(p) = g.player(owner_slot) {
+                    p.teleport(hit.old_pos[0], hit.old_pos[1], hit.old_pos[2], yaw, pitch);
+                }
+                super::track::sound_near(g, "minecraft:entity.player.teleport", 7, hit.old_pos, 1.0, 1.0, None);
+                static PORTAL_PARTICLE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+                if let Some(pid) = *PORTAL_PARTICLE.get_or_init(|| rine_data::get().registries.id("minecraft:particle_type", "minecraft:portal")) {
+                    let f = out::frame(out::level_particles(pid, false, hit.old_pos, [0.5, 1.0, 0.5], 0.5, 32));
+                    super::track::send_near(g, hit.old_pos, 32.0, None, &f);
+                }
+                if rand_f64(hit.seed) < 0.05 && g.rules.bool("spawn_mobs") && difficulty > 0 && ids.endermite != 0 {
+                    spawn_mob(g, ids.endermite, pre_pos);
+                }
+                super::interact::damage(g, owner_slot, 5.0, "ender_pearl");
+                let _ = hit.hit_player;
+            }
+        }
     }
 
     // ---- item merging (every 10 ticks) and pickup, both via one item index
@@ -1406,7 +1608,12 @@ fn item_cell(p: [f64; 3]) -> [i32; 3] {
 fn fill_item_cells(cells: &mut Vec<([i32; 3], usize)>, list: &[Ent]) {
     cells.clear();
     for (i, e) in list.iter().enumerate() {
-        if !e.removed && matches!(e.kind, Kind::Item { .. } | Kind::XpOrb { .. }) {
+        if !e.removed
+            && matches!(
+                e.kind,
+                Kind::Item { .. } | Kind::XpOrb { .. } | Kind::Arrow { in_ground: true, pickup: 1 | 2, .. }
+            )
+        {
             cells.push((item_cell(e.pos), i));
         }
     }
@@ -1526,6 +1733,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
     }
     let mut picks: Vec<(usize, i32, Stack)> = Vec::new();
     let mut xp_picks: Vec<(usize, i32, i32)> = Vec::new();
+    let mut arrow_picks: Vec<(usize, i32, u8)> = Vec::new();
     {
         let ents = &g.entities;
         for p in g.players.iter().flatten() {
@@ -1558,6 +1766,14 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
                         let dz = e.pos[2] - p.pos[2];
                         if dx.abs() < 0.85 && dy >= -0.35 && dy <= 2.1 && dz.abs() < 0.85 {
                             xp_picks.push((p.slot, e.eid, *value));
+                        }
+                    }
+                    Kind::Arrow { in_ground: true, pickup, .. } if *pickup == 1 || (*pickup == 2 && p.gamemode == 1) => {
+                        let dx = e.pos[0] - p.pos[0];
+                        let dy = e.pos[1] - p.pos[1];
+                        let dz = e.pos[2] - p.pos[2];
+                        if dx.abs() < 0.7 && dy >= -0.3 && dy <= 2.0 && dz.abs() < 0.7 {
+                            arrow_picks.push((p.slot, e.eid, *pickup));
                         }
                     }
                     _ => {}
@@ -1599,6 +1815,46 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
             }
         }
         super::track::equipment_changed(g, slot);
+    }
+
+    // `AbstractArrow.playerTouch`: pick up in-ground arrows
+    if !arrow_picks.is_empty() {
+        static ARROW_ITEM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let arrow_item = *ARROW_ITEM.get_or_init(|| rine_data::get().items.by_name("arrow").map_or(0, |i| i.id));
+        for (slot, arrow_eid, mode) in arrow_picks {
+            if !taken.insert(arrow_eid) {
+                continue;
+            }
+            let Some(p) = g.player(slot) else { continue };
+            let creative = p.gamemode == 1;
+            let picked = if mode == 1 {
+                if creative {
+                    true
+                } else {
+                    arrow_item != 0 && p.inv.add(Stack::new(arrow_item, 1)) == 0
+                }
+            } else {
+                creative
+            };
+            if !picked {
+                taken.remove(&arrow_eid);
+                continue;
+            }
+            let collector = p.eid;
+            if mode == 1 && !creative {
+                let inv = p.inventory_packet();
+                p.send(inv);
+            }
+            let f = out::frame(out::take_item(arrow_eid, collector, 1));
+            g.entities.extra.push((arrow_eid, f.clone()));
+            if let Some(p) = g.player(slot) {
+                p.out.push(f);
+            }
+            if let Some(i) = g.entities.slot_of(arrow_eid) {
+                g.entities.list[i].removed = true;
+            }
+            super::track::equipment_changed(g, slot);
+        }
     }
 
     // `ExperienceOrb.playerTouch`: takeXpDelay = 2, take packet, award XP, pickup sound

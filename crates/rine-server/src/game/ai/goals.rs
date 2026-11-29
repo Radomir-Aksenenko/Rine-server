@@ -48,6 +48,7 @@ pub struct ArrowShoot {
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerSnap {
     pub slot: usize,
+    pub eid: i32,
     pub pos: [f64; 3],
     pub eye_y: f64,
     pub width: f32,
@@ -69,6 +70,7 @@ impl PlayerIndex {
         for p in players.iter().flatten() {
             list.push(PlayerSnap {
                 slot: p.slot,
+                eid: p.eid,
                 pos: p.pos,
                 eye_y: p.pos[1] + if p.sneaking { 1.27 } else { 1.62 },
                 width: 0.6,
@@ -111,16 +113,18 @@ impl PlayerIndex {
     }
 
     /// Earliest ray hit against alive non-spectator player bounding boxes up to `max_t`.
+    /// When `skip_eid != 0`, the player with that entity id is ignored (e.g. projectile owner).
     pub fn raycast_player(
         &self,
         start: [f64; 3],
         vel: [f64; 3],
         max_t: f64,
+        skip_eid: i32,
         ray_aabb_t: impl Fn([f64; 3], [f64; 3], [f64; 6]) -> Option<f64>,
     ) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
         for p in &self.list {
-            if p.dead || p.gamemode == 3 {
+            if p.dead || p.gamemode == 3 || (skip_eid != 0 && p.eid == skip_eid) {
                 continue;
             }
             let bb = [p.pos[0] - 0.6, p.pos[1] - 0.3, p.pos[2] - 0.6, p.pos[0] + 0.6, p.pos[1] + 2.1, p.pos[2] + 0.6];

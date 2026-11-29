@@ -1257,6 +1257,9 @@ fn hurt(g: &mut Game, slot: usize, amount: f32, cause: &str, attacker: Option<(i
         if g.rules.bool("show_death_messages") {
             g.broadcast_msg(&death_msg);
         }
+        if g.rules.bool("ender_pearls_vanish_on_death") {
+            g.entities.discard_ender_pearls_of(eid);
+        }
 
         if !g.rules.bool("keep_inventory") {
             let (xp_pkt, drop_xp) = super::cmd::commands::experience::reset_on_death(eid);
@@ -1534,6 +1537,111 @@ mod combat_tests {
         assert_eq!(total, 17, "expected 17 XP picked up, got {total}");
         assert_eq!(lvl, 2, "17 XP should reach level 2 (7 + 9 = 16)");
         assert_eq!(g.players[s0].as_ref().unwrap().xp_pickup_cooldown, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bow_hits_mob_arrow_pickup_and_ender_pearl_teleport() {
+        let (mut g, s0, s1, _rxs, _txs, dir) = make_game("proj");
+        let data = rine_data::get();
+        let bow_id = data.items.by_name("bow").unwrap().id;
+        let arrow_id = data.items.by_name("arrow").unwrap().id;
+        let pearl_id = data.items.by_name("ender_pearl").unwrap().id;
+        let cow_ty = data.entities.id("cow").unwrap() as u16;
+
+        let pos0 = g.players[s0].as_ref().unwrap().pos;
+        g.players[s1].as_mut().unwrap().pos = [pos0[0] + 20.0, pos0[1], pos0[2]];
+        let sc = rine_world::ChunkPos::of_block(pos0[0] as i32, pos0[2] as i32);
+        g.world.request(sc);
+        while !g.world.chunks.contains_key(&sc) {
+            let t = g.tick;
+            g.world.collect_loaded(t);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Clear space & place flat floor in front of player (facing +Z, yaw=0, pitch=0)
+        let stone = data.blocks.default_state("stone");
+        let bx = pos0[0].floor() as i32;
+        let by = pos0[1].floor() as i32;
+        let bz = pos0[2].floor() as i32;
+        for z in (bz - 1)..(bz + 12) {
+            for x in (bx - 1)..=(bx + 1) {
+                g.world.set_block(BlockPos::new(x, by - 1, z), stone);
+                for y in by..(by + 4) {
+                    g.world.set_block(BlockPos::new(x, y, z), 0);
+                }
+            }
+        }
+        // Place solid wall at bz + 8 for ender pearl impact
+        for x in (bx - 1)..=(bx + 1) {
+            for y in by..(by + 4) {
+                g.world.set_block(BlockPos::new(x, y, bz + 8), stone);
+            }
+        }
+
+        // 1. Bow full charge (20 ticks) hits cow in front of alice
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+            p.held = 0;
+            p.inv.slots[36] = Stack::new(bow_id, 1);
+            p.inv.slots[37] = Stack::new(arrow_id, 5);
+        }
+        super::super::survival::use_item(&mut g, s0, 0, 1);
+        for _ in 0..20 {
+            g.do_tick();
+        }
+        let cow_eid = entity::spawn_mob(&mut g, cow_ty, [pos0[0], pos0[1], pos0[2] + 4.0]);
+        super::super::survival::release_use_item(&mut g, s0);
+        // Arrow consumed + bow damaged by 1
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[37].count, 4);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[36].damage, 1);
+        assert!(g.entities.list.iter().any(|e| matches!(e.kind, entity::Kind::Arrow { crit: true, pickup: 1, .. })));
+
+        // Step a few ticks until arrow hits cow
+        for _ in 0..6 {
+            g.do_tick();
+        }
+        let cow_hp = g.entities.get(cow_eid).and_then(|e| match &e.kind {
+            entity::Kind::Mob(m) => Some(m.health),
+            _ => None,
+        });
+        assert!(cow_hp.is_some_and(|hp| hp < 10.0), "expected cow hurt by arrow, got {cow_hp:?}");
+
+        // 2. Stuck in-ground arrow (embedded in the floor block at player's feet) is picked up
+        let stuck_eid = entity::spawn_arrow(&mut g, 0, [pos0[0], by as f64 - 0.05, pos0[2]], [0.0; 3], 2.0, 1, false);
+        if let Some(i) = g.entities.slot_of(stuck_eid) {
+            if let entity::Kind::Arrow { in_ground, .. } = &mut g.entities.list[i].kind {
+                *in_ground = true;
+            }
+        }
+        g.do_tick();
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[37].count, 5, "arrow should be picked up");
+        assert!(g.entities.get(stuck_eid).is_none(), "picked-up arrow should be removed");
+
+        // 3. Ender pearl throw teleports owner, deals 5.0 fall damage, enforces 20-tick cooldown
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.health = 20.0;
+            p.hurt_cooldown = 0;
+            p.yaw = 0.0;
+            p.pitch = 0.0;
+            p.held = 2;
+            p.inv.slots[38] = Stack::new(pearl_id, 2);
+        }
+        let start_z = g.players[s0].as_ref().unwrap().pos[2];
+        super::super::survival::use_item(&mut g, s0, 0, 2);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[38].count, 1);
+        // Immediate second throw blocked by 20-tick cooldown
+        super::super::survival::use_item(&mut g, s0, 0, 3);
+        assert_eq!(g.players[s0].as_ref().unwrap().inv.slots[38].count, 1, "pearl cooldown must block immediate re-throw");
+        for _ in 0..12 {
+            g.do_tick();
+        }
+        let end_p = g.players[s0].as_ref().unwrap();
+        assert!(end_p.pos[2] > start_z + 3.0, "expected pearl teleport toward wall, z={}", end_p.pos[2]);
+        assert!((end_p.health - 15.0).abs() < 1e-4, "expected 5.0 ender_pearl damage, hp={}", end_p.health);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

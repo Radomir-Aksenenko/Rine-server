@@ -9,10 +9,15 @@ use rine_protocol::text::Text;
 use std::sync::OnceLock;
 
 /// Bit flags on `ItemCombat`.
-const F_SWORD: u8 = 1 << 0;
-const F_SHIELD: u8 = 1 << 1;
-const F_DISABLES_SHIELD: u8 = 1 << 2;
-const F_TOTEM: u8 = 1 << 3;
+const F_SWORD: u16 = 1 << 0;
+const F_SHIELD: u16 = 1 << 1;
+const F_DISABLES_SHIELD: u16 = 1 << 2;
+const F_TOTEM: u16 = 1 << 3;
+const F_BOW: u16 = 1 << 4;
+const F_ARROW: u16 = 1 << 5;
+const F_SNOWBALL: u16 = 1 << 6;
+const F_EGG: u16 = 1 << 7;
+const F_ENDER_PEARL: u16 = 1 << 8;
 
 /// Precomputed combat & equipment attributes for one item type.
 #[derive(Clone, Copy, Debug, Default)]
@@ -29,7 +34,7 @@ pub struct ItemCombat {
     toughness: f32,
     /// `KNOCKBACK_RESISTANCE` value when worn in `armor_slot`.
     knockback_res: f32,
-    flags: u8,
+    flags: u16,
 }
 
 impl ItemCombat {
@@ -82,6 +87,39 @@ impl ItemCombat {
     pub const fn is_totem(self) -> bool {
         self.flags & F_TOTEM != 0
     }
+
+    #[inline]
+    pub const fn is_bow(self) -> bool {
+        self.flags & F_BOW != 0
+    }
+
+    #[inline]
+    pub const fn is_arrow(self) -> bool {
+        self.flags & F_ARROW != 0
+    }
+
+    #[inline]
+    pub const fn is_snowball(self) -> bool {
+        self.flags & F_SNOWBALL != 0
+    }
+
+    #[inline]
+    pub const fn is_egg(self) -> bool {
+        self.flags & F_EGG != 0
+    }
+
+    #[inline]
+    pub const fn is_ender_pearl(self) -> bool {
+        self.flags & F_ENDER_PEARL != 0
+    }
+}
+
+/// Vanilla `BowItem.getPowerForTime(int timeHeld)`.
+#[inline]
+pub fn bow_power_for_time(ticks: u32) -> f32 {
+    let mut f = ticks as f32 / 20.0;
+    f = (f * f + f * 2.0) / 3.0;
+    f.min(1.0)
 }
 
 /// One status effect granted upon finishing a consumable item (`Consumables.java`).
@@ -253,9 +291,14 @@ fn classify_item(n: &str) -> ItemCombat {
         "trident" => { c.attack_damage_mod = 8.0; c.attack_speed_mod = -2.9; }
         "mace" => { c.attack_damage_mod = 5.0; c.attack_speed_mod = -3.4; }
 
-        // Special combat items
+        // Special combat items & projectiles
         "shield" => { c.flags |= F_SHIELD; }
         "totem_of_undying" => { c.flags |= F_TOTEM; }
+        "bow" => { c.flags |= F_BOW; }
+        "arrow" | "spectral_arrow" | "tipped_arrow" => { c.flags |= F_ARROW; }
+        "snowball" => { c.flags |= F_SNOWBALL; }
+        "egg" | "brown_egg" | "blue_egg" => { c.flags |= F_EGG; }
+        "ender_pearl" => { c.flags |= F_ENDER_PEARL; }
 
         // Armor (`ArmorMaterials.java`: boots, legs, chest, helm; toughness; knockback_resistance)
         "leather_helmet" => { c.armor_slot = 5; c.armor = 1.0; }
@@ -534,6 +577,7 @@ pub fn death_message(victim: &str, cause: &str, attacker: Option<&str>) -> Text 
     let msg_id = match cause {
         "player" | "player_attack" => "player",
         "mob_attack" | "mob_attack_no_aggro" => "mob",
+        "ender_pearl" => "fall",
         "void" | "out_of_world" => "outOfWorld",
         "in_fire" | "campfire" => "inFire",
         "on_fire" => "onFire",
@@ -631,5 +675,15 @@ mod tests {
         assert_eq!(mob_xp_drop(zombie_ty, 0), 5);
         assert!((1..=3).contains(&mob_xp_drop(cow_ty, 1)));
         assert_eq!(mob_xp_drop(villager_ty, 0), 0);
+
+        // Bow power curve & projectile flags (`BowItem.getPowerForTime`)
+        assert!(item(data.items.by_name("bow").unwrap().id).is_bow());
+        assert!(item(data.items.by_name("arrow").unwrap().id).is_arrow());
+        assert!(item(data.items.by_name("snowball").unwrap().id).is_snowball());
+        assert!(item(data.items.by_name("egg").unwrap().id).is_egg());
+        assert!(item(data.items.by_name("ender_pearl").unwrap().id).is_ender_pearl());
+        assert!(bow_power_for_time(0) == 0.0);
+        assert!(bow_power_for_time(2) < 0.1);
+        assert!((bow_power_for_time(20) - 1.0).abs() < 1e-6);
     }
 }

@@ -28,6 +28,7 @@ pub mod fluids;
 pub mod redstone;
 pub mod blocks;
 pub mod sleep;
+pub mod projectile;
 #[cfg(test)]
 mod bench;
 
