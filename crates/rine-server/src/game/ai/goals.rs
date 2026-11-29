@@ -1,348 +1,26 @@
-//! Zero-allocation vanilla 26.3 `GoalSelector`, goals, `RandomPos`, and Amanatides-Woo DDA `Sensing`.
+//! Zero-allocation vanilla 26.3 `GoalSelector` and all farm, combat, and boss goals.
 
 use super::control::{LookControl, MoveControl, PathNavigation};
-use super::mobs::{next_f32, next_f64, next_int, MobArchetype, MobProfile};
-use super::path_type::{floor_level, get_path_type_static, table, BlockLookup, PT_WATER};
-use crate::game::player::Player;
-use ahash::AHashMap;
-use rine_world::{ChunkPos, MAX_Y, MIN_Y};
-use std::sync::OnceLock;
+use super::mobs::{
+    next_f32, next_f64, next_int, MobArchetype, MobProfile, ROLE_AQUATIC_PREY, ROLE_BEE,
+    ROLE_CAT_OCELOT, ROLE_CHICKEN, ROLE_CREEPER, ROLE_DROWNED_GUARDIAN, ROLE_ENDERMITE, ROLE_FOX,
+    ROLE_HOGLIN, ROLE_ILLAGER, ROLE_IRON_GOLEM, ROLE_LIVING_ANY, ROLE_MONSTER, ROLE_NON_UNDEAD,
+    ROLE_PIGLIN, ROLE_RABBIT, ROLE_SHEEP, ROLE_SILVERFISH, ROLE_SKELETON_GROUP, ROLE_SMALL_SLIME,
+    ROLE_TURTLE, ROLE_VILLAGER, ROLE_WOLF, ROLE_ZOMBIE_GROUP, ROLE_ZOMBIFIED_PIGLIN,
+};
+use super::path_type::{get_path_type_static, BlockLookup};
+pub use super::sense::{
+    dist_sq, edible_grass_lut, has_line_of_sight, is_being_stared_at, land_random_pos,
+    pos_away_from, tempt_food_mask, turtle_egg_block_id, MobTarget, PlayerIndex, ProjectileShot,
+    SpecialRangedKind, TargetSnap,
+};
+use super::spatial::MobSpatialGrid;
+use rine_world::{MAX_Y, MIN_Y};
 
 pub const FLAG_MOVE: u8 = 1 << 0;
 pub const FLAG_LOOK: u8 = 1 << 1;
 pub const FLAG_JUMP: u8 = 1 << 2;
 pub const FLAG_TARGET: u8 = 1 << 3;
-
-const FOOD_WHEAT: u8 = 1 << 0;
-const FOOD_PIG: u8 = 1 << 1;
-const FOOD_SEEDS: u8 = 1 << 2;
-const FOOD_RABBIT: u8 = 1 << 3;
-
-fn tempt_food_mask(item_id: u32) -> u8 {
-    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
-    let tbl = LUT.get_or_init(|| {
-        let items = &rine_data::get().items;
-        items
-            .items
-            .iter()
-            .map(|info| match info.name.strip_prefix("minecraft:").unwrap_or(&info.name) {
-                "wheat" => FOOD_WHEAT,
-                "carrot" => FOOD_PIG | FOOD_RABBIT,
-                "potato" | "beetroot" => FOOD_PIG,
-                "golden_carrot" | "dandelion" => FOOD_RABBIT,
-                "wheat_seeds" | "melon_seeds" | "pumpkin_seeds" | "beetroot_seeds" | "torchflower_seeds" | "pitcher_pod" => FOOD_SEEDS,
-                _ => 0,
-            })
-            .collect()
-    });
-    tbl.get(item_id as usize).copied().unwrap_or(0)
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ArrowShoot {
-    pub start: [f64; 3],
-    pub vel: [f64; 3],
-    pub damage: f32,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PlayerSnap {
-    pub slot: usize,
-    pub eid: i32,
-    pub pos: [f64; 3],
-    pub eye_y: f64,
-    pub width: f32,
-    pub gamemode: u8,
-    pub dead: bool,
-    pub held_main: u32,
-    pub held_off: u32,
-}
-
-/// Fast spatial lookup of alive non-spectator players for AI targeting and despawn checks.
-pub struct PlayerIndex {
-    list: Vec<PlayerSnap>,
-    grid: Option<AHashMap<ChunkPos, Vec<usize>>>,
-}
-
-impl PlayerIndex {
-    pub fn from_players(players: &[Option<Player>]) -> Self {
-        let mut list = Vec::new();
-        for p in players.iter().flatten() {
-            list.push(PlayerSnap {
-                slot: p.slot,
-                eid: p.eid,
-                pos: p.pos,
-                eye_y: p.pos[1] + if p.sneaking { 1.27 } else { 1.62 },
-                width: 0.6,
-                gamemode: p.gamemode,
-                dead: p.dead,
-                held_main: p.inv.hotbar(p.held).item,
-                held_off: p.inv.slots[45].item,
-            });
-        }
-        let grid = if list.len() > 32 {
-            let mut g: AHashMap<ChunkPos, Vec<usize>> = AHashMap::with_capacity(list.len());
-            for (idx, p) in list.iter().enumerate() {
-                let cp = ChunkPos::of_block(p.pos[0].floor() as i32, p.pos[2].floor() as i32);
-                g.entry(cp).or_default().push(idx);
-            }
-            Some(g)
-        } else {
-            None
-        };
-        Self { list, grid }
-    }
-
-    /// Nearest alive non-spectator player holding an item matching `food_mask` within `max_dist_sq`.
-    pub fn nearest_tempting(&self, pos: [f64; 3], food_mask: u8, max_dist_sq: f64) -> Option<usize> {
-        let mut best: Option<(usize, f64)> = None;
-        for p in &self.list {
-            if p.dead || p.gamemode == 3 {
-                continue;
-            }
-            let held = tempt_food_mask(p.held_main) | tempt_food_mask(p.held_off);
-            if (held & food_mask) == 0 {
-                continue;
-            }
-            let d2 = dist_sq(pos, p.pos);
-            if d2 <= max_dist_sq && best.is_none_or(|(_, bd)| d2 < bd) {
-                best = Some((p.slot, d2));
-            }
-        }
-        best.map(|(slot, _)| slot)
-    }
-
-    /// Earliest ray hit against alive non-spectator player bounding boxes up to `max_t`.
-    /// When `skip_eid != 0`, the player with that entity id is ignored (e.g. projectile owner).
-    pub fn raycast_player(
-        &self,
-        start: [f64; 3],
-        vel: [f64; 3],
-        max_t: f64,
-        skip_eid: i32,
-        ray_aabb_t: impl Fn([f64; 3], [f64; 3], [f64; 6]) -> Option<f64>,
-    ) -> Option<(usize, f64)> {
-        let mut best: Option<(usize, f64)> = None;
-        for p in &self.list {
-            if p.dead || p.gamemode == 3 || (skip_eid != 0 && p.eid == skip_eid) {
-                continue;
-            }
-            let bb = [p.pos[0] - 0.6, p.pos[1] - 0.3, p.pos[2] - 0.6, p.pos[0] + 0.6, p.pos[1] + 2.1, p.pos[2] + 0.6];
-            if let Some(t) = ray_aabb_t(start, vel, bb) {
-                if t <= max_t && best.is_none_or(|(_, bt)| t < bt) {
-                    best = Some((p.slot, t));
-                }
-            }
-        }
-        best
-    }
-
-    #[inline]
-    pub fn by_slot(&self, slot: usize) -> Option<&PlayerSnap> {
-        self.list.iter().find(|p| p.slot == slot)
-    }
-
-    /// Nearest survival/adventure alive player squared distance (used for despawn & targeting).
-    pub fn nearest_player(&self, pos: [f64; 3], max_dist: f64, targetable_only: bool) -> Option<(&PlayerSnap, f64)> {
-        let max_sq = max_dist * max_dist;
-        let mut best: Option<(usize, f64)> = None;
-        if let Some(grid) = &self.grid {
-            let r = (max_dist / 16.0).ceil() as i32 + 1;
-            let cx = pos[0].floor() as i32 >> 4;
-            let cz = pos[2].floor() as i32 >> 4;
-            for dx in -r..=r {
-                for dz in -r..=r {
-                    if let Some(bucket) = grid.get(&ChunkPos::new(cx + dx, cz + dz)) {
-                        for &i in bucket {
-                            let p = &self.list[i];
-                            if p.gamemode == 3 || (targetable_only && (p.dead || p.gamemode == 1)) {
-                                continue;
-                            }
-                            let d2 = dist_sq(pos, p.pos);
-                            if d2 <= max_sq && best.is_none_or(|(_, bd)| d2 < bd) {
-                                best = Some((i, d2));
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            for (i, p) in self.list.iter().enumerate() {
-                if p.gamemode == 3 || (targetable_only && (p.dead || p.gamemode == 1)) {
-                    continue;
-                }
-                let d2 = dist_sq(pos, p.pos);
-                if d2 <= max_sq && best.is_none_or(|(_, bd)| d2 < bd) {
-                    best = Some((i, d2));
-                }
-            }
-        }
-        best.map(|(i, d2)| (&self.list[i], d2))
-    }
-
-    pub fn nearest_any_player_d2(&self, pos: [f64; 3]) -> Option<f64> {
-        let mut best: Option<f64> = None;
-        for p in &self.list {
-            if p.gamemode == 3 {
-                continue;
-            }
-            let d2 = dist_sq(pos, p.pos);
-            if best.is_none_or(|b| d2 < b) {
-                best = Some(d2);
-            }
-        }
-        best
-    }
-}
-
-#[inline]
-pub fn dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
-}
-
-/// Fast 3D Amanatides-Woo grid-traversal DDA line-of-sight check (`LivingEntity.hasLineOfSight`).
-pub fn has_line_of_sight<L: BlockLookup>(lookup: &mut L, from: [f64; 3], to: [f64; 3]) -> bool {
-    if dist_sq(from, to) > 128.0 * 128.0 {
-        return false;
-    }
-    let dx = to[0] - from[0];
-    let dy = to[1] - from[1];
-    let dz = to[2] - from[2];
-    let len_sq = dx * dx + dy * dy + dz * dz;
-    if len_sq < 1.0E-7 {
-        return true;
-    }
-
-    let tb = table();
-    let mut x = from[0].floor() as i32;
-    let mut y = from[1].floor() as i32;
-    let mut z = from[2].floor() as i32;
-    let end_x = to[0].floor() as i32;
-    let end_y = to[1].floor() as i32;
-    let end_z = to[2].floor() as i32;
-
-    let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
-    let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
-    let step_z = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 };
-
-    let inv_dx = if dx != 0.0 { 1.0 / dx.abs() } else { f64::INFINITY };
-    let inv_dy = if dy != 0.0 { 1.0 / dy.abs() } else { f64::INFINITY };
-    let inv_dz = if dz != 0.0 { 1.0 / dz.abs() } else { f64::INFINITY };
-
-    let mut t_max_x = if dx > 0.0 {
-        ((x as f64 + 1.0) - from[0]) * inv_dx
-    } else if dx < 0.0 {
-        (from[0] - x as f64) * inv_dx
-    } else {
-        f64::INFINITY
-    };
-    let mut t_max_y = if dy > 0.0 {
-        ((y as f64 + 1.0) - from[1]) * inv_dy
-    } else if dy < 0.0 {
-        (from[1] - y as f64) * inv_dy
-    } else {
-        f64::INFINITY
-    };
-    let mut t_max_z = if dz > 0.0 {
-        ((z as f64 + 1.0) - from[2]) * inv_dz
-    } else if dz < 0.0 {
-        (from[2] - z as f64) * inv_dz
-    } else {
-        f64::INFINITY
-    };
-
-    for step in 0..256 {
-        if step > 0 {
-            let st = lookup.get_block(x, y, z);
-            if st != 0 && (tb.flags(st) & super::path_type::PT_NO_COLLISION) == 0 {
-                // Full cube always occludes; partial colliders treated conservatively by floor_y
-                if tb.floor_y(st) >= 0.99 {
-                    return false;
-                }
-            }
-        }
-        if x == end_x && y == end_y && z == end_z {
-            return true;
-        }
-        if t_max_x < t_max_y {
-            if t_max_x < t_max_z {
-                x += step_x;
-                t_max_x += inv_dx;
-            } else {
-                z += step_z;
-                t_max_z += inv_dz;
-            }
-        } else if t_max_y < t_max_z {
-            y += step_y;
-            t_max_y += inv_dy;
-        } else {
-            z += step_z;
-            t_max_z += inv_dz;
-        }
-        if y < MIN_Y || y > MAX_Y {
-            return true;
-        }
-    }
-    true
-}
-
-/// Vanilla `DefaultRandomPos.getPos` / `LandRandomPos.getPos` (10 random candidate probes).
-pub fn land_random_pos<L: BlockLookup>(
-    lookup: &mut L,
-    rng: &mut u64,
-    pos: [f64; 3],
-    xz_range: i32,
-    y_range: i32,
-    avoid_water: bool,
-) -> Option<[i32; 3]> {
-    let tb = table();
-    let bx = pos[0].floor() as i32;
-    let by = pos[1].floor() as i32;
-    let bz = pos[2].floor() as i32;
-    let mut best: Option<([i32; 3], f32)> = None;
-
-    for _ in 0..10 {
-        let dx = next_int(rng, 2 * xz_range + 1) - xz_range;
-        let dz = next_int(rng, 2 * xz_range + 1) - xz_range;
-        let dy = next_int(rng, 2 * y_range + 1) - y_range;
-        let tx = bx + dx;
-        let mut ty = (by + dy).clamp(MIN_Y + 1, MAX_Y - 1);
-        let tz = bz + dz;
-        if !lookup.is_chunk_loaded(tx >> 4, tz >> 4) {
-            continue;
-        }
-        // Move down to ground or up out of solid
-        if (tb.flags(lookup.get_block(tx, ty, tz)) & super::path_type::PT_SOLID) != 0 {
-            while ty < MAX_Y && (tb.flags(lookup.get_block(tx, ty, tz)) & super::path_type::PT_SOLID) != 0 {
-                ty += 1;
-            }
-        } else {
-            let mut down = 0;
-            while ty > MIN_Y + 1 && lookup.get_block(tx, ty - 1, tz) == 0 && down < 6 {
-                ty -= 1;
-                down += 1;
-            }
-        }
-        if avoid_water && (tb.flags(lookup.get_block(tx, ty, tz)) & PT_WATER) != 0 {
-            continue;
-        }
-        let pt = get_path_type_static(lookup, tx, ty, tz);
-        let malus = pt.default_malus();
-        if malus < 0.0 {
-            continue;
-        }
-        // Vanilla `getWalkTargetValue` favors grass/ground at same height or higher openness
-        let score = 0.5 - malus * 0.1;
-        let _ = floor_level(lookup, tx, ty, tz);
-        if best.is_none_or(|(_, s)| score > s) {
-            best = Some(([tx, ty, tz], score));
-        }
-    }
-    best.map(|(p, _)| p)
-}
 
 #[derive(Clone, Debug)]
 pub enum GoalKind {
@@ -352,10 +30,28 @@ pub enum GoalKind {
         pos: [i32; 3],
         active: bool,
     },
+    AvoidEntity {
+        req_mask: u64,
+        avoid_players: bool,
+        max_dist: f32,
+        walk_speed: f64,
+        sprint_speed: f64,
+        threat_pos: [f64; 3],
+        dest: [i32; 3],
+        active: bool,
+    },
     Swell,
     FleeSun {
         speed_mod: f64,
         pos: [i32; 3],
+    },
+    EatBlock {
+        eat_ticks: i32,
+    },
+    TrampleTurtleEgg {
+        cooldown: i32,
+        target: Option<[i32; 3]>,
+        trample_ticks: i32,
     },
     MeleeAttack {
         speed_mod: f64,
@@ -374,8 +70,28 @@ pub enum GoalKind {
         strafing_time: i32,
         pull_ticks: i32,
     },
+    RangedSpecialAttack {
+        kind: SpecialRangedKind,
+        cooldown: i32,
+        step: u8,
+        charge: i32,
+    },
     LeapAtTarget {
         yd: f64,
+    },
+    SlimeHop {
+        jump_delay: i32,
+        target_yaw: f32,
+        direction_timer: i32,
+    },
+    SwimRandom {
+        dir: [f64; 3],
+        timer: i32,
+    },
+    FlyRandom {
+        target: [f64; 3],
+        timer: i32,
+        high_orbit: bool,
     },
     Tempt {
         speed_mod: f64,
@@ -401,12 +117,21 @@ pub enum GoalKind {
     },
     HurtByTarget {
         last_timestamp: i32,
+        alert_mask: u64,
     },
     NearestAttackablePlayer {
         random_interval: i32,
         must_see: bool,
         unseen_ticks: i32,
         spider_day_check: bool,
+        stare_only: bool,
+    },
+    NearestAttackableMob {
+        req_mask: u64,
+        forbid_mask: u64,
+        random_interval: i32,
+        must_see: bool,
+        unseen_ticks: i32,
     },
 }
 
@@ -415,19 +140,43 @@ impl GoalKind {
     pub const fn flags(&self) -> u8 {
         match self {
             GoalKind::Float => FLAG_JUMP,
-            GoalKind::Panic { .. } | GoalKind::Swell | GoalKind::FleeSun { .. } | GoalKind::WaterAvoidingRandomStroll { .. } => FLAG_MOVE,
-            GoalKind::MeleeAttack { .. } | GoalKind::RangedBowAttack { .. } | GoalKind::Tempt { .. } | GoalKind::RandomLookAround { .. } => {
-                FLAG_MOVE | FLAG_LOOK
-            }
+            GoalKind::Panic { .. }
+            | GoalKind::AvoidEntity { .. }
+            | GoalKind::Swell
+            | GoalKind::FleeSun { .. }
+            | GoalKind::TrampleTurtleEgg { .. }
+            | GoalKind::WaterAvoidingRandomStroll { .. }
+            | GoalKind::SwimRandom { .. }
+            | GoalKind::FlyRandom { .. } => FLAG_MOVE,
+            GoalKind::EatBlock { .. } => FLAG_MOVE | FLAG_LOOK | FLAG_JUMP,
+            GoalKind::MeleeAttack { .. }
+            | GoalKind::RangedBowAttack { .. }
+            | GoalKind::RangedSpecialAttack { .. }
+            | GoalKind::SlimeHop { .. }
+            | GoalKind::Tempt { .. }
+            | GoalKind::RandomLookAround { .. } => FLAG_MOVE | FLAG_LOOK,
             GoalKind::LeapAtTarget { .. } => FLAG_JUMP | FLAG_MOVE,
             GoalKind::LookAtPlayer { .. } => FLAG_LOOK,
-            GoalKind::HurtByTarget { .. } | GoalKind::NearestAttackablePlayer { .. } => FLAG_TARGET,
+            GoalKind::HurtByTarget { .. }
+            | GoalKind::NearestAttackablePlayer { .. }
+            | GoalKind::NearestAttackableMob { .. } => FLAG_TARGET,
         }
     }
 
     #[inline]
     pub const fn requires_update_every_tick(&self) -> bool {
-        matches!(self, GoalKind::Float | GoalKind::Swell | GoalKind::MeleeAttack { .. } | GoalKind::RangedBowAttack { .. })
+        matches!(
+            self,
+            GoalKind::Float
+                | GoalKind::Swell
+                | GoalKind::EatBlock { .. }
+                | GoalKind::MeleeAttack { .. }
+                | GoalKind::RangedBowAttack { .. }
+                | GoalKind::RangedSpecialAttack { .. }
+                | GoalKind::SlimeHop { .. }
+                | GoalKind::SwimRandom { .. }
+                | GoalKind::FlyRandom { .. }
+        )
     }
 }
 
@@ -442,7 +191,7 @@ pub struct GoalSlot {
 pub struct GoalSelector<const N: usize> {
     pub slots: [Option<GoalSlot>; N],
     pub len: usize,
-    pub locked_flags: [u8; 4], // index 0..4 => NONE(255) or owner slot index
+    pub locked_flags: [u8; 4],
 }
 
 impl<const N: usize> Default for GoalSelector<N> {
@@ -470,7 +219,6 @@ impl<const N: usize> GoalSelector<N> {
                 let owner = self.locked_flags[bit];
                 if owner != u8::MAX && owner as usize != slot_idx {
                     if let Some(other) = &self.slots[owner as usize] {
-                        // Lower priority number = higher precedence; vanilla Goal.isInterruptable() = true for these goals
                         if priority >= other.priority {
                             return false;
                         }
@@ -491,95 +239,467 @@ pub struct GoalMob<'a> {
     pub on_ground: bool,
     pub in_water: bool,
     pub in_lava: bool,
+    pub is_baby: bool,
     pub fire_ticks: i16,
     pub difficulty: u8,
     pub prof: &'static MobProfile,
     pub rng: &'a mut u64,
     pub vel: &'a mut [f64; 3],
+    pub y_rot: &'a mut f32,
     pub jumping: &'a mut bool,
-    pub target_player: &'a mut Option<usize>,
-    pub last_hurt_by_player: Option<usize>,
+    pub target: &'a mut Option<MobTarget>,
+    pub last_hurt_by: Option<MobTarget>,
     pub last_hurt_timestamp: i32,
     pub swell_dir: &'a mut i8,
+    pub panic_ticks: &'a mut i32,
+    pub shulker_peek: &'a mut u8,
     pub move_ctrl: &'a mut MoveControl,
     pub look_ctrl: &'a mut LookControl,
     pub nav: &'a mut PathNavigation,
-    pub attack_out: &'a mut Option<(usize, f32)>,
-    pub shoot_out: &'a mut Option<ArrowShoot>,
+    pub attack_player_out: &'a mut Option<(usize, f32)>,
+    pub attack_mob_out: &'a mut Option<(i32, f32, f32)>,
+    pub shot_out: &'a mut Option<ProjectileShot>,
+    pub eat_block_out: &'a mut Option<([i32; 3], u8)>,
+    pub trample_egg_out: &'a mut Option<[i32; 3]>,
+    pub alert_others_out: &'a mut Option<(u64, MobTarget)>,
 }
 
-pub fn register_default_goals(_ty: u16, p: &MobProfile) -> (GoalSelector<8>, GoalSelector<3>) {
-    let mut g: GoalSelector<8> = GoalSelector::default();
-    let mut t: GoalSelector<3> = GoalSelector::default();
+impl GoalMob<'_> {
+    #[inline]
+    fn resolve_target(&self, players: &PlayerIndex, mobs: &MobSpatialGrid) -> Option<TargetSnap> {
+        match (*self.target)? {
+            MobTarget::Player(slot) => {
+                let p = players.by_slot(slot)?;
+                if p.dead || p.gamemode == 1 || p.gamemode == 3 {
+                    return None;
+                }
+                Some(TargetSnap {
+                    pos: p.pos,
+                    eye_y: p.eye_y,
+                    width: p.width,
+                })
+            }
+            MobTarget::Mob(eid) => {
+                let s = mobs.by_eid(eid)?;
+                Some(TargetSnap {
+                    pos: s.pos,
+                    eye_y: s.eye_y,
+                    width: s.hw * 2.0,
+                })
+            }
+        }
+    }
+}
+
+pub fn register_default_goals(_ty: u16, p: &MobProfile) -> (GoalSelector<10>, GoalSelector<4>) {
+    let mut g: GoalSelector<10> = GoalSelector::default();
+    let mut t: GoalSelector<4> = GoalSelector::default();
+
+    let melee = |speed: f64, unseen: bool| GoalKind::MeleeAttack {
+        speed_mod: speed,
+        following_even_if_not_seen: unseen,
+        pathed_pos: [0.0; 3],
+        ticks_until_repath: 0,
+        ticks_until_attack: 0,
+    };
+    let stroll = |speed: f64| GoalKind::WaterAvoidingRandomStroll {
+        speed_mod: speed,
+        interval: 120,
+        wanted: [0; 3],
+    };
+    let look_p = |d: f32| GoalKind::LookAtPlayer {
+        look_distance: d,
+        probability: 0.02,
+        target_slot: None,
+        look_time: 0,
+    };
+    let look_r = || GoalKind::RandomLookAround {
+        rel_x: 0.0,
+        rel_z: 0.0,
+        look_time: 0,
+    };
+    let avoid = |req_mask: u64, avoid_players: bool, max_dist: f32, ws: f64, ss: f64| GoalKind::AvoidEntity {
+        req_mask,
+        avoid_players,
+        max_dist,
+        walk_speed: ws,
+        sprint_speed: ss,
+        threat_pos: [0.0; 3],
+        dest: [0; 3],
+        active: false,
+    };
+    let special = |kind: SpecialRangedKind| GoalKind::RangedSpecialAttack {
+        kind,
+        cooldown: 20,
+        step: 0,
+        charge: 0,
+    };
+    let nearest_p = |must_see: bool, spider_day: bool, stare_only: bool| GoalKind::NearestAttackablePlayer {
+        random_interval: 10,
+        must_see,
+        unseen_ticks: 0,
+        spider_day_check: spider_day,
+        stare_only,
+    };
+    let nearest_m = |req_mask: u64, forbid_mask: u64, must_see: bool| GoalKind::NearestAttackableMob {
+        req_mask,
+        forbid_mask,
+        random_interval: 10,
+        must_see,
+        unseen_ticks: 0,
+    };
 
     match p.archetype {
-        MobArchetype::PassiveAnimal => {
+        MobArchetype::PassiveAnimal | MobArchetype::Chicken | MobArchetype::CopperGolem => {
             g.add(0, GoalKind::Float);
             g.add(1, GoalKind::Panic { speed_mod: 1.25, pos: [0; 3], active: false });
             if p.tempt_food_mask != 0 {
                 g.add(3, GoalKind::Tempt { speed_mod: 1.25, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
             }
-            g.add(6, GoalKind::WaterAvoidingRandomStroll { speed_mod: p.stroll_speed_mod as f64, interval: 120, wanted: [0; 3] });
-            g.add(7, GoalKind::LookAtPlayer { look_distance: 6.0, probability: 0.02, target_slot: None, look_time: 0 });
-            g.add(8, GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 });
+            g.add(6, stroll(p.stroll_speed_mod as f64));
+            g.add(7, look_p(6.0));
+            g.add(8, look_r());
         }
-        MobArchetype::GenericPassive | MobArchetype::Aquatic | MobArchetype::FlyingAmbient => {
+        MobArchetype::Sheep => {
             g.add(0, GoalKind::Float);
-            if p.attack_damage > 0.0 {
-                g.add(3, GoalKind::MeleeAttack { speed_mod: p.attack_speed_mod as f64, following_even_if_not_seen: true, pathed_pos: [0.0; 3], ticks_until_repath: 0, ticks_until_attack: 0 });
-                t.add(1, GoalKind::HurtByTarget { last_timestamp: 0 });
-            } else {
-                g.add(1, GoalKind::Panic { speed_mod: 1.25, pos: [0; 3], active: false });
-            }
-            g.add(6, GoalKind::WaterAvoidingRandomStroll { speed_mod: p.stroll_speed_mod as f64, interval: 120, wanted: [0; 3] });
-            g.add(7, GoalKind::LookAtPlayer { look_distance: 8.0, probability: 0.02, target_slot: None, look_time: 0 });
-            g.add(8, GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 });
+            g.add(1, GoalKind::Panic { speed_mod: 1.25, pos: [0; 3], active: false });
+            g.add(3, GoalKind::Tempt { speed_mod: 1.1, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
+            g.add(5, GoalKind::EatBlock { eat_ticks: 0 });
+            g.add(6, stroll(1.0));
+            g.add(7, look_p(6.0));
+            g.add(8, look_r());
+        }
+        MobArchetype::Villager => {
+            g.add(0, GoalKind::Float);
+            g.add(1, avoid(ROLE_ZOMBIE_GROUP | ROLE_ILLAGER, false, 8.0, 0.5, 0.7));
+            g.add(2, GoalKind::Panic { speed_mod: 0.7, pos: [0; 3], active: false });
+            g.add(6, stroll(0.6));
+            g.add(7, look_p(8.0));
+            g.add(8, look_r());
+        }
+        MobArchetype::IronGolem => {
+            g.add(1, melee(1.0, true));
+            g.add(6, stroll(0.6));
+            g.add(7, look_p(6.0));
+            g.add(8, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_IRON_GOLEM });
+            t.add(2, nearest_m(ROLE_MONSTER, ROLE_CREEPER, false));
+        }
+        MobArchetype::SnowGolem => {
+            g.add(1, special(SpecialRangedKind::SnowGolem));
+            g.add(2, stroll(1.0));
+            g.add(3, look_p(6.0));
+            g.add(4, look_r());
+            t.add(1, nearest_m(ROLE_MONSTER, 0, true));
+        }
+        MobArchetype::Wolf => {
+            g.add(1, GoalKind::Float);
+            g.add(4, GoalKind::LeapAtTarget { yd: 0.4 });
+            g.add(5, melee(1.0, true));
+            g.add(8, stroll(1.0));
+            g.add(9, look_p(8.0));
+            g.add(9, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_WOLF });
+            t.add(2, nearest_m(ROLE_SHEEP | ROLE_RABBIT | ROLE_SKELETON_GROUP, 0, false));
+        }
+        MobArchetype::CatOcelot => {
+            g.add(1, GoalKind::Float);
+            g.add(2, avoid(0, true, 16.0, 0.8, 1.33));
+            g.add(4, GoalKind::LeapAtTarget { yd: 0.3 });
+            g.add(5, melee(1.0, true));
+            g.add(8, stroll(0.8));
+            g.add(9, look_p(10.0));
+            t.add(1, nearest_m(ROLE_RABBIT | ROLE_CHICKEN, 0, false));
+        }
+        MobArchetype::Fox => {
+            g.add(0, GoalKind::Float);
+            g.add(1, avoid(0, true, 16.0, 1.6, 1.4));
+            g.add(3, GoalKind::LeapAtTarget { yd: 0.4 });
+            g.add(4, melee(1.2, true));
+            g.add(6, stroll(1.0));
+            g.add(7, look_p(8.0));
+            t.add(1, nearest_m(ROLE_CHICKEN | ROLE_RABBIT, 0, false));
+        }
+        MobArchetype::PolarBear => {
+            g.add(0, GoalKind::Float);
+            g.add(1, melee(1.25, true));
+            g.add(5, stroll(1.0));
+            g.add(6, look_p(6.0));
+            g.add(7, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_m(ROLE_FOX, 0, false));
+        }
+        MobArchetype::Llama => {
+            g.add(0, GoalKind::Float);
+            g.add(2, special(SpecialRangedKind::Llama));
+            g.add(3, GoalKind::Panic { speed_mod: 1.2, pos: [0; 3], active: false });
+            g.add(6, stroll(0.7));
+            g.add(7, look_p(6.0));
+            g.add(8, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_m(ROLE_WOLF, 0, true));
+        }
+        MobArchetype::Frog => {
+            g.add(1, melee(1.2, true));
+            g.add(5, stroll(1.0));
+            g.add(7, look_p(8.0));
+            g.add(8, look_r());
+            t.add(1, nearest_m(ROLE_SMALL_SLIME, 0, true));
         }
         MobArchetype::Zombie => {
-            g.add(2, GoalKind::MeleeAttack { speed_mod: p.attack_speed_mod as f64, following_even_if_not_seen: false, pathed_pos: [0.0; 3], ticks_until_repath: 0, ticks_until_attack: 0 });
-            g.add(7, GoalKind::WaterAvoidingRandomStroll { speed_mod: 1.0, interval: 120, wanted: [0; 3] });
-            g.add(8, GoalKind::LookAtPlayer { look_distance: 8.0, probability: 0.02, target_slot: None, look_time: 0 });
-            g.add(8, GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 });
-            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0 });
-            t.add(2, GoalKind::NearestAttackablePlayer { random_interval: 10, must_see: true, unseen_ticks: 0, spider_day_check: false });
+            g.add(2, melee(1.0, false));
+            g.add(4, GoalKind::TrampleTurtleEgg { cooldown: 0, target: None, trample_ticks: 0 });
+            g.add(7, stroll(1.0));
+            g.add(8, look_p(8.0));
+            g.add(8, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_ZOMBIE_GROUP });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_VILLAGER | ROLE_IRON_GOLEM | ROLE_TURTLE, 0, true));
+        }
+        MobArchetype::ZombifiedPiglin => {
+            g.add(2, melee(1.0, false));
+            g.add(4, GoalKind::TrampleTurtleEgg { cooldown: 0, target: None, trample_ticks: 0 });
+            g.add(7, stroll(1.0));
+            g.add(8, look_p(8.0));
+            g.add(8, look_r());
+            // Neutral by default! Alerts all nearby zombified piglins when hurt.
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_ZOMBIFIED_PIGLIN });
+        }
+        MobArchetype::Piglin => {
+            g.add(0, GoalKind::Float);
+            g.add(1, avoid(ROLE_ZOMBIFIED_PIGLIN, false, 6.0, 1.0, 1.2));
+            g.add(3, melee(1.0, false));
+            g.add(6, stroll(0.6));
+            g.add(7, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_PIGLIN });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_SKELETON_GROUP | ROLE_HOGLIN, 0, true));
+        }
+        MobArchetype::PiglinBrute | MobArchetype::Vindicator | MobArchetype::Ravager => {
+            g.add(0, GoalKind::Float);
+            g.add(2, melee(1.0, false));
+            g.add(6, stroll(0.6));
+            g.add(7, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_ILLAGER });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_VILLAGER | ROLE_IRON_GOLEM, 0, true));
+        }
+        MobArchetype::Hoglin => {
+            g.add(0, GoalKind::Float);
+            g.add(2, melee(1.0, false));
+            g.add(6, stroll(0.6));
+            g.add(7, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_HOGLIN });
+            t.add(2, nearest_p(true, false, false));
+        }
+        MobArchetype::Zoglin => {
+            g.add(0, GoalKind::Float);
+            g.add(2, melee(1.0, false));
+            g.add(6, stroll(0.6));
+            t.add(1, nearest_p(true, false, false));
+            t.add(2, nearest_m(ROLE_LIVING_ANY, ROLE_CREEPER, true));
         }
         MobArchetype::Skeleton => {
+            g.add(2, avoid(ROLE_WOLF, false, 6.0, 1.0, 1.2));
             g.add(3, GoalKind::FleeSun { speed_mod: 1.0, pos: [0; 3] });
-            g.add(4, GoalKind::RangedBowAttack { speed_mod: 1.0, attack_radius_sq: 225.0, attack_time: -1, see_time: 0, strafing_cw: false, strafing_back: false, strafing_time: -1, pull_ticks: -1 });
-            g.add(5, GoalKind::WaterAvoidingRandomStroll { speed_mod: 1.0, interval: 120, wanted: [0; 3] });
-            g.add(6, GoalKind::LookAtPlayer { look_distance: 8.0, probability: 0.02, target_slot: None, look_time: 0 });
-            g.add(6, GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 });
-            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0 });
-            t.add(2, GoalKind::NearestAttackablePlayer { random_interval: 10, must_see: true, unseen_ticks: 0, spider_day_check: false });
+            g.add(4, GoalKind::RangedBowAttack {
+                speed_mod: 1.0,
+                attack_radius_sq: 225.0,
+                attack_time: -1,
+                see_time: 0,
+                strafing_cw: false,
+                strafing_back: false,
+                strafing_time: -1,
+                pull_ticks: -1,
+            });
+            g.add(5, stroll(1.0));
+            g.add(6, look_p(8.0));
+            g.add(6, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_IRON_GOLEM | ROLE_TURTLE, 0, true));
+        }
+        MobArchetype::WitherSkeleton => {
+            g.add(2, avoid(ROLE_WOLF, false, 6.0, 1.0, 1.2));
+            g.add(3, melee(1.2, false));
+            g.add(5, stroll(1.0));
+            g.add(6, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_PIGLIN | ROLE_IRON_GOLEM, 0, true));
         }
         MobArchetype::Creeper => {
             g.add(1, GoalKind::Float);
             g.add(2, GoalKind::Swell);
-            g.add(4, GoalKind::MeleeAttack { speed_mod: p.attack_speed_mod as f64, following_even_if_not_seen: false, pathed_pos: [0.0; 3], ticks_until_repath: 0, ticks_until_attack: 0 });
-            g.add(5, GoalKind::WaterAvoidingRandomStroll { speed_mod: 0.8, interval: 120, wanted: [0; 3] });
-            g.add(6, GoalKind::LookAtPlayer { look_distance: 8.0, probability: 0.02, target_slot: None, look_time: 0 });
-            g.add(6, GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 });
-            t.add(1, GoalKind::NearestAttackablePlayer { random_interval: 10, must_see: true, unseen_ticks: 0, spider_day_check: false });
-            t.add(2, GoalKind::HurtByTarget { last_timestamp: 0 });
+            g.add(3, avoid(ROLE_CAT_OCELOT, false, 6.0, 1.0, 1.2));
+            g.add(4, melee(1.0, false));
+            g.add(5, stroll(0.8));
+            g.add(6, look_p(8.0));
+            g.add(6, look_r());
+            t.add(1, nearest_p(true, false, false));
+            t.add(2, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
         }
         MobArchetype::Spider => {
             g.add(1, GoalKind::Float);
             g.add(3, GoalKind::LeapAtTarget { yd: 0.4 });
-            g.add(4, GoalKind::MeleeAttack { speed_mod: p.attack_speed_mod as f64, following_even_if_not_seen: true, pathed_pos: [0.0; 3], ticks_until_repath: 0, ticks_until_attack: 0 });
-            g.add(5, GoalKind::WaterAvoidingRandomStroll { speed_mod: 0.8, interval: 120, wanted: [0; 3] });
-            g.add(6, GoalKind::LookAtPlayer { look_distance: 8.0, probability: 0.02, target_slot: None, look_time: 0 });
-            g.add(6, GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 });
-            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0 });
-            t.add(2, GoalKind::NearestAttackablePlayer { random_interval: 10, must_see: true, unseen_ticks: 0, spider_day_check: true });
+            g.add(4, melee(1.0, true));
+            g.add(5, stroll(0.8));
+            g.add(6, look_p(8.0));
+            g.add(6, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, true, false));
+            t.add(3, nearest_m(ROLE_IRON_GOLEM, 0, true));
         }
-        MobArchetype::GenericHostile => {
+        MobArchetype::Enderman => {
+            g.add(0, GoalKind::Float);
+            g.add(2, melee(1.0, false));
+            g.add(7, stroll(1.0));
+            g.add(8, look_p(8.0));
+            g.add(8, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, false, true)); // Stare aggro!
+            t.add(3, nearest_m(ROLE_ENDERMITE, 0, true)); // Enderman farm core!
+        }
+        MobArchetype::Slime => {
             g.add(1, GoalKind::Float);
-            g.add(4, GoalKind::MeleeAttack { speed_mod: p.attack_speed_mod as f64, following_even_if_not_seen: false, pathed_pos: [0.0; 3], ticks_until_repath: 0, ticks_until_attack: 0 });
-            g.add(5, GoalKind::WaterAvoidingRandomStroll { speed_mod: 1.0, interval: 120, wanted: [0; 3] });
-            g.add(6, GoalKind::LookAtPlayer { look_distance: 8.0, probability: 0.02, target_slot: None, look_time: 0 });
-            g.add(6, GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 });
-            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0 });
-            t.add(2, GoalKind::NearestAttackablePlayer { random_interval: 10, must_see: true, unseen_ticks: 0, spider_day_check: false });
+            g.add(2, GoalKind::SlimeHop { jump_delay: 10, target_yaw: 0.0, direction_timer: 0 });
+            t.add(1, nearest_p(true, false, false));
+            t.add(2, nearest_m(ROLE_IRON_GOLEM, 0, true));
+        }
+        MobArchetype::Witch => {
+            g.add(1, GoalKind::Float);
+            g.add(2, special(SpecialRangedKind::Witch));
+            g.add(3, stroll(1.0));
+            g.add(4, look_p(8.0));
+            g.add(4, look_r());
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, false, false));
+        }
+        MobArchetype::Pillager | MobArchetype::Illusioner => {
+            g.add(0, GoalKind::Float);
+            g.add(3, GoalKind::RangedBowAttack {
+                speed_mod: 1.0,
+                attack_radius_sq: 225.0,
+                attack_time: -1,
+                see_time: 0,
+                strafing_cw: false,
+                strafing_back: false,
+                strafing_time: -1,
+                pull_ticks: -1,
+            });
+            g.add(6, stroll(0.6));
+            g.add(7, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_ILLAGER });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_VILLAGER | ROLE_IRON_GOLEM, 0, true));
+        }
+        MobArchetype::Evoker => {
+            g.add(0, GoalKind::Float);
+            g.add(2, avoid(0, true, 8.0, 0.6, 1.0));
+            g.add(3, special(SpecialRangedKind::Evoker));
+            g.add(6, stroll(0.6));
+            g.add(7, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_ILLAGER });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_VILLAGER | ROLE_IRON_GOLEM, 0, true));
+        }
+        MobArchetype::Blaze => {
+            g.add(2, special(SpecialRangedKind::Blaze));
+            g.add(5, stroll(1.0));
+            g.add(6, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, false, false));
+        }
+        MobArchetype::Ghast => {
+            g.add(2, special(SpecialRangedKind::Ghast));
+            g.add(5, GoalKind::FlyRandom { target: [0.0; 3], timer: 0, high_orbit: false });
+            t.add(1, nearest_p(false, false, false));
+        }
+        MobArchetype::Phantom => {
+            g.add(1, avoid(ROLE_CAT_OCELOT, false, 16.0, 1.0, 1.2));
+            g.add(2, melee(1.2, true));
+            g.add(5, GoalKind::FlyRandom { target: [0.0; 3], timer: 0, high_orbit: true });
+            t.add(1, nearest_p(false, false, false));
+        }
+        MobArchetype::Breeze => {
+            g.add(0, GoalKind::Float);
+            g.add(2, special(SpecialRangedKind::Breeze));
+            g.add(5, stroll(1.0));
+            g.add(6, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, false, false));
+            t.add(3, nearest_m(ROLE_IRON_GOLEM, 0, true));
+        }
+        MobArchetype::Vex => {
+            g.add(2, melee(1.2, true));
+            g.add(5, GoalKind::FlyRandom { target: [0.0; 3], timer: 0, high_orbit: false });
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(false, false, false));
+        }
+        MobArchetype::Shulker => {
+            g.add(1, special(SpecialRangedKind::Shulker));
+            g.add(2, look_p(8.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(true, false, false));
+        }
+        MobArchetype::Silverfish => {
+            g.add(1, GoalKind::Float);
+            g.add(2, melee(1.0, false));
+            g.add(5, stroll(1.0));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_SILVERFISH });
+            t.add(2, nearest_p(true, false, false));
+        }
+        MobArchetype::Guardian => {
+            g.add(2, special(SpecialRangedKind::Guardian));
+            g.add(5, GoalKind::SwimRandom { dir: [0.0; 3], timer: 0 });
+            t.add(1, nearest_p(true, false, false));
+            t.add(2, nearest_m(ROLE_AQUATIC_PREY, 0, true));
+        }
+        MobArchetype::AquaticFish | MobArchetype::AquaticSquid => {
+            g.add(2, GoalKind::SwimRandom { dir: [0.0; 3], timer: 0 });
+        }
+        MobArchetype::AquaticSmart => {
+            g.add(2, melee(1.2, true));
+            g.add(5, GoalKind::SwimRandom { dir: [0.0; 3], timer: 0 });
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_m(ROLE_AQUATIC_PREY | ROLE_DROWNED_GUARDIAN, 0, true));
+        }
+        MobArchetype::FlyingPassive => {
+            if p.attack_damage > 0.0 && (p.role_mask & ROLE_BEE) != 0 {
+                g.add(2, melee(1.2, true));
+                t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_BEE });
+            }
+            g.add(5, GoalKind::FlyRandom { target: [0.0; 3], timer: 0, high_orbit: false });
+        }
+        MobArchetype::Warden => {
+            g.add(0, GoalKind::Float);
+            g.add(2, special(SpecialRangedKind::Warden));
+            g.add(3, melee(1.2, true));
+            g.add(6, stroll(0.6));
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(false, false, false));
+            t.add(3, nearest_m(ROLE_LIVING_ANY, ROLE_MONSTER, false));
+        }
+        MobArchetype::Creaking => {
+            g.add(0, GoalKind::Float);
+            g.add(2, melee(1.0, false));
+            g.add(6, stroll(0.8));
+            t.add(1, nearest_p(true, false, false));
+        }
+        MobArchetype::WitherBoss => {
+            g.add(2, special(SpecialRangedKind::Wither));
+            g.add(5, GoalKind::FlyRandom { target: [0.0; 3], timer: 0, high_orbit: true });
+            t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
+            t.add(2, nearest_p(false, false, false));
+            t.add(3, nearest_m(ROLE_NON_UNDEAD, 0, false));
+        }
+        MobArchetype::EnderDragon => {
+            g.add(2, special(SpecialRangedKind::EnderDragon));
+            g.add(5, GoalKind::FlyRandom { target: [0.0; 3], timer: 0, high_orbit: true });
+            t.add(1, nearest_p(false, false, false));
+        }
+        MobArchetype::Giant => {
+            // Vanilla Giant has no goals by default.
         }
     }
 
@@ -591,14 +711,13 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
     mob: &mut GoalMob<'_>,
     lookup: &mut L,
     players: &PlayerIndex,
+    mobs: &MobSpatialGrid,
     tick: u64,
     is_day: bool,
 ) {
-    // Vanilla `Mob.serverAiStep` alternates goal evaluation on `(tickCount + id) % 2`.
     let full_eval = ((tick as i64 + mob.eid as i64) & 1) == 0;
 
     if full_eval {
-        // 1. Cleanup: stop running goals that can no longer continue or whose lock was stolen
         for i in 0..sel.len {
             let Some(slot) = sel.slots[i].as_mut() else { continue };
             if !slot.running {
@@ -606,7 +725,7 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
             }
             let flags = slot.kind.flags();
             let flag_locked_elsewhere = (0..4).any(|b| (flags & (1 << b)) != 0 && sel.locked_flags[b] != i as u8);
-            if flag_locked_elsewhere || !can_continue(&mut slot.kind, mob, lookup, players, tick, is_day) {
+            if flag_locked_elsewhere || !can_continue(&mut slot.kind, mob, lookup, players, mobs, tick, is_day) {
                 stop_goal(&mut slot.kind, mob);
                 slot.running = false;
                 for b in 0..4 {
@@ -617,7 +736,6 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
             }
         }
 
-        // 2. Start eligible goals that beat current flag owners by priority
         for i in 0..sel.len {
             let (flags, prio, already) = match &sel.slots[i] {
                 Some(s) => (s.kind.flags(), s.priority, s.running),
@@ -627,7 +745,7 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
                 continue;
             }
             let can = match sel.slots[i].as_mut() {
-                Some(s) => can_use(&mut s.kind, mob, lookup, players, tick, is_day),
+                Some(s) => can_use(&mut s.kind, mob, lookup, players, mobs, tick, is_day),
                 None => false,
             };
             if !can {
@@ -654,25 +772,23 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
                 }
             }
             if let Some(s) = sel.slots[i].as_mut() {
-                start_goal(&mut s.kind, mob, players);
+                start_goal(&mut s.kind, mob, players, mobs);
                 s.running = true;
             }
         }
 
-        // 3. Tick all running goals
         for i in 0..sel.len {
             if let Some(s) = sel.slots[i].as_mut() {
                 if s.running {
-                    tick_goal(&mut s.kind, mob, lookup, players, tick);
+                    tick_goal(&mut s.kind, mob, lookup, players, mobs, tick);
                 }
             }
         }
     } else {
-        // Odd ticks: only goals with `requiresUpdateEveryTick == true`
         for i in 0..sel.len {
             if let Some(s) = sel.slots[i].as_mut() {
                 if s.running && s.kind.requires_update_every_tick() {
-                    tick_goal(&mut s.kind, mob, lookup, players, tick);
+                    tick_goal(&mut s.kind, mob, lookup, players, mobs, tick);
                 }
             }
         }
@@ -694,13 +810,14 @@ fn can_use<L: BlockLookup>(
     mob: &mut GoalMob<'_>,
     lookup: &mut L,
     players: &PlayerIndex,
+    mobs: &MobSpatialGrid,
     tick: u64,
     is_day: bool,
 ) -> bool {
     match kind {
         GoalKind::Float => mob.in_water || mob.in_lava,
         GoalKind::Panic { pos, active, .. } => {
-            let hurt_recently = mob.last_hurt_by_player.is_some() && (tick as i32 - mob.last_hurt_timestamp) < 100;
+            let hurt_recently = mob.last_hurt_by.is_some() && (tick as i32 - mob.last_hurt_timestamp) < 100;
             if !hurt_recently && mob.fire_ticks <= 0 {
                 return false;
             }
@@ -712,19 +829,37 @@ fn can_use<L: BlockLookup>(
                 false
             }
         }
+        GoalKind::AvoidEntity { req_mask, avoid_players, max_dist, threat_pos, dest, active, .. } => {
+            let found = if *avoid_players {
+                players.nearest_player(mob.pos, *max_dist as f64, true).map(|(p, _)| p.pos)
+            } else {
+                mobs.nearest_matching(mob.pos, *max_dist as f64, *req_mask, 0, mob.eid, None)
+                    .map(|(s, _)| s.pos)
+            };
+            let Some(tp) = found else { return false };
+            if let Some(dp) = pos_away_from(lookup, mob.rng, mob.pos, tp, 16, 7) {
+                *threat_pos = tp;
+                *dest = dp;
+                *active = true;
+                if mob.prof.archetype == MobArchetype::Villager {
+                    *mob.panic_ticks = 100;
+                }
+                true
+            } else {
+                false
+            }
+        }
         GoalKind::Swell => {
             if *mob.swell_dir > 0 {
                 return true;
             }
-            if let Some(slot) = *mob.target_player {
-                if let Some(p) = players.by_slot(slot) {
-                    return !p.dead && p.gamemode != 3 && p.gamemode != 1 && dist_sq(mob.pos, p.pos) < 9.0;
-                }
+            if let Some(t) = mob.resolve_target(players, mobs) {
+                return dist_sq(mob.pos, t.pos) < 9.0;
             }
             false
         }
         GoalKind::FleeSun { pos, .. } => {
-            if mob.target_player.is_some() || !is_day || mob.fire_ticks <= 0 {
+            if mob.target.is_some() || !is_day || mob.fire_ticks <= 0 {
                 return false;
             }
             let bx = mob.pos[0].floor() as i32;
@@ -744,23 +879,78 @@ fn can_use<L: BlockLookup>(
             }
             false
         }
-        GoalKind::MeleeAttack { .. } | GoalKind::RangedBowAttack { .. } => {
-            let Some(slot) = *mob.target_player else { return false };
-            let Some(p) = players.by_slot(slot) else { return false };
-            !p.dead && p.gamemode != 1 && p.gamemode != 3
+        GoalKind::EatBlock { .. } => {
+            let bound = if mob.is_baby { 25 } else { 500 }; // adjustedTickDelay on 2-tick cadence
+            if next_int(mob.rng, bound) != 0 {
+                return false;
+            }
+            let bx = mob.pos[0].floor() as i32;
+            let by = mob.pos[1].floor() as i32;
+            let bz = mob.pos[2].floor() as i32;
+            edible_grass_lut(lookup.get_block(bx, by, bz)) == 1 || edible_grass_lut(lookup.get_block(bx, by - 1, bz)) == 2
         }
+        GoalKind::TrampleTurtleEgg { cooldown, target, .. } => {
+            if *cooldown > 0 {
+                *cooldown -= 2;
+                return false;
+            }
+            *cooldown = 200 + next_int(mob.rng, 200);
+            let egg_bid = turtle_egg_block_id();
+            if egg_bid == u16::MAX {
+                return false;
+            }
+            let blocks = &rine_data::get().blocks;
+            let ox = mob.pos[0].floor() as i32;
+            let oy = mob.pos[1].floor() as i32;
+            let oz = mob.pos[2].floor() as i32;
+            // Spiral search within 24x3x24 matching vanilla `RemoveBlockGoal` (bounded fast scan)
+            let mut best: Option<([i32; 3], i32)> = None;
+            for r in 0..=12 {
+                for dy in -1..=1 {
+                    let y = oy + dy;
+                    for d in -r..=r {
+                        let pts = [
+                            (ox + r, oz + d),
+                            (ox - r, oz + d),
+                            (ox + d, oz + r),
+                            (ox + d, oz - r),
+                        ];
+                        for (x, z) in pts {
+                            let st = lookup.get_block(x, y, z);
+                            if st != 0 && blocks.state(st).block == egg_bid {
+                                let d2 = (x - ox) * (x - ox) + (z - oz) * (z - oz);
+                                if best.is_none_or(|(_, bd)| d2 < bd) {
+                                    best = Some(([x, y, z], d2));
+                                }
+                            }
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+            if let Some((bp, _)) = best {
+                *target = Some(bp);
+                true
+            } else {
+                false
+            }
+        }
+        GoalKind::MeleeAttack { .. }
+        | GoalKind::RangedBowAttack { .. }
+        | GoalKind::RangedSpecialAttack { .. } => mob.resolve_target(players, mobs).is_some(),
         GoalKind::LeapAtTarget { .. } => {
             if !mob.on_ground {
                 return false;
             }
-            let Some(slot) = *mob.target_player else { return false };
-            let Some(p) = players.by_slot(slot) else { return false };
-            if p.dead || p.gamemode == 1 || p.gamemode == 3 {
-                return false;
-            }
-            let d2 = dist_sq(mob.pos, p.pos);
+            let Some(t) = mob.resolve_target(players, mobs) else { return false };
+            let d2 = dist_sq(mob.pos, t.pos);
             (4.0..=16.0).contains(&d2) && next_int(mob.rng, 3) == 0
         }
+        GoalKind::SlimeHop { .. } => true,
+        GoalKind::SwimRandom { .. } => mob.in_water,
+        GoalKind::FlyRandom { .. } => true,
         GoalKind::Tempt { food_mask, target_slot, calm_down, .. } => {
             if *calm_down > 0 {
                 *calm_down = (*calm_down - 2).max(0);
@@ -797,29 +987,48 @@ fn can_use<L: BlockLookup>(
             }
         }
         GoalKind::RandomLookAround { .. } => next_f32(mob.rng) < 0.04,
-        GoalKind::HurtByTarget { last_timestamp } => {
+        GoalKind::HurtByTarget { last_timestamp, .. } => {
             if mob.last_hurt_timestamp == *last_timestamp {
                 return false;
             }
-            let Some(slot) = mob.last_hurt_by_player else { return false };
-            let Some(p) = players.by_slot(slot) else { return false };
-            !p.dead && p.gamemode != 1 && p.gamemode != 3
+            match mob.last_hurt_by {
+                Some(MobTarget::Player(slot)) => players.by_slot(slot).is_some_and(|p| !p.dead && p.gamemode != 1 && p.gamemode != 3),
+                Some(MobTarget::Mob(eid)) => mobs.by_eid(eid).is_some(),
+                None => false,
+            }
         }
-        GoalKind::NearestAttackablePlayer { random_interval, must_see, spider_day_check, .. } => {
+        GoalKind::NearestAttackablePlayer { random_interval, must_see, spider_day_check, stare_only, .. } => {
             if *spider_day_check && !is_day_dark_enough(lookup, mob.pos, is_day) {
                 return false;
             }
             let chance = (*random_interval / 2).max(1);
-            if next_int(mob.rng, chance) != 0 {
+            if !*stare_only && next_int(mob.rng, chance) != 0 {
                 return false;
             }
             let Some((p, _)) = players.nearest_player(mob.pos, mob.prof.follow_range as f64, true) else {
                 return false;
             };
+            if *stare_only && !is_being_stared_at(mob.pos, mob.eye_y, p) {
+                return false;
+            }
             if *must_see && !has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [p.pos[0], p.eye_y, p.pos[2]]) {
                 return false;
             }
-            *mob.target_player = Some(p.slot);
+            *mob.target = Some(MobTarget::Player(p.slot));
+            true
+        }
+        GoalKind::NearestAttackableMob { req_mask, forbid_mask, random_interval, must_see, .. } => {
+            let chance = (*random_interval / 2).max(1);
+            if next_int(mob.rng, chance) != 0 {
+                return false;
+            }
+            let Some((s, _)) = mobs.nearest_matching(mob.pos, mob.prof.follow_range as f64, *req_mask, *forbid_mask, mob.eid, None) else {
+                return false;
+            };
+            if *must_see && !has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [s.pos[0], s.eye_y, s.pos[2]]) {
+                return false;
+            }
+            *mob.target = Some(MobTarget::Mob(s.eid));
             true
         }
     }
@@ -830,36 +1039,35 @@ fn can_continue<L: BlockLookup>(
     mob: &mut GoalMob<'_>,
     lookup: &mut L,
     players: &PlayerIndex,
-    tick: u64,
+    mobs: &MobSpatialGrid,
+    _tick: u64,
     is_day: bool,
 ) -> bool {
     match kind {
         GoalKind::Float => mob.in_water || mob.in_lava,
-        GoalKind::Panic { active, .. } => *active && !mob.nav.is_done(),
-        GoalKind::Swell => {
-            if *mob.swell_dir > 0 {
-                return true;
-            }
-            false
-        }
+        GoalKind::Panic { active, .. } | GoalKind::AvoidEntity { active, .. } => *active && !mob.nav.is_done(),
+        GoalKind::Swell => *mob.swell_dir > 0,
         GoalKind::FleeSun { .. } | GoalKind::WaterAvoidingRandomStroll { .. } => !mob.nav.is_done(),
+        GoalKind::EatBlock { eat_ticks } => *eat_ticks > 0,
+        GoalKind::TrampleTurtleEgg { target, .. } => {
+            let Some(bp) = *target else { return false };
+            let egg_bid = turtle_egg_block_id();
+            let st = lookup.get_block(bp[0], bp[1], bp[2]);
+            st != 0 && rine_data::get().blocks.state(st).block == egg_bid
+        }
         GoalKind::MeleeAttack { following_even_if_not_seen, .. } => {
-            let Some(slot) = *mob.target_player else { return false };
-            let Some(p) = players.by_slot(slot) else { return false };
-            if p.dead || p.gamemode == 1 || p.gamemode == 3 {
-                return false;
-            }
+            let Some(t) = mob.resolve_target(players, mobs) else { return false };
             if !*following_even_if_not_seen && mob.nav.is_done() {
                 return true;
             }
-            dist_sq(mob.pos, p.pos) <= (mob.prof.follow_range as f64 * mob.prof.follow_range as f64) + 16.0
+            dist_sq(mob.pos, t.pos) <= (mob.prof.follow_range as f64).powi(2) + 16.0
         }
-        GoalKind::RangedBowAttack { .. } => {
-            let Some(slot) = *mob.target_player else { return !mob.nav.is_done() };
-            let Some(p) = players.by_slot(slot) else { return !mob.nav.is_done() };
-            !p.dead && p.gamemode != 1 && p.gamemode != 3 || !mob.nav.is_done()
-        }
+        GoalKind::RangedBowAttack { .. } => mob.resolve_target(players, mobs).is_some() || !mob.nav.is_done(),
+        GoalKind::RangedSpecialAttack { .. } => mob.resolve_target(players, mobs).is_some(),
         GoalKind::LeapAtTarget { .. } => !mob.on_ground,
+        GoalKind::SlimeHop { .. } => true,
+        GoalKind::SwimRandom { .. } => mob.in_water,
+        GoalKind::FlyRandom { .. } => true,
         GoalKind::Tempt { food_mask, target_slot, .. } => {
             let Some(slot) = *target_slot else { return false };
             let Some(p) = players.by_slot(slot) else { return false };
@@ -878,13 +1086,11 @@ fn can_continue<L: BlockLookup>(
         }
         GoalKind::RandomLookAround { look_time, .. } => *look_time >= 0,
         GoalKind::HurtByTarget { .. } => {
-            let Some(slot) = *mob.target_player else { return false };
-            let Some(p) = players.by_slot(slot) else { return false };
-            let _ = tick;
-            !p.dead && p.gamemode != 1 && p.gamemode != 3 && dist_sq(mob.pos, p.pos) <= (mob.prof.follow_range as f64).powi(2)
+            let Some(t) = mob.resolve_target(players, mobs) else { return false };
+            dist_sq(mob.pos, t.pos) <= (mob.prof.follow_range as f64).powi(2)
         }
         GoalKind::NearestAttackablePlayer { must_see, unseen_ticks, spider_day_check, .. } => {
-            let Some(slot) = *mob.target_player else { return false };
+            let Some(MobTarget::Player(slot)) = *mob.target else { return false };
             let Some(p) = players.by_slot(slot) else { return false };
             if p.dead || p.gamemode == 1 || p.gamemode == 3 {
                 return false;
@@ -892,8 +1098,7 @@ fn can_continue<L: BlockLookup>(
             if *spider_day_check && !is_day_dark_enough(lookup, mob.pos, is_day) && next_int(mob.rng, 50) == 0 {
                 return false;
             }
-            let max_d2 = (mob.prof.follow_range as f64).powi(2);
-            if dist_sq(mob.pos, p.pos) > max_d2 {
+            if dist_sq(mob.pos, p.pos) > (mob.prof.follow_range as f64).powi(2) {
                 return false;
             }
             if *must_see {
@@ -908,20 +1113,51 @@ fn can_continue<L: BlockLookup>(
             }
             true
         }
+        GoalKind::NearestAttackableMob { must_see, unseen_ticks, .. } => {
+            let Some(MobTarget::Mob(eid)) = *mob.target else { return false };
+            let Some(s) = mobs.by_eid(eid) else { return false };
+            if dist_sq(mob.pos, s.pos) > (mob.prof.follow_range as f64).powi(2) {
+                return false;
+            }
+            if *must_see {
+                if has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [s.pos[0], s.eye_y, s.pos[2]]) {
+                    *unseen_ticks = 0;
+                } else {
+                    *unseen_ticks += 2;
+                    if *unseen_ticks > 60 {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
     }
 }
 
-fn start_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>, players: &PlayerIndex) {
+fn start_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>, players: &PlayerIndex, mobs: &MobSpatialGrid) {
     match kind {
-        GoalKind::Float => {}
+        GoalKind::Float | GoalKind::Tempt { .. } | GoalKind::SlimeHop { .. } | GoalKind::SwimRandom { .. } | GoalKind::FlyRandom { .. } => {}
         GoalKind::Panic { speed_mod, pos, .. } => {
             mob.nav.move_to(*pos, 1, *speed_mod);
+        }
+        GoalKind::AvoidEntity { walk_speed, dest, .. } => {
+            mob.nav.move_to(*dest, 1, *walk_speed);
         }
         GoalKind::Swell => {
             mob.nav.stop();
         }
         GoalKind::FleeSun { speed_mod, pos } => {
             mob.nav.move_to(*pos, 1, *speed_mod);
+        }
+        GoalKind::EatBlock { eat_ticks } => {
+            *eat_ticks = 40;
+            mob.nav.stop();
+        }
+        GoalKind::TrampleTurtleEgg { target, trample_ticks, .. } => {
+            *trample_ticks = 0;
+            if let Some(bp) = *target {
+                mob.nav.move_to(bp, 1, 1.0);
+            }
         }
         GoalKind::MeleeAttack { ticks_until_repath, .. } => {
             *ticks_until_repath = 0;
@@ -932,22 +1168,23 @@ fn start_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>, players: &PlayerIndex)
             *strafing_time = -1;
             *pull_ticks = -1;
         }
+        GoalKind::RangedSpecialAttack { cooldown, step, charge, .. } => {
+            *cooldown = 20;
+            *step = 0;
+            *charge = 0;
+        }
         GoalKind::LeapAtTarget { yd } => {
-            if let Some(slot) = *mob.target_player {
-                let target_pos = players.by_slot(slot).map(|p| p.pos);
-                if let Some(t) = target_pos {
-                    let dx = t[0] - mob.pos[0];
-                    let dz = t[2] - mob.pos[2];
-                    let len = (dx * dx + dz * dz).sqrt();
-                    if len > 1e-4 {
-                        mob.vel[0] = (dx / len) * 0.4 + mob.vel[0] * 0.2;
-                        mob.vel[2] = (dz / len) * 0.4 + mob.vel[2] * 0.2;
-                    }
-                    mob.vel[1] = *yd;
+            if let Some(t) = mob.resolve_target(players, mobs) {
+                let dx = t.pos[0] - mob.pos[0];
+                let dz = t.pos[2] - mob.pos[2];
+                let len = (dx * dx + dz * dz).sqrt();
+                if len > 1e-4 {
+                    mob.vel[0] = (dx / len) * 0.4 + mob.vel[0] * 0.2;
+                    mob.vel[2] = (dz / len) * 0.4 + mob.vel[2] * 0.2;
                 }
+                mob.vel[1] = *yd;
             }
         }
-        GoalKind::Tempt { .. } => {}
         GoalKind::WaterAvoidingRandomStroll { speed_mod, wanted, .. } => {
             mob.nav.move_to(*wanted, 1, *speed_mod);
         }
@@ -960,11 +1197,16 @@ fn start_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>, players: &PlayerIndex)
             *rel_z = angle.sin();
             *look_time = 20 + next_int(mob.rng, 20);
         }
-        GoalKind::HurtByTarget { last_timestamp } => {
-            *mob.target_player = mob.last_hurt_by_player;
+        GoalKind::HurtByTarget { last_timestamp, alert_mask } => {
+            *mob.target = mob.last_hurt_by;
             *last_timestamp = mob.last_hurt_timestamp;
+            if *alert_mask != 0 {
+                if let Some(tgt) = mob.last_hurt_by {
+                    *mob.alert_others_out = Some((*alert_mask, tgt));
+                }
+            }
         }
-        GoalKind::NearestAttackablePlayer { unseen_ticks, .. } => {
+        GoalKind::NearestAttackablePlayer { unseen_ticks, .. } | GoalKind::NearestAttackableMob { unseen_ticks, .. } => {
             *unseen_ticks = 0;
         }
     }
@@ -972,13 +1214,16 @@ fn start_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>, players: &PlayerIndex)
 
 fn stop_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>) {
     match kind {
-        GoalKind::Panic { active, .. } => {
+        GoalKind::Panic { active, .. } | GoalKind::AvoidEntity { active, .. } => {
             *active = false;
             mob.nav.stop();
         }
-        GoalKind::MeleeAttack { .. } => {
+        GoalKind::EatBlock { eat_ticks } => *eat_ticks = 0,
+        GoalKind::TrampleTurtleEgg { target, .. } => {
+            *target = None;
             mob.nav.stop();
         }
+        GoalKind::MeleeAttack { .. } => mob.nav.stop(),
         GoalKind::RangedBowAttack { see_time, attack_time, strafing_time, pull_ticks, .. } => {
             *see_time = 0;
             *attack_time = -1;
@@ -986,19 +1231,39 @@ fn stop_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>) {
             *pull_ticks = -1;
             mob.nav.stop();
         }
+        GoalKind::RangedSpecialAttack { kind, .. } => {
+            if *kind == SpecialRangedKind::Shulker {
+                *mob.shulker_peek = 0;
+            }
+            mob.nav.stop();
+        }
         GoalKind::Tempt { target_slot, calm_down, .. } => {
             *target_slot = None;
             *calm_down = 100;
             mob.nav.stop();
         }
-        GoalKind::LookAtPlayer { target_slot, .. } => {
-            *target_slot = None;
-        }
-        GoalKind::NearestAttackablePlayer { unseen_ticks, .. } | GoalKind::HurtByTarget { last_timestamp: unseen_ticks } => {
+        GoalKind::LookAtPlayer { target_slot, .. } => *target_slot = None,
+        GoalKind::NearestAttackablePlayer { unseen_ticks, .. }
+        | GoalKind::NearestAttackableMob { unseen_ticks, .. }
+        | GoalKind::HurtByTarget { last_timestamp: unseen_ticks, .. } => {
             *unseen_ticks = 0;
-            *mob.target_player = None;
+            *mob.target = None;
         }
         _ => {}
+    }
+}
+
+fn emit_melee_attack(mob: &mut GoalMob<'_>, base_dmg: f32) {
+    let up_launch = if mob.prof.archetype == MobArchetype::IronGolem { 0.4 } else { 0.0 };
+    let dmg = if mob.prof.archetype == MobArchetype::IronGolem && base_dmg as i32 > 0 {
+        base_dmg * 0.5 + next_int(mob.rng, base_dmg as i32) as f32
+    } else {
+        base_dmg
+    };
+    match *mob.target {
+        Some(MobTarget::Player(slot)) => *mob.attack_player_out = Some((slot, dmg)),
+        Some(MobTarget::Mob(eid)) => *mob.attack_mob_out = Some((eid, dmg, up_launch)),
+        None => {}
     }
 }
 
@@ -1007,6 +1272,7 @@ fn tick_goal<L: BlockLookup>(
     mob: &mut GoalMob<'_>,
     lookup: &mut L,
     players: &PlayerIndex,
+    mobs: &MobSpatialGrid,
     _tick: u64,
 ) {
     match kind {
@@ -1015,21 +1281,53 @@ fn tick_goal<L: BlockLookup>(
                 *mob.jumping = true;
             }
         }
+        GoalKind::AvoidEntity { walk_speed, sprint_speed, threat_pos, .. } => {
+            let speed = if dist_sq(mob.pos, *threat_pos) < 49.0 { *sprint_speed } else { *walk_speed };
+            mob.nav.speed_modifier = speed;
+        }
         GoalKind::Swell => {
-            let Some(slot) = *mob.target_player else {
+            let Some(t) = mob.resolve_target(players, mobs) else {
                 *mob.swell_dir = -1;
                 return;
             };
-            let Some(p) = players.by_slot(slot) else {
+            if dist_sq(mob.pos, t.pos) > 49.0 {
                 *mob.swell_dir = -1;
-                return;
-            };
-            if p.dead || p.gamemode == 1 || p.gamemode == 3 || dist_sq(mob.pos, p.pos) > 49.0 {
-                *mob.swell_dir = -1;
-            } else if !has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [p.pos[0], p.eye_y, p.pos[2]]) {
+            } else if !has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [t.pos[0], t.eye_y, t.pos[2]]) {
                 *mob.swell_dir = -1;
             } else {
                 *mob.swell_dir = 1;
+            }
+        }
+        GoalKind::EatBlock { eat_ticks } => {
+            *eat_ticks = (*eat_ticks - 1).max(0);
+            if *eat_ticks == 4 {
+                let bx = mob.pos[0].floor() as i32;
+                let by = mob.pos[1].floor() as i32;
+                let bz = mob.pos[2].floor() as i32;
+                if edible_grass_lut(lookup.get_block(bx, by, bz)) == 1 {
+                    *mob.eat_block_out = Some(([bx, by, bz], 1));
+                } else if edible_grass_lut(lookup.get_block(bx, by - 1, bz)) == 2 {
+                    *mob.eat_block_out = Some(([bx, by - 1, bz], 2));
+                }
+            }
+        }
+        GoalKind::TrampleTurtleEgg { target, trample_ticks, .. } => {
+            let Some(bp) = *target else { return };
+            let tpos = [bp[0] as f64 + 0.5, bp[1] as f64, bp[2] as f64 + 0.5];
+            let d2 = dist_sq(mob.pos, tpos);
+            if d2 > 2.25 {
+                if mob.nav.is_done() {
+                    mob.nav.move_to(bp, 0, 1.0);
+                }
+            } else {
+                *trample_ticks += 2;
+                if *trample_ticks % 10 == 0 {
+                    *mob.jumping = true;
+                }
+                if *trample_ticks >= 60 {
+                    *mob.trample_egg_out = Some(bp);
+                    *trample_ticks = 0;
+                }
             }
         }
         GoalKind::MeleeAttack {
@@ -1039,35 +1337,56 @@ fn tick_goal<L: BlockLookup>(
             ticks_until_attack,
             ..
         } => {
-            let Some(slot) = *mob.target_player else { return };
-            let Some(p) = players.by_slot(slot) else { return };
-            mob.look_ctrl.set_look_at(p.pos[0], p.eye_y, p.pos[2], 30.0, 30.0);
+            let Some(t) = mob.resolve_target(players, mobs) else { return };
+            mob.look_ctrl.set_look_at(t.pos[0], t.eye_y, t.pos[2], 30.0, 30.0);
+
+            // Vanilla Creaking freezes completely when stared at by its player target!
+            if mob.prof.archetype == MobArchetype::Creaking {
+                if let Some(MobTarget::Player(slot)) = *mob.target {
+                    if let Some(p) = players.by_slot(slot) {
+                        if is_being_stared_at(mob.pos, mob.eye_y, p) {
+                            mob.nav.stop();
+                            return;
+                        }
+                    }
+                }
+            }
 
             *ticks_until_attack = (*ticks_until_attack - 1).max(0);
             *ticks_until_repath -= 1;
 
-            let d2 = dist_sq(mob.pos, p.pos);
-            let moved_sq = dist_sq(*pathed_pos, p.pos);
-            if *ticks_until_repath <= 0 && (moved_sq >= 1.0 || mob.nav.is_done() || next_f32(mob.rng) < 0.05) {
-                *pathed_pos = p.pos;
+            let d2 = dist_sq(mob.pos, t.pos);
+            let moved_sq = dist_sq(*pathed_pos, t.pos);
+            if mob.prof.no_gravity_travel {
+                // Flying melee (Phantom / Vex / Bee): steer directly in 3D toward target
+                let dx = t.pos[0] - mob.pos[0];
+                let dy = (t.pos[1] + 0.4) - mob.pos[1];
+                let dz = t.pos[2] - mob.pos[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+                let spd = (mob.prof.flying_speed as f64 * *speed_mod).clamp(0.15, 0.55);
+                mob.vel[0] += (dx / len * spd - mob.vel[0]) * 0.25;
+                mob.vel[1] += (dy / len * spd - mob.vel[1]) * 0.25;
+                mob.vel[2] += (dz / len * spd - mob.vel[2]) * 0.25;
+                *mob.y_rot = (dz.atan2(dx).to_degrees() as f32) - 90.0;
+            } else if *ticks_until_repath <= 0 && (moved_sq >= 1.0 || mob.nav.is_done() || next_f32(mob.rng) < 0.05) {
+                *pathed_pos = t.pos;
                 *ticks_until_repath = 4 + next_int(mob.rng, 7);
                 if d2 > 1024.0 {
                     *ticks_until_repath += 10;
                 } else if d2 > 256.0 {
                     *ticks_until_repath += 5;
                 }
-                let tpos = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
-                mob.nav.move_to(tpos, 0, *speed_mod);
+                let bp = [t.pos[0].floor() as i32, t.pos[1].floor() as i32, t.pos[2].floor() as i32];
+                mob.nav.move_to(bp, 0, *speed_mod);
             }
 
-            // Vanilla `Mob.getAttackBoundingBox` / `MeleeAttackGoal.getAttackReachSqr`
-            let reach = (mob.width * 2.0) as f64;
-            let reach_sq = reach * reach + p.width as f64;
-            let vertical_ok = (p.pos[1] - mob.pos[1]).abs() < 2.5;
+            let reach = (mob.width * 2.0).max(1.2) as f64;
+            let reach_sq = reach * reach + t.width as f64;
+            let vertical_ok = (t.pos[1] - mob.pos[1]).abs() < 2.5;
             if d2 <= reach_sq && vertical_ok && *ticks_until_attack <= 0 && mob.prof.attack_damage > 0.0 {
-                if has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [p.pos[0], p.eye_y, p.pos[2]]) {
+                if mob.prof.no_gravity_travel || has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [t.pos[0], t.eye_y, t.pos[2]]) {
                     *ticks_until_attack = 20;
-                    *mob.attack_out = Some((p.slot, mob.prof.attack_damage));
+                    emit_melee_attack(mob, mob.prof.attack_damage);
                 }
             }
         }
@@ -1081,10 +1400,9 @@ fn tick_goal<L: BlockLookup>(
             strafing_time,
             pull_ticks,
         } => {
-            let Some(slot) = *mob.target_player else { return };
-            let Some(p) = players.by_slot(slot) else { return };
-            let d2 = dist_sq(mob.pos, p.pos);
-            let has_los = has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [p.pos[0], p.eye_y, p.pos[2]]);
+            let Some(t) = mob.resolve_target(players, mobs) else { return };
+            let d2 = dist_sq(mob.pos, t.pos);
+            let has_los = has_line_of_sight(lookup, [mob.pos[0], mob.eye_y, mob.pos[2]], [t.pos[0], t.eye_y, t.pos[2]]);
             let had_los = *see_time > 0;
             if has_los != had_los {
                 *see_time = 0;
@@ -1099,8 +1417,8 @@ fn tick_goal<L: BlockLookup>(
                 mob.nav.stop();
                 *strafing_time += 1;
             } else {
-                let tpos = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
-                mob.nav.move_to(tpos, 0, *speed_mod);
+                let bp = [t.pos[0].floor() as i32, t.pos[1].floor() as i32, t.pos[2].floor() as i32];
+                mob.nav.move_to(bp, 0, *speed_mod);
                 *strafing_time = -1;
             }
 
@@ -1122,37 +1440,32 @@ fn tick_goal<L: BlockLookup>(
                 }
                 mob.move_ctrl.strafe(if *strafing_back { -0.5 } else { 0.5 }, if *strafing_cw { 0.5 } else { -0.5 });
             }
-            mob.look_ctrl.set_look_at(p.pos[0], p.eye_y, p.pos[2], 30.0, 30.0);
+            mob.look_ctrl.set_look_at(t.pos[0], t.eye_y, t.pos[2], 30.0, 30.0);
 
             if *pull_ticks >= 0 {
-                *pull_ticks += 1;
                 if !has_los && *see_time < -60 {
                     *pull_ticks = -1;
-                } else if has_los && *pull_ticks >= 20 {
-                    *pull_ticks = -1;
-                    *attack_time = if mob.difficulty == 3 { 20 } else { 40 };
-                    let sx = mob.pos[0];
-                    let sy = mob.eye_y - 0.1;
-                    let sz = mob.pos[2];
-                    let xd = p.pos[0] - sx;
-                    let yd = (p.pos[1] + 0.6) - sy;
-                    let zd = p.pos[2] - sz;
-                    let horiz = (xd * xd + zd * zd).sqrt();
-                    let dx = xd;
-                    let dy = yd + horiz * 0.2;
-                    let dz = zd;
-                    let nlen = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-5);
-                    let uncertainty = ((14 - (mob.difficulty as i32) * 4).max(2)) as f64;
-                    let spread = |r: &mut u64| (next_f64(r) + next_f64(r) - 1.0) * 0.0075 * uncertainty;
-                    let vx = (dx / nlen + spread(mob.rng)) * 1.6;
-                    let vy = (dy / nlen + spread(mob.rng)) * 1.6;
-                    let vz = (dz / nlen + spread(mob.rng)) * 1.6;
-                    let dmg = 2.0 + (mob.difficulty as f32) * 0.5;
-                    *mob.shoot_out = Some(ArrowShoot {
-                        start: [sx, sy, sz],
-                        vel: [vx, vy, vz],
-                        damage: dmg,
-                    });
+                } else if has_los {
+                    *pull_ticks += 1;
+                    if *pull_ticks >= 20 {
+                        let start = [mob.pos[0], mob.eye_y - 0.1, mob.pos[2]];
+                        let dx = t.pos[0] - start[0];
+                        let dz = t.pos[2] - start[2];
+                        let horiz = (dx * dx + dz * dz).sqrt();
+                        let dy = (t.pos[1] + 0.6) - start[1] + horiz * 0.2;
+                        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
+                        let inaccuracy = (14 - (mob.difficulty as i32) * 4).max(2) as f64 * 0.0075;
+                        let vx = (dx / len + (next_f64(mob.rng) - 0.5) * inaccuracy) * 1.6;
+                        let vy = (dy / len + (next_f64(mob.rng) - 0.5) * inaccuracy) * 1.6;
+                        let vz = (dz / len + (next_f64(mob.rng) - 0.5) * inaccuracy) * 1.6;
+                        *mob.shot_out = Some(ProjectileShot::Arrow {
+                            start,
+                            vel: [vx, vy, vz],
+                            damage: 2.0,
+                        });
+                        *pull_ticks = -1;
+                        *attack_time = if mob.difficulty >= 3 { 20 } else { 40 };
+                    }
                 }
             } else {
                 *attack_time -= 1;
@@ -1161,30 +1474,301 @@ fn tick_goal<L: BlockLookup>(
                 }
             }
         }
-        GoalKind::Tempt { speed_mod, target_slot, .. } => {
-            let Some(slot) = *target_slot else { return };
-            let Some(p) = players.by_slot(slot) else { return };
-            mob.look_ctrl.set_look_at(p.pos[0], p.eye_y, p.pos[2], 30.0, 30.0);
-            if dist_sq(mob.pos, p.pos) < 6.25 {
-                mob.nav.stop();
+        GoalKind::RangedSpecialAttack { kind, cooldown, step, charge } => {
+            let Some(t) = mob.resolve_target(players, mobs) else { return };
+            mob.look_ctrl.set_look_at(t.pos[0], t.eye_y, t.pos[2], 30.0, 30.0);
+            let d2 = dist_sq(mob.pos, t.pos);
+            let start = [mob.pos[0], mob.eye_y - 0.1, mob.pos[2]];
+            let dx = t.pos[0] - start[0];
+            let dy = (t.pos[1] + 0.6) - start[1];
+            let dz = t.pos[2] - start[2];
+            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
+            let has_los = has_line_of_sight(lookup, start, [t.pos[0], t.eye_y, t.pos[2]]);
+            let (tp, tm) = match *mob.target {
+                Some(MobTarget::Player(s)) => (Some(s), None),
+                Some(MobTarget::Mob(e)) => (None, Some(e)),
+                None => (None, None),
+            };
+
+            *cooldown -= 1;
+            match *kind {
+                SpecialRangedKind::Blaze => {
+                    // Hover above target slightly like vanilla `Blaze.aiStep`
+                    if t.eye_y > mob.eye_y && mob.vel[1] < 0.25 {
+                        mob.vel[1] += (0.3 - mob.vel[1]) * 0.3;
+                    }
+                    if d2 < 4.0 {
+                        if *cooldown <= 0 {
+                            *cooldown = 20;
+                            emit_melee_attack(mob, mob.prof.attack_damage);
+                        }
+                    } else if has_los && *cooldown <= 0 {
+                        *step += 1;
+                        if *step == 1 {
+                            *cooldown = 60;
+                        } else if *step <= 4 {
+                            *cooldown = 6;
+                            let spread = d2.sqrt().sqrt() * 0.5 * 0.15;
+                            let dir = [
+                                dx / len + (next_f64(mob.rng) - 0.5) * spread,
+                                dy / len,
+                                dz / len + (next_f64(mob.rng) - 0.5) * spread,
+                            ];
+                            *mob.shot_out = Some(ProjectileShot::SmallFireball {
+                                start: [mob.pos[0], mob.pos[1] + 1.0, mob.pos[2]],
+                                vel: [dir[0] * 0.9, dir[1] * 0.9, dir[2] * 0.9],
+                            });
+                        } else {
+                            *cooldown = 100;
+                            *step = 0;
+                        }
+                    }
+                }
+                SpecialRangedKind::Ghast => {
+                    if has_los && d2 < 64.0 * 64.0 {
+                        *charge += 1;
+                        if *charge >= 20 {
+                            *mob.shot_out = Some(ProjectileShot::LargeFireball {
+                                start: [mob.pos[0] + dx / len * 2.0, mob.pos[1] + 2.0, mob.pos[2] + dz / len * 2.0],
+                                vel: [dx / len * 1.0, dy / len * 1.0, dz / len * 1.0],
+                                power: 1,
+                            });
+                            *charge = -40;
+                        }
+                    } else if *charge > 0 {
+                        *charge -= 1;
+                    }
+                }
+                SpecialRangedKind::Witch => {
+                    if d2 > 64.0 {
+                        mob.nav.move_to([t.pos[0].floor() as i32, t.pos[1].floor() as i32, t.pos[2].floor() as i32], 0, 1.0);
+                    } else {
+                        mob.nav.stop();
+                    }
+                    if has_los && d2 <= 100.0 && *cooldown <= 0 {
+                        *cooldown = 60;
+                        let horiz = (dx * dx + dz * dz).sqrt();
+                        let eff = if d2 > 64.0 { 2 } else if next_int(mob.rng, 3) == 0 { 19 } else { 7 }; // slowness / poison / harming
+                        *mob.shot_out = Some(ProjectileShot::SplashPotion {
+                            start,
+                            vel: [dx / len * 0.75, (dy + horiz * 0.2) / len * 0.75, dz / len * 0.75],
+                            effect: eff,
+                        });
+                    }
+                }
+                SpecialRangedKind::SnowGolem => {
+                    if d2 > 100.0 {
+                        mob.nav.move_to([t.pos[0].floor() as i32, t.pos[1].floor() as i32, t.pos[2].floor() as i32], 0, 1.25);
+                    }
+                    if has_los && d2 <= 100.0 && *cooldown <= 0 {
+                        *cooldown = 20;
+                        let horiz = (dx * dx + dz * dz).sqrt();
+                        *mob.shot_out = Some(ProjectileShot::Snowball {
+                            start,
+                            vel: [dx / len * 1.6, (dy + horiz * 0.2) / len * 1.6, dz / len * 1.6],
+                        });
+                    }
+                }
+                SpecialRangedKind::Llama => {
+                    if has_los && d2 <= 400.0 && *cooldown <= 0 {
+                        *cooldown = 40;
+                        *mob.shot_out = Some(ProjectileShot::LlamaSpit {
+                            start,
+                            vel: [dx / len * 1.5, dy / len * 1.5 + 0.1, dz / len * 1.5],
+                        });
+                    }
+                }
+                SpecialRangedKind::Breeze => {
+                    if mob.on_ground && next_int(mob.rng, 25) == 0 {
+                        *mob.jumping = true;
+                        mob.vel[1] = 0.6;
+                    }
+                    if d2 > 256.0 {
+                        mob.nav.move_to([t.pos[0].floor() as i32, t.pos[1].floor() as i32, t.pos[2].floor() as i32], 0, 1.0);
+                    }
+                    if has_los && d2 <= 256.0 && *cooldown <= 0 {
+                        *cooldown = 40;
+                        *mob.shot_out = Some(ProjectileShot::BreezeWindCharge {
+                            start,
+                            vel: [dx / len * 0.7, dy / len * 0.7, dz / len * 0.7],
+                        });
+                    }
+                }
+                SpecialRangedKind::Shulker => {
+                    *mob.shulker_peek = 30;
+                    if has_los && d2 <= 400.0 && *cooldown <= 0 {
+                        *cooldown = 20 + next_int(mob.rng, 10) * 10;
+                        *mob.shot_out = Some(ProjectileShot::ShulkerBullet {
+                            start: [mob.pos[0], mob.pos[1] + 0.5, mob.pos[2]],
+                            target_player: tp,
+                            target_mob: tm,
+                        });
+                    }
+                }
+                SpecialRangedKind::Guardian => {
+                    if has_los && d2 <= 256.0 {
+                        *charge += 1;
+                        if *charge >= 80 {
+                            *charge = 0;
+                            let dmg = if mob.difficulty >= 3 { 9.0 } else { 6.0 };
+                            *mob.shot_out = Some(ProjectileShot::GuardianLaser {
+                                target_player: tp,
+                                target_mob: tm,
+                                damage: dmg,
+                            });
+                        }
+                    } else {
+                        *charge = 0;
+                    }
+                }
+                SpecialRangedKind::Evoker => {
+                    if has_los && d2 <= 256.0 && *cooldown <= 0 {
+                        *cooldown = 100;
+                        if next_int(mob.rng, 3) == 0 {
+                            *mob.shot_out = Some(ProjectileShot::SummonVex {
+                                pos: [mob.pos[0], mob.pos[1] + 1.0, mob.pos[2]],
+                            });
+                        } else {
+                            *mob.shot_out = Some(ProjectileShot::EvokerFangs { pos: t.pos });
+                        }
+                    }
+                }
+                SpecialRangedKind::Warden => {
+                    if d2 <= 225.0 && *cooldown <= 0 {
+                        *cooldown = 60;
+                        *mob.shot_out = Some(ProjectileShot::SonicBoom {
+                            target_player: tp,
+                            target_mob: tm,
+                            damage: 10.0,
+                        });
+                    }
+                }
+                SpecialRangedKind::Wither => {
+                    // Hover 5 blocks above target
+                    let desired_y = t.pos[1] + 5.0;
+                    mob.vel[1] += ((desired_y - mob.pos[1]).clamp(-0.3, 0.3) - mob.vel[1]) * 0.2;
+                    if d2 > 64.0 {
+                        mob.vel[0] += (dx / len * 0.3 - mob.vel[0]) * 0.2;
+                        mob.vel[2] += (dz / len * 0.3 - mob.vel[2]) * 0.2;
+                    }
+                    if *cooldown <= 0 {
+                        *cooldown = 40;
+                        *mob.shot_out = Some(ProjectileShot::WitherSkull {
+                            start: [mob.pos[0], mob.pos[1] + 3.0, mob.pos[2]],
+                            vel: [dx / len * 1.1, dy / len * 1.1, dz / len * 1.1],
+                            dangerous: next_int(mob.rng, 10) == 0,
+                        });
+                    }
+                }
+                SpecialRangedKind::EnderDragon => {
+                    let desired_y = t.pos[1] + 10.0;
+                    mob.vel[1] += ((desired_y - mob.pos[1]).clamp(-0.4, 0.4) - mob.vel[1]) * 0.15;
+                    mob.vel[0] += (dx / len * 0.45 - mob.vel[0]) * 0.12;
+                    mob.vel[2] += (dz / len * 0.45 - mob.vel[2]) * 0.12;
+                    *mob.y_rot = (dz.atan2(dx).to_degrees() as f32) - 90.0;
+                    if *cooldown <= 0 && d2 < 4096.0 {
+                        *cooldown = 80;
+                        *mob.shot_out = Some(ProjectileShot::DragonFireball {
+                            start: [mob.pos[0], mob.pos[1] + 2.0, mob.pos[2]],
+                            vel: [dx / len * 1.0, dy / len * 1.0, dz / len * 1.0],
+                        });
+                    }
+                }
+            }
+        }
+        GoalKind::SlimeHop { jump_delay, target_yaw, direction_timer } => {
+            if let Some(t) = mob.resolve_target(players, mobs) {
+                let dx = t.pos[0] - mob.pos[0];
+                let dz = t.pos[2] - mob.pos[2];
+                *target_yaw = (dz.atan2(dx).to_degrees() as f32) - 90.0;
+                *mob.y_rot = *target_yaw;
+                let d2 = dist_sq(mob.pos, t.pos);
+                let reach = (mob.width as f64 * 0.8 + 0.5).powi(2);
+                if d2 <= reach && mob.prof.attack_damage > 0.0 && (*jump_delay % 10) == 0 {
+                    emit_melee_attack(mob, mob.prof.attack_damage);
+                }
             } else {
-                let tpos = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
-                mob.nav.move_to(tpos, 0, *speed_mod);
+                *direction_timer -= 1;
+                if *direction_timer <= 0 {
+                    *direction_timer = 40 + next_int(mob.rng, 60);
+                    *target_yaw = next_f32(mob.rng) * 360.0 - 180.0;
+                }
+                *mob.y_rot = *target_yaw;
+            }
+            if mob.on_ground || mob.in_water {
+                *jump_delay -= 1;
+                if *jump_delay <= 0 {
+                    *jump_delay = if mob.target.is_some() { 5 + next_int(mob.rng, 10) } else { 15 + next_int(mob.rng, 25) };
+                    *mob.jumping = true;
+                    let rad = (*mob.y_rot as f64).to_radians();
+                    let spd = mob.prof.movement_speed as f64 * 1.1;
+                    mob.vel[0] += -rad.sin() * spd;
+                    mob.vel[2] += rad.cos() * spd;
+                }
+            }
+        }
+        GoalKind::SwimRandom { dir, timer } => {
+            *timer -= 1;
+            if *timer <= 0 {
+                *timer = 20 + next_int(mob.rng, 40);
+                let ang = next_f64(mob.rng) * std::f64::consts::TAU;
+                let vy = (next_f64(mob.rng) - 0.5) * 0.3;
+                *dir = [ang.cos(), vy, ang.sin()];
+            }
+            let spd = (mob.prof.movement_speed as f64 * 0.12).clamp(0.04, 0.18);
+            mob.vel[0] += (dir[0] * spd - mob.vel[0]) * 0.15;
+            mob.vel[1] += (dir[1] * spd - mob.vel[1]) * 0.15;
+            mob.vel[2] += (dir[2] * spd - mob.vel[2]) * 0.15;
+            *mob.y_rot = (dir[2].atan2(dir[0]).to_degrees() as f32) - 90.0;
+        }
+        GoalKind::FlyRandom { target, timer, high_orbit } => {
+            *timer -= 1;
+            if *timer <= 0 || dist_sq(mob.pos, *target) < 4.0 {
+                *timer = 40 + next_int(mob.rng, 60);
+                let r = if *high_orbit { 20.0 } else { 10.0 };
+                let dy_bias = if *high_orbit { 4.0 } else { 0.0 };
+                *target = [
+                    mob.pos[0] + (next_f64(mob.rng) - 0.5) * r * 2.0,
+                    (mob.pos[1] + (next_f64(mob.rng) - 0.5) * 8.0 + dy_bias).clamp((MIN_Y + 4) as f64, (MAX_Y - 8) as f64),
+                    mob.pos[2] + (next_f64(mob.rng) - 0.5) * r * 2.0,
+                ];
+            }
+            let dx = target[0] - mob.pos[0];
+            let dy = target[1] - mob.pos[1];
+            let dz = target[2] - mob.pos[2];
+            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+            let spd = (mob.prof.flying_speed as f64 * 0.5).clamp(0.05, 0.35);
+            mob.vel[0] += (dx / len * spd - mob.vel[0]) * 0.12;
+            mob.vel[1] += (dy / len * spd - mob.vel[1]) * 0.12;
+            mob.vel[2] += (dz / len * spd - mob.vel[2]) * 0.12;
+            *mob.y_rot = (dz.atan2(dx).to_degrees() as f32) - 90.0;
+        }
+        GoalKind::Tempt { speed_mod, target_slot, .. } => {
+            if let Some(slot) = *target_slot {
+                if let Some(p) = players.by_slot(slot) {
+                    mob.look_ctrl.set_look_at(p.pos[0], p.eye_y, p.pos[2], 30.0, 30.0);
+                    if dist_sq(mob.pos, p.pos) < 6.25 {
+                        mob.nav.stop();
+                    } else {
+                        let bp = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
+                        mob.nav.move_to(bp, 1, *speed_mod);
+                    }
+                }
             }
         }
         GoalKind::LookAtPlayer { target_slot, look_time, .. } => {
-            *look_time -= 2;
             if let Some(slot) = *target_slot {
                 if let Some(p) = players.by_slot(slot) {
                     mob.look_ctrl.set_look_at(p.pos[0], p.eye_y, p.pos[2], 10.0, 40.0);
                 }
             }
+            *look_time -= 2;
         }
         GoalKind::RandomLookAround { rel_x, rel_z, look_time } => {
             *look_time -= 2;
             mob.look_ctrl.set_look_at(mob.pos[0] + *rel_x, mob.eye_y, mob.pos[2] + *rel_z, 10.0, 40.0);
         }
-        GoalKind::Panic { .. } | GoalKind::FleeSun { .. } | GoalKind::WaterAvoidingRandomStroll { .. } | GoalKind::LeapAtTarget { .. } | GoalKind::HurtByTarget { .. } | GoalKind::NearestAttackablePlayer { .. } => {}
+        _ => {}
     }
 }
 
@@ -1197,11 +1781,11 @@ mod tests {
     fn line_of_sight_dda_detects_walls() {
         rine_data::init();
         let mut g = TestGrid::new();
-        assert!(has_line_of_sight(&mut g, [0.5, 65.5, 0.5], [10.5, 65.5, 0.5]));
-        g.set(5, 65, 0, "stone");
-        assert!(!has_line_of_sight(&mut g, [0.5, 65.5, 0.5], [10.5, 65.5, 0.5]));
-        // Glass / open air or replacing with torch has no occlusion collision
-        g.set(5, 65, 0, "torch");
-        assert!(has_line_of_sight(&mut g, [0.5, 65.5, 0.5], [10.5, 65.5, 0.5]));
+        g.floor(-2, -2, 10, 2, 63, "stone");
+        assert!(has_line_of_sight(&mut g, [0.5, 65.5, 0.5], [8.5, 65.5, 0.5]));
+        g.set(4, 65, 0, "stone");
+        assert!(!has_line_of_sight(&mut g, [0.5, 65.5, 0.5], [8.5, 65.5, 0.5]));
+        g.set(4, 65, 0, "glass");
+        assert!(has_line_of_sight(&mut g, [0.5, 65.5, 0.5], [8.5, 65.5, 0.5]));
     }
 }

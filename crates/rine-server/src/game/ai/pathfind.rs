@@ -5,7 +5,7 @@
 //! After warmup, a thread performs zero heap allocations per pathfind query.
 
 use super::path_type::{
-    floor_level, table, BlockLookup, ChunkBlockCache, PathType, PathTypeTable, DEFAULT_MALUS, PATH_TYPE_COUNT,
+    floor_level, table, BlockLookup, ChunkBlockCache, NavMode, PathType, PathTypeTable, DEFAULT_MALUS, PATH_TYPE_COUNT, PT_WATER,
 };
 use crate::game::world::World;
 use rayon::prelude::*;
@@ -30,6 +30,8 @@ pub struct MobPathParams {
     pub can_open_doors: bool,
     pub can_float: bool,
     pub can_walk_over_fences: bool,
+    pub allow_breaching: bool,
+    pub nav_mode: NavMode,
     pub malus: [f32; PATH_TYPE_COUNT],
 }
 
@@ -52,6 +54,8 @@ impl MobPathParams {
             can_open_doors: false,
             can_float: true,
             can_walk_over_fences: false,
+            allow_breaching: false,
+            nav_mode: NavMode::Ground,
             malus: DEFAULT_MALUS,
         }
     }
@@ -260,6 +264,94 @@ impl PathScratch {
         ty
     }
 
+    #[inline]
+    fn node(&self, idx: u32) -> PathNode {
+        self.nodes[idx as usize]
+    }
+
+    #[inline]
+    fn mark_closed(&mut self, idx: u32) {
+        self.nodes[idx as usize].closed = true;
+    }
+
+    #[inline]
+    fn is_open_passable(&self, idx: u32) -> bool {
+        let n = self.nodes[idx as usize];
+        !n.closed && n.cost_malus >= 0.0
+    }
+
+    #[inline]
+    fn has_malus(&self, idx: Option<u32>) -> bool {
+        idx.is_some_and(|i| self.nodes[i as usize].cost_malus >= 0.0)
+    }
+
+    #[inline]
+    fn init_start(&mut self, idx: u32, h: f32) {
+        let slot = &mut self.nodes[idx as usize];
+        slot.g = 0.0;
+        slot.h = h;
+        slot.f = h;
+        self.heap_push(idx);
+    }
+
+    #[inline]
+    fn relax_neighbor(&mut self, cur_idx: u32, cur: PathNode, n_idx: u32, target: [i32; 3]) -> Option<f32> {
+        let n = self.nodes[n_idx as usize];
+        if n.closed {
+            return None;
+        }
+        let step = dist_euclid(cur.x, cur.y, cur.z, n.x, n.y, n.z);
+        let tent_g = cur.g + step + n.cost_malus;
+        if n.heap_pos < 0 || tent_g < n.g {
+            let h = dist_euclid(n.x, n.y, n.z, target[0], target[1], target[2]) * FUDGING;
+            let new_f = tent_g + h;
+            {
+                let slot = &mut self.nodes[n_idx as usize];
+                slot.came_from = cur_idx;
+                slot.g = tent_g;
+                slot.h = h;
+            }
+            if n.heap_pos >= 0 {
+                self.heap_change_cost(n_idx, new_f);
+            } else {
+                self.nodes[n_idx as usize].f = new_f;
+                self.heap_push(n_idx);
+            }
+            return Some(h);
+        }
+        None
+    }
+
+    #[inline]
+    fn is_diagonal_valid(&self, n_z: Option<u32>, n_x: Option<u32>, cur_y: i32) -> bool {
+        let Some(iz) = n_z else { return false };
+        let Some(ix) = n_x else { return false };
+        let nz = &self.nodes[iz as usize];
+        let nx = &self.nodes[ix as usize];
+        if nz.y > cur_y || nx.y > cur_y {
+            return false;
+        }
+        if nz.ty == PathType::Fence || nx.ty == PathType::Fence {
+            return false;
+        }
+        if (nz.x == nx.x && nz.z == nx.z) || (nz.cost_malus < 0.0 && nx.cost_malus < 0.0) {
+            return false;
+        }
+        !(nz.ty == PathType::WalkableDoor || nx.ty == PathType::WalkableDoor)
+    }
+
+    fn reconstruct_path(&self, end_idx: u32, target: [i32; 3], reached: bool) -> PathResult {
+        let mut nodes = Vec::new();
+        let mut cur = end_idx;
+        while cur != NO_IDX {
+            let n = self.nodes[cur as usize];
+            nodes.push(PathPoint { x: n.x, y: n.y, z: n.z, ty: n.ty });
+            cur = n.came_from;
+        }
+        nodes.reverse();
+        PathResult { nodes, target, reached }
+    }
+
     fn heap_push(&mut self, idx: u32) {
         let pos = self.heap.len();
         self.heap.push(idx);
@@ -292,11 +384,12 @@ impl PathScratch {
         }
     }
 
+    /// 4-ary heap sift-up (halves tree depth and keeps sibling writes L1-local).
     fn heap_up(&mut self, mut idx: usize) {
         let node_idx = self.heap[idx];
         let cost = self.nodes[node_idx as usize].f;
         while idx > 0 {
-            let parent = (idx - 1) >> 1;
+            let parent = (idx - 1) >> 2;
             let p_idx = self.heap[parent];
             if cost >= self.nodes[p_idx as usize].f {
                 break;
@@ -309,25 +402,32 @@ impl PathScratch {
         self.nodes[node_idx as usize].heap_pos = idx as i32;
     }
 
+    /// 4-ary heap sift-down (evaluates up to 4 contiguous children per level).
     fn heap_down(&mut self, mut idx: usize) {
         let len = self.heap.len();
         let node_idx = self.heap[idx];
         let cost = self.nodes[node_idx as usize].f;
         loop {
-            let left = (idx << 1) + 1;
-            if left >= len {
+            let first = (idx << 2) + 1;
+            if first >= len {
                 break;
             }
-            let right = left + 1;
-            let best_child = if right < len && self.nodes[self.heap[right] as usize].f < self.nodes[self.heap[left] as usize].f {
-                right
-            } else {
-                left
-            };
+            let end = (first + 4).min(len);
+            let mut best_child = first;
+            let mut best_f = self.nodes[self.heap[first] as usize].f;
+            let mut c = first + 1;
+            while c < end {
+                let cf = self.nodes[self.heap[c] as usize].f;
+                if cf < best_f {
+                    best_f = cf;
+                    best_child = c;
+                }
+                c += 1;
+            }
+            if best_f >= cost {
+                break;
+            }
             let c_idx = self.heap[best_child];
-            if self.nodes[c_idx as usize].f >= cost {
-                break;
-            }
             self.heap[idx] = c_idx;
             self.nodes[c_idx as usize].heap_pos = idx as i32;
             idx = best_child;
@@ -664,45 +764,23 @@ fn find_accepted_node<L: BlockLookup>(
     None
 }
 
-fn is_diagonal_valid(
-    scratch: &PathScratch,
-    n_z: Option<u32>,
-    n_x: Option<u32>,
-    cur_y: i32,
-) -> bool {
-    let Some(iz) = n_z else { return false };
-    let Some(ix) = n_x else { return false };
-    let nz = &scratch.nodes[iz as usize];
-    let nx = &scratch.nodes[ix as usize];
-    if nz.y > cur_y || nx.y > cur_y {
-        return false;
-    }
-    if nz.ty == PathType::Fence || nx.ty == PathType::Fence {
-        return false;
-    }
-    if (nz.x == nx.x && nz.z == nx.z) || (nz.cost_malus < 0.0 && nx.cost_malus < 0.0) {
-        return false;
-    }
-    !(nz.ty == PathType::WalkableDoor || nx.ty == PathType::WalkableDoor)
-}
-
-fn get_neighbors<L: BlockLookup>(
+fn get_neighbors_ground<L: BlockLookup>(
     scratch: &mut PathScratch,
     lookup: &mut L,
     tb: &PathTypeTable,
     params: &MobPathParams,
     cur_idx: u32,
-    out: &mut [u32; 8],
+    out: &mut [u32; 26],
 ) -> usize {
-    let cur = scratch.nodes[cur_idx as usize];
+    let cur = scratch.node(cur_idx);
     let (cx, cy, cz) = (cur.x, cur.y, cur.z);
     let node_floor = floor_level(lookup, cx, cy, cz);
     let cur_pt = scratch.cached_static_type(lookup, tb, cx, cy, cz);
     let mut vertical_delta_limit = 0;
-    if params.malus(cur_pt) >= 0.0 {
+    if params.malus(cur_pt) >= 0.0 && cur_pt != PathType::StickyHoney {
         let up_pt = scratch.cached_static_type(lookup, tb, cx, cy + 1, cz);
         if up_pt != PathType::Blocked || tb.raw(lookup.get_block(cx, cy + 1, cz)) == PathType::Open {
-            vertical_delta_limit = 1;
+            vertical_delta_limit = params.step_height.max(1.0).floor() as i32;
         }
     }
 
@@ -713,7 +791,7 @@ fn get_neighbors<L: BlockLookup>(
     let n_north = find_accepted_node(scratch, lookup, tb, params, cx, cy, cz - 1, vertical_delta_limit, node_floor, 0, -1);
 
     for n in [n_south, n_west, n_east, n_north].into_iter().flatten() {
-        if !scratch.nodes[n as usize].closed && scratch.nodes[n as usize].cost_malus >= 0.0 {
+        if scratch.is_open_passable(n) {
             out[count] = n;
             count += 1;
         }
@@ -726,10 +804,30 @@ fn get_neighbors<L: BlockLookup>(
         (cx + 1, cz + 1, n_south, n_east, 1, 1),
     ];
     for (nx, nz, a, b, dx, dz) in diags {
-        if is_diagonal_valid(scratch, a, b, cy) {
+        if scratch.is_diagonal_valid(a, b, cy) {
             if let Some(d_idx) = find_accepted_node(scratch, lookup, tb, params, nx, cy, nz, vertical_delta_limit, node_floor, dx, dz) {
-                if !scratch.nodes[d_idx as usize].closed && scratch.nodes[d_idx as usize].cost_malus >= 0.0 {
+                if scratch.is_open_passable(d_idx) {
                     out[count] = d_idx;
+                    count += 1;
+                }
+            }
+        }
+    }
+
+    // Vanilla `AmphibiousNodeEvaluator.getNeighbors`: add vertical water transitions up/down
+    if params.nav_mode == NavMode::Amphibious {
+        if cy + 1 <= MAX_Y {
+            if let Some(up) = find_accepted_node(scratch, lookup, tb, params, cx, cy + 1, cz, (vertical_delta_limit - 1).max(0), node_floor, 0, 0) {
+                if scratch.is_open_passable(up) && scratch.node(up).ty == PathType::Water {
+                    out[count] = up;
+                    count += 1;
+                }
+            }
+        }
+        if cy - 1 >= MIN_Y && cur_pt != PathType::Trapdoor {
+            if let Some(dn) = find_accepted_node(scratch, lookup, tb, params, cx, cy - 1, cz, vertical_delta_limit, node_floor, 0, 0) {
+                if scratch.is_open_passable(dn) && scratch.node(dn).ty == PathType::Water {
+                    out[count] = dn;
                     count += 1;
                 }
             }
@@ -739,26 +837,189 @@ fn get_neighbors<L: BlockLookup>(
     count
 }
 
-fn reconstruct_path(
-    scratch: &PathScratch,
-    end_idx: u32,
-    target: [i32; 3],
-    reached: bool,
-) -> PathResult {
-    let mut nodes = Vec::new();
-    let mut cur = end_idx;
-    while cur != NO_IDX {
-        let n = scratch.nodes[cur as usize];
-        nodes.push(PathPoint { x: n.x, y: n.y, z: n.z, ty: n.ty });
-        cur = n.came_from;
+fn find_swim_node<L: BlockLookup>(
+    scratch: &mut PathScratch,
+    lookup: &mut L,
+    tb: &PathTypeTable,
+    params: &MobPathParams,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    if y < MIN_Y || y > MAX_Y || !lookup.is_chunk_loaded(x >> 4, z >> 4) {
+        return None;
     }
-    nodes.reverse();
-    let _ = target;
-    PathResult {
-        nodes,
-        target,
-        reached,
+    let mut is_breach = false;
+    for dx in 0..params.bb_w {
+        for dy in 0..params.bb_h {
+            for dz in 0..params.bb_w {
+                let st = lookup.get_block(x + dx, y + dy, z + dz);
+                let fl = tb.flags(st);
+                if (fl & PT_WATER) == 0 {
+                    if params.allow_breaching && st == 0 && (tb.flags(lookup.get_block(x + dx, y + dy - 1, z + dz)) & PT_WATER) != 0 {
+                        is_breach = true;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
     }
+    let pt = if is_breach { PathType::Breach } else { PathType::Water };
+    let mut malus = params.malus(pt);
+    if malus < 0.0 {
+        return None;
+    }
+    if is_breach {
+        malus += 8.0;
+    }
+    Some(scratch.get_or_insert_node(x, y, z, pt, malus))
+}
+
+/// Vanilla `SwimNodeEvaluator.getNeighbors` (6 cardinal 3D + 4 horizontal diagonals).
+fn get_neighbors_swim<L: BlockLookup>(
+    scratch: &mut PathScratch,
+    lookup: &mut L,
+    tb: &PathTypeTable,
+    params: &MobPathParams,
+    cur_idx: u32,
+    out: &mut [u32; 26],
+) -> usize {
+    let cur = scratch.node(cur_idx);
+    let (cx, cy, cz) = (cur.x, cur.y, cur.z);
+    let mut count = 0usize;
+
+    let n_down = find_swim_node(scratch, lookup, tb, params, cx, cy - 1, cz);
+    let n_up = find_swim_node(scratch, lookup, tb, params, cx, cy + 1, cz);
+    let n_north = find_swim_node(scratch, lookup, tb, params, cx, cy, cz - 1);
+    let n_south = find_swim_node(scratch, lookup, tb, params, cx, cy, cz + 1);
+    let n_west = find_swim_node(scratch, lookup, tb, params, cx - 1, cy, cz);
+    let n_east = find_swim_node(scratch, lookup, tb, params, cx + 1, cy, cz);
+
+    for n in [n_down, n_up, n_north, n_south, n_west, n_east].into_iter().flatten() {
+        if scratch.is_open_passable(n) {
+            out[count] = n;
+            count += 1;
+        }
+    }
+
+    let diags = [
+        (cx + 1, cz - 1, n_north, n_east),
+        (cx + 1, cz + 1, n_south, n_east),
+        (cx - 1, cz + 1, n_south, n_west),
+        (cx - 1, cz - 1, n_north, n_west),
+    ];
+    for (nx, nz, a, b) in diags {
+        if scratch.has_malus(a) && scratch.has_malus(b) {
+            if let Some(d) = find_swim_node(scratch, lookup, tb, params, nx, cy, nz) {
+                if scratch.is_open_passable(d) {
+                    out[count] = d;
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn find_fly_node<L: BlockLookup>(
+    scratch: &mut PathScratch,
+    lookup: &mut L,
+    tb: &PathTypeTable,
+    params: &MobPathParams,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    if y < MIN_Y || y > MAX_Y || !lookup.is_chunk_loaded(x >> 4, z >> 4) {
+        return None;
+    }
+    let ty = get_path_type_of_mob(scratch, lookup, tb, params, x, y, z);
+    let malus = params.malus(ty);
+    if malus < 0.0 {
+        return None;
+    }
+    Some(scratch.get_or_insert_node(x, y, z, ty, malus))
+}
+
+/// Vanilla `FlyNodeEvaluator.getNeighbors` (6 cardinal + 12 edge + 8 corner = up to 26 3D neighbors).
+fn get_neighbors_fly<L: BlockLookup>(
+    scratch: &mut PathScratch,
+    lookup: &mut L,
+    tb: &PathTypeTable,
+    params: &MobPathParams,
+    cur_idx: u32,
+    out: &mut [u32; 26],
+) -> usize {
+    let cur = scratch.node(cur_idx);
+    let (cx, cy, cz) = (cur.x, cur.y, cur.z);
+    let mut count = 0usize;
+
+    let mut push = |i: u32| {
+        out[count] = i;
+        count += 1;
+    };
+
+    let south = find_fly_node(scratch, lookup, tb, params, cx, cy, cz + 1);
+    let west = find_fly_node(scratch, lookup, tb, params, cx - 1, cy, cz);
+    let east = find_fly_node(scratch, lookup, tb, params, cx + 1, cy, cz);
+    let north = find_fly_node(scratch, lookup, tb, params, cx, cy, cz - 1);
+    let up = find_fly_node(scratch, lookup, tb, params, cx, cy + 1, cz);
+    let down = find_fly_node(scratch, lookup, tb, params, cx, cy - 1, cz);
+
+    for n in [south, west, east, north, up, down].into_iter().flatten() {
+        if scratch.is_open_passable(n) {
+            push(n);
+        }
+    }
+
+    let s_ok = scratch.has_malus(south);
+    let w_ok = scratch.has_malus(west);
+    let e_ok = scratch.has_malus(east);
+    let n_ok = scratch.has_malus(north);
+    let u_ok = scratch.has_malus(up);
+    let d_ok = scratch.has_malus(down);
+
+    let su = if s_ok && u_ok { find_fly_node(scratch, lookup, tb, params, cx, cy + 1, cz + 1) } else { None };
+    let wu = if w_ok && u_ok { find_fly_node(scratch, lookup, tb, params, cx - 1, cy + 1, cz) } else { None };
+    let eu = if e_ok && u_ok { find_fly_node(scratch, lookup, tb, params, cx + 1, cy + 1, cz) } else { None };
+    let nu = if n_ok && u_ok { find_fly_node(scratch, lookup, tb, params, cx, cy + 1, cz - 1) } else { None };
+    let sd = if s_ok && d_ok { find_fly_node(scratch, lookup, tb, params, cx, cy - 1, cz + 1) } else { None };
+    let wd = if w_ok && d_ok { find_fly_node(scratch, lookup, tb, params, cx - 1, cy - 1, cz) } else { None };
+    let ed = if e_ok && d_ok { find_fly_node(scratch, lookup, tb, params, cx + 1, cy - 1, cz) } else { None };
+    let nd = if n_ok && d_ok { find_fly_node(scratch, lookup, tb, params, cx, cy - 1, cz - 1) } else { None };
+    let ne = if n_ok && e_ok { find_fly_node(scratch, lookup, tb, params, cx + 1, cy, cz - 1) } else { None };
+    let se = if s_ok && e_ok { find_fly_node(scratch, lookup, tb, params, cx + 1, cy, cz + 1) } else { None };
+    let nw = if n_ok && w_ok { find_fly_node(scratch, lookup, tb, params, cx - 1, cy, cz - 1) } else { None };
+    let sw = if s_ok && w_ok { find_fly_node(scratch, lookup, tb, params, cx - 1, cy, cz + 1) } else { None };
+
+    for n in [su, wu, eu, nu, sd, wd, ed, nd, ne, se, nw, sw].into_iter().flatten() {
+        if scratch.is_open_passable(n) {
+            push(n);
+        }
+    }
+
+    let corners = [
+        (scratch.has_malus(ne) && scratch.has_malus(nu) && scratch.has_malus(eu), 1, 1, -1),
+        (scratch.has_malus(se) && scratch.has_malus(su) && scratch.has_malus(eu), 1, 1, 1),
+        (scratch.has_malus(nw) && scratch.has_malus(nu) && scratch.has_malus(wu), -1, 1, -1),
+        (scratch.has_malus(sw) && scratch.has_malus(su) && scratch.has_malus(wu), -1, 1, 1),
+        (scratch.has_malus(ne) && scratch.has_malus(nd) && scratch.has_malus(ed), 1, -1, -1),
+        (scratch.has_malus(se) && scratch.has_malus(sd) && scratch.has_malus(ed), 1, -1, 1),
+        (scratch.has_malus(nw) && scratch.has_malus(nd) && scratch.has_malus(wd), -1, -1, -1),
+        (scratch.has_malus(sw) && scratch.has_malus(sd) && scratch.has_malus(wd), -1, -1, 1),
+    ];
+    for (ok, dx, dy, dz) in corners {
+        if ok {
+            if let Some(n) = find_fly_node(scratch, lookup, tb, params, cx + dx, cy + dy, cz + dz) {
+                if scratch.is_open_passable(n) {
+                    push(n);
+                }
+            }
+        }
+    }
+
+    count
 }
 
 pub fn solve_path_with<L: BlockLookup>(
@@ -777,30 +1038,48 @@ fn solve_path_with_batch<L: BlockLookup>(
 ) -> Option<PathResult> {
     scratch.reset_for(batch_id);
     let tb = table();
-    let target = find_surface_position(lookup, tb, req.target);
-    let start_idx = find_start(scratch, lookup, tb, req.start, &req.params)?;
-    let s_node = scratch.nodes[start_idx as usize];
+    let mode = req.params.nav_mode;
+    let target = match mode {
+        NavMode::Ground => find_surface_position(lookup, tb, req.target),
+        NavMode::Swim | NavMode::Fly | NavMode::Amphibious => req.target,
+    };
+    let start_idx = match mode {
+        NavMode::Swim => {
+            let sx = floor_i(req.start[0]);
+            let sy = floor_i(req.start[1] + 0.5);
+            let sz = floor_i(req.start[2]);
+            scratch.get_or_insert_node(sx, sy, sz, PathType::Water, 0.0)
+        }
+        NavMode::Fly => {
+            let sx = floor_i(req.start[0]);
+            let sy = floor_i(req.start[1] + 0.5);
+            let sz = floor_i(req.start[2]);
+            let ty = get_path_type_of_mob(scratch, lookup, tb, &req.params, sx, sy, sz);
+            scratch.get_or_insert_node(sx, sy, sz, ty, req.params.malus(ty).max(0.0))
+        }
+        NavMode::Ground | NavMode::Amphibious => find_start(scratch, lookup, tb, req.start, &req.params)?,
+    };
+
+    let s_node = scratch.node(start_idx);
     let h0 = dist_euclid(s_node.x, s_node.y, s_node.z, target[0], target[1], target[2]) * FUDGING;
-    scratch.nodes[start_idx as usize].h = h0;
-    scratch.nodes[start_idx as usize].f = h0;
-    scratch.heap_push(start_idx);
+    scratch.init_start(start_idx, h0);
 
     let mut best_idx = start_idx;
     let mut best_h = h0;
     let mut visited = 0usize;
     let max_visited = req.max_visited.max(16);
     let max_range_sq = req.max_range * req.max_range;
-    let mut neighbors = [0u32; 8];
+    let mut neighbors = [0u32; 26];
     let mut reached = false;
 
     while let Some(cur_idx) = scratch.heap_pop() {
-        let cur = scratch.nodes[cur_idx as usize];
+        let cur = scratch.node(cur_idx);
         if dist_manhattan(cur.x, cur.y, cur.z, target[0], target[1], target[2]) <= req.reach_range {
             best_idx = cur_idx;
             reached = true;
             break;
         }
-        scratch.nodes[cur_idx as usize].closed = true;
+        scratch.mark_closed(cur_idx);
         visited += 1;
         if visited >= max_visited {
             break;
@@ -815,29 +1094,13 @@ fn solve_path_with_batch<L: BlockLookup>(
             continue;
         }
 
-        let n_count = get_neighbors(scratch, lookup, tb, &req.params, cur_idx, &mut neighbors);
+        let n_count = match mode {
+            NavMode::Ground | NavMode::Amphibious => get_neighbors_ground(scratch, lookup, tb, &req.params, cur_idx, &mut neighbors),
+            NavMode::Swim => get_neighbors_swim(scratch, lookup, tb, &req.params, cur_idx, &mut neighbors),
+            NavMode::Fly => get_neighbors_fly(scratch, lookup, tb, &req.params, cur_idx, &mut neighbors),
+        };
         for &n_idx in &neighbors[..n_count] {
-            let n = scratch.nodes[n_idx as usize];
-            if n.closed {
-                continue;
-            }
-            let step = dist_euclid(cur.x, cur.y, cur.z, n.x, n.y, n.z);
-            let tent_g = cur.g + step + n.cost_malus;
-            if n.heap_pos < 0 || tent_g < n.g {
-                let h = dist_euclid(n.x, n.y, n.z, target[0], target[1], target[2]) * FUDGING;
-                let new_f = tent_g + h;
-                {
-                    let slot = &mut scratch.nodes[n_idx as usize];
-                    slot.came_from = cur_idx;
-                    slot.g = tent_g;
-                    slot.h = h;
-                }
-                if n.heap_pos >= 0 {
-                    scratch.heap_change_cost(n_idx, new_f);
-                } else {
-                    scratch.nodes[n_idx as usize].f = new_f;
-                    scratch.heap_push(n_idx);
-                }
+            if let Some(h) = scratch.relax_neighbor(cur_idx, cur, n_idx, target) {
                 if h < best_h {
                     best_h = h;
                     best_idx = n_idx;
@@ -846,8 +1109,8 @@ fn solve_path_with_batch<L: BlockLookup>(
         }
     }
 
-    let mut path = reconstruct_path(scratch, best_idx, target, reached);
-    if req.avoid_sun {
+    let mut path = scratch.reconstruct_path(best_idx, target, reached);
+    if req.avoid_sun && mode == NavMode::Ground {
         let sx = floor_i(req.start[0]);
         let sy = floor_i(req.start[1] + 0.5);
         let sz = floor_i(req.start[2]);
@@ -1078,5 +1341,98 @@ mod tests {
                 assert_eq!(wr.nodes, cr.nodes, "req {i} nodes mismatch");
             }
         }
+    }
+
+    #[test]
+    fn swim_and_fly_modes_navigate_3d_around_obstacles() {
+        rine_data::init();
+        let mut gw = TestGrid::new();
+        for x in 0..=6 {
+            for y in 63..=67 {
+                for z in -1..=1 {
+                    gw.set(x, y, z, "water[level=0]");
+                }
+            }
+        }
+        for y in 63..=65 {
+            for z in -1..=1 {
+                gw.set(3, y, z, "stone");
+            }
+        }
+        let mut swim_params = MobPathParams::for_dims(0.5, 0.5, 3, 0.6);
+        swim_params.nav_mode = NavMode::Swim;
+        swim_params.malus[PathType::Water as usize] = 0.0;
+        let mut scratch = PathScratch::new();
+        let res = solve_path_with(
+            &mut scratch,
+            &mut gw,
+            &PathRequest {
+                ent_idx: 0,
+                start: [1.5, 64.0, 0.5],
+                target: [5, 64, 0],
+                reach_range: 0,
+                max_visited: 400,
+                max_range: 24.0,
+                avoid_sun: false,
+                params: swim_params,
+            },
+        )
+        .expect("swim path");
+        assert!(res.reached, "swim mob should swim over wall at y=66");
+        assert!(res.nodes.iter().any(|n| n.x == 3 && n.y >= 66));
+
+        let mut gf = TestGrid::new();
+        gf.floor(0, -5, 6, 5, 63, "stone");
+        for y in 64..=66 {
+            for z in -5..=5 {
+                gf.set(3, y, z, "stone");
+            }
+        }
+        let mut fly_params = MobPathParams::for_dims(0.6, 0.6, 3, 0.6);
+        fly_params.nav_mode = NavMode::Fly;
+        let fres = solve_path_with(
+            &mut scratch,
+            &mut gf,
+            &PathRequest {
+                ent_idx: 1,
+                start: [1.5, 64.0, 0.5],
+                target: [5, 64, 0],
+                reach_range: 0,
+                max_visited: 600,
+                max_range: 24.0,
+                avoid_sun: false,
+                params: fly_params,
+            },
+        )
+        .expect("fly path");
+        assert!(fres.reached, "flying mob should fly over 3-block wall");
+        assert!(fres.nodes.iter().any(|n| n.x == 3 && n.y >= 67));
+    }
+
+    #[test]
+    fn open_trapdoor_is_walkable_for_vanilla_mob_farms() {
+        rine_data::init();
+        let mut g = TestGrid::new();
+        g.floor(0, -1, 2, 1, 63, "stone");
+        g.set(3, 63, 0, "oak_trapdoor[facing=east,half=top,open=true,powered=false,waterlogged=false]");
+        g.floor(4, -1, 6, 1, 63, "stone");
+        let mut scratch = PathScratch::new();
+        let res = solve_path_with(
+            &mut scratch,
+            &mut g,
+            &PathRequest {
+                ent_idx: 0,
+                start: [1.5, 64.0, 0.5],
+                target: [5, 64, 0],
+                reach_range: 0,
+                max_visited: 300,
+                max_range: 16.0,
+                avoid_sun: false,
+                params: MobPathParams::default(),
+            },
+        )
+        .expect("trapdoor path");
+        assert!(res.reached, "mobs must treat open trapdoors as walkable like vanilla mob farms");
+        assert!(res.nodes.iter().any(|n| n.x == 3 && n.y == 64));
     }
 }

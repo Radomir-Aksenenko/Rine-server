@@ -7,7 +7,7 @@ use crate::game::Game;
 use crate::out;
 use rine_command::error::java_float;
 use rine_command::{CmdError, CmdResult};
-use rine_protocol::text::{hover_text, Text};
+use rine_protocol::text::Text;
 use rine_protocol::Writer;
 use std::collections::BTreeSet;
 
@@ -71,8 +71,11 @@ pub fn register(c: &mut Commands) {
     });
     c.exec("ride target dismount", |x| {
         let target = x.entity("target")?;
-        // no vehicles exist in Rine: never riding
-        Err(CmdError::tr("commands.ride.not_riding", vec![x.name_of(target)]))
+        if !crate::game::entity::ai::effects::dismount_entity(&mut x.g.entities, target) {
+            return Err(CmdError::tr("commands.ride.not_riding", vec![x.name_of(target)]));
+        }
+        x.success(Text::tr("commands.ride.dismount.success", vec![x.name_of(target)]), true);
+        Ok(1)
     });
 
     c.exec("swing", |x| {
@@ -280,9 +283,7 @@ fn do_damage(x: &mut Ctx, cause: &str) -> CmdResult<i32> {
     Ok(1)
 }
 
-/// `RideCommand.mount`. Vanilla `startRiding(vehicle, true, true)` succeeds
-/// for any non-player vehicle; Rine has no vehicles, so the checks run and
-/// the mount itself is reported as not implemented.
+/// `RideCommand.mount`: vanilla `startRiding(vehicle, true, true)` for non-player vehicles.
 fn mount(x: &mut Ctx, target: i32, vehicle: i32) -> CmdResult<i32> {
     // rideCommandAllowPlayerAsVehicle defaults to false
     if x.g.by_eid.contains_key(&vehicle) {
@@ -291,9 +292,12 @@ fn mount(x: &mut Ctx, target: i32, vehicle: i32) -> CmdResult<i32> {
     if target == vehicle {
         return Err(CmdError::key("commands.ride.mount.failure.loop"));
     }
-    Err(CmdError::new(Text::key("command.failed").on_hover(hover_text(&Text::plain(
-        "Rine: /ride mount needs vehicles, which Rine does not have yet",
-    )))))
+    let by_eid = &x.g.by_eid;
+    if !crate::game::entity::ai::effects::mount_entity(&mut x.g.entities, |id| by_eid.contains_key(&id), target, vehicle) {
+        return Err(CmdError::tr("commands.ride.mount.failure.generic", vec![x.name_of(target), x.name_of(vehicle)]));
+    }
+    x.success(Text::tr("commands.ride.mount.success", vec![x.name_of(target), x.name_of(vehicle)]), true);
+    Ok(1)
 }
 
 /// `SwingCommand.swing`: only living entities (players) swing.

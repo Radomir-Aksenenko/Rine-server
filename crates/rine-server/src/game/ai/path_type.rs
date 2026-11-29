@@ -9,6 +9,17 @@ use rine_data::blocks::flag;
 use rine_world::{Chunk, ChunkPos, MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
+/// Navigation evaluator mode matching vanilla `WalkNodeEvaluator`, `SwimNodeEvaluator`,
+/// `AmphibiousNodeEvaluator`, and `FlyNodeEvaluator`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum NavMode {
+    #[default]
+    Ground,
+    Swim,
+    Amphibious,
+    Fly,
+}
+
 /// Vanilla `net.minecraft.world.level.pathfinder.PathType` (27 variants).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -491,20 +502,17 @@ pub fn get_path_type_static<L: BlockLookup + ?Sized>(lookup: &mut L, x: i32, y: 
     let mut pt = tb.raw(lookup.get_block(x, y, z));
     if pt == PathType::Open && y >= MIN_Y + 1 {
         let below = tb.raw(lookup.get_block(x, y - 1, z));
-        if below == PathType::Blocked || below == PathType::WaterBorder || below == PathType::Leaves || below == PathType::StickyHoney || below == PathType::Lava {
-            pt = PathType::Walkable;
-        } else {
-            pt = match below {
-                PathType::DamageFire => PathType::DamageFire,
-                PathType::DamageOther => PathType::DamageOther,
-                PathType::DamageCautious => PathType::DamageCautious,
-                PathType::PowderSnow => PathType::DangerPowderSnow,
-                PathType::Trapdoor => PathType::DangerTrapdoor,
-                PathType::WalkableDoor => PathType::WalkableDoor,
-                PathType::Open | PathType::Water => PathType::Open,
-                _ => PathType::Walkable,
-            };
-        }
+        pt = match below {
+            PathType::Open | PathType::Water | PathType::Lava | PathType::Walkable => PathType::Open,
+            PathType::DamageFire => PathType::DamageFire,
+            PathType::DamageOther => PathType::DamageOther,
+            PathType::StickyHoney => PathType::StickyHoney,
+            PathType::PowderSnow => PathType::DangerPowderSnow,
+            PathType::DamageCautious => PathType::DamageCautious,
+            PathType::Trapdoor => PathType::DangerTrapdoor,
+            PathType::WalkableDoor => PathType::WalkableDoor,
+            _ => PathType::Walkable,
+        };
     }
     if pt == PathType::Walkable {
         pt = lookup.check_neighbors(tb, x, y, z);

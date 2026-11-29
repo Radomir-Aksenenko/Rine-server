@@ -102,32 +102,46 @@ pub fn defaults(ty: u16) -> Option<&'static Tag> {
     defaults_table().get(ty as usize)?.as_ref().map(|d| &d.tag)
 }
 
-/// `Kind` for a type Rine spawns as simulated mob or base entity.
+/// `Kind` for every vanilla 26.3 entity type (all 90 mobs, 29 vehicles, 21 projectiles, 16 utilities/decorations).
 pub fn other_kind(ty: u16) -> Kind {
-    if ty == ids().arrow {
-        return Kind::Arrow {
-            owner_eid: 0,
-            damage: 2.0,
-            in_ground: false,
-            in_ground_time: 0,
-            pickup: 1,
-            crit: false,
+    use super::entity::{ai, ArrowKind, HurtingProjKind, SpecialProjKind, ThrowableKind};
+    let name = rine_data::get().entities.list.get(ty as usize).map_or("", |t| t.name.as_str());
+    match name {
+        "arrow" => return Kind::Arrow { kind: ArrowKind::Normal, owner_eid: 0, damage: 2.0, in_ground: false, in_ground_time: 0, pickup: 1, crit: false },
+        "spectral_arrow" => return Kind::Arrow { kind: ArrowKind::Spectral, owner_eid: 0, damage: 2.0, in_ground: false, in_ground_time: 0, pickup: 1, crit: false },
+        "trident" => return Kind::Arrow { kind: ArrowKind::Trident, owner_eid: 0, damage: 8.0, in_ground: false, in_ground_time: 0, pickup: 1, crit: false },
+        "experience_orb" => return Kind::XpOrb { value: 1, count: 1 },
+        "snowball" => return Kind::Throwable { kind: ThrowableKind::Snowball, owner_eid: 0 },
+        "egg" => return Kind::Throwable { kind: ThrowableKind::Egg, owner_eid: 0 },
+        "ender_pearl" => return Kind::Throwable { kind: ThrowableKind::EnderPearl, owner_eid: 0 },
+        "experience_bottle" => return Kind::Throwable { kind: ThrowableKind::ExperienceBottle, owner_eid: 0 },
+        "splash_potion" => return Kind::Throwable { kind: ThrowableKind::SplashPotion { effect: 0 }, owner_eid: 0 },
+        "lingering_potion" => return Kind::Throwable { kind: ThrowableKind::LingeringPotion { effect: 0 }, owner_eid: 0 },
+        "llama_spit" => return Kind::Throwable { kind: ThrowableKind::LlamaSpit, owner_eid: 0 },
+        "small_fireball" => return Kind::HurtingProj { kind: HurtingProjKind::SmallFireball, owner_eid: 0 },
+        "fireball" => return Kind::HurtingProj { kind: HurtingProjKind::LargeFireball { power: 1 }, owner_eid: 0 },
+        "dragon_fireball" => return Kind::HurtingProj { kind: HurtingProjKind::DragonFireball, owner_eid: 0 },
+        "wither_skull" => return Kind::HurtingProj { kind: HurtingProjKind::WitherSkull { dangerous: false }, owner_eid: 0 },
+        "wind_charge" => return Kind::HurtingProj { kind: HurtingProjKind::WindCharge, owner_eid: 0 },
+        "breeze_wind_charge" => return Kind::HurtingProj { kind: HurtingProjKind::BreezeWindCharge, owner_eid: 0 },
+        "shulker_bullet" => return Kind::SpecialProj { kind: SpecialProjKind::ShulkerBullet { target_player: None, target_mob: None }, owner_eid: 0 },
+        "evoker_fangs" => return Kind::SpecialProj { kind: SpecialProjKind::EvokerFangs { warmup: 0, life: 22, sent_event: false }, owner_eid: 0 },
+        "firework_rocket" => return Kind::SpecialProj { kind: SpecialProjKind::FireworkRocket { lifetime: 20 }, owner_eid: 0 },
+        "eye_of_ender" => return Kind::SpecialProj { kind: SpecialProjKind::EyeOfEnder { target_x: 0, target_z: 0, survive_after_death: true }, owner_eid: 0 },
+        "fishing_bobber" => return Kind::SpecialProj { kind: SpecialProjKind::FishingBobber { in_water: false }, owner_eid: 0 },
+        _ => {}
+    }
+    if let Some(vc) = ai::vehicle::classify_vehicle(name) {
+        return match vc {
+            ai::vehicle::VehicleClass::Boat(b) => Kind::Boat(b),
+            ai::vehicle::VehicleClass::Minecart(mc) => Kind::Minecart(mc),
         };
     }
-    if ty == ids().experience_orb {
-        return Kind::XpOrb { value: 1, count: 1 };
+    if let Some(uk) = ai::misc_ent::classify_utility(name) {
+        return Kind::Utility(uk);
     }
-    if ty == ids().snowball {
-        return Kind::Throwable { kind: super::entity::ThrowableKind::Snowball, owner_eid: 0 };
-    }
-    if ty == ids().egg {
-        return Kind::Throwable { kind: super::entity::ThrowableKind::Egg, owner_eid: 0 };
-    }
-    if ty == ids().ender_pearl {
-        return Kind::Throwable { kind: super::entity::ThrowableKind::EnderPearl, owner_eid: 0 };
-    }
-    if super::entity::ai::mobs::profile(ty).is_mob {
-        return Kind::Mob(Box::new(super::entity::ai::MobState::new(ty)));
+    if ai::mobs::profile(ty).is_mob {
+        return Kind::Mob(Box::new(ai::MobState::new(ty)));
     }
     let living = defaults_table().get(ty as usize).and_then(|d| d.as_ref()).is_some_and(|d| d.living);
     Kind::Other { living }
@@ -335,6 +349,12 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
                 put(&mut c, "ExplosionRadius", Tag::Byte(mob.explosion_radius as i8));
                 put(&mut c, "ignited", Tag::bool(mob.ignited));
             }
+            if super::entity::ai::mobs::profile(e.ty).archetype == super::entity::ai::mobs::MobArchetype::Slime {
+                put(&mut c, "Size", Tag::Int(i32::from(mob.slime_size.saturating_sub(1))));
+            }
+            if super::entity::ai::mobs::profile(e.ty).archetype == super::entity::ai::mobs::MobArchetype::Sheep {
+                put(&mut c, "Sheared", Tag::bool(mob.sheared));
+            }
         }
         Kind::Arrow { damage, in_ground, in_ground_time, pickup, crit, .. } => {
             put(&mut c, "damage", Tag::Double(f64::from(*damage)));
@@ -349,7 +369,16 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Value", Tag::Int(*value));
             put(&mut c, "Count", Tag::Int(*count as i32));
         }
-        Kind::Throwable { .. } | Kind::Other { .. } => {}
+        Kind::Minecart(mc) if mc.kind == super::entity::ai::vehicle::MinecartKind::Tnt => {
+            put(&mut c, "fuse", Tag::Int(mc.fuse));
+        }
+        Kind::Throwable { .. }
+        | Kind::HurtingProj { .. }
+        | Kind::SpecialProj { .. }
+        | Kind::Boat(_)
+        | Kind::Minecart(_)
+        | Kind::Utility(_)
+        | Kind::Other { .. } => {}
     }
     let mut out = Tag::Compound(c);
     for (k, v) in m.extra.iter().flat_map(Tag::entries) {
@@ -452,6 +481,8 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                 "Fuse",
                 "ExplosionRadius",
                 "ignited",
+                "Size",
+                "Sheared",
             ];
             let hp_default = super::entity::ai::mobs::profile(ty_id).max_health;
             mob.health = t.get("Health").and_then(Tag::as_float).unwrap_or(hp_default);
@@ -469,6 +500,14 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                 mob.max_swell = t.get_short_or("Fuse", 30).max(1) as i32;
                 mob.explosion_radius = t.get("ExplosionRadius").and_then(Tag::as_byte).unwrap_or(3).max(0) as u8;
                 mob.ignited = t.get_bool_or("ignited", false);
+            }
+            if super::entity::ai::mobs::profile(ty_id).archetype == super::entity::ai::mobs::MobArchetype::Slime {
+                if let Some(sz) = t.get("Size").and_then(Tag::as_int) {
+                    mob.set_slime_size((sz + 1).clamp(1, 127) as u8);
+                }
+            }
+            if super::entity::ai::mobs::profile(ty_id).archetype == super::entity::ai::mobs::MobArchetype::Sheep {
+                mob.sheared = t.get_bool_or("Sheared", false);
             }
             mob.fire_ticks = m.fire;
             mob.air_supply = m.air;
@@ -493,7 +532,17 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             *value = t.get_int_or("Value", 1).max(0);
             *count = t.get_int_or("Count", 1).clamp(1, u16::MAX as i32) as u16;
         }
-        Kind::Throwable { .. } | Kind::Other { .. } => {}
+        Kind::Minecart(mc) if mc.kind == super::entity::ai::vehicle::MinecartKind::Tnt => {
+            own = &["fuse"];
+            mc.fuse = t.get_int_or("fuse", -1);
+        }
+        Kind::Throwable { .. }
+        | Kind::HurtingProj { .. }
+        | Kind::SpecialProj { .. }
+        | Kind::Boat(_)
+        | Kind::Minecart(_)
+        | Kind::Utility(_)
+        | Kind::Other { .. } => {}
     }
 
     // Keys the type does not know are dropped, as vanilla drops them.
@@ -752,7 +801,7 @@ mod tests {
         }
         assert!(missing.is_empty(), "{missing:?}");
         assert!(matches!(other_kind(types.id("zombie").unwrap() as u16), Kind::Mob(_)));
-        assert!(matches!(other_kind(types.id("marker").unwrap() as u16), Kind::Other { living: false }));
+        assert!(matches!(other_kind(types.id("marker").unwrap() as u16), Kind::Utility(_)));
     }
 
     #[test]

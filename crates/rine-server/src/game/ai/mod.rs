@@ -6,24 +6,32 @@
 //! are applied deterministically on the main game thread.
 
 pub mod control;
+pub mod drops;
+pub mod effects;
+pub mod fluid;
 pub mod goals;
+pub mod misc_ent;
 pub mod mobs;
 pub mod path_type;
 pub mod pathfind;
 pub mod push;
+pub mod sense;
+pub mod spatial;
 pub mod spawn;
+pub mod vehicle;
 
 use self::control::{BodyRotationControl, LookControl, MoveControl, PathNavigation};
 use self::goals::{
-    register_default_goals, tick_selector, ArrowShoot, GoalMob, GoalSelector, PlayerIndex,
+    register_default_goals, tick_selector, GoalMob, GoalSelector, MobTarget, PlayerIndex, ProjectileShot,
 };
-use self::mobs::{next_f32, next_u64, profile, MobArchetype};
-use self::path_type::{table, BlockLookup, ChunkBlockCache, PT_CLIMBABLE, PT_COBWEB, PT_LAVA, PT_WATER};
+use self::mobs::{next_f32, next_int, profile, MobArchetype, ROLE_IRON_GOLEM, ROLE_VILLAGER};
+use self::path_type::{table, BlockLookup, ChunkBlockCache, PT_CLIMBABLE, PT_COBWEB};
 use self::pathfind::{PathRequest, PathResult};
+use self::spatial::MobSpatialGrid;
 use crate::out;
 use crate::stack::Stack;
 use bytes::Bytes;
-use rine_world::MIN_Y;
+use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
 /// Per-mob AI, combat, and physics state stored in `Kind::Mob(Box<MobState>)`.
@@ -57,10 +65,10 @@ pub struct MobState {
     pub zza: f32,
     pub xxa: f32,
     pub speed: f32,
-    pub target_player: Option<usize>,
-    pub last_hurt_by_player: Option<usize>,
+    pub target: Option<MobTarget>,
+    pub last_hurt_by: Option<MobTarget>,
     pub last_hurt_by_timestamp: i32,
-    // Type-specific fields (Creeper, Spider)
+    // Type-specific & farm fields (Creeper, Spider, Slime, Chicken, Sheep, Villager, Shulker, Wither, Ageable)
     pub swell: i32,
     pub old_swell: i32,
     pub swell_dir: i8,
@@ -69,29 +77,47 @@ pub struct MobState {
     pub powered: bool,
     pub ignited: bool,
     pub climbing: bool,
+    pub slime_size: u8,
+    pub egg_time: i32,
+    pub sheared: bool,
+    pub panic_ticks: i32,
+    pub golem_cooldown: i32,
+    pub shulker_peek: u8,
+    pub wither_invuln: i32,
+    pub baby_age: i32,
+    pub in_love: i32,
     pub rng: u64,
     pub move_ctrl: MoveControl,
     pub look_ctrl: LookControl,
     pub body_ctrl: BodyRotationControl,
     pub nav: PathNavigation,
-    pub goals: GoalSelector<8>,
-    pub targets: GoalSelector<3>,
+    pub goals: GoalSelector<10>,
+    pub targets: GoalSelector<4>,
     // Tracked delta state for compact metadata broadcast
     pub sent_shared_flags: u8,
     pub sent_health: f32,
     pub sent_swell_dir: i8,
     pub sent_climbing: bool,
+    pub sent_shulker_peek: u8,
 }
 
 impl MobState {
     pub fn new(ty: u16) -> Self {
         let p = profile(ty);
         let (goals, targets) = register_default_goals(ty, p);
-        let seed = ((ty as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+        let mut seed = ((ty as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+        let slime_size = if p.archetype == MobArchetype::Slime { 2 } else { 0 };
+        let max_health = if slime_size > 0 { (slime_size as f32) * (slime_size as f32) } else { p.max_health };
+        let egg_time = if p.archetype == MobArchetype::Chicken {
+            6000 + next_int(&mut seed, 6000)
+        } else {
+            0
+        };
+        let wither_invuln = if p.archetype == MobArchetype::WitherBoss { 220 } else { 0 };
         Self {
             ty,
-            health: p.max_health,
-            max_health: p.max_health,
+            health: max_health,
+            max_health,
             hurt_time: 0,
             hurt_cooldown: 0,
             last_hurt: 0.0,
@@ -117,8 +143,8 @@ impl MobState {
             zza: 0.0,
             xxa: 0.0,
             speed: p.movement_speed,
-            target_player: None,
-            last_hurt_by_player: None,
+            target: None,
+            last_hurt_by: None,
             last_hurt_by_timestamp: 0,
             swell: 0,
             old_swell: 0,
@@ -128,6 +154,15 @@ impl MobState {
             powered: false,
             ignited: false,
             climbing: false,
+            slime_size,
+            egg_time,
+            sheared: false,
+            panic_ticks: 0,
+            golem_cooldown: 0,
+            shulker_peek: 0,
+            wither_invuln,
+            baby_age: 0,
+            in_love: 0,
             rng: seed | 1,
             move_ctrl: MoveControl::default(),
             look_ctrl: LookControl::default(),
@@ -136,14 +171,27 @@ impl MobState {
             goals,
             targets,
             sent_shared_flags: 0,
-            sent_health: p.max_health,
+            sent_health: max_health,
             sent_swell_dir: -1,
             sent_climbing: false,
+            sent_shulker_peek: 0,
         }
+    }
+
+    pub fn set_slime_size(&mut self, size: u8) {
+        let s = size.clamp(1, 127);
+        self.slime_size = s;
+        let hp = (s as f32) * (s as f32);
+        self.max_health = hp;
+        self.health = hp;
+        self.speed = 0.2 + 0.1 * (s as f32);
     }
 
     pub fn reseed(&mut self, eid: i32) {
         self.rng = ((eid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((self.ty as u64) << 32) ^ 0xA076_1D64_78BD_642F) | 1;
+        if profile(self.ty).archetype == MobArchetype::Chicken {
+            self.egg_time = 6000 + next_int(&mut self.rng, 6000);
+        }
     }
 
     #[inline]
@@ -165,10 +213,11 @@ impl MobState {
         let hp_diff = (self.health - self.max_health).abs() > 1e-4;
         let creeper_diff = p.archetype == MobArchetype::Creeper && (self.swell_dir != -1 || self.powered || self.ignited);
         let spider_diff = p.archetype == MobArchetype::Spider && self.climbing;
-        let baby_diff = self.is_baby && matches!(p.archetype, MobArchetype::Zombie | MobArchetype::PassiveAnimal);
+        let slime_diff = p.archetype == MobArchetype::Slime && self.slime_size != 1;
+        let baby_diff = self.is_baby && matches!(p.archetype, MobArchetype::Zombie | MobArchetype::PassiveAnimal | MobArchetype::Sheep | MobArchetype::Chicken);
         let no_ai_diff = self.no_ai || self.left_handed;
 
-        if !fire && !hp_diff && !creeper_diff && !spider_diff && !baby_diff && !no_ai_diff {
+        if !fire && !hp_diff && !creeper_diff && !spider_diff && !slime_diff && !baby_diff && !no_ai_diff {
             return None;
         }
         let mut b = out::Meta::new(eid);
@@ -194,12 +243,10 @@ impl MobState {
             }
         } else if p.archetype == MobArchetype::Spider && self.climbing {
             b = b.byte(16, 0x01);
+        } else if p.archetype == MobArchetype::Slime && self.slime_size != 1 {
+            b = b.varint(16, i32::from(self.slime_size));
         } else if self.is_baby {
-            if p.archetype == MobArchetype::Zombie {
-                b = b.boolean(16, true);
-            } else if p.archetype == MobArchetype::PassiveAnimal {
-                b = b.boolean(16, true);
-            }
+            b = b.boolean(16, true);
         }
         Some(b.finish())
     }
@@ -210,6 +257,7 @@ pub struct MobRules {
     pub fall_damage: bool,
     pub fire_damage: bool,
     pub drowning_damage: bool,
+    pub mob_griefing: bool,
 }
 
 impl Default for MobRules {
@@ -218,34 +266,28 @@ impl Default for MobRules {
             fall_damage: true,
             fire_damage: true,
             drowning_damage: true,
+            mob_griefing: true,
         }
     }
 }
 
+#[derive(Default)]
 pub struct MobTickOut {
     pub path_req: Option<PathRequest>,
     pub attack_player: Option<(usize, f32, i32, [f64; 3])>,
-    pub shoot_arrow: Option<ArrowShoot>,
+    pub attack_mob: Option<(i32, f32, f32, i32, [f64; 3])>,
+    pub shot: Option<ProjectileShot>,
     pub explode: Option<[f64; 3]>,
+    pub eat_block: Option<([i32; 3], u8)>,
+    pub trample_egg: Option<[i32; 3]>,
+    pub lay_egg: bool,
+    pub summon_golem: bool,
+    pub place_snow: Option<[i32; 3]>,
+    pub alert_others: Option<(u64, MobTarget)>,
     pub died: bool,
     pub poof: bool,
     pub hurt_event: Option<&'static str>,
     pub meta_frame: Option<Bytes>,
-}
-
-impl Default for MobTickOut {
-    fn default() -> Self {
-        Self {
-            path_req: None,
-            attack_player: None,
-            shoot_arrow: None,
-            explode: None,
-            died: false,
-            poof: false,
-            hurt_event: None,
-            meta_frame: None,
-        }
-    }
 }
 
 /// Result of `hurt_mob`, handled on the game thread for packets and loot.
@@ -322,7 +364,7 @@ pub fn hurt_mob(
     mob.health = (mob.health - final_dmg).max(0.0);
 
     if let Some(slot) = attacker_player_slot {
-        mob.last_hurt_by_player = Some(slot);
+        mob.last_hurt_by = Some(MobTarget::Player(slot));
         mob.last_hurt_by_timestamp = tick as i32;
     }
 
@@ -375,7 +417,7 @@ pub fn knock_mob_dir(mob: &MobState, vel: &mut [f64; 3], on_ground: bool, power:
 
 /// Block friction helper matching `entity_data::friction_of` (`Block.getFriction`).
 #[inline]
-fn block_friction(block_id: u16) -> f32 {
+pub(crate) fn block_friction(block_id: u16) -> f32 {
     static LUT: OnceLock<Vec<f32>> = OnceLock::new();
     let t = LUT.get_or_init(|| {
         let b = &rine_data::get().blocks;
@@ -416,6 +458,37 @@ fn move_relative(vel: &mut [f64; 3], speed: f32, xxa: f32, zza: f32, y_rot: f32)
 
 /// Runs one vanilla 26.3 tick for a `Kind::Mob` entity.
 #[allow(clippy::too_many_arguments)]
+fn try_random_teleport<L: BlockLookup>(cache: &mut L, pos: &mut [f64; 3], rng: &mut u64) -> bool {
+    let tb = table();
+    for _ in 0..16 {
+        let tx = pos[0] + (next_f32(rng) as f64 - 0.5) * 64.0;
+        let ty = (pos[1] + (next_int(rng, 64) - 32) as f64).clamp((MIN_Y + 2) as f64, (MAX_Y - 4) as f64);
+        let tz = pos[2] + (next_f32(rng) as f64 - 0.5) * 64.0;
+        let bx = tx.floor() as i32;
+        let mut by = ty.floor() as i32;
+        let bz = tz.floor() as i32;
+        if !cache.is_chunk_loaded(bx >> 4, bz >> 4) {
+            continue;
+        }
+        while by > MIN_Y + 1 && (tb.flags(cache.get_block(bx, by - 1, bz)) & path_type::PT_SOLID) == 0 {
+            by -= 1;
+        }
+        if by <= MIN_Y + 1 {
+            continue;
+        }
+        let s0 = cache.get_block(bx, by, bz);
+        let s1 = cache.get_block(bx, by + 1, bz);
+        let s2 = cache.get_block(bx, by + 2, bz);
+        let ok = |st: u16| (tb.flags(st) & (path_type::PT_SOLID | path_type::PT_WATER | path_type::PT_LAVA)) == 0;
+        if ok(s0) && ok(s1) && ok(s2) {
+            *pos = [bx as f64 + 0.5, by as f64, bz as f64 + 0.5];
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn tick_mob(
     cache: &mut ChunkBlockCache<'_>,
     ent_idx: usize,
@@ -430,6 +503,7 @@ pub fn tick_mob(
     removed: &mut bool,
     mob: &mut MobState,
     players: &PlayerIndex,
+    mobs_grid: &MobSpatialGrid,
     tick: u64,
     day_time: i64,
     difficulty: u8,
@@ -457,7 +531,13 @@ pub fn tick_mob(
         return out;
     }
 
-    // 3. Vanilla `Mob.checkDespawn`
+    // 3. Vanilla `Mob.checkDespawn` + Endermite 2400-tick lifetime
+    let ent_info = &rine_data::get().entities.list[mob.ty as usize];
+    let mob_name = ent_info.name.as_str();
+    if mob_name == "endermite" && !mob.persistence_required && mob.no_action_time >= 2400 {
+        *removed = true;
+        return out;
+    }
     if !mob.persistence_required && !prof.category.is_persistent() {
         if let Some(d2) = players.nearest_any_player_d2(*pos) {
             let max_d = prof.category.despawn_distance() as f64;
@@ -465,7 +545,7 @@ pub fn tick_mob(
                 *removed = true;
                 return out;
             }
-            if d2 > 32.0 * 32.0 && mob.no_action_time > 600 && mobs::next_int(&mut mob.rng, 800) == 0 {
+            if d2 > 32.0 * 32.0 && mob.no_action_time > 600 && next_int(&mut mob.rng, 800) == 0 {
                 *removed = true;
                 return out;
             }
@@ -484,9 +564,24 @@ pub fn tick_mob(
     if mob.jump_ticks > 0 {
         mob.jump_ticks -= 1;
     }
+    if mob.panic_ticks > 0 {
+        mob.panic_ticks -= 1;
+    }
+    if mob.golem_cooldown > 0 {
+        mob.golem_cooldown -= 1;
+    }
+    if mob.in_love > 0 {
+        mob.in_love -= 1;
+    }
+    if mob.is_baby {
+        mob.baby_age += 1;
+        if mob.baby_age >= 0 {
+            mob.is_baby = false;
+        }
+    }
     mob.no_action_time += 1;
 
-    // 4. Creeper swell fuse tick (`Creeper.tick`)
+    // 4. Special archetype timers (Creeper, Chicken egg, Wither regen/invuln, Witch heal, Villager Iron Golem farm)
     if prof.archetype == MobArchetype::Creeper {
         mob.old_swell = mob.swell;
         if mob.ignited {
@@ -502,6 +597,33 @@ pub fn tick_mob(
             out.explode = Some(*pos);
             return out;
         }
+    } else if prof.archetype == MobArchetype::Chicken && !mob.is_baby {
+        mob.egg_time -= 1;
+        if mob.egg_time <= 0 {
+            out.lay_egg = true;
+            mob.egg_time = 6000 + next_int(&mut mob.rng, 6000);
+        }
+    } else if prof.archetype == MobArchetype::WitherBoss {
+        if mob.wither_invuln > 0 {
+            mob.wither_invuln -= 1;
+            if mob.wither_invuln == 0 {
+                out.explode = Some([pos[0], pos[1] + 2.0, pos[2]]);
+            }
+            if mob.wither_invuln % 10 == 0 {
+                mob.health = (mob.health + 10.0).min(mob.max_health);
+            }
+        } else if tick % 20 == 0 && mob.health < mob.max_health {
+            mob.health = (mob.health + 1.0).min(mob.max_health);
+        }
+    } else if prof.archetype == MobArchetype::Witch && tick % 60 == 0 && mob.health < mob.max_health {
+        mob.health = (mob.health + 4.0).min(mob.max_health);
+    } else if prof.archetype == MobArchetype::Villager && mob.panic_ticks > 0 && mob.golem_cooldown == 0 && tick % 20 == 0 {
+        let mut nearby_villagers = 1usize;
+        mobs_grid.for_each_in_radius(*pos, 10.0, ROLE_VILLAGER, eid, |_, _| nearby_villagers += 1);
+        if nearby_villagers >= 3 && mobs_grid.nearest_matching(*pos, 16.0, ROLE_IRON_GOLEM, 0, eid, None).is_none() {
+            out.summon_golem = true;
+            mob.golem_cooldown = 600;
+        }
     }
 
     let tb = table();
@@ -509,13 +631,38 @@ pub fn tick_mob(
     let by = pos[1].floor() as i32;
     let bz = pos[2].floor() as i32;
     let feet_st = cache.get_block(bx, by, bz);
-    let eye_st = cache.get_block(bx, (pos[1] + eye_height as f64).floor() as i32, bz);
     let feet_flags = tb.flags(feet_st);
-    mob.in_water = (feet_flags & PT_WATER) != 0;
-    mob.in_lava = (feet_flags & PT_LAVA) != 0;
+    let fire_immune = ent_info.fire_immune;
+    let fluid = fluid::sample_entity_fluids(cache, *pos, width, height, eye_height as f64, !prof.no_gravity_travel);
+    mob.in_water = fluid.in_water();
+    mob.in_lava = fluid.in_lava();
+    if mob.in_water {
+        mob.fall_distance = 0.0;
+    }
+    if !prof.no_gravity_travel {
+        fluid.apply_currents(vel, false);
+        fluid.apply_bubble_column(vel, Some(&mut mob.fall_distance));
+    }
 
-    // Fire / sunburn / void / drowning environmental ticks
-    if mob.in_lava {
+    // Water sensitivity (Enderman, Blaze, SnowGolem, Strider) + Enderman teleport out of water
+    if prof.water_sensitive && mob.in_water {
+        if prof.archetype == MobArchetype::Enderman {
+            let _ = try_random_teleport(cache, pos, &mut mob.rng);
+        }
+        if tick % 20 == 0 && !invulnerable {
+            let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "drown", None, None, tick);
+            if hr.took_full {
+                out.hurt_event = Some("drown");
+            }
+            if hr.died {
+                out.died = true;
+                return out;
+            }
+        }
+    }
+
+    // Fire / sunburn / void / drowning / aquatic dry-out environmental ticks
+    if mob.in_lava && !fire_immune {
         mob.fire_ticks = 300;
         if !invulnerable && rules.fire_damage && tick % 10 == 0 {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 4.0, "lava", None, None, tick);
@@ -533,14 +680,13 @@ pub fn tick_mob(
     }
     let is_day = is_daytime(day_time);
     if prof.burns_in_sun && is_day && !mob.in_water && cache.can_see_sky(bx, (pos[1] + eye_height as f64).floor() as i32, bz) {
-        // Sunburn probabilistic check matching `Mob.isSunBurnTick` (~once per 1-2s on average)
         if next_f32(&mut mob.rng) * 30.0 < 1.2 {
             mob.fire_ticks = mob.fire_ticks.max(160);
         }
     }
     if mob.fire_ticks > 0 {
         mob.fire_ticks -= 1;
-        if (mob.fire_ticks % 20) == 0 && !invulnerable && rules.fire_damage {
+        if !fire_immune && (mob.fire_ticks % 20) == 0 && !invulnerable && rules.fire_damage {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "on_fire", None, None, tick);
             if hr.took_full && out.hurt_event.is_none() {
                 out.hurt_event = Some("on_fire");
@@ -551,7 +697,31 @@ pub fn tick_mob(
             }
         }
     }
-    if (tb.flags(eye_st) & PT_WATER) != 0 && !prof.can_swim_only {
+    if prof.can_swim_only {
+        if !mob.in_water {
+            mob.air_supply = (mob.air_supply - 1).max(-20);
+            if *on_ground && next_int(&mut mob.rng, 10) == 0 {
+                vel[1] += 0.4;
+                vel[0] += (next_f32(&mut mob.rng) as f64 - 0.5) * 0.2;
+                vel[2] += (next_f32(&mut mob.rng) as f64 - 0.5) * 0.2;
+            }
+            if mob.air_supply <= -20 {
+                mob.air_supply = 0;
+                if rules.drowning_damage {
+                    let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 2.0, "dry_out", None, None, tick);
+                    if hr.took_full && out.hurt_event.is_none() {
+                        out.hurt_event = Some("dry_out");
+                    }
+                    if hr.died {
+                        out.died = true;
+                        return out;
+                    }
+                }
+            }
+        } else {
+            mob.air_supply = 300;
+        }
+    } else if fluid.eye_in_water && !prof.can_breathe_underwater {
         mob.air_supply = (mob.air_supply - 1).max(-20);
         if mob.air_supply <= -20 {
             mob.air_supply = 0;
@@ -592,9 +762,10 @@ pub fn tick_mob(
     mob.jumping = false;
     mob.zza = 0.0;
     mob.xxa = 0.0;
-    if !mob.no_ai {
+    if !mob.no_ai && !(prof.archetype == MobArchetype::WitherBoss && mob.wither_invuln > 0) {
         mob.nav.avoid_sun = prof.burns_in_sun && is_day;
-        let mut attack_out: Option<(usize, f32)> = None;
+        let mut attack_player_out: Option<(usize, f32)> = None;
+        let mut attack_mob_out: Option<(i32, f32, f32)> = None;
         let eye_y = pos[1] + eye_height as f64;
         {
             let mut gm = GoalMob {
@@ -605,46 +776,62 @@ pub fn tick_mob(
                 on_ground: *on_ground,
                 in_water: mob.in_water,
                 in_lava: mob.in_lava,
+                is_baby: mob.is_baby,
                 fire_ticks: mob.fire_ticks,
                 difficulty,
                 prof,
                 rng: &mut mob.rng,
                 vel,
+                y_rot: &mut rot[0],
                 jumping: &mut mob.jumping,
-                target_player: &mut mob.target_player,
-                last_hurt_by_player: mob.last_hurt_by_player,
+                target: &mut mob.target,
+                last_hurt_by: mob.last_hurt_by,
                 last_hurt_timestamp: mob.last_hurt_by_timestamp,
                 swell_dir: &mut mob.swell_dir,
+                panic_ticks: &mut mob.panic_ticks,
+                shulker_peek: &mut mob.shulker_peek,
                 move_ctrl: &mut mob.move_ctrl,
                 look_ctrl: &mut mob.look_ctrl,
                 nav: &mut mob.nav,
-                attack_out: &mut attack_out,
-                shoot_out: &mut out.shoot_arrow,
+                attack_player_out: &mut attack_player_out,
+                attack_mob_out: &mut attack_mob_out,
+                shot_out: &mut out.shot,
+                eat_block_out: &mut out.eat_block,
+                trample_egg_out: &mut out.trample_egg,
+                alert_others_out: &mut out.alert_others,
             };
-            tick_selector(&mut mob.targets, &mut gm, cache, players, tick, is_day);
-            tick_selector(&mut mob.goals, &mut gm, cache, players, tick, is_day);
+            tick_selector(&mut mob.targets, &mut gm, cache, players, mobs_grid, tick, is_day);
+            tick_selector(&mut mob.goals, &mut gm, cache, players, mobs_grid, tick, is_day);
         }
 
-        if let Some((pslot, dmg)) = attack_out {
+        if out.eat_block.is_some() {
+            mob.sheared = false;
+        }
+        if let Some((pslot, dmg)) = attack_player_out {
             out.attack_player = Some((pslot, dmg, eid, *pos));
         }
+        if let Some((target_eid, dmg, up_launch)) = attack_mob_out {
+            out.attack_mob = Some((target_eid, dmg, up_launch, eid, *pos));
+        }
 
-        mob.nav.tick(*pos, width as f32, prof.movement_speed, &mut mob.move_ctrl);
-        out.path_req = mob.nav.build_request(ent_idx, *pos, width as f32, height as f32, prof);
+        if prof.archetype != MobArchetype::Shulker {
+            mob.nav.tick(*pos, width as f32, prof.movement_speed, &mut mob.move_ctrl);
+            out.path_req = mob.nav.build_request(ent_idx, *pos, width as f32, height as f32, prof);
 
-        let baby_speed = if mob.is_baby { 1.5 } else { 1.0 };
-        mob.move_ctrl.tick(
-            cache,
-            *pos,
-            &mut rot[0],
-            width as f32,
-            prof.movement_speed * baby_speed,
-            prof.step_height,
-            &mut mob.zza,
-            &mut mob.xxa,
-            &mut mob.speed,
-            &mut mob.jumping,
-        );
+            let baby_speed = if mob.is_baby { 1.5 } else { 1.0 };
+            mob.move_ctrl.tick(
+                cache,
+                *pos,
+                &mut rot[0],
+                width as f32,
+                prof.movement_speed * baby_speed,
+                prof.step_height,
+                &mut mob.zza,
+                &mut mob.xxa,
+                &mut mob.speed,
+                &mut mob.jumping,
+            );
+        }
         let nav_active = !mob.nav.is_done();
         mob.look_ctrl.tick([pos[0], eye_y, pos[2]], &mut mob.y_head_rot, mob.y_body_rot, &mut rot[1], nav_active);
     }
@@ -654,7 +841,13 @@ pub fn tick_mob(
         if mob.in_water || mob.in_lava {
             vel[1] += if mob.nav.is_done() && prof.can_swim_only { 0.03999999910593033 } else { 0.04 };
         } else if *on_ground && mob.jump_ticks == 0 {
-            let jump_y = if (feet_flags & PT_COBWEB) != 0 { 0.21 } else { 0.42 };
+            let jump_y = if (feet_flags & PT_COBWEB) != 0 {
+                0.21
+            } else if mob_name == "magma_cube" {
+                0.42 + (mob.slime_size as f64) * 0.1
+            } else {
+                0.42
+            };
             vel[1] = jump_y;
             mob.jump_ticks = 10;
         }
@@ -670,13 +863,22 @@ pub fn tick_mob(
         vel[2] *= 0.25;
     }
 
-    if mob.in_water && !prof.no_gravity_travel {
-        move_relative(vel, 0.02, mob.xxa, mob.zza, rot[0]);
+    if prof.archetype == MobArchetype::Shulker {
+        *vel = [0.0; 3];
+    } else if prof.archetype == MobArchetype::Vex {
+        pos[0] += vel[0];
+        pos[1] += vel[1];
+        pos[2] += vel[2];
+        vel[0] *= 0.91;
+        vel[1] *= 0.91;
+        vel[2] *= 0.91;
+    } else if mob.in_water && !prof.no_gravity_travel {
+        move_relative(vel, if prof.can_swim_only { 0.04 } else { 0.02 }, mob.xxa, mob.zza, rot[0]);
         let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
         mob.horizontal_collision = hcol;
-        let slow = 0.8_f64;
+        let slow = if prof.can_swim_only { 0.9_f64 } else { 0.8_f64 };
         vel[0] *= slow;
-        vel[1] = (vel[1] - 0.02) * 0.8;
+        vel[1] = if prof.can_swim_only { vel[1] * 0.9 } else { (vel[1] - 0.02) * 0.8 };
         vel[2] *= slow;
     } else if mob.in_lava && !prof.no_gravity_travel {
         move_relative(vel, 0.02, mob.xxa, mob.zza, rot[0]);
@@ -715,10 +917,13 @@ pub fn tick_mob(
         if prof.archetype == MobArchetype::Spider {
             mob.climbing = hcol;
         }
-        // Fall damage tracking (`Entity.checkFallDamage`) + `Creeper.causeFallDamage`
+        if !*on_ground && vel[1] < 0.0 && matches!(prof.archetype, MobArchetype::Chicken | MobArchetype::Blaze) {
+            vel[1] *= 0.6;
+        }
         if *on_ground && !prev_ground {
-            if mob.fall_distance > 3.0 && !mob.in_water && rules.fall_damage {
-                let raw_dmg = (mob.fall_distance - 3.0).ceil() as f32;
+            let safe = prof.safe_fall_dist as f64;
+            if !prof.fall_immune && mob.fall_distance > safe && !mob.in_water && rules.fall_damage {
+                let raw_dmg = (mob.fall_distance - safe).ceil() as f32;
                 if raw_dmg > 0.0 {
                     let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, raw_dmg, "fall", None, None, tick);
                     if hr.took_full && out.hurt_event.is_none() {
@@ -742,8 +947,50 @@ pub fn tick_mob(
         let gravity = if no_gravity || prof.no_gravity_travel { 0.0 } else { 0.08 };
         let drag = (friction * 0.91) as f64;
         vel[0] *= drag;
-        vel[1] = (vel[1] - gravity) * 0.98_f32 as f64;
+        vel[1] = if prof.no_gravity_travel { vel[1] * 0.91 } else { (vel[1] - gravity) * 0.98_f32 as f64 };
         vel[2] *= drag;
+    }
+
+    if prof.archetype == MobArchetype::SnowGolem && rules.mob_griefing && *on_ground && tick % 4 == 0 {
+        let sx = pos[0].floor() as i32;
+        let sy = pos[1].floor() as i32;
+        let sz = pos[2].floor() as i32;
+        if cache.get_block(sx, sy, sz) == 0 && (tb.flags(cache.get_block(sx, sy - 1, sz)) & path_type::PT_SOLID) != 0 {
+            out.place_snow = Some([sx, sy, sz]);
+        }
+    }
+
+    // 8b. Vanilla inside-block & step-on hazards
+    let berry_immune = matches!(mob_name, "fox" | "bee");
+    let wither_immune = matches!(mob_name, "wither" | "wither_skeleton");
+    let hz = fluid::sample_block_hazards(cache, *pos, prev_pos, width, height, *on_ground, fire_immune, berry_immune, wither_immune);
+    if hz.ground_speed_factor < 1.0 && *on_ground {
+        vel[0] *= hz.ground_speed_factor;
+        vel[2] *= hz.ground_speed_factor;
+    }
+    if let Some(sm) = hz.stuck_mul {
+        vel[0] *= sm[0];
+        vel[1] *= sm[1];
+        vel[2] *= sm[2];
+    }
+    if hz.set_fire_ticks > mob.fire_ticks {
+        mob.fire_ticks = hz.set_fire_ticks;
+    }
+    if hz.damage > 0.0 && !invulnerable {
+        let allow_dmg = match hz.cause {
+            "in_fire" | "campfire" | "hot_floor" => rules.fire_damage,
+            _ => true,
+        };
+        if allow_dmg {
+            let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, hz.damage, hz.cause, None, None, tick);
+            if hr.took_full && out.hurt_event.is_none() {
+                out.hurt_event = Some(hz.cause);
+            }
+            if hr.died {
+                out.died = true;
+                return out;
+            }
+        }
     }
 
     // 9. Update body rotation (`BodyRotationControl.clientTick`)
@@ -756,8 +1003,9 @@ pub fn tick_mob(
     let hp_dirty = (cur_hp - mob.sent_health).abs() > 1e-4;
     let swell_dirty = prof.archetype == MobArchetype::Creeper && mob.swell_dir != mob.sent_swell_dir;
     let climb_dirty = prof.archetype == MobArchetype::Spider && mob.climbing != mob.sent_climbing;
+    let peek_dirty = prof.archetype == MobArchetype::Shulker && mob.shulker_peek != mob.sent_shulker_peek;
 
-    if flags_dirty || hp_dirty || swell_dirty || climb_dirty {
+    if flags_dirty || hp_dirty || swell_dirty || climb_dirty || peek_dirty {
         let mut b = out::Meta::new(eid);
         if flags_dirty {
             b = b.byte(0, cur_flags);
@@ -775,6 +1023,10 @@ pub fn tick_mob(
             b = b.byte(16, mob.climbing as u8);
             mob.sent_climbing = mob.climbing;
         }
+        if peek_dirty {
+            b = b.byte(17, mob.shulker_peek);
+            mob.sent_shulker_peek = mob.shulker_peek;
+        }
         out.meta_frame = Some(out::frame(b.finish()));
     }
 
@@ -786,50 +1038,14 @@ pub fn apply_path(mob: &mut MobState, pos: [f64; 3], res: Option<PathResult>) {
     mob.nav.apply_path(res, pos);
 }
 
-/// Vanilla loot drops for common Overworld mobs on death.
+/// Vanilla loot drops for all 90 mob types on death.
 pub fn mob_drops(ty: u16, rng: &mut u64) -> Vec<Stack> {
-    let name = rine_data::get().entities.list.get(ty as usize).map_or("", |t| t.name.as_str());
-    let items = &rine_data::get().items;
-    let mut out = Vec::new();
-    let mut push = |item_name: &str, count: i32| {
-        if count > 0 {
-            if let Some(info) = items.by_name(item_name) {
-                out.push(Stack::new(info.id, count));
-            }
-        }
-    };
-    match name {
-        "zombie" | "husk" | "drowned" | "zombie_villager" => push("rotten_flesh", mobs::next_int(rng, 3)),
-        "skeleton" | "stray" | "bogged" | "parched" => {
-            push("bone", mobs::next_int(rng, 3));
-            push("arrow", mobs::next_int(rng, 3));
-        }
-        "creeper" => push("gunpowder", mobs::next_int(rng, 3)),
-        "spider" | "cave_spider" => {
-            push("string", mobs::next_int(rng, 3));
-            if mobs::next_int(rng, 3) == 0 {
-                push("spider_eye", 1);
-            }
-        }
-        "pig" => push("porkchop", 1 + mobs::next_int(rng, 3)),
-        "cow" | "mooshroom" => {
-            push("beef", 1 + mobs::next_int(rng, 3));
-            push("leather", mobs::next_int(rng, 3));
-        }
-        "sheep" => {
-            push("mutton", 1 + mobs::next_int(rng, 2));
-            push("white_wool", 1);
-        }
-        "chicken" => {
-            push("chicken", 1);
-            push("feather", mobs::next_int(rng, 3));
-        }
-        "enderman" => push("ender_pearl", mobs::next_int(rng, 2)),
-        "slime" => push("slime_ball", mobs::next_int(rng, 3)),
-        _ => {}
-    }
-    let _ = next_u64(rng);
-    out
+    drops::mob_drops_full(ty, rng, false, true, 1)
+}
+
+/// Vanilla loot drops with fire/player/slime-size context.
+pub fn mob_drops_ctx(ty: u16, rng: &mut u64, on_fire: bool, killed_by_player: bool, slime_size: u8) -> Vec<Stack> {
+    drops::mob_drops_full(ty, rng, on_fire, killed_by_player, slime_size)
 }
 
 #[cfg(test)]
@@ -1210,7 +1426,7 @@ mod bench {
             if !e.removed {
                 if let entity::Kind::Mob(m) = &e.kind {
                     alive += 1;
-                    if m.target_player.is_some() {
+                    if m.target.is_some() {
                         chasing += 1;
                     }
                     if m.nav.path.is_some() {
@@ -1223,6 +1439,263 @@ mod bench {
         let over50 = samples.iter().filter(|&&x| x > 50.0).count();
         println!(
             "RESULT mobs={mob_count} viewers={viewers} ticks={ticks} wall={wall:.2}s tick_ms p50={:.2} p90={:.2} p99={:.2} max={:.2} over50ms={over50} alive={alive} chasing={chasing} pathing={pathing}",
+            percentile(&samples, 0.5),
+            percentile(&samples, 0.9),
+            percentile(&samples, 0.99),
+            samples.last().copied().unwrap_or(0.0),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_flat_game(tag: &str) -> (Game, usize, std::path::PathBuf, crossbeam_channel::Sender<bytes::BytesMut>) {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-ent-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let config = Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
+        let running = Arc::new(AtomicBool::new(true));
+        let mut g = Game::new(shared.clone(), new_rx, wake_rx, running);
+        g.day_time = 15000; // night
+        if let Some(idx) = crate::game::cmd::rules::GameRules::index("spawn_mobs") {
+            g.rules.set(idx, crate::game::cmd::rules::Value::Bool(false));
+        }
+        let stone = rine_data::get().blocks.default_state("stone");
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                let cp = rine_world::ChunkPos::new(cx, cz);
+                let mut c = rine_world::Chunk::new(cp);
+                for x in 0..16 {
+                    for z in 0..16 {
+                        c.set_raw(x, 63, z, stone);
+                    }
+                }
+                c.finish_bulk();
+                g.world.chunks.insert(cp, crate::game::world::ChunkSlot {
+                    chunk: Box::new(c),
+                    frame: None,
+                    forget_frame: None,
+                    viewers: Vec::new(),
+                    idle_since: 0,
+                    uid: 1,
+                });
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+        let (in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
+        let bl = Arc::new(AtomicUsize::new(0));
+        let bl2 = bl.clone();
+        std::thread::spawn(move || {
+            while let Some(o) = rx.blocking_recv() {
+                if let Out::Batch(v) = o {
+                    let n: usize = v.iter().map(|b| b.len()).sum();
+                    bl2.fetch_sub(n, AO::Relaxed);
+                }
+            }
+        });
+        let _ = shared.new_players.send(NewPlayer {
+            uuid: offline_uuid(&format!("tester_{tag}")),
+            name: format!("tester_{tag}"),
+            properties: Vec::new(),
+            info: ClientInfo { view_distance: 8, ..Default::default() },
+            addr: "127.0.0.1:1".parse().unwrap(),
+            inbound: in_rx,
+            outbound: tx,
+            alive: Arc::new(AtomicBool::new(true)),
+            backlog: bl,
+            saved: None,
+        });
+        g.do_tick();
+        let slot = g.players.iter().flatten().next().unwrap().slot;
+        if let Some(p) = g.player(slot) {
+            p.pos = [0.5, 64.0, 0.5];
+            p.gamemode = 1; // creative so hostile mobs don't distract mob-vs-mob tests
+        }
+        (g, slot, dir, in_tx)
+    }
+
+    #[test]
+    fn all_161_vanilla_entities_classify_and_tick_cleanly() {
+        let (mut g, _slot, dir, _keep) = make_flat_game("all161");
+        let types = &rine_data::get().entities;
+        assert!(types.list.len() >= 150, "expected full vanilla 26.3 entity registry, got {}", types.list.len());
+
+        let mut simulated = 0usize;
+        for t in &types.list {
+            let name = t.name.as_str();
+            if matches!(name, "player" | "item" | "tnt" | "falling_block") {
+                continue;
+            }
+            let ty = t.id as u16;
+            let k = crate::game::entity_data::other_kind(ty);
+            assert!(
+                !matches!(k, entity::Kind::Other { .. }),
+                "entity `{name}` (id={ty}) fell back to inert Kind::Other!"
+            );
+            let x = ((simulated % 16) as f64) * 1.5 - 12.0;
+            let z = ((simulated / 16) as f64) * 1.5 - 12.0;
+            entity::spawn_mob(&mut g, ty, [x, 64.0, z]);
+            simulated += 1;
+        }
+        assert!(simulated >= 150);
+
+        for _ in 0..30 {
+            g.do_tick();
+        }
+        for e in &g.entities.list {
+            assert!(e.pos.iter().all(|v| v.is_finite()), "NaN/Inf pos in entity {:?}", e.info().name);
+            assert!(e.vel.iter().all(|v| v.is_finite()), "NaN/Inf vel in entity {:?}", e.info().name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vanilla_farm_behaviors_work_end_to_end() {
+        let (mut g, _slot, dir, _keep) = make_flat_game("farms");
+        let ents = &rine_data::get().entities;
+        let ty = |n: &str| ents.id(n).unwrap() as u16;
+
+        // 1. Iron Golem attacks Zombie and launches it upward
+        let golem_eid = entity::spawn_mob(&mut g, ty("iron_golem"), [8.5, 64.0, 8.5]);
+        let zomb_eid = entity::spawn_mob(&mut g, ty("zombie"), [9.8, 64.0, 8.5]);
+
+        // 2. Enderman aggros Endermite (Endermite farm!)
+        let em_eid = entity::spawn_mob(&mut g, ty("enderman"), [-8.5, 64.0, 8.5]);
+        let mite_eid = entity::spawn_mob(&mut g, ty("endermite"), [-6.5, 64.0, 8.5]);
+
+        // 3. Creeper flees Cat (Creeper farm!)
+        let cr_eid = entity::spawn_mob(&mut g, ty("creeper"), [8.5, 64.0, -8.5]);
+        let _cat_eid = entity::spawn_mob(&mut g, ty("cat"), [7.0, 64.0, -8.5]);
+
+        // 4. Lightning transforms Creeper -> Powered, Pig -> Zombified Piglin, Villager -> Witch
+        let lc_eid = entity::spawn_mob(&mut g, ty("creeper"), [-12.5, 64.0, -12.5]);
+        let lp_eid = entity::spawn_mob(&mut g, ty("pig"), [-12.0, 64.0, -12.5]);
+        let lv_eid = entity::spawn_mob(&mut g, ty("villager"), [-13.0, 64.0, -12.5]);
+        let _bolt = entity::spawn_mob(&mut g, ty("lightning_bolt"), [-12.5, 64.0, -12.5]);
+
+        // 5. Hopper minecart sucks item through a full stone block above it
+        let hmc_eid = entity::spawn_mob(&mut g, ty("hopper_minecart"), [0.5, 64.0, 12.5]);
+        let stone = rine_data::get().blocks.default_state("stone");
+        crate::game::redstone::set_block(&mut g, rine_protocol::BlockPos::new(0, 65, 12), stone);
+        let coal = rine_data::get().items.by_name("coal").unwrap().id;
+        entity::spawn_item(&mut g, [0.5, 65.2, 12.5], [0.0; 3], crate::stack::Stack::new(coal, 1), 10);
+
+        // 6. Riding / mounting syncs passenger position to vehicle
+        let boat_eid = entity::spawn_mob(&mut g, ty("oak_boat"), [14.5, 64.0, 0.5]);
+        let cow_eid = entity::spawn_mob(&mut g, ty("cow"), [14.5, 64.0, 0.5]);
+        assert!(super::effects::mount_entity(&mut g.entities, |_| false, cow_eid, boat_eid));
+
+        // 7. Slime splitting on death
+        let slime_eid = entity::spawn_mob(&mut g, ty("slime"), [-14.5, 64.0, 0.5]);
+        if let Some(si) = g.entities.slot_of(slime_eid) {
+            if let entity::Kind::Mob(m) = &mut g.entities.list[si].kind {
+                m.set_slime_size(4);
+                m.health = 1.0;
+            }
+        }
+        // Hurt slime fatally via lightning or mob_death helper
+        let mut s_rng = 42u64;
+        super::effects::handle_mob_death(&mut g, slime_eid, ty("slime"), [-14.5, 64.0, 0.5], &mut s_rng, false, false, 4);
+
+        let mut zomb_damaged = false;
+        let mut enderman_targeted_mite = false;
+        for _ in 0..45 {
+            g.do_tick();
+            if let Some(z) = g.entities.get(zomb_eid) {
+                if let entity::Kind::Mob(m) = &z.kind {
+                    if m.health < m.max_health {
+                        zomb_damaged = true;
+                    }
+                }
+            } else {
+                zomb_damaged = true; // killed by iron golem!
+            }
+            if let Some(em) = g.entities.get(em_eid) {
+                if let entity::Kind::Mob(m) = &em.kind {
+                    if m.target == Some(super::goals::MobTarget::Mob(mite_eid)) {
+                        enderman_targeted_mite = true;
+                    }
+                }
+            }
+        }
+        let _ = (golem_eid, hmc_eid);
+
+        assert!(zomb_damaged, "Iron Golem should damage/kill adjacent Zombie");
+        assert!(enderman_targeted_mite, "Enderman should target nearby Endermite");
+        let cr_x = g.entities.get(cr_eid).map_or(0.0, |e| e.pos[0]);
+        assert!(cr_x > 9.0, "Creeper should flee away from Cat (x={cr_x})");
+
+        let lc_powered = g.entities.get(lc_eid).is_some_and(|e| matches!(&e.kind, entity::Kind::Mob(m) if m.powered));
+        assert!(lc_powered, "Lightning bolt must charge Creeper");
+        assert!(g.entities.get(lp_eid).is_none(), "Lightning bolt must replace Pig");
+        assert!(g.entities.get(lv_eid).is_none(), "Lightning bolt must replace Villager");
+        assert!(g.entities.list.iter().any(|e| !e.removed && e.ty == ty("zombified_piglin")), "Pig struck by lightning must become Zombified Piglin");
+        assert!(g.entities.list.iter().any(|e| !e.removed && e.ty == ty("witch")), "Villager struck by lightning must become Witch");
+        assert!(!g.entities.list.iter().any(|e| !e.removed && matches!(&e.kind, entity::Kind::Item { stack, .. } if stack.item == coal)), "Hopper minecart must suck coal through full stone block");
+        let small_slimes = g.entities.list.iter().filter(|e| !e.removed && e.ty == ty("slime") && matches!(&e.kind, entity::Kind::Mob(m) if m.slime_size == 2)).count();
+        assert!((2..=4).contains(&small_slimes), "Size-4 slime must split into 2..=4 size-2 slimes, got {small_slimes}");
+        assert!(super::effects::dismount_entity(&mut g.entities, cow_eid), "Mounted cow should dismount cleanly");
+
+        // 8. Vanilla slime chunk formula sanity (~10% density across 400 chunks)
+        let mut sc_count = 0usize;
+        for cx in -10..10 {
+            for cz in -10..10 {
+                if super::spawn::is_slime_chunk(123456789, cx, cz) {
+                    sc_count += 1;
+                }
+            }
+        }
+        assert!((20..=70).contains(&sc_count), "Slime chunk density should be ~10% (40/400), got {sc_count}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Release benchmark: 1000 mixed mobs (ground/flying/aquatic/farm/boss) + 1000 minecarts.
+    #[test]
+    #[ignore]
+    fn bench_farms_and_vehicles() {
+        let (mut g, _slot, dir, _keep) = make_flat_game("benchfv");
+        let ents = &rine_data::get().entities;
+        let mix = [
+            "zombie", "skeleton", "creeper", "spider", "enderman", "iron_golem",
+            "villager", "sheep", "chicken", "phantom", "blaze", "ghast",
+            "cod", "slime", "shulker", "warden", "wither",
+        ];
+        let mob_n = env_usize("RINE_BENCH_MOBS", 1000);
+        let cart_n = env_usize("RINE_BENCH_CARTS", 1000);
+        let ticks = env_usize("RINE_BENCH_TICKS", 200);
+        for i in 0..mob_n {
+            let ty = ents.id(mix[i % mix.len()]).unwrap() as u16;
+            let a = (i as f64) * 0.41;
+            let r = 3.0 + (i as f64 / mob_n.max(1) as f64) * 24.0;
+            entity::spawn_mob(&mut g, ty, [a.cos() * r, 64.0, a.sin() * r]);
+        }
+        let mc_ty = ents.id("minecart").unwrap() as u16;
+        for i in 0..cart_n {
+            let gx = ((i / 4) % 25) as f64 - 12.0;
+            let gz = ((i / 100) as f64) * 2.0 - 10.0;
+            let eid = entity::spawn_mob(&mut g, mc_ty, [gx + (i % 4) as f64 * 0.08, 64.0, gz]);
+            if let Some(si) = g.entities.slot_of(eid) {
+                g.entities.list[si].vel = [0.25, 0.0, 0.0];
+            }
+        }
+        let mut samples = Vec::with_capacity(ticks);
+        let wall0 = Instant::now();
+        for _ in 0..ticks {
+            let t0 = Instant::now();
+            g.do_tick();
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let wall = wall0.elapsed().as_secs_f64();
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let over50 = samples.iter().filter(|&&x| x > 50.0).count();
+        println!(
+            "RESULT_FV mobs={mob_n} carts={cart_n} ticks={ticks} wall={wall:.2}s tick_ms p50={:.2} p90={:.2} p99={:.2} max={:.2} over50ms={over50}",
             percentile(&samples, 0.5),
             percentile(&samples, 0.9),
             percentile(&samples, 0.99),

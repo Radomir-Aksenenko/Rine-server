@@ -335,6 +335,14 @@ impl PathNavigation {
         let (target, reach_range, _, avoid_sun) = self.pending_req.take()?;
         let mut params = MobPathParams::for_dims(width, height, prof.max_fall_dist, prof.step_height);
         params.can_float = prof.can_float;
+        params.nav_mode = prof.nav_mode;
+        if params.nav_mode == super::path_type::NavMode::Amphibious {
+            params.malus[super::path_type::PathType::Water as usize] = 0.0;
+            params.malus[super::path_type::PathType::Walkable as usize] = 6.0;
+            params.malus[super::path_type::PathType::WaterBorder as usize] = 4.0;
+        } else if params.nav_mode == super::path_type::NavMode::Swim {
+            params.malus[super::path_type::PathType::Water as usize] = 0.0;
+        }
         let follow = prof.follow_range.max(16.0);
         Some(PathRequest {
             ent_idx,

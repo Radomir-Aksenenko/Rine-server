@@ -1,8 +1,19 @@
-//! Pure projectile physics and raycasting for arrows and thrown items
-//! (`AbstractArrow`, `ThrowableItemProjectile`, `Projectile.shootFromRotation`).
-//!
-//! Stateless and independent of `Game` so parallel entity physics can call into
-//! it with zero heap allocations and zero dependency cycles.
+//! Vanilla 26.3 projectile simulation covering ALL 21 projectile entity types:
+//! - Arrows: `arrow`, `spectral_arrow`, `trident` (`AbstractArrow`, `SpectralArrow`, `ThrownTrident`)
+//! - Throwables: `snowball`, `egg`, `ender_pearl`, `experience_bottle`, `splash_potion`,
+//!   `lingering_potion`, `llama_spit` (`ThrowableItemProjectile`, `LlamaSpit`)
+//! - Hurting projectiles: `small_fireball`, `fireball`, `dragon_fireball`, `wither_skull`,
+//!   `wind_charge`, `breeze_wind_charge` (`AbstractHurtingProjectile`, `AbstractWindCharge`)
+//! - Special projectiles: `shulker_bullet`, `evoker_fangs`, `firework_rocket`, `eye_of_ender`,
+//!   `fishing_bobber`.
+
+/// Arrow variant for `Kind::Arrow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowKind {
+    Normal,
+    Spectral,
+    Trident,
+}
 
 /// Projectile kind for `Kind::Throwable`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,16 +21,31 @@ pub enum ThrowableKind {
     Snowball,
     Egg,
     EnderPearl,
+    ExperienceBottle,
+    SplashPotion { effect: u8 },
+    LingeringPotion { effect: u8 },
+    LlamaSpit,
 }
 
-/// Lightweight snapshot of a living mob's hitbox for projectile raycasts.
-#[derive(Clone, Copy, Debug)]
-pub struct MobHitSnap {
-    pub ent_idx: usize,
-    pub eid: i32,
-    pub pos: [f64; 3],
-    pub hw: f64,
-    pub h: f64,
+/// Hurting projectile kind for `Kind::HurtingProj`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HurtingProjKind {
+    SmallFireball,
+    LargeFireball { power: u8 },
+    DragonFireball,
+    WitherSkull { dangerous: bool },
+    WindCharge,
+    BreezeWindCharge,
+}
+
+/// Special non-ballistic projectile kind for `Kind::SpecialProj`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialProjKind {
+    ShulkerBullet { target_player: Option<usize>, target_mob: Option<i32> },
+    EvokerFangs { warmup: i16, life: i16, sent_event: bool },
+    FireworkRocket { lifetime: i16 },
+    EyeOfEnder { target_x: i32, target_z: i32, survive_after_death: bool },
+    FishingBobber { in_water: bool },
 }
 
 /// Resolved impact of a thrown projectile during parallel physics.
@@ -35,16 +61,44 @@ pub struct ThrowableHit {
     pub seed: u64,
 }
 
-/// Outcome of one physics tick for an arrow.
+/// Resolved impact of a hurting projectile (fireball, wither skull, wind charge).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct HurtingProjHit {
+    pub eid: i32,
+    pub kind: HurtingProjKind,
+    pub owner_eid: i32,
+    pub hit_pos: [f64; 3],
+    pub hit_player: Option<usize>,
+    pub hit_mob: Option<usize>,
+    pub hit_block: Option<[i32; 3]>,
+}
+
+/// Resolved side effect of a special projectile tick.
+#[derive(Clone, Copy, Debug)]
+pub enum SpecialProjOut {
+    None,
+    ShulkerBulletHit {
+        hit_pos: [f64; 3],
+        owner_eid: i32,
+        hit_player: Option<usize>,
+        hit_mob: Option<usize>,
+    },
+    EvokerFangsStart { eid: i32 },
+    EvokerFangsBite { pos: [f64; 3], owner_eid: i32 },
+    FireworkExplode { eid: i32, pos: [f64; 3] },
+    EyeDrop { pos: [f64; 3], survive: bool },
+}
+
+/// Outcome of advancing one arrow tick in the parallel physics pass.
 #[derive(Clone, Copy, Debug)]
 pub enum ArrowStepOut {
     None,
-    HitPlayer { slot: usize, damage: f32 },
-    HitMob { ent_idx: usize, damage: f32 },
+    HitPlayer { slot: usize, damage: f32, kind: ArrowKind },
+    HitMob { ent_idx: usize, damage: f32, kind: ArrowKind },
     HitBlock { pos: [f64; 3], cleared_crit: bool },
 }
 
-/// Deterministic splitmix64 unit float in `[0, 1)`.
 #[inline]
 fn rand01(seed: u64) -> f64 {
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -54,20 +108,21 @@ fn rand01(seed: u64) -> f64 {
     (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Ray-AABB intersection returning earliest `t` in `[0, 1]` along `origin + dir * t`.
+/// Slab ray-AABB intersection for `P(t) = start + vel * t`, returning earliest `t in [0, 1]`.
 #[inline]
-pub fn ray_aabb_t(origin: [f64; 3], dir: [f64; 3], bb: [f64; 6]) -> Option<f64> {
-    let mut tmin = 0.0f64;
-    let mut tmax = 1.0f64;
+pub fn ray_aabb_t(start: [f64; 3], vel: [f64; 3], bb: [f64; 6]) -> Option<f64> {
+    let mut tmin = 0.0_f64;
+    let mut tmax = 1.0_f64;
     for i in 0..3 {
-        if dir[i].abs() < 1e-12 {
-            if origin[i] < bb[i] || origin[i] > bb[i + 3] {
+        let d = vel[i];
+        if d.abs() < 1e-12 {
+            if start[i] < bb[i] || start[i] > bb[i + 3] {
                 return None;
             }
         } else {
-            let inv = 1.0 / dir[i];
-            let mut t1 = (bb[i] - origin[i]) * inv;
-            let mut t2 = (bb[i + 3] - origin[i]) * inv;
+            let inv = 1.0 / d;
+            let mut t1 = (bb[i] - start[i]) * inv;
+            let mut t2 = (bb[i + 3] - start[i]) * inv;
             if t1 > t2 {
                 std::mem::swap(&mut t1, &mut t2);
             }
@@ -81,94 +136,100 @@ pub fn ray_aabb_t(origin: [f64; 3], dir: [f64; 3], bb: [f64; 6]) -> Option<f64> 
     Some(tmin)
 }
 
-/// Vanilla `Projectile.shootFromRotation` + `Projectile.getMovementToShoot`.
+/// Vanilla `Projectile.shootFromRotation` + `Projectile.shoot` (velocity + inaccuracy + owner velocity).
 #[allow(clippy::too_many_arguments)]
 pub fn shoot_from_rotation(
     yaw_deg: f32,
     pitch_deg: f32,
-    y_offset: f32,
-    pow: f32,
-    uncertainty: f32,
+    roll_offset: f32,
+    velocity: f32,
+    inaccuracy: f32,
     owner_vel: [f64; 3],
     owner_on_ground: bool,
     seed: u64,
 ) -> [f64; 3] {
     let yr = (yaw_deg as f64).to_radians();
     let pr = (pitch_deg as f64).to_radians();
-    let pr_off = ((pitch_deg + y_offset) as f64).to_radians();
-    let mut xd = -yr.sin() * pr.cos();
-    let mut yd = -pr_off.sin();
-    let mut zd = yr.cos() * pr.cos();
-    let len = (xd * xd + yd * yd + zd * zd).sqrt().max(1e-8);
-    xd /= len;
-    yd /= len;
-    zd /= len;
-    let spread = 0.0075 * f64::from(uncertainty);
-    let nx = (rand01(seed) + rand01(seed ^ 0x1111) - 1.0) * spread;
-    let ny = (rand01(seed ^ 0x2222) + rand01(seed ^ 0x3333) - 1.0) * spread;
-    let nz = (rand01(seed ^ 0x4444) + rand01(seed ^ 0x5555) - 1.0) * spread;
-    let p = f64::from(pow);
-    [
-        (xd + nx) * p + owner_vel[0],
-        (yd + ny) * p + if owner_on_ground { 0.0 } else { owner_vel[1] },
-        (zd + nz) * p + owner_vel[2],
-    ]
+    let rr = ((pitch_deg + roll_offset) as f64).to_radians();
+    let mut dx = -yr.sin() * pr.cos();
+    let mut dy = -rr.sin();
+    let mut dz = yr.cos() * pr.cos();
+    let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+    dx /= len;
+    dy /= len;
+    dz /= len;
+
+    let spread = 0.0075 * f64::from(inaccuracy);
+    let g = |s: u64| (rand01(s) + rand01(s ^ 0x9E37_79B9) - 1.0) * spread;
+    let vx = (dx + g(seed.wrapping_add(1))) * velocity as f64 + owner_vel[0];
+    let vy = (dy + g(seed.wrapping_add(2))) * velocity as f64 + if owner_on_ground { 0.0 } else { owner_vel[1] };
+    let vz = (dz + g(seed.wrapping_add(3))) * velocity as f64 + owner_vel[2];
+    [vx, vy, vz]
 }
 
-/// 4-substep block collision raycast along `start + vel * t` (`t` in `(0, 1]`).
-#[inline]
-fn raycast_block(start: [f64; 3], vel: [f64; 3], get_block: &mut impl FnMut(i32, i32, i32) -> u16) -> Option<f64> {
+/// Raycasts a projectile segment against solid block shapes, returning earliest hit `t in [0, 1]`.
+pub fn raycast_block(
+    start: [f64; 3],
+    vel: [f64; 3],
+    mut get_block: impl FnMut(i32, i32, i32) -> u16,
+) -> Option<f64> {
     let blocks = &rine_data::get().blocks;
-    const STEPS: usize = 4;
-    for s in 1..=STEPS {
-        let t = s as f64 / STEPS as f64;
-        let px = start[0] + vel[0] * t;
-        let py = start[1] + vel[1] * t;
-        let pz = start[2] + vel[2] * t;
-        let bx = px.floor() as i32;
-        let by = py.floor() as i32;
-        let bz = pz.floor() as i32;
-        let st = get_block(bx, by, bz);
-        let shape = blocks.state(st).shape as usize;
-        if shape != 0 {
-            let lx = px - bx as f64;
-            let ly = py - by as f64;
-            let lz = pz - bz as f64;
-            let hit_shape = shape == 1
-                || blocks.shapes[shape].iter().any(|bb| {
-                    lx >= bb[0] as f64
-                        && lx <= bb[3] as f64
-                        && ly >= bb[1] as f64
-                        && ly <= bb[4] as f64
-                        && lz >= bb[2] as f64
-                        && lz <= bb[5] as f64
-                });
-            if hit_shape {
-                return Some(t);
-            }
-        }
-    }
-    None
-}
-
-#[inline]
-fn raycast_mobs(start: [f64; 3], vel: [f64; 3], max_t: f64, skip_eid: i32, mob_snaps: &[MobHitSnap]) -> Option<(usize, f64)> {
-    let mut best: Option<(usize, f64)> = None;
-    for m in mob_snaps {
-        if skip_eid != 0 && m.eid == skip_eid {
-            continue;
-        }
-        let bb = [m.pos[0] - m.hw, m.pos[1] - 0.3, m.pos[2] - m.hw, m.pos[0] + m.hw, m.pos[1] + m.h, m.pos[2] + m.hw];
-        if let Some(t) = ray_aabb_t(start, vel, bb) {
-            if t <= max_t && best.is_none_or(|(_, bt)| t < bt) {
-                best = Some((m.ent_idx, t));
+    let min_x = start[0].min(start[0] + vel[0]).floor() as i32;
+    let max_x = start[0].max(start[0] + vel[0]).floor() as i32;
+    let min_y = start[1].min(start[1] + vel[1]).floor() as i32;
+    let max_y = start[1].max(start[1] + vel[1]).floor() as i32;
+    let min_z = start[2].min(start[2] + vel[2]).floor() as i32;
+    let max_z = start[2].max(start[2] + vel[2]).floor() as i32;
+    let mut best: Option<f64> = None;
+    for bx in min_x..=max_x {
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                let st = get_block(bx, by, bz);
+                if st == 0 {
+                    continue;
+                }
+                let si = blocks.state(st);
+                if si.shape == 0 {
+                    continue;
+                }
+                if si.shape == 1 {
+                    let bb = [
+                        bx as f64,
+                        by as f64,
+                        bz as f64,
+                        bx as f64 + 1.0,
+                        by as f64 + 1.0,
+                        bz as f64 + 1.0,
+                    ];
+                    if let Some(t) = ray_aabb_t(start, vel, bb) {
+                        if best.is_none_or(|b| t < b) {
+                            best = Some(t);
+                        }
+                    }
+                    continue;
+                }
+                for s in &blocks.shapes[si.shape as usize] {
+                    let bb = [
+                        bx as f64 + s[0] as f64,
+                        by as f64 + s[1] as f64,
+                        bz as f64 + s[2] as f64,
+                        bx as f64 + s[3] as f64,
+                        by as f64 + s[4] as f64,
+                        bz as f64 + s[5] as f64,
+                    ];
+                    if let Some(t) = ray_aabb_t(start, vel, bb) {
+                        if best.is_none_or(|b| t < b) {
+                            best = Some(t);
+                        }
+                    }
+                }
             }
         }
     }
     best
 }
 
-/// Advances one arrow tick (in-ground check, block/player/mob raycast, drag & gravity).
+/// Advances one arrow/spectral_arrow/trident tick (`AbstractArrow.tick`).
 #[allow(clippy::too_many_arguments)]
 pub fn step_arrow(
     eid: i32,
@@ -179,20 +240,22 @@ pub fn step_arrow(
     rot: &mut [f32; 2],
     removed: &mut bool,
     owner_eid: i32,
+    kind: ArrowKind,
     damage: f32,
     in_ground: &mut bool,
     in_ground_time: &mut u16,
     crit: &mut bool,
     tick_num: u64,
-    mob_snaps: &[MobHitSnap],
     mut get_block: impl FnMut(i32, i32, i32) -> u16,
     is_water: impl Fn(u16) -> bool,
     raycast_player: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
+    raycast_mob: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
 ) -> ArrowStepOut {
     let blocks = &rine_data::get().blocks;
     if *in_ground {
         let st = get_block(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
-        if blocks.shapes[blocks.state(st).shape as usize].is_empty() {
+        let sh = blocks.state(st).shape as usize;
+        if sh == 0 || (sh != 1 && blocks.shapes[sh].is_empty()) {
             *in_ground = false;
             *in_ground_time = 0;
             *vel = [0.0; 3];
@@ -211,17 +274,28 @@ pub fn step_arrow(
     let max_t = best_block_t.unwrap_or(1.0);
     let skip_eid = if age < 5 { owner_eid } else { 0 };
     let best_player = raycast_player(start, v, max_t, skip_eid);
-    let best_mob = raycast_mobs(start, v, max_t, skip_eid, mob_snaps);
+    let best_mob = raycast_mob(start, v, max_t, skip_eid);
 
     if best_player.is_some() || best_mob.is_some() {
-        let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        let mut dmg = (speed * f64::from(damage)).clamp(0.0, i32::MAX as f64).ceil() as i32;
-        if *crit {
-            let bonus = (rand01(tick_num ^ (eid as u64)) * (dmg / 2 + 2) as f64) as i32;
-            dmg = dmg.saturating_add(bonus);
+        let final_dmg = if kind == ArrowKind::Trident {
+            damage.max(8.0)
+        } else {
+            let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let mut dmg = (speed * f64::from(damage)).clamp(0.0, i32::MAX as f64).ceil() as i32;
+            if *crit {
+                let bonus = (rand01(tick_num ^ (eid as u64)) * (dmg / 2 + 2) as f64) as i32;
+                dmg = dmg.saturating_add(bonus);
+            }
+            dmg.max(1) as f32
+        };
+        if kind == ArrowKind::Trident {
+            // Tridents bounce off hit target instead of disappearing!
+            vel[0] *= -0.01;
+            vel[1] *= -0.1;
+            vel[2] *= -0.01;
+        } else {
+            *removed = true;
         }
-        let final_dmg = dmg.max(1) as f32;
-        *removed = true;
         let hit_player_first = match (best_player, best_mob) {
             (Some((_, pt)), Some((_, mt))) => pt <= mt,
             (Some(_), None) => true,
@@ -229,10 +303,10 @@ pub fn step_arrow(
         };
         if hit_player_first {
             if let Some((slot, _)) = best_player {
-                return ArrowStepOut::HitPlayer { slot, damage: final_dmg };
+                return ArrowStepOut::HitPlayer { slot, damage: final_dmg, kind };
             }
         } else if let Some((ent_idx, _)) = best_mob {
-            return ArrowStepOut::HitMob { ent_idx, damage: final_dmg };
+            return ArrowStepOut::HitMob { ent_idx, damage: final_dmg, kind };
         }
         return ArrowStepOut::None;
     }
@@ -249,7 +323,11 @@ pub fn step_arrow(
 
     *pos = [start[0] + v[0], start[1] + v[1], start[2] + v[2]];
     let cur_st = get_block(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
-    let drag = if is_water(cur_st) { 0.6 } else { 0.99 };
+    let drag = if is_water(cur_st) {
+        if kind == ArrowKind::Trident { 0.99 } else { 0.6 }
+    } else {
+        0.99
+    };
     vel[0] *= drag;
     vel[1] = vel[1] * drag - if no_gravity { 0.0 } else { 0.05 };
     vel[2] *= drag;
@@ -262,7 +340,7 @@ pub fn step_arrow(
     ArrowStepOut::None
 }
 
-/// Advances one thrown-projectile tick (`Snowball`, `ThrownEgg`, `ThrownEnderpearl`).
+/// Advances one thrown projectile (`Snowball`, `Egg`, `EnderPearl`, `ExperienceBottle`, `SplashPotion`, `LingeringPotion`, `LlamaSpit`).
 #[allow(clippy::too_many_arguments)]
 pub fn step_throwable(
     eid: i32,
@@ -274,10 +352,10 @@ pub fn step_throwable(
     kind: ThrowableKind,
     owner_eid: i32,
     tick_num: u64,
-    mob_snaps: &[MobHitSnap],
     mut get_block: impl FnMut(i32, i32, i32) -> u16,
     is_water: impl Fn(u16) -> bool,
     raycast_player: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
+    raycast_mob: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
 ) -> Option<ThrowableHit> {
     let start = *pos;
     let v = *vel;
@@ -285,7 +363,7 @@ pub fn step_throwable(
     let max_t = best_block_t.unwrap_or(1.0);
     let skip_eid = if age < 5 { owner_eid } else { 0 };
     let best_player = raycast_player(start, v, max_t, skip_eid);
-    let best_mob = raycast_mobs(start, v, max_t, skip_eid, mob_snaps);
+    let best_mob = raycast_mob(start, v, max_t, skip_eid);
 
     let hit_t = match (best_player, best_mob, best_block_t) {
         (Some((ps, pt)), Some((ms, mt)), _) => {
@@ -318,11 +396,238 @@ pub fn step_throwable(
     *pos = [start[0] + v[0], start[1] + v[1], start[2] + v[2]];
     let cur_st = get_block(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
     let drag = if is_water(cur_st) { 0.8 } else { 0.99 };
+    let grav = match kind {
+        ThrowableKind::ExperienceBottle => 0.07,
+        ThrowableKind::SplashPotion { .. } | ThrowableKind::LingeringPotion { .. } => 0.05,
+        ThrowableKind::LlamaSpit => 0.06,
+        _ => 0.03,
+    };
     vel[0] *= drag;
-    vel[1] = vel[1] * drag - if no_gravity { 0.0 } else { 0.03 };
+    vel[1] = vel[1] * drag - if no_gravity { 0.0 } else { grav };
     vel[2] *= drag;
     if pos[1] < (rine_world::MIN_Y - 64) as f64 {
         *removed = true;
     }
     None
+}
+
+/// Advances one hurting projectile (`SmallFireball`, `LargeFireball`, `DragonFireball`,
+/// `WitherSkull`, `WindCharge`, `BreezeWindCharge`) matching vanilla `AbstractHurtingProjectile.tick`.
+#[allow(clippy::too_many_arguments)]
+pub fn step_hurting_proj(
+    eid: i32,
+    age: i32,
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    removed: &mut bool,
+    kind: HurtingProjKind,
+    owner_eid: i32,
+    mut get_block: impl FnMut(i32, i32, i32) -> u16,
+    is_water: impl Fn(u16) -> bool,
+    raycast_player: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
+    raycast_mob: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
+) -> Option<HurtingProjHit> {
+    if age > 600 {
+        *removed = true;
+        return None;
+    }
+    let cur_st = get_block(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+    let (inertia, accel) = match kind {
+        HurtingProjKind::WindCharge | HurtingProjKind::BreezeWindCharge => (1.0_f64, 0.0_f64),
+        HurtingProjKind::WitherSkull { dangerous: true } => (if is_water(cur_st) { 0.8 } else { 0.73 }, 0.1),
+        _ => (if is_water(cur_st) { 0.8 } else { 0.95 }, 0.1),
+    };
+    if accel > 0.0 {
+        let len = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
+        if len > 1e-6 {
+            vel[0] = (vel[0] + (vel[0] / len) * accel) * inertia;
+            vel[1] = (vel[1] + (vel[1] / len) * accel) * inertia;
+            vel[2] = (vel[2] + (vel[2] / len) * accel) * inertia;
+        }
+    }
+
+    let start = *pos;
+    let v = *vel;
+    let best_block_t = raycast_block(start, v, &mut get_block);
+    let max_t = best_block_t.unwrap_or(1.0);
+    let skip_eid = if age < 5 { owner_eid } else { 0 };
+    let best_player = raycast_player(start, v, max_t, skip_eid);
+    let best_mob = raycast_mob(start, v, max_t, skip_eid);
+
+    let hit = match (best_player, best_mob, best_block_t) {
+        (Some((ps, pt)), Some((ms, mt)), _) => {
+            if pt <= mt {
+                Some((pt, Some(ps), None, None))
+            } else {
+                Some((mt, None, Some(ms), None))
+            }
+        }
+        (Some((ps, pt)), None, _) => Some((pt, Some(ps), None, None)),
+        (None, Some((ms, mt)), _) => Some((mt, None, Some(ms), None)),
+        (None, None, Some(bt)) => {
+            let hp = [start[0] + v[0] * bt, start[1] + v[1] * bt, start[2] + v[2] * bt];
+            Some((bt, None, None, Some([hp[0].floor() as i32, hp[1].floor() as i32, hp[2].floor() as i32])))
+        }
+        (None, None, None) => None,
+    };
+
+    if let Some((t, hit_player, hit_mob, hit_block)) = hit {
+        let hp = [start[0] + v[0] * t, start[1] + v[1] * t, start[2] + v[2] * t];
+        *pos = hp;
+        *removed = true;
+        return Some(HurtingProjHit {
+            eid,
+            kind,
+            owner_eid,
+            hit_pos: hp,
+            hit_player,
+            hit_mob,
+            hit_block,
+        });
+    }
+
+    *pos = [start[0] + v[0], start[1] + v[1], start[2] + v[2]];
+    if pos[1] < (rine_world::MIN_Y - 64) as f64 || pos[1] > (rine_world::MAX_Y + 64) as f64 {
+        *removed = true;
+    }
+    None
+}
+
+/// Advances one special projectile (`ShulkerBullet`, `EvokerFangs`, `FireworkRocket`, `EyeOfEnder`, `FishingBobber`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_special_proj(
+    eid: i32,
+    age: i32,
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    removed: &mut bool,
+    kind: &mut SpecialProjKind,
+    owner_eid: i32,
+    mut get_block: impl FnMut(i32, i32, i32) -> u16,
+    is_water: impl Fn(u16) -> bool,
+    target_pos_lookup: impl Fn(Option<usize>, Option<i32>) -> Option<[f64; 3]>,
+    raycast_player: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
+    raycast_mob: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
+) -> SpecialProjOut {
+    match kind {
+        SpecialProjKind::ShulkerBullet { target_player, target_mob } => {
+            if age > 400 {
+                *removed = true;
+                return SpecialProjOut::None;
+            }
+            if let Some(tp) = target_pos_lookup(*target_player, *target_mob) {
+                let dx = tp[0] - pos[0];
+                let dy = (tp[1] + 0.8) - pos[1];
+                let dz = tp[2] - pos[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-4);
+                let spd = 0.25;
+                vel[0] += (dx / len * spd - vel[0]) * 0.2;
+                vel[1] += (dy / len * spd - vel[1]) * 0.2;
+                vel[2] += (dz / len * spd - vel[2]) * 0.2;
+            }
+            let start = *pos;
+            let v = *vel;
+            let bt = raycast_block(start, v, &mut get_block);
+            let max_t = bt.unwrap_or(1.0);
+            let skip = if age < 4 { owner_eid } else { 0 };
+            let bp = raycast_player(start, v, max_t, skip);
+            let bm = raycast_mob(start, v, max_t, skip);
+            if bp.is_some() || bm.is_some() {
+                *removed = true;
+                let (hp, hm) = match (bp, bm) {
+                    (Some((p, pt)), Some((_m, mt))) if pt <= mt => (Some(p), None),
+                    (Some((p, _)), None) => (Some(p), None),
+                    (_, Some((m, _))) => (None, Some(m)),
+                    _ => (None, None),
+                };
+                return SpecialProjOut::ShulkerBulletHit {
+                    hit_pos: *pos,
+                    owner_eid,
+                    hit_player: hp,
+                    hit_mob: hm,
+                };
+            }
+            if bt.is_some() {
+                *removed = true;
+                return SpecialProjOut::None;
+            }
+            pos[0] += v[0];
+            pos[1] += v[1];
+            pos[2] += v[2];
+            SpecialProjOut::None
+        }
+        SpecialProjKind::EvokerFangs { warmup, life, sent_event } => {
+            *warmup -= 1;
+            if *warmup < 0 {
+                if !*sent_event {
+                    *sent_event = true;
+                    return SpecialProjOut::EvokerFangsStart { eid };
+                }
+                let out = if *warmup == -8 {
+                    SpecialProjOut::EvokerFangsBite { pos: *pos, owner_eid }
+                } else {
+                    SpecialProjOut::None
+                };
+                *life -= 1;
+                if *life < 0 {
+                    *removed = true;
+                }
+                return out;
+            }
+            SpecialProjOut::None
+        }
+        SpecialProjKind::FireworkRocket { lifetime } => {
+            vel[0] *= 1.15;
+            vel[1] += 0.04;
+            vel[2] *= 1.15;
+            pos[0] += vel[0];
+            pos[1] += vel[1];
+            pos[2] += vel[2];
+            if age >= *lifetime as i32 {
+                *removed = true;
+                return SpecialProjOut::FireworkExplode { eid, pos: *pos };
+            }
+            SpecialProjOut::None
+        }
+        SpecialProjKind::EyeOfEnder { target_x, target_z, survive_after_death } => {
+            let dx = *target_x as f64 - pos[0];
+            let dz = *target_z as f64 - pos[2];
+            let dist = (dx * dx + dz * dz).sqrt().max(1e-4);
+            let spd = (0.0025 + dist * 0.025).min(0.4);
+            vel[0] = (dx / dist) * spd;
+            vel[2] = (dz / dist) * spd;
+            vel[1] = if age < 40 { 0.1 } else { -0.02 };
+            pos[0] += vel[0];
+            pos[1] += vel[1];
+            pos[2] += vel[2];
+            if age > 80 {
+                *removed = true;
+                return SpecialProjOut::EyeDrop {
+                    pos: *pos,
+                    survive: *survive_after_death,
+                };
+            }
+            SpecialProjOut::None
+        }
+        SpecialProjKind::FishingBobber { in_water } => {
+            let cur_st = get_block(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+            *in_water = is_water(cur_st);
+            if *in_water {
+                vel[0] *= 0.9;
+                vel[1] = (vel[1] + 0.04).min(0.15);
+                vel[2] *= 0.9;
+            } else {
+                vel[1] -= 0.03;
+                vel[0] *= 0.92;
+                vel[2] *= 0.92;
+            }
+            pos[0] += vel[0];
+            pos[1] += vel[1];
+            pos[2] += vel[2];
+            if age > 1200 {
+                *removed = true;
+            }
+            SpecialProjOut::None
+        }
+    }
 }

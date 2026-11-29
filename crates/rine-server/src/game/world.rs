@@ -863,7 +863,7 @@ mod tests {
                 next_eid,
                 uuid::Uuid::new_v4(),
                 arrow_ty,
-                super::super::entity::Kind::Arrow { owner_eid: 0, damage: 2.5, in_ground: true, in_ground_time: 12, pickup: 1, crit: true },
+                super::super::entity::Kind::Arrow { kind: super::super::projectile::ArrowKind::Normal, owner_eid: 0, damage: 2.5, in_ground: true, in_ground_time: 12, pickup: 1, crit: true },
                 [base_pos[0] + 3.0, base_pos[1], base_pos[2]],
                 [0.0; 3],
             );
