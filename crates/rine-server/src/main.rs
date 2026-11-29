@@ -7,6 +7,8 @@ mod net;
 mod out;
 mod playerdata;
 mod stack;
+mod stonecutter;
+mod suggest;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;

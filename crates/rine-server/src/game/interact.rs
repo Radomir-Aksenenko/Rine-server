@@ -1645,4 +1645,38 @@ mod combat_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn world_border_deals_damage_outside_safe_zone() {
+        let (mut g, s0, _s1, _rxs, _txs, dir) = make_game("border");
+        g.cs.world.border.center = [0.0, 0.0];
+        g.cs.world.border.size = 20.0; // bounds [-10, +10]
+        g.cs.world.border.safe_zone = 5.0; // damage starts past +/- 15
+        g.cs.world.border.damage_per_block = 0.5;
+
+        // Inside safe zone (x = 12 -> 2 blocks outside border, still within 5-block safe zone): no damage
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.pos = [12.0, 70.0, 0.0];
+            p.health = 20.0;
+            p.hurt_cooldown = 0;
+        }
+        g.do_tick();
+        assert!((g.players[s0].as_ref().unwrap().health - 20.0).abs() < 1e-4);
+
+        // Outside safe zone (x = 21 -> dist = -11 + 5 = -6 -> floor(6 * 0.5) = 3 damage)
+        {
+            let p = g.players[s0].as_mut().unwrap();
+            p.pos = [21.0, 70.0, 0.0];
+            p.hurt_cooldown = 0;
+        }
+        g.do_tick();
+        assert!(
+            (g.players[s0].as_ref().unwrap().health - 17.0).abs() < 1e-4,
+            "expected 3.0 border damage, hp={}",
+            g.players[s0].as_ref().unwrap().health
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

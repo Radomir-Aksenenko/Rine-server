@@ -158,6 +158,57 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 super::entity::drop_from_player(g, slot, stack, true);
             }
         }
+        S_COMMAND_SUGGESTION => {
+            let tx_id = r.varint()?;
+            let command = r.string(32500)?;
+            let Some((ppos, level)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.pos, g.op_level_of(&p.name))) else {
+                return Ok(());
+            };
+            let pnames: Vec<&str> = g.players.iter().flatten().map(|p| p.name.as_str()).collect();
+            let teams = g.cs.scoreboard.team_names();
+            let objs = g.cs.scoreboard.objective_names();
+            let bossbars: Vec<&str> = g.cs.bossbar.events.keys().map(String::as_str).collect();
+            let funcs: Vec<&str> = g.cs.function.functions.keys().map(String::as_str).collect();
+            let mut tags: Vec<&str> = g.ent_meta.values().flat_map(|m| m.tags.iter().map(String::as_str)).collect();
+            tags.sort_unstable();
+            tags.dedup();
+            let env = crate::suggest::SuggestEnv {
+                players: &pnames,
+                teams: &teams,
+                objectives: &objs,
+                bossbars: &bossbars,
+                functions: &funcs,
+                tags: &tags,
+                pos: ppos,
+                level,
+            };
+            let res = crate::suggest::complete(&g.cmds.tree, command, &env);
+            if let Some(p) = g.player(slot) {
+                p.send(out::command_suggestions(tx_id, res.start, res.length, &res.matches));
+            }
+        }
+        S_CONTAINER_BUTTON_CLICK => {
+            let window = r.varint()?;
+            let button_id = r.varint()?;
+            let res = g
+                .players
+                .get(slot)
+                .and_then(|o| o.as_ref())
+                .and_then(|p| super::containers::apply_button_click(slot, window, button_id, &p.inv));
+            if let Some((win_id, sel, state_id, slots)) = res {
+                if let Some(p) = g.player(slot) {
+                    let data_pk = rine_protocol::frame::packet(C_CONTAINER_SET_DATA, |b| {
+                        use rine_protocol::Writer;
+                        b.w_varint(win_id);
+                        b.w_i16(0);
+                        b.w_i16(sel.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+                    });
+                    p.send(data_pk);
+                    let content = out::container_content(win_id, state_id, &slots, &p.inv.cursor);
+                    p.send(content);
+                }
+            }
+        }
         S_CONTAINER_CLICK => {
             super::containers::click(g, slot, &mut r)?;
         }

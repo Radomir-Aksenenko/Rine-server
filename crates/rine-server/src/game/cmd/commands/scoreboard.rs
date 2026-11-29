@@ -334,6 +334,12 @@ impl State {
     fn holder_name(&self, hid: u32) -> &str {
         self.holder_names.get(hid as usize).map(|s| s.as_str()).unwrap_or("")
     }
+    pub fn objective_names(&self) -> Vec<&str> {
+        self.obj_idx.keys().map(String::as_str).collect()
+    }
+    pub fn team_names(&self) -> Vec<&str> {
+        self.team_idx.keys().map(String::as_str).collect()
+    }
     fn display_count(&self, oid: u32) -> usize {
         self.displays.iter().filter(|d| **d == Some(oid)).count()
     }

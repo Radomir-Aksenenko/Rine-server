@@ -129,6 +129,43 @@ impl Border {
     fn target(&self) -> f64 {
         self.lerp.map(|(_, to, _, _)| to).unwrap_or(self.size)
     }
+    /// `(min_x, max_x, min_z, max_z)` clamped to `[-absolute_max, absolute_max]`.
+    #[inline]
+    pub fn bounds_at(&self, now: u64) -> (f64, f64, f64, f64) {
+        let half = self.size_at(now) * 0.5;
+        let lim = self.absolute_max as f64;
+        let min_x = (self.center[0] - half).clamp(-lim, lim);
+        let max_x = (self.center[0] + half).clamp(-lim, lim);
+        let min_z = (self.center[1] - half).clamp(-lim, lim);
+        let max_z = (self.center[1] + half).clamp(-lim, lim);
+        (min_x, max_x, min_z, max_z)
+    }
+    /// `WorldBorder.isWithinBounds(AABB)` for half-width `hw`.
+    #[inline]
+    pub fn is_within_bounds(&self, x: f64, z: f64, hw: f64, now: u64) -> bool {
+        let (min_x, max_x, min_z, max_z) = self.bounds_at(now);
+        let eps = 1.0E-5;
+        (x - hw) >= min_x && (x + hw - eps) < max_x && (z - hw) >= min_z && (z + hw - eps) < max_z
+    }
+    /// `WorldBorder.getDistanceToBorder(x, z)`: positive inside, negative outside.
+    #[inline]
+    pub fn distance_to_border(&self, x: f64, z: f64, now: u64) -> f64 {
+        let (min_x, max_x, min_z, max_z) = self.bounds_at(now);
+        (x - min_x).min(max_x - x).min(z - min_z).min(max_z - z)
+    }
+    /// Vanilla `LivingEntity.baseTick` border damage when outside bounds + safe zone.
+    #[inline]
+    pub fn damage_at(&self, pos: [f64; 3], now: u64) -> Option<f32> {
+        if self.is_within_bounds(pos[0], pos[2], 0.3, now) {
+            return None;
+        }
+        let dist = self.distance_to_border(pos[0], pos[2], now) + f64::from(self.safe_zone);
+        if dist < 0.0 && self.damage_per_block > 0.0 {
+            Some((-dist * f64::from(self.damage_per_block)).floor().max(1.0) as f32)
+        } else {
+            None
+        }
+    }
 }
 
 pub struct Weather {

@@ -430,6 +430,20 @@ pub fn combat_kill(player_eid: i32, msg: &Text) -> BytesMut {
     })
 }
 
+/// `ClientboundCommandSuggestionsPacket` (26.3): server-side tab completions.
+pub fn command_suggestions(id: i32, start: i32, length: i32, matches: &[String]) -> BytesMut {
+    packet(C_COMMAND_SUGGESTIONS, |b| {
+        b.w_varint(id);
+        b.w_varint(start);
+        b.w_varint(length);
+        b.w_varint(matches.len() as i32);
+        for m in matches {
+            b.w_str(m);
+            b.w_bool(false);
+        }
+    })
+}
+
 /// `ClientboundLevelParticlesPacket` (26.3) with `RandomizationType.DEFAULT`.
 pub fn level_particles(type_id: u32, force: bool, pos: [f64; 3], delta: [f32; 3], speed: f32, count: i32) -> BytesMut {
     packet(C_LEVEL_PARTICLES, |b| {

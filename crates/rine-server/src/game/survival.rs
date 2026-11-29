@@ -909,6 +909,11 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
         if air_tick(&mut st.air, underwater_lose_air) {
             interact::damage(g, slot, DROWN_DAMAGE, "drown");
         }
+
+        // World border damage (`LivingEntity.baseTick`)
+        if let Some(bdmg) = g.cs.world.border.damage_at(pos, now) {
+            interact::damage(g, slot, bdmg, "outside_border");
+        }
     }
 
     if st.air != st.air_sent {

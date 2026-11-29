@@ -238,6 +238,7 @@ pub(super) fn menu_for(g: &Game, slot: usize, pos: BlockPos, state: u16) -> Opti
     let m = |lay, title, menu, src| Some(Opened::Menu(Menu { lay, title, menu, src }));
     match name {
         "crafting_table" => m(Lay::Table, Text::key("container.crafting"), "minecraft:crafting", Src::None),
+        "stonecutter" => m(Lay::Stonecutter(-1), Text::key("container.stonecutter"), "minecraft:stonecutter", Src::None),
         "furnace" => m(Lay::Furnace(Fk::Furnace), title(g, pos, "container.furnace"), "minecraft:furnace", Src::One(pos)),
         "smoker" => m(Lay::Furnace(Fk::Smoker), title(g, pos, "container.smoker"), "minecraft:smoker", Src::One(pos)),
         "blast_furnace" => m(Lay::Furnace(Fk::Blast), title(g, pos, "container.blast_furnace"), "minecraft:blast_furnace", Src::One(pos)),

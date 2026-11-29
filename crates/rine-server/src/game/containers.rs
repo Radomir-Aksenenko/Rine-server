@@ -84,6 +84,17 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     }
     let visible = load(&p.inv, lay, &after);
     let quick_craft_pending = mode == 5 && (button & 3) != 2;
+    let stonecut_input_changed = matches!(lay, Lay::Stonecutter(_))
+        && after.first().map_or(0, |s| s.item) != container.first().map_or(0, |s| s.item);
+    let stonecut_crafted = matches!(lay, Lay::Stonecutter(_))
+        && sslot == 1
+        && after.first().map_or(0, |s| s.count) < container.first().map_or(0, |s| s.count);
+    let stonecut_pos = st.open.get(&slot).map(|o| o.pos);
+    if stonecut_input_changed {
+        if let Some(o) = st.open.get_mut(&slot) {
+            o.lay = Lay::Stonecutter(-1);
+        }
+    }
     if !quick_craft_pending {
         let pk = if lay == Lay::Inv {
             p.inventory_packet()
@@ -91,12 +102,19 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
             match st.open.get_mut(&slot) {
                 Some(o) => {
                     o.state_id = bump(o.state_id);
-                    out::container_content(o.window, o.state_id, &visible[..lay.size()], &p.inv.cursor)
+                    let mut v = visible;
+                    if stonecut_input_changed && v.len() > 1 {
+                        v[1] = Stack::EMPTY;
+                    }
+                    out::container_content(o.window, o.state_id, &v[..o.lay.size()], &p.inv.cursor)
                 }
                 None => return Ok(()),
             }
         };
         p.send(pk);
+        if stonecut_input_changed {
+            p.send(data_pk(window, 0, -1));
+        }
     }
     if drag.status != 0 {
         st.drags.insert(slot, drag);
@@ -107,6 +125,12 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
         Lay::Table => {
             if let Some(o) = st.open.get_mut(&slot) {
                 o.grid.copy_from_slice(&after);
+            }
+        }
+        Lay::Stonecutter(_) => {
+            if let Some(o) = st.open.get_mut(&slot) {
+                o.grid[0] = after.first().copied().unwrap_or(Stack::EMPTY);
+                o.grid[1] = if stonecut_input_changed { Stack::EMPTY } else { after.get(1).copied().unwrap_or(Stack::EMPTY) };
             }
         }
         Lay::Store { .. } => {
@@ -148,6 +172,19 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
         Lay::Inv => {}
     }
     drop(st);
+    if stonecut_crafted {
+        if let Some(pos) = stonecut_pos {
+            super::track::sound_near(
+                g,
+                "minecraft:ui.stonecutter.take_result",
+                4,
+                [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5],
+                1.0,
+                1.0,
+                None,
+            );
+        }
+    }
     for s in throws {
         entity::drop_from_player(g, slot, s, true);
     }
@@ -236,6 +273,8 @@ pub fn open_block(g: &mut Game, slot: usize, pos: BlockPos, state: u16) -> bool 
                 p.send(data_pk(window, id as i32, v));
             }
         }
+    } else if matches!(lay, Lay::Stonecutter(_)) {
+        p.send(data_pk(window, 0, -1));
     }
     // spectators look inside without moving the lid
     let spectator = p.gamemode == 3;
@@ -448,6 +487,8 @@ pub enum Lay {
     /// dispenser / dropper 9, hopper 5); `shulker` rejects shulker boxes.
     Store { n: u8, shulker: bool },
     Furnace(Fk),
+    /// Stonecutter (`StonecutterMenu`): slot 0 input, slot 1 result, selected recipe index (`-1` none).
+    Stonecutter(i32),
 }
 
 impl Lay {
@@ -457,6 +498,7 @@ impl Lay {
             Lay::Inv | Lay::Table => 46,
             Lay::Store { n, .. } => n as usize + 36,
             Lay::Furnace(_) => 39,
+            Lay::Stonecutter(_) => 38,
         }
     }
     /// Working array length: the window plus, for containers, an extra
@@ -475,11 +517,12 @@ impl Lay {
         match self {
             Lay::Inv | Lay::Table => Some(0),
             Lay::Furnace(_) => Some(2),
+            Lay::Stonecutter(_) => Some(1),
             Lay::Store { .. } => None,
         }
     }
     fn craft(self) -> bool {
-        matches!(self, Lay::Inv | Lay::Table)
+        matches!(self, Lay::Inv | Lay::Table | Lay::Stonecutter(_))
     }
     /// (first grid slot, grid width) of a crafting window.
     fn grid(self) -> Option<(usize, usize)> {
@@ -489,7 +532,7 @@ impl Lay {
             _ => None,
         }
     }
-    /// Window slot of the container's own slots (crafting grid, chest, furnace).
+    /// Window slot of the container's own slots (crafting grid, chest, furnace, stonecutter).
     fn container_offset(self) -> usize {
         usize::from(self == Lay::Table)
     }
@@ -499,6 +542,7 @@ impl Lay {
             Lay::Table => 9,
             Lay::Store { n, .. } => n as usize,
             Lay::Furnace(_) => 3,
+            Lay::Stonecutter(_) => 2,
         }
     }
     /// Player inventory index -> window slot (None when not in this window).
@@ -508,6 +552,7 @@ impl Lay {
             Lay::Table => (9..=44).contains(&i).then(|| i + 1),
             Lay::Store { n, .. } => (9..=44).contains(&i).then(|| i - 9 + n as usize),
             Lay::Furnace(_) => (9..=44).contains(&i).then(|| i - 6),
+            Lay::Stonecutter(_) => (9..=44).contains(&i).then(|| i - 7),
         }
     }
     /// Window slot -> player inventory index (None for container slots).
@@ -517,8 +562,32 @@ impl Lay {
             Lay::Table => (10..46).contains(&w).then(|| w - 1),
             Lay::Store { n, .. } => (n as usize..n as usize + 36).contains(&w).then(|| w - n as usize + 9),
             Lay::Furnace(_) => (3..39).contains(&w).then(|| w + 6),
+            Lay::Stonecutter(_) => (2..38).contains(&w).then(|| w + 7),
         }
     }
+}
+
+/// Applies `ServerboundContainerButtonClickPacket` for `StonecutterMenu.clickMenuButton`
+/// without taking `&Game`. Returns `(window, selected_idx, state_id, visible_slots)`.
+pub fn apply_button_click(slot: usize, window: i32, button_id: i32, inv: &Inventory) -> Option<(i32, i32, i32, Vec<Stack>)> {
+    if button_id < 0 {
+        return None;
+    }
+    let mut st = lock_state();
+    let o = st.open.get_mut(&slot)?;
+    if o.window != window || !matches!(o.lay, Lay::Stonecutter(_)) {
+        return None;
+    }
+    let input = o.grid[0];
+    if input.is_empty() {
+        return None;
+    }
+    let res = crate::stonecutter::recipe_at(input.item, button_id as usize)?;
+    o.lay = Lay::Stonecutter(button_id);
+    o.grid[1] = res;
+    o.state_id = bump(o.state_id);
+    let win = load(inv, o.lay, &o.grid[..2]);
+    Some((o.window, button_id, o.state_id, win[..o.lay.size()].to_vec()))
 }
 
 struct ContainerLut {
@@ -805,6 +874,7 @@ fn container_items(st: &State, lay: Lay, src: Src, grid: &[Stack; 9]) -> Vec<Sta
     match lay {
         Lay::Inv => Vec::new(),
         Lay::Table => grid.to_vec(),
+        Lay::Stonecutter(_) => vec![grid[0], grid[1]],
         Lay::Store { n, .. } => read_src(st, src, n as usize),
         Lay::Furnace(_) => match src {
             Src::One(pos) => st.furnaces.get(&pos).map_or_else(|| vec![Stack::EMPTY; 3], |f| f.items.to_vec()),
@@ -990,7 +1060,13 @@ fn close_open(g: &mut Game, slot: usize, st: &mut State, notify: bool) {
         }
     }
     st.drags.remove(&slot);
-    let items = if o.lay == Lay::Table { o.grid.to_vec() } else { Vec::new() };
+    let items = if o.lay == Lay::Table {
+        o.grid.to_vec()
+    } else if matches!(o.lay, Lay::Stonecutter(_)) {
+        vec![o.grid[0]]
+    } else {
+        Vec::new()
+    };
     let mut extra = Vec::new();
     if notify {
         let window = o.window;
@@ -1551,20 +1627,20 @@ fn quick_move(lay: Lay, win: &mut [Stack], w: usize, fx: &mut Fx) {
     if lay.craft() && lay.result() == Some(w) {
         // Vanilla repeats while the result keeps its item: craft as many as fit.
         for _ in 0..64 {
-            let before = win[0];
+            let before = win[w];
             if before.is_empty() {
                 break;
             }
             let mut tmp = win.to_vec();
-            let mut s = tmp[0];
-            if !route(lay, &mut tmp, 0, &mut s) || !s.is_empty() {
+            let mut s = tmp[w];
+            if !route(lay, &mut tmp, w, &mut s) || !s.is_empty() {
                 break;
             }
-            tmp[0] = Stack::EMPTY;
+            tmp[w] = Stack::EMPTY;
             consume(lay, &mut tmp, fx);
             refresh(lay, &mut tmp);
             win.copy_from_slice(&tmp);
-            if win[0].item != before.item {
+            if win[w].item != before.item {
                 break;
             }
         }
@@ -1644,6 +1720,24 @@ fn route(lay: Lay, win: &mut [Stack], w: usize, s: &mut Stack) -> bool {
             }
             if (30..39).contains(&w) {
                 return mv(lay, win, s, 3, 30, false);
+            }
+            false
+        }
+        Lay::Stonecutter(_) => {
+            if w == 1 {
+                return mv(lay, win, s, 2, 38, true);
+            }
+            if w == 0 {
+                return mv(lay, win, s, 2, 38, false);
+            }
+            if crate::stonecutter::has_recipes(s.item) && mv(lay, win, s, 0, 1, false) {
+                return true;
+            }
+            if (2..29).contains(&w) {
+                return mv(lay, win, s, 29, 38, false);
+            }
+            if (29..38).contains(&w) {
+                return mv(lay, win, s, 2, 29, false);
             }
             false
         }
@@ -1869,6 +1963,13 @@ fn quick_craft(lay: Lay, win: &mut [Stack], cursor: &mut Stack, drag: &mut Drag,
 
 /// Crafting: the grid items of one craft are consumed; buckets are left behind.
 fn consume(lay: Lay, win: &mut [Stack], fx: &mut Fx) {
+    if matches!(lay, Lay::Stonecutter(_)) {
+        if !win[0].is_empty() {
+            win[0].count -= 1;
+            norm(&mut win[0]);
+        }
+        return;
+    }
     let Some((first, width)) = lay.grid() else { return };
     for i in first..first + width * width {
         if win[i].is_empty() {
@@ -1892,8 +1993,16 @@ fn consume_craft(lay: Lay, win: &mut [Stack], fx: &mut Fx) {
     refresh(lay, win);
 }
 
-/// Recomputes the crafting result slot from the grid.
+/// Recomputes the crafting/stonecutting result slot.
 fn refresh(lay: Lay, win: &mut [Stack]) {
+    if let Lay::Stonecutter(sel) = lay {
+        win[1] = if win[0].is_empty() || sel < 0 {
+            Stack::EMPTY
+        } else {
+            crate::stonecutter::recipe_at(win[0].item, sel as usize).unwrap_or(Stack::EMPTY)
+        };
+        return;
+    }
     let Some((first, width)) = lay.grid() else { return };
     win[0] = craft_result(width, &win[first..first + width * width]);
 }
@@ -1984,6 +2093,36 @@ mod tests {
         let s = smelt_for(Fk::Furnace, id("minecraft:raw_iron")).expect("raw_iron smelting");
         assert_eq!(s.result.item, id("minecraft:iron_ingot"));
         assert_eq!(s.time, 200);
+    }
+
+    #[test]
+    fn stonecutter_craft_and_shift_craft() {
+        init();
+        let stone = id("minecraft:stone");
+        let slab = id("minecraft:stone_slab");
+        let recipes = crate::stonecutter::recipes_for(stone);
+        let slab_idx = recipes.iter().position(|r| r.item == slab && r.count == 2).expect("stone -> 2x stone_slab");
+        let lay = Lay::Stonecutter(slab_idx as i32);
+        let mut win = vec![Stack::EMPTY; lay.work_len()];
+        win[0] = Stack::new(stone, 5);
+        refresh(lay, &mut win);
+        assert_eq!(win[1], Stack::new(slab, 2));
+
+        // Normal pickup crafts 1 stone -> 2 stone_slabs on cursor
+        let mut cur = Stack::EMPTY;
+        let mut drag = Drag::default();
+        let mut fx = Fx::default();
+        apply_click(lay, &mut win, &mut cur, &mut drag, 1, 0, 0, false, &mut fx);
+        assert_eq!(cur, Stack::new(slab, 2));
+        assert_eq!(win[0], Stack::new(stone, 4));
+        assert_eq!(win[1], Stack::new(slab, 2));
+
+        // Shift-click crafts remaining 4 stone -> 8 stone_slabs into inventory
+        apply_click(lay, &mut win, &mut cur, &mut drag, 1, 0, 1, false, &mut fx);
+        assert!(win[0].is_empty());
+        assert!(win[1].is_empty());
+        let total_slabs: i32 = win[2..38].iter().filter(|s| s.item == slab).map(|s| s.count).sum();
+        assert_eq!(total_slabs, 8);
     }
 
     #[test]

@@ -629,6 +629,7 @@ impl Game {
         p.send(out::entity_event(eid, 24 + level as i8));
         let tree = self.cmds.packet(level);
         p.out.push(tree);
+        p.out.push(crate::stonecutter::update_recipes_frame());
 
         // tab list: everyone to the newcomer, newcomer to everyone
         let mut entries = Vec::with_capacity(self.players.len() + 1);
@@ -853,6 +854,7 @@ impl Game {
             p.send(out::entity_event(eid, 24 + level as i8));
             let tree = self.cmds.packet(level);
             p.out.push(tree);
+            p.out.push(crate::stonecutter::update_recipes_frame());
 
             joined_frames.push(out::frame(out::system_chat(
                 &Text::tr("multiplayer.player.joined", vec![Text::plain(p.name.clone()).insertion(p.name.clone())]).color("yellow"),
