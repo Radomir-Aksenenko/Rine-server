@@ -10,10 +10,12 @@
 //! vanilla server would write for an entity in that state.
 
 use super::cmd::EntMeta;
-use super::entity::{Ent, Kind};
+use super::entity::{Ent, Entities, Kind};
 use crate::stack::Stack;
+use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
-use rine_protocol::nbt::{uuid_tag, Tag};
+use rine_protocol::nbt::{uuid_from_tag, uuid_tag, Tag};
+use rine_world::ChunkPos;
 use std::sync::OnceLock;
 
 /// Type ids Rine refers to by name, resolved once.
@@ -576,6 +578,135 @@ fn keys() -> &'static [(String, String)] {
     K.get_or_init(|| {
         rine_data::get().entities.list.iter().map(|t| (format!("minecraft:{}", t.name), format!("entity.minecraft.{}", t.name))).collect()
     })
+}
+
+/// Vanilla `Entity.save`: `saveWithoutId` plus `"id": "minecraft:<type>"`.
+pub fn save_with_id(e: &Ent, meta: Option<&EntMeta>) -> Tag {
+    let mut tag = save(e, meta);
+    tag.put("id", Tag::String(type_key(e.ty).to_string()));
+    tag
+}
+
+/// Decodes one entity compound from an Anvil `entities/*.mca` chunk (`EntityType.loadEntityRecursive`).
+pub fn decode_saved_entity(tag: &Tag, next_eid: &mut i32) -> Option<(Ent, EntMeta)> {
+    let id_str = tag.get_str("id")?;
+    let short = id_str.strip_prefix("minecraft:").unwrap_or(id_str);
+    let types = &rine_data::get().entities;
+    let ty_u32 = types.id(short)?;
+    if !types.list[ty_u32 as usize].save {
+        return None;
+    }
+    let ty = ty_u32 as u16;
+    let uuid = tag.get("UUID").and_then(uuid_from_tag).unwrap_or_else(uuid::Uuid::new_v4);
+    let eid = *next_eid;
+    *next_eid += 1;
+    let i = ids();
+    let kind = if ty == i.item {
+        Kind::Item { stack: Stack::EMPTY, pickup_delay: 0 }
+    } else if ty == i.tnt {
+        Kind::Tnt { fuse: 80 }
+    } else if ty == i.falling_block {
+        Kind::Falling { state: 0 }
+    } else {
+        other_kind(ty)
+    };
+    let mut e = Ent::new(eid, uuid, ty, kind, [0.0; 3], [0.0; 3]);
+    let mut meta = EntMeta::default();
+    load(&mut e, &mut meta, tag);
+    if e.removed {
+        return None;
+    }
+    e.sent_pos = e.pos;
+    e.sent_vel = e.vel;
+    Some((e, meta))
+}
+
+/// Vanilla 26.3 `EntityStorage.storeEntities` chunk root NBT (`DataVersion`, `Position`, `Entities`).
+pub fn encode_entity_chunk_nbt(pos: ChunkPos, entities: Vec<Tag>) -> Tag {
+    Tag::compound()
+        .with("DataVersion", Tag::Int(rine_world::anvil::DATA_VERSION_26_3))
+        .with("Position", Tag::IntArray(vec![pos.x, pos.z]))
+        .with("Entities", Tag::List(entities))
+}
+
+/// Extracts the `"Entities"` list from an Anvil entity chunk compound.
+pub fn decode_entity_chunk_nbt(tag: &Tag) -> Vec<Tag> {
+    tag.get_list("Entities").to_vec()
+}
+
+/// Spawns decoded entities from newly loaded Anvil entity chunks, deduplicating by UUID.
+pub fn spawn_loaded_entities(
+    ents: &mut Entities,
+    next_eid: &mut i32,
+    ent_meta: &mut AHashMap<i32, EntMeta>,
+    loaded: Vec<(ChunkPos, Vec<Tag>)>,
+) {
+    if loaded.is_empty() {
+        return;
+    }
+    let mut live_uuids: AHashSet<uuid::Uuid> = ents.list.iter().filter(|e| !e.removed).map(|e| e.uuid).collect();
+    for (_cp, tags) in loaded {
+        for tag in &tags {
+            if let Some(u) = tag.get("UUID").and_then(uuid_from_tag) {
+                if !live_uuids.insert(u) {
+                    continue;
+                }
+            }
+            if let Some((e, meta)) = decode_saved_entity(tag, next_eid) {
+                let eid = e.eid;
+                live_uuids.insert(e.uuid);
+                ents.spawn(e);
+                ent_meta.insert(eid, meta);
+            }
+        }
+    }
+}
+
+/// Snapshots all live saveable entities grouped by chunk for `chunks` (including empty entries so cleared chunks update disk).
+pub fn snapshot_chunk_entities(
+    ents: &Entities,
+    ent_meta: &AHashMap<i32, EntMeta>,
+    chunks: impl IntoIterator<Item = ChunkPos>,
+) -> Vec<(ChunkPos, Vec<Tag>)> {
+    let mut by_chunk: AHashMap<ChunkPos, Vec<Tag>> = chunks.into_iter().map(|cp| (cp, Vec::new())).collect();
+    if by_chunk.is_empty() {
+        return Vec::new();
+    }
+    for e in &ents.list {
+        if e.removed || !e.info().save {
+            continue;
+        }
+        let cp = e.chunk();
+        if let Some(bucket) = by_chunk.get_mut(&cp) {
+            bucket.push(save_with_id(e, ent_meta.get(&e.eid)));
+        }
+    }
+    by_chunk.into_iter().collect()
+}
+
+/// Serializes and marks removed all entities inside `unloaded` chunks.
+pub fn unload_chunk_entities(
+    ents: &mut Entities,
+    ent_meta: &AHashMap<i32, EntMeta>,
+    unloaded: &[ChunkPos],
+) -> Vec<(ChunkPos, Vec<Tag>)> {
+    if unloaded.is_empty() {
+        return Vec::new();
+    }
+    let mut by_chunk: AHashMap<ChunkPos, Vec<Tag>> = unloaded.iter().copied().map(|cp| (cp, Vec::new())).collect();
+    for e in &mut ents.list {
+        if e.removed {
+            continue;
+        }
+        let cp = e.chunk();
+        if let Some(bucket) = by_chunk.get_mut(&cp) {
+            if e.info().save {
+                bucket.push(save_with_id(e, ent_meta.get(&e.eid)));
+            }
+            e.removed = true;
+        }
+    }
+    by_chunk.into_iter().collect()
 }
 
 #[cfg(test)]

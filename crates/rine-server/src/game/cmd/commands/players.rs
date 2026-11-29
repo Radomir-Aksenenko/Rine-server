@@ -814,6 +814,10 @@ fn save_all(x: &mut Ctx, flush: bool) -> CmdResult<i32> {
     x.success(Text::key("commands.save.saving"), false);
     // background writes; `flush` waits for them below
     playerdata::save_all(x.g, false);
+    let loaded_chunks: Vec<rine_world::ChunkPos> = x.g.world.chunks.keys().copied().collect();
+    for (cp, tags) in super::super::super::entity_data::snapshot_chunk_entities(&x.g.entities, &x.g.ent_meta, loaded_chunks) {
+        x.g.world.queue_entity_save(cp, tags);
+    }
     if flush {
         x.g.world.save_all_blocking();
         crate::playerdata::flush();

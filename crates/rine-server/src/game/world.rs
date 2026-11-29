@@ -53,6 +53,8 @@ pub struct Loaded {
     /// `redstone::load_scan`).
     pub rs_scan: Vec<BlockPos>,
     pub block_ticks: Vec<(BlockPos, u16)>,
+    /// Entities loaded from `entities/r.<rx>.<rz>.mca` off-tick.
+    pub entities: Vec<rine_protocol::nbt::Tag>,
 }
 
 pub struct World {
@@ -68,6 +70,14 @@ pub struct World {
     rx: Receiver<Loaded>,
     pub generator: Arc<Generator>,
     pub store: Arc<RegionStore>,
+    /// Vanilla 26.3 Anvil entity region storage (`dimensions/minecraft/overworld/entities` or `entities`).
+    entity_store: Arc<rine_world::anvil::AnvilStore>,
+    /// Latest queued entity chunk snapshots awaiting background disk write.
+    saving_entities: Arc<parking_lot::Mutex<AHashMap<ChunkPos, Arc<Vec<rine_protocol::nbt::Tag>>>>>,
+    /// Decoded entity NBT batches from chunks collected this tick.
+    entity_loaded: Vec<(ChunkPos, Vec<rine_protocol::nbt::Tag>)>,
+    /// Chunks known to have non-empty entity records on disk (avoids empty writes, like vanilla `emptyChunks`).
+    entity_nonempty_on_disk: AHashSet<ChunkPos>,
     /// Block changes this tick, keyed by section (cx, sy, cz).
     pub changes: AHashMap<(i32, i32, i32), Vec<(u16, u16)>>,
     /// Positions changed since the last neighbor pass (see `neighbors::settle`).
@@ -135,6 +145,10 @@ impl World {
             rx,
             generator: Arc::new(Generator::for_world(seed, vanilla_vegetation, dir)),
             store: Arc::new(RegionStore::open(dir)),
+            entity_store: Arc::new(rine_world::anvil::AnvilStore::open_entities(dir)),
+            saving_entities: Default::default(),
+            entity_loaded: Vec::new(),
+            entity_nonempty_on_disk: AHashSet::new(),
             changes: AHashMap::new(),
             touched: Vec::new(),
             fluid_touched: Vec::new(),
@@ -171,6 +185,8 @@ impl World {
         let gen = self.generator.clone();
         let store = self.store.clone();
         let saving = self.saving.clone();
+        let entity_store = self.entity_store.clone();
+        let saving_entities = self.saving_entities.clone();
         spawn_background(move || {
             let in_flight = saving.lock().get(&pos).map(|c| Chunk::clone(c));
             // `dirty` means "differs from disk": a loaded chunk, one whose queued write is
@@ -195,9 +211,13 @@ impl World {
                     (c, block_ticks)
                 }
             };
+            let in_flight_ents = saving_entities.lock().get(&pos).map(|v| (**v).clone());
+            let entities = in_flight_ents
+                .or_else(|| entity_store.load_raw_nbt(pos).map(|t| super::entity_data::decode_entity_chunk_nbt(&t)))
+                .unwrap_or_default();
             let rs_scan = super::redstone::load_scan(&chunk);
             let frame = encode_chunk_frame(&chunk);
-            let _ = tx.send(Loaded { chunk: Box::new(chunk), frame, rs_scan, block_ticks });
+            let _ = tx.send(Loaded { chunk: Box::new(chunk), frame, rs_scan, block_ticks, entities });
         });
     }
 
@@ -213,12 +233,57 @@ impl World {
             for (p, block) in l.block_ticks {
                 self.redstone.schedule_at(p, block, self.rs_time + 1, super::redstone::engine::prio::NORMAL);
             }
+            if !l.entities.is_empty() {
+                self.entity_nonempty_on_disk.insert(pos);
+                self.entity_loaded.push((pos, l.entities));
+            }
             self.next_uid += 1;
             let uid = self.next_uid;
             self.chunks.insert(pos, ChunkSlot { chunk: l.chunk, frame: Some((v, l.frame)), forget_frame: None, viewers: Vec::new(), idle_since: tick, uid });
             done.push(pos);
         }
         done
+    }
+
+    /// Spawns entities loaded from Anvil entity regions on recently collected chunks.
+    pub fn apply_loaded_entities(
+        &mut self,
+        ents: &mut super::entity::Entities,
+        next_eid: &mut i32,
+        ent_meta: &mut AHashMap<i32, super::cmd::EntMeta>,
+    ) {
+        if self.entity_loaded.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.entity_loaded);
+        super::entity_data::spawn_loaded_entities(ents, next_eid, ent_meta, batch);
+    }
+
+    /// Queues an off-tick Anvil entity chunk write (skips empty writes when disk is already empty).
+    pub fn queue_entity_save(&mut self, pos: ChunkPos, entities: Vec<rine_protocol::nbt::Tag>) {
+        if entities.is_empty() {
+            if !self.entity_nonempty_on_disk.remove(&pos) {
+                return;
+            }
+        } else {
+            self.entity_nonempty_on_disk.insert(pos);
+        }
+        let batch = Arc::new(entities);
+        if self.saving_entities.lock().insert(pos, batch).is_some() {
+            return;
+        }
+        let entity_store = self.entity_store.clone();
+        let saving = self.saving_entities.clone();
+        spawn_background(move || loop {
+            let Some(cur) = saving.lock().get(&pos).cloned() else { return };
+            let tag = super::entity_data::encode_entity_chunk_nbt(pos, (*cur).clone());
+            let _ = entity_store.save_raw_nbt(pos, &tag);
+            let mut g = saving.lock();
+            if g.get(&pos).is_some_and(|n| Arc::ptr_eq(n, &cur)) {
+                g.remove(&pos);
+                return;
+            }
+        });
     }
 
     pub fn is_pending(&self, pos: &ChunkPos) -> bool {
@@ -460,14 +525,14 @@ impl World {
         outv
     }
 
-    pub fn unload_idle(&mut self, tick: u64, keep: impl Fn(ChunkPos) -> bool) {
+    pub fn unload_idle(&mut self, tick: u64, keep: impl Fn(ChunkPos) -> bool) -> Vec<ChunkPos> {
         let mut victims = Vec::new();
         for (p, s) in &self.chunks {
             if s.viewers.is_empty() && tick.saturating_sub(s.idle_since) > 20 * 30 && !keep(*p) {
                 victims.push(*p);
             }
         }
-        for p in victims {
+        for &p in &victims {
             super::blockinv::chunk_unloading(self, p);
             self.viewer_idx.remove(&p);
             if let Some(mut s) = self.chunks.remove(&p) {
@@ -477,6 +542,7 @@ impl World {
                 }
             }
         }
+        victims
     }
 
     /// Write `chunk` on the background pool. `saving` holds the newest snapshot per
@@ -526,7 +592,12 @@ impl World {
         while !saving.lock().is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let saving_ents = self.saving_entities.clone();
+        while !saving_ents.lock().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         self.store.flush();
+        self.entity_store.flush();
     }
 
     /// Queue every changed chunk for a background write. The game thread only takes
@@ -722,6 +793,122 @@ mod tests {
             .as_ref()
             .map_or(0, |arr| arr[cell >> 1] & 15);
         assert!(cleared < 14, "removing glowstone clears neighbor light (got {cleared})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anvil_entity_chunk_round_trip_and_clear() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-ent-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let cp = ChunkPos::new(1, -2);
+        let base_pos = [cp.x as f64 * 16.0 + 4.5, 70.0, cp.z as f64 * 16.0 + 8.5];
+
+        let data = rine_data::get();
+        let zombie_ty = data.entities.id("zombie").unwrap() as u16;
+        let item_ty = super::super::entity_data::ids().item;
+        let orb_ty = super::super::entity_data::ids().experience_orb;
+        let arrow_ty = super::super::entity_data::ids().arrow;
+        let diamond_id = data.items.by_name("diamond").unwrap().id;
+
+        // 1. Save zombie (hp 11.5, baby), item stack (diamond x3), XP orb (val 17), and stuck arrow
+        {
+            let mut w = World::new(7, &dir_s, false);
+            load(&mut w, cp);
+            let mut ents = super::super::entity::Entities::default();
+            let mut meta: AHashMap<i32, super::super::cmd::EntMeta> = AHashMap::new();
+            let mut next_eid = 100;
+
+            let mut z = super::super::entity::Ent::new(
+                next_eid,
+                uuid::Uuid::new_v4(),
+                zombie_ty,
+                super::super::entity_data::other_kind(zombie_ty),
+                base_pos,
+                [0.0; 3],
+            );
+            next_eid += 1;
+            if let super::super::entity::Kind::Mob(m) = &mut z.kind {
+                m.health = 11.5;
+                m.is_baby = true;
+                m.persistence_required = true;
+            }
+            let z_uuid = z.uuid;
+            ents.spawn(z);
+
+            let it = super::super::entity::Ent::new(
+                next_eid,
+                uuid::Uuid::new_v4(),
+                item_ty,
+                super::super::entity::Kind::Item { stack: crate::stack::Stack::new(diamond_id, 3), pickup_delay: 5 },
+                [base_pos[0] + 1.0, base_pos[1], base_pos[2]],
+                [0.0; 3],
+            );
+            next_eid += 1;
+            ents.spawn(it);
+
+            let orb = super::super::entity::Ent::new(
+                next_eid,
+                uuid::Uuid::new_v4(),
+                orb_ty,
+                super::super::entity::Kind::XpOrb { value: 17, count: 2 },
+                [base_pos[0] + 2.0, base_pos[1], base_pos[2]],
+                [0.0; 3],
+            );
+            next_eid += 1;
+            ents.spawn(orb);
+
+            let arr = super::super::entity::Ent::new(
+                next_eid,
+                uuid::Uuid::new_v4(),
+                arrow_ty,
+                super::super::entity::Kind::Arrow { owner_eid: 0, damage: 2.5, in_ground: true, in_ground_time: 12, pickup: 1, crit: true },
+                [base_pos[0] + 3.0, base_pos[1], base_pos[2]],
+                [0.0; 3],
+            );
+            ents.spawn(arr);
+
+            for (c, tags) in super::super::entity_data::snapshot_chunk_entities(&ents, &meta, [cp]) {
+                w.queue_entity_save(c, tags);
+            }
+            w.save_all_blocking();
+
+            // Verify .mca exists under vanilla 26.3 entities directory
+            let mca = dir.join("dimensions").join("minecraft").join("overworld").join("entities").join("r.0.-1.mca");
+            assert!(mca.is_file(), "expected entity region file at {}", mca.display());
+
+            // 2. Restart fresh World and reload chunk -> verify all 4 entities restored with exact state
+            let mut w2 = World::new(7, &dir_s, false);
+            load(&mut w2, cp);
+            let mut ents2 = super::super::entity::Entities::default();
+            let mut next_eid2 = 500;
+            w2.apply_loaded_entities(&mut ents2, &mut next_eid2, &mut meta);
+            assert_eq!(ents2.list.len(), 4);
+
+            let z2 = ents2.list.iter().find(|e| e.uuid == z_uuid).expect("zombie restored");
+            assert!(matches!(&z2.kind, super::super::entity::Kind::Mob(m) if (m.health - 11.5).abs() < 1e-4 && m.is_baby && m.persistence_required));
+            assert!(ents2.list.iter().any(|e| matches!(&e.kind, super::super::entity::Kind::Item { stack, pickup_delay: 5 } if stack.item == diamond_id && stack.count == 3)));
+            assert!(ents2.list.iter().any(|e| matches!(&e.kind, super::super::entity::Kind::XpOrb { value: 17, count: 2 })));
+            assert!(ents2.list.iter().any(|e| matches!(&e.kind, super::super::entity::Kind::Arrow { in_ground: true, pickup: 1, crit: true, .. })));
+
+            // 3. Unload/clear all entities and save -> next reload should have 0 entities
+            let batches = super::super::entity_data::unload_chunk_entities(&mut ents2, &meta, &[cp]);
+            assert!(ents2.list.iter().all(|e| e.removed));
+            assert_eq!(batches[0].1.len(), 4);
+            for (c, tags) in super::super::entity_data::snapshot_chunk_entities(&ents2, &meta, [cp]) {
+                w2.queue_entity_save(c, tags);
+            }
+            w2.save_all_blocking();
+        }
+
+        let mut w3 = World::new(7, &dir_s, false);
+        load(&mut w3, cp);
+        let mut ents3 = super::super::entity::Entities::default();
+        let mut meta3 = AHashMap::new();
+        let mut next_eid3 = 900;
+        w3.apply_loaded_entities(&mut ents3, &mut next_eid3, &mut meta3);
+        assert!(ents3.list.is_empty(), "cleared entity chunk should reload empty");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

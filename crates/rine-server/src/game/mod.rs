@@ -253,8 +253,12 @@ impl Game {
         }
         playerdata::save_all(&self, true);
         crate::playerdata::flush();
+        let loaded_chunks: Vec<ChunkPos> = self.world.chunks.keys().copied().collect();
+        for (cp, tags) in entity_data::snapshot_chunk_entities(&self.entities, &self.ent_meta, loaded_chunks) {
+            self.world.queue_entity_save(cp, tags);
+        }
         self.world.save_all_blocking();
-            cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
+        cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
         tracing::info!("world saved");
         if let Some(h) = self.plugins.take() {
             h.shutdown();
@@ -282,6 +286,7 @@ impl Game {
         for &cp in &loaded {
             blockinv::chunk_loaded(self, cp);
         }
+        self.world.apply_loaded_entities(&mut self.entities, &mut self.next_eid, &mut self.ent_meta);
 
         // 2. joins (batch simultaneous arrivals so tab-list/shared frames encode once)
         let mut joining = Vec::new();
@@ -355,6 +360,10 @@ impl Game {
             self.second();
         }
         if self.tick % (20 * 60 * 5) == 0 {
+            let loaded_chunks: Vec<ChunkPos> = self.world.chunks.keys().copied().collect();
+            for (cp, tags) in entity_data::snapshot_chunk_entities(&self.entities, &self.ent_meta, loaded_chunks) {
+                self.world.queue_entity_save(cp, tags);
+            }
             self.world.save_all();
             cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
         }
@@ -510,7 +519,12 @@ impl Game {
         // unload chunks nobody watches
         let spawn = ChunkPos::of_block(self.spawn[0] as i32, self.spawn[2] as i32);
         let forced = &self.cs.world.forced;
-        self.world.unload_idle(self.tick, |p| ((p.x - spawn.x).abs() <= 4 && (p.z - spawn.z).abs() <= 4) || forced.contains(&p.pack()));
+        let unloaded = self.world.unload_idle(self.tick, |p| ((p.x - spawn.x).abs() <= 4 && (p.z - spawn.z).abs() <= 4) || forced.contains(&p.pack()));
+        if !unloaded.is_empty() {
+            for (cp, tags) in entity_data::unload_chunk_entities(&mut self.entities, &self.ent_meta, &unloaded) {
+                self.world.queue_entity_save(cp, tags);
+            }
+        }
     }
 
     fn join(&mut self, mut np: NewPlayer) {

@@ -485,6 +485,17 @@ impl AnvilStore {
         Self { dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
     }
 
+    /// Opens Anvil overworld entity region directories under `world_dir`.
+    /// Checks vanilla 26.3 (`dimensions/minecraft/overworld/entities`) first, then `entities`.
+    pub fn open_entities(world_dir: &str) -> Self {
+        let base = PathBuf::from(world_dir);
+        let dirs = vec![
+            base.join("dimensions").join("minecraft").join("overworld").join("entities"),
+            base.join("entities"),
+        ];
+        Self { dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+    }
+
     /// Opens a single `.mca` region directory directly.
     pub fn open_region_dir(dir: impl Into<PathBuf>) -> Self {
         Self { dirs: vec![dir.into()], regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
@@ -592,6 +603,39 @@ impl AnvilStore {
             let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             rf.last_touch.store(touch, Ordering::Relaxed);
             rf.file.lock().write_chunk_nbt(chunk.pos, &sc.raw, &mut sc.comp)
+        })
+    }
+
+    /// Loads raw root NBT compound for `pos` from `.mca` / `.mcc` (used by entity/POI regions).
+    pub fn load_raw_nbt(&self, pos: ChunkPos) -> Option<Tag> {
+        let rf = self.get_region(region_key(pos), false)?;
+        with_anvil_scratch(|sc| {
+            let ok = {
+                let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                rf.last_touch.store(touch, Ordering::Relaxed);
+                rf.file.lock().read_chunk_nbt(pos, sc)
+            };
+            if !ok {
+                return None;
+            }
+            let mut r = Reader::new(&sc.raw);
+            let mut acc = Accounter::new(Accounter::UNCOMPRESSED_QUOTA);
+            let (_, root) = read_named_with(&mut r, &mut acc).ok()??;
+            Some(root)
+        })
+    }
+
+    /// Writes a raw root NBT compound for `pos` into `.mca` (used by entity/POI regions).
+    pub fn save_raw_nbt(&self, pos: ChunkPos, tag: &Tag) -> std::io::Result<()> {
+        let Some(rf) = self.get_region(region_key(pos), true) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "cannot open anvil region"));
+        };
+        with_anvil_scratch(|sc| {
+            sc.raw.clear();
+            tag.write_named(&mut sc.raw, "");
+            let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            rf.last_touch.store(touch, Ordering::Relaxed);
+            rf.file.lock().write_chunk_nbt(pos, &sc.raw, &mut sc.comp)
         })
     }
 
