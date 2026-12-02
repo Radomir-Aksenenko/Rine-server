@@ -1030,6 +1030,95 @@ impl Overworld {
         min_fitness.saturating_mul(2048i64 * 2048i64).saturating_add(dist_bias)
     }
 
+    /// Vanilla `BiomeSource.findClosestBiome3d`: searches outward in concentric rings on an
+    /// `h_step`-block horizontal grid and `v_step`-block vertical grid around `(sx, sy, sz)`
+    /// within `radius` blocks without generating any chunks. `wanted` is indexed by `biome_names()`.
+    pub fn find_closest_biome(
+        &self,
+        sx: i32,
+        sy: i32,
+        sz: i32,
+        radius: i32,
+        h_step: i32,
+        v_step: i32,
+        wanted: &[bool],
+    ) -> Option<([i32; 3], u16)> {
+        let h_step = h_step.max(4);
+        let v_step = v_step.max(4);
+        let steps = radius / h_step;
+        let max_y = self.min_y + self.height - 1;
+        // Precompute vertical sample heights ordered closest to `sy`: 0, +v_step, -v_step, ...
+        let mut ys = Vec::with_capacity(8);
+        let clamped_sy = sy.clamp(self.min_y, max_y);
+        ys.push(clamped_sy);
+        let mut dy = v_step;
+        while clamped_sy + dy <= max_y || clamped_sy - dy >= self.min_y {
+            if clamped_sy + dy <= max_y {
+                ys.push(clamped_sy + dy);
+            }
+            if clamped_sy - dy >= self.min_y {
+                ys.push(clamped_sy - dy);
+            }
+            dy += v_step;
+        }
+        let mut samplers = self.take_samplers();
+        let r2_max = i64::from(radius) * i64::from(radius);
+        let mut best: Option<(i64, [i32; 3], u16)> = None;
+        let mut hint: Option<u32> = None;
+        let sample_col = |samplers: &mut Samplers<'_>, hint: &mut Option<u32>, wx: i32, wz: i32| -> Option<(i32, u16)> {
+            let qx = (wx >> 2) << 2;
+            let qz = (wz >> 2) << 2;
+            let t = samplers.value(self.router.temperature, qx, 0, qz);
+            let h = samplers.value(self.router.vegetation, qx, 0, qz);
+            let c = samplers.value(self.router.continents, qx, 0, qz);
+            let e = samplers.value(self.router.erosion, qx, 0, qz);
+            let w = samplers.value(self.router.ridges, qx, 0, qz);
+            for &wy in &ys {
+                let qy = (wy >> 2) << 2;
+                let d = samplers.value(self.router.depth, qx, qy, qz);
+                let target = Biomes::target(t, h, c, e, d, w);
+                let bi = self.biomes.list.find_with_hint(&target, hint);
+                if wanted.get(bi as usize).copied().unwrap_or(false) {
+                    return Some((wy, bi));
+                }
+            }
+            None
+        };
+        for ring in 0..=steps {
+            let ring_dist = i64::from(ring) * i64::from(h_step);
+            if let Some((best_d2, _, _)) = best {
+                if ring_dist * ring_dist >= best_d2 {
+                    break;
+                }
+            }
+            for gx in -ring..=ring {
+                for gz in -ring..=ring {
+                    if gx.abs() != ring && gz.abs() != ring {
+                        continue;
+                    }
+                    let dx = i64::from(gx) * i64::from(h_step);
+                    let dz = i64::from(gz) * i64::from(h_step);
+                    let d2 = dx * dx + dz * dz;
+                    if d2 > r2_max {
+                        continue;
+                    }
+                    if let Some((best_d2, _, _)) = best {
+                        if d2 >= best_d2 {
+                            continue;
+                        }
+                    }
+                    let wx = sx.saturating_add(dx as i32);
+                    let wz = sz.saturating_add(dz as i32);
+                    if let Some((wy, bi)) = sample_col(&mut samplers, &mut hint, wx, wz) {
+                        best = Some((d2, [wx, wy, wz], bi));
+                    }
+                }
+            }
+        }
+        self.put_samplers(samplers);
+        best.map(|(_, pos, bi)| (pos, bi))
+    }
+
     /// Generates chunk `(cx, cz)`.
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkBlocks {
         self.generate_stages(cx, cz, false, false, true).0

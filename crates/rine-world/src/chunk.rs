@@ -8,6 +8,7 @@ pub const HEIGHT: i32 = 384;
 pub const MAX_Y: i32 = MIN_Y + HEIGHT - 1; // 319
 pub const SECTIONS: usize = (HEIGHT / 16) as usize; // 24
 
+use crate::dim::DimensionId;
 use std::sync::{Arc, OnceLock};
 
 pub fn full_sky_ref() -> &'static Arc<[u8; 2048]> {
@@ -172,21 +173,131 @@ impl Section {
     }
 }
 
+/// Vanilla 26.3 `ChunkStatus` (`world/level/chunk/status/ChunkStatus.java`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum ChunkStatus {
+    Empty = 0,
+    StructureStarts = 1,
+    StructureReferences = 2,
+    Biomes = 3,
+    /// `minecraft:terrain` (26.3 merged status; also maps legacy `noise`/`surface`/`carvers`).
+    Terrain = 4,
+    Features = 5,
+    InitializeLight = 6,
+    Light = 7,
+    Spawn = 8,
+    #[default]
+    Full = 9,
+}
+
+impl ChunkStatus {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        match s {
+            "empty" => Some(Self::Empty),
+            "structure_starts" => Some(Self::StructureStarts),
+            "structure_references" => Some(Self::StructureReferences),
+            "biomes" => Some(Self::Biomes),
+            "terrain" | "noise" | "surface" | "carvers" => Some(Self::Terrain),
+            "features" => Some(Self::Features),
+            "initialize_light" => Some(Self::InitializeLight),
+            "light" => Some(Self::Light),
+            "spawn" => Some(Self::Spawn),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "minecraft:empty",
+            Self::StructureStarts => "minecraft:structure_starts",
+            Self::StructureReferences => "minecraft:structure_references",
+            Self::Biomes => "minecraft:biomes",
+            Self::Terrain => "minecraft:terrain",
+            Self::Features => "minecraft:features",
+            Self::InitializeLight => "minecraft:initialize_light",
+            Self::Light => "minecraft:light",
+            Self::Spawn => "minecraft:spawn",
+            Self::Full => "minecraft:full",
+        }
+    }
+
+    #[inline]
+    pub const fn has_terrain(self) -> bool {
+        (self as u8) >= (Self::Terrain as u8)
+    }
+
+    #[inline]
+    pub const fn is_or_after(self, other: Self) -> bool {
+        (self as u8) >= (other as u8)
+    }
+}
+
+/// Scheduled block or fluid tick persisted in Anvil `block_ticks` / `fluid_ticks` (`SavedTick.java`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedTick {
+    /// Registry resource id (e.g. `"minecraft:repeater"` or `"minecraft:water"`).
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    /// Relative delay in ticks (`t`).
+    pub delay: i32,
+    /// `TickPriority` value (`p`, `-3..=3`, `0` = normal).
+    pub priority: i32,
+}
+
+/// Chunk structure metadata persisted in Anvil `structures` (`starts` and `References`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChunkStructures {
+    /// `structures.starts`: structure resource id -> `StructureStart` NBT compound.
+    pub starts: Vec<(String, rine_protocol::nbt::Tag)>,
+    /// `structures.References`: structure resource id -> packed `ChunkPos` longs (`(x & 0xFFFF_FFFF) | (z << 32)`).
+    pub references: Vec<(String, Vec<i64>)>,
+}
+
 #[derive(Clone)]
 pub struct Chunk {
     pub pos: ChunkPos,
+    pub dim: DimensionId,
     pub sections: Vec<Section>,
     /// Highest Y+1 of a motion-blocking block per column (x + z*16), as
-    /// vanilla heightmap values (0 = nothing, value = y - MIN_Y + 1).
+    /// vanilla heightmap values (0 = nothing, value = y - min_y + 1).
     pub motion_blocking: [u16; 256],
     pub world_surface: [u16; 256],
     pub motion_blocking_no_leaves: [u16; 256],
+    /// `Heightmap.Types.OCEAN_FLOOR`: highest Y+1 of a solid motion-blocking block (excludes fluids).
+    pub ocean_floor: [u16; 256],
     /// Bumped on every modification; encoders cache by version.
     pub version: u64,
     /// Needs saving.
     pub dirty: bool,
+    /// True once lighting was computed with all 8 horizontal neighbors (or loaded from vanilla `isLightOn`).
+    pub light_complete: bool,
     /// Block entity data (chests, signs...), keyed by packed local index.
     pub block_entities: Vec<BlockEntity>,
+    /// World game tick when this chunk was last saved (`LastUpdate`).
+    pub last_update: i64,
+    /// Cumulative ticks players have spent near this chunk (`InhabitedTime`).
+    pub inhabited_time: i64,
+    /// Chunk generation status (`Status`); non-full proto chunks loaded from Anvil are promoted to `Full`.
+    pub status: ChunkStatus,
+    /// Persisted scheduled block ticks (`block_ticks`).
+    pub block_ticks: Vec<SavedTick>,
+    /// Persisted scheduled fluid ticks (`fluid_ticks`).
+    pub fluid_ticks: Vec<SavedTick>,
+    /// Persisted structure starts & references (`structures`).
+    pub structures: ChunkStructures,
+    /// Extreme block light section below `min_y` (`sy = -1`, `min_section_y - 1`).
+    pub block_light_below: Option<Arc<[u8; 2048]>>,
+    /// Extreme block light section above `max_y` (`sy = n_sec`, `min_section_y + n_sec`).
+    pub block_light_above: Option<Arc<[u8; 2048]>>,
+    /// Cached `ChunkSkyLightSources` lowest sky-source Y per column (`x + z*16`, `min_y - 1` = open to void).
+    pub sky_light_sources: [i16; 256],
+    /// `version` at which `sky_light_sources` was computed (`u64::MAX` = uninitialized).
+    pub sky_sources_version: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -200,34 +311,79 @@ pub struct BlockEntity {
 
 impl Chunk {
     pub fn new(pos: ChunkPos) -> Self {
+        Self::new_for(pos, DimensionId::Overworld)
+    }
+
+    pub fn new_for(pos: ChunkPos, dim: DimensionId) -> Self {
         Self {
             pos,
-            sections: vec![Section::default(); SECTIONS],
+            dim,
+            sections: vec![Section::default(); dim.sections()],
             motion_blocking: [0; 256],
             world_surface: [0; 256],
             motion_blocking_no_leaves: [0; 256],
+            ocean_floor: [0; 256],
             version: 0,
             dirty: true,
+            light_complete: false,
             block_entities: Vec::new(),
+            last_update: 0,
+            inhabited_time: 0,
+            status: ChunkStatus::Full,
+            block_ticks: Vec::new(),
+            fluid_ticks: Vec::new(),
+            structures: ChunkStructures::default(),
+            block_light_below: None,
+            block_light_above: None,
+            sky_light_sources: [(dim.min_y() - 1) as i16; 256],
+            sky_sources_version: u64::MAX,
         }
     }
 
-    /// Local x/z in 0..16, world y in MIN_Y..=MAX_Y.
+    /// Increment `InhabitedTime` by `ticks` (`LevelChunk.incrementInhabitedTime`).
+    #[inline]
+    pub fn add_inhabited_time(&mut self, ticks: i64) {
+        self.inhabited_time = self.inhabited_time.saturating_add(ticks);
+    }
+
+    #[inline]
+    pub fn min_y(&self) -> i32 {
+        self.dim.min_y()
+    }
+
+    #[inline]
+    pub fn max_y(&self) -> i32 {
+        self.dim.max_y()
+    }
+
+    #[inline]
+    pub fn height(&self) -> i32 {
+        self.dim.height()
+    }
+
+    #[inline]
+    pub fn min_section_y(&self) -> i32 {
+        self.dim.min_section_y()
+    }
+
+    /// Local x/z in 0..16, world y in min_y..=max_y.
     #[inline]
     pub fn get(&self, x: i32, y: i32, z: i32) -> u16 {
-        if !(MIN_Y..=MAX_Y).contains(&y) {
+        let min_y = self.min_y();
+        if y < min_y || y > self.max_y() {
             return 0;
         }
-        let sy = ((y - MIN_Y) >> 4) as usize;
+        let sy = ((y - min_y) >> 4) as usize;
         self.sections[sy].get(idx(x as usize & 15, (y & 15) as usize, z as usize & 15))
     }
 
     /// Set a block. Returns old state. Updates heightmaps incrementally.
     pub fn set(&mut self, x: i32, y: i32, z: i32, state: u16) -> u16 {
-        if !(MIN_Y..=MAX_Y).contains(&y) {
+        let min_y = self.min_y();
+        if y < min_y || y > self.max_y() {
             return 0;
         }
-        let sy = ((y - MIN_Y) >> 4) as usize;
+        let sy = ((y - min_y) >> 4) as usize;
         let (lx, lz) = (x as usize & 15, z as usize & 15);
         let old = self.sections[sy].set(idx(lx, (y & 15) as usize, lz), state);
         if old != state {
@@ -242,10 +398,11 @@ impl Chunk {
     /// `finish_bulk()` afterwards.
     #[inline]
     pub fn set_raw(&mut self, x: i32, y: i32, z: i32, state: u16) {
-        if !(MIN_Y..=MAX_Y).contains(&y) {
+        let min_y = self.min_y();
+        if y < min_y || y > self.max_y() {
             return;
         }
-        let sy = ((y - MIN_Y) >> 4) as usize;
+        let sy = ((y - min_y) >> 4) as usize;
         let s = &mut self.sections[sy];
         let i = idx(x as usize & 15, (y & 15) as usize, z as usize & 15);
         if s.blocks.is_none() && s.single == state {
@@ -265,8 +422,9 @@ impl Chunk {
     }
 
     pub fn biome_at(&self, x: i32, y: i32, z: i32) -> u8 {
-        let y = y.clamp(MIN_Y, MAX_Y);
-        let sy = ((y - MIN_Y) >> 4) as usize;
+        let min_y = self.min_y();
+        let y = y.clamp(min_y, self.max_y());
+        let sy = ((y - min_y) >> 4) as usize;
         let (qx, qy, qz) = ((x as usize & 15) >> 2, ((y & 15) as usize) >> 2, (z as usize & 15) >> 2);
         self.sections[sy].biomes[(qy << 4) | (qz << 2) | qx]
     }
@@ -283,31 +441,43 @@ impl Chunk {
         b.has(state, SOLID | WATER | LAVA)
     }
 
+    /// `Heightmap.MATERIAL_MOTION_BLOCKING`: solid blocks only (excludes fluids), used for `OCEAN_FLOOR`.
+    #[inline]
+    fn blocks_motion_solid(state: u16) -> bool {
+        rine_data::get().blocks.has(state, rine_data::blocks::flag::SOLID)
+    }
+
     fn update_height(&mut self, lx: usize, lz: usize, y: i32, state: u16) {
         let col = lx + lz * 16;
-        let hv = (y - MIN_Y + 1) as u16;
+        let hv = (y - self.min_y() + 1) as u16;
         let b = &rine_data::get().blocks;
         let air = b.is_air(state);
+        let solid = Self::blocks_motion_solid(state);
+        let mb = Self::blocks_motion(state);
         if !air && hv > self.world_surface[col] {
             self.world_surface[col] = hv;
         }
-        if Self::blocks_motion(state) && hv > self.motion_blocking[col] {
+        if mb && hv > self.motion_blocking[col] {
             self.motion_blocking[col] = hv;
         }
-        if Self::blocks_motion(state) && !is_leaves(state) && hv > self.motion_blocking_no_leaves[col] {
+        if mb && !is_leaves(state) && hv > self.motion_blocking_no_leaves[col] {
             self.motion_blocking_no_leaves[col] = hv;
+        }
+        if solid && hv > self.ocean_floor[col] {
+            self.ocean_floor[col] = hv;
         }
         // block removed at the top: rescan the column downward
         if hv == self.world_surface[col] && air
-            || hv == self.motion_blocking[col] && !Self::blocks_motion(state)
-            || hv == self.motion_blocking_no_leaves[col] && (!Self::blocks_motion(state) || is_leaves(state))
+            || hv == self.motion_blocking[col] && !mb
+            || hv == self.motion_blocking_no_leaves[col] && (!mb || is_leaves(state))
+            || hv == self.ocean_floor[col] && !solid
         {
             self.recalc_column(lx, lz);
         }
     }
 
     fn recalc_column(&mut self, lx: usize, lz: usize) {
-        self.recalc_column_from(lx, lz, MAX_Y);
+        self.recalc_column_from(lx, lz, self.max_y());
     }
 
     pub fn recalc_heightmaps(&mut self) {
@@ -318,20 +488,53 @@ impl Chunk {
         }
     }
 
-    /// Highest non-air block Y at local column, or MIN_Y-1.
+    /// Highest non-air block Y at local column, or min_y-1.
     pub fn surface_y(&self, lx: i32, lz: i32) -> i32 {
-        self.world_surface[(lx as usize & 15) + (lz as usize & 15) * 16] as i32 + MIN_Y - 1
+        self.world_surface[(lx as usize & 15) + (lz as usize & 15) * 16] as i32 + self.min_y() - 1
+    }
+
+    /// Highest solid motion-blocking block Y (`OCEAN_FLOOR`, excluding fluids), or min_y-1.
+    pub fn ocean_floor_y(&self, lx: i32, lz: i32) -> i32 {
+        self.ocean_floor[(lx as usize & 15) + (lz as usize & 15) * 16] as i32 + self.min_y() - 1
     }
 
     /// Build a chunk directly from `rine-worldgen` flat `(blocks, biomes)` buffers
     /// without an intermediate `Grid` or redundant recount/heightmap sweeps.
     pub fn from_worldgen_blocks(pos: ChunkPos, raw_blocks: &[u16], pal: &[u16], raw_biomes: &[u16], bmap: &[u8], qh: usize) -> Self {
+        Self::from_worldgen_blocks_dim(pos, DimensionId::Overworld, raw_blocks, pal, raw_biomes, bmap, qh)
+    }
+
+    /// Dimension-aware variant of `from_worldgen_blocks`.
+    pub fn from_worldgen_blocks_dim(
+        pos: ChunkPos,
+        dim: DimensionId,
+        raw_blocks: &[u16],
+        pal: &[u16],
+        raw_biomes: &[u16],
+        bmap: &[u8],
+        qh: usize,
+    ) -> Self {
         let b = &rine_data::get().blocks;
         let fl = rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA;
         let rt = rine_data::blocks::flag::RANDOM_TICK;
-        let mut sections = Vec::with_capacity(SECTIONS);
+        let n_sec = dim.sections();
+        let mut sections = Vec::with_capacity(n_sec);
         let mut top_non_air_sy: Option<usize> = None;
-        for sy in 0..SECTIONS {
+        for sy in 0..n_sec {
+            let mut biomes = [0u8; 64];
+            for qy in 0..4usize {
+                for qz in 0..4usize {
+                    for qx in 0..4usize {
+                        let gy = (sy * 4 + qy).min(qh.saturating_sub(1));
+                        let bi = raw_biomes.get((gy * 4 + qz) * 4 + qx).copied().unwrap_or(0);
+                        biomes[(qy << 4) | (qz << 2) | qx] = bmap.get(bi as usize).copied().unwrap_or(0);
+                    }
+                }
+            }
+            if (sy + 1) * 4096 > raw_blocks.len() {
+                sections.push(Section { biomes, ..Section::default() });
+                continue;
+            }
             let slice = &raw_blocks[sy * 4096..(sy + 1) * 4096];
             let first = pal[slice[0] as usize];
             let mut buf = [0u16; 4096];
@@ -357,31 +560,34 @@ impl Chunk {
             if na > 0 {
                 top_non_air_sy = Some(sy);
             }
-            let mut biomes = [0u8; 64];
-            for qy in 0..4usize {
-                for qz in 0..4usize {
-                    for qx in 0..4usize {
-                        let gy = (sy * 4 + qy).min(qh - 1);
-                        let bi = raw_biomes[(gy * 4 + qz) * 4 + qx];
-                        biomes[(qy << 4) | (qz << 2) | qx] = bmap[bi as usize];
-                    }
-                }
-            }
             let (blocks, single) = if uniform { (None, first) } else { (Some(Arc::new(buf)), 0) };
             sections.push(Section { blocks, single, non_air: na, fluids: fc, ticking: tc, biomes, sky: None, block_light: None });
         }
         let mut chunk = Self {
             pos,
+            dim,
             sections,
             motion_blocking: [0; 256],
             world_surface: [0; 256],
             motion_blocking_no_leaves: [0; 256],
+            ocean_floor: [0; 256],
             version: 1,
             dirty: true,
+            light_complete: false,
             block_entities: Vec::new(),
+            last_update: 0,
+            inhabited_time: 0,
+            status: ChunkStatus::Full,
+            block_ticks: Vec::new(),
+            fluid_ticks: Vec::new(),
+            structures: ChunkStructures::default(),
+            block_light_below: None,
+            block_light_above: None,
+            sky_light_sources: [(dim.min_y() - 1) as i16; 256],
+            sky_sources_version: u64::MAX,
         };
         if let Some(top_sy) = top_non_air_sy {
-            let top_y = MIN_Y + (top_sy as i32) * 16 + 15;
+            let top_y = dim.min_y() + (top_sy as i32) * 16 + 15;
             for lz in 0..16 {
                 for lx in 0..16 {
                     chunk.recalc_column_from(lx, lz, top_y);
@@ -392,19 +598,20 @@ impl Chunk {
     }
 
     fn recalc_column_from(&mut self, lx: usize, lz: usize, start_y: i32) {
+        let min_y = self.min_y();
         let col = lx + lz * 16;
         let b = &rine_data::get().blocks;
-        let (mut ws, mut mb, mut mbnl) = (0u16, 0u16, 0u16);
+        let (mut ws, mut mb, mut mbnl, mut of) = (0u16, 0u16, 0u16, 0u16);
         let mut y = start_y;
-        while y >= MIN_Y && (ws == 0 || mb == 0 || mbnl == 0) {
-            let sy = ((y - MIN_Y) >> 4) as usize;
+        while y >= min_y && (ws == 0 || mb == 0 || mbnl == 0 || of == 0) {
+            let sy = ((y - min_y) >> 4) as usize;
             let s = &self.sections[sy];
             if s.blocks.is_none() && b.is_air(s.single) {
-                y = MIN_Y + (sy as i32) * 16 - 1;
+                y = min_y + (sy as i32) * 16 - 1;
                 continue;
             }
             let st = s.get(idx(lx, (y & 15) as usize, lz));
-            let hv = (y - MIN_Y + 1) as u16;
+            let hv = (y - min_y + 1) as u16;
             if ws == 0 && !b.is_air(st) {
                 ws = hv;
             }
@@ -414,11 +621,15 @@ impl Chunk {
             if mbnl == 0 && Self::blocks_motion(st) && !is_leaves(st) {
                 mbnl = hv;
             }
+            if of == 0 && Self::blocks_motion_solid(st) {
+                of = hv;
+            }
             y -= 1;
         }
         self.world_surface[col] = ws;
         self.motion_blocking[col] = mb;
         self.motion_blocking_no_leaves[col] = mbnl;
+        self.ocean_floor[col] = of;
     }
 }
 

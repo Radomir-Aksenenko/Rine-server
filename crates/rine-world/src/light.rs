@@ -1,9 +1,12 @@
-//! Lighting for a single chunk. Only data inside the chunk is used: block light
-//! treats neighbours as dark, sky light treats the space above as open sky.
+//! Chunk lighting matching vanilla 26.3 (`SkyLightEngine`, `BlockLightEngine`,
+//! `LightEngine`, `ChunkSkyLightSources`).
+//!
+//! Supports single-chunk lighting ([`light_chunk`], used as a fast initial pass)
+//! and full 3x3 cross-chunk halo lighting ([`light_chunk_with_neighbors`], where
+//! light propagates seamlessly up to 14 blocks across chunk borders).
 //!
 //! Flat cell index `g = sy * 4096 + ((y & 15) << 8) | (z << 4) | x`, where `sy`
-//! is the section index (0 = bottom). This is the section-local index shifted by
-//! the section base, so `g >> 8` is the global row `sy * 16 + (y & 15)`.
+//! is the section index (0 = bottom).
 
 use crate::chunk::{full_sky_arc, Chunk, Section, SECTIONS};
 use std::sync::Arc;
@@ -24,8 +27,17 @@ const HALO_STRIDE_Z: usize = 64; // power-of-two stride for division-free flood 
 const HALO_AREA: usize = 4096; // 64 * 64 per Y row
 const HALO_VOL: usize = SECTIONS * 16 * HALO_AREA;
 
+/// Directional full-face occlusion bits for blocks with `useShapeForLightOcclusion`.
+const OCC_WEST: u8 = 1 << 0;  // -X
+const OCC_EAST: u8 = 1 << 1;  // +X
+const OCC_NORTH: u8 = 1 << 2; // -Z
+const OCC_SOUTH: u8 = 1 << 3; // +Z
+const OCC_DOWN: u8 = 1 << 4;  // -Y
+const OCC_UP: u8 = 1 << 5;    // +Y
+
 struct LightScratch {
     absorb: Box<[u8; VOL]>,
+    occ: Box<[u8; VOL]>,
     sky: Box<[u8; VOL]>,
     block: Box<[u8; VOL]>,
     emitters: Vec<(u32, u8)>,
@@ -36,6 +48,7 @@ impl Default for LightScratch {
     fn default() -> Self {
         Self {
             absorb: Box::new([0u8; VOL]),
+            occ: Box::new([0u8; VOL]),
             sky: Box::new([0u8; VOL]),
             block: Box::new([0u8; VOL]),
             emitters: Vec::with_capacity(256),
@@ -44,32 +57,9 @@ impl Default for LightScratch {
     }
 }
 
-fn light_lut() -> &'static [u8] {
-    static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        let blocks = &rine_data::get().blocks;
-        (0..blocks.states.len())
-            .map(|i| {
-                let st = blocks.state(i as u16);
-                (st.light_emit << 4) | (st.light_block & 0x0F)
-            })
-            .collect()
-    })
-}
-
-/// Compute sky light and block light for all sections of a chunk, using only data inside this chunk (treat neighbors as dark for block light, and as open sky above for sky light). Fills section.sky and section.block_light (Some(Box<[u8;2048]>) or None when all zero).
-pub fn light_chunk(chunk: &mut Chunk) {
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<LightScratch> = std::cell::RefCell::new(LightScratch::default());
-    }
-    SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut sc) => light_chunk_with(chunk, &mut sc),
-        Err(_) => light_chunk_with(chunk, &mut LightScratch::default()),
-    });
-}
-
 struct HaloScratch {
     absorb: Box<[u8; HALO_VOL]>,
+    occ: Box<[u8; HALO_VOL]>,
     sky: Box<[u8; HALO_VOL]>,
     block: Box<[u8; HALO_VOL]>,
     emitters: Vec<(u32, u8)>,
@@ -81,6 +71,7 @@ impl Default for HaloScratch {
     fn default() -> Self {
         Self {
             absorb: Box::new([0u8; HALO_VOL]),
+            occ: Box::new([0u8; HALO_VOL]),
             sky: Box::new([0u8; HALO_VOL]),
             block: Box::new([0u8; HALO_VOL]),
             emitters: Vec::with_capacity(512),
@@ -90,24 +81,450 @@ impl Default for HaloScratch {
     }
 }
 
+/// Returns whether `state` overrides `BlockBehaviour.useShapeForLightOcclusion(state)` to `true`
+/// in Vanilla 26.3 (`DaylightDetectorBlock`, `EnchantingTableBlock`, `EndPortalFrameBlock`,
+/// `FarmlandBlock`, `LecternBlock`, `PathBlock`, `SculkSensorBlock`/`CalibratedSculkSensorBlock`,
+/// `SculkShriekerBlock`, `ShelfBlock`, `SlabBlock`/`WeatheringCopperSlabBlock`, `SnowLayerBlock`,
+/// `StairBlock`/`WeatheringCopperStairBlock`, `StonecutterBlock`, `PistonBaseBlock`, `PistonHeadBlock`).
+fn state_uses_shape_for_light_occlusion(blocks: &rine_data::blocks::Blocks, state_id: u16, name: &str) -> bool {
+    if name.ends_with("_slab") {
+        // `SlabBlock.useShapeForLightOcclusion`: `state.getValue(TYPE) != SlabType.DOUBLE`
+        return blocks.get_prop(state_id, "type") != Some("double");
+    }
+    if name == "minecraft:piston" || name == "minecraft:sticky_piston" {
+        // `PistonBaseBlock.useShapeForLightOcclusion`: `state.getValue(EXTENDED)`
+        return blocks.get_prop(state_id, "extended") == Some("true");
+    }
+    name.ends_with("_stairs")
+        || name.ends_with("_shelf")
+        || matches!(
+            name,
+            "minecraft:snow"
+                | "minecraft:farmland"
+                | "minecraft:dirt_path"
+                | "minecraft:piston_head"
+                | "minecraft:daylight_detector"
+                | "minecraft:enchanting_table"
+                | "minecraft:end_portal_frame"
+                | "minecraft:lectern"
+                | "minecraft:sculk_sensor"
+                | "minecraft:calibrated_sculk_sensor"
+                | "minecraft:sculk_shrieker"
+                | "minecraft:stonecutter"
+        )
+}
+
+/// Public query matching Vanilla 26.3 `BlockStateBase.useShapeForLightOcclusion()`.
+#[inline]
+pub fn uses_shape_for_light_occlusion(state: u16) -> bool {
+    let blocks = &rine_data::get().blocks;
+    let Some(st) = blocks.states.get(state as usize) else { return false };
+    let name = blocks.blocks[st.block as usize].name.as_str();
+    state_uses_shape_for_light_occlusion(blocks, state, name)
+}
+
+/// Computes the exact 6-bit full-face occlusion mask from a block state's AABB list.
+/// A face is occluded iff the union of boxes flush against that face covers 100% of `[0, 1]^2`
+/// (matching Vanilla `Shapes.faceShapeOccludes(shape.getFaceShape(dir), Shapes.empty())`).
+fn occ_mask_from_boxes(boxes: &[[f32; 6]]) -> u8 {
+    if boxes.is_empty() {
+        return 0;
+    }
+    const EPS: f32 = 1e-4;
+    let covered = |axis: usize, val: f32, u: usize, v: usize| -> bool {
+        let mut us = [0.0f32; 34];
+        let mut vs = [0.0f32; 34];
+        us[0] = 0.0;
+        us[1] = 1.0;
+        vs[0] = 0.0;
+        vs[1] = 1.0;
+        let mut nu = 2usize;
+        let mut nv = 2usize;
+        let mut on_face_count = 0usize;
+        let mut on_face = [[0.0f32; 4]; 16];
+        for b in boxes {
+            let flush = if val == 0.0 {
+                b[axis] <= EPS && b[axis + 3] > EPS
+            } else {
+                b[axis + 3] >= 1.0 - EPS && b[axis] < 1.0 - EPS
+            };
+            if !flush {
+                continue;
+            }
+            let u0 = b[u].clamp(0.0, 1.0);
+            let u1 = b[u + 3].clamp(0.0, 1.0);
+            let v0 = b[v].clamp(0.0, 1.0);
+            let v1 = b[v + 3].clamp(0.0, 1.0);
+            if u1 - u0 <= EPS || v1 - v0 <= EPS {
+                continue;
+            }
+            if on_face_count < on_face.len() {
+                on_face[on_face_count] = [u0, u1, v0, v1];
+                on_face_count += 1;
+            }
+            if nu + 2 <= us.len() {
+                us[nu] = u0;
+                us[nu + 1] = u1;
+                nu += 2;
+            }
+            if nv + 2 <= vs.len() {
+                vs[nv] = v0;
+                vs[nv + 1] = v1;
+                nv += 2;
+            }
+        }
+        if on_face_count == 0 {
+            return false;
+        }
+        us[..nu].sort_by(|a, b| a.total_cmp(b));
+        vs[..nv].sort_by(|a, b| a.total_cmp(b));
+        for i in 0..nu - 1 {
+            if us[i + 1] - us[i] <= EPS {
+                continue;
+            }
+            let mu = 0.5 * (us[i] + us[i + 1]);
+            for j in 0..nv - 1 {
+                if vs[j + 1] - vs[j] <= EPS {
+                    continue;
+                }
+                let mv = 0.5 * (vs[j] + vs[j + 1]);
+                let hit = on_face[..on_face_count]
+                    .iter()
+                    .any(|r| r[0] <= mu + EPS && mu <= r[1] + EPS && r[2] <= mv + EPS && mv <= r[3] + EPS);
+                if !hit {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let mut mask = 0u8;
+    if covered(0, 0.0, 1, 2) { mask |= OCC_WEST; }
+    if covered(0, 1.0, 1, 2) { mask |= OCC_EAST; }
+    if covered(2, 0.0, 0, 1) { mask |= OCC_NORTH; }
+    if covered(2, 1.0, 0, 1) { mask |= OCC_SOUTH; }
+    if covered(1, 0.0, 0, 2) { mask |= OCC_DOWN; }
+    if covered(1, 1.0, 0, 2) { mask |= OCC_UP; }
+    mask
+}
+
+/// Precomputed per-state LUT: `absorb | (emit << 4) | (occ_faces << 8)`.
+fn light_lut() -> &'static [u16] {
+    static LUT: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let blocks = &rine_data::get().blocks;
+        (0..blocks.states.len())
+            .map(|i| {
+                let sid = i as u16;
+                let st = blocks.state(sid);
+                let ab = st.light_block & 0x0F;
+                let em = st.light_emit & 0x0F;
+                let occ = if ab < 15 && (st.flags & rine_data::blocks::flag::OPAQUE) != 0 {
+                    let name = blocks.blocks[st.block as usize].name.as_str();
+                    if name == "minecraft:snow" {
+                        // Snow layers 1..7 have a full bottom face in `getOcclusionShape`
+                        // (layers=1 has an empty collision shape in `rine-data`).
+                        OCC_DOWN
+                    } else if state_uses_shape_for_light_occlusion(blocks, sid, name) {
+                        occ_mask_from_boxes(&blocks.shapes[st.shape as usize])
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                (ab as u16) | ((em as u16) << 4) | ((occ as u16) << 8)
+            })
+            .collect()
+    })
+}
+
+/// Vanilla 26.3 `ChunkSkyLightSources`: 256-entry cache storing the lowest Y per `(x, z)` column
+/// that still receives direct unobstructed skylight (`15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkSkyLightSources {
+    min_y_sentinel: i32,
+    heights: [i16; 256],
+}
+
+impl ChunkSkyLightSources {
+    /// Vanilla `ChunkSkyLightSources.NEGATIVE_INFINITY` returned when a column is open below `min_y`.
+    pub const NEGATIVE_INFINITY: i32 = i32::MIN;
+
+    #[inline]
+    pub fn new(min_y: i32) -> Self {
+        let sentinel = min_y - 1;
+        Self {
+            min_y_sentinel: sentinel,
+            heights: [sentinel as i16; 256],
+        }
+    }
+
+    #[inline]
+    fn idx(lx: usize, lz: usize) -> usize {
+        (lz << 4) | lx
+    }
+
+    #[inline]
+    fn extend_below_world(&self, y: i32) -> i32 {
+        if y == self.min_y_sentinel {
+            Self::NEGATIVE_INFINITY
+        } else {
+            y
+        }
+    }
+
+    #[inline]
+    fn is_edge_occluded(top_props: u16, bottom_props: u16) -> bool {
+        if (bottom_props & 0x0F) != 0 {
+            return true;
+        }
+        let top_occ = (top_props >> 8) as u8;
+        let bot_occ = (bottom_props >> 8) as u8;
+        (top_occ & OCC_DOWN) != 0 || (bot_occ & OCC_UP) != 0
+    }
+
+    /// Recomputes all 256 columns from `chunk` (`ChunkSkyLightSources.fillFrom`).
+    pub fn fill_from(&mut self, chunk: &Chunk) {
+        let lut = light_lut();
+        let min_y = chunk.min_y();
+        self.min_y_sentinel = min_y - 1;
+        let max_sec = chunk.sections.iter().rposition(|s| s.non_air > 0);
+        let Some(top_sec) = max_sec else {
+            self.heights.fill(self.min_y_sentinel as i16);
+            return;
+        };
+        for lz in 0..16usize {
+            for lx in 0..16usize {
+                let lowest = Self::find_lowest_source_y(chunk, lut, top_sec, lx, lz, self.min_y_sentinel);
+                self.heights[Self::idx(lx, lz)] = lowest as i16;
+            }
+        }
+    }
+
+    fn find_lowest_source_y(
+        chunk: &Chunk,
+        lut: &[u16],
+        top_sec: usize,
+        lx: usize,
+        lz: usize,
+        min_y_sentinel: i32,
+    ) -> i32 {
+        let min_y = chunk.min_y();
+        let mut top_y = min_y + ((top_sec + 1) * 16) as i32;
+        let mut top_props = 0u16; // air above `top_sec`
+        let xz = (lz << 4) | lx;
+
+        for sy in (0..=top_sec).rev() {
+            let s = &chunk.sections[sy];
+            if s.non_air == 0 {
+                if Self::is_edge_occluded(top_props, 0) {
+                    return top_y;
+                }
+                top_props = 0;
+                top_y = min_y + (sy * 16) as i32;
+                continue;
+            }
+            let sec_base_y = min_y + (sy * 16) as i32;
+            for ly in (0..16usize).rev() {
+                let state = s.get((ly << 8) | xz);
+                let bot_props = lut.get(state as usize).copied().unwrap_or(0);
+                if Self::is_edge_occluded(top_props, bot_props) {
+                    return top_y;
+                }
+                top_props = bot_props;
+                top_y = sec_base_y + ly as i32;
+            }
+        }
+        min_y_sentinel
+    }
+
+    /// Incrementally updates `(lx, lz)` after block at `y` changed (`ChunkSkyLightSources.update`).
+    /// Returns `true` iff the lowest sky-source Y changed.
+    pub fn update(&mut self, chunk: &Chunk, lx: usize, y: i32, lz: usize) -> bool {
+        let upper_edge_y = y + 1;
+        let idx = Self::idx(lx, lz);
+        let cur = i32::from(self.heights[idx]);
+        if upper_edge_y < cur {
+            return false;
+        }
+        let lut = light_lut();
+        let props_at = |wy: i32| -> u16 {
+            if wy < chunk.min_y() || wy > chunk.max_y() {
+                0
+            } else {
+                let st = chunk.get(lx as i32, wy, lz as i32);
+                lut.get(st as usize).copied().unwrap_or(0)
+            }
+        };
+        let top_props = props_at(y + 1);
+        let mid_props = props_at(y);
+        if self.update_edge(chunk, lut, idx, cur, y + 1, top_props, y, mid_props, lx, lz) {
+            return true;
+        }
+        let bot_props = props_at(y - 1);
+        self.update_edge(chunk, lut, idx, cur, y, mid_props, y - 1, bot_props, lx, lz)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_edge(
+        &mut self,
+        chunk: &Chunk,
+        lut: &[u16],
+        idx: usize,
+        old_top_edge_y: i32,
+        top_y: i32,
+        top_props: u16,
+        bot_y: i32,
+        bot_props: u16,
+        lx: usize,
+        lz: usize,
+    ) -> bool {
+        if Self::is_edge_occluded(top_props, bot_props) {
+            if top_y > old_top_edge_y {
+                self.heights[idx] = top_y as i16;
+                return true;
+            }
+        } else if top_y == old_top_edge_y {
+            let lowest = self.find_lowest_source_below(chunk, lut, bot_y, bot_props, lx, lz);
+            self.heights[idx] = lowest as i16;
+            return true;
+        }
+        false
+    }
+
+    fn find_lowest_source_below(
+        &self,
+        chunk: &Chunk,
+        lut: &[u16],
+        start_y: i32,
+        start_props: u16,
+        lx: usize,
+        lz: usize,
+    ) -> i32 {
+        let mut top_y = start_y;
+        let mut top_props = start_props;
+        let mut bot_y = start_y - 1;
+        let min_y = chunk.min_y();
+        while bot_y >= min_y {
+            let st = chunk.get(lx as i32, bot_y, lz as i32);
+            let bot_props = lut.get(st as usize).copied().unwrap_or(0);
+            if Self::is_edge_occluded(top_props, bot_props) {
+                return top_y;
+            }
+            top_props = bot_props;
+            top_y = bot_y;
+            bot_y -= 1;
+        }
+        self.min_y_sentinel
+    }
+
+    #[inline]
+    pub fn get_lowest_source_y(&self, lx: usize, lz: usize) -> i32 {
+        self.extend_below_world(i32::from(self.heights[Self::idx(lx, lz)]))
+    }
+
+    #[inline]
+    pub fn get_highest_lowest_source_y(&self) -> i32 {
+        let mut max_v = i32::MIN;
+        for &h in &self.heights {
+            max_v = max_v.max(i32::from(h));
+        }
+        self.extend_below_world(max_v)
+    }
+
+    #[inline]
+    pub fn raw(&self) -> &[i16; 256] {
+        &self.heights
+    }
+}
+
+/// Ensures `chunk.sky_light_sources` matches `chunk.version`, recomputing via `ChunkSkyLightSources::fill_from`
+/// only when stale.
+pub fn ensure_sky_light_sources(chunk: &mut Chunk) -> &[i16; 256] {
+    if chunk.sky_sources_version != chunk.version || chunk.sky_sources_version == 0 {
+        let mut src = ChunkSkyLightSources::new(chunk.min_y());
+        src.fill_from(chunk);
+        chunk.sky_light_sources = src.heights;
+        chunk.sky_sources_version = chunk.version;
+    }
+    &chunk.sky_light_sources
+}
+
+/// Incrementally updates `chunk.sky_light_sources` for a single changed block at `(lx, y, lz)`
+/// when the cache is current, falling back to `fill_from` if stale.
+pub fn update_sky_light_sources(chunk: &mut Chunk, lx: usize, y: i32, lz: usize) -> bool {
+    let mut src = ChunkSkyLightSources {
+        min_y_sentinel: chunk.min_y() - 1,
+        heights: chunk.sky_light_sources,
+    };
+    let changed = if chunk.sky_sources_version == chunk.version
+        || chunk.sky_sources_version.wrapping_add(1) == chunk.version
+    {
+        src.update(chunk, lx, y, lz)
+    } else {
+        src.fill_from(chunk);
+        true
+    };
+    chunk.sky_light_sources = src.heights;
+    chunk.sky_sources_version = chunk.version;
+    changed
+}
+
+/// Packed light properties (`absorb | (emit << 4) | (occ_faces << 8)`) for a block state.
+/// Mirrors vanilla `LightEngine.hasDifferentLightProperties`.
+#[inline]
+pub fn state_light_props(state: u16) -> u16 {
+    light_lut().get(state as usize).copied().unwrap_or(0)
+}
+
+/// Compute sky light and block light for a single chunk without neighbor data.
+/// Marks `chunk.light_complete = false` so the world relights it once neighbors load.
+pub fn light_chunk(chunk: &mut Chunk) {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<LightScratch> = std::cell::RefCell::new(LightScratch::default());
+    }
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut sc) => light_chunk_with(chunk, &mut sc),
+        Err(_) => light_chunk_with(chunk, &mut LightScratch::default()),
+    });
+    chunk.light_complete = false;
+}
+
 /// Compute sky light and block light for `chunk` with its 3x3 horizontal neighbor halo (`NB_OFFSETS`).
-/// Light within `14` blocks of any chunk border propagates seamlessly from/to neighbors without stale ghost light.
+/// Missing neighbors are treated as opaque bedrock (matching vanilla `LightEngine.getState`),
+/// never as open sky. Sets `chunk.light_complete = true` iff all 8 neighbors were present.
 pub fn light_chunk_with_neighbors(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8]) {
     if neighbors.iter().all(Option::is_none) {
         light_chunk(chunk);
         return;
     }
+    let all_present = neighbors.iter().all(Option::is_some);
     thread_local! {
         static HALO_SCRATCH: std::cell::RefCell<HaloScratch> = std::cell::RefCell::new(HaloScratch::default());
     }
     HALO_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut sc) => light_chunk_halo_with(chunk, neighbors, &mut sc),
-        Err(_) => light_chunk_halo_with(chunk, neighbors, &mut HaloScratch::default()),
+        Ok(mut sc) => light_chunk_halo_with(chunk, neighbors, all_present, &mut sc),
+        Err(_) => light_chunk_halo_with(chunk, neighbors, all_present, &mut HaloScratch::default()),
     });
+    chunk.light_complete = all_present;
 }
 
-fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc: &mut HaloScratch) {
+#[inline]
+fn clear_halo_rows(buf: &mut [u8], row_lo: usize, row_hi: usize) {
+    for row in row_lo..row_hi {
+        let rbase = row * HALO_AREA;
+        for hz in 0..HALO_W {
+            let off = rbase + hz * HALO_STRIDE_Z;
+            buf[off..off + HALO_W].fill(0);
+        }
+    }
+}
+
+fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all_present: bool, sc: &mut HaloScratch) {
     let lut = light_lut();
+    let n_sec = chunk.sections.len();
+    let has_sky = chunk.dim.has_skylight();
     let mut top = 0usize;
     for (sy, s) in chunk.sections.iter().enumerate() {
         if s.non_air > 0 {
@@ -115,7 +532,7 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
         }
     }
     for nb in neighbors.iter().flatten() {
-        for (sy, s) in nb.sections.iter().enumerate() {
+        for (sy, s) in nb.sections.iter().enumerate().take(n_sec) {
             if s.non_air > 0 {
                 top = top.max(sy + 1);
             }
@@ -123,42 +540,42 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
     }
     if top == 0 {
         for s in &mut chunk.sections {
-            s.sky = Some(full_sky_arc());
+            s.sky = if has_sky { Some(full_sky_arc()) } else { None };
             s.block_light = None;
         }
+        chunk.block_light_below = None;
+        chunk.block_light_above = None;
+        let sentinel = (chunk.min_y() - 1) as i16;
+        chunk.sky_light_sources.fill(sentinel);
+        chunk.sky_sources_version = chunk.version;
         return;
     }
 
     sc.emitters.clear();
-    let mut grid_chunks: [Option<&Chunk>; 9] = [None; 9];
-    grid_chunks[0] = neighbors[0];
-    grid_chunks[1] = neighbors[1];
-    grid_chunks[2] = neighbors[2];
-    grid_chunks[3] = neighbors[3];
-    grid_chunks[4] = Some(chunk);
-    grid_chunks[5] = neighbors[4];
-    grid_chunks[6] = neighbors[5];
-    grid_chunks[7] = neighbors[6];
-    grid_chunks[8] = neighbors[7];
+    let mut has_occ = false;
+    let grid_chunks: [Option<&Chunk>; 9] = [
+        neighbors[0], neighbors[1], neighbors[2],
+        neighbors[3], Some(chunk),  neighbors[4],
+        neighbors[5], neighbors[6], neighbors[7],
+    ];
 
     // Fill 44x44 horizontal slice per row `[0..top*16]`, leaving padding `[44..64]` untouched.
+    // Missing neighbor chunks are filled with absorb=15 (vanilla `LightEngine.getState` -> BEDROCK).
     for sy in 0..top {
-        let mut all_uniform_air = true;
-        for g_idx in 0..9usize {
-            let Some(c) = grid_chunks[g_idx] else { continue };
-            let s = &c.sections[sy];
-            if s.blocks.is_some() || lut.get(s.single as usize).copied().unwrap_or(0) != 0 {
-                all_uniform_air = false;
-                break;
+        let mut all_uniform_air = all_present;
+        if all_uniform_air {
+            for c in grid_chunks.iter().flatten() {
+                let s = &c.sections[sy];
+                if s.blocks.is_some() || lut.get(s.single as usize).copied().unwrap_or(0) != 0 {
+                    all_uniform_air = false;
+                    break;
+                }
             }
         }
         if all_uniform_air {
-            for ly in 0..16usize {
-                let rbase = (sy * 16 + ly) * HALO_AREA;
-                for hz in 0..HALO_W {
-                    let zbase = rbase + hz * HALO_STRIDE_Z;
-                    sc.absorb[zbase..zbase + HALO_W].fill(0);
-                }
+            clear_halo_rows(&mut sc.absorb[..], sy * 16, (sy + 1) * 16);
+            if has_occ {
+                clear_halo_rows(&mut sc.occ[..], sy * 16, (sy + 1) * 16);
             }
             continue;
         }
@@ -176,12 +593,16 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
                 _ => (0, 14, HALO + 16),
             };
             let nx = lx1 - lx0;
+            let nz = lz1 - lz0;
             let Some(c) = grid_chunks[g_idx] else {
                 for ly in 0..16usize {
                     let rbase = (sy * 16 + ly) * HALO_AREA;
-                    for dz in 0..(lz1 - lz0) {
+                    for dz in 0..nz {
                         let off = rbase + (hz0 + dz) * HALO_STRIDE_Z + hx0;
-                        sc.absorb[off..off + nx].fill(0);
+                        sc.absorb[off..off + nx].fill(15);
+                        if has_occ {
+                            sc.occ[off..off + nx].fill(0);
+                        }
                     }
                 }
                 continue;
@@ -190,14 +611,21 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
             match &s.blocks {
                 None => {
                     let v = lut.get(s.single as usize).copied().unwrap_or(0);
-                    let ab = v & 0x0F;
-                    let em = v >> 4;
+                    let ab = (v & 0x0F) as u8;
+                    let em = ((v >> 4) & 0x0F) as u8;
+                    let oc = (v >> 8) as u8;
+                    if oc != 0 && !has_occ {
+                        clear_halo_rows(&mut sc.occ[..], 0, top * 16);
+                        has_occ = true;
+                    }
                     for ly in 0..16usize {
-                        let row = sy * 16 + ly;
-                        let rbase = row * HALO_AREA;
-                        for dz in 0..(lz1 - lz0) {
+                        let rbase = (sy * 16 + ly) * HALO_AREA;
+                        for dz in 0..nz {
                             let off = rbase + (hz0 + dz) * HALO_STRIDE_Z + hx0;
                             sc.absorb[off..off + nx].fill(ab);
+                            if has_occ {
+                                sc.occ[off..off + nx].fill(oc);
+                            }
                             if em > 0 {
                                 for dx in 0..nx {
                                     sc.emitters.push(((off + dx) as u32, em));
@@ -208,18 +636,27 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
                 }
                 Some(arr) => {
                     for ly in 0..16usize {
-                        let row = sy * 16 + ly;
-                        let rbase = row * HALO_AREA;
+                        let rbase = (sy * 16 + ly) * HALO_AREA;
                         let ly_base = ly << 8;
-                        for dz in 0..(lz1 - lz0) {
+                        for dz in 0..nz {
                             let lz = lz0 + dz;
                             let src_off = ly_base | (lz << 4) | lx0;
                             let dst_off = rbase + (hz0 + dz) * HALO_STRIDE_Z + hx0;
                             for dx in 0..nx {
                                 let v = lut.get(arr[src_off + dx] as usize).copied().unwrap_or(0);
-                                sc.absorb[dst_off + dx] = v & 0x0F;
-                                if v >= 16 {
-                                    sc.emitters.push(((dst_off + dx) as u32, v >> 4));
+                                sc.absorb[dst_off + dx] = (v & 0x0F) as u8;
+                                let oc = (v >> 8) as u8;
+                                if oc != 0 {
+                                    if !has_occ {
+                                        clear_halo_rows(&mut sc.occ[..], 0, top * 16);
+                                        has_occ = true;
+                                    }
+                                    sc.occ[dst_off + dx] = oc;
+                                } else if has_occ {
+                                    sc.occ[dst_off + dx] = 0;
+                                }
+                                if (v & 0x00F0) != 0 {
+                                    sc.emitters.push(((dst_off + dx) as u32, ((v >> 4) & 0x0F) as u8));
                                 }
                             }
                         }
@@ -229,88 +666,82 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
         }
     }
 
-    // Sky light sweep over the 44x44 halo.
-    let mut col_sky = [15u8; HALO_AREA];
-    let mut all_15 = true;
-    let mut sky_min_row = top * 16;
+    // Direct sky-source sweep over the 44x44 halo (`ChunkSkyLightSources.isEdgeOccluded`):
+    // direct sky light stays 15 down to the first dampening or face-occluding boundary, then drops to 0
+    // so the subsequent flood attenuates by `max(1, absorb)` in every direction (including downward).
     let mut sky_max_row: Option<usize> = None;
-    'sky_halo: for sy in (0..top).rev() {
-        for ly in (0..16).rev() {
-            let row = sy * 16 + ly;
-            let rbase = row * HALO_AREA;
-            let mut row_or = 0u8;
-            let mut row_and = 0xFFu8;
-            for hz in 0..HALO_W {
-                let zoff = hz * HALO_STRIDE_Z;
-                let dst_z = rbase + zoff;
-                for hx in 0..HALO_W {
-                    let a = sc.absorb[dst_z + hx];
-                    if a > 0 {
-                        col_sky[zoff + hx] = col_sky[zoff + hx].saturating_sub(a);
+    if has_sky {
+        let mut col_sky = [15u8; HALO_AREA];
+        let mut sky_min_row = top * 16;
+        'sky_halo: for sy in (0..top).rev() {
+            for ly in (0..16).rev() {
+                let row = sy * 16 + ly;
+                let rbase = row * HALO_AREA;
+                let mut row_or = 0u8;
+                let mut row_and = 0xFFu8;
+                if !has_occ {
+                    for hz in 0..HALO_W {
+                        let zoff = hz * HALO_STRIDE_Z;
+                        let dst_z = rbase + zoff;
+                        for hx in 0..HALO_W {
+                            let mut l = col_sky[zoff + hx];
+                            if l != 0 && sc.absorb[dst_z + hx] != 0 {
+                                l = 0;
+                                col_sky[zoff + hx] = 0;
+                            }
+                            sc.sky[dst_z + hx] = l;
+                            row_or |= l;
+                            row_and &= l;
+                        }
                     }
-                    let l = col_sky[zoff + hx];
-                    sc.sky[dst_z + hx] = l;
-                    row_or |= l;
-                    row_and &= l;
+                } else {
+                    for hz in 0..HALO_W {
+                        let zoff = hz * HALO_STRIDE_Z;
+                        let dst_z = rbase + zoff;
+                        for hx in 0..HALO_W {
+                            let mut l = col_sky[zoff + hx];
+                            if l != 0 {
+                                let oc = sc.occ[dst_z + hx];
+                                if sc.absorb[dst_z + hx] != 0 || (oc & OCC_UP) != 0 {
+                                    l = 0;
+                                    col_sky[zoff + hx] = 0;
+                                } else if (oc & OCC_DOWN) != 0 {
+                                    col_sky[zoff + hx] = 0;
+                                }
+                            }
+                            sc.sky[dst_z + hx] = l;
+                            row_or |= l;
+                            row_and &= l;
+                        }
+                    }
                 }
-            }
-            if row_and != 15 {
-                if sky_max_row.is_none() {
+                if row_and != 15 && sky_max_row.is_none() {
                     sky_max_row = Some(row);
                 }
-                all_15 = false;
-            }
-            if row_or != 0 {
-                sky_min_row = row;
-            } else {
-                for clr_row in 0..row {
-                    let cbase = clr_row * HALO_AREA;
-                    for hz in 0..HALO_W {
-                        let off = cbase + hz * HALO_STRIDE_Z;
-                        sc.sky[off..off + HALO_W].fill(0);
-                    }
+                if row_or != 0 {
+                    sky_min_row = row;
+                } else {
+                    clear_halo_rows(&mut sc.sky[..], 0, row);
+                    break 'sky_halo;
                 }
-                break 'sky_halo;
             }
         }
-    }
 
-    for b in &mut sc.buckets[2..] {
-        b.clear();
-    }
-    #[inline(always)]
-    fn can_spread_halo(l: u8, nb: usize, sky: &[u8], absorb: &[u8]) -> bool {
-        if sky[nb] + 1 >= l {
-            return false;
+        for b in &mut sc.buckets[2..] {
+            b.clear();
         }
-        let cost = absorb[nb].max(1);
-        l > cost && (l - cost) > sky[nb]
-    }
-    if let Some(max_row) = sky_max_row {
-        let _ = all_15;
-        if sky_min_row <= max_row {
-            for row in sky_min_row..=max_row {
-                let rbase = row * HALO_AREA;
-                for hz in 0..HALO_W {
-                    let zoff = rbase + hz * HALO_STRIDE_Z;
-                    for hx in 0..HALO_W {
-                        let g = zoff + hx;
-                        let l = sc.sky[g];
-                        if l <= 1 {
-                            continue;
-                        }
-                        let seed = (hx > 0 && can_spread_halo(l, g - 1, &sc.sky[..], &sc.absorb[..]))
-                            || (hx + 1 < HALO_W && can_spread_halo(l, g + 1, &sc.sky[..], &sc.absorb[..]))
-                            || (hz > 0 && can_spread_halo(l, g - HALO_STRIDE_Z, &sc.sky[..], &sc.absorb[..]))
-                            || (hz + 1 < HALO_W && can_spread_halo(l, g + HALO_STRIDE_Z, &sc.sky[..], &sc.absorb[..]))
-                            || (row > 0 && can_spread_halo(l, g - HALO_AREA, &sc.sky[..], &sc.absorb[..]));
-                        if seed {
-                            sc.buckets[l as usize].push(g as u32);
-                        }
-                    }
-                }
+        if let Some(max_row) = sky_max_row {
+            if !has_occ {
+                seed_sky_halo::<false>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, sky_min_row, max_row, top * 16);
+                spread_dial_halo::<false>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, max_row);
+            } else {
+                seed_sky_halo::<true>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, sky_min_row, max_row, top * 16);
+                spread_dial_halo::<true>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, max_row);
             }
-            spread_dial_halo(&mut sc.sky[..], &sc.absorb[..], &mut sc.buckets, max_row);
+        }
+    } else {
+        for b in &mut sc.buckets[2..] {
+            b.clear();
         }
     }
 
@@ -324,30 +755,25 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
             max_row = max_row.max(r);
         }
         let lo = min_row.saturating_sub(14) >> 4;
-        let hi = ((max_row + 14) >> 4).min(SECTIONS - 1) + 1;
+        let hi = ((max_row + 14) >> 4).min(n_sec - 1) + 1;
         if hi > top {
-            for row in (top * 16)..(hi * 16) {
-                let rbase = row * HALO_AREA;
-                for hz in 0..HALO_W {
-                    let off = rbase + hz * HALO_STRIDE_Z;
-                    sc.absorb[off..off + HALO_W].fill(0);
-                }
+            clear_halo_rows(&mut sc.absorb[..], top * 16, hi * 16);
+            if has_occ {
+                clear_halo_rows(&mut sc.occ[..], top * 16, hi * 16);
             }
         }
-        for row in (lo * 16)..(hi * 16) {
-            let rbase = row * HALO_AREA;
-            for hz in 0..HALO_W {
-                let off = rbase + hz * HALO_STRIDE_Z;
-                sc.block[off..off + HALO_W].fill(0);
-            }
-        }
+        clear_halo_rows(&mut sc.block[..], lo * 16, hi * 16);
         for &(g, e) in &sc.emitters {
             sc.block[g as usize] = e;
             if e > 1 {
                 sc.buckets[e as usize].push(g);
             }
         }
-        spread_dial_halo(&mut sc.block[..], &sc.absorb[..], &mut sc.buckets, hi * 16 - 1);
+        if !has_occ {
+            spread_dial_halo::<false>(&mut sc.block[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, hi * 16 - 1);
+        } else {
+            spread_dial_halo::<true>(&mut sc.block[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, hi * 16 - 1);
+        }
         (lo, hi)
     } else {
         (0, 0)
@@ -355,7 +781,9 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
 
     let sky_pack_top = sky_max_row.map_or(0, |r| (r >> 4) + 1);
     for (sy, s) in chunk.sections.iter_mut().enumerate() {
-        s.sky = if sy < sky_pack_top {
+        s.sky = if !has_sky {
+            None
+        } else if sy < sky_pack_top {
             extract_center_section(&sc.sky[..], sy, &mut sc.out_sec);
             pack_nibbles(&sc.out_sec)
         } else {
@@ -367,6 +795,110 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], sc:
         } else {
             None
         };
+    }
+
+    // Extreme void block-light sections (`sy = -1` below `min_y` and `sy = n_sec` above `max_y`).
+    chunk.block_light_below = if any_emit && bl_lo_sec == 0 {
+        build_extreme_block_light_halo(&sc.block[..], &sc.occ[..], has_occ, 0, true)
+    } else {
+        None
+    };
+    chunk.block_light_above = if any_emit && bl_hi_sec == n_sec {
+        build_extreme_block_light_halo(&sc.block[..], &sc.occ[..], has_occ, n_sec * 16 - 1, false)
+    } else {
+        None
+    };
+
+    // Keep chunk's `ChunkSkyLightSources` cache synchronized with the current chunk version.
+    if has_sky && (chunk.sky_sources_version != chunk.version || chunk.sky_sources_version == 0) {
+        let mut src = ChunkSkyLightSources::new(chunk.min_y());
+        src.fill_from(chunk);
+        chunk.sky_light_sources = src.heights;
+        chunk.sky_sources_version = chunk.version;
+    }
+}
+
+fn seed_sky_halo<const CHECK_OCC: bool>(
+    sky: &mut [u8],
+    absorb: &[u8],
+    occ: &[u8],
+    buckets: &mut [Vec<u32>; 16],
+    sky_min_row: usize,
+    max_row: usize,
+    top_rows: usize,
+) {
+    #[inline(always)]
+    fn can_spread<const CHECK_OCC: bool>(
+        l: u8,
+        from: usize,
+        nb: usize,
+        dir_bit: u8,
+        opp_bit: u8,
+        sky: &[u8],
+        absorb: &[u8],
+        occ: &[u8],
+    ) -> bool {
+        if sky[nb] + 1 >= l {
+            return false;
+        }
+        if CHECK_OCC && ((occ[from] & dir_bit) != 0 || (occ[nb] & opp_bit) != 0) {
+            return false;
+        }
+        let cost = absorb[nb].max(1);
+        l > cost && (l - cost) > sky[nb]
+    }
+
+    if sky_min_row <= max_row {
+        for row in sky_min_row..=max_row {
+            let rbase = row * HALO_AREA;
+            for hz in 0..HALO_W {
+                let zoff = rbase + hz * HALO_STRIDE_Z;
+                for hx in 0..HALO_W {
+                    let g = zoff + hx;
+                    let l = sky[g];
+                    if l <= 1 {
+                        continue;
+                    }
+                    let seed = (hx > 0 && can_spread::<CHECK_OCC>(l, g, g - 1, OCC_WEST, OCC_EAST, sky, absorb, occ))
+                        || (hx + 1 < HALO_W && can_spread::<CHECK_OCC>(l, g, g + 1, OCC_EAST, OCC_WEST, sky, absorb, occ))
+                        || (hz > 0 && can_spread::<CHECK_OCC>(l, g, g - HALO_STRIDE_Z, OCC_NORTH, OCC_SOUTH, sky, absorb, occ))
+                        || (hz + 1 < HALO_W && can_spread::<CHECK_OCC>(l, g, g + HALO_STRIDE_Z, OCC_SOUTH, OCC_NORTH, sky, absorb, occ))
+                        || (row > 0 && can_spread::<CHECK_OCC>(l, g, g - HALO_AREA, OCC_DOWN, OCC_UP, sky, absorb, occ));
+                    if seed {
+                        buckets[l as usize].push(g as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    // Propagate downward from the uniform-15 row immediately above `max_row` (including virtual sky above Y=319).
+    let rbase = max_row * HALO_AREA;
+    let has_row_above = max_row + 1 < top_rows;
+    for hz in 0..HALO_W {
+        let zoff = rbase + hz * HALO_STRIDE_Z;
+        for hx in 0..HALO_W {
+            let g = zoff + hx;
+            if sky[g] != 0 {
+                continue;
+            }
+            if CHECK_OCC {
+                if (occ[g] & OCC_UP) != 0 {
+                    continue;
+                }
+                if has_row_above && (occ[g + HALO_AREA] & OCC_DOWN) != 0 {
+                    continue;
+                }
+            }
+            let cost = absorb[g].max(1);
+            if 15 > cost {
+                let nl = 15 - cost;
+                sky[g] = nl;
+                if nl > 1 {
+                    buckets[nl as usize].push(g as u32);
+                }
+            }
+        }
     }
 }
 
@@ -383,9 +915,28 @@ fn extract_center_section(field: &[u8], sy: usize, out: &mut [u8; SECTION_CELLS]
     }
 }
 
-fn spread_dial_halo(light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16], top_row: usize) {
+fn spread_dial_halo<const CHECK_OCC: bool>(
+    light: &mut [u8],
+    absorb: &[u8],
+    occ: &[u8],
+    buckets: &mut [Vec<u32>; 16],
+    top_row: usize,
+) {
     #[inline(always)]
-    fn relax(nb: usize, l: u8, light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16]) {
+    fn relax<const CHECK_OCC: bool>(
+        from_occ: u8,
+        nb: usize,
+        dir_bit: u8,
+        opp_bit: u8,
+        l: u8,
+        light: &mut [u8],
+        absorb: &[u8],
+        occ: &[u8],
+        buckets: &mut [Vec<u32>; 16],
+    ) {
+        if CHECK_OCC && ((from_occ & dir_bit) != 0 || (occ[nb] & opp_bit) != 0) {
+            return;
+        }
         let cost = absorb[nb].max(1);
         if l > cost {
             let nl = l - cost;
@@ -405,26 +956,27 @@ fn spread_dial_halo(light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16
             if light[g] != l {
                 continue;
             }
+            let fo = if CHECK_OCC { occ[g] } else { 0 };
             let hx = g & 63;
             let hz = (g >> 6) & 63;
             let row = g >> 12;
             if hx > 0 {
-                relax(g - 1, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g - 1, OCC_WEST, OCC_EAST, l, light, absorb, occ, buckets);
             }
             if hx + 1 < HALO_W {
-                relax(g + 1, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g + 1, OCC_EAST, OCC_WEST, l, light, absorb, occ, buckets);
             }
             if hz > 0 {
-                relax(g - HALO_STRIDE_Z, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g - HALO_STRIDE_Z, OCC_NORTH, OCC_SOUTH, l, light, absorb, occ, buckets);
             }
             if hz + 1 < HALO_W {
-                relax(g + HALO_STRIDE_Z, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g + HALO_STRIDE_Z, OCC_SOUTH, OCC_NORTH, l, light, absorb, occ, buckets);
             }
             if row > 0 {
-                relax(g - HALO_AREA, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g - HALO_AREA, OCC_DOWN, OCC_UP, l, light, absorb, occ, buckets);
             }
             if row < top_row {
-                relax(g + HALO_AREA, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g + HALO_AREA, OCC_UP, OCC_DOWN, l, light, absorb, occ, buckets);
             }
         }
     }
@@ -432,6 +984,8 @@ fn spread_dial_halo(light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16
 
 fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
     let lut = light_lut();
+    let n_sec = chunk.sections.len();
+    let has_sky = chunk.dim.has_skylight();
     let mut top: usize = 0; // number of sections up to and including the highest non-air one
     for (sy, s) in chunk.sections.iter().enumerate() {
         if s.non_air > 0 {
@@ -440,105 +994,84 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
     }
     if top == 0 {
         for s in &mut chunk.sections {
-            s.sky = Some(full_sky_arc());
+            s.sky = if has_sky { Some(full_sky_arc()) } else { None };
             s.block_light = None;
         }
+        chunk.block_light_below = None;
+        chunk.block_light_above = None;
+        let sentinel = (chunk.min_y() - 1) as i16;
+        chunk.sky_light_sources.fill(sentinel);
+        chunk.sky_sources_version = chunk.version;
         return;
     }
 
     sc.emitters.clear();
+    let mut has_occ = false;
     for sy in 0..top {
         let base = sy * SECTION_CELLS;
         fill_props(
             &chunk.sections[sy],
             lut,
             base,
+            top * SECTION_CELLS,
             &mut sc.absorb[base..base + SECTION_CELLS],
+            &mut sc.occ[..],
+            &mut has_occ,
             &mut sc.emitters,
         );
     }
 
-    // Sky light: uniform-air section skip + row-sequential top-down column sweep with early zero-extinction break.
-    let mut col_sky = [15u8; 256];
-    let mut all_15 = true;
-    let mut sky_min_row = top * 16;
+    // Direct sky-source initialization from the 256-entry `ChunkSkyLightSources` cache.
     let mut sky_max_row: Option<usize> = None;
-    'sky_sweep: for sy in (0..top).rev() {
-        let s = &chunk.sections[sy];
-        let sbase = sy * SECTION_CELLS;
-        if s.blocks.is_none() && sc.absorb[sbase] == 0 {
-            if !all_15 {
-                for y in 0..16 {
-                    let rbase = sbase + y * 256;
-                    sc.sky[rbase..rbase + 256].copy_from_slice(&col_sky);
-                }
-                sky_min_row = sy * 16;
-            }
-            continue;
+    if has_sky {
+        let min_y = chunk.min_y();
+        let sources = ensure_sky_light_sources(chunk);
+        let mut lowest_rows = [0usize; 256];
+        let mut min_lowest_row = top * 16;
+        let mut max_lowest_row = 0usize;
+        for xz in 0..256 {
+            let lr = (i32::from(sources[xz]) - min_y).max(0) as usize;
+            let lr = lr.min(top * 16);
+            lowest_rows[xz] = lr;
+            min_lowest_row = min_lowest_row.min(lr);
+            max_lowest_row = max_lowest_row.max(lr);
         }
-        for y in (0..16).rev() {
-            let row = sy * 16 + y;
-            let base = row * 256;
-            let mut row_or = 0u8;
-            let mut row_and = 0xFFu8;
-            for xz in 0..256 {
-                let a = sc.absorb[base + xz];
-                if a > 0 {
-                    col_sky[xz] = col_sky[xz].saturating_sub(a);
-                }
-                let l = col_sky[xz];
-                sc.sky[base + xz] = l;
-                row_or |= l;
-                row_and &= l;
-            }
-            if row_and != 15 {
-                if sky_max_row.is_none() {
-                    sky_max_row = Some(row);
-                }
-                all_15 = false;
-            }
-            if row_or != 0 {
-                sky_min_row = row;
-            } else {
-                sc.sky[..base].fill(0);
-                break 'sky_sweep;
-            }
-        }
-    }
 
-    // Frontier-only seeding into Dial's 15-bucket queue using inlined 5-dir checks (skipping y + 1 since col_sky is non-increasing downward).
-    for b in &mut sc.buckets[2..] {
-        b.clear();
-    }
-    #[inline(always)]
-    fn can_spread(l: u8, nb: usize, sky: &[u8], absorb: &[u8]) -> bool {
-        if sky[nb] + 1 >= l {
-            return false;
-        }
-        let cost = absorb[nb].max(1);
-        l > cost && (l - cost) > sky[nb]
-    }
-    if let Some(max_row) = sky_max_row {
-        if sky_min_row <= max_row {
-            let sky_scan_end = (max_row + 1) * 256;
-            for g in (sky_min_row * 256)..sky_scan_end {
-                let l = sc.sky[g];
-                if l <= 1 {
-                    continue;
-                }
-                let x = g & 15;
-                let z = (g >> 4) & 15;
-                let y = g >> 8;
-                let seed = (x > 0 && can_spread(l, g - 1, &sc.sky[..], &sc.absorb[..]))
-                    || (x < 15 && can_spread(l, g + 1, &sc.sky[..], &sc.absorb[..]))
-                    || (z > 0 && can_spread(l, g - 16, &sc.sky[..], &sc.absorb[..]))
-                    || (z < 15 && can_spread(l, g + 16, &sc.sky[..], &sc.absorb[..]))
-                    || (y > 0 && can_spread(l, g - 256, &sc.sky[..], &sc.absorb[..]));
-                if seed {
-                    sc.buckets[l as usize].push(g as u32);
+        if max_lowest_row > 0 {
+            let max_row = max_lowest_row - 1;
+            let sky_min_row = min_lowest_row.min(max_row + 1);
+            sky_max_row = Some(max_row);
+            if sky_min_row > 0 {
+                sc.sky[..sky_min_row * 256].fill(0);
+            }
+            for row in sky_min_row..=max_row {
+                let base = row * 256;
+                for xz in 0..256 {
+                    sc.sky[base + xz] = if row >= lowest_rows[xz] { 15 } else { 0 };
                 }
             }
-            spread_dial(&mut sc.sky[..], &sc.absorb[..], &mut sc.buckets, max_row);
+            let pack_end_row = ((max_row >> 4) + 1) * 16;
+            if max_row + 1 < pack_end_row {
+                sc.sky[(max_row + 1) * 256..pack_end_row * 256].fill(15);
+            }
+        }
+
+        for b in &mut sc.buckets[2..] {
+            b.clear();
+        }
+        if let Some(max_row) = sky_max_row {
+            let sky_min_row = min_lowest_row.min(max_row + 1);
+            if !has_occ {
+                seed_sky_single::<false>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, sky_min_row, max_row, top * 16);
+                spread_dial::<false>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, max_row);
+            } else {
+                seed_sky_single::<true>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, sky_min_row, max_row, top * 16);
+                spread_dial::<true>(&mut sc.sky[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, max_row);
+            }
+        }
+    } else {
+        for b in &mut sc.buckets[2..] {
+            b.clear();
         }
     }
 
@@ -553,9 +1086,12 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
             max_row = max_row.max(r);
         }
         let lo = min_row.saturating_sub(14) >> 4;
-        let hi = ((max_row + 14) >> 4).min(SECTIONS - 1) + 1;
+        let hi = ((max_row + 14) >> 4).min(n_sec - 1) + 1;
         if hi > top {
             sc.absorb[top * SECTION_CELLS..hi * SECTION_CELLS].fill(0);
+            if has_occ {
+                sc.occ[top * SECTION_CELLS..hi * SECTION_CELLS].fill(0);
+            }
         }
         sc.block[lo * SECTION_CELLS..hi * SECTION_CELLS].fill(0);
         for &(g, e) in &sc.emitters {
@@ -565,7 +1101,11 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
                 sc.buckets[e as usize].push(g);
             }
         }
-        spread_dial(&mut sc.block[..], &sc.absorb[..], &mut sc.buckets, hi * 16 - 1);
+        if !has_occ {
+            spread_dial::<false>(&mut sc.block[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, hi * 16 - 1);
+        } else {
+            spread_dial::<true>(&mut sc.block[..], &sc.absorb[..], &sc.occ[..], &mut sc.buckets, hi * 16 - 1);
+        }
         (lo, hi)
     } else {
         (0, 0)
@@ -574,17 +1114,247 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
     let sky_pack_top = sky_max_row.map_or(0, |r| (r >> 4) + 1);
     for (sy, s) in chunk.sections.iter_mut().enumerate() {
         let base = sy * SECTION_CELLS;
-        s.sky = if sy < sky_pack_top { pack_nibbles(&sc.sky[base..base + SECTION_CELLS]) } else { Some(full_sky_arc()) };
+        s.sky = if !has_sky {
+            None
+        } else if sy < sky_pack_top {
+            pack_nibbles(&sc.sky[base..base + SECTION_CELLS])
+        } else {
+            Some(full_sky_arc())
+        };
         s.block_light = if any_emit && sy >= bl_lo_sec && sy < bl_hi_sec { pack_nibbles(&sc.block[base..base + SECTION_CELLS]) } else { None };
+    }
+
+    chunk.block_light_below = if any_emit && bl_lo_sec == 0 {
+        build_extreme_block_light_single(&sc.block[..], &sc.occ[..], has_occ, 0, true)
+    } else {
+        None
+    };
+    chunk.block_light_above = if any_emit && bl_hi_sec == n_sec {
+        build_extreme_block_light_single(&sc.block[..], &sc.occ[..], has_occ, n_sec * 16 - 1, false)
+    } else {
+        None
+    };
+}
+
+/// Exact 2D L1-distance light transform on a `w x w` empty air plane (O(w^2), zero allocs).
+fn spread_void_plane_2d(plane: &mut [u8], w: usize) {
+    for z in 0..w {
+        let row = z * w;
+        for x in 1..w {
+            let v = plane[row + x - 1].saturating_sub(1);
+            if v > plane[row + x] {
+                plane[row + x] = v;
+            }
+        }
+        for x in (0..w - 1).rev() {
+            let v = plane[row + x + 1].saturating_sub(1);
+            if v > plane[row + x] {
+                plane[row + x] = v;
+            }
+        }
+    }
+    for z in 1..w {
+        let prev = (z - 1) * w;
+        let cur = z * w;
+        for x in 0..w {
+            let v = plane[prev + x].saturating_sub(1);
+            if v > plane[cur + x] {
+                plane[cur + x] = v;
+            }
+        }
+    }
+    for z in (0..w - 1).rev() {
+        let next = (z + 1) * w;
+        let cur = z * w;
+        for x in 0..w {
+            let v = plane[next + x].saturating_sub(1);
+            if v > plane[cur + x] {
+                plane[cur + x] = v;
+            }
+        }
     }
 }
 
-fn fill_props(s: &Section, lut: &[u8], base: usize, absorb: &mut [u8], emitters: &mut Vec<(u32, u8)>) {
+fn pack_void_section(center_plane: &[u8; 256], below: bool) -> Option<Arc<[u8; 2048]>> {
+    let mut sec = [0u8; SECTION_CELLS];
+    for ly in 0..16usize {
+        let decay = if below { (15 - ly) as u8 } else { ly as u8 };
+        let base = ly << 8;
+        for xz in 0..256 {
+            sec[base + xz] = center_plane[xz].saturating_sub(decay);
+        }
+    }
+    pack_nibbles(&sec)
+}
+
+fn build_extreme_block_light_single(
+    block: &[u8],
+    occ: &[u8],
+    has_occ: bool,
+    boundary_row: usize,
+    below: bool,
+) -> Option<Arc<[u8; 2048]>> {
+    let dir_bit = if below { OCC_DOWN } else { OCC_UP };
+    let rbase = boundary_row * 256;
+    let mut plane = [0u8; 256];
+    let mut any = false;
+    for xz in 0..256 {
+        let l = block[rbase + xz];
+        if l > 1 && (!has_occ || (occ[rbase + xz] & dir_bit) == 0) {
+            plane[xz] = l - 1;
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    spread_void_plane_2d(&mut plane, 16);
+    pack_void_section(&plane, below)
+}
+
+fn build_extreme_block_light_halo(
+    block: &[u8],
+    occ: &[u8],
+    has_occ: bool,
+    boundary_row: usize,
+    below: bool,
+) -> Option<Arc<[u8; 2048]>> {
+    let dir_bit = if below { OCC_DOWN } else { OCC_UP };
+    let rbase = boundary_row * HALO_AREA;
+    let mut plane = [0u8; HALO_W * HALO_W];
+    let mut any = false;
+    for hz in 0..HALO_W {
+        let zoff = rbase + hz * HALO_STRIDE_Z;
+        let poff = hz * HALO_W;
+        for hx in 0..HALO_W {
+            let l = block[zoff + hx];
+            if l > 1 && (!has_occ || (occ[zoff + hx] & dir_bit) == 0) {
+                plane[poff + hx] = l - 1;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    spread_void_plane_2d(&mut plane, HALO_W);
+    let mut center = [0u8; 256];
+    let mut any_center = false;
+    for lz in 0..16usize {
+        let src = (HALO + lz) * HALO_W + HALO;
+        let dst = lz << 4;
+        for lx in 0..16usize {
+            let v = plane[src + lx];
+            center[dst + lx] = v;
+            any_center |= v != 0;
+        }
+    }
+    if !any_center {
+        return None;
+    }
+    pack_void_section(&center, below)
+}
+
+fn seed_sky_single<const CHECK_OCC: bool>(
+    sky: &mut [u8],
+    absorb: &[u8],
+    occ: &[u8],
+    buckets: &mut [Vec<u32>; 16],
+    sky_min_row: usize,
+    max_row: usize,
+    top_rows: usize,
+) {
+    #[inline(always)]
+    fn can_spread<const CHECK_OCC: bool>(
+        l: u8,
+        from: usize,
+        nb: usize,
+        dir_bit: u8,
+        opp_bit: u8,
+        sky: &[u8],
+        absorb: &[u8],
+        occ: &[u8],
+    ) -> bool {
+        if sky[nb] + 1 >= l {
+            return false;
+        }
+        if CHECK_OCC && ((occ[from] & dir_bit) != 0 || (occ[nb] & opp_bit) != 0) {
+            return false;
+        }
+        let cost = absorb[nb].max(1);
+        l > cost && (l - cost) > sky[nb]
+    }
+
+    if sky_min_row <= max_row {
+        let sky_scan_end = (max_row + 1) * 256;
+        for g in (sky_min_row * 256)..sky_scan_end {
+            let l = sky[g];
+            if l <= 1 {
+                continue;
+            }
+            let x = g & 15;
+            let z = (g >> 4) & 15;
+            let y = g >> 8;
+            let seed = (x > 0 && can_spread::<CHECK_OCC>(l, g, g - 1, OCC_WEST, OCC_EAST, sky, absorb, occ))
+                || (x < 15 && can_spread::<CHECK_OCC>(l, g, g + 1, OCC_EAST, OCC_WEST, sky, absorb, occ))
+                || (z > 0 && can_spread::<CHECK_OCC>(l, g, g - 16, OCC_NORTH, OCC_SOUTH, sky, absorb, occ))
+                || (z < 15 && can_spread::<CHECK_OCC>(l, g, g + 16, OCC_SOUTH, OCC_NORTH, sky, absorb, occ))
+                || (y > 0 && can_spread::<CHECK_OCC>(l, g, g - 256, OCC_DOWN, OCC_UP, sky, absorb, occ));
+            if seed {
+                buckets[l as usize].push(g as u32);
+            }
+        }
+    }
+
+    let rbase = max_row * 256;
+    let has_row_above = max_row + 1 < top_rows;
+    for xz in 0..256 {
+        let g = rbase + xz;
+        if sky[g] != 0 {
+            continue;
+        }
+        if CHECK_OCC {
+            if (occ[g] & OCC_UP) != 0 {
+                continue;
+            }
+            if has_row_above && (occ[g + 256] & OCC_DOWN) != 0 {
+                continue;
+            }
+        }
+        let cost = absorb[g].max(1);
+        if 15 > cost {
+            let nl = 15 - cost;
+            sky[g] = nl;
+            if nl > 1 {
+                buckets[nl as usize].push(g as u32);
+            }
+        }
+    }
+}
+
+fn fill_props(
+    s: &Section,
+    lut: &[u16],
+    base: usize,
+    total_cells: usize,
+    absorb: &mut [u8],
+    occ_all: &mut [u8],
+    has_occ: &mut bool,
+    emitters: &mut Vec<(u32, u8)>,
+) {
     match &s.blocks {
         None => {
             let v = lut.get(s.single as usize).copied().unwrap_or(0);
-            let e = v >> 4;
-            absorb.fill(v & 0x0F);
+            let e = ((v >> 4) & 0x0F) as u8;
+            let oc = (v >> 8) as u8;
+            absorb.fill((v & 0x0F) as u8);
+            if oc != 0 && !*has_occ {
+                occ_all[..total_cells].fill(0);
+                *has_occ = true;
+            }
+            if *has_occ {
+                occ_all[base..base + SECTION_CELLS].fill(oc);
+            }
             if e > 0 {
                 emitters.reserve(SECTION_CELLS);
                 for i in 0..SECTION_CELLS {
@@ -595,55 +1365,48 @@ fn fill_props(s: &Section, lut: &[u8], base: usize, absorb: &mut [u8], emitters:
         Some(arr) => {
             for i in 0..SECTION_CELLS {
                 let v = lut.get(arr[i] as usize).copied().unwrap_or(0);
-                absorb[i] = v & 0x0F;
-                if v >= 16 {
-                    emitters.push(((base + i) as u32, v >> 4));
+                absorb[i] = (v & 0x0F) as u8;
+                let oc = (v >> 8) as u8;
+                if oc != 0 {
+                    if !*has_occ {
+                        occ_all[..total_cells].fill(0);
+                        *has_occ = true;
+                    }
+                    occ_all[base + i] = oc;
+                } else if *has_occ {
+                    occ_all[base + i] = 0;
+                }
+                if (v & 0x00F0) != 0 {
+                    emitters.push(((base + i) as u32, ((v >> 4) & 0x0F) as u8));
                 }
             }
         }
     }
 }
 
-/// Neighbours of flat cell `g` inside `[0, top_row]` (6 directions).
-#[cfg(test)]
-#[inline]
-fn neighbors_bounded(g: usize, top_row: usize) -> ([usize; 6], usize) {
-    let mut out = [0usize; 6];
-    let mut n = 0;
-    let x = g & 15;
-    let z = (g >> 4) & 15;
-    let y = g >> 8;
-    if x > 0 {
-        out[n] = g - 1;
-        n += 1;
-    }
-    if x < 15 {
-        out[n] = g + 1;
-        n += 1;
-    }
-    if z > 0 {
-        out[n] = g - 16;
-        n += 1;
-    }
-    if z < 15 {
-        out[n] = g + 16;
-        n += 1;
-    }
-    if y > 0 {
-        out[n] = g - 256;
-        n += 1;
-    }
-    if y < top_row {
-        out[n] = g + 256;
-        n += 1;
-    }
-    (out, n)
-}
-
 /// Dial's 15-bucket flood: pops brighter levels first so every cell relaxes at most once.
-fn spread_dial(light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16], top_row: usize) {
+fn spread_dial<const CHECK_OCC: bool>(
+    light: &mut [u8],
+    absorb: &[u8],
+    occ: &[u8],
+    buckets: &mut [Vec<u32>; 16],
+    top_row: usize,
+) {
     #[inline(always)]
-    fn relax(nb: usize, l: u8, light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16]) {
+    fn relax<const CHECK_OCC: bool>(
+        from_occ: u8,
+        nb: usize,
+        dir_bit: u8,
+        opp_bit: u8,
+        l: u8,
+        light: &mut [u8],
+        absorb: &[u8],
+        occ: &[u8],
+        buckets: &mut [Vec<u32>; 16],
+    ) {
+        if CHECK_OCC && ((from_occ & dir_bit) != 0 || (occ[nb] & opp_bit) != 0) {
+            return;
+        }
         let cost = absorb[nb].max(1);
         if l > cost {
             let nl = l - cost;
@@ -663,26 +1426,27 @@ fn spread_dial(light: &mut [u8], absorb: &[u8], buckets: &mut [Vec<u32>; 16], to
             if light[g] != l {
                 continue;
             }
+            let fo = if CHECK_OCC { occ[g] } else { 0 };
             let x = g & 15;
             let z = (g >> 4) & 15;
             let y = g >> 8;
             if x > 0 {
-                relax(g - 1, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g - 1, OCC_WEST, OCC_EAST, l, light, absorb, occ, buckets);
             }
             if x < 15 {
-                relax(g + 1, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g + 1, OCC_EAST, OCC_WEST, l, light, absorb, occ, buckets);
             }
             if z > 0 {
-                relax(g - 16, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g - 16, OCC_NORTH, OCC_SOUTH, l, light, absorb, occ, buckets);
             }
             if z < 15 {
-                relax(g + 16, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g + 16, OCC_SOUTH, OCC_NORTH, l, light, absorb, occ, buckets);
             }
             if y > 0 {
-                relax(g - 256, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g - 256, OCC_DOWN, OCC_UP, l, light, absorb, occ, buckets);
             }
             if y < top_row {
-                relax(g + 256, l, light, absorb, buckets);
+                relax::<CHECK_OCC>(fo, g + 256, OCC_UP, OCC_DOWN, l, light, absorb, occ, buckets);
             }
         }
     }
@@ -714,315 +1478,5 @@ fn pack_nibbles(vals: &[u8]) -> Option<Arc<[u8; 2048]>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chunk::{Chunk, ChunkPos, MIN_Y};
-
-    fn nibble(arr: &[u8; 2048], i: usize) -> u8 {
-        let b = arr[i >> 1];
-        if i & 1 == 0 {
-            b & 15
-        } else {
-            b >> 4
-        }
-    }
-
-    #[test]
-    fn empty_chunk_is_full_sky() {
-        rine_data::init();
-        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
-        light_chunk(&mut chunk);
-        for s in &chunk.sections {
-            let sky = s.sky.as_ref().expect("sky present");
-            assert!(sky.iter().all(|&b| b == 0xFF));
-            assert!(s.block_light.is_none());
-        }
-    }
-
-    #[test]
-    fn glowstone_block_light_spreads() {
-        rine_data::init();
-        let glow = rine_data::get().blocks.default_state("glowstone");
-        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
-        chunk.set(8, 50, 8, glow);
-        light_chunk(&mut chunk);
-
-        let sy = ((50 - MIN_Y) >> 4) as usize;
-        let ly = ((50 - MIN_Y) & 15) as usize;
-        let s = &chunk.sections[sy];
-        let bl = s.block_light.as_ref().expect("block light present");
-        let at = |x: usize, z: usize| (ly << 8) | (z << 4) | x;
-        assert_eq!(nibble(bl, at(8, 8)), 15);
-        assert_eq!(nibble(bl, at(9, 8)), 14);
-        assert_eq!(nibble(bl, at(10, 8)), 13);
-    }
-
-    fn ref_fill_props(s: &Section, blocks: &rine_data::blocks::Blocks, emit: &mut [u8], absorb: &mut [u8]) {
-        match &s.blocks {
-            None => {
-                let st = blocks.state(s.single);
-                emit.fill(st.light_emit);
-                absorb.fill(st.light_block);
-            }
-            Some(arr) => {
-                for i in 0..SECTION_CELLS {
-                    let st = blocks.state(arr[i]);
-                    emit[i] = st.light_emit;
-                    absorb[i] = st.light_block;
-                }
-            }
-        }
-    }
-
-    fn ref_spread(light: &mut [u8], absorb: &[u8], queue: &mut Vec<u32>, top_row: usize) {
-        let mut head = 0;
-        while head < queue.len() {
-            let g = queue[head] as usize;
-            head += 1;
-            let l = light[g];
-            if l <= 1 {
-                continue;
-            }
-            let (nbs, n) = neighbors_bounded(g, top_row);
-            for &nb in &nbs[..n] {
-                let cost = absorb[nb].max(1);
-                if l > cost {
-                    let nl = l - cost;
-                    if nl > light[nb] {
-                        light[nb] = nl;
-                        queue.push(nb as u32);
-                    }
-                }
-            }
-        }
-        queue.clear();
-    }
-
-    /// Naive reference implementation matching the original full-queue algorithm.
-    fn light_chunk_ref(chunk: &mut Chunk) {
-        let blocks = &rine_data::get().blocks;
-        let mut emit = vec![0u8; VOL];
-        let mut absorb = vec![0u8; VOL];
-        let mut top = 0usize;
-        for (sy, s) in chunk.sections.iter().enumerate() {
-            if s.non_air > 0 {
-                top = sy + 1;
-            }
-            ref_fill_props(s, blocks, &mut emit[sy * SECTION_CELLS..(sy + 1) * SECTION_CELLS], &mut absorb[sy * SECTION_CELLS..(sy + 1) * SECTION_CELLS]);
-        }
-        let mut sky = vec![0u8; VOL];
-        sky[top * SECTION_CELLS..].fill(15);
-        for z in 0..16 {
-            for x in 0..16 {
-                let mut l = 15u8;
-                for sy in (0..top).rev() {
-                    for y in (0..16).rev() {
-                        let g = sy * SECTION_CELLS + (y << 8) + (z << 4) + x;
-                        let a = absorb[g];
-                        if a > 0 {
-                            l = l.saturating_sub(a);
-                        }
-                        sky[g] = l;
-                    }
-                }
-            }
-        }
-        let top_row = SECTIONS * 16 - 1;
-        let mut queue: Vec<u32> = (0..VOL).filter(|&g| sky[g] > 1).map(|g| g as u32).collect();
-        ref_spread(&mut sky, &absorb, &mut queue, top_row);
-
-        let mut block = vec![0u8; VOL];
-        for g in 0..VOL {
-            if emit[g] > 0 {
-                block[g] = emit[g];
-                queue.push(g as u32);
-            }
-        }
-        ref_spread(&mut block, &absorb, &mut queue, top_row);
-        for (sy, s) in chunk.sections.iter_mut().enumerate() {
-            let base = sy * SECTION_CELLS;
-            s.sky = pack_nibbles(&sky[base..base + SECTION_CELLS]);
-            s.block_light = pack_nibbles(&block[base..base + SECTION_CELLS]);
-        }
-    }
-
-    #[test]
-    fn optimized_light_matches_reference_across_generated_and_edge_chunks() {
-        rine_data::init();
-        let glow = rine_data::get().blocks.default_state("glowstone");
-        // Edge case: glowstone at top row of section 4 (spills upward into all-air section 5)
-        let mut edge = Chunk::new(ChunkPos::new(0, 0));
-        edge.set(8, MIN_Y + 4 * 16 + 15, 8, glow);
-        let mut edge_ref = edge.clone();
-        light_chunk(&mut edge);
-        light_chunk_ref(&mut edge_ref);
-        for sy in 0..SECTIONS {
-            assert_eq!(edge.sections[sy].sky, edge_ref.sections[sy].sky, "edge sky {sy}");
-            assert_eq!(edge.sections[sy].block_light, edge_ref.sections[sy].block_light, "edge block {sy}");
-        }
-
-        let g = crate::gen::Generator::with_options(2024, true);
-        for &(cx, cz) in &[(0, 0), (1, 0), (0, 1), (-3, 5), (7, -4)] {
-            let mut c = g.generate(ChunkPos::new(cx, cz));
-            c.set(4, 70, 4, glow);
-            let mut c_ref = c.clone();
-            light_chunk(&mut c);
-            light_chunk_ref(&mut c_ref);
-            for sy in 0..SECTIONS {
-                assert_eq!(c.sections[sy].sky, c_ref.sections[sy].sky, "gen ({cx},{cz}) sky {sy}");
-                assert_eq!(c.sections[sy].block_light, c_ref.sections[sy].block_light, "gen ({cx},{cz}) block {sy}");
-            }
-        }
-    }
-
-    #[test]
-    fn sparse_emitters_and_sky_cutoff_match_reference_at_section_boundaries() {
-        rine_data::init();
-        let blocks = &rine_data::get().blocks;
-        let stone = blocks.default_state("stone");
-        let glass = blocks.default_state("glass");
-        let glow = blocks.default_state("glowstone");
-
-        let assert_matches = |label: &str, mut c: Chunk| {
-            let mut c_ref = c.clone();
-            light_chunk(&mut c);
-            light_chunk_ref(&mut c_ref);
-            for sy in 0..SECTIONS {
-                assert_eq!(c.sections[sy].sky, c_ref.sections[sy].sky, "{label} sky {sy}");
-                assert_eq!(c.sections[sy].block_light, c_ref.sections[sy].block_light, "{label} block {sy}");
-            }
-        };
-
-        // 1. Solid opaque roof at y=0 of section 4 (sky_min_row > sky_max_row).
-        let mut roof = Chunk::new(ChunkPos::new(2, 2));
-        for x in 0..16 {
-            for z in 0..16 {
-                roof.set(x, MIN_Y + 4 * 16, z, stone);
-            }
-        }
-        assert_matches("opaque_roof", roof);
-
-        // 2. All-transparent non-air glass section (`non_air > 0`, `all_15 == true`).
-        let mut transparent = Chunk::new(ChunkPos::new(3, 3));
-        transparent.set(4, MIN_Y + 5 * 16 + 7, 9, glass);
-        assert_matches("all_transparent", transparent);
-
-        // 3. Emitters at section boundaries + uniform glowstone section.
-        let mut bounds = Chunk::new(ChunkPos::new(4, 4));
-        for &(x, y, z) in &[(0, MIN_Y, 0), (15, MIN_Y + 14, 15), (8, MIN_Y + 15, 8), (8, MIN_Y + 16, 8), (1, MIN_Y + 30, 1), (2, MIN_Y + 31, 2)] {
-            bounds.set(x, y, z, glow);
-        }
-        assert_matches("section_boundary_emitters", bounds);
-
-        let mut uniform_glow = Chunk::new(ChunkPos::new(5, 5));
-        uniform_glow.sections[6] = Section {
-            non_air: 4096,
-            fluids: 0,
-            ticking: 0,
-            single: glow,
-            blocks: None,
-            biomes: [0; 64],
-            sky: None,
-            block_light: None,
-        };
-        assert_matches("uniform_glow_section", uniform_glow);
-    }
-
-    #[test]
-    fn cross_chunk_neighbors_none_matches_single_chunk() {
-        rine_data::init();
-        let g = crate::gen::Generator::with_options(4242, true);
-        let mut c1 = g.generate(ChunkPos::new(0, 0));
-        let mut c2 = c1.clone();
-        light_chunk(&mut c1);
-        light_chunk_with_neighbors(&mut c2, &[None; 8]);
-        for sy in 0..SECTIONS {
-            assert_eq!(c1.sections[sy].sky, c2.sections[sy].sky, "none sky {sy}");
-            assert_eq!(c1.sections[sy].block_light, c2.sections[sy].block_light, "none block {sy}");
-        }
-    }
-
-    #[test]
-    fn cross_chunk_torch_and_overhang_propagate_and_clear_without_ghost_light() {
-        rine_data::init();
-        let blocks = &rine_data::get().blocks;
-        let glow = blocks.default_state("glowstone");
-        let stone = blocks.default_state("stone");
-
-        let mut c00 = Chunk::new(ChunkPos::new(0, 0));
-        let mut c10 = Chunk::new(ChunkPos::new(1, 0));
-        let c01 = Chunk::new(ChunkPos::new(0, 1));
-        let mut c11 = Chunk::new(ChunkPos::new(1, 1));
-
-        // Glowstone at the (15, 70, 15) corner of (0,0) plus an opaque overhang roof in (0,0) at y=80.
-        c00.set(15, 70, 15, glow);
-        for x in 0..16 {
-            for z in 0..16 {
-                c00.set(x, 80, z, stone);
-            }
-        }
-
-        // Neighbors of (1, 0): (0, 0) is offset (-1, 0) => index 3 in NB_OFFSETS.
-        let mut nb_10: [Option<&Chunk>; 8] = [None; 8];
-        nb_10[3] = Some(&c00);
-        light_chunk_with_neighbors(&mut c10, &nb_10);
-
-        let sy70 = ((70 - MIN_Y) >> 4) as usize;
-        let ly70 = ((70 - MIN_Y) & 15) as usize;
-        let bl10 = c10.sections[sy70].block_light.as_ref().expect("neighbor (1,0) receives block light");
-        assert_eq!(nibble(bl10, (ly70 << 8) | (15 << 4) | 0), 14);
-        assert_eq!(nibble(bl10, (ly70 << 8) | (15 << 4) | 12), 2);
-        assert_eq!(nibble(bl10, (ly70 << 8) | (15 << 4) | 13), 1);
-
-        // Diagonal corner (1, 1): (0, 0) is offset (-1, -1) => index 0 in NB_OFFSETS.
-        let mut nb_11: [Option<&Chunk>; 8] = [None; 8];
-        nb_11[0] = Some(&c00);
-        nb_11[1] = Some(&c10);
-        nb_11[3] = Some(&c01);
-        light_chunk_with_neighbors(&mut c11, &nb_11);
-        let bl11 = c11.sections[sy70].block_light.as_ref().expect("diagonal (1,1) receives block light");
-        assert_eq!(nibble(bl11, (ly70 << 8) | (0 << 4) | 0), 13);
-
-        // Overhang in (0, 0): (1, 0) has open sky at (0, 79, 8) (index 4 in NB_OFFSETS -> +1,0),
-        // so (0, 0) under roof at (15, 79, 8) must receive sky light 14 from (1, 0).
-        let mut nb_00: [Option<&Chunk>; 8] = [None; 8];
-        nb_00[4] = Some(&c10);
-        light_chunk_with_neighbors(&mut c00, &nb_00);
-        let sy79 = ((79 - MIN_Y) >> 4) as usize;
-        let ly79 = ((79 - MIN_Y) & 15) as usize;
-        let sky00 = c00.sections[sy79].sky.as_ref().expect("sky under overhang");
-        assert_eq!(nibble(sky00, (ly79 << 8) | (8 << 4) | 15), 14);
-
-        // Remove the glowstone -> relighting leaves zero ghost light in (1, 0) and (1, 1).
-        c00.set(15, 70, 15, 0);
-        let mut nb_10_after: [Option<&Chunk>; 8] = [None; 8];
-        nb_10_after[3] = Some(&c00);
-        light_chunk_with_neighbors(&mut c10, &nb_10_after);
-        assert!(c10.sections[sy70].block_light.is_none(), "no ghost block light after source removal");
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_cross_chunk_light() {
-        use std::time::Instant;
-
-        rine_data::init();
-        let g = crate::gen::Generator::with_options(2024, true);
-        let glow = rine_data::get().blocks.default_state("glowstone");
-        let mut center = g.generate(ChunkPos::new(0, 0));
-        center.set(15, 70, 8, glow);
-        let nbs: [Chunk; 8] = std::array::from_fn(|i| {
-            let (dx, dz) = NB_OFFSETS[i];
-            g.generate(ChunkPos::new(dx, dz))
-        });
-        let nb_refs: [Option<&Chunk>; 8] = std::array::from_fn(|i| Some(&nbs[i]));
-
-        light_chunk_with_neighbors(&mut center, &nb_refs);
-        let t0 = Instant::now();
-        for _ in 0..32 {
-            light_chunk_with_neighbors(&mut center, &nb_refs);
-        }
-        let us = t0.elapsed().as_secs_f64() * 1e6 / 32.0;
-        println!("CROSS_LIGHT_BENCH n=32 {us:.1}us/chunk");
-    }
-}
+#[path = "light_tests.rs"]
+mod tests;

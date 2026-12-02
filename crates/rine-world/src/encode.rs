@@ -350,53 +350,59 @@ fn write_bitset<W: Writer + ?Sized>(out: &mut W, mask: u32) {
     out.w_slice(&bytes[..len]);
 }
 
-/// Light part (ClientboundLightUpdatePacketData) for 26 light sections.
-/// Index i is section y = -5 + i: index 0 is below the world, index 25 above it.
+/// Light part (ClientboundLightUpdatePacketData) for `chunk.sections.len() + 2` light sections.
+/// Index i is section y = (min_section_y - 1) + i: index 0 is below the world, last index above it.
 pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
-    const N: usize = SECTIONS + 2;
+    const MAX_N: usize = SECTIONS + 2;
     static FULL: [u8; 2048] = [0xFF; 2048];
+    let n = (chunk.sections.len() + 2).min(MAX_N);
+    let has_sky = chunk.dim.has_skylight();
 
     let mut sky_mask = 0u32;
     let mut block_mask = 0u32;
     let mut empty_sky = 0u32;
     let mut empty_block = 0u32;
-    let mut sky_arrays: [&[u8]; N] = [&[]; N];
-    let mut block_arrays: [&[u8]; N] = [&[]; N];
+    let mut sky_arrays: [&[u8]; MAX_N] = [&[]; MAX_N];
+    let mut block_arrays: [&[u8]; MAX_N] = [&[]; MAX_N];
     let mut sky_n = 0usize;
     let mut block_n = 0usize;
 
     let nonzero = |a: &&[u8]| a.chunks_exact(8).any(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) != 0);
 
-    for i in 0..N {
-        let inside = i > 0 && i < N - 1;
+    for i in 0..n {
+        let inside = i > 0 && i < n - 1;
         let sec = if inside { chunk.sections.get(i - 1) } else { None };
 
-        let sky: Option<&[u8]> = if i == N - 1 {
-            Some(&FULL[..])
-        } else if inside {
-            sec.and_then(|s| s.sky.as_ref()).and_then(|a| {
-                if crate::chunk::is_full_sky_arc(a) {
-                    Some(&a[..])
-                } else {
-                    Some(&a[..]).filter(nonzero)
+        if has_sky {
+            let sky: Option<&[u8]> = if i == n - 1 {
+                Some(&FULL[..])
+            } else if inside {
+                sec.and_then(|s| s.sky.as_ref()).and_then(|a| {
+                    if crate::chunk::is_full_sky_arc(a) {
+                        Some(&a[..])
+                    } else {
+                        Some(&a[..]).filter(nonzero)
+                    }
+                })
+            } else {
+                None
+            };
+            match sky {
+                Some(a) => {
+                    sky_mask |= 1 << i;
+                    sky_arrays[sky_n] = a;
+                    sky_n += 1;
                 }
-            })
-        } else {
-            None
-        };
-        match sky {
-            Some(a) => {
-                sky_mask |= 1 << i;
-                sky_arrays[sky_n] = a;
-                sky_n += 1;
+                None => empty_sky |= 1 << i,
             }
-            None => empty_sky |= 1 << i,
         }
 
-        let blk: Option<&[u8]> = if inside {
-            sec.and_then(|s| s.block_light.as_deref()).map(|a| &a[..]).filter(nonzero)
+        let blk: Option<&[u8]> = if i == 0 {
+            chunk.block_light_below.as_deref().map(|a| &a[..]).filter(nonzero)
+        } else if i == n - 1 {
+            chunk.block_light_above.as_deref().map(|a| &a[..]).filter(nonzero)
         } else {
-            None
+            sec.and_then(|s| s.block_light.as_deref()).map(|a| &a[..]).filter(nonzero)
         };
         match blk {
             Some(a) => {
@@ -509,6 +515,35 @@ mod tests {
     }
 
     #[test]
+    fn write_light_encodes_extreme_block_light_sections() {
+        rine_data::init();
+        let glow = rine_data::get().blocks.default_state("glowstone");
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
+        chunk.set(8, crate::chunk::MIN_Y, 8, glow);
+        chunk.set(8, crate::chunk::MAX_Y, 8, glow);
+        crate::light::light_chunk(&mut chunk);
+
+        let mut out: Vec<u8> = Vec::new();
+        write_light(&chunk, &mut out);
+
+        let mut r = Reader::new(&out);
+        let sky_len = r.varint().unwrap() as usize;
+        let _ = r.bytes(sky_len).unwrap();
+        let block_len = r.varint().unwrap() as usize;
+        assert!(block_len >= 4, "expected non-empty block_mask bitset");
+        let block_bytes = r.bytes(block_len).unwrap();
+        let mut block_mask = 0u64;
+        for (idx, &b) in block_bytes.iter().enumerate() {
+            block_mask |= u64::from(b) << (idx * 8);
+        }
+        // Overworld has 24 sections -> n = 26 light sections (0 = sy=-1, 25 = sy=24).
+        assert_ne!(block_mask & (1u64 << 0), 0, "bit 0 (sy=-1) must be set for glowstone at Y=-64");
+        assert_ne!(block_mask & (1u64 << 1), 0, "bit 1 (sy=0) must be set for glowstone at Y=-64");
+        assert_ne!(block_mask & (1u64 << 24), 0, "bit 24 (sy=23) must be set for glowstone at Y=319");
+        assert_ne!(block_mask & (1u64 << 25), 0, "bit 25 (sy=n_sec) must be set for glowstone at Y=319");
+    }
+
+    #[test]
     fn write_blocks_handles_5bit_8bit_and_global_palette() {
         rine_data::init();
         let mut sec_5 = Section::default();
@@ -573,45 +608,107 @@ mod tests {
             assert_eq!(got, naive(&arr), "wraparound mismatch at step={step}");
         }
     }
+
+    #[test]
+    fn chunk_packet_omits_chest_items_and_keeps_sign_nbt() {
+        rine_data::init();
+        let reg = rine_data::get().registries.find("minecraft:block_entity_type").unwrap();
+        let chest_ty = reg.id("minecraft:chest").unwrap();
+        let sign_ty = reg.id("minecraft:sign").unwrap();
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
+        let secret = "SECRET_CHEST_ITEM_PAYLOAD_MUST_NOT_LEAK";
+        let sign_msg = "VISIBLE_SIGN_TEXT_FOR_CLIENT";
+        chunk.block_entities.push(crate::chunk::BlockEntity {
+            x: 1,
+            y: 64,
+            z: 1,
+            type_id: chest_ty,
+            nbt: Some(rine_protocol::nbt::Tag::compound().with("Items", rine_protocol::nbt::Tag::String(secret.into()))),
+        });
+        chunk.block_entities.push(crate::chunk::BlockEntity {
+            x: 2,
+            y: 64,
+            z: 2,
+            type_id: sign_ty,
+            nbt: Some(rine_protocol::nbt::Tag::compound().with("front_text", rine_protocol::nbt::Tag::String(sign_msg.into()))),
+        });
+        let mut out = BytesMut::new();
+        encode_chunk_packet(&chunk, &mut out);
+        assert!(
+            !out.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "chest NBT must not be serialized into chunk packets"
+        );
+        assert!(
+            out.windows(sign_msg.len()).any(|w| w == sign_msg.as_bytes()),
+            "sign update tag must still be serialized into chunk packets"
+        );
+    }
 }
 
-/// Saved keys that vanilla `getUpdateTag` leaves out of the chunk packet, by block entity type (the default update
-/// tag is empty; a spawner sends its saved data without `SpawnPotentials`). Generated block entities carry them.
-fn hidden_keys(type_id: u32) -> &'static [&'static str] {
-    static TABLE: std::sync::OnceLock<Vec<&'static [&'static str]>> = std::sync::OnceLock::new();
+/// Per-type client update-tag rule mirroring vanilla 26.3 `BlockEntity.getUpdateTag()`.
+/// The base class returns an empty `CompoundTag` (`None` here -> written as `TAG_End`),
+/// so storage containers (`chest`, `barrel`, `shulker_box`, `hopper`, `furnace`, etc.)
+/// never serialize their `Items` into chunk packets.
+#[derive(Clone, Copy)]
+enum UpdateTagRule {
+    /// Vanilla `BlockEntity.getUpdateTag()` returns empty compound.
+    Empty,
+    /// Sends saved NBT except the listed server-only keys.
+    SendExcept(&'static [&'static str]),
+}
+
+fn update_tag_rule(type_id: u32) -> UpdateTagRule {
+    static TABLE: std::sync::OnceLock<Vec<UpdateTagRule>> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let Some(reg) = rine_data::get().registries.find("minecraft:block_entity_type") else { return Vec::new() };
-        let mut v: Vec<&'static [&'static str]> = vec![&[]; reg.entries.len()];
-        let rules: [(&str, &'static [&'static str]); 9] = [
-            ("minecraft:mob_spawner", &["SpawnPotentials"]),
-            ("minecraft:chest", &["LootTable", "LootTableSeed"]),
-            ("minecraft:trapped_chest", &["LootTable", "LootTableSeed"]),
+        let mut v: Vec<UpdateTagRule> = vec![UpdateTagRule::Empty; reg.entries.len()];
+        let rules: [(&str, &'static [&'static str]); 20] = [
+            ("minecraft:banner", &[]),
+            ("minecraft:beacon", &[]),
             ("minecraft:brushable_block", &["LootTable", "LootTableSeed"]),
-            ("minecraft:beehive", &["bees"]),
-            ("minecraft:sculk_catalyst", &["cursors"]),
-            ("minecraft:sculk_sensor", &["last_vibration_frequency", "listener"]),
-            ("minecraft:sculk_shrieker", &["warning_level", "listener"]),
-            ("minecraft:potent_sulfur", &["countdown"]),
+            ("minecraft:campfire", &[]),
+            ("minecraft:conduit", &[]),
+            ("minecraft:copper_golem_statue", &[]),
+            ("minecraft:creaking_heart", &[]),
+            ("minecraft:decorated_pot", &[]),
+            ("minecraft:jigsaw", &[]),
+            ("minecraft:shelf", &[]),
+            ("minecraft:sign", &[]),
+            ("minecraft:hanging_sign", &[]),
+            ("minecraft:skull", &[]),
+            ("minecraft:mob_spawner", &["SpawnPotentials"]),
+            ("minecraft:structure_block", &[]),
+            ("minecraft:test_block", &[]),
+            ("minecraft:test_instance_block", &[]),
+            ("minecraft:end_gateway", &[]),
+            ("minecraft:trial_spawner", &[]),
+            ("minecraft:vault", &[]),
         ];
-        for (name, keys) in rules {
+        for (name, hidden) in rules {
             if let Some(id) = reg.id(name) {
-                v[id as usize] = keys;
+                v[id as usize] = UpdateTagRule::SendExcept(hidden);
             }
         }
         v
     });
-    table.get(type_id as usize).copied().unwrap_or(&[])
+    table.get(type_id as usize).copied().unwrap_or(UpdateTagRule::Empty)
 }
 
 fn write_update_tag<W: Writer + ?Sized>(be: &crate::chunk::BlockEntity, out: &mut W) {
     use rine_protocol::nbt::Tag;
+    let hidden = match update_tag_rule(be.type_id) {
+        UpdateTagRule::Empty => {
+            out.w_u8(0);
+            return;
+        }
+        UpdateTagRule::SendExcept(h) => h,
+    };
     let Some(tag) = &be.nbt else {
         out.w_u8(0);
         return;
     };
-    let hidden = hidden_keys(be.type_id);
     match tag {
-        Tag::Compound(fields) if fields.iter().any(|(k, _)| hidden.contains(&k.as_str())) => {
+        Tag::Compound(fields) if !hidden.is_empty() && fields.iter().any(|(k, _)| hidden.contains(&k.as_str())) => {
             let kept: Vec<(String, Tag)> = fields.iter().filter(|(k, _)| !hidden.contains(&k.as_str())).cloned().collect();
             if kept.is_empty() {
                 out.w_u8(0);

@@ -3,7 +3,8 @@
 //! legacy per-chunk `.bin` files on fallback. Writes write LZ4-compressed blobs into free
 //! sectors before updating the header index slot.
 
-use crate::chunk::{full_sky_arc, is_full_sky_arc, Chunk, ChunkPos, Section, SECTIONS};
+use crate::chunk::{full_sky_arc, is_full_sky_arc, Chunk, ChunkPos, Section};
+use crate::dim::DimensionId;
 use ahash::AHashMap;
 use parking_lot::{Mutex, RwLock};
 use std::cell::RefCell;
@@ -354,6 +355,7 @@ impl RegionPool {
 }
 
 pub struct RegionStore {
+    dim: DimensionId,
     root: PathBuf,
     pool: RegionPool,
     anvil: crate::anvil::AnvilStore,
@@ -361,12 +363,20 @@ pub struct RegionStore {
 
 impl RegionStore {
     pub fn open(dir: &str) -> Self {
-        let root = PathBuf::from(dir).join("chunks");
+        Self::open_dim(dir, DimensionId::Overworld)
+    }
+
+    pub fn open_dim(dir: &str, dim: DimensionId) -> Self {
+        let root = match dim {
+            DimensionId::Overworld => PathBuf::from(dir).join("chunks"),
+            _ => PathBuf::from(dir).join(dim.storage_subpath()).join("chunks"),
+        };
         let _ = std::fs::create_dir_all(&root);
         Self {
+            dim,
             root: root.clone(),
             pool: RegionPool::new(root, "rrg", REGION_MAGIC),
-            anvil: crate::anvil::AnvilStore::open(dir),
+            anvil: crate::anvil::AnvilStore::open_dim(dir, dim),
         }
     }
 
@@ -395,7 +405,7 @@ impl RegionStore {
             if n != raw_len {
                 return None;
             }
-            decode(p, &sc.raw)
+            decode_dim(p, self.dim, &sc.raw)
         });
         if loaded.is_some() {
             return loaded;
@@ -403,7 +413,7 @@ impl RegionStore {
         if let Ok(data) = std::fs::read(self.legacy_path(p)) {
             if data.len() >= 8 && &data[..4] == MAGIC {
                 if let Ok(raw) = lz4_flex::decompress_size_prepended(&data[4..]) {
-                    if let Some(c) = decode(p, &raw) {
+                    if let Some(c) = decode_dim(p, self.dim, &raw) {
                         return Some(c);
                     }
                 }
@@ -441,7 +451,7 @@ fn encode(c: &Chunk) -> Vec<u8> {
 }
 
 fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
-    o.push(SECTIONS as u8);
+    o.push(c.sections.len() as u8);
     for s in &c.sections {
         match &s.blocks {
             None => {
@@ -491,7 +501,7 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
             None => o.push(0),
         }
     }
-    // precomputed light trailer (`LGT2` deduplicates full-15 sky sections; legacy `LGHT` still decodes)
+    // precomputed light trailer (`LGT3` records `light_complete` flag + deduplicated full-15 sky; legacy `LGT2`/`LGHT` still decode as incomplete)
     let mut full_sky_mask = 0u32;
     let mut sky_mask = 0u32;
     let mut block_mask = 0u32;
@@ -509,7 +519,8 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
             block_mask |= 1u32 << sy;
         }
     }
-    o.extend_from_slice(LIGHT2_MARK);
+    o.extend_from_slice(LIGHT3_MARK);
+    o.push(u8::from(c.light_complete));
     o.extend_from_slice(&full_sky_mask.to_le_bytes());
     o.extend_from_slice(&sky_mask.to_le_bytes());
     o.extend_from_slice(&block_mask.to_le_bytes());
@@ -539,13 +550,78 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
             o.extend_from_slice(&v.to_le_bytes());
         }
     }
+    // scheduled block/fluid ticks + inhabited/last_update trailer (optional)
+    if !c.block_ticks.is_empty() || !c.fluid_ticks.is_empty() || c.inhabited_time != 0 || c.last_update != 0 {
+        o.extend_from_slice(TICK_MARK);
+        o.extend_from_slice(&c.inhabited_time.to_le_bytes());
+        o.extend_from_slice(&c.last_update.to_le_bytes());
+        encode_tick_list(&c.block_ticks, o);
+        encode_tick_list(&c.fluid_ticks, o);
+    }
 }
 
 const BE_MARK: &[u8; 4] = b"BENT";
 const LIGHT_MARK: &[u8; 4] = b"LGHT";
 const LIGHT2_MARK: &[u8; 4] = b"LGT2";
+const LIGHT3_MARK: &[u8; 4] = b"LGT3";
 const META_MARK: &[u8; 4] = b"META";
-const META_BYTES: usize = 4 + SECTIONS * 6 + 3 * 256 * 2;
+const TICK_MARK: &[u8; 4] = b"TICK";
+
+fn encode_tick_list(list: &[crate::chunk::SavedTick], o: &mut Vec<u8>) {
+    o.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    for t in list {
+        let bytes = t.id.as_bytes();
+        o.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        o.extend_from_slice(bytes);
+        o.extend_from_slice(&t.x.to_le_bytes());
+        o.extend_from_slice(&t.y.to_le_bytes());
+        o.extend_from_slice(&t.z.to_le_bytes());
+        o.extend_from_slice(&t.delay.to_le_bytes());
+        o.extend_from_slice(&t.priority.to_le_bytes());
+    }
+}
+
+fn decode_tick_list(d: &[u8], pos: &mut usize) -> Option<Vec<crate::chunk::SavedTick>> {
+    let n = u32::from_le_bytes(d.get(*pos..*pos + 4)?.try_into().ok()?) as usize;
+    *pos += 4;
+    if n > 65_536 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let slen = u16::from_le_bytes(d.get(*pos..*pos + 2)?.try_into().ok()?) as usize;
+        *pos += 2;
+        let id = std::str::from_utf8(d.get(*pos..*pos + slen)?).ok()?.to_string();
+        *pos += slen;
+        let x = i32::from_le_bytes(d.get(*pos..*pos + 4)?.try_into().ok()?);
+        let y = i32::from_le_bytes(d.get(*pos + 4..*pos + 8)?.try_into().ok()?);
+        let z = i32::from_le_bytes(d.get(*pos + 8..*pos + 12)?.try_into().ok()?);
+        let delay = i32::from_le_bytes(d.get(*pos + 12..*pos + 16)?.try_into().ok()?);
+        let priority = i32::from_le_bytes(d.get(*pos + 16..*pos + 20)?.try_into().ok()?);
+        *pos += 20;
+        out.push(crate::chunk::SavedTick { id, x, y, z, delay, priority });
+    }
+    Some(out)
+}
+
+fn decode_ticks(c: &mut Chunk, d: &[u8]) -> Option<usize> {
+    if d.len() < 28 || &d[..4] != TICK_MARK {
+        return None;
+    }
+    let mut pos = 4usize;
+    c.inhabited_time = i64::from_le_bytes(d.get(pos..pos + 8)?.try_into().ok()?);
+    pos += 8;
+    c.last_update = i64::from_le_bytes(d.get(pos..pos + 8)?.try_into().ok()?);
+    pos += 8;
+    c.block_ticks = decode_tick_list(d, &mut pos)?;
+    c.fluid_ticks = decode_tick_list(d, &mut pos)?;
+    Some(pos)
+}
+
+#[inline]
+fn meta_bytes(sections: usize) -> usize {
+    4 + sections * 6 + 3 * 256 * 2
+}
 
 fn decode_block_entities(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     if d.len() < 8 || &d[..4] != BE_MARK {
@@ -574,6 +650,34 @@ fn alloc_nibble_arc(src: &[u8]) -> Arc<[u8; 2048]> {
 }
 
 fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
+    let n_sec = c.sections.len();
+    if d.len() >= 17 && &d[..4] == LIGHT3_MARK {
+        let flags = d[4];
+        let full_sky_mask = u32::from_le_bytes(d[5..9].try_into().ok()?);
+        let sky_mask = u32::from_le_bytes(d[9..13].try_into().ok()?);
+        let block_mask = u32::from_le_bytes(d[13..17].try_into().ok()?);
+        let need = 17 + (sky_mask.count_ones() + block_mask.count_ones()) as usize * 2048;
+        if d.len() < need {
+            return None;
+        }
+        let mut pos = 17usize;
+        for sy in 0..n_sec {
+            if (full_sky_mask & (1u32 << sy)) != 0 {
+                c.sections[sy].sky = Some(full_sky_arc());
+            } else if (sky_mask & (1u32 << sy)) != 0 {
+                c.sections[sy].sky = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
+                pos += 2048;
+            }
+        }
+        for sy in 0..n_sec {
+            if (block_mask & (1u32 << sy)) != 0 {
+                c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
+                pos += 2048;
+            }
+        }
+        c.light_complete = (flags & 1) != 0;
+        return Some(need);
+    }
     if d.len() >= 16 && &d[..4] == LIGHT2_MARK {
         let full_sky_mask = u32::from_le_bytes(d[4..8].try_into().ok()?);
         let sky_mask = u32::from_le_bytes(d[8..12].try_into().ok()?);
@@ -583,7 +687,7 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
             return None;
         }
         let mut pos = 16usize;
-        for sy in 0..SECTIONS {
+        for sy in 0..n_sec {
             if (full_sky_mask & (1u32 << sy)) != 0 {
                 c.sections[sy].sky = Some(full_sky_arc());
             } else if (sky_mask & (1u32 << sy)) != 0 {
@@ -591,12 +695,13 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
                 pos += 2048;
             }
         }
-        for sy in 0..SECTIONS {
+        for sy in 0..n_sec {
             if (block_mask & (1u32 << sy)) != 0 {
                 c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
                 pos += 2048;
             }
         }
+        c.light_complete = false;
         return Some(need);
     }
     if d.len() < 12 || &d[..4] != LIGHT_MARK {
@@ -609,23 +714,24 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
         return None;
     }
     let mut pos = 12usize;
-    for sy in 0..SECTIONS {
+    for sy in 0..n_sec {
         if (sky_mask & (1u32 << sy)) != 0 {
             c.sections[sy].sky = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
             pos += 2048;
         }
     }
-    for sy in 0..SECTIONS {
+    for sy in 0..n_sec {
         if (block_mask & (1u32 << sy)) != 0 {
             c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
             pos += 2048;
         }
     }
+    c.light_complete = false;
     Some(need)
 }
 
 fn decode_meta(c: &mut Chunk, d: &[u8]) -> Option<()> {
-    if d.len() < META_BYTES || &d[..4] != META_MARK {
+    if d.len() < meta_bytes(c.sections.len()) || &d[..4] != META_MARK {
         return None;
     }
     let mut pos = 4usize;
@@ -651,8 +757,14 @@ fn decode_meta(c: &mut Chunk, d: &[u8]) -> Option<()> {
     Some(())
 }
 
+#[cfg(test)]
 fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
-    let mut c = Chunk::new(p);
+    decode_dim(p, DimensionId::Overworld, d)
+}
+
+fn decode_dim(p: ChunkPos, dim: DimensionId, d: &[u8]) -> Option<Chunk> {
+    let mut c = Chunk::new_for(p, dim);
+    let max_sec = c.sections.len();
     let mut i = 0usize;
     let rd16 = |d: &[u8], i: &mut usize| -> Option<u16> {
         let v = u16::from_le_bytes(d.get(*i..*i + 2)?.try_into().ok()?);
@@ -661,7 +773,7 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
     };
     let n = *d.get(i)? as usize;
     i += 1;
-    for sy in 0..n.min(SECTIONS) {
+    for sy in 0..n.min(max_sec) {
         let kind = *d.get(i)?;
         i += 1;
         let mut s = Section::default();
@@ -715,6 +827,11 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
                         has_light = true;
                         if let Some(mrest) = lrest.get(lconsumed..) {
                             has_meta = decode_meta(&mut c, mrest).is_some();
+                            if has_meta {
+                                if let Some(trest) = mrest.get(meta_bytes(c.sections.len())..) {
+                                    let _ = decode_ticks(&mut c, trest);
+                                }
+                            }
                         }
                     }
                 }
@@ -803,16 +920,32 @@ mod be_tests {
         c.sections[5].sky = Some(custom_sky.clone());
         c.sections[5].block_light = Some(custom_blk.clone());
         c.sections[20].sky = Some(full_sky_arc());
+        c.light_complete = true;
 
         let raw = encode(&c);
         let back = decode(c.pos, &raw).unwrap();
         assert_eq!(back.sections[5].sky.as_deref(), Some(&*custom_sky));
         assert_eq!(back.sections[5].block_light.as_deref(), Some(&*custom_blk));
         assert!(back.sections[20].sky.as_ref().is_some_and(is_full_sky_arc));
+        assert!(back.light_complete);
 
-        // Legacy LGHT trailer (12-byte header) must also decode cleanly.
-        let lgt2_pos = raw.windows(4).rposition(|w| w == LIGHT2_MARK).unwrap();
-        let mut with_legacy_lght = raw[..lgt2_pos].to_vec();
+        // Legacy LGT2 trailer (16-byte header) must decode cleanly with `light_complete = false`.
+        let lgt3_pos = raw.windows(4).rposition(|w| w == LIGHT3_MARK).unwrap();
+        let mut with_legacy_lgt2 = raw[..lgt3_pos].to_vec();
+        with_legacy_lgt2.extend_from_slice(LIGHT2_MARK);
+        with_legacy_lgt2.extend_from_slice(&(1u32 << 20).to_le_bytes());
+        with_legacy_lgt2.extend_from_slice(&(1u32 << 5).to_le_bytes());
+        with_legacy_lgt2.extend_from_slice(&(1u32 << 5).to_le_bytes());
+        with_legacy_lgt2.extend_from_slice(&custom_sky[..]);
+        with_legacy_lgt2.extend_from_slice(&custom_blk[..]);
+        let back_legacy_lgt2 = decode(c.pos, &with_legacy_lgt2).unwrap();
+        assert_eq!(back_legacy_lgt2.sections[5].sky.as_deref(), Some(&*custom_sky));
+        assert_eq!(back_legacy_lgt2.sections[5].block_light.as_deref(), Some(&*custom_blk));
+        assert!(back_legacy_lgt2.sections[20].sky.as_ref().is_some_and(is_full_sky_arc));
+        assert!(!back_legacy_lgt2.light_complete);
+
+        // Legacy LGHT trailer (12-byte header) must also decode cleanly with `light_complete = false`.
+        let mut with_legacy_lght = raw[..lgt3_pos].to_vec();
         with_legacy_lght.extend_from_slice(LIGHT_MARK);
         with_legacy_lght.extend_from_slice(&(1u32 << 5).to_le_bytes());
         with_legacy_lght.extend_from_slice(&(1u32 << 5).to_le_bytes());
@@ -821,11 +954,13 @@ mod be_tests {
         let back_legacy_lght = decode(c.pos, &with_legacy_lght).unwrap();
         assert_eq!(back_legacy_lght.sections[5].sky.as_deref(), Some(&*custom_sky));
         assert_eq!(back_legacy_lght.sections[5].block_light.as_deref(), Some(&*custom_blk));
+        assert!(!back_legacy_lght.light_complete);
 
-        // Truncate LGT2 trailer (keep BENT) -> fallback computes full open sky (0xFF)
-        let legacy = decode(c.pos, &raw[..lgt2_pos]).unwrap();
+        // Truncate LGT3 trailer (keep BENT) -> fallback computes full open sky (0xFF)
+        let legacy = decode(c.pos, &raw[..lgt3_pos]).unwrap();
         assert!(legacy.sections[5].sky.as_ref().unwrap().iter().all(|&b| b == 0xFF));
         assert!(legacy.sections[5].block_light.is_none());
+        assert!(!legacy.light_complete);
     }
 
     #[test]

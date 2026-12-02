@@ -6,14 +6,19 @@
 
 mod biome;
 mod decor;
+pub mod end;
 mod grid;
+pub mod nether;
+mod nether_decor;
 mod noise;
 mod ores;
+pub mod presets;
 mod slots;
 mod terrain;
 mod trees;
 
 use crate::chunk::{Chunk, ChunkPos, MIN_Y, SECTIONS};
+use crate::dim::DimensionId;
 use std::sync::Arc;
 use biome::{Biome, BIOME_COUNT};
 use grid::Grid;
@@ -57,7 +62,7 @@ pub struct Ids {
     pub leaves: [u16; 6],
 }
 
-pub struct Generator {
+struct OverworldGen {
     /// Bit-exact vanilla terrain, biomes and surface (rine-worldgen).
     vanilla: Arc<rine_worldgen::Overworld>,
     vegetation: Option<rine_worldgen::pipeline::Pipeline>,
@@ -78,7 +83,22 @@ pub struct Generator {
     biome_precip: Vec<bool>,
     /// Chunks generated before the world asked for them (spawn search). With vanilla decoration a chunk
     /// cannot be generated twice, so they wait here for the world's request.
-    reserved: parking_lot::Mutex<std::collections::HashMap<ChunkPos, (Chunk, Vec<(rine_protocol::BlockPos, u16)>)>>,
+    reserved: parking_lot::Mutex<
+        std::collections::HashMap<ChunkPos, (Chunk, Vec<(rine_protocol::BlockPos, u16)>, Vec<rine_protocol::nbt::Tag>)>,
+    >,
+}
+
+enum Backend {
+    Overworld(Box<OverworldGen>),
+    Nether(Box<nether::NetherGenerator>, Arc<rine_worldgen::structure::engine::StructureEngine>),
+    End(Box<end::EndGenerator>, Arc<rine_worldgen::structure::engine::StructureEngine>),
+    Flat(Box<presets::FlatLevelSource>),
+    Debug(Box<presets::DebugLevelSource>),
+}
+
+pub struct Generator {
+    dim: DimensionId,
+    backend: Backend,
 }
 
 const FLOWERS: [&str; 5] = ["dandelion", "poppy", "cornflower", "oxeye_daisy", "azure_bluet"];
@@ -102,6 +122,72 @@ impl Generator {
     /// As `with_options`, keeping the vanilla decoration frontier under `<world_dir>/worldgen`.
     pub fn for_world(seed: i64, vanilla_vegetation: bool, world_dir: &str) -> Self {
         Self::build(seed, vanilla_vegetation, Some(world_dir))
+    }
+
+    /// Creates a Vanilla 26.3 Superflat (`FlatLevelSource`) generator.
+    pub fn flat(settings: presets::FlatLevelGeneratorSettings) -> Self {
+        Self {
+            dim: DimensionId::Overworld,
+            backend: Backend::Flat(Box::new(presets::FlatLevelSource::new(settings))),
+        }
+    }
+
+    /// Creates a Vanilla 26.3 Debug Mode (`DebugLevelSource`) generator.
+    pub fn debug() -> Self {
+        Self {
+            dim: DimensionId::Overworld,
+            backend: Backend::Debug(Box::new(presets::DebugLevelSource::new())),
+        }
+    }
+
+    /// True if this generator uses `FlatLevelSource` (`CommonPlayerSpawnInfo.isFlat`).
+    pub fn is_flat(&self) -> bool {
+        matches!(self.backend, Backend::Flat(_))
+    }
+
+    /// True if this generator uses `DebugLevelSource` (`CommonPlayerSpawnInfo.isDebug`).
+    pub fn is_debug(&self) -> bool {
+        matches!(self.backend, Backend::Debug(_))
+    }
+
+    /// Creates the generator for `dim` (`Overworld`, `Nether`, or `End`).
+    pub fn for_dim(seed: i64, vanilla_vegetation: bool, world_dir: &str, dim: DimensionId) -> Self {
+        match dim {
+            DimensionId::Overworld => Self::for_world(seed, vanilla_vegetation, world_dir),
+            DimensionId::Nether => Self {
+                dim,
+                backend: Backend::Nether(
+                    Box::new(nether::NetherGenerator::new(seed)),
+                    Arc::new(rine_worldgen::structure::engine::StructureEngine::for_biomes(
+                        seed,
+                        &nether::NetherGenerator::BIOME_NAMES,
+                    )),
+                ),
+            },
+            DimensionId::End => Self {
+                dim,
+                backend: Backend::End(
+                    Box::new(end::EndGenerator::new(seed)),
+                    Arc::new(rine_worldgen::structure::engine::StructureEngine::for_biomes(
+                        seed,
+                        &end::EndGenerator::BIOME_NAMES,
+                    )),
+                ),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn ow(&self) -> &OverworldGen {
+        match &self.backend {
+            Backend::Overworld(ow) => ow,
+            _ => panic!("expected Overworld generator"),
+        }
+    }
+
+    #[inline]
+    pub fn dim(&self) -> DimensionId {
+        self.dim
     }
 
     fn build(seed: i64, vanilla_vegetation: bool, world_dir: Option<&str>) -> Self {
@@ -211,72 +297,98 @@ impl Generator {
         }
 
         Self {
-            vanilla,
-            vegetation,
-            vanilla_pal,
-            vanilla_bmap,
-            palette: parking_lot::RwLock::new(Vec::new()),
-            biome_map: parking_lot::RwLock::new(Vec::new()),
-            seed: seed as u64,
-            noise: Noises::new(seed as u64),
-            ids,
-            biome_ids,
-            biome_vanilla,
-            biome_precip,
-            reserved: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            dim: DimensionId::Overworld,
+            backend: Backend::Overworld(Box::new(OverworldGen {
+                vanilla,
+                vegetation,
+                vanilla_pal,
+                vanilla_bmap,
+                palette: parking_lot::RwLock::new(Vec::new()),
+                biome_map: parking_lot::RwLock::new(Vec::new()),
+                seed: seed as u64,
+                noise: Noises::new(seed as u64),
+                ids,
+                biome_ids,
+                biome_vanilla,
+                biome_precip,
+                reserved: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            })),
         }
     }
 
     /// Generated chunks depend on the order they were requested in (vanilla decoration): the caller must
     /// save every generated chunk, since asking again does not rebuild the same chunk.
     pub fn saves_generated(&self) -> bool {
-        self.vegetation.is_some()
+        match &self.backend {
+            Backend::Overworld(ow) => ow.vegetation.is_some(),
+            Backend::Nether(..) | Backend::End(..) | Backend::Flat(..) | Backend::Debug(..) => false,
+        }
     }
 
     /// The world saved generated chunk `pos`: record it as final in the frontier store right away.
     pub fn chunk_saved(&self, pos: ChunkPos) {
-        if let Some(p) = &self.vegetation {
-            p.mark_stored(pos.x, pos.z);
+        if let Backend::Overworld(ow) = &self.backend {
+            if let Some(p) = &ow.vegetation {
+                p.mark_stored(pos.x, pos.z);
+            }
         }
     }
 
     /// Writes the decoration frontier. Call after the generated chunks are saved, at every world save.
     pub fn persist(&self) {
-        if let Some(p) = &self.vegetation {
-            p.persist();
+        if let Backend::Overworld(ow) = &self.backend {
+            if let Some(p) = &ow.vegetation {
+                p.persist();
+            }
         }
     }
 
     /// `Biome.getTemperature(pos, seaLevel)` of a synced biome id at a block position (0.8 if unknown).
     pub fn temperature(&self, biome: u8, x: i32, y: i32, z: i32) -> f32 {
-        match self.biome_vanilla[biome as usize] {
-            u16::MAX => 0.8,
-            i => self.vanilla.biome_temperature(i, x, y, z),
+        match &self.backend {
+            Backend::Overworld(ow) => match ow.biome_vanilla[biome as usize] {
+                u16::MAX => 0.8,
+                i => ow.vanilla.biome_temperature(i, x, y, z),
+            },
+            Backend::Nether(..) => 2.0,
+            Backend::End(..) => 0.5,
+            Backend::Flat(..) | Backend::Debug(..) => 0.8,
         }
     }
 
     /// `Biome.hasPrecipitation` of a synced biome id.
     pub fn has_precipitation(&self, biome: u8) -> bool {
-        self.biome_precip[biome as usize]
+        match &self.backend {
+            Backend::Overworld(ow) => ow.biome_precip[biome as usize],
+            Backend::Nether(..) | Backend::End(..) | Backend::Debug(..) => false,
+            Backend::Flat(..) => true,
+        }
     }
 
     pub fn bone_meal_biome_sample(&self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
-        let (qx, qy, qz) = self.vanilla.biome_quart(x, y, z);
-        (qx * 4, qy * 4, qz * 4)
+        match &self.backend {
+            Backend::Overworld(ow) => {
+                let (qx, qy, qz) = ow.vanilla.biome_quart(x, y, z);
+                (qx * 4, qy * 4, qz * 4)
+            }
+            Backend::Nether(..) | Backend::End(..) | Backend::Flat(..) | Backend::Debug(..) => {
+                ((x >> 2) * 4, (y >> 2) * 4, (z >> 2) * 4)
+            }
+        }
     }
 
     /// Map palette names to state / biome ids, extending the caches as the
     /// (global, append-only) rine-worldgen palettes grow.
-    fn map_palettes(&self, cb: &rine_worldgen::ChunkBlocks) -> (Vec<u16>, Vec<u8>) {
+    fn map_palettes(ow: &OverworldGen, cb: &rine_worldgen::ChunkBlocks) -> (Vec<u16>, Vec<u8>) {
         let data = rine_data::get();
         {
-            let p = self.palette.read();
-            let bm = self.biome_map.read();
+            let p = ow.palette.read();
+            let bm = ow.biome_map.read();
             if p.len() >= cb.palette.len() && bm.len() >= cb.biome_palette.len() {
                 return (p.clone(), bm.clone());
             }
         }
-        let mut p = self.palette.write();
+        let mut p = ow.palette.write();
         for name in &cb.palette[p.len().min(cb.palette.len())..] {
             let id = data.blocks.parse_state(name).unwrap_or_else(|| {
                 let base = name.split('[').next().unwrap_or(name);
@@ -285,7 +397,7 @@ impl Generator {
             p.push(id);
         }
         let reg = data.registries.synced("minecraft:worldgen/biome");
-        let mut bm = self.biome_map.write();
+        let mut bm = ow.biome_map.write();
         for name in &cb.biome_palette[bm.len().min(cb.biome_palette.len())..] {
             bm.push(reg.id(name).unwrap_or(0) as u8);
         }
@@ -294,25 +406,146 @@ impl Generator {
 
     /// Pure function of (seed, pos). Thread-safe.
     pub fn generate(&self, pos: ChunkPos) -> Chunk {
-        self.generate_with_ticks(pos).0
+        self.generate_full(pos).0
     }
 
     pub fn generate_with_ticks(&self, pos: ChunkPos) -> (Chunk, Vec<(rine_protocol::BlockPos, u16)>) {
-        if let Some(c) = self.reserved.lock().remove(&pos) {
-            return c;
-        }
-        self.generate_fresh(pos)
+        let (c, ticks, _ents) = self.generate_full(pos);
+        (c, ticks)
     }
 
-    fn generate_fresh(&self, pos: ChunkPos) -> (Chunk, Vec<(rine_protocol::BlockPos, u16)>) {
+    /// Generates a chunk along with its scheduled block ticks and any structure-spawned entity NBT tags.
+    pub fn generate_full(&self, pos: ChunkPos) -> (Chunk, Vec<(rine_protocol::BlockPos, u16)>, Vec<rine_protocol::nbt::Tag>) {
+        match &self.backend {
+            Backend::Overworld(ow) => {
+                if let Some(c) = ow.reserved.lock().remove(&pos) {
+                    return c;
+                }
+                Self::generate_overworld_fresh(ow, pos)
+            }
+            Backend::Nether(ng, eng) => {
+                let mut chunk = ng.generate(pos);
+                let (ticks, ents) = place_dim_structures(
+                    &mut chunk,
+                    ng.seed(),
+                    32,
+                    eng,
+                    &DimHeights::Nether(ng),
+                    &|p| ng.biome_name_at(p.0, p.2),
+                );
+                (chunk, ticks, ents)
+            }
+            Backend::End(eg, eng) => {
+                let mut chunk = eg.generate(pos);
+                let (ticks, ents) = place_dim_structures(
+                    &mut chunk,
+                    eg.seed(),
+                    0,
+                    eng,
+                    &DimHeights::End(eg),
+                    &|p| eg.biome_name_at(p.0, p.2),
+                );
+                (chunk, ticks, ents)
+            }
+            Backend::Flat(fl) => (fl.generate(pos), Vec::new(), Vec::new()),
+            Backend::Debug(dbg) => (dbg.generate(pos), Vec::new(), Vec::new()),
+        }
+    }
+
+    pub fn overworld(&self) -> Option<&Arc<rine_worldgen::Overworld>> {
+        match &self.backend {
+            Backend::Overworld(ow) => Some(&ow.vanilla),
+            _ => None,
+        }
+    }
+
+    /// Vanilla `/locate structure` across Overworld, Nether, and The End.
+    pub fn locate_structure(
+        &self,
+        wanted: &[String],
+        origin: (i32, i32, i32),
+        max_radius_chunks: i32,
+    ) -> Option<(String, (i32, i32, i32))> {
+        match &self.backend {
+            Backend::Overworld(ow) => ow.vegetation.as_ref()?.locate_structure(wanted, origin, max_radius_chunks),
+            Backend::Nether(ng, eng) => eng.locate_structure_with(
+                &DimHeights::Nether(ng),
+                &|p| ng.biome_name_at(p.0, p.2),
+                wanted,
+                origin,
+                max_radius_chunks,
+            ),
+            Backend::End(eg, eng) => eng.locate_structure_with(
+                &DimHeights::End(eg),
+                &|p| eg.biome_name_at(p.0, p.2),
+                wanted,
+                origin,
+                max_radius_chunks,
+            ),
+            Backend::Flat(..) | Backend::Debug(..) => None,
+        }
+    }
+
+    /// Vanilla `BiomeSource.findClosestBiome3d` over unloaded terrain in all dimensions.
+    /// `wanted_synced` is a 256-entry table indexed by synced biome registry id.
+    pub fn find_closest_biome(
+        &self,
+        origin: [i32; 3],
+        radius: i32,
+        h_step: i32,
+        v_step: i32,
+        wanted_synced: &[bool],
+    ) -> Option<([i32; 3], u8)> {
+        let [sx, sy, sz] = origin;
+        match &self.backend {
+            Backend::Overworld(ow) => {
+                let reg = rine_data::get().registries.synced("minecraft:worldgen/biome");
+                let names = ow.vanilla.biome_names();
+                let mut wanted_ow = vec![false; names.len()];
+                let mut synced_of_ow = vec![0u8; names.len()];
+                for (i, name) in names.iter().enumerate() {
+                    if let Some(id) = reg.id(name).filter(|&id| id < 256) {
+                        synced_of_ow[i] = id as u8;
+                        wanted_ow[i] = wanted_synced.get(id as usize).copied().unwrap_or(false);
+                    }
+                }
+                if !wanted_ow.iter().any(|&w| w) {
+                    return None;
+                }
+                ow.vanilla
+                    .find_closest_biome(sx, sy, sz, radius, h_step, v_step, &wanted_ow)
+                    .map(|(pos, bi)| (pos, synced_of_ow[bi as usize]))
+            }
+            Backend::Nether(ng, _) => find_closest_biome_2d(origin, radius, h_step, wanted_synced, |x, z| ng.biome_id_at(x, z)),
+            Backend::End(eg, _) => find_closest_biome_2d(origin, radius, h_step, wanted_synced, |x, z| eg.biome_id_at(x, z)),
+            Backend::Flat(fl) => {
+                let id = fl.biome_id();
+                wanted_synced.get(id as usize).copied().unwrap_or(false).then_some((origin, id))
+            }
+            Backend::Debug(_) => {
+                let id = rine_data::get()
+                    .registries
+                    .synced("minecraft:worldgen/biome")
+                    .id("minecraft:plains")
+                    .unwrap_or(0) as u8;
+                wanted_synced.get(id as usize).copied().unwrap_or(false).then_some((origin, id))
+            }
+        }
+    }
+
+    fn generate_overworld_fresh(
+        ow: &OverworldGen,
+        pos: ChunkPos,
+    ) -> (Chunk, Vec<(rine_protocol::BlockPos, u16)>, Vec<rine_protocol::nbt::Tag>) {
         let b = &rine_data::get().blocks;
-        if let Some(pipeline) = self.vegetation.as_ref() {
+        if let Some(pipeline) = ow.vegetation.as_ref() {
             let generated = pipeline.full_chunk(pos.x, pos.z);
             let cb = &generated.blocks;
             debug_assert_eq!(cb.min_y, MIN_Y);
             let qh = (cb.height / 4) as usize;
-            let pal = &self.vanilla_pal;
-            let mut chunk = Chunk::from_worldgen_blocks(pos, &cb.blocks, pal, &cb.biomes, &self.vanilla_bmap, qh);
+            let pal = &ow.vanilla_pal;
+            let mut chunk = Chunk::from_worldgen_blocks(pos, &cb.blocks, pal, &cb.biomes, &ow.vanilla_bmap, qh);
+            post_process_bubble_columns(&mut chunk);
             for be in &generated.block_entities {
                 if let Some(type_id) = block_entity_type(&be.type_id) {
                     chunk.block_entities.push(crate::chunk::BlockEntity {
@@ -329,13 +562,28 @@ impl Generator {
                 .iter()
                 .map(|&((x, y, z), state)| (rine_protocol::BlockPos { x, y, z }, b.state(pal[state as usize]).block))
                 .collect();
-            return (chunk, ticks);
+            let mut entities = Vec::with_capacity(generated.entities.len());
+            for &((ex, ey, ez), ref raw) in &generated.entities {
+                let mut acc = rine_protocol::nbt::Accounter::unlimited();
+                if let Ok(mut tag @ rine_protocol::nbt::Tag::Compound(_)) = rine_protocol::nbt::io::read(raw, &mut acc) {
+                    tag.put(
+                        "Pos",
+                        rine_protocol::nbt::Tag::List(vec![
+                            rine_protocol::nbt::Tag::Double(ex),
+                            rine_protocol::nbt::Tag::Double(ey),
+                            rine_protocol::nbt::Tag::Double(ez),
+                        ]),
+                    );
+                    entities.push(tag);
+                }
+            }
+            return (chunk, ticks, entities);
         }
 
-        let raw = self.vanilla.generate(pos.x, pos.z);
-        let (pal, bmap) = self.map_palettes(&raw);
+        let raw = ow.vanilla.generate(pos.x, pos.z);
+        let (pal, bmap) = Self::map_palettes(ow, &raw);
         debug_assert_eq!(raw.min_y, MIN_Y);
-        let mut grid = Grid::new(self.ids.air);
+        let mut grid = Grid::new(ow.ids.air);
         for (i, &v) in raw.blocks.iter().enumerate().take(grid.data.len()) {
             grid.data[i] = pal[v as usize];
         }
@@ -358,9 +606,9 @@ impl Generator {
                 cols[(lz * 16 + lx) as usize] = Column { surface: y, biome: biome::from_vanilla(name) };
             }
         }
-        ores::place(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
-        trees::place_local(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
-        decor::place_local(&mut grid, &self.ids, self.seed, pos.x, pos.z, &cols);
+        ores::place(&mut grid, &ow.ids, ow.seed, pos.x, pos.z, &cols);
+        trees::place_local(&mut grid, &ow.ids, ow.seed, pos.x, pos.z, &cols);
+        decor::place_local(&mut grid, &ow.ids, ow.seed, pos.x, pos.z, &cols);
 
         let mut chunk = Chunk::new(pos);
         for sy in 0..SECTIONS {
@@ -387,12 +635,18 @@ impl Generator {
             }
         }
         chunk.finish_bulk();
-        (chunk, Vec::new())
+        post_process_bubble_columns(&mut chunk);
+        (chunk, Vec::new(), Vec::new())
     }
 
     /// Column data for one world position (spawn search, neighbour checks).
     fn column_at(&self, x: i32, z: i32) -> Column {
-        terrain::column_at(&self.noise, self.seed, x, z)
+        match &self.backend {
+            Backend::Overworld(ow) => terrain::column_at(&ow.noise, ow.seed, x, z),
+            Backend::Nether(..) | Backend::End(..) | Backend::Flat(..) | Backend::Debug(..) => {
+                Column { surface: 64, biome: Biome::Plains }
+            }
+        }
     }
 
     /// A chunk for the spawn search: a saved one from `load`, else generated. With vanilla decoration a
@@ -401,20 +655,33 @@ impl Generator {
         if let Some(c) = load(pos) {
             return c;
         }
-        let mut reserved = self.reserved.lock();
-        if let Some((c, _)) = reserved.get(&pos) {
-            return c.clone();
+        if let Backend::Overworld(ow) = &self.backend {
+            let mut reserved = ow.reserved.lock();
+            if let Some((c, _, _)) = reserved.get(&pos) {
+                return c.clone();
+            }
+            drop(reserved);
+            let (chunk, ticks, ents) = Self::generate_overworld_fresh(ow, pos);
+            if self.saves_generated() {
+                reserved = ow.reserved.lock();
+                reserved.insert(pos, (chunk.clone(), ticks, ents));
+            }
+            return chunk;
         }
-        drop(reserved);
-        let (chunk, ticks) = self.generate_fresh(pos);
-        if self.saves_generated() {
-            reserved = self.reserved.lock();
-            reserved.insert(pos, (chunk.clone(), ticks));
-        }
-        chunk
+        self.generate(pos)
     }
 
-    /// A standing position (feet y) near (0, 0): solid dry ground with two
+    /// Vanilla 26.3 `NoiseSpawnFinder.findSpawnPosition` horizontal target `(x, z)`.
+    pub fn find_spawn_xz(&self) -> (i32, i32) {
+        match &self.backend {
+            Backend::Overworld(ow) => ow.vanilla.find_spawn_position(),
+            Backend::Nether(..) | Backend::Flat(..) | Backend::Debug(..) => (0, 0),
+            Backend::End(..) => (100, 0),
+        }
+    }
+
+    /// A standing position (feet y) starting from Vanilla 26.3 `NoiseSpawnFinder`
+    /// (`Climate.SpawnFinder` spiral suitability search): solid dry ground with two
     /// air blocks above, searched outward chunk by chunk on the real terrain.
     pub fn find_spawn(&self) -> (i32, i32, i32) {
         self.find_spawn_with(|_| None)
@@ -422,17 +689,34 @@ impl Generator {
 
     /// `find_spawn` reading already saved chunks through `load` (a generated chunk is never generated twice).
     pub fn find_spawn_with(&self, load: impl Fn(ChunkPos) -> Option<Chunk>) -> (i32, i32, i32) {
+        match &self.backend {
+            Backend::End(..) => return (100, 49, 0),
+            Backend::Nether(..) => return (0, 64, 0),
+            Backend::Flat(fl) => return (0, fl.spawn_height(), 0),
+            Backend::Debug(..) => return (0, presets::DebugLevelSource::BLOCK_HEIGHT + 1, 0),
+            Backend::Overworld(..) => {}
+        }
+        let (target_x, target_z) = self.find_spawn_xz();
+        let base_cx = target_x >> 4;
+        let base_cz = target_z >> 4;
+        let pref_lx = target_x & 15;
+        let pref_lz = target_z & 15;
         let b = &rine_data::get().blocks;
         for r in 0..=16i32 {
-            for cz in -r..=r {
-                for cx in -r..=r {
-                    if cx.abs() != r && cz.abs() != r {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dz.abs() != r {
                         continue;
                     }
+                    let cx = base_cx + dx;
+                    let cz = base_cz + dz;
                     let pos = ChunkPos::new(cx, cz);
                     let chunk = self.spawn_probe(pos, &load);
-                    for lz in [8, 4, 12, 0, 15] {
-                        for lx in [8, 4, 12, 0, 15] {
+                    let xs = if r == 0 { [pref_lx, 8, 4, 12, 0, 15] } else { [8, 4, 12, 0, 15, 8] };
+                    let zs = if r == 0 { [pref_lz, 8, 4, 12, 0, 15] } else { [8, 4, 12, 0, 15, 8] };
+                    let n_probe = if r == 0 { 6 } else { 5 };
+                    for &lz in &zs[..n_probe] {
+                        for &lx in &xs[..n_probe] {
                             let mut y = crate::chunk::MAX_Y - 1;
                             while y > SEA_LEVEL && b.is_air(chunk.get(lx, y, lz)) {
                                 y -= 1;
@@ -453,13 +737,60 @@ impl Generator {
                 }
             }
         }
-        (0, 100, 0)
+        (target_x, 100, target_z)
     }
 }
 
 /// `minecraft:block_entity_type` registry id of a block entity type name.
 fn block_entity_type(name: &str) -> Option<u32> {
     rine_data::get().registries.find("minecraft:block_entity_type").and_then(|r| r.id(name))
+}
+
+fn find_closest_biome_2d(
+    origin: [i32; 3],
+    radius: i32,
+    h_step: i32,
+    wanted_synced: &[bool],
+    sample: impl Fn(i32, i32) -> u8,
+) -> Option<([i32; 3], u8)> {
+    let [sx, sy, sz] = origin;
+    let h_step = h_step.max(4);
+    let steps = radius / h_step;
+    let r2_max = i64::from(radius) * i64::from(radius);
+    let mut best: Option<(i64, [i32; 3], u8)> = None;
+    for ring in 0..=steps {
+        let ring_dist = i64::from(ring) * i64::from(h_step);
+        if let Some((best_d2, _, _)) = best {
+            if ring_dist * ring_dist >= best_d2 {
+                break;
+            }
+        }
+        for gx in -ring..=ring {
+            for gz in -ring..=ring {
+                if gx.abs() != ring && gz.abs() != ring {
+                    continue;
+                }
+                let dx = i64::from(gx) * i64::from(h_step);
+                let dz = i64::from(gz) * i64::from(h_step);
+                let d2 = dx * dx + dz * dz;
+                if d2 > r2_max {
+                    continue;
+                }
+                if let Some((best_d2, _, _)) = best {
+                    if d2 >= best_d2 {
+                        continue;
+                    }
+                }
+                let wx = sx.saturating_add(dx as i32);
+                let wz = sz.saturating_add(dz as i32);
+                let b = sample(wx, wz);
+                if wanted_synced.get(b as usize).copied().unwrap_or(false) {
+                    best = Some((d2, [wx, sy, wz], b));
+                }
+            }
+        }
+    }
+    best.map(|(_, pos, b)| (pos, b))
 }
 
 /// The NBT vanilla saves for a generated block entity (`saveAdditional` order; `id` and coordinates are added by
@@ -494,7 +825,311 @@ fn block_entity_nbt(data: &rine_worldgen::feature::block_entity::BlockEntityData
         D::SculkSensor => Tag::compound().with("last_vibration_frequency", Tag::Int(0)).with("listener", listener()),
         D::SculkShrieker => Tag::compound().with("warning_level", Tag::Int(0)).with("listener", listener()),
         D::PotentSulfur => Tag::compound().with("countdown", Tag::Int(-1)),
+        D::EndGateway { exit, exact } => {
+            let t = Tag::compound().with("exit_portal", Tag::IntArray(exit.to_vec()));
+            if *exact { t.with("ExactTeleport", Tag::Byte(1)) } else { t }
+        }
+        D::RawNbt(bytes) => {
+            let mut acc = rine_protocol::nbt::Accounter::unlimited();
+            match rine_protocol::nbt::io::read(bytes, &mut acc) {
+                Ok(mut t @ Tag::Compound(_)) => {
+                    t.remove("id");
+                    t.remove("x");
+                    t.remove("y");
+                    t.remove("z");
+                    t
+                }
+                _ => return None,
+            }
+        }
     })
+}
+
+enum DimHeights<'a> {
+    Nether(&'a nether::NetherGenerator),
+    End(&'a end::EndGenerator),
+}
+
+impl rine_worldgen::structure::jigsaw::HeightProvider for DimHeights<'_> {
+    fn first_free_height(&self, x: i32, z: i32, _hm: rine_worldgen::feature::heightmap::Kind) -> i32 {
+        match self {
+            Self::Nether(ng) => ng.surface_height(x, z),
+            Self::End(eg) => eg.surface_height(x, z),
+        }
+    }
+    fn gen_min_y(&self) -> i32 {
+        0
+    }
+    fn gen_max_y(&self) -> i32 {
+        match self {
+            Self::Nether(_) => 127,
+            Self::End(_) => 255,
+        }
+    }
+}
+
+struct ChunkStructureAccess<'a> {
+    chunk: &'a mut Chunk,
+    seed: i64,
+    sea_level: i32,
+    heights: &'a DimHeights<'a>,
+    ticks: Vec<(rine_protocol::BlockPos, u16)>,
+    entities: Vec<rine_protocol::nbt::Tag>,
+}
+
+impl rine_worldgen::structure::template::StructureAccess for ChunkStructureAccess<'_> {
+    #[inline]
+    fn world_seed(&self) -> i64 {
+        self.seed
+    }
+    #[inline]
+    fn min_y(&self) -> i32 {
+        self.chunk.min_y()
+    }
+    #[inline]
+    fn max_y(&self) -> i32 {
+        self.chunk.max_y()
+    }
+    #[inline]
+    fn sea_level(&self) -> i32 {
+        self.sea_level
+    }
+    #[inline]
+    fn get_block(&self, (x, y, z): (i32, i32, i32)) -> u16 {
+        let lx = x - self.chunk.pos.x * 16;
+        let lz = z - self.chunk.pos.z * 16;
+        if (0..16).contains(&lx) && (0..16).contains(&lz) && y >= self.chunk.min_y() && y <= self.chunk.max_y() {
+            self.chunk.get(lx, y, lz)
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn set_block(&mut self, (x, y, z): (i32, i32, i32), state: u16) -> bool {
+        let lx = x - self.chunk.pos.x * 16;
+        let lz = z - self.chunk.pos.z * 16;
+        if (0..16).contains(&lx) && (0..16).contains(&lz) && y >= self.chunk.min_y() && y <= self.chunk.max_y() {
+            self.chunk.set_raw(lx, y, lz, state);
+            true
+        } else {
+            false
+        }
+    }
+    fn set_block_entity(&mut self, (x, y, z): (i32, i32, i32), nbt: rine_protocol::nbt::Tag) {
+        let lx = x - self.chunk.pos.x * 16;
+        let lz = z - self.chunk.pos.z * 16;
+        if !(0..16).contains(&lx) || !(0..16).contains(&lz) || y < self.chunk.min_y() || y > self.chunk.max_y() {
+            return;
+        }
+        let Some(rine_protocol::nbt::Tag::String(id)) = nbt.get("id") else {
+            return;
+        };
+        let cur = self.chunk.get(lx, y, lz);
+        let b = &rine_data::get().blocks;
+        if b.is_air(cur) {
+            return;
+        }
+        let bname = &b.block_of(cur).name;
+        let expect = match id.as_str() {
+            "minecraft:mob_spawner" => "spawner",
+            "minecraft:brushable_block" => "suspicious_",
+            "minecraft:beehive" => "bee",
+            "minecraft:jigsaw" | "minecraft:structure_block" => return,
+            other => other.trim_start_matches("minecraft:"),
+        };
+        if !bname.contains(expect) {
+            return;
+        }
+        if let Some(type_id) = block_entity_type(id) {
+            let be_x = lx as u8;
+            let be_z = lz as u8;
+            self.chunk.block_entities.retain(|be| !(be.x == be_x && be.y == y as i16 && be.z == be_z));
+            self.chunk.block_entities.push(crate::chunk::BlockEntity {
+                x: be_x,
+                y: y as i16,
+                z: be_z,
+                type_id,
+                nbt: Some(nbt),
+            });
+        }
+    }
+    fn add_entity(&mut self, (x, _y, z): (f64, f64, f64), nbt: rine_protocol::nbt::Tag) {
+        if x.floor() as i32 >> 4 == self.chunk.pos.x && z.floor() as i32 >> 4 == self.chunk.pos.z {
+            self.entities.push(nbt);
+        }
+    }
+    #[inline]
+    fn height_at(&self, kind: rine_worldgen::feature::heightmap::Kind, x: i32, z: i32) -> i32 {
+        use rine_worldgen::structure::jigsaw::HeightProvider;
+        self.heights.first_free_height(x, z, kind)
+    }
+    #[inline]
+    fn schedule_tick(&mut self, (x, y, z): (i32, i32, i32), state: u16) {
+        self.ticks.push((rine_protocol::BlockPos::new(x, y, z), state));
+    }
+}
+
+fn place_dim_structures<F>(
+    chunk: &mut Chunk,
+    seed: i64,
+    sea_level: i32,
+    engine: &rine_worldgen::structure::engine::StructureEngine,
+    heights: &DimHeights<'_>,
+    biome_at: &F,
+) -> (Vec<(rine_protocol::BlockPos, u16)>, Vec<rine_protocol::nbt::Tag>)
+where
+    F: Fn((i32, i32, i32)) -> &'static str,
+{
+    let cx = chunk.pos.x;
+    let cz = chunk.pos.z;
+    let starts = engine.starts_overlapping_chunk_with(heights, biome_at, cx, cz);
+    if starts.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let chunk_bb = rine_worldgen::structure::geom::BoundingBox::chunk_box(cx, cz, chunk.min_y(), chunk.max_y());
+    let deco_seed = {
+        use rine_worldgen::random::Rng;
+        let mut r = rine_worldgen::random::Legacy::new(seed);
+        let a = r.next_long() | 1;
+        let b = r.next_long() | 1;
+        ((cx * 16) as i64).wrapping_mul(a).wrapping_add(((cz * 16) as i64).wrapping_mul(b)) ^ seed
+    };
+    let mut access = ChunkStructureAccess {
+        chunk,
+        seed,
+        sea_level,
+        heights,
+        ticks: Vec::new(),
+        entities: Vec::new(),
+    };
+    for step in 0..11 {
+        let step_ids = rine_worldgen::structure::engine::structures_in_step(step);
+        for (index, sid) in step_ids.iter().enumerate() {
+            if starts.iter().any(|s| s.structure_id == *sid) {
+                let fseed = deco_seed
+                    .wrapping_add(index as i64)
+                    .wrapping_add(10_000i64.wrapping_mul(step as i64));
+                let mut srng = rine_worldgen::random::Legacy::new(fseed);
+                for start in &starts {
+                    if start.structure_id == *sid {
+                        start.place_in_chunk(&mut access, chunk_bb, &mut srng);
+                    }
+                }
+            }
+        }
+    }
+    let ticks = access.ticks;
+    let entities = access.entities;
+    access.chunk.finish_bulk();
+    (ticks, entities)
+}
+
+struct BubblePostLut {
+    water_source: u16,
+    enabler_col: Vec<u16>,
+}
+
+fn bubble_post_lut() -> &'static BubblePostLut {
+    static LUT: std::sync::OnceLock<BubblePostLut> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let d = rine_data::get();
+        let b = &d.blocks;
+        let water_source = b.default_state("minecraft:water");
+        let bubble_def = b.default_state("minecraft:bubble_column");
+        let bubble_push_up = b.with_prop(bubble_def, "drag", "false").unwrap_or(bubble_def);
+        let bubble_drag_down = b.with_prop(bubble_def, "drag", "true").unwrap_or(bubble_def);
+        let mut enabler_col = vec![0u16; b.blocks.len()];
+        if let Some(list) = d.registries.tag("minecraft:block", "enables_bubble_column_push_up") {
+            for e in list {
+                if let Some(blk) = b.block(e) {
+                    enabler_col[blk.id as usize] = bubble_push_up;
+                }
+            }
+        }
+        if let Some(list) = d.registries.tag("minecraft:block", "enables_bubble_column_drag_down") {
+            for e in list {
+                if let Some(blk) = b.block(e) {
+                    enabler_col[blk.id as usize] = bubble_drag_down;
+                }
+            }
+        }
+        BubblePostLut { water_source, enabler_col }
+    })
+}
+
+/// Vanilla `LevelChunk.postProcessGeneration` + `Blocks::postProcessAbove` -> `LiquidBlock.tick`
+/// -> `BubbleColumnBlock.updateColumn` for naturally generated `magma_block` and `soul_sand`.
+pub fn post_process_bubble_columns(chunk: &mut Chunk) {
+    let lut = bubble_post_lut();
+    let blocks = &rine_data::get().blocks;
+    let min_y = chunk.min_y();
+    let max_y = chunk.max_y();
+    let n_sec = chunk.sections.len();
+    let mut seeds: Vec<(i32, i32, i32, u16)> = Vec::new();
+
+    for si in 0..n_sec {
+        let sec = &chunk.sections[si];
+        if sec.non_air == 0 {
+            continue;
+        }
+        let y0 = min_y + (si as i32) * 16;
+        match &sec.blocks {
+            None => {
+                let bid = blocks.state(sec.single).block as usize;
+                let col = lut.enabler_col.get(bid).copied().unwrap_or(0);
+                if col == 0 || si + 1 >= n_sec {
+                    continue;
+                }
+                let above = &chunk.sections[si + 1];
+                match &above.blocks {
+                    None => {
+                        if above.single == lut.water_source {
+                            for i in 0..256usize {
+                                seeds.push(((i & 15) as i32, y0 + 16, ((i >> 4) & 15) as i32, col));
+                            }
+                        }
+                    }
+                    Some(arr) => {
+                        for (i, &ast) in arr.iter().take(256).enumerate() {
+                            if ast == lut.water_source {
+                                seeds.push(((i & 15) as i32, y0 + 16, ((i >> 4) & 15) as i32, col));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(arr) => {
+                for (i, &st) in arr.iter().enumerate() {
+                    let bid = blocks.state(st).block as usize;
+                    let col = lut.enabler_col.get(bid).copied().unwrap_or(0);
+                    if col == 0 {
+                        continue;
+                    }
+                    let is_water_above = if i < 3840 {
+                        arr[i + 256] == lut.water_source
+                    } else if si + 1 < n_sec {
+                        chunk.sections[si + 1].get(i & 255) == lut.water_source
+                    } else {
+                        false
+                    };
+                    if is_water_above {
+                        let lx = (i & 15) as i32;
+                        let ly = (i >> 8) as i32;
+                        let lz = ((i >> 4) & 15) as i32;
+                        seeds.push((lx, y0 + ly + 1, lz, col));
+                    }
+                }
+            }
+        }
+    }
+
+    for (lx, start_y, lz, col) in seeds {
+        let mut y = start_y;
+        while y <= max_y && chunk.get(lx, y, lz) == lut.water_source {
+            chunk.set(lx, y, lz, col);
+            y += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -530,9 +1165,9 @@ mod tests {
     fn generator_builds_and_bedrock_floor() {
         rine_data::init();
         let g = Generator::with_options(12345, true);
-        assert!(g.vegetation.is_some());
-        assert!(Generator::new(12345).vegetation.is_none(), "off by default");
-        let bedrock = g.ids.bedrock;
+        assert!(g.ow().vegetation.is_some());
+        assert!(Generator::new(12345).ow().vegetation.is_none(), "off by default");
+        let bedrock = g.ow().ids.bedrock;
         let mut total_non_air = 0u32;
         for &(x, z) in &[(0, 0), (5, -3), (-7, 11)] {
             let c = g.generate(ChunkPos::new(x, z));
@@ -569,12 +1204,12 @@ mod tests {
         rine_data::init();
         let g = Generator::with_options(42, true);
         let (x, _, z) = g.find_spawn();
-        let probed = g.reserved.lock().len();
+        let probed = g.ow().reserved.lock().len();
         assert!(probed > 0);
         let pos = ChunkPos::of_block(x, z);
-        let expect = blocks_of(&g.reserved.lock()[&pos].0);
+        let expect = blocks_of(&g.ow().reserved.lock()[&pos].0);
         assert_eq!(blocks_of(&g.generate(pos)), expect);
-        assert_eq!(g.reserved.lock().len(), probed - 1, "taken once");
+        assert_eq!(g.ow().reserved.lock().len(), probed - 1, "taken once");
     }
 
     #[test]
@@ -593,7 +1228,7 @@ mod tests {
     #[test]
     fn vanilla_pipeline_compiles() {
         rine_data::init();
-        assert!(Generator::with_options(7, true).vegetation.is_some(), "vanilla decoration fell back to the legacy generator");
+        assert!(Generator::with_options(7, true).ow().vegetation.is_some(), "vanilla decoration fell back to the legacy generator");
     }
 
     #[test]
@@ -639,7 +1274,7 @@ mod tests {
             for y in -50..40 {
                 for lx in 0..16 {
                     for lz in 0..16 {
-                        if c.get(lx, y, lz) == g.ids.air {
+                        if c.get(lx, y, lz) == g.ow().ids.air {
                             underground_air += 1;
                         }
                     }
@@ -654,18 +1289,19 @@ mod tests {
     fn from_worldgen_blocks_matches_grid_and_finish_bulk() {
         rine_data::init();
         let g = Generator::with_options(12345, true);
-        let pipeline = g.vegetation.as_ref().unwrap();
+        let ow = g.ow();
+        let pipeline = ow.vegetation.as_ref().unwrap();
         let pos = ChunkPos::new(2, -3);
         let generated = pipeline.full_chunk(pos.x, pos.z);
         let cb = &generated.blocks;
         let qh = (cb.height / 4) as usize;
-        let fast = Chunk::from_worldgen_blocks(pos, &cb.blocks, &g.vanilla_pal, &cb.biomes, &g.vanilla_bmap, qh);
+        let fast = Chunk::from_worldgen_blocks(pos, &cb.blocks, &ow.vanilla_pal, &cb.biomes, &ow.vanilla_bmap, qh);
 
         let mut legacy = Chunk::new(pos);
         for sy in 0..SECTIONS {
             let slice = &cb.blocks[sy * 4096..(sy + 1) * 4096];
             for (i, &raw) in slice.iter().enumerate() {
-                let st = g.vanilla_pal[raw as usize];
+                let st = ow.vanilla_pal[raw as usize];
                 if st != 0 {
                     let single = legacy.sections[sy].single;
                     let arc = legacy.sections[sy].blocks.get_or_insert_with(|| std::sync::Arc::new([single; 4096]));
@@ -677,7 +1313,7 @@ mod tests {
                     for qx in 0..4usize {
                         let gy = (sy * 4 + qy).min(qh - 1);
                         let bi = cb.biomes[(gy * 4 + qz) * 4 + qx];
-                        legacy.sections[sy].biomes[(qy << 4) | (qz << 2) | qx] = g.vanilla_bmap[bi as usize];
+                        legacy.sections[sy].biomes[(qy << 4) | (qz << 2) | qx] = ow.vanilla_bmap[bi as usize];
                     }
                 }
             }
@@ -692,6 +1328,72 @@ mod tests {
         assert_eq!(fast.world_surface, legacy.world_surface);
         assert_eq!(fast.motion_blocking, legacy.motion_blocking);
         assert_eq!(fast.motion_blocking_no_leaves, legacy.motion_blocking_no_leaves);
+    }
+
+    #[test]
+    fn nether_and_end_generate_light_encode_and_roundtrip() {
+        let data = rine_data::init();
+        let bedrock = data.blocks.default_state("bedrock");
+        let end_stone = data.blocks.default_state("end_stone");
+        let obsidian = data.blocks.default_state("obsidian");
+
+        let dir = std::env::temp_dir().join(format!("rine-dim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().to_string();
+
+        // Nether: 16 sections, y 0..255, bedrock floor & roof, no skylight, storage & anvil roundtrip
+        let ng = Generator::for_dim(42, false, &dir_s, DimensionId::Nether);
+        let mut nc = ng.generate(ChunkPos::new(0, 0));
+        assert_eq!(nc.dim, DimensionId::Nether);
+        assert_eq!(nc.sections.len(), 16);
+        assert_eq!(nc.min_y(), 0);
+        assert_eq!(nc.max_y(), 255);
+        for lx in 0..16 {
+            for lz in 0..16 {
+                assert_eq!(nc.get(lx, 0, lz), bedrock, "nether floor bedrock");
+                assert_eq!(nc.get(lx, 127, lz), bedrock, "nether roof bedrock");
+            }
+        }
+        crate::light::light_chunk(&mut nc);
+        assert!(nc.sections.iter().all(|s| s.sky.is_none()), "nether has no skylight");
+        let mut pkt = bytes::BytesMut::new();
+        crate::encode::encode_chunk_packet(&nc, &mut pkt);
+        assert!(!pkt.is_empty());
+
+        let nstore = crate::storage::RegionStore::open_dim(&dir_s, DimensionId::Nether);
+        nstore.save(&nc);
+        let loaded_nc = nstore.load(ChunkPos::new(0, 0)).expect("nether chunk loads");
+        assert_eq!(loaded_nc.dim, DimensionId::Nether);
+        assert_eq!(loaded_nc.sections.len(), 16);
+        assert_eq!(loaded_nc.get(0, 0, 0), bedrock);
+        assert_eq!(loaded_nc.get(0, 127, 0), bedrock);
+
+        let nbt = crate::anvil::export_chunk_nbt(&nc);
+        let imported_nc = crate::anvil::import_chunk_nbt_dim(ChunkPos::new(0, 0), DimensionId::Nether, &nbt).expect("nether anvil roundtrip");
+        assert_eq!(imported_nc.sections.len(), 16);
+        assert_eq!(imported_nc.get(0, 127, 0), bedrock);
+
+        // End: 16 sections, main island at (0,0), void at (20,0), spikes at radius 42
+        let eg = Generator::for_dim(42, false, &dir_s, DimensionId::End);
+        let mut ec = eg.generate(ChunkPos::new(0, 0));
+        assert_eq!(ec.dim, DimensionId::End);
+        assert_eq!(ec.sections.len(), 16);
+        let has_end_stone = (0..128).any(|y| (0..16).any(|x| (0..16).any(|z| ec.get(x, y, z) == end_stone)));
+        assert!(has_end_stone, "main end island at (0,0) must contain end_stone");
+        crate::light::light_chunk(&mut ec);
+        assert!(ec.sections[15].sky.is_some(), "end has skylight");
+
+        let void_c = eg.generate(ChunkPos::new(20, 0));
+        let void_non_air: u32 = void_c.sections.iter().map(|s| s.non_air as u32).sum();
+        assert_eq!(void_non_air, 0, "void ring chunk (20,0) must be empty");
+
+        let spikes = end::end_spikes_for_seed(42);
+        let s0 = spikes[0];
+        let sc = eg.generate(ChunkPos::of_block(s0.center_x, s0.center_z));
+        assert_eq!(sc.get(s0.center_x & 15, s0.height - 1, s0.center_z & 15), obsidian, "obsidian spike");
+        assert_eq!(sc.get(s0.center_x & 15, s0.height, s0.center_z & 15), bedrock, "spike bedrock top");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -753,5 +1455,112 @@ mod tests {
             save_us,
             load_us
         );
+    }
+
+    #[test]
+    fn nether_and_end_structures_generate_and_locate() {
+        let nether = Generator::for_dim(1592598566, true, "", DimensionId::Nether);
+        let fort = nether
+            .locate_structure(&["minecraft:fortress".to_string()], (0, 64, 0), 32)
+            .expect("nether fortress located");
+        assert_eq!(fort.0, "minecraft:fortress");
+        let bastion = nether
+            .locate_structure(&["minecraft:bastion_remnant".to_string()], (0, 64, 0), 32)
+            .expect("bastion located");
+        assert_eq!(bastion.0, "minecraft:bastion_remnant");
+        let (fc, _fticks, _fents) = nether.generate_full(ChunkPos::new(fort.1 .0 >> 4, fort.1 .2 >> 4));
+        let b = &rine_data::get().blocks;
+        let mut nether_bricks = 0usize;
+        for y in fc.min_y()..=fc.max_y() {
+            for z in 0..16 {
+                for x in 0..16 {
+                    if b.block_of(fc.get(x, y, z)).name == "minecraft:nether_bricks" {
+                        nether_bricks += 1;
+                    }
+                }
+            }
+        }
+        assert!(nether_bricks > 20, "expected nether_bricks in located fortress chunk, got {nether_bricks}");
+
+        let end = Generator::for_dim(1592598566, true, "", DimensionId::End);
+        let city = end
+            .locate_structure(&["minecraft:end_city".to_string()], (1500, 64, 1500), 64)
+            .expect("end city located");
+        assert_eq!(city.0, "minecraft:end_city");
+        let (ec, _eticks, _eents) = end.generate_full(ChunkPos::new(city.1 .0 >> 4, city.1 .2 >> 4));
+        let mut purpur = 0usize;
+        for y in ec.min_y()..=ec.max_y() {
+            for z in 0..16 {
+                for x in 0..16 {
+                    if b.block_of(ec.get(x, y, z)).name.contains("purpur") {
+                        purpur += 1;
+                    }
+                }
+            }
+        }
+        assert!(purpur > 20, "expected purpur blocks in located end_city chunk, got {purpur}");
+    }
+    #[test]
+    fn post_process_bubble_columns_converts_magma_and_soul_sand_columns() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let water = b.default_state("minecraft:water");
+        let flowing = b.with_prop(water, "level", "1").unwrap();
+        let magma = b.default_state("minecraft:magma_block");
+        let soul_sand = b.default_state("minecraft:soul_sand");
+        let bubble = b.default_state("minecraft:bubble_column");
+        let drag_down = b.with_prop(bubble, "drag", "true").unwrap();
+        let push_up = b.with_prop(bubble, "drag", "false").unwrap();
+
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
+        // Magma at section boundary y=15 with water sources y=16..=18 and flowing water at y=19.
+        chunk.set(2, 15, 2, magma);
+        chunk.set(2, 16, 2, water);
+        chunk.set(2, 17, 2, water);
+        chunk.set(2, 18, 2, water);
+        chunk.set(2, 19, 2, flowing);
+        chunk.set(2, 20, 2, water);
+
+        // Soul sand at y=60 with water sources y=61..=62.
+        chunk.set(5, 60, 5, soul_sand);
+        chunk.set(5, 61, 5, water);
+        chunk.set(5, 62, 5, water);
+
+        post_process_bubble_columns(&mut chunk);
+
+        assert_eq!(chunk.get(2, 16, 2), drag_down);
+        assert_eq!(chunk.get(2, 17, 2), drag_down);
+        assert_eq!(chunk.get(2, 18, 2), drag_down);
+        assert_eq!(chunk.get(2, 19, 2), flowing);
+        assert_eq!(chunk.get(2, 20, 2), water);
+
+        assert_eq!(chunk.get(5, 61, 5), push_up);
+        assert_eq!(chunk.get(5, 62, 5), push_up);
+    }
+
+    #[test]
+    fn noise_spawn_finder_matches_vanilla_spiral_across_10_seeds() {
+        let seeds: [i64; 10] = [0, 1, 42, 12345, -12345, 2024, 1592598566, 987654321, -7777777, 314159265];
+        for seed in seeds {
+            let ow = rine_worldgen::Overworld::new(seed);
+            let (sx, sz) = ow.find_spawn_position();
+            // Spiral search max radius is 2048 + 512 = 2560 around (0, 0).
+            assert!(sx.abs() <= 2560 && sz.abs() <= 2560, "seed {seed}: ({sx},{sz}) out of spiral bounds");
+            // Selected spawn must have fitness <= origin fitness (never worse than (0, 0)).
+            let f_spawn = ow.spawn_fitness_at(sx, sz);
+            let f_origin = ow.spawn_fitness_at(0, 0);
+            assert!(
+                f_spawn <= f_origin,
+                "seed {seed}: spawn ({sx},{sz}) fitness {f_spawn} worse than origin {f_origin}"
+            );
+            // Determinism check.
+            assert_eq!(ow.find_spawn_position(), (sx, sz));
+        }
+        // Also verify Generator::find_spawn lands on solid dry ground near NoiseSpawnFinder target.
+        let gen = Generator::with_options(12345, true);
+        let (tx, tz) = gen.find_spawn_xz();
+        let (sx, sy, sz) = gen.find_spawn();
+        assert!((sx - tx).abs() <= 16 * 17 && (sz - tz).abs() <= 16 * 17);
+        assert!(sy > SEA_LEVEL);
     }
 }

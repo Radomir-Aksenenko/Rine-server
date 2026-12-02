@@ -9,7 +9,8 @@
 //! - Both vanilla 26.3 block-state palette entries (`"minecraft:stone"` or
 //!   `{ id, properties }`) and 1.18–1.21.x entries (`{ Name, Properties }`).
 
-use crate::chunk::{full_sky_arc, BlockEntity, Chunk, ChunkPos, Section, HEIGHT, MAX_Y, MIN_Y, SECTIONS};
+use crate::chunk::{full_sky_arc, BlockEntity, Chunk, ChunkPos, ChunkStatus, ChunkStructures, SavedTick, Section};
+use crate::dim::DimensionId;
 use ahash::AHashMap;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
@@ -36,7 +37,6 @@ const HEADER_BYTES: usize = HEADER_SECTORS * SECTOR;
 const MAX_OPEN_REGIONS: usize = 64;
 const MAX_COMPRESSED_CHUNK: usize = 32 * 1024 * 1024;
 const MAX_UNCOMPRESSED_NBT: usize = 16 * 1024 * 1024;
-const MIN_SECTION_Y: i32 = MIN_Y >> 4; // -4
 const HEIGHTMAP_LONGS: usize = 37;
 
 const VER_GZIP: u8 = 1;
@@ -468,6 +468,7 @@ impl CachedAnvilRegion {
 
 /// Thread-safe bounded cache of open vanilla Anvil `.mca` region files.
 pub struct AnvilStore {
+    dim: DimensionId,
     dirs: Vec<PathBuf>,
     regions: RwLock<AHashMap<(i32, i32), Option<Arc<CachedAnvilRegion>>>>,
     clock: AtomicU64,
@@ -477,28 +478,57 @@ impl AnvilStore {
     /// Opens Anvil overworld region directories under `world_dir`.
     /// Checks vanilla 26.3 (`dimensions/minecraft/overworld/region`) first, then `region`.
     pub fn open(world_dir: &str) -> Self {
+        Self::open_dim(world_dir, DimensionId::Overworld)
+    }
+
+    /// Opens Anvil region directories for `dim` under `world_dir`.
+    /// Checks vanilla 26.3 (`dimensions/minecraft/<dim>/region`) first, then legacy (`region`, `DIM-1/region`, `DIM1/region`).
+    pub fn open_dim(world_dir: &str, dim: DimensionId) -> Self {
         let base = PathBuf::from(world_dir);
-        let dirs = vec![
-            base.join("dimensions").join("minecraft").join("overworld").join("region"),
-            base.join("region"),
-        ];
-        Self { dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+        let mut dirs = vec![base.join(dim.storage_subpath()).join("region")];
+        match dim.legacy_dir() {
+            Some(legacy) => dirs.push(base.join(legacy).join("region")),
+            None => dirs.push(base.join("region")),
+        }
+        Self { dim, dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
     }
 
     /// Opens Anvil overworld entity region directories under `world_dir`.
     /// Checks vanilla 26.3 (`dimensions/minecraft/overworld/entities`) first, then `entities`.
     pub fn open_entities(world_dir: &str) -> Self {
+        Self::open_entities_dim(world_dir, DimensionId::Overworld)
+    }
+
+    /// Opens Anvil entity region directories for `dim` under `world_dir`.
+    pub fn open_entities_dim(world_dir: &str, dim: DimensionId) -> Self {
         let base = PathBuf::from(world_dir);
-        let dirs = vec![
-            base.join("dimensions").join("minecraft").join("overworld").join("entities"),
-            base.join("entities"),
-        ];
-        Self { dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+        let mut dirs = vec![base.join(dim.storage_subpath()).join("entities")];
+        match dim.legacy_dir() {
+            Some(legacy) => dirs.push(base.join(legacy).join("entities")),
+            None => dirs.push(base.join("entities")),
+        }
+        Self { dim, dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+    }
+
+    /// Opens Anvil overworld POI region directories (`poi/r.<rx>.<rz>.mca`).
+    pub fn open_poi(world_dir: &str) -> Self {
+        Self::open_poi_dim(world_dir, DimensionId::Overworld)
+    }
+
+    /// Opens Anvil POI region directories (`dimensions/minecraft/<dim>/poi/r.<rx>.<rz>.mca`).
+    pub fn open_poi_dim(world_dir: &str, dim: DimensionId) -> Self {
+        let base = PathBuf::from(world_dir);
+        let mut dirs = vec![base.join(dim.storage_subpath()).join("poi")];
+        match dim.legacy_dir() {
+            Some(legacy) => dirs.push(base.join(legacy).join("poi")),
+            None => dirs.push(base.join("poi")),
+        }
+        Self { dim, dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
     }
 
     /// Opens a single `.mca` region directory directly.
     pub fn open_region_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dirs: vec![dir.into()], regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+        Self { dim: DimensionId::Overworld, dirs: vec![dir.into()], regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
     }
 
     fn resolve_existing_path(&self, (rx, rz): (i32, i32)) -> Option<PathBuf> {
@@ -587,7 +617,7 @@ impl AnvilStore {
             let mut r = Reader::new(&sc.raw);
             let mut acc = Accounter::new(Accounter::UNCOMPRESSED_QUOTA);
             let (_, root) = read_named_with(&mut r, &mut acc).ok()??;
-            import_chunk_nbt_with(pos, &root, sc)
+            import_chunk_nbt_with(pos, self.dim, &root, sc)
         })
     }
 
@@ -660,21 +690,35 @@ impl AnvilStore {
 
 /// Decodes a parsed Anvil chunk root NBT compound into a `Chunk`.
 pub fn import_chunk_nbt(pos: ChunkPos, root: &Tag) -> Option<Chunk> {
-    with_anvil_scratch(|sc| import_chunk_nbt_with(pos, root, sc))
+    import_chunk_nbt_dim(pos, DimensionId::Overworld, root)
 }
 
-fn import_chunk_nbt_with(pos: ChunkPos, root: &Tag, sc: &mut AnvilScratch) -> Option<Chunk> {
-    let status = match root.get("Status")? {
+/// Decodes a parsed Anvil chunk root NBT compound for `dim` into a `Chunk`.
+pub fn import_chunk_nbt_dim(pos: ChunkPos, dim: DimensionId, root: &Tag) -> Option<Chunk> {
+    with_anvil_scratch(|sc| import_chunk_nbt_with(pos, dim, root, sc))
+}
+
+fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut AnvilScratch) -> Option<Chunk> {
+    let status_str = match root.get("Status")? {
         Tag::String(s) => s.as_str(),
         _ => return None,
     };
-    if status != "minecraft:full" && status != "full" {
+    let chunk_status = ChunkStatus::parse(status_str)?;
+    // Pre-terrain proto chunks (`empty`, `structure_starts`, `structure_references`, `biomes`) have
+    // no generated terrain yet; returning `None` lets the generator build them cleanly.
+    // Post-terrain statuses (`terrain`, `features`, `initialize_light`, `light`, `spawn`, `full`)
+    // preserve all blocks, biomes, structures, ticks, and block entities without discarding data.
+    if !chunk_status.has_terrain() {
         return None;
     }
 
+    let n_sec = dim.sections();
+    let min_sec_y = dim.min_section_y();
+    let min_y = dim.min_y();
+    let max_y = dim.max_y();
     let plains = lut().plains_biome;
-    let mut sections = Vec::with_capacity(SECTIONS);
-    for _ in 0..SECTIONS {
+    let mut sections = Vec::with_capacity(n_sec);
+    for _ in 0..n_sec {
         sections.push(Section { biomes: [plains; 64], ..Section::default() });
     }
 
@@ -682,6 +726,8 @@ fn import_chunk_nbt_with(pos: ChunkPos, root: &Tag, sc: &mut AnvilScratch) -> Op
     let biome_reg = data.registries.find("minecraft:worldgen/biome");
     let mut has_starlight = root.get("starlight.light_version").is_some();
     let mut loaded_light_sections = 0usize;
+    let mut block_light_below: Option<Arc<[u8; 2048]>> = None;
+    let mut block_light_above: Option<Arc<[u8; 2048]>> = None;
 
     if let Some(Tag::List(sec_tags)) = root.get("sections") {
         for st_tag in sec_tags {
@@ -693,8 +739,25 @@ fn import_chunk_nbt_with(pos: ChunkPos, root: &Tag, sc: &mut AnvilScratch) -> Op
             if st_tag.get("starlight.skylight_state").is_some() || st_tag.get("starlight.blocklight_state").is_some() {
                 has_starlight = true;
             }
-            let sy_idx = sy_world - MIN_SECTION_Y;
-            if sy_idx < 0 || sy_idx >= SECTIONS as i32 {
+            let sy_idx = sy_world - min_sec_y;
+            if sy_idx == -1 || sy_idx == n_sec as i32 {
+                if let Some(Tag::ByteArray(bl)) = st_tag.get("BlockLight") {
+                    if bl.len() == 2048 {
+                        let bytes: &[u8; 2048] = unsafe { &*(bl.as_ptr() as *const [u8; 2048]) };
+                        if !is_all_byte(bytes, 0x00) {
+                            let arc = alloc_nibble_arc(bytes);
+                            if sy_idx == -1 {
+                                block_light_below = Some(arc);
+                            } else {
+                                block_light_above = Some(arc);
+                            }
+                        }
+                        loaded_light_sections += 1;
+                    }
+                }
+                continue;
+            }
+            if sy_idx < 0 || sy_idx >= n_sec as i32 {
                 continue;
             }
             let sec = &mut sections[sy_idx as usize];
@@ -705,15 +768,17 @@ fn import_chunk_nbt_with(pos: ChunkPos, root: &Tag, sc: &mut AnvilScratch) -> Op
             if let Some(biomes) = st_tag.get("biomes") {
                 decode_biomes(biomes, &mut sec.biomes, &mut sc.biome_pal, biome_reg, plains);
             }
-            if let Some(Tag::ByteArray(sky)) = st_tag.get("SkyLight") {
-                if sky.len() == 2048 {
-                    let bytes: &[u8; 2048] = unsafe { &*(sky.as_ptr() as *const [u8; 2048]) };
-                    if is_all_byte(bytes, 0xFF) {
-                        sec.sky = Some(full_sky_arc());
-                    } else if !is_all_byte(bytes, 0x00) {
-                        sec.sky = Some(alloc_nibble_arc(bytes));
+            if dim.has_skylight() {
+                if let Some(Tag::ByteArray(sky)) = st_tag.get("SkyLight") {
+                    if sky.len() == 2048 {
+                        let bytes: &[u8; 2048] = unsafe { &*(sky.as_ptr() as *const [u8; 2048]) };
+                        if is_all_byte(bytes, 0xFF) {
+                            sec.sky = Some(full_sky_arc());
+                        } else if !is_all_byte(bytes, 0x00) {
+                            sec.sky = Some(alloc_nibble_arc(bytes));
+                        }
+                        loaded_light_sections += 1;
                     }
-                    loaded_light_sections += 1;
                 }
             }
             if let Some(Tag::ByteArray(bl)) = st_tag.get("BlockLight") {
@@ -728,21 +793,42 @@ fn import_chunk_nbt_with(pos: ChunkPos, root: &Tag, sc: &mut AnvilScratch) -> Op
         }
     }
 
+    let last_update = long_field(root, "LastUpdate").unwrap_or(0);
+    let inhabited_time = long_field(root, "InhabitedTime").unwrap_or(0);
+    let block_ticks = decode_saved_ticks(root.get("block_ticks"), pos);
+    let fluid_ticks = decode_saved_ticks(root.get("fluid_ticks"), pos);
+    let structures = decode_structures(root.get("structures"), pos);
+
     let mut chunk = Chunk {
         pos,
+        dim,
         sections,
         motion_blocking: [0; 256],
         world_surface: [0; 256],
         motion_blocking_no_leaves: [0; 256],
+        ocean_floor: [0; 256],
         version: 1,
-        dirty: false,
+        dirty: chunk_status != ChunkStatus::Full,
+        light_complete: false,
         block_entities: Vec::new(),
+        last_update,
+        inhabited_time,
+        status: chunk_status,
+        block_ticks,
+        fluid_ticks,
+        structures,
+        block_light_below,
+        block_light_above,
+        sky_light_sources: [(min_y - 1) as i16; 256],
+        sky_sources_version: u64::MAX,
     };
 
+    let height = dim.height() as u64;
     let hm_ok = if let Some(hm_tag) = root.get("Heightmaps") {
-        unpack_heightmap(hm_tag, "WORLD_SURFACE", &mut chunk.world_surface)
-            && unpack_heightmap(hm_tag, "MOTION_BLOCKING", &mut chunk.motion_blocking)
-            && unpack_heightmap(hm_tag, "MOTION_BLOCKING_NO_LEAVES", &mut chunk.motion_blocking_no_leaves)
+        unpack_heightmap(hm_tag, "WORLD_SURFACE", height, &mut chunk.world_surface)
+            && unpack_heightmap(hm_tag, "MOTION_BLOCKING", height, &mut chunk.motion_blocking)
+            && unpack_heightmap(hm_tag, "MOTION_BLOCKING_NO_LEAVES", height, &mut chunk.motion_blocking_no_leaves)
+            && unpack_heightmap(hm_tag, "OCEAN_FLOOR", height, &mut chunk.ocean_floor)
     } else {
         false
     };
@@ -767,7 +853,7 @@ fn import_chunk_nbt_with(pos: ChunkPos, root: &Tag, sc: &mut AnvilScratch) -> Op
                 let (Some(wx), Some(wy), Some(wz)) = (int_field(raw_be, "x"), int_field(raw_be, "y"), int_field(raw_be, "z")) else {
                     continue;
                 };
-                if wx - chunk_min_x < 0 || wx - chunk_min_x >= 16 || wz - chunk_min_z < 0 || wz - chunk_min_z >= 16 || !(MIN_Y..=MAX_Y).contains(&wy) {
+                if wx - chunk_min_x < 0 || wx - chunk_min_x >= 16 || wz - chunk_min_z < 0 || wz - chunk_min_z >= 16 || !(min_y..=max_y).contains(&wy) {
                     continue;
                 }
                 let nbt = match raw_be {
@@ -792,12 +878,109 @@ fn import_chunk_nbt_with(pos: ChunkPos, root: &Tag, sc: &mut AnvilScratch) -> Op
         }
     }
 
-    let is_light_on = matches!(root.get("isLightOn"), Some(Tag::Byte(v)) if *v != 0);
+    let is_light_on = chunk_status.is_or_after(ChunkStatus::Light)
+        && matches!(root.get("isLightOn"), Some(Tag::Byte(v)) if *v != 0);
     if !is_light_on || has_starlight || loaded_light_sections == 0 {
         crate::light::light_chunk(&mut chunk);
+        chunk.light_complete = false;
+    } else {
+        chunk.light_complete = true;
     }
 
     Some(chunk)
+}
+
+#[inline]
+fn long_field(tag: &Tag, key: &str) -> Option<i64> {
+    match tag.get(key)? {
+        Tag::Long(v) => Some(*v),
+        Tag::Int(v) => Some(i64::from(*v)),
+        Tag::Short(v) => Some(i64::from(*v)),
+        Tag::Byte(v) => Some(i64::from(*v)),
+        _ => None,
+    }
+}
+
+/// `SavedTick.filterTickListForChunk` (`world/ticks/SavedTick.java`).
+fn decode_saved_ticks(tag: Option<&Tag>, pos: ChunkPos) -> Vec<SavedTick> {
+    let Some(Tag::List(list)) = tag else { return Vec::new() };
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        let Some(id) = entry.get_str("i") else { continue };
+        let (Some(x), Some(y), Some(z)) = (int_field(entry, "x"), int_field(entry, "y"), int_field(entry, "z")) else {
+            continue;
+        };
+        if (x >> 4) != pos.x || (z >> 4) != pos.z {
+            continue;
+        }
+        let delay = int_field(entry, "t").unwrap_or(0);
+        let priority = int_field(entry, "p").unwrap_or(0);
+        out.push(SavedTick { id: id.to_string(), x, y, z, delay, priority });
+    }
+    out
+}
+
+fn encode_saved_ticks(ticks: &[SavedTick]) -> Tag {
+    let mut list = Vec::with_capacity(ticks.len());
+    for t in ticks {
+        list.push(
+            Tag::compound()
+                .with("i", Tag::String(t.id.clone()))
+                .with("x", Tag::Int(t.x))
+                .with("y", Tag::Int(t.y))
+                .with("z", Tag::Int(t.z))
+                .with("t", Tag::Int(t.delay))
+                .with("p", Tag::Int(t.priority)),
+        );
+    }
+    Tag::List(list)
+}
+
+/// `SerializableChunkData.unpackStructureStart` + `unpackStructureReferences`.
+fn decode_structures(tag: Option<&Tag>, pos: ChunkPos) -> ChunkStructures {
+    let Some(s_tag) = tag else { return ChunkStructures::default() };
+    let mut starts = Vec::new();
+    if let Some(Tag::Compound(entries)) = s_tag.get("starts") {
+        for (k, v) in entries {
+            if matches!(v, Tag::Compound(_)) {
+                starts.push((k.clone(), v.clone()));
+            }
+        }
+    }
+    let mut references = Vec::new();
+    if let Some(Tag::Compound(entries)) = s_tag.get("References") {
+        for (k, v) in entries {
+            if let Tag::LongArray(arr) = v {
+                let valid: Vec<i64> = arr
+                    .iter()
+                    .copied()
+                    .filter(|&packed| {
+                        let rx = (packed & 0xFFFF_FFFF) as i32;
+                        let rz = ((packed as u64) >> 32) as i32;
+                        (rx - pos.x).abs().max((rz - pos.z).abs()) <= 8
+                    })
+                    .collect();
+                if !valid.is_empty() {
+                    references.push((k.clone(), valid));
+                }
+            }
+        }
+    }
+    ChunkStructures { starts, references }
+}
+
+/// `SerializableChunkData.packStructureData`.
+fn encode_structures(structures: &ChunkStructures) -> Tag {
+    let starts_tag = Tag::Compound(structures.starts.clone());
+    let mut ref_entries = Vec::with_capacity(structures.references.len());
+    for (k, arr) in &structures.references {
+        if !arr.is_empty() {
+            ref_entries.push((k.clone(), Tag::LongArray(arr.clone())));
+        }
+    }
+    Tag::compound()
+        .with("starts", starts_tag)
+        .with("References", Tag::Compound(ref_entries))
 }
 
 #[inline]
@@ -1106,7 +1289,7 @@ fn decode_biomes(
     }
 }
 
-fn unpack_heightmap(hm_tag: &Tag, key: &str, dst: &mut [u16; 256]) -> bool {
+fn unpack_heightmap(hm_tag: &Tag, key: &str, max_height: u64, dst: &mut [u16; 256]) -> bool {
     let Some(Tag::LongArray(longs)) = hm_tag.get(key) else {
         return false;
     };
@@ -1120,7 +1303,7 @@ fn unpack_heightmap(hm_tag: &Tag, key: &str, dst: &mut [u16; 256]) -> bool {
             if col >= 256 {
                 break;
             }
-            dst[col] = (w & 0x1FF).min(HEIGHT as u64) as u16;
+            dst[col] = (w & 0x1FF).min(max_height) as u16;
             w >>= 9;
         }
     }
@@ -1274,11 +1457,20 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
     let biome_reg = data.registries.find("minecraft:worldgen/biome");
     let be_reg = data.registries.find("minecraft:block_entity_type");
 
+    let min_sec_y = chunk.min_section_y();
     let mut is_light_on = false;
-    let mut section_tags = Vec::with_capacity(SECTIONS);
+    let mut section_tags = Vec::with_capacity(chunk.sections.len() + 2);
+    if let Some(bl) = &chunk.block_light_below {
+        is_light_on = true;
+        section_tags.push(
+            Tag::compound()
+                .with("Y", Tag::Byte((min_sec_y - 1) as i8))
+                .with("BlockLight", Tag::ByteArray(bl.iter().map(|&b| b as i8).collect())),
+        );
+    }
     for (sy, s) in chunk.sections.iter().enumerate() {
         let mut fields = Vec::with_capacity(5);
-        fields.push(("Y".into(), Tag::Byte((MIN_SECTION_Y + sy as i32) as i8)));
+        fields.push(("Y".into(), Tag::Byte((min_sec_y + sy as i32) as i8)));
         fields.push(("block_states".into(), encode_block_states_nbt(s, &data.blocks)));
         fields.push(("biomes".into(), encode_biomes_nbt(&s.biomes, biome_reg)));
         if let Some(sky) = &s.sky {
@@ -1290,6 +1482,14 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
             fields.push(("BlockLight".into(), Tag::ByteArray(bl.iter().map(|&b| b as i8).collect())));
         }
         section_tags.push(Tag::Compound(fields));
+    }
+    if let Some(bl) = &chunk.block_light_above {
+        is_light_on = true;
+        section_tags.push(
+            Tag::compound()
+                .with("Y", Tag::Byte((min_sec_y + chunk.sections.len() as i32) as i8))
+                .with("BlockLight", Tag::ByteArray(bl.iter().map(|&b| b as i8).collect())),
+        );
     }
 
     let mut be_tags = Vec::with_capacity(chunk.block_entities.len());
@@ -1314,22 +1514,23 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
     let heightmaps = Tag::compound()
         .with("WORLD_SURFACE", Tag::LongArray(pack_heightmap(&chunk.world_surface)))
         .with("MOTION_BLOCKING", Tag::LongArray(pack_heightmap(&chunk.motion_blocking)))
-        .with("MOTION_BLOCKING_NO_LEAVES", Tag::LongArray(pack_heightmap(&chunk.motion_blocking_no_leaves)));
+        .with("MOTION_BLOCKING_NO_LEAVES", Tag::LongArray(pack_heightmap(&chunk.motion_blocking_no_leaves)))
+        .with("OCEAN_FLOOR", Tag::LongArray(pack_heightmap(&chunk.ocean_floor)));
 
     let mut root = Tag::compound()
         .with("DataVersion", Tag::Int(DATA_VERSION_26_3))
         .with("xPos", Tag::Int(chunk.pos.x))
-        .with("yPos", Tag::Int(MIN_SECTION_Y))
+        .with("yPos", Tag::Int(min_sec_y))
         .with("zPos", Tag::Int(chunk.pos.z))
-        .with("LastUpdate", Tag::Long(0))
-        .with("InhabitedTime", Tag::Long(0))
-        .with("Status", Tag::String("minecraft:full".into()))
+        .with("LastUpdate", Tag::Long(chunk.last_update))
+        .with("InhabitedTime", Tag::Long(chunk.inhabited_time))
+        .with("Status", Tag::String(chunk.status.as_str().into()))
         .with("sections", Tag::List(section_tags))
         .with("block_entities", Tag::List(be_tags))
-        .with("block_ticks", Tag::List(Vec::new()))
-        .with("fluid_ticks", Tag::List(Vec::new()))
+        .with("block_ticks", encode_saved_ticks(&chunk.block_ticks))
+        .with("fluid_ticks", encode_saved_ticks(&chunk.fluid_ticks))
         .with("Heightmaps", heightmaps)
-        .with("structures", Tag::compound().with("starts", Tag::compound()).with("References", Tag::compound()));
+        .with("structures", encode_structures(&chunk.structures));
     if is_light_on {
         root = root.with("isLightOn", Tag::Byte(1));
     }
@@ -1337,469 +1538,5 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chunk::{is_full_sky_arc, idx};
-    use crate::encode::encode_chunk_packet;
-    use crate::storage::RegionStore;
-    use bytes::BytesMut;
-    use flate2::write::GzEncoder;
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("rine-anvil-{tag}-{}-{nanos}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn vanilla_world_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("vanilla-data")
-            .join("run")
-            .join("world")
-    }
-
-    fn assert_chunks_equal(a: &Chunk, b: &Chunk) {
-        assert_eq!(a.pos, b.pos);
-        assert_eq!(a.world_surface, b.world_surface);
-        assert_eq!(a.motion_blocking, b.motion_blocking);
-        assert_eq!(a.motion_blocking_no_leaves, b.motion_blocking_no_leaves);
-        assert_eq!(a.block_entities.len(), b.block_entities.len());
-        for (be_a, be_b) in a.block_entities.iter().zip(b.block_entities.iter()) {
-            assert_eq!((be_a.x, be_a.y, be_a.z, be_a.type_id), (be_b.x, be_b.y, be_b.z, be_b.type_id));
-            assert_eq!(be_a.nbt, be_b.nbt);
-        }
-        for (sy, (sa, sb)) in a.sections.iter().zip(b.sections.iter()).enumerate() {
-            assert_eq!(sa.non_air, sb.non_air, "section {sy} non_air");
-            assert_eq!(sa.fluids, sb.fluids, "section {sy} fluids");
-            assert_eq!(sa.ticking, sb.ticking, "section {sy} ticking");
-            assert_eq!(sa.biomes, sb.biomes, "section {sy} biomes");
-            for i in 0..4096 {
-                assert_eq!(sa.get(i), sb.get(i), "section {sy} cell {i}");
-            }
-            assert_eq!(sa.sky.as_deref(), sb.sky.as_deref(), "section {sy} sky light");
-            assert_eq!(sa.block_light.as_deref(), sb.block_light.as_deref(), "section {sy} block light");
-        }
-    }
-
-    fn write_custom_mca_entry(mca_path: &Path, pos: ChunkPos, version_byte: u8, payload: &[u8]) {
-        let mut rf = AnvilRegionFile::open_or_create(mca_path).unwrap();
-        let slot = region_slot(pos);
-        let total = 5 + payload.len();
-        let need = total.div_ceil(SECTOR).max(1);
-        let off = rf.alloc_sectors(need);
-        let mut sec_buf = vec![0u8; need * SECTOR];
-        sec_buf[..4].copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
-        sec_buf[4] = version_byte;
-        sec_buf[5..5 + payload.len()].copy_from_slice(payload);
-        rf.file.seek(SeekFrom::Start(off as u64 * SECTOR as u64)).unwrap();
-        rf.file.write_all(&sec_buf).unwrap();
-        let loc = ((off as u32) << 8) | (need as u32);
-        rf.file.seek(SeekFrom::Start((slot * 4) as u64)).unwrap();
-        rf.file.write_all(&loc.to_be_bytes()).unwrap();
-        rf.file.sync_all().unwrap();
-    }
-
-    fn encode_lz4_java_stream(raw: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for chunk in raw.chunks(16 * 1024) {
-            let comp = lz4_flex::block::compress(chunk);
-            out.extend_from_slice(LZ4_BLOCK_MAGIC);
-            out.push(LZ4_METHOD_LZ4 | 0x06);
-            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&comp);
-        }
-        // Append one empty-raw-block terminator frame.
-        out.extend_from_slice(LZ4_BLOCK_MAGIC);
-        out.push(LZ4_METHOD_RAW);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out
-    }
-
-    #[test]
-    fn vanilla_26_3_real_region_loads_and_encodes_and_roundtrips() {
-        rine_data::init();
-        let wdir = vanilla_world_dir();
-        if !wdir.is_dir() {
-            return;
-        }
-        let store = AnvilStore::open(&wdir.to_string_lossy());
-        let coords = store.list_chunks_in_region(0, 0);
-        assert!(coords.len() > 100, "expected real vanilla chunks in r.0.0.mca, got {}", coords.len());
-
-        let bedrock = rine_data::get().blocks.default_state("minecraft:bedrock");
-        let blocks = &rine_data::get().blocks;
-        let mut full_loaded = 0usize;
-        let mut saw_prop_state = false;
-        let mut saw_be = false;
-        let mut sample_chunk = None;
-        let mut pkt_buf = BytesMut::with_capacity(64 * 1024);
-
-        for pos in coords {
-            if let Some(chunk) = store.load_chunk(pos) {
-                full_loaded += 1;
-                assert_eq!(chunk.get(0, MIN_Y, 0), bedrock, "chunk {pos:?} missing bedrock floor at y=-64");
-                assert!(chunk.sections.iter().any(|s| s.non_air > 0), "chunk {pos:?} decoded empty");
-                assert!(chunk.world_surface.iter().any(|&h| h > 0), "chunk {pos:?} empty heightmap");
-                assert!(chunk.sections.iter().any(|s| s.sky.is_some()), "chunk {pos:?} missing sky light");
-                for sec in &chunk.sections {
-                    if let Some(arr) = &sec.blocks {
-                        for &st in arr.iter() {
-                            if st != blocks.block_of(st).default_state as u16 {
-                                saw_prop_state = true;
-                                break;
-                            }
-                        }
-                    }
-                    if saw_prop_state {
-                        break;
-                    }
-                }
-                if !chunk.block_entities.is_empty() {
-                    saw_be = true;
-                }
-                pkt_buf.clear();
-                encode_chunk_packet(&chunk, &mut pkt_buf);
-                assert!(pkt_buf.len() > 256);
-                if sample_chunk.is_none() || (!chunk.block_entities.is_empty() && full_loaded < 64) {
-                    sample_chunk = Some(chunk);
-                }
-            }
-        }
-        assert!(full_loaded >= 64, "only loaded {full_loaded} full chunks from vanilla 26.3 r.0.0.mca");
-        assert!(saw_prop_state, "expected non-default block states in vanilla 26.3 region");
-        assert!(saw_be || full_loaded >= 64);
-
-        // Save the real vanilla chunk into a fresh temp AnvilStore and verify full roundtrip fidelity.
-        let orig = sample_chunk.expect("sample chunk");
-        let tmp = temp_dir("real-rt");
-        let out_store = AnvilStore::open(&tmp.to_string_lossy());
-        out_store.save_chunk(&orig).unwrap();
-        out_store.flush();
-
-        let reloaded_store = AnvilStore::open(&tmp.to_string_lossy());
-        let reloaded = reloaded_store.load_chunk(orig.pos).expect("reloaded chunk");
-        assert_chunks_equal(&orig, &reloaded);
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn anvil_codecs_gzip_zlib_none_lz4_and_external_mcc() {
-        rine_data::init();
-        let dir = temp_dir("codecs");
-        let region_dir = dir.join("region");
-        std::fs::create_dir_all(&region_dir).unwrap();
-        let mca = region_dir.join("r.0.0.mca");
-
-        let stone = rine_data::get().blocks.default_state("minecraft:stone");
-        let oak_log_x = rine_data::get().blocks.parse_state("minecraft:oak_log[axis=x]").unwrap();
-
-        for (idx_case, ver) in [VER_GZIP, VER_ZLIB, VER_NONE, VER_LZ4, VER_ZLIB | EXTERNAL_FLAG].into_iter().enumerate() {
-            let pos = ChunkPos::new(idx_case as i32, 0);
-            let mut c = Chunk::new(pos);
-            c.set(1, 0, 1, stone);
-            c.set(2, 1, 2, oak_log_x);
-            c.finish_bulk();
-            crate::light::light_chunk(&mut c);
-
-            let mut raw = Vec::new();
-            export_chunk_nbt(&c).write_named(&mut raw, "");
-
-            match ver {
-                VER_GZIP => {
-                    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-                    gz.write_all(&raw).unwrap();
-                    let payload = gz.finish().unwrap();
-                    write_custom_mca_entry(&mca, pos, VER_GZIP, &payload);
-                }
-                VER_ZLIB => {
-                    let mut zl = ZlibEncoder::new(Vec::new(), Compression::fast());
-                    zl.write_all(&raw).unwrap();
-                    let payload = zl.finish().unwrap();
-                    write_custom_mca_entry(&mca, pos, VER_ZLIB, &payload);
-                }
-                VER_NONE => {
-                    write_custom_mca_entry(&mca, pos, VER_NONE, &raw);
-                }
-                VER_LZ4 => {
-                    let payload = encode_lz4_java_stream(&raw);
-                    write_custom_mca_entry(&mca, pos, VER_LZ4, &payload);
-                }
-                v if v == (VER_ZLIB | EXTERNAL_FLAG) => {
-                    let mut zl = ZlibEncoder::new(Vec::new(), Compression::fast());
-                    zl.write_all(&raw).unwrap();
-                    let ext_payload = zl.finish().unwrap();
-                    let ext_path = region_dir.join(format!("c.{}.{}.mcc", pos.x, pos.z));
-                    std::fs::write(&ext_path, &ext_payload).unwrap();
-                    write_custom_mca_entry(&mca, pos, v, &[]);
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        let store = AnvilStore::open(&dir.to_string_lossy());
-        for idx_case in 0..5i32 {
-            let loaded = store.load_chunk(ChunkPos::new(idx_case, 0)).unwrap_or_else(|| panic!("codec idx {idx_case} failed"));
-            assert_eq!(loaded.get(1, 0, 1), stone);
-            assert_eq!(loaded.get(2, 1, 2), oak_log_x);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn anvil_block_palettes_26_3_legacy_and_wide_plus_biomes() {
-        rine_data::init();
-        let pos = ChunkPos::new(-2, 5);
-        let reg = &rine_data::get().blocks;
-        let biome_reg = rine_data::get().registries.synced("minecraft:worldgen/biome");
-        let desert_id = biome_reg.id("minecraft:desert").unwrap() as u8;
-        let forest_id = biome_reg.id("minecraft:forest").unwrap() as u8;
-        let taiga_id = biome_reg.id("minecraft:taiga").unwrap() as u8;
-        let plains_id = biome_reg.id("minecraft:plains").unwrap() as u8;
-
-        // Build >260 distinct block states in section Y=-4 (idx 0) to force 9-bit block palette,
-        // legacy { Name, Properties } in section Y=-3 (idx 1), single-entry stone in Y=-2 (idx 2),
-        // and 2-bit biomes in Y=-3.
-        let mut wide_states = Vec::with_capacity(300);
-        for blk in &reg.blocks {
-            if wide_states.len() >= 280 {
-                break;
-            }
-            if !blk.name.contains("air") {
-                wide_states.push(blk.default_state as u16);
-            }
-        }
-        let pal_9_tags: Vec<Tag> = wide_states.iter().map(|&st| encode_block_state_tag(st, reg)).collect();
-        let bits9 = 9usize;
-        let per_long9 = 64 / bits9;
-        let mut data9 = Vec::with_capacity(4096usize.div_ceil(per_long9));
-        let mut cell = 0usize;
-        for _ in 0..4096usize.div_ceil(per_long9) {
-            let mut w = 0u64;
-            for k in 0..per_long9 {
-                if cell >= 4096 {
-                    break;
-                }
-                let pidx = (cell % wide_states.len()) as u64;
-                w |= pidx << (k * bits9);
-                cell += 1;
-            }
-            data9.push(w as i64);
-        }
-
-        // Legacy 1.20 section: Name/Properties.
-        let oak_log_z = reg.parse_state("minecraft:oak_log[axis=z]").unwrap();
-        let stone = reg.default_state("minecraft:stone");
-        let legacy_pal = Tag::List(vec![
-            Tag::compound().with("Name", Tag::String("minecraft:stone".into())),
-            Tag::compound()
-                .with("Name", Tag::String("minecraft:oak_log".into()))
-                .with("Properties", Tag::compound().with("axis", Tag::String("z".into()))),
-        ]);
-        let mut data4 = vec![0i64; 256];
-        data4[0] = 1i64; // index 0 -> palette[1] = oak_log[axis=z], rest stone
-
-        let mut biome_longs = Vec::with_capacity(2);
-        for half in 0..2 {
-            let mut w = 0u64;
-            for k in 0..32 {
-                let q = half * 32 + k;
-                let pidx = (q & 3) as u64;
-                w |= pidx << (k * 2);
-            }
-            biome_longs.push(w as i64);
-        }
-
-        let sec0 = Tag::compound()
-            .with("Y", Tag::Byte(-4))
-            .with("block_states", Tag::compound().with("palette", Tag::List(pal_9_tags)).with("data", Tag::LongArray(data9)))
-            .with("biomes", Tag::compound().with("palette", Tag::List(vec![Tag::String("minecraft:desert".into())])));
-        let sec1 = Tag::compound()
-            .with("Y", Tag::Byte(-3))
-            .with("block_states", Tag::compound().with("palette", legacy_pal).with("data", Tag::LongArray(data4)))
-            .with(
-                "biomes",
-                Tag::compound()
-                    .with(
-                        "palette",
-                        Tag::List(vec![
-                            Tag::String("minecraft:plains".into()),
-                            Tag::String("minecraft:desert".into()),
-                            Tag::String("minecraft:forest".into()),
-                            Tag::String("minecraft:taiga".into()),
-                        ]),
-                    )
-                    .with("data", Tag::LongArray(biome_longs)),
-            );
-        let sec2 = Tag::compound()
-            .with("Y", Tag::Byte(-2))
-            .with("block_states", Tag::compound().with("palette", Tag::List(vec![Tag::String("minecraft:stone".into())])))
-            .with("biomes", Tag::compound().with("palette", Tag::List(vec![Tag::String("taiga".into())])));
-
-        let root = Tag::compound()
-            .with("Status", Tag::String("minecraft:full".into()))
-            .with("isLightOn", Tag::Byte(0))
-            .with("sections", Tag::List(vec![sec0, sec1, sec2]));
-
-        let chunk = import_chunk_nbt(pos, &root).expect("import chunk");
-        assert_eq!(chunk.get(0, -64, 0), wide_states[0]);
-        assert_eq!(chunk.get(5, -64, 10), wide_states[idx(5, 0, 10) % wide_states.len()]);
-        assert_eq!(chunk.get(0, -48, 0), oak_log_z);
-        assert_eq!(chunk.get(1, -48, 0), stone);
-        assert_eq!(chunk.sections[2].blocks.as_ref().map(|_| 1), None);
-        assert_eq!(chunk.sections[2].single, stone);
-        assert_eq!(chunk.biome_at(0, -64, 0), desert_id);
-        assert_eq!(chunk.biome_at(0, -48, 0), plains_id);
-        assert_eq!(chunk.biome_at(4, -48, 0), desert_id);
-        assert_eq!(chunk.biome_at(8, -48, 0), forest_id);
-        assert_eq!(chunk.biome_at(12, -48, 0), taiga_id);
-        assert_eq!(chunk.biome_at(0, -32, 0), taiga_id);
-        // `isLightOn: 0` must trigger relighting so open air at top is 15 via shared FULL_SKY.
-        assert!(is_full_sky_arc(chunk.sections[SECTIONS - 1].sky.as_ref().unwrap()));
-
-        // Also verify Export -> Import preserves wide 9-bit palette cleanly.
-        let exported = export_chunk_nbt(&chunk);
-        let reimported = import_chunk_nbt(pos, &exported).unwrap();
-        assert_chunks_equal(&chunk, &reimported);
-    }
-
-    #[test]
-    fn anvil_skips_proto_relights_starlight_and_handles_corrupt_safely() {
-        rine_data::init();
-        for status in ["minecraft:empty", "minecraft:features", "minecraft:light"] {
-            let root = Tag::compound().with("Status", Tag::String(status.into())).with("sections", Tag::List(Vec::new()));
-            assert!(import_chunk_nbt(ChunkPos::new(0, 0), &root).is_none(), "{status} must not load");
-        }
-
-        // Paper Starlight tag should ignore partial SkyLight and trigger `light_chunk`.
-        let root_starlight = Tag::compound()
-            .with("Status", Tag::String("minecraft:full".into()))
-            .with("isLightOn", Tag::Byte(1))
-            .with("starlight.light_version", Tag::Int(8))
-            .with("sections", Tag::List(Vec::new()));
-        let lit = import_chunk_nbt(ChunkPos::new(0, 0), &root_starlight).unwrap();
-        assert!(is_full_sky_arc(lit.sections[SECTIONS - 1].sky.as_ref().unwrap()));
-
-        // Corrupt `.mca` files must return None without panicking.
-        let dir = temp_dir("corrupt");
-        let region_dir = dir.join("region");
-        std::fs::create_dir_all(&region_dir).unwrap();
-        let mca = region_dir.join("r.0.0.mca");
-        std::fs::write(&mca, b"too-short").unwrap();
-        let store = AnvilStore::open(&dir.to_string_lossy());
-        assert!(store.load_chunk(ChunkPos::new(0, 0)).is_none());
-
-        drop(store);
-        write_custom_mca_entry(&mca, ChunkPos::new(1, 0), 99, b"bad-codec");
-        write_custom_mca_entry(&mca, ChunkPos::new(2, 0), VER_ZLIB, b"not-valid-zlib");
-        let store2 = AnvilStore::open(&dir.to_string_lossy());
-        assert!(store2.load_chunk(ChunkPos::new(1, 0)).is_none());
-        assert!(store2.load_chunk(ChunkPos::new(2, 0)).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn anvil_block_entities_and_region_store_overlay() {
-        rine_data::init();
-        let dir = temp_dir("overlay");
-        let anvil = AnvilStore::open(&dir.to_string_lossy());
-        let pos = ChunkPos::new(3, -1);
-        let stone = rine_data::get().blocks.default_state("minecraft:stone");
-        let chest = rine_data::get().blocks.default_state("minecraft:chest");
-        let cmd_blk = rine_data::get().blocks.default_state("minecraft:command_block");
-        let be_reg = rine_data::get().registries.find("minecraft:block_entity_type").unwrap();
-        let chest_ty = be_reg.id("minecraft:chest").unwrap();
-        let cmd_ty = be_reg.id("minecraft:command_block").unwrap();
-
-        let mut c = Chunk::new(pos);
-        c.set(2, 64, 3, stone);
-        c.set(4, 65, 5, chest);
-        c.set(6, 65, 7, cmd_blk);
-        c.block_entities.push(BlockEntity {
-            x: 4,
-            y: 65,
-            z: 5,
-            type_id: chest_ty,
-            nbt: Some(Tag::compound().with("Items", Tag::List(vec![Tag::compound().with("id", Tag::String("minecraft:diamond".into())).with("count", Tag::Int(5)).with("Slot", Tag::Byte(0))]))),
-        });
-        c.block_entities.push(BlockEntity {
-            x: 6,
-            y: 65,
-            z: 7,
-            type_id: cmd_ty,
-            nbt: Some(Tag::compound().with("Command", Tag::String("say hi".into())).with("auto", Tag::Byte(1))),
-        });
-        c.finish_bulk();
-        crate::light::light_chunk(&mut c);
-
-        anvil.save_chunk(&c).unwrap();
-        anvil.flush();
-        let mca_path = dir.join("dimensions").join("minecraft").join("overworld").join("region").join("r.0.-1.mca");
-        let mca_bytes_before = std::fs::read(&mca_path).unwrap();
-
-        // Opening via `RegionStore` must transparently load the chunk from `.mca`,
-        // persist subsequent modifications to `.rrg`, and never mutate the original `.mca`.
-        let store = RegionStore::open(&dir.to_string_lossy());
-        let loaded = store.load(pos).expect("loaded from anvil via RegionStore");
-        assert_chunks_equal(&c, &loaded);
-        assert_eq!(loaded.block_entities.len(), 2);
-
-        let mut modified = loaded;
-        let gold = rine_data::get().blocks.default_state("minecraft:gold_block");
-        modified.set(8, 70, 9, gold);
-        store.save(&modified);
-        store.flush();
-
-        let from_rrg = store.load(pos).expect("reloaded from rrg overlay");
-        assert_eq!(from_rrg.get(8, 70, 9), gold);
-        assert_eq!(from_rrg.block_entities.len(), 2);
-        assert_eq!(std::fs::read(&mca_path).unwrap(), mca_bytes_before);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_anvil_load_vanilla_region() {
-        use rayon::prelude::*;
-        use std::time::Instant;
-
-        rine_data::init();
-        let wdir = vanilla_world_dir();
-        if !wdir.is_dir() {
-            println!("ANVIL_BENCH skipped: vanilla-data/run/world missing");
-            return;
-        }
-        let store = AnvilStore::open(&wdir.to_string_lossy());
-        let coords = store.list_chunks_in_region(0, 0);
-
-        let t_seq = Instant::now();
-        let mut seq_count = 0usize;
-        for &pos in &coords {
-            if store.load_chunk(pos).is_some() {
-                seq_count += 1;
-            }
-        }
-        let seq_ms = t_seq.elapsed().as_secs_f64() * 1000.0;
-
-        // Open a fresh store so handle table & caches start cold on parallel load.
-        let store_par = AnvilStore::open(&wdir.to_string_lossy());
-        let t_par = Instant::now();
-        let par_count: usize = coords.par_iter().filter(|&&pos| store_par.load_chunk(pos).is_some()).count();
-        let par_ms = t_par.elapsed().as_secs_f64() * 1000.0;
-
-        assert_eq!(seq_count, par_count);
-        println!(
-            "ANVIL_BENCH slots={} full_chunks={seq_count} seq_ms={seq_ms:.2} seq_us={:.1} par_ms={par_ms:.2} par_us={:.1}",
-            coords.len(),
-            (seq_ms * 1000.0) / seq_count.max(1) as f64,
-            (par_ms * 1000.0) / par_count.max(1) as f64,
-        );
-    }
-}
+#[path = "anvil_tests.rs"]
+mod tests;
