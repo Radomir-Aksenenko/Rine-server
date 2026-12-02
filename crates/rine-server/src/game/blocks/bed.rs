@@ -128,10 +128,8 @@ pub fn use_without_item(get: impl Fn(BlockPos) -> u16, st: u16, pos: BlockPos) -
     }
 }
 
-/// `BlockState.updateShape` of a bed half. Only the occupied copy from the
-/// other half is modelled. Vanilla turns the half into air when the other
-/// half is gone; the break code in `game/interact.rs` already removes both
-/// halves, so that branch is not repeated here.
+/// `AbstractBedBlock.updateShape`: copies `occupied` from the partner half, or
+/// turns into air when the partner half is missing or mismatched.
 pub fn update_shape(st: u16, dir: u8, nst: u16) -> u16 {
     if dir != neighbour_dir(is_head(st), facing(st)) {
         return st;
@@ -139,7 +137,7 @@ pub fn update_shape(st: u16, dir: u8, nst: u16) -> u16 {
     if block_of(nst) == block_of(st) && is_head(nst) != is_head(st) {
         with_occupied(st, occupied(nst))
     } else {
-        st
+        0
     }
 }
 
@@ -368,6 +366,9 @@ mod tests {
         assert!(!occupied(update_shape(foot, NORTH, with_occupied(head, false))));
         // a change on the other side does nothing
         assert_eq!(update_shape(foot, SOUTH, head_occ), foot);
+        // missing partner half turns into air (`AbstractBedBlock.updateShape`)
+        assert_eq!(update_shape(foot, NORTH, 0), 0);
+        assert_eq!(update_shape(head, SOUTH, 0), 0);
     }
 
     #[test]

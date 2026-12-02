@@ -97,9 +97,19 @@ pub enum P {
     Unstable,
     Attachment,
     InWall,
+    Crafting,
+    SculkSensorPhase,
+    Shrieking,
+    CanSummon,
+    SideChain,
 }
 
-const NP: usize = 31;
+/// `SculkSensorPhase` property codes.
+pub const SCULK_PHASE_INACTIVE: u8 = 0;
+pub const SCULK_PHASE_ACTIVE: u8 = 1;
+pub const SCULK_PHASE_COOLDOWN: u8 = 2;
+
+const NP: usize = 36;
 const PROP_NAMES: [&str; NP] = [
     "facing",
     "powered",
@@ -132,6 +142,11 @@ const PROP_NAMES: [&str; NP] = [
     "unstable",
     "attachment",
     "in_wall",
+    "crafting",
+    "sculk_sensor_phase",
+    "shrieking",
+    "can_summon",
+    "side_chain",
 ];
 
 const ALL_P: [P; NP] = [
@@ -166,6 +181,11 @@ const ALL_P: [P; NP] = [
     P::Unstable,
     P::Attachment,
     P::InWall,
+    P::Crafting,
+    P::SculkSensorPhase,
+    P::Shrieking,
+    P::CanSummon,
+    P::SideChain,
 ];
 
 /// Rail shapes in `RailShape` order.
@@ -242,6 +262,17 @@ fn code_of(p: P, v: &str, idx: usize) -> u8 {
             "single_wall" => 2,
             _ => 3,
         },
+        P::SculkSensorPhase => match v {
+            "inactive" => SCULK_PHASE_INACTIVE,
+            "active" => SCULK_PHASE_ACTIVE,
+            _ => SCULK_PHASE_COOLDOWN,
+        },
+        P::SideChain => match v {
+            "unconnected" => 0,
+            "right" => 1,
+            "center" => 2,
+            _ => 3,
+        },
         _ => idx as u8,
     }
 }
@@ -296,6 +327,7 @@ pub enum K {
     MovingPiston,
     Dispenser,
     Dropper,
+    Crafter,
     Hopper,
     Door {
         iron: bool,
@@ -313,10 +345,18 @@ pub enum K {
     Target,
     Lectern,
     TrappedChest,
+    Jukebox,
     Bell,
     CopperBulb,
     TripwireHook,
     Tripwire,
+    LightningRod,
+    SculkSensor {
+        calibrated: bool,
+    },
+    SculkShrieker,
+    Skull,
+    Shelf,
 }
 
 /// `PushReaction`: Normal is vanilla `PUSH_PULL`, PushOnly is `PUSH`,
@@ -386,6 +426,8 @@ pub struct Ids {
     pub water: u16,
     pub tripwire: u16,
     pub tripwire_hook: u16,
+    pub tripwire_default: u16,
+    pub tripwire_hook_default: u16,
     pub air_state: u16,
     pub water_state: u16,
     pub wire_default: u16,
@@ -408,6 +450,16 @@ pub fn block(st: u16) -> u16 {
 #[inline]
 pub fn kind(st: u16) -> K {
     t().state_kind[st as usize]
+}
+
+#[inline]
+pub fn is_lightning_rod(st: u16) -> bool {
+    kind(st) == K::LightningRod
+}
+
+#[inline]
+pub fn is_lightning_rod_block(blk: u16) -> bool {
+    t().kind.get(blk as usize).copied() == Some(K::LightningRod)
 }
 
 /// Code of property `p` in `st` (0 when the block lacks it).
@@ -484,6 +536,10 @@ pub fn full_block(st: u16) -> bool {
 #[inline]
 pub fn has_analog(st: u16) -> bool {
     t().sflags[st as usize] & sf::ANALOG != 0
+}
+#[inline]
+pub fn block_kind(blk: u16) -> K {
+    t().kind.get(blk as usize).copied().unwrap_or(K::None)
 }
 
 /// `isFaceSturdy(face, FULL)`.
@@ -564,6 +620,7 @@ fn kind_of(n: &str) -> K {
         "moving_piston" => return K::MovingPiston,
         "dispenser" => return K::Dispenser,
         "dropper" => return K::Dropper,
+        "crafter" => return K::Crafter,
         "hopper" => return K::Hopper,
         "tnt" => return K::Tnt,
         "powered_rail" => return K::PoweredRail,
@@ -574,6 +631,7 @@ fn kind_of(n: &str) -> K {
         "target" => return K::Target,
         "lectern" => return K::Lectern,
         "trapped_chest" => return K::TrappedChest,
+        "jukebox" => return K::Jukebox,
         "bell" => return K::Bell,
         "tripwire_hook" => return K::TripwireHook,
         "tripwire" => return K::Tripwire,
@@ -598,6 +656,24 @@ fn kind_of(n: &str) -> K {
     }
     if n.ends_with("copper_bulb") {
         return K::CopperBulb;
+    }
+    if n == "lightning_rod" || n.ends_with("_lightning_rod") {
+        return K::LightningRod;
+    }
+    if n == "sculk_sensor" {
+        return K::SculkSensor { calibrated: false };
+    }
+    if n == "calibrated_sculk_sensor" {
+        return K::SculkSensor { calibrated: true };
+    }
+    if n == "sculk_shrieker" {
+        return K::SculkShrieker;
+    }
+    if n.ends_with("_shelf") {
+        return K::Shelf;
+    }
+    if (n.ends_with("_skull") || n.ends_with("_head")) && n != "piston_head" {
+        return K::Skull;
     }
     K::None
 }
@@ -852,6 +928,7 @@ fn has_block_entity(n: &str) -> bool {
                 | "jigsaw"
                 | "moving_piston"
                 | "creaking_heart"
+                | "potent_sulfur"
                 | "test_block"
                 | "test_instance_block"
         )
@@ -864,6 +941,7 @@ fn analog(n: &str) -> bool {
         || n.ends_with("furnace")
         || n.ends_with("cauldron")
         || n.ends_with("_shelf")
+        || n.ends_with("copper_golem_statue")
         || matches!(
             n,
             "barrel"
@@ -883,8 +961,10 @@ fn analog(n: &str) -> bool {
                 | "chiseled_bookshelf"
                 | "lectern"
                 | "decorated_pot"
+                | "detector_rail"
                 | "sculk_sensor"
                 | "calibrated_sculk_sensor"
+                | "creaking_heart"
         ) && n != "ender_chest"
 }
 
@@ -957,6 +1037,8 @@ fn build() -> Tables {
             water: 0,
             tripwire: 0,
             tripwire_hook: 0,
+            tripwire_default: 0,
+            tripwire_hook_default: 0,
             air_state: 0,
             water_state: 0,
             wire_default: 0,
@@ -1070,6 +1152,8 @@ fn build() -> Tables {
     tb.ids.water = id("water");
     tb.ids.tripwire = id("tripwire");
     tb.ids.tripwire_hook = id("tripwire_hook");
+    tb.ids.tripwire_default = b.default_state("tripwire");
+    tb.ids.tripwire_hook_default = b.default_state("tripwire_hook");
     tb.ids.air_state = b.default_state("air");
     tb.ids.water_state = b.default_state("water");
     tb.ids.wire_default = b.default_state("redstone_wire");

@@ -1,21 +1,24 @@
 //! Item durability (`minecraft:damage`): wear from mining, melee hits and
-//! armor hits, breakage, and the damage value read from a creative slot.
+//! armor hits, breakage, Unbreaking (`RemoveBinomial`), `minecraft:max_damage`,
+//! `minecraft:weapon.item_damage_per_attack`, `minecraft:equippable.damage_on_hurt`,
+//! and the damage value read from a creative slot.
 //!
 //! Rules follow vanilla 26.3: `Item.mineBlock` (tool `damage_per_block`,
 //! only where the block has hardness), `ShearsItem.mineBlock` (any non-fire
 //! block), `ItemStack.postHurtEnemy` (`Weapon.item_damage_per_attack`),
-//! `LivingEntity.doHurtEquipment` and `ItemStack.hurtAndBreak`. Creative and
-//! spectator players never wear their items.
-//!
-//! Not modelled: Unbreaking and other enchantments, armor absorb and
-//! toughness in the armor formula, bows, fishing rods, flint and steel,
-//! shears used on entities.
+//! `LivingEntity.doHurtEquipment`, `EnchantmentHelper.processDurabilityChange`
+//! (`unbreaking.json`) and `ItemStack.hurtAndBreak`. Creative and spectator
+//! players never wear their items.
 
 use super::items;
 use crate::stack::Stack;
 use super::Game;
 use crate::out;
+use rine_protocol::nbt::Tag;
 use rine_protocol::{ProtoError, Reader};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WEAR_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Tool family, as it decides wear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,13 +115,95 @@ pub fn mine_wear(item: u32, block: &str, hardness: f32) -> i32 {
     }
 }
 
-/// Wear for one melee hit that lands with `item` in hand.
+/// Wear for one melee hit that lands with `item` in hand (default vanilla LUT).
 pub fn attack_wear(item: u32) -> i32 {
     match family(item) {
         Family::Digger => 2,
         Family::Sword | Family::Heavy => 1,
         Family::Shears | Family::Other => 0,
     }
+}
+
+/// Vanilla `ItemStack.getMaxDamage()`: respects `minecraft:max_damage` component
+/// overrides and removals, falling back to the item's default `max_damage`.
+#[inline]
+pub fn effective_max_damage(s: &Stack) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let c = crate::components::ids();
+    if s.is_component_removed(c.max_damage) {
+        return 0;
+    }
+    if let Some(Tag::Int(n)) = s.component_nbt(c.max_damage) {
+        return (*n).max(0);
+    }
+    items::info(s.item).map_or(0, |i| i.max_damage)
+}
+
+/// Vanilla `ItemStack.postHurtEnemy` (`Weapon.itemDamagePerAttack`):
+/// respects `minecraft:weapon` component override/removal, falling back to `attack_wear`.
+#[inline]
+pub fn stack_attack_wear(s: &Stack) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let c = crate::components::ids();
+    if s.is_component_removed(c.weapon) {
+        return 0;
+    }
+    if let Some(tag) = s.component_nbt(c.weapon) {
+        return tag.get_int_or("item_damage_per_attack", 1).max(0);
+    }
+    attack_wear(s.item)
+}
+
+/// Vanilla `LivingEntity.doHurtEquipment`: checks `minecraft:equippable.damage_on_hurt`
+/// (default `true` when custom `equippable` component is present; falls back to `is_armor`).
+#[inline]
+pub fn armor_damage_on_hurt(s: &Stack) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let c = crate::components::ids();
+    if s.is_component_removed(c.equippable) {
+        return false;
+    }
+    if let Some(tag) = s.component_nbt(c.equippable) {
+        return tag.get_bool_or("damage_on_hurt", true);
+    }
+    is_armor(s.item)
+}
+
+/// Vanilla 26.3 `unbreaking.json` (`RemoveBinomial` in `EnchantmentHelper.processDurabilityChange`):
+/// - `#minecraft:enchantable/armor`: each damage point is negated with chance `2*lvl / (5*(lvl+1))`
+///   (i.e. kept with probability `0.6 + 0.4 / (lvl + 1)`).
+/// - All other damageable items (tools, weapons, shields, elytra): each damage point is negated
+///   with chance `lvl / (lvl + 1)` (i.e. kept with probability `1 / (lvl + 1)`).
+pub fn apply_unbreaking(amount: i32, level: i32, armor: bool, seed: u64) -> i32 {
+    if amount <= 0 || level <= 0 {
+        return amount.max(0);
+    }
+    let lvl = level as f64;
+    let negate_chance = if armor {
+        (2.0 * lvl) / (5.0 * (lvl + 1.0))
+    } else {
+        lvl / (lvl + 1.0)
+    };
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut kept = 0i32;
+    for _ in 0..amount {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let r = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        if r >= negate_chance {
+            kept += 1;
+        }
+    }
+    kept
 }
 
 /// `ItemStack.hurtAndBreak` for the inventory slot `idx`. Only survival and
@@ -129,29 +214,54 @@ pub fn wear(g: &mut Game, slot: usize, idx: usize, amount: i32) {
     if amount <= 0 {
         return;
     }
+    let now = g.tick;
     let Some(p) = g.player(slot) else { return };
     if !(p.gamemode == 0 || p.gamemode == 2) {
         return;
     }
     let s = &p.inv.slots[idx];
-    let max = match items::info(s.item) {
-        Some(i) if i.max_damage > 0 && !s.is_empty() => i.max_damage,
-        _ => return,
-    };
+    let max = effective_max_damage(s);
+    if max <= 0 || s.is_empty() {
+        return;
+    }
     if s.component_nbt(crate::components::ids().unbreakable).is_some() {
+        return;
+    }
+    let unbreaking_lvl = crate::item_use::enchantment_level(s, "unbreaking");
+    let effective = if unbreaking_lvl > 0 {
+        let nonce = WEAR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let seed = now.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((p.eid as u64) << 32)
+            ^ ((idx as u64) << 16)
+            ^ (s.damage as u64)
+            ^ nonce.wrapping_mul(0x517C_C1B7_2722_0A95);
+        apply_unbreaking(amount, unbreaking_lvl as i32, is_armor(s.item), seed)
+    } else {
+        amount
+    };
+    if effective <= 0 {
         return;
     }
     let eid = p.eid;
     let sid = p.inv.state_id;
-    let total = s.damage as i32 + amount;
+    let broken_item = s.item;
+    let total = s.damage as i32 + effective;
+    let mut broke = false;
+    let mut worn_snapshot = s.clone();
+    worn_snapshot.damage = total.min(max) as u16;
     if total >= max {
         p.inv.slots[idx] = Stack::EMPTY;
         let ev = out::frame(out::entity_event(eid, break_event(idx)));
         p.out.push(ev.clone());
         super::track::send_to_trackers(g, eid, &ev);
+        broke = true;
     } else {
         p.inv.slots[idx].damage = total as u16;
     }
+    if broke {
+        g.award_stat(slot, crate::stats::StatKey::broken(broken_item), 1);
+    }
+    g.check_item_durability_changed_advancements(slot, &worn_snapshot, total, -effective);
     let Some(p) = g.player(slot) else { return };
     let it = p.inv.slots[idx].clone();
     p.send(out::container_slot(0, sid, idx as i16, &it));
@@ -182,12 +292,12 @@ pub fn on_mine(g: &mut Game, slot: usize, block: &str, hardness: f32) {
 pub fn on_attack(g: &mut Game, slot: usize) {
     let Some(p) = g.player(slot) else { return };
     let idx = 36 + p.held as usize;
-    let n = attack_wear(p.inv.slots[idx].item);
+    let n = stack_attack_wear(&p.inv.slots[idx]);
     wear(g, slot, idx, n);
 }
 
-/// `LivingEntity.doHurtEquipment`: each worn armor piece takes
-/// `max(1, damage / 4)`. Callers skip damage that bypasses armor.
+/// `LivingEntity.doHurtEquipment`: each worn armor piece with `equippable.damage_on_hurt`
+/// takes `max(1, damage / 4)`. Callers skip damage that bypasses armor.
 pub fn hurt_armor(g: &mut Game, slot: usize, damage: f32) {
     if damage <= 0.0 {
         return;
@@ -197,7 +307,7 @@ pub fn hurt_armor(g: &mut Game, slot: usize, damage: f32) {
     let mut worn = [0usize; 4];
     let mut wn = 0usize;
     for i in [5usize, 6, 7, 8] {
-        if is_armor(p.inv.slots[i].item) {
+        if armor_damage_on_hurt(&p.inv.slots[i]) {
             worn[wn] = i;
             wn += 1;
         }
@@ -211,7 +321,15 @@ pub fn hurt_armor(g: &mut Game, slot: usize, damage: f32) {
 /// length-prefixed component patch) preserving all data components.
 pub fn read_creative_stack(r: &mut Reader, item: u32, count: i32) -> Result<Stack, ProtoError> {
     let (raw_damage, patch) = crate::components::read_delimited_patch(r)?;
-    let max = items::info(item).map_or(0, |i| i.max_damage);
+    let c = crate::components::ids();
+    let max = match patch.as_ref() {
+        Some(p) if p.is_removed(c.max_damage) => 0,
+        Some(p) => match p.get_nbt(c.max_damage) {
+            Some(Tag::Int(n)) => (*n).max(0),
+            _ => items::info(item).map_or(0, |i| i.max_damage),
+        },
+        None => items::info(item).map_or(0, |i| i.max_damage),
+    };
     let damage = if max > 0 { raw_damage.min((max - 1).max(0) as u16) } else { raw_damage };
     Ok(Stack::with_patch(item, count.min(99), damage, patch))
 }
@@ -257,6 +375,7 @@ mod tests {
 
     #[test]
     fn creative_patch_keeps_damage_and_skips_other_components() {
+        rine_data::init();
         let damage_id = out::damage_component_id();
         let mut buf = BytesMut::new();
         buf.w_varint(2); // added
@@ -282,5 +401,91 @@ mod tests {
             assert_eq!(family(id), family_slow(info.name.as_str()), "family {}", info.name);
             assert_eq!(is_armor(id), is_armor_slow(info.name.as_str()), "armor {}", info.name);
         }
+    }
+
+    #[test]
+    fn unbreaking_tool_and_armor_rates_match_vanilla() {
+        // Tool Unbreaking III: expected wear = 1 / (3 + 1) = 0.25
+        let mut tool_wear = 0i32;
+        for i in 0..4000u64 {
+            tool_wear += apply_unbreaking(1, 3, false, i.wrapping_mul(17) ^ 0x1234);
+        }
+        let tool_rate = tool_wear as f64 / 4000.0;
+        assert!((tool_rate - 0.25).abs() < 0.03, "tool Unbreaking III rate expected ~0.25, got {tool_rate}");
+
+        // Armor Unbreaking III: expected wear = 0.6 + 0.4 / (3 + 1) = 0.70
+        let mut armor_wear = 0i32;
+        for i in 0..4000u64 {
+            armor_wear += apply_unbreaking(1, 3, true, i.wrapping_mul(31) ^ 0xABCD);
+        }
+        let armor_rate = armor_wear as f64 / 4000.0;
+        assert!((armor_rate - 0.70).abs() < 0.03, "armor Unbreaking III rate expected ~0.70, got {armor_rate}");
+
+        // Level 0 leaves wear unchanged
+        assert_eq!(apply_unbreaking(5, 0, false, 42), 5);
+        assert_eq!(apply_unbreaking(5, 0, true, 42), 5);
+    }
+
+    #[test]
+    fn max_damage_weapon_and_equippable_components() {
+        rine_data::init();
+        let c = crate::components::ids();
+
+        // Custom max_damage=10 on iron_pickaxe (default 250)
+        let mut patch = crate::components::ComponentPatch::default();
+        patch.set_nbt(c.max_damage, Tag::Int(10));
+        let pick = Stack::with_patch(id("minecraft:iron_pickaxe"), 1, 0, Some(patch));
+        assert_eq!(effective_max_damage(&pick), 10);
+
+        // Removed max_damage -> 0 (not damageable)
+        let mut patch_rm = crate::components::ComponentPatch::default();
+        patch_rm.remove(c.max_damage);
+        let pick_rm = Stack::with_patch(id("minecraft:iron_pickaxe"), 1, 0, Some(patch_rm));
+        assert_eq!(effective_max_damage(&pick_rm), 0);
+
+        // Custom weapon.item_damage_per_attack=5 on iron_sword (default 1)
+        let mut wp = crate::components::ComponentPatch::default();
+        wp.set_nbt(c.weapon, Tag::compound().with("item_damage_per_attack", Tag::Int(5)));
+        let sword = Stack::with_patch(id("minecraft:iron_sword"), 1, 0, Some(wp));
+        assert_eq!(stack_attack_wear(&sword), 5);
+
+        // Removed weapon -> 0
+        let mut wp_rm = crate::components::ComponentPatch::default();
+        wp_rm.remove(c.weapon);
+        let sword_rm = Stack::with_patch(id("minecraft:iron_sword"), 1, 0, Some(wp_rm));
+        assert_eq!(stack_attack_wear(&sword_rm), 0);
+
+        // Custom equippable.damage_on_hurt=false on iron_helmet
+        let mut ep = crate::components::ComponentPatch::default();
+        ep.set_nbt(
+            c.equippable,
+            Tag::compound().with("slot", Tag::String("head".into())).with("damage_on_hurt", Tag::Byte(0)),
+        );
+        let helm = Stack::with_patch(id("minecraft:iron_helmet"), 1, 0, Some(ep));
+        assert!(!armor_damage_on_hurt(&helm));
+
+        // Custom equippable.damage_on_hurt=true on non-armor item (stick)
+        let mut ep2 = crate::components::ComponentPatch::default();
+        ep2.set_nbt(
+            c.equippable,
+            Tag::compound().with("slot", Tag::String("head".into())).with("damage_on_hurt", Tag::Byte(1)),
+        );
+        let hat = Stack::with_patch(id("minecraft:stick"), 1, 0, Some(ep2));
+        assert!(armor_damage_on_hurt(&hat));
+
+        // Creative stack clamps damage against custom minecraft:max_damage=10
+        let damage_id = out::damage_component_id();
+        let mut buf = BytesMut::new();
+        buf.w_varint(2); // added: max_damage=10, damage=50
+        buf.w_varint(0); // removed
+        buf.w_varint(c.max_damage as i32);
+        buf.w_varint(1);
+        buf.w_varint(10);
+        buf.w_varint(damage_id as i32);
+        buf.w_varint(1);
+        buf.w_varint(50);
+        let mut r = Reader::new(&buf);
+        let s = read_creative_stack(&mut r, id("minecraft:iron_pickaxe"), 1).unwrap();
+        assert_eq!(s.damage, 9, "damage 50 must clamp to custom max_damage - 1 = 9");
     }
 }

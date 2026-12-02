@@ -6,6 +6,7 @@ use crate::combat_data;
 use crate::game::cmd::{lit, Commands, Ctx};
 use crate::game::Game;
 use crate::out;
+use crate::stack::Stack;
 use ahash::AHashMap;
 use bytes::Bytes;
 use rine_command::error::java_double;
@@ -27,11 +28,24 @@ pub const ATTR_ARMOR_TOUGHNESS: usize = 4;
 pub const ATTR_MAX_ABSORPTION: usize = 5;
 pub const ATTR_SAFE_FALL_DISTANCE: usize = 9;
 pub const ATTR_FALL_DAMAGE_MULT: usize = 10;
+pub const ATTR_OXYGEN_BONUS: usize = 13;
+pub const ATTR_BURNING_TIME: usize = 14;
+pub const ATTR_EXPLOSION_KNOCKBACK_RES: usize = 15;
+pub const ATTR_WATER_MOVEMENT_EFFICIENCY: usize = 16;
+pub const ATTR_ATTACK_KNOCKBACK: usize = 18;
 pub const ATTR_WAYPOINT_TRANSMIT_RANGE: usize = 20;
 pub const ATTR_ATTACK_DAMAGE: usize = 26;
 pub const ATTR_ATTACK_SPEED: usize = 27;
 pub const ATTR_LUCK: usize = 28;
+pub const ATTR_SUBMERGED_MINING_SPEED: usize = 31;
+pub const ATTR_SNEAKING_SPEED: usize = 32;
+pub const ATTR_MINING_EFFICIENCY: usize = 33;
 pub const ATTR_SWEEPING_DAMAGE_RATIO: usize = 34;
+pub const ATTR_WAYPOINT_RECEIVE_RANGE: usize = 35;
+pub const ATTR_FLYING_SPEED: usize = 36;
+pub const ATTR_FOLLOW_RANGE: usize = 37;
+pub const ATTR_SPAWN_REINFORCEMENTS: usize = 38;
+pub const ATTR_TEMPT_RANGE: usize = 39;
 
 /// Compact effect discriminator cached on `Effect` so `tick()` does zero
 /// string comparisons.
@@ -65,6 +79,9 @@ pub enum EffectKind {
     BreathOfTheNautilus,
     InstantHealth,
     InstantDamage,
+    BadOmen,
+    RaidOmen,
+    TrialOmen,
 }
 
 impl EffectKind {
@@ -97,7 +114,21 @@ impl EffectKind {
             "breath_of_the_nautilus" => Self::BreathOfTheNautilus,
             "instant_health" => Self::InstantHealth,
             "instant_damage" => Self::InstantDamage,
+            "bad_omen" => Self::BadOmen,
+            "raid_omen" => Self::RaidOmen,
+            "trial_omen" => Self::TrialOmen,
             _ => Self::Other,
+        }
+    }
+
+    /// Vanilla `MobEffect.withSoundOnAdded` for omen effects (`MobEffects.java`).
+    #[inline]
+    pub const fn added_sound(self) -> Option<&'static str> {
+        match self {
+            Self::BadOmen => Some("minecraft:entity.player.apply_effect.bad_omen"),
+            Self::RaidOmen => Some("minecraft:entity.player.apply_effect.raid_omen"),
+            Self::TrialOmen => Some("minecraft:entity.player.apply_effect.trial_omen"),
+            _ => None,
         }
     }
 
@@ -171,7 +202,7 @@ impl EffectSummary {
     }
 }
 
-/// `MobEffectInstance` without the hidden-effect chain.
+/// Vanilla `MobEffectInstance`, including the `hiddenEffect` stack.
 #[derive(Clone, Debug)]
 pub struct Effect {
     /// `minecraft:speed`.
@@ -183,13 +214,43 @@ pub struct Effect {
     pub ambient: bool,
     pub visible: bool,
     pub show_icon: bool,
+    /// Weaker, longer-duration instance restored when this one expires (`MobEffectInstance.hiddenEffect`).
+    pub hidden: Option<Box<Effect>>,
 }
 
 impl Effect {
     pub fn new(id: impl Into<String>, dur: i32, amp: i32, ambient: bool, visible: bool, show_icon: bool) -> Self {
         let id = id.into();
         let kind = EffectKind::from_id(&id);
-        Self { id, kind, amp, dur, ambient, visible, show_icon }
+        Self { id, kind, amp, dur, ambient, visible, show_icon, hidden: None }
+    }
+
+    /// `MobEffectInstance.tickDownDuration`: decrements this effect and any stacked `hiddenEffect`.
+    fn tick_down_duration(&mut self) {
+        if let Some(h) = self.hidden.as_mut() {
+            h.tick_down_duration();
+        }
+        if self.dur > 0 {
+            self.dur -= 1;
+        }
+    }
+
+    /// Restores the next live `hiddenEffect` when `self.dur == 0`. Returns `true` if downgraded.
+    fn downgrade_to_hidden(&mut self) -> bool {
+        while let Some(mut h) = self.hidden.take() {
+            if h.dur != 0 {
+                let next_hidden = h.hidden.take();
+                self.amp = h.amp;
+                self.dur = h.dur;
+                self.ambient = h.ambient;
+                self.visible = h.visible;
+                self.show_icon = h.show_icon;
+                self.hidden = next_hidden;
+                return true;
+            }
+            self.hidden = h.hidden.take();
+        }
+        false
     }
 }
 
@@ -213,7 +274,8 @@ enum TickAction {
     Heal(i32, f32),
     Poison(i32),
     Wither(i32),
-    MagicDamage(i32, f32),
+    InstantHeal(i32, i32),
+    InstantHarm(i32, i32),
     Exhaust(i32, f32),
     Saturate(i32, i32),
 }
@@ -228,6 +290,7 @@ pub struct State {
     summaries: AHashMap<i32, EffectSummary>,
     /// Reusable buffers for `tick` (zero allocations per tick).
     expired_buf: Vec<(i32, u32, EffectKind)>,
+    downgraded_buf: Vec<(i32, Effect)>,
     action_buf: Vec<TickAction>,
 }
 
@@ -247,10 +310,60 @@ impl State {
         }
     }
 
+    /// Computed value of an attribute by registry name (e.g. `"minecraft:waypoint_transmit_range"`).
+    pub fn attr_value_by_name(&self, eid: i32, name: &str) -> Option<f64> {
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        let idx = SPECS.iter().position(|s| s.name == short)?;
+        Some(self.attr_value(eid, idx))
+    }
+
     /// Active effects slice for persistence (`playerdata`).
     #[inline]
     pub fn active_effects(&self, eid: i32) -> &[Effect] {
         self.effects.get(&eid).map_or(&[], |v| v.as_slice())
+    }
+
+    /// Snapshots non-default attribute bases and permanent modifiers (`AttributeMap.pack`).
+    pub fn snapshot_attributes(&self, eid: i32) -> Vec<crate::playerdata::AttributeData> {
+        let Some(list) = self.attrs.get(&eid) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (i, inst) in list.iter().enumerate() {
+            let spec = &SPECS[i];
+            let base_diff = (inst.base - spec.default).abs() > 1e-12;
+            let permanent: Vec<crate::playerdata::AttrModData> = inst
+                .mods
+                .iter()
+                .filter(|m| !is_transient_mod(&m.id))
+                .map(|m| crate::playerdata::AttrModData { id: m.id.clone(), amount: m.amount, op: m.op })
+                .collect();
+            if base_diff || !permanent.is_empty() {
+                out.push(crate::playerdata::AttributeData {
+                    id: format!("minecraft:{}", spec.name),
+                    base: inst.base,
+                    modifiers: permanent,
+                });
+            }
+        }
+        out
+    }
+
+    /// Restores persisted player attributes (`AttributeMap.apply`).
+    pub fn restore_attributes(&mut self, eid: i32, saved: &[crate::playerdata::AttributeData]) {
+        if saved.is_empty() {
+            return;
+        }
+        let attrs = self.attrs_mut_self(eid);
+        for entry in saved {
+            let Some(idx) = spec_index(&entry.id) else { continue };
+            let spec = &SPECS[idx];
+            let inst = &mut attrs[idx];
+            inst.base = if entry.base.is_finite() { entry.base.clamp(spec.min, spec.max) } else { spec.default };
+            for m in &entry.modifiers {
+                if !inst.mods.iter().any(|ex| ex.id == m.id) {
+                    inst.mods.push(Modifier { id: m.id.clone(), amount: m.amount, op: m.op.min(2) });
+                }
+            }
+        }
     }
 
     fn attrs_mut_self(&mut self, eid: i32) -> &mut Vec<AttrInst> {
@@ -267,39 +380,94 @@ impl State {
         Some(attr_pkt(eid, h, inst.base, &inst.mods))
     }
 
-    /// Updates equipment attribute modifiers (head, chest, legs, feet, mainhand)
-    /// and returns dirty flags for `[armor, toughness, kb_res, attack_dmg, attack_spd]`.
-    pub fn update_equipment_mods(&mut self, eid: i32, armor_items: [u32; 4], held_item: u32) -> [(bool, usize); 5] {
+    /// Updates equipment and enchantment attribute modifiers (head, chest, legs, feet, mainhand)
+    /// and returns dirty flags for each synced/affected attribute index.
+    pub fn update_equipment_mods(&mut self, eid: i32, armor_stacks: [&Stack; 4], held_stack: &Stack) -> [(bool, usize); 13] {
         let slots = [
-            (5u8, "minecraft:armor.helmet", armor_items[0]),
-            (6u8, "minecraft:armor.chestplate", armor_items[1]),
-            (7u8, "minecraft:armor.leggings", armor_items[2]),
-            (8u8, "minecraft:armor.boots", armor_items[3]),
+            (5u8, "minecraft:armor.helmet", "minecraft:enchantment.fire_protection/head", "minecraft:enchantment.blast_protection/head", armor_stacks[0]),
+            (6u8, "minecraft:armor.chestplate", "minecraft:enchantment.fire_protection/chest", "minecraft:enchantment.blast_protection/chest", armor_stacks[1]),
+            (7u8, "minecraft:armor.leggings", "minecraft:enchantment.fire_protection/legs", "minecraft:enchantment.blast_protection/legs", armor_stacks[2]),
+            (8u8, "minecraft:armor.boots", "minecraft:enchantment.fire_protection/feet", "minecraft:enchantment.blast_protection/feet", armor_stacks[3]),
         ];
-        let mut d = [false; 5];
+        let mut d = [false; 13];
         let attrs = self.attrs_mut_self(eid);
-        for (expected_slot, mod_id, item_id) in slots {
-            let ic = combat_data::item(item_id);
-            let worn = ic.armor_slot() == expected_slot;
+        for (expected_slot, mod_id, fp_id, bp_id, st) in slots {
+            let ic = combat_data::item(st.item);
+            let worn = !st.is_empty() && ic.armor_slot() == expected_slot;
             let a = if worn && ic.armor() > 0.0 { Some(ic.armor() as f64) } else { None };
             let t = if worn && ic.toughness() > 0.0 { Some(ic.toughness() as f64) } else { None };
             let k = if worn && ic.knockback_res() > 0.0 { Some(ic.knockback_res() as f64) } else { None };
             d[0] |= set_or_clear_mod(&mut attrs[ATTR_ARMOR], mod_id, a, 0);
             d[1] |= set_or_clear_mod(&mut attrs[ATTR_ARMOR_TOUGHNESS], mod_id, t, 0);
             d[2] |= set_or_clear_mod(&mut attrs[ATTR_KNOCKBACK_RES], mod_id, k, 0);
+
+            // Armor enchantment attribute modifiers (`Enchantments.java` `EnchantmentAttributeEffect`)
+            let ench = if st.is_empty() || st.patch.is_none() {
+                combat_data::StackEnchants::default()
+            } else {
+                combat_data::stack_enchants(st)
+            };
+            let fp = (ench.fire_protection() > 0).then(|| -0.15 * ench.fire_protection() as f64);
+            let bp = (ench.blast_protection() > 0).then(|| 0.15 * ench.blast_protection() as f64);
+            d[6] |= set_or_clear_mod(&mut attrs[ATTR_BURNING_TIME], fp_id, fp, 1);
+            d[7] |= set_or_clear_mod(&mut attrs[ATTR_EXPLOSION_KNOCKBACK_RES], bp_id, bp, 0);
+
+            match expected_slot {
+                5 => {
+                    let resp = (ench.respiration() > 0).then(|| ench.respiration() as f64);
+                    let aqua = (ench.aqua_affinity() > 0).then(|| 4.0 * ench.aqua_affinity() as f64);
+                    d[8] |= set_or_clear_mod(&mut attrs[ATTR_OXYGEN_BONUS], "minecraft:enchantment.respiration/head", resp, 0);
+                    d[9] |= set_or_clear_mod(&mut attrs[ATTR_SUBMERGED_MINING_SPEED], "minecraft:enchantment.aqua_affinity/head", aqua, 2);
+                }
+                7 => {
+                    let swift = (ench.swift_sneak() > 0).then(|| 0.15 * ench.swift_sneak() as f64);
+                    d[11] |= set_or_clear_mod(&mut attrs[ATTR_SNEAKING_SPEED], "minecraft:enchantment.swift_sneak/legs", swift, 0);
+                }
+                8 => {
+                    let depth = (ench.depth_strider() > 0).then(|| (0.33333334f32 as f64) * ench.depth_strider() as f64);
+                    d[10] |= set_or_clear_mod(&mut attrs[ATTR_WATER_MOVEMENT_EFFICIENCY], "minecraft:enchantment.depth_strider/feet", depth, 0);
+                }
+                _ => {}
+            }
         }
-        let hc = combat_data::item(held_item);
+        let hc = combat_data::item(held_stack.item);
         let dmg = if hc.attack_damage_mod() != 0.0 { Some(hc.attack_damage_mod() as f64) } else { None };
         let spd = if hc.attack_speed_mod() != 0.0 { Some(hc.attack_speed_mod() as f64) } else { None };
         d[3] |= set_or_clear_mod(&mut attrs[ATTR_ATTACK_DAMAGE], "minecraft:base_attack_damage", dmg, 0);
         d[4] |= set_or_clear_mod(&mut attrs[ATTR_ATTACK_SPEED], "minecraft:base_attack_speed", spd, 0);
+
+        let held_ench = combat_data::stack_enchants(held_stack);
+        let sweep = (held_ench.sweeping_edge() > 0).then(|| {
+            let l = held_ench.sweeping_edge() as f64;
+            l / (l + 1.0)
+        });
+        let eff = (held_ench.efficiency() > 0).then(|| {
+            let l = held_ench.efficiency() as f64;
+            l * l + 1.0
+        });
+        d[5] |= set_or_clear_mod(&mut attrs[ATTR_SWEEPING_DAMAGE_RATIO], "minecraft:enchantment.sweeping_edge/mainhand", sweep, 0);
+        d[12] |= set_or_clear_mod(&mut attrs[ATTR_MINING_EFFICIENCY], "minecraft:enchantment.efficiency/mainhand", eff, 0);
         [
             (d[0], ATTR_ARMOR),
             (d[1], ATTR_ARMOR_TOUGHNESS),
             (d[2], ATTR_KNOCKBACK_RES),
             (d[3], ATTR_ATTACK_DAMAGE),
             (d[4], ATTR_ATTACK_SPEED),
+            (d[5], ATTR_SWEEPING_DAMAGE_RATIO),
+            (d[6], ATTR_BURNING_TIME),
+            (d[7], ATTR_EXPLOSION_KNOCKBACK_RES),
+            (d[8], ATTR_OXYGEN_BONUS),
+            (d[9], ATTR_SUBMERGED_MINING_SPEED),
+            (d[10], ATTR_WATER_MOVEMENT_EFFICIENCY),
+            (d[11], ATTR_SNEAKING_SPEED),
+            (d[12], ATTR_MINING_EFFICIENCY),
         ]
+    }
+
+    /// Sets or removes a transient attribute modifier (e.g. `minecraft:powder_snow`).
+    #[inline]
+    pub fn set_transient_mod(&mut self, eid: i32, attr_idx: usize, mod_id: &str, amount: Option<f64>, op: u8) -> bool {
+        set_or_clear_mod(&mut self.attrs_mut_self(eid)[attr_idx], mod_id, amount, op)
     }
 
     fn apply_effect_mod(&mut self, eid: i32, kind: EffectKind, amp: i32) -> Option<usize> {
@@ -401,6 +569,11 @@ const SPECS: &[Spec] = &[
     Spec { name: "mining_efficiency", default: 0.0, min: 0.0, max: 1024.0, sync: true },
     Spec { name: "sweeping_damage_ratio", default: 0.0, min: 0.0, max: 1.0, sync: true },
     Spec { name: "waypoint_receive_range", default: 6.0E7, min: 0.0, max: 6.0E7, sync: false },
+    // Mob attributes (`Attributes.java`)
+    Spec { name: "flying_speed", default: 0.4, min: 0.0, max: 1024.0, sync: true },
+    Spec { name: "follow_range", default: 32.0, min: 0.0, max: 2048.0, sync: false },
+    Spec { name: "spawn_reinforcements", default: 0.0, min: 0.0, max: 1.0, sync: false },
+    Spec { name: "tempt_range", default: 10.0, min: 0.0, max: 2048.0, sync: false },
 ];
 
 pub fn register(c: &mut Commands) {
@@ -472,20 +645,22 @@ pub fn on_quit(g: &mut Game, eid: i32) {
     g.cs.effect.effects.remove(&eid);
     g.cs.effect.attrs.remove(&eid);
     g.cs.effect.summaries.remove(&eid);
-    super::experience::forget(eid);
+    super::experience::forget(g, eid);
 }
 
 /// Vanilla `LivingEntity.tickEffects` + `MobEffectInstance.tickServer`:
-/// runs periodic/instant effect ticks, decrements durations, removes expired
-/// effects (including their attribute modifiers and metadata flags).
+/// runs periodic/instant effect ticks, decrements durations (including stacked
+/// `hiddenEffect`), restores hidden effects on expiry, and removes expired effects.
 pub fn tick(g: &mut Game) {
     if g.cs.effect.effects.is_empty() {
         return;
     }
     let now_tick = g.tick as i32;
     let mut expired = std::mem::take(&mut g.cs.effect.expired_buf);
+    let mut downgraded = std::mem::take(&mut g.cs.effect.downgraded_buf);
     let mut actions = std::mem::take(&mut g.cs.effect.action_buf);
     expired.clear();
+    downgraded.clear();
     actions.clear();
 
     for (&eid, list) in g.cs.effect.effects.iter_mut() {
@@ -496,12 +671,13 @@ pub fn tick(g: &mut Game) {
             .and_then(|o| o.as_ref())
             .map(|p| p.absorption)
             .unwrap_or(0.0);
+        let is_player = g.by_eid.contains_key(&eid);
 
         list.retain_mut(|e| {
             // `MobEffectInstance.tickServer`: check tick effect before decrementing duration
             let tick_count = if e.dur < 0 { now_tick } else { e.dur };
             let keep = match e.kind {
-                EffectKind::Absorption => player_absorption > 0.0,
+                EffectKind::Absorption => !is_player || player_absorption > 0.0,
                 EffectKind::Regeneration => {
                     let interval = 50i32.checked_shr(e.amp.clamp(0, 31) as u32).unwrap_or(0);
                     if interval <= 0 || tick_count % interval == 0 {
@@ -532,13 +708,11 @@ pub fn tick(g: &mut Game) {
                     true
                 }
                 EffectKind::InstantHealth => {
-                    let amt = 4i32.wrapping_shl(e.amp.clamp(0, 27) as u32).max(0) as f32;
-                    actions.push(TickAction::Heal(eid, amt));
+                    actions.push(TickAction::InstantHeal(eid, e.amp));
                     true
                 }
                 EffectKind::InstantDamage => {
-                    let amt = 6i32.wrapping_shl(e.amp.clamp(0, 27) as u32).max(0) as f32;
-                    actions.push(TickAction::MagicDamage(eid, amt));
+                    actions.push(TickAction::InstantHarm(eid, e.amp));
                     true
                 }
                 _ => true,
@@ -549,12 +723,20 @@ pub fn tick(g: &mut Game) {
                 return false;
             }
             if e.dur < 0 {
+                if let Some(h) = e.hidden.as_mut() {
+                    h.tick_down_duration();
+                }
                 return true;
             }
-            e.dur -= 1;
+            e.tick_down_duration();
             if e.dur <= 0 {
-                expired.push((eid, holder("minecraft:mob_effect", &e.id), e.kind));
-                false
+                if e.downgrade_to_hidden() {
+                    downgraded.push((eid, e.clone()));
+                    true
+                } else {
+                    expired.push((eid, holder("minecraft:mob_effect", &e.id), e.kind));
+                    false
+                }
             } else {
                 true
             }
@@ -562,36 +744,43 @@ pub fn tick(g: &mut Game) {
     }
     g.cs.effect.effects.retain(|_, v| !v.is_empty());
 
-    // Apply collected tick actions
+    // Apply collected tick actions (players & non-player mobs)
     for &act in &actions {
         match act {
-            TickAction::Heal(eid, amount) => {
-                if let Some(&slot) = g.by_eid.get(&eid) {
-                    let max_hp = g.cs.effect.attr_value(eid, ATTR_MAX_HEALTH) as f32;
-                    if let Some(p) = g.player(slot) {
-                        if !p.dead && p.health > 0.0 && p.health < max_hp {
-                            p.health = (p.health + amount).min(max_hp);
-                            let (h, f, s) = (p.health, p.food, p.saturation);
-                            p.send(out::set_health(h, f, s));
-                        }
-                    }
-                }
-            }
+            TickAction::Heal(eid, amount) => heal_living(g, eid, amount),
             TickAction::Poison(eid) => {
                 if let Some(&slot) = g.by_eid.get(&eid) {
                     if g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| !p.dead && p.health > 1.0) {
                         crate::game::interact::damage(g, slot, 1.0, "magic");
                     }
+                } else if !is_inverted_healing_and_harm(g, eid) {
+                    hurt_mob_effect(g, eid, 1.0, "magic", true);
                 }
             }
             TickAction::Wither(eid) => {
                 if let Some(&slot) = g.by_eid.get(&eid) {
                     crate::game::interact::damage(g, slot, 1.0, "wither");
+                } else {
+                    hurt_mob_effect(g, eid, 1.0, "wither", false);
                 }
             }
-            TickAction::MagicDamage(eid, amt) => {
-                if let Some(&slot) = g.by_eid.get(&eid) {
-                    crate::game::interact::damage(g, slot, amt, "magic");
+            TickAction::InstantHeal(eid, amp) => {
+                // `HealOrHarmMobEffect.applyEffectTick`: inverted for `#minecraft:inverted_healing_and_harm` (undead).
+                if is_inverted_healing_and_harm(g, eid) {
+                    let amt = 6i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
+                    hurt_living_magic(g, eid, amt);
+                } else {
+                    let amt = 4i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
+                    heal_living(g, eid, amt);
+                }
+            }
+            TickAction::InstantHarm(eid, amp) => {
+                if is_inverted_healing_and_harm(g, eid) {
+                    let amt = 4i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
+                    heal_living(g, eid, amt);
+                } else {
+                    let amt = 6i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
+                    hurt_living_magic(g, eid, amt);
                 }
             }
             TickAction::Exhaust(eid, amt) => {
@@ -607,28 +796,29 @@ pub fn tick(g: &mut Game) {
         }
     }
 
+    // Finalize downgraded effects (`MobEffectInstance.downgradeToHiddenEffect`)
+    for (eid, restored) in downgraded.drain(..) {
+        let f = effect_pkt(eid, holder("minecraft:mob_effect", &restored.id), &restored);
+        to_viewers(g, eid, f);
+        if let Some(attr_idx) = g.cs.effect.apply_effect_mod(eid, restored.kind, restored.amp) {
+            sync_attr(g, eid, attr_idx);
+            on_attribute_updated(g, eid, attr_idx);
+        }
+        g.cs.effect.rebuild_summary(eid);
+    }
+
     // Finalize expired effects (remove packet, attribute modifiers, summary & flags)
     for &(eid, hid, kind) in &expired {
         let f = remove_pkt(eid, hid);
         to_viewers(g, eid, f);
         if let Some(attr_idx) = g.cs.effect.remove_effect_mod(eid, kind) {
             sync_attr(g, eid, attr_idx);
+            on_attribute_updated(g, eid, attr_idx);
         }
         let sum = g.cs.effect.rebuild_summary(eid);
         if let Some(&slot) = g.by_eid.get(&eid) {
-            let max_hp = g.cs.effect.attr_value(eid, ATTR_MAX_HEALTH) as f32;
-            let max_abs = g.cs.effect.attr_value(eid, ATTR_MAX_ABSORPTION) as f32;
             let mut meta_dirty = false;
             if let Some(p) = g.player(slot) {
-                if kind == EffectKind::HealthBoost && p.health > max_hp {
-                    p.health = max_hp;
-                    let (h, f, s) = (p.health, p.food, p.saturation);
-                    p.send(out::set_health(h, f, s));
-                }
-                if kind == EffectKind::Absorption && p.absorption > max_abs {
-                    p.absorption = max_abs;
-                    meta_dirty = true;
-                }
                 if p.invisible != sum.invisible() {
                     p.invisible = sum.invisible();
                     meta_dirty = true;
@@ -645,9 +835,91 @@ pub fn tick(g: &mut Game) {
     }
 
     expired.clear();
+    downgraded.clear();
     actions.clear();
     g.cs.effect.expired_buf = expired;
+    g.cs.effect.downgraded_buf = downgraded;
     g.cs.effect.action_buf = actions;
+}
+
+/// True if `eid` is in `#minecraft:inverted_healing_and_harm` (undead mobs in 26.3).
+fn is_inverted_healing_and_harm(g: &Game, eid: i32) -> bool {
+    if g.by_eid.contains_key(&eid) {
+        return false;
+    }
+    g.entities
+        .get(eid)
+        .is_some_and(|e| combat_data::entity_vuln(e.ty) & combat_data::VULN_SMITE != 0)
+}
+
+fn heal_living(g: &mut Game, eid: i32, amount: f32) {
+    if amount <= 0.0 {
+        return;
+    }
+    if let Some(&slot) = g.by_eid.get(&eid) {
+        let max_hp = g.cs.effect.attr_value(eid, ATTR_MAX_HEALTH) as f32;
+        if let Some(p) = g.player(slot) {
+            if !p.dead && p.health > 0.0 && p.health < max_hp {
+                p.health = (p.health + amount).min(max_hp);
+                let (h, f, s) = (p.health, p.food, p.saturation);
+                p.send(out::set_health(h, f, s));
+            }
+        }
+    } else if let Some(idx) = g.entities.slot_of(eid) {
+        let mut healed_hp = None;
+        if let crate::game::entity::Kind::Mob(m) = &mut g.entities.list[idx].kind {
+            if !m.dead && m.health > 0.0 && m.health < m.max_health {
+                m.health = (m.health + amount).min(m.max_health);
+                healed_hp = Some(m.health);
+            }
+        }
+        if let Some(hp) = healed_hp {
+            g.entities.extra.push((eid, out::frame(out::Meta::new(eid).float(9, hp).finish())));
+        }
+    }
+}
+
+fn hurt_living_magic(g: &mut Game, eid: i32, amount: f32) {
+    if let Some(&slot) = g.by_eid.get(&eid) {
+        crate::game::interact::damage(g, slot, amount, "magic");
+    } else {
+        hurt_mob_effect(g, eid, amount, "magic", false);
+    }
+}
+
+fn hurt_mob_effect(g: &mut Game, eid: i32, amount: f32, cause: &'static str, non_lethal: bool) {
+    let tick_now = g.tick;
+    let inv = g.ent_meta.get(&eid).is_some_and(|m| m.invulnerable);
+    let Some(idx) = g.entities.slot_of(eid) else { return };
+    let Some(res) = g.entities.list.get_mut(idx).and_then(|e| {
+        if e.removed {
+            return None;
+        }
+        let pos = e.pos;
+        let mut vel = e.vel;
+        let on_g = e.on_ground;
+        let crate::game::entity::Kind::Mob(m) = &mut e.kind else { return None };
+        if non_lethal && m.health <= 1.0 {
+            return None;
+        }
+        let dmg = if non_lethal { amount.min((m.health - 1.0).max(0.0)) } else { amount };
+        if dmg <= 0.0 {
+            return None;
+        }
+        let r = crate::game::entity::ai::hurt_mob(m, pos, &mut vel, on_g, inv, dmg, cause, None, None, tick_now);
+        e.vel = vel;
+        Some((r.applied, r.took_full, r.died, m.health.max(0.0)))
+    }) else {
+        return;
+    };
+    let (applied, took_full, died, hp) = res;
+    if applied && took_full {
+        g.entities.extra.push((eid, out::frame(out::Meta::new(eid).float(9, hp).finish())));
+        crate::game::interact::broadcast_entity_damage(g, eid, cause, None);
+    }
+    if died {
+        g.entities.extra.push((eid, out::frame(out::entity_event(eid, 3))));
+    }
 }
 
 // ---- helpers ----
@@ -663,6 +935,21 @@ fn to_viewers(g: &mut Game, eid: i32, f: Bytes) {
         if p.eid == eid || p.tracked.contains(&eid) {
             p.out.push(f.clone());
         }
+    }
+}
+
+/// Re-sends all active mob effects to player `slot` (used after `C_RESPAWN` dimension transitions).
+pub fn resend_active(g: &mut Game, slot: usize) {
+    let Some(eid) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else { return };
+    let frames: Vec<Bytes> = g
+        .cs
+        .effect
+        .active_effects(eid)
+        .iter()
+        .map(|e| effect_pkt(eid, holder("minecraft:mob_effect", &e.id), e))
+        .collect();
+    if let Some(p) = g.player(slot) {
+        p.out.extend(frames);
     }
 }
 
@@ -733,17 +1020,26 @@ fn shorter(this: i32, other: i32) -> bool {
     this != -1 && (this < other || other == -1)
 }
 
-/// `MobEffectInstance.update` (hidden effects are not kept). True when
-/// anything changed.
+/// `MobEffectInstance.update` with `hiddenEffect` stack. True when visible state changed.
 fn update(old: &mut Effect, new: &Effect) -> bool {
     let mut changed = false;
     if new.amp > old.amp {
+        if shorter(new.dur, old.dur) {
+            let prev = old.clone();
+            old.hidden = Some(Box::new(prev));
+        }
         old.amp = new.amp;
         old.dur = new.dur;
         changed = true;
-    } else if shorter(old.dur, new.dur) && new.amp == old.amp {
-        old.dur = new.dur;
-        changed = true;
+    } else if shorter(old.dur, new.dur) {
+        if new.amp == old.amp {
+            old.dur = new.dur;
+            changed = true;
+        } else if let Some(h) = old.hidden.as_mut() {
+            update(h, new);
+        } else {
+            old.hidden = Some(Box::new(new.clone()));
+        }
     }
     if (!new.ambient && old.ambient) || changed {
         old.ambient = new.ambient;
@@ -760,24 +1056,67 @@ fn update(old: &mut Effect, new: &Effect) -> bool {
     changed
 }
 
-/// `LivingEntity.addEffect` for a player. False when nothing changed.
+/// Vanilla `ElderGuardian.customServerAiStep` + `MobEffectUtil.addEffectToPlayersAround`:
+/// applies Mining Fatigue III (6000 ticks, amp 2) to survival/adventure players within 50 blocks
+/// who lack it, have amp < 2, or have <= 1199 ticks remaining, and sends `GUARDIAN_ELDER_EFFECT` (10).
+pub fn apply_elder_guardian_effect(g: &mut Game, dim: rine_world::DimensionId, pos: [f64; 3], silent: bool) {
+    let count = g.players.len();
+    for slot in 0..count {
+        let Some(peid) = g.players[slot].as_ref().and_then(|p| {
+            if p.dead || (p.gamemode != 0 && p.gamemode != 2) || p.dim != dim {
+                return None;
+            }
+            let dx = p.pos[0] - pos[0];
+            let dy = p.pos[1] - pos[1];
+            let dz = p.pos[2] - pos[2];
+            if dx * dx + dy * dy + dz * dz >= 2500.0 {
+                return None;
+            }
+            let needs = match g.cs.effect.effects.get(&p.eid).and_then(|l| l.iter().find(|e| e.kind == EffectKind::MiningFatigue)) {
+                None => true,
+                Some(cur) => cur.amp < 2 || (cur.dur >= 0 && cur.dur <= 1199),
+            };
+            needs.then_some(p.eid)
+        }) else {
+            continue;
+        };
+        add_effect(g, peid, Effect::new("minecraft:mining_fatigue", 6000, 2, false, true, true));
+        if let Some(p) = g.player(slot) {
+            p.send(out::game_event(10, if silent { 0.0 } else { 1.0 }));
+        }
+    }
+}
+
+/// `LivingEntity.addEffect` for any living entity (player or mob). False when nothing changed.
 pub fn add_effect(g: &mut Game, eid: i32, new: Effect) -> bool {
     let list = g.cs.effect.effects.entry(eid).or_default();
-    let (changed, stored) = match list.iter().position(|e| e.id == new.id) {
+    let (changed, is_new, stored) = match list.iter().position(|e| e.id == new.id) {
         Some(i) => {
             let c = update(&mut list[i], &new);
-            (c, list[i].clone())
+            (c, false, list[i].clone())
         }
         None => {
             list.push(new);
-            (true, list[list.len() - 1].clone())
+            (true, true, list[list.len() - 1].clone())
         }
     };
+    if is_new {
+        if let Some(snd) = stored.kind.added_sound() {
+            if let Some(&slot) = g.by_eid.get(&eid) {
+                if let Some((dim, pos)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.pos)) {
+                    crate::game::track::sound_near_dim(g, dim, snd, 7, pos, 1.0, 1.0, None);
+                }
+            } else if let Some((dim, pos)) = g.entities.get(eid).map(|e| (e.dim, e.pos)) {
+                crate::game::track::sound_near_dim(g, dim, snd, 7, pos, 1.0, 1.0, None);
+            }
+        }
+    }
     if changed {
         let f = effect_pkt(eid, holder("minecraft:mob_effect", &stored.id), &stored);
         to_viewers(g, eid, f);
         if let Some(attr_idx) = g.cs.effect.apply_effect_mod(eid, stored.kind, stored.amp) {
             sync_attr(g, eid, attr_idx);
+            on_attribute_updated(g, eid, attr_idx);
         }
         let sum = g.cs.effect.rebuild_summary(eid);
         if let Some(&slot) = g.by_eid.get(&eid) {
@@ -804,6 +1143,11 @@ pub fn add_effect(g: &mut Game, eid: i32, new: Effect) -> bool {
             if meta_dirty {
                 crate::game::track::flags_changed(g, slot);
             }
+            let eff_mask = g.cs.effect.active_effects(eid).iter().fold(0u64, |acc, ef| {
+                let id = holder("minecraft:mob_effect", &ef.id);
+                if id < 64 { acc | (1u64 << id) } else { acc }
+            });
+            g.check_effects_changed_advancements(slot, eff_mask);
         }
     }
     changed
@@ -918,6 +1262,9 @@ fn set_or_clear_mod(inst: &mut AttrInst, mod_id: &str, amount: Option<f64>, op: 
             }
         }
         None => {
+            if inst.mods.is_empty() {
+                return false;
+            }
             let before = inst.mods.len();
             inst.mods.retain(|m| m.id != mod_id);
             inst.mods.len() != before
@@ -925,9 +1272,14 @@ fn set_or_clear_mod(inst: &mut AttrInst, mod_id: &str, amount: Option<f64>, op: 
     }
 }
 
-/// Entities that are players (the only living entities here).
+/// Living entities: players and alive mobs (`LivingEntity`).
 fn living(g: &Game, eid: i32) -> bool {
-    g.by_eid.contains_key(&eid)
+    if g.by_eid.contains_key(&eid) {
+        return true;
+    }
+    g.entities.get(eid).is_some_and(|e| {
+        !e.removed && matches!(e.kind, crate::game::entity::Kind::Mob(ref m) if !m.dead)
+    })
 }
 
 fn clear_all(x: &mut Ctx, eids: Vec<i32>) -> CmdResult<i32> {
@@ -981,15 +1333,7 @@ fn give(x: &mut Ctx, seconds: Option<i32>, amp: i32, particles: bool) -> CmdResu
         if !living(x.g, eid) {
             continue;
         }
-        let e = Effect {
-            id: id.clone(),
-            kind: EffectKind::from_id(&id),
-            amp,
-            dur: duration,
-            ambient: false,
-            visible: particles,
-            show_icon: particles,
-        };
+        let e = Effect::new(id.clone(), duration, amp, false, particles, particles);
         if add_effect(x.g, eid, e) {
             hit.push(eid);
         }
@@ -1011,6 +1355,17 @@ fn give(x: &mut Ctx, seconds: Option<i32>, amp: i32, particles: bool) -> CmdResu
 
 // ---- attributes ----
 
+/// Transient modifiers managed dynamically by equipment/effects/sprinting (not persisted in `attributes`).
+#[inline]
+fn is_transient_mod(id: &str) -> bool {
+    id.starts_with("minecraft:effect.")
+        || id.starts_with("minecraft:armor.")
+        || id.starts_with("minecraft:enchantment.")
+        || id == "minecraft:base_attack_damage"
+        || id == "minecraft:base_attack_speed"
+        || id == "minecraft:sprinting"
+}
+
 fn spec_index(attr: &str) -> Option<usize> {
     let path = attr.strip_prefix("minecraft:")?;
     SPECS.iter().position(|s| s.name == path)
@@ -1025,9 +1380,70 @@ fn attr_holder(idx: usize) -> u32 {
     holder("minecraft:attribute", &format!("minecraft:{}", SPECS[idx].name))
 }
 
-/// Attribute instances of an entity, created at the defaults.
+/// Attribute instances of an entity, created at the defaults (seeding mob max_health).
 fn attrs_mut(g: &mut Game, eid: i32) -> &mut Vec<AttrInst> {
-    g.cs.effect.attrs.entry(eid).or_insert_with(|| SPECS.iter().map(|s| AttrInst { base: s.default, mods: Vec::new() }).collect())
+    let mob_max_hp = if !g.cs.effect.attrs.contains_key(&eid) {
+        g.entities.get(eid).and_then(|e| match &e.kind {
+            crate::game::entity::Kind::Mob(m) => Some(m.max_health as f64),
+            _ => None,
+        })
+    } else {
+        None
+    };
+    g.cs.effect.attrs.entry(eid).or_insert_with(|| {
+        let mut list: Vec<AttrInst> = SPECS.iter().map(|s| AttrInst { base: s.default, mods: Vec::new() }).collect();
+        if let Some(hp) = mob_max_hp {
+            list[ATTR_MAX_HEALTH].base = hp;
+        }
+        list
+    })
+}
+
+/// Vanilla `LivingEntity.onAttributeUpdated`: clamps `health`/`absorption` when
+/// `max_health` or `max_absorption` decreases and syncs the updated value to clients.
+fn on_attribute_updated(g: &mut Game, eid: i32, idx: usize) {
+    match idx {
+        ATTR_MAX_HEALTH => {
+            let max_hp = g.cs.effect.attr_value(eid, ATTR_MAX_HEALTH) as f32;
+            if let Some(&slot) = g.by_eid.get(&eid) {
+                if let Some(p) = g.player(slot) {
+                    if p.health > max_hp {
+                        p.health = max_hp;
+                        let (h, f, s) = (p.health, p.food, p.saturation);
+                        p.send(out::set_health(h, f, s));
+                    }
+                }
+            } else if let Some(idx) = g.entities.slot_of(eid) {
+                let mut clamped_hp = None;
+                if let crate::game::entity::Kind::Mob(m) = &mut g.entities.list[idx].kind {
+                    m.max_health = max_hp;
+                    if m.health > max_hp {
+                        m.health = max_hp;
+                        clamped_hp = Some(m.health.max(0.0));
+                    }
+                }
+                if let Some(hp) = clamped_hp {
+                    g.entities.extra.push((eid, out::frame(out::Meta::new(eid).float(9, hp).finish())));
+                }
+            }
+        }
+        ATTR_MAX_ABSORPTION => {
+            let max_abs = g.cs.effect.attr_value(eid, ATTR_MAX_ABSORPTION) as f32;
+            if let Some(&slot) = g.by_eid.get(&eid) {
+                let mut changed = false;
+                if let Some(p) = g.player(slot) {
+                    if p.absorption > max_abs {
+                        p.absorption = max_abs;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    crate::game::track::flags_changed(g, slot);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `AttributeInstance.calculateValue`, clamped to the attribute range.
@@ -1068,7 +1484,7 @@ fn target_attr(x: &mut Ctx) -> CmdResult<(i32, String, usize)> {
 }
 
 /// Send the attribute to the viewers when clients see it.
-fn sync_attr(g: &mut Game, eid: i32, idx: usize) {
+pub(crate) fn sync_attr(g: &mut Game, eid: i32, idx: usize) {
     if !SPECS[idx].sync {
         return;
     }
@@ -1078,6 +1494,16 @@ fn sync_attr(g: &mut Game, eid: i32, idx: usize) {
         attr_pkt(eid, h, inst.base, &inst.mods)
     };
     to_viewers(g, eid, f);
+}
+
+/// Vanilla `LivingEntity.setSprinting`: toggles the transient `minecraft:sprinting`
+/// modifier (`+0.3`, `ADD_MULTIPLIED_TOTAL` = op `2`) on `ATTR_MOVEMENT_SPEED`.
+pub fn set_sprinting_mod(g: &mut Game, slot: usize, sprinting: bool) {
+    let Some(eid) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.eid) else { return };
+    let amt = if sprinting { Some(0.3) } else { None };
+    if g.cs.effect.set_transient_mod(eid, ATTR_MOVEMENT_SPEED, "minecraft:sprinting", amt, 2) {
+        sync_attr(g, eid, ATTR_MOVEMENT_SPEED);
+    }
 }
 
 fn get_value(x: &mut Ctx, scale: f64) -> CmdResult<i32> {
@@ -1107,6 +1533,7 @@ fn base_set(x: &mut Ctx) -> CmdResult<i32> {
     };
     if changed {
         sync_attr(x.g, eid, idx);
+        on_attribute_updated(x.g, eid, idx);
     }
     let msg = Text::tr("commands.attribute.base_value.set.success", vec![attr_desc(&attr), x.name_of(eid), lit(java_double(v))]);
     x.success(msg, false);
@@ -1124,6 +1551,7 @@ fn base_reset(x: &mut Ctx) -> CmdResult<i32> {
     };
     if changed {
         sync_attr(x.g, eid, idx);
+        on_attribute_updated(x.g, eid, idx);
     }
     let msg = Text::tr("commands.attribute.base_value.reset.success", vec![attr_desc(&attr), x.name_of(eid), lit(java_double(def))]);
     x.success(msg, false);
@@ -1142,6 +1570,7 @@ fn add_mod(x: &mut Ctx, op: u8) -> CmdResult<i32> {
     }
     attrs_mut(x.g, eid)[idx].mods.push(Modifier { id: id.clone(), amount, op });
     sync_attr(x.g, eid, idx);
+    on_attribute_updated(x.g, eid, idx);
     let msg = Text::tr("commands.attribute.modifier.add.success", vec![Text::plain(id), attr_desc(&attr), x.name_of(eid)]);
     x.success(msg, false);
     Ok(1)
@@ -1160,6 +1589,7 @@ fn remove_mod(x: &mut Ctx) -> CmdResult<i32> {
         return Err(CmdError::tr("commands.attribute.failed.no_modifier", vec![attr_desc(&attr), x.name_of(eid), Text::plain(id)]));
     }
     sync_attr(x.g, eid, idx);
+    on_attribute_updated(x.g, eid, idx);
     let msg = Text::tr("commands.attribute.modifier.remove.success", vec![Text::plain(id), attr_desc(&attr), x.name_of(eid)]);
     x.success(msg, false);
     Ok(1)
@@ -1194,11 +1624,24 @@ mod tests {
         assert_eq!(SPECS[ATTR_MAX_ABSORPTION].name, "max_absorption");
         assert_eq!(SPECS[ATTR_SAFE_FALL_DISTANCE].name, "safe_fall_distance");
         assert_eq!(SPECS[ATTR_FALL_DAMAGE_MULT].name, "fall_damage_multiplier");
+        assert_eq!(SPECS[ATTR_OXYGEN_BONUS].name, "oxygen_bonus");
+        assert_eq!(SPECS[ATTR_BURNING_TIME].name, "burning_time");
+        assert_eq!(SPECS[ATTR_EXPLOSION_KNOCKBACK_RES].name, "explosion_knockback_resistance");
+        assert_eq!(SPECS[ATTR_WATER_MOVEMENT_EFFICIENCY].name, "water_movement_efficiency");
+        assert_eq!(SPECS[ATTR_ATTACK_KNOCKBACK].name, "attack_knockback");
         assert_eq!(SPECS[ATTR_WAYPOINT_TRANSMIT_RANGE].name, "waypoint_transmit_range");
         assert_eq!(SPECS[ATTR_ATTACK_DAMAGE].name, "attack_damage");
         assert_eq!(SPECS[ATTR_ATTACK_SPEED].name, "attack_speed");
         assert_eq!(SPECS[ATTR_LUCK].name, "luck");
+        assert_eq!(SPECS[ATTR_SUBMERGED_MINING_SPEED].name, "submerged_mining_speed");
+        assert_eq!(SPECS[ATTR_SNEAKING_SPEED].name, "sneaking_speed");
+        assert_eq!(SPECS[ATTR_MINING_EFFICIENCY].name, "mining_efficiency");
         assert_eq!(SPECS[ATTR_SWEEPING_DAMAGE_RATIO].name, "sweeping_damage_ratio");
+        assert_eq!(SPECS[ATTR_WAYPOINT_RECEIVE_RANGE].name, "waypoint_receive_range");
+        assert_eq!(SPECS[ATTR_FLYING_SPEED].name, "flying_speed");
+        assert_eq!(SPECS[ATTR_FOLLOW_RANGE].name, "follow_range");
+        assert_eq!(SPECS[ATTR_SPAWN_REINFORCEMENTS].name, "spawn_reinforcements");
+        assert_eq!(SPECS[ATTR_TEMPT_RANGE].name, "tempt_range");
     }
 
     #[test]
@@ -1214,5 +1657,110 @@ mod tests {
         let (_, mid, per, op) = EffectKind::Speed.attr_mod().unwrap();
         set_or_clear_mod(&mut spd, mid, Some(per * 2.0), op);
         assert!((calc(ATTR_MOVEMENT_SPEED, &spd) - (0.1f32 as f64) * 1.4).abs() < 1e-6);
+    }
+
+    fn make_effect_game() -> (Game, usize, i32) {
+        rine_data::init();
+        let cfg = crate::config::Config::default();
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        let mut g = Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let (_in_tx, in_rx) = crossbeam_channel::unbounded();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let np = crate::net::NewPlayer {
+            name: "EffectTester".into(),
+            uuid: uuid::Uuid::new_v4(),
+            properties: Vec::new(),
+            info: crate::net::ClientInfo::default(),
+            inbound: in_rx,
+            outbound: out_tx,
+            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            backlog: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            saved: None,
+        };
+        let eid = g.alloc_eid();
+        let p = crate::game::player::Player::new(np, 0, eid, [0.5, 64.0, 0.5], 0, 8);
+        g.by_eid.insert(eid, 0);
+        g.players.push(Some(p));
+        (g, 0, eid)
+    }
+
+    #[test]
+    fn hidden_effect_restores_weaker_longer_on_expiry() {
+        let (mut g, _slot, eid) = make_effect_game();
+        // Speed I for 1200 ticks (60s), then Speed II for 10 ticks (0.5s)
+        assert!(add_effect(&mut g, eid, Effect::new("minecraft:speed", 1200, 0, false, true, true)));
+        assert!(add_effect(&mut g, eid, Effect::new("minecraft:speed", 10, 1, false, true, true)));
+        let active = &g.cs.effect.active_effects(eid)[0];
+        assert_eq!(active.amp, 1);
+        assert_eq!(active.dur, 10);
+        assert!(active.hidden.is_some());
+
+        // Tick 10 times: Speed II expires and downgrades to Speed I with 1190 ticks left!
+        for _ in 0..10 {
+            g.tick += 1;
+            tick(&mut g);
+        }
+        let active = &g.cs.effect.active_effects(eid)[0];
+        assert_eq!(active.amp, 0, "must restore weaker Speed I");
+        assert_eq!(active.dur, 1190, "hidden effect must tick down in parallel");
+        assert!((g.cs.effect.attr_value(eid, ATTR_MOVEMENT_SPEED) - (0.1f32 as f64) * 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn attribute_clamp_sprinting_omen_and_undead_mob_effects() {
+        let (mut g, slot, eid) = make_effect_game();
+        // Lower max_health to 10 -> clamps player health from 20 to 10 and sends C_SET_HEALTH
+        attrs_mut(&mut g, eid)[ATTR_MAX_HEALTH].base = 10.0;
+        on_attribute_updated(&mut g, eid, ATTR_MAX_HEALTH);
+        assert_eq!(g.player(slot).unwrap().health, 10.0);
+
+        // set_sprinting_mod toggles +30% movement_speed
+        set_sprinting_mod(&mut g, slot, true);
+        assert!((g.cs.effect.attr_value(eid, ATTR_MOVEMENT_SPEED) - (0.1f32 as f64) * 1.3).abs() < 1e-6);
+        set_sprinting_mod(&mut g, slot, false);
+        assert!((g.cs.effect.attr_value(eid, ATTR_MOVEMENT_SPEED) - (0.1f32 as f64)).abs() < 1e-6);
+
+        // Omen effects define `withSoundOnAdded`
+        assert_eq!(EffectKind::BadOmen.added_sound(), Some("minecraft:entity.player.apply_effect.bad_omen"));
+        assert_eq!(EffectKind::RaidOmen.added_sound(), Some("minecraft:entity.player.apply_effect.raid_omen"));
+        assert_eq!(EffectKind::TrialOmen.added_sound(), Some("minecraft:entity.player.apply_effect.trial_omen"));
+        g.player(slot).unwrap().out.clear();
+        assert!(add_effect(&mut g, eid, Effect::new("minecraft:bad_omen", 200, 0, false, true, true)));
+        assert!(g.player(slot).unwrap().out.len() >= 2, "bad_omen should emit effect packet + sound");
+
+        // Undead mob (`zombie`) is living and inverts InstantHealth (damages by 6) / InstantDamage (heals by 4)
+        let zombie_ty = rine_data::get().entities.id("zombie").unwrap() as u16;
+        let zeid = crate::game::entity::spawn_mob(&mut g, zombie_ty, [2.0, 64.0, 0.5]);
+        assert!(living(&g, zeid));
+        let hp0 = match &g.entities.get(zeid).unwrap().kind {
+            crate::game::entity::Kind::Mob(m) => m.health,
+            _ => unreachable!(),
+        };
+        assert!(add_effect(&mut g, zeid, Effect::new("minecraft:instant_health", 1, 0, false, true, true)));
+        g.tick += 1;
+        tick(&mut g);
+        let hp1 = match &g.entities.get(zeid).unwrap().kind {
+            crate::game::entity::Kind::Mob(m) => m.health,
+            _ => unreachable!(),
+        };
+        assert!(hp1 < hp0, "instant_health must DAMAGE undead zombie (was {hp0}, now {hp1})");
+
+        assert!(add_effect(&mut g, zeid, Effect::new("minecraft:instant_damage", 1, 0, false, true, true)));
+        g.tick += 1;
+        tick(&mut g);
+        let hp2 = match &g.entities.get(zeid).unwrap().kind {
+            crate::game::entity::Kind::Mob(m) => m.health,
+            _ => unreachable!(),
+        };
+        assert!(hp2 > hp1, "instant_damage must HEAL undead zombie (was {hp1}, now {hp2})");
     }
 }

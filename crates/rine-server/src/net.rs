@@ -6,10 +6,22 @@
 //! outbound sender drained by a writer task.
 
 pub mod auth;
+pub mod legacy;
+pub mod packets;
+pub mod play_session;
 pub mod proxy;
 pub mod query;
 pub mod rcon;
+pub mod session;
 pub mod status;
+pub mod usercache;
+pub mod watchdog;
+
+pub use play_session::PlaySession;
+pub use session::{
+    format_log_addr, format_log_ip, KeepAliveAction, KeepAliveTimer, ResourcePackAction,
+    SessionOptions,
+};
 
 use crate::config::{Config, ProxyMode};
 use auth::{AuthError, GameProfile, MojangClient};
@@ -21,7 +33,7 @@ use rine_protocol::text::Text;
 use rine_protocol::{FrameDecoder, ProtoError, Reader, Writer, PROTOCOL_VERSION, VERSION_NAME};
 use status::{ListedPlayer, PlayerSnapshot, ServerIcon};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -35,8 +47,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 /// Vanilla `ServerLoginPacketListenerImpl.MAX_TICKS_BEFORE_LOGIN = 600` (30 s).
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
-/// Vanilla `ServerCommonPacketListenerImpl.LATENCY_CHECK_INTERVAL = 15000` (15 s).
-const CONFIG_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -51,6 +61,22 @@ pub struct ClientInfo {
     pub allows_listing: bool,
     pub particle_status: i32,
     pub brand: String,
+    /// Vanilla `CommonListenerCookie.transferred()` (`handshake` intent == 3).
+    pub transferred: bool,
+    /// Initial latency measured during configuration (`CommonListenerCookie.latency()`).
+    pub latency_ms: i32,
+    /// Cookies fetched during login / configuration phases.
+    pub cookies: Vec<(String, Option<Vec<u8>>)>,
+    /// Plugin messaging channels registered by the client via `minecraft:register`.
+    pub channels: Vec<String>,
+    /// Custom plugin payloads received during configuration.
+    pub config_payloads: Vec<(String, Vec<u8>)>,
+    /// Configuration `C_PING` IDs acknowledged by `S_PONG`.
+    pub acked_pings: Vec<i32>,
+    /// Answers received for arbitrary login `C_CUSTOM_QUERY` requests.
+    pub login_query_answers: Vec<(i32, Option<Vec<u8>>)>,
+    /// Dialog / custom click actions received during configuration (`cfg/S custom_click_action`).
+    pub config_click_actions: Vec<(String, Option<rine_protocol::nbt::Tag>)>,
 }
 
 impl Default for ClientInfo {
@@ -66,9 +92,22 @@ impl Default for ClientInfo {
             allows_listing: true,
             particle_status: 0,
             brand: String::new(),
+            transferred: false,
+            latency_ms: 0,
+            cookies: Vec::new(),
+            channels: Vec::new(),
+            config_payloads: Vec::new(),
+            acked_pings: Vec::new(),
+            login_query_answers: Vec::new(),
+            config_click_actions: Vec::new(),
         }
     }
 }
+
+/// Maximum unread play packets buffered per client between reader and game thread.
+pub const INBOUND_CHANNEL_CAP: usize = 2048;
+/// Maximum queued outbound bytes per slow client before disconnecting (`Out` backlog cap).
+pub const MAX_OUTBOUND_BACKLOG: usize = 16 * 1024 * 1024;
 
 pub enum Out {
     /// Already-framed packets to write in order.
@@ -133,53 +172,6 @@ pub enum ProfileQuery {
     Uuid(Uuid),
 }
 
-#[derive(Clone)]
-struct ResourcePackConfig {
-    id: Uuid,
-    url: String,
-    hash: String,
-    required: bool,
-    prompt: Option<Text>,
-}
-
-impl ResourcePackConfig {
-    fn from_config(cfg: &Config) -> Option<Self> {
-        if cfg.resource_pack.is_empty() {
-            return None;
-        }
-        let id = if cfg.resource_pack_id.is_empty() {
-            // Vanilla `DedicatedServerProperties.getServerPackInfo`: UUID.nameUUIDFromBytes(url)
-            uuid_from_bytes_md5(cfg.resource_pack.as_bytes())
-        } else {
-            match Uuid::parse_str(&cfg.resource_pack_id) {
-                Ok(u) => u,
-                Err(_) => {
-                    tracing::warn!("invalid resource_pack_id '{}'; ignoring resource pack", cfg.resource_pack_id);
-                    return None;
-                }
-            }
-        };
-        let hash = if cfg.resource_pack_sha1.len() <= 40 {
-            cfg.resource_pack_sha1.clone()
-        } else {
-            tracing::warn!("resource_pack_sha1 longer than 40 chars; ignoring hash");
-            String::new()
-        };
-        let prompt = if cfg.resource_pack_prompt.is_empty() {
-            None
-        } else {
-            Some(Text::plain(cfg.resource_pack_prompt.clone()))
-        };
-        Some(Self {
-            id,
-            url: cfg.resource_pack.clone(),
-            hash,
-            required: cfg.require_resource_pack,
-            prompt,
-        })
-    }
-}
-
 /// Network-side shared services (crypto keypair, Mojang client, icon, snapshot,
 /// login gate, RCON/Query wiring). Owned by the async network runtime.
 pub struct NetServices {
@@ -190,8 +182,14 @@ pub struct NetServices {
     snapshot: Arc<PlayerSnapshot>,
     login_tx: crossbeam_channel::Sender<LoginCheck>,
     rcon_tx: crossbeam_channel::Sender<rcon::RconCommand>,
-    resource_pack: Option<ResourcePackConfig>,
+    resource_packs: Vec<session::ResourcePackSpec>,
+    code_of_conduct: session::CodeOfConductStore,
+    server_links: Vec<crate::out::ServerLink>,
+    custom_report_details: Vec<(String, String)>,
     config_finish_frame: Bytes,
+    pending_logins: Arc<session::PendingLogins>,
+    conn_throttler: session::ConnectionThrottler,
+    session_opts: parking_lot::RwLock<SessionOptions>,
 }
 
 /// Game-thread end of network services (passed to `Game::attach_net`).
@@ -225,7 +223,10 @@ impl NetServices {
         let (login_tx, login_rx) = crossbeam_channel::unbounded();
         let (rcon_tx, rcon_rx) = crossbeam_channel::unbounded();
         let (profile_tx, profile_rx) = crossbeam_channel::unbounded();
-        let resource_pack = ResourcePackConfig::from_config(cfg);
+        let resource_packs = session::ResourcePackSpec::queue_from_config(cfg);
+        let code_of_conduct = session::CodeOfConductStore::load(cfg);
+        let server_links = session::build_server_links(cfg);
+        let custom_report_details = cfg.custom_report_details.clone();
         let config_finish_frame = encode_frame(&packet(cfg::C_FINISH, |_| {}), cfg.compression_threshold).0;
 
         let svc = Arc::new(Self {
@@ -236,8 +237,14 @@ impl NetServices {
             snapshot: snapshot.clone(),
             login_tx,
             rcon_tx,
-            resource_pack,
+            resource_packs,
+            code_of_conduct,
+            server_links,
+            custom_report_details,
             config_finish_frame,
+            pending_logins: session::PendingLogins::new(),
+            conn_throttler: session::ConnectionThrottler::server_default(),
+            session_opts: parking_lot::RwLock::new(SessionOptions::default()),
         });
         let handles = NetHandles {
             login_rx,
@@ -253,13 +260,31 @@ impl NetServices {
         Ok((svc, handles))
     }
 
-    pub fn spawn_auxiliary(&self, rt: &tokio::runtime::Runtime, cfg: &Config, wake: crossbeam_channel::Sender<()>) {
+    /// Updates optional login/configuration session hooks (cookies, custom payloads,
+    /// pings, resource pack pops, config-phase transfer).
+    pub fn set_session_options(&self, opts: SessionOptions) {
+        *self.session_opts.write() = opts;
+    }
+
+    #[inline]
+    pub fn allow_connection(&self, ip: IpAddr, now: Instant) -> bool {
+        self.conn_throttler.allow(ip, now)
+    }
+
+    pub fn spawn_auxiliary(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        cfg: &Config,
+        wake: crossbeam_channel::Sender<()>,
+        running: Arc<AtomicBool>,
+    ) {
         if cfg.enable_rcon {
             let bind = format!("{}:{}", cfg.bind_host(), cfg.rcon_port);
             let pass = cfg.rcon_password.clone();
             let tx = self.rcon_tx.clone();
+            let run = running.clone();
             rt.spawn(async move {
-                if let Err(e) = rcon::listen(bind, pass, tx, wake).await {
+                if let Err(e) = rcon::listen(bind, pass, tx, wake, run).await {
                     tracing::error!("RCON listener failed: {e}");
                 }
             });
@@ -272,10 +297,11 @@ impl NetServices {
                 max_players: cfg.max_players,
                 server_port: cfg.bind_port(),
                 host_ip: cfg.bind_host().to_string(),
+                hide_online_players: cfg.hide_online_players,
             };
             let snap = self.snapshot.clone();
             rt.spawn(async move {
-                if let Err(e) = query::listen(qcfg, snap).await {
+                if let Err(e) = query::listen(qcfg, snap, running).await {
                     tracing::error!("Query listener failed: {e}");
                 }
             });
@@ -377,26 +403,31 @@ pub fn build_config_frames(threshold: i32) -> Vec<Bytes> {
     vec![blob.freeze()]
 }
 
-fn build_config_start_blob(th: i32, bug_report_link: &str) -> Bytes {
+fn build_config_start_blob(
+    th: i32,
+    server_links: &[crate::out::ServerLink],
+    report_details: &[(String, String)],
+    enabled_features: &[String],
+) -> Bytes {
     let mut blob = BytesMut::with_capacity(256);
     let p1 = packet(cfg::C_CUSTOM_PAYLOAD, |b| {
         b.w_str("minecraft:brand");
         b.w_str("Rine");
     });
     blob.extend_from_slice(&encode_frame(&p1, th).0);
-    if !bug_report_link.is_empty() {
-        let links = packet(cfg::C_SERVER_LINKS, |b| {
-            b.w_varint(1);
-            b.w_bool(true); // Either::Left(KnownLinkType)
-            b.w_varint(0); // BUG_REPORT
-            b.w_str(bug_report_link);
-        });
+    if !server_links.is_empty() {
+        let links = crate::out::config_server_links(server_links);
         blob.extend_from_slice(&encode_frame(&links, th).0);
     }
-    let p2 = packet(cfg::C_UPDATE_ENABLED_FEATURES, |b| {
-        b.w_varint(1);
-        b.w_str("minecraft:vanilla");
-    });
+    if !report_details.is_empty() {
+        let pairs: Vec<(&str, &str)> = report_details
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let details = crate::out::config_custom_report_details(&pairs);
+        blob.extend_from_slice(&encode_frame(&details, th).0);
+    }
+    let p2 = crate::out::config_update_enabled_features(enabled_features);
     let p3 = packet(cfg::C_SELECT_KNOWN_PACKS, |b| {
         b.w_varint(1);
         b.w_str("minecraft");
@@ -418,12 +449,19 @@ pub async fn listen(shared: Arc<Shared>, services: Arc<NetServices>) -> anyhow::
     );
     loop {
         let (sock, addr) = listener.accept().await?;
+        if !services.allow_connection(addr.ip(), Instant::now()) {
+            let logged = format_log_addr(addr, shared.config.log_ips);
+            tracing::warn!("throttled connection flood from {logged}");
+            drop(sock);
+            continue;
+        }
         let _ = sock.set_nodelay(true);
         let shared = shared.clone();
         let services = services.clone();
         tokio::spawn(async move {
-            if let Err(e) = services.handle(sock, addr, shared).await {
-                tracing::debug!("{addr}: {e}");
+            if let Err(e) = services.handle(sock, addr, shared.clone()).await {
+                let logged = format_log_addr(addr, shared.config.log_ips);
+                tracing::debug!("{logged}: {e}");
             }
         });
     }
@@ -523,19 +561,56 @@ impl Conn {
         let _ = self.send(packet(cfg::C_DISCONNECT, |b| reason.write_network_nbt(b))).await;
         let _ = self.wr.shutdown().await;
     }
+
+    /// Inspects the first read for a pre-1.7 legacy ping (`0xFE`).
+    /// Returns `Ok(true)` if the connection was handled or closed, `Ok(false)`
+    /// after feeding the initial bytes into the modern `FrameDecoder`.
+    async fn try_legacy_ping(
+        &mut self,
+        timeout: Duration,
+        info: &legacy::LegacyServerInfo<'_>,
+    ) -> anyhow::Result<bool> {
+        match legacy::try_handle(&mut self.rd, &mut self.wr, timeout, info).await? {
+            legacy::LegacyOutcome::Handled | legacy::LegacyOutcome::Closed => Ok(true),
+            legacy::LegacyOutcome::NotLegacy(bytes) => {
+                self.dec.feed(&bytes);
+                Ok(false)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConfigStage {
     WaitingKnownPacks,
     WaitingCodeOfConduct,
-    WaitingResourcePack,
+    WaitingResourcePack(usize),
     WaitingFinish,
+}
+
+struct LoginResult {
+    profile: GameProfile,
+    login_cookies: Vec<(String, Option<Vec<u8>>)>,
+    login_query_answers: Vec<(i32, Option<Vec<u8>>)>,
+    cancel_rx: oneshot::Receiver<()>,
+    pending_guard: session::PendingLoginGuard,
 }
 
 impl NetServices {
 async fn handle(&self, sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -> anyhow::Result<()> {
     let mut c = Conn::new(sock);
+
+    // ---- 0. Legacy Ping (pre-1.7 `0xFE`: 1.3, 1.4-1.5, 1.6 `MC|PingHost`)
+    let legacy_info = legacy::LegacyServerInfo {
+        motd: &shared.config.motd,
+        online: self.snapshot.count().max(shared.online.load(Ordering::Relaxed)),
+        max_players: shared.config.max_players,
+        enable_status: shared.config.enable_status,
+        hide_online_players: shared.config.hide_online_players,
+    };
+    if c.try_legacy_ping(HANDSHAKE_TIMEOUT, &legacy_info).await? {
+        return Ok(());
+    }
 
     // ---- 1. Handshake
     let hs_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
@@ -551,24 +626,25 @@ async fn handle(&self, sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -
     let raw_host = r.string(32767)?.to_string();
     let _port = r.u16()?;
     let intent = r.varint()?;
-    match intent {
+    let transferred = match intent {
         1 => {
             if !shared.config.enable_status {
                 return Ok(());
             }
             return self.handle_status(c, &shared).await;
         }
-        2 => {}
+        2 => false,
         3 => {
             if !shared.config.accepts_transfers {
                 c.disconnect_login(&Text::key("multiplayer.disconnect.transfers_disabled")).await;
                 return Ok(());
             }
+            true
         }
         _ => anyhow::bail!("bad intent"),
-    }
+    };
     if proto != PROTOCOL_VERSION {
-        let key = if proto < 754 {
+        let key = if proto < PROTOCOL_VERSION {
             "multiplayer.disconnect.outdated_client"
         } else {
             "multiplayer.disconnect.incompatible"
@@ -595,100 +671,155 @@ async fn handle(&self, sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -
 
     // ---- 2. Login (30-second vanilla login timeout)
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
-    let profile = match self.run_login(&mut c, &mut peer_ip, bungee, &shared, login_deadline).await? {
-        Some(prof) => prof,
-        None => return Ok(()),
-    };
+    let LoginResult { profile, login_cookies, login_query_answers, cancel_rx, pending_guard } =
+        match self.run_login(&mut c, &mut peer_ip, bungee, &shared, login_deadline).await? {
+            Some(res) => res,
+            None => return Ok(()),
+        };
 
-    // ---- 3. Configuration (keep-alive every 15s, registries, optional CoC & resource pack)
-    let info = match self.run_configuration(&mut c, &shared).await? {
-        Some(info) => info,
-        None => return Ok(()),
-    };
+    // ---- 3 & 4. Configuration <-> Play loop (supports live Play -> Config reconfiguration)
+    let mut reconfiguring = false;
+    let mut login_cookies = login_cookies;
+    let mut login_query_answers = login_query_answers;
+    let mut cancel_rx = Some(cancel_rx);
+    let mut pending_guard = Some(pending_guard);
+    loop {
+        let info = match self
+            .run_configuration(
+                &mut c,
+                &shared,
+                transferred,
+                reconfiguring,
+                std::mem::take(&mut login_cookies),
+                std::mem::take(&mut login_query_answers),
+                cancel_rx.take(),
+            )
+            .await?
+        {
+            Some(info) => info,
+            None => return Ok(()),
+        };
 
-    // ---- 4. Hand off to the game loop
-    let (in_tx, in_rx) = crossbeam_channel::unbounded::<BytesMut>();
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<Out>();
-    shared.online.fetch_add(1, Ordering::Relaxed);
-    let Conn { mut rd, wr, mut dec, enc, mut dec_cipher, mut buf, .. } = c;
-    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let world_dir = shared.config.world_dir.clone();
-    let uuid = profile.uuid;
-    let saved = tokio::task::spawn_blocking(move || {
-        crate::advancements::preload(&world_dir, uuid);
-        crate::playerdata::read(&world_dir, uuid)
-    })
-    .await
-    .ok()
-    .flatten();
-    let backlog = Arc::new(AtomicUsize::new(0));
-    let eff_addr = SocketAddr::new(peer_ip, addr.port());
-    let np = NewPlayer {
-        name: profile.name,
-        uuid,
-        properties: profile.properties,
-        info,
-        addr: eff_addr,
-        inbound: in_rx,
-        outbound: out_tx.clone(),
-        alive: alive.clone(),
-        backlog: backlog.clone(),
-        saved,
-    };
-    if shared.new_players.send(np).is_err() {
-        shared.online.fetch_sub(1, Ordering::Relaxed);
-        anyhow::bail!("game loop gone");
-    }
-    let _ = shared.wake.try_send(());
-    let writer = tokio::spawn(writer_task(wr, enc, out_rx, backlog.clone()));
+        let (in_tx, in_rx) = crossbeam_channel::bounded::<BytesMut>(INBOUND_CHANNEL_CAP);
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Out>();
+        shared.online.fetch_add(1, Ordering::Relaxed);
+        let Conn { mut rd, wr, mut dec, enc, mut dec_cipher, threshold, mut buf, .. } = c;
+        let alive = Arc::new(AtomicBool::new(true));
+        let reconfig_flag = Arc::new(AtomicBool::new(false));
+        let world_dir = shared.config.world_dir.clone();
+        let uuid = profile.uuid;
+        let saved = tokio::task::spawn_blocking(move || {
+            crate::advancements::preload(&world_dir, uuid);
+            crate::stats::preload(&world_dir, uuid);
+            crate::playerdata::read(&world_dir, uuid)
+        })
+        .await
+        .ok()
+        .flatten();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let eff_addr = SocketAddr::new(peer_ip, addr.port());
+        let np = NewPlayer {
+            name: profile.name.clone(),
+            uuid,
+            properties: profile.properties.clone(),
+            info,
+            addr: eff_addr,
+            inbound: in_rx,
+            outbound: out_tx.clone(),
+            alive: alive.clone(),
+            backlog: backlog.clone(),
+            saved,
+        };
+        if shared.new_players.send(np).is_err() {
+            shared.online.fetch_sub(1, Ordering::Relaxed);
+            anyhow::bail!("game loop gone");
+        }
+        if let Some(g) = pending_guard.take() {
+            g.release();
+        }
+        let _ = shared.wake.try_send(());
+        let start_cfg_frame = encode_frame(&crate::out::start_configuration(), threshold).0;
+        let writer = tokio::spawn(writer_task(
+            wr,
+            enc,
+            out_rx,
+            backlog.clone(),
+            reconfig_flag.clone(),
+            start_cfg_frame,
+        ));
 
-    // Reader loop: decrypt in-place, decode frames, enforce optional rate-limit, push to game thread.
-    let rate_limit = shared.config.rate_limit;
-    let threshold = shared.config.compression_threshold;
-    let res: anyhow::Result<()> = async {
-        let mut rate_window = Instant::now();
-        let mut rate_count = 0u32;
-        loop {
-            let mut queued = false;
-            while let Some(p) = dec.next()? {
-                if rate_limit > 0 {
-                    if rate_window.elapsed() >= Duration::from_secs(1) {
-                        rate_window = Instant::now();
-                        rate_count = 0;
-                    }
-                    rate_count += 1;
-                    if rate_count > rate_limit {
+        // Reader loop: decrypt in-place, decode frames, enforce EWMA rate-limit & bounded queue,
+        // and intercept `S_CONFIGURATION_ACKNOWLEDGED` when reconfiguration was requested.
+        let mut rate_limiter = session::RateLimiter::new(shared.config.rate_limit, Instant::now());
+        let log_ips = shared.config.log_ips;
+        let mut switched_to_config = false;
+        let res: anyhow::Result<()> = async {
+            loop {
+                if backlog.load(Ordering::Relaxed) > MAX_OUTBOUND_BACKLOG {
+                    tracing::warn!("Disconnecting {} due to outbound backlog overflow", profile.name);
+                    let _ = out_tx.send(Out::Close);
+                    return Ok(());
+                }
+                let mut queued = false;
+                while let Some(p) = dec.next()? {
+                    if let Some(avg) = rate_limiter.record(Instant::now()) {
+                        let logged = format_log_addr(eff_addr, log_ips);
+                        tracing::warn!(
+                            "Player {} ({logged}) exceeded rate-limit (sent {avg:.1} packets per second)",
+                            profile.name
+                        );
                         let reason = Text::key("disconnect.exceeded_packet_rate");
                         let disc = encode_frame(&packet(play::C_DISCONNECT, |b| reason.write_network_nbt(b)), threshold).0;
                         let _ = out_tx.send(Out::Batch(vec![disc]));
                         let _ = out_tx.send(Out::Close);
                         return Ok(());
                     }
+                    if reconfig_flag.load(Ordering::Acquire)
+                        && Reader::new(&p).varint().ok() == Some(play::S_CONFIGURATION_ACKNOWLEDGED)
+                    {
+                        switched_to_config = true;
+                        return Ok(());
+                    }
+                    if in_tx.try_send(p).is_err() {
+                        if !alive.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        tracing::warn!("Disconnecting {} due to inbound packet queue overflow", profile.name);
+                        let reason = Text::key("disconnect.exceeded_packet_rate");
+                        let disc = encode_frame(&packet(play::C_DISCONNECT, |b| reason.write_network_nbt(b)), threshold).0;
+                        let _ = out_tx.send(Out::Batch(vec![disc]));
+                        let _ = out_tx.send(Out::Close);
+                        return Ok(());
+                    }
+                    queued = true;
                 }
-                if in_tx.send(p).is_err() {
+                if queued {
+                    let _ = shared.wake.try_send(());
+                }
+                let n = rd.read(&mut buf).await?;
+                if n == 0 {
                     return Ok(());
                 }
-                queued = true;
+                if let Some(c) = &mut dec_cipher {
+                    c.decrypt(&mut buf[..n]);
+                }
+                dec.feed(&buf[..n]);
             }
-            if queued {
-                let _ = shared.wake.try_send(());
-            }
-            let n = rd.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            if let Some(c) = &mut dec_cipher {
-                c.decrypt(&mut buf[..n]);
-            }
-            dec.feed(&buf[..n]);
         }
+        .await;
+        drop(in_tx);
+        alive.store(false, Ordering::Relaxed);
+        shared.online.fetch_sub(1, Ordering::Relaxed);
+        let writer_res = writer.await.ok().flatten();
+        if switched_to_config {
+            if let Some((wr, enc)) = writer_res {
+                c = Conn { rd, wr, dec, enc, dec_cipher, threshold, buf, wr_buf: Vec::new() };
+                reconfiguring = true;
+                continue;
+            }
+        }
+        return res;
     }
-    .await;
-    drop(in_tx);
-    alive.store(false, Ordering::Relaxed);
-    shared.online.fetch_sub(1, Ordering::Relaxed);
-    let _ = writer.await;
-    res
 }
 
 async fn run_login(
@@ -698,7 +829,7 @@ async fn run_login(
     bungee: Option<proxy::ForwardedBungee>,
     shared: &Shared,
     deadline: tokio::time::Instant,
-) -> anyhow::Result<Option<GameProfile>> {
+) -> anyhow::Result<Option<LoginResult>> {
     let p = match c.read_packet_before(deadline).await {
         Ok(res) => res?,
         Err(()) => {
@@ -716,8 +847,11 @@ async fn run_login(
         anyhow::bail!("bad name");
     }
 
-    let profile = if shared.config.online_mode {
-        // ---- Online mode: RSA-1024 key exchange -> AES-128/CFB8 -> Mojang hasJoined
+    let profile = if shared.config.online_mode
+        || (shared.config.proxy_mode == ProxyMode::None && shared.config.encrypt_offline)
+    {
+        // ---- RSA-1024 key exchange -> AES-128/CFB8 (+ Mojang hasJoined when online_mode=true)
+        let should_authenticate = shared.config.online_mode;
         let challenge = crypt::random_challenge();
         let pk_der = self.keypair.public_key_der();
         c.send(packet(login::C_HELLO, |b| {
@@ -726,7 +860,7 @@ async fn run_login(
             b.w_slice(pk_der);
             b.w_varint(challenge.len() as i32);
             b.w_slice(&challenge);
-            b.w_bool(true);
+            b.w_bool(should_authenticate);
         }))
         .await?;
 
@@ -749,38 +883,43 @@ async fn run_login(
             anyhow::bail!("challenge mismatch");
         }
         let shared_secret = self.keypair.decrypt_secret_key(enc_secret)?;
-        let server_hash = crypt::mc_server_hash("", &shared_secret, pk_der);
         c.enable_encryption(&shared_secret);
 
-        let check_ip = if shared.config.prevent_proxy_connections {
-            Some(peer_ip.to_string())
+        if should_authenticate {
+            let server_hash = crypt::mc_server_hash("", &shared_secret, pk_der);
+            let check_ip = if shared.config.prevent_proxy_connections {
+                Some(peer_ip.to_string())
+            } else {
+                None
+            };
+            let auth_res = tokio::time::timeout_at(
+                deadline,
+                self.mojang.has_joined(&requested_name, &server_hash, check_ip.as_deref()),
+            )
+            .await;
+            match auth_res {
+                Ok(Ok(prof)) => {
+                    tracing::info!("UUID of player {} is {}", prof.name, prof.uuid);
+                    prof
+                }
+                Ok(Err(AuthError::Unverified)) => {
+                    tracing::warn!("Username '{}' tried to join with an invalid session", requested_name);
+                    c.disconnect_login(&Text::key("multiplayer.disconnect.unverified_username")).await;
+                    return Ok(None);
+                }
+                Ok(Err(AuthError::Unavailable(e))) => {
+                    tracing::error!("Couldn't verify username '{}' because auth servers are unavailable: {e}", requested_name);
+                    c.disconnect_login(&Text::key("multiplayer.disconnect.authservers_down")).await;
+                    return Ok(None);
+                }
+                Err(_) => {
+                    c.disconnect_login(&Text::key("multiplayer.disconnect.slow_login")).await;
+                    return Ok(None);
+                }
+            }
         } else {
-            None
-        };
-        let auth_res = tokio::time::timeout_at(
-            deadline,
-            self.mojang.has_joined(&requested_name, &server_hash, check_ip.as_deref()),
-        )
-        .await;
-        match auth_res {
-            Ok(Ok(prof)) => {
-                tracing::info!("UUID of player {} is {}", prof.name, prof.uuid);
-                prof
-            }
-            Ok(Err(AuthError::Unverified)) => {
-                tracing::warn!("Username '{}' tried to join with an invalid session", requested_name);
-                c.disconnect_login(&Text::key("multiplayer.disconnect.unverified_username")).await;
-                return Ok(None);
-            }
-            Ok(Err(AuthError::Unavailable(e))) => {
-                tracing::error!("Couldn't verify username '{}' because auth servers are unavailable: {e}", requested_name);
-                c.disconnect_login(&Text::key("multiplayer.disconnect.authservers_down")).await;
-                return Ok(None);
-            }
-            Err(_) => {
-                c.disconnect_login(&Text::key("multiplayer.disconnect.slow_login")).await;
-                return Ok(None);
-            }
+            // Local encryption without Mojang auth (`shouldAuthenticate = false`).
+            GameProfile { uuid: offline_uuid(&requested_name), name: requested_name, properties: Vec::new() }
         }
     } else if shared.config.proxy_mode == ProxyMode::Velocity {
         // ---- Velocity modern forwarding (HMAC-SHA256)
@@ -801,7 +940,8 @@ async fn run_login(
         match proxy::parse_velocity_answer(shared.config.velocity_secret.as_bytes(), tx_id, ar.rest()) {
             Ok(fwd) => {
                 *peer_ip = fwd.ip;
-                tracing::info!("Velocity player {} ({}) from {}", fwd.profile.name, fwd.profile.uuid, fwd.ip);
+                let logged = format_log_ip(fwd.ip, shared.config.log_ips);
+                tracing::info!("Velocity player {} ({}) from {logged}", fwd.profile.name, fwd.profile.uuid);
                 fwd.profile
             }
             Err(e) => {
@@ -839,11 +979,78 @@ async fn run_login(
         }
     }
 
+    // ---- Pending-login duplicate check (guards concurrent login/configuration sessions)
+    let online_like = shared.config.online_mode || shared.config.proxy_mode != ProxyMode::None;
+    let (mut cancel_rx, pending_guard) = self.pending_logins.register(profile.uuid, &profile.name, online_like);
+
     // ---- Compression (sent uncompressed, then enabled immediately)
     let th = shared.config.compression_threshold;
     if th >= 0 {
         c.send(packet(login::C_COMPRESSION, |b| b.w_varint(th))).await?;
         c.set_compression(th);
+    }
+
+    // ---- Optional Login-phase custom queries & cookie requests
+    let mut login_cookies = session::CookieSession::default();
+    let mut login_queries = session::LoginQuerySession::default();
+    let (login_cookie_keys, custom_queries) = {
+        let o = self.session_opts.read();
+        (o.login_cookie_requests.clone(), o.login_custom_queries.clone())
+    };
+    for (tx_id, channel, data) in &custom_queries {
+        login_queries.request(*tx_id);
+        c.send(crate::out::login_custom_query(*tx_id, channel, data)).await?;
+    }
+    for key in &login_cookie_keys {
+        login_cookies.request(key.clone());
+        c.send(crate::out::login_cookie_request(key)).await?;
+    }
+    while login_cookies.has_pending() || login_queries.has_pending() {
+        let p = tokio::select! {
+            _ = &mut cancel_rx => {
+                c.disconnect_login(&Text::key("multiplayer.disconnect.duplicate_login")).await;
+                return Ok(None);
+            }
+            res = c.read_packet_before(deadline) => match res {
+                Ok(res) => res?,
+                Err(()) => {
+                    c.disconnect_login(&Text::key("multiplayer.disconnect.slow_login")).await;
+                    return Ok(None);
+                }
+            }
+        };
+        let mut r = Reader::new(&p);
+        match r.varint()? {
+            login::S_COOKIE_RESPONSE => {
+                let key = r.string(32767)?;
+                let payload = if r.bool()? {
+                    Some(r.byte_array(crate::out::MAX_COOKIE_PAYLOAD)?.to_vec())
+                } else {
+                    None
+                };
+                if !login_cookies.handle_response(key, payload) {
+                    c.disconnect_login(&Text::key("multiplayer.disconnect.unexpected_query_response")).await;
+                    return Ok(None);
+                }
+            }
+            login::S_CUSTOM_QUERY_ANSWER => {
+                let tx_id = r.varint()?;
+                let payload = if r.bool()? {
+                    let rest = r.rest();
+                    if rest.len() > crate::out::MAX_CUSTOM_QUERY_PAYLOAD {
+                        anyhow::bail!("login custom query answer too large");
+                    }
+                    Some(rest.to_vec())
+                } else {
+                    None
+                };
+                if !login_queries.handle_answer(tx_id, payload) {
+                    c.disconnect_login(&Text::key("multiplayer.disconnect.unexpected_query_response")).await;
+                    return Ok(None);
+                }
+            }
+            id => anyhow::bail!("unexpected login packet {id} while awaiting login query/cookie response"),
+        }
     }
 
     // ---- Login finished (with full GameProfile properties / skins + server session UUID)
@@ -865,11 +1072,17 @@ async fn run_login(
 
     // ---- Wait for Login Acknowledged
     loop {
-        let p = match c.read_packet_before(deadline).await {
-            Ok(res) => res?,
-            Err(()) => {
-                c.disconnect_login(&Text::key("multiplayer.disconnect.slow_login")).await;
+        let p = tokio::select! {
+            _ = &mut cancel_rx => {
+                c.disconnect_login(&Text::key("multiplayer.disconnect.duplicate_login")).await;
                 return Ok(None);
+            }
+            res = c.read_packet_before(deadline) => match res {
+                Ok(res) => res?,
+                Err(()) => {
+                    c.disconnect_login(&Text::key("multiplayer.disconnect.slow_login")).await;
+                    return Ok(None);
+                }
             }
         };
         let mut r = Reader::new(&p);
@@ -882,35 +1095,105 @@ async fn run_login(
             id => anyhow::bail!("unexpected login packet {id}"),
         }
     }
-    Ok(Some(profile))
+    Ok(Some(LoginResult {
+        profile,
+        login_cookies: login_cookies.into_received(),
+        login_query_answers: login_queries.into_answers(),
+        cancel_rx,
+        pending_guard,
+    }))
 }
 
-async fn run_configuration(&self, c: &mut Conn, shared: &Shared) -> anyhow::Result<Option<ClientInfo>> {
-    let start_blob = build_config_start_blob(c.threshold(), &shared.config.bug_report_link);
+async fn run_configuration(
+    &self,
+    c: &mut Conn,
+    shared: &Shared,
+    transferred: bool,
+    reconfiguring: bool,
+    mut collected_cookies: Vec<(String, Option<Vec<u8>>)>,
+    login_query_answers: Vec<(i32, Option<Vec<u8>>)>,
+    mut cancel_rx: Option<oneshot::Receiver<()>>,
+) -> anyhow::Result<Option<ClientInfo>> {
+    let enabled_features = shared.config.enabled_features();
+    let start_blob = build_config_start_blob(
+        c.threshold(),
+        &self.server_links,
+        &self.custom_report_details,
+        &enabled_features,
+    );
     c.write_raw(&start_blob).await?;
 
-    let mut info = ClientInfo::default();
+    let opts = self.session_opts.read().clone();
+    let mut cookies = session::CookieSession::default();
+    let mut channels = session::PluginChannels::default();
+    let mut pings = session::PingTracker::default();
+
+    if reconfiguring || opts.config_reset_chat {
+        c.send(crate::out::reset_chat()).await?;
+    }
+    if let Some(effects) = &opts.config_post_effects {
+        let refs: Vec<&str> = effects.iter().map(String::as_str).collect();
+        c.send(crate::out::config_post_effects(&refs)).await?;
+    }
+    for (ch, data) in &opts.config_custom_payloads {
+        c.send(crate::out::config_custom_payload(ch, data)).await?;
+    }
+    for (key, payload) in &opts.config_store_cookies {
+        c.send(crate::out::config_store_cookie(key, payload)).await?;
+    }
+    for key in &opts.config_cookie_requests {
+        cookies.request(key.clone());
+        c.send(crate::out::config_cookie_request(key)).await?;
+    }
+    for &ping_id in &opts.config_pings {
+        pings.record_sent(ping_id, Instant::now());
+        c.send(crate::out::config_ping(ping_id)).await?;
+    }
+    for &pop_id in &opts.config_resource_pack_pops {
+        c.send(crate::out::config_resource_pack_pop(pop_id)).await?;
+    }
+    for dialog in &opts.config_show_dialogs {
+        c.send(crate::out::config_show_dialog(dialog)).await?;
+    }
+    if opts.config_clear_dialog {
+        c.send(crate::out::config_clear_dialog()).await?;
+    }
+    if let Some((host, port)) = &opts.config_transfer {
+        c.send(crate::out::config_transfer(host, *port)).await?;
+        return Ok(None);
+    }
+
+    let mut info = ClientInfo { transferred, login_query_answers, ..ClientInfo::default() };
     let mut stage = ConfigStage::WaitingKnownPacks;
-    let mut ka_interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + CONFIG_KEEPALIVE_INTERVAL,
-        CONFIG_KEEPALIVE_INTERVAL,
-    );
-    ka_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut ka_pending: Option<i64> = None;
-    let mut ka_seq: i64 = 1;
+    let mut ka = KeepAliveTimer::new(Instant::now());
 
     loop {
-        let pkt = tokio::select! {
-            res = c.read_packet() => res?,
-            _ = ka_interval.tick() => {
-                if ka_pending.is_some() {
-                    c.disconnect_config(&Text::key("disconnect.timeout")).await;
-                    return Ok(None);
+        let ka_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(ka.next_deadline()));
+        let cancel_fut = async {
+            match cancel_rx.as_mut() {
+                Some(rx) => {
+                    let _ = rx.await;
                 }
-                let id = ka_seq;
-                ka_seq += 1;
-                ka_pending = Some(id);
-                c.send(packet(cfg::C_KEEP_ALIVE, |b| b.w_i64(id))).await?;
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let pkt = tokio::select! {
+            _ = cancel_fut => {
+                c.disconnect_config(&Text::key("multiplayer.disconnect.duplicate_login")).await;
+                return Ok(None);
+            }
+            res = c.read_packet() => res?,
+            _ = ka_sleep => {
+                match ka.poll(Instant::now()) {
+                    KeepAliveAction::None => {}
+                    KeepAliveAction::Send(id) => {
+                        c.send(packet(cfg::C_KEEP_ALIVE, |b| b.w_i64(id))).await?;
+                    }
+                    KeepAliveAction::Timeout => {
+                        c.disconnect_config(&Text::key("disconnect.timeout")).await;
+                        return Ok(None);
+                    }
+                }
                 continue;
             }
         };
@@ -927,23 +1210,44 @@ async fn run_configuration(&self, c: &mut Conn, shared: &Shared) -> anyhow::Resu
                 info.allows_listing = r.bool()?;
                 info.particle_status = r.varint()?;
             }
+            cfg::S_COOKIE_RESPONSE => {
+                let key = r.string(32767)?;
+                let payload = if r.bool()? {
+                    Some(r.byte_array(crate::out::MAX_COOKIE_PAYLOAD)?.to_vec())
+                } else {
+                    None
+                };
+                if !cookies.handle_response(key, payload) {
+                    c.disconnect_config(&Text::key("multiplayer.disconnect.unexpected_query_response")).await;
+                    return Ok(None);
+                }
+            }
             cfg::S_CUSTOM_PAYLOAD => {
                 if let Ok(ch) = r.string(32767) {
-                    if ch == "minecraft:brand" {
-                        if let Ok(brand) = r.string(256) {
-                            info.brand = brand.to_string();
+                    let data = r.rest();
+                    match ch {
+                        "minecraft:brand" => {
+                            if let Ok(brand) = Reader::new(data).string(256) {
+                                info.brand = brand.to_string();
+                            }
                         }
+                        "minecraft:register" => channels.handle_register(data),
+                        "minecraft:unregister" => channels.handle_unregister(data),
+                        _ => channels.record_payload(ch.to_string(), data.to_vec()),
                     }
                 }
             }
             cfg::S_KEEP_ALIVE => {
                 let id = r.i64()?;
-                if ka_pending == Some(id) {
-                    ka_pending = None;
-                } else {
+                if !ka.on_response(id, Instant::now()) {
                     c.disconnect_config(&Text::key("disconnect.timeout")).await;
                     return Ok(None);
                 }
+                info.latency_ms = ka.latency_ms();
+            }
+            cfg::S_PONG => {
+                let id = r.i32()?;
+                let _ = pings.on_pong(id);
             }
             cfg::S_SELECT_KNOWN_PACKS => {
                 if stage != ConfigStage::WaitingKnownPacks {
@@ -971,68 +1275,97 @@ async fn run_configuration(&self, c: &mut Conn, shared: &Shared) -> anyhow::Resu
                 for f in &shared.config_frames {
                     c.write_raw(f).await?;
                 }
-                stage = self.advance_config_stage(c, shared, ConfigStage::WaitingKnownPacks).await?;
+                stage = self.advance_config_stage(c, &info.locale, ConfigStage::WaitingKnownPacks).await?;
             }
             cfg::S_ACCEPT_CODE_OF_CONDUCT => {
                 if stage == ConfigStage::WaitingCodeOfConduct {
-                    stage = self.advance_config_stage(c, shared, ConfigStage::WaitingCodeOfConduct).await?;
+                    stage = self.advance_config_stage(c, &info.locale, ConfigStage::WaitingCodeOfConduct).await?;
                 }
             }
             cfg::S_RESOURCE_PACK => {
                 let id = r.uuid()?;
-                let action = r.varint()?;
-                // Action::DECLINED == 1
-                if action == 1 && shared.config.require_resource_pack {
+                let action_ord = r.varint()?;
+                let Some(action) = ResourcePackAction::from_ordinal(action_ord) else {
+                    tracing::warn!("unknown resource pack action {action_ord} for pack {id}");
+                    continue;
+                };
+                match action {
+                    ResourcePackAction::FailedDownload
+                    | ResourcePackAction::InvalidUrl
+                    | ResourcePackAction::FailedReload
+                    | ResourcePackAction::Discarded => {
+                        tracing::info!("client reported resource pack {id} status {action:?}");
+                    }
+                    _ => {}
+                }
+                let pack_required = self
+                    .resource_packs
+                    .iter()
+                    .find(|rp| rp.id == id)
+                    .map(|rp| rp.required)
+                    .unwrap_or(shared.config.require_resource_pack);
+                if action == ResourcePackAction::Declined && pack_required {
                     c.disconnect_config(&Text::key("multiplayer.requiredTexturePrompt.disconnect"))
                         .await;
                     return Ok(None);
                 }
-                // Terminal actions: anything except ACCEPTED (3) and DOWNLOADED (4)
-                let is_terminal = action != 3 && action != 4;
-                if stage == ConfigStage::WaitingResourcePack
-                    && is_terminal
-                    && self.resource_pack.as_ref().is_some_and(|rp| rp.id == id)
-                {
-                    stage = self.advance_config_stage(c, shared, ConfigStage::WaitingResourcePack).await?;
+                if let ConfigStage::WaitingResourcePack(idx) = stage {
+                    if action.is_terminal() && self.resource_packs.get(idx).is_some_and(|rp| rp.id == id) {
+                        stage = self
+                            .advance_config_stage(c, &info.locale, ConfigStage::WaitingResourcePack(idx))
+                            .await?;
+                    }
                 }
+            }
+            cfg::S_CUSTOM_CLICK_ACTION => {
+                let (action_id, payload) = crate::out::read_custom_click_action(&mut r)?;
+                info.config_click_actions.push((action_id, payload));
             }
             cfg::S_FINISH => {
                 if stage == ConfigStage::WaitingFinish {
                     break;
                 }
             }
-            cfg::S_PONG => {}
             id => tracing::debug!("ignoring config packet {id}"),
         }
     }
+    collected_cookies.extend(cookies.into_received());
+    info.cookies = collected_cookies;
+    let (reg_channels, payloads) = channels.into_parts();
+    info.channels = reg_channels;
+    info.config_payloads = payloads;
+    info.acked_pings = pings.acked_ids().to_vec();
     Ok(Some(info))
 }
 
 async fn advance_config_stage(
     &self,
     c: &mut Conn,
-    shared: &Shared,
+    locale: &str,
     just_finished: ConfigStage,
 ) -> anyhow::Result<ConfigStage> {
-    if just_finished == ConfigStage::WaitingKnownPacks && !shared.config.code_of_conduct.is_empty() {
-        let text = shared.config.code_of_conduct.clone();
-        c.send(packet(cfg::C_CODE_OF_CONDUCT, |b| b.w_str(&text))).await?;
-        return Ok(ConfigStage::WaitingCodeOfConduct);
+    if just_finished == ConfigStage::WaitingKnownPacks {
+        if let Some(text) = self.code_of_conduct.select(locale) {
+            c.send(packet(cfg::C_CODE_OF_CONDUCT, |b| b.w_str(text))).await?;
+            return Ok(ConfigStage::WaitingCodeOfConduct);
+        }
     }
-    if matches!(just_finished, ConfigStage::WaitingKnownPacks | ConfigStage::WaitingCodeOfConduct) {
-        if let Some(rp) = &self.resource_pack {
-            c.send(packet(cfg::C_RESOURCE_PACK_PUSH, |b| {
-                b.w_uuid(rp.id);
-                b.w_str(&rp.url);
-                b.w_str(&rp.hash);
-                b.w_bool(rp.required);
-                b.w_bool(rp.prompt.is_some());
-                if let Some(prompt) = &rp.prompt {
-                    prompt.write_network_nbt(b);
-                }
-            }))
+    let next_pack_idx = match just_finished {
+        ConfigStage::WaitingKnownPacks | ConfigStage::WaitingCodeOfConduct => Some(0),
+        ConfigStage::WaitingResourcePack(idx) => Some(idx + 1),
+        ConfigStage::WaitingFinish => None,
+    };
+    if let Some(idx) = next_pack_idx {
+        if let Some(rp) = self.resource_packs.get(idx) {
+            c.send(crate::out::config_resource_pack_push(
+                rp.id,
+                &rp.url,
+                &rp.hash,
+                rp.required,
+                rp.prompt.as_ref(),
+            ))
             .await?;
-            return Ok(ConfigStage::WaitingResourcePack);
+            return Ok(ConfigStage::WaitingResourcePack(idx));
         }
     }
     c.write_raw(&self.config_finish_frame).await?;
@@ -1054,11 +1387,12 @@ async fn handle_status(&self, mut c: Conn, shared: &Shared) -> anyhow::Result<()
                     return Ok(());
                 }
                 requested = true;
-                let json = status::build_status_json(
+                let json = status::build_status_json_with_secure(
                     &shared.config.motd,
                     shared.config.max_players,
                     shared.online.load(Ordering::Relaxed),
                     shared.config.hide_online_players,
+                    shared.config.online_mode && shared.config.enforce_secure_profile,
                     &self.snapshot,
                     self.icon.as_ref(),
                 );
@@ -1075,61 +1409,55 @@ async fn handle_status(&self, mut c: Conn, shared: &Shared) -> anyhow::Result<()
 }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterStop {
+    Continue,
+    Close,
+    Reconfigure,
+}
+
 async fn writer_task(
     mut wr: OwnedWriteHalf,
     mut cipher: Option<AesCfb8Enc>,
     mut rx: mpsc::UnboundedReceiver<Out>,
     backlog: Arc<AtomicUsize>,
-) {
+    reconfig_flag: Arc<AtomicBool>,
+    start_cfg_frame: Bytes,
+) -> Option<(OwnedWriteHalf, Option<AesCfb8Enc>)> {
     let mut scratch = BytesMut::with_capacity(32 * 1024);
-    let push = |o: Out, scratch: &mut BytesMut| match o {
+    let push = |o: Out, scratch: &mut BytesMut, reconfig: &AtomicBool, scf: &Bytes| match o {
         Out::Batch(v) => {
+            let mut stop = WriterStop::Continue;
             for f in v {
+                let is_reconf = f.len() == scf.len() && f.as_ref() == scf.as_ref();
                 scratch.extend_from_slice(&f);
+                if is_reconf {
+                    reconfig.store(true, Ordering::Release);
+                    stop = WriterStop::Reconfigure;
+                    break;
+                }
             }
-            false
+            stop
         }
-        Out::Close => true,
+        Out::Close => WriterStop::Close,
     };
     while let Some(first) = rx.recv().await {
+        if backlog.load(Ordering::Relaxed) > MAX_OUTBOUND_BACKLOG {
+            let _ = wr.shutdown().await;
+            return None;
+        }
         let mut pending = Some(first);
-        // Zero-copy fast path for single unencrypted frame when no second batch is queued.
+        // Zero-copy fast path for single unencrypted non-reconfigure frame when no second batch is queued.
         if cipher.is_none() {
             if let Some(Out::Batch(v)) = &pending {
-                if v.len() == 1 {
-                    if let Ok(second) = rx.try_recv() {
-                        let mut close = false;
-                        if let Some(first) = pending.take() {
-                            close |= push(first, &mut scratch);
-                        }
-                        close |= push(second, &mut scratch);
-                        while scratch.len() <= (1 << 20) {
-                            match rx.try_recv() {
-                                Ok(o) => close |= push(o, &mut scratch),
-                                Err(_) => break,
-                            }
-                        }
-                        if !scratch.is_empty() {
-                            let n = scratch.len();
-                            if wr.write_all(&scratch).await.is_err() {
-                                return;
-                            }
-                            let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
-                            if scratch.capacity() > 128 * 1024 {
-                                scratch = BytesMut::with_capacity(32 * 1024);
-                            } else {
-                                scratch.clear();
-                            }
-                        }
-                        if close {
-                            let _ = wr.shutdown().await;
-                            return;
-                        }
-                        continue;
-                    } else if let Some(Out::Batch(v)) = pending.take() {
+                if v.len() == 1
+                    && rx.is_empty()
+                    && (v[0].len() != start_cfg_frame.len() || v[0].as_ref() != start_cfg_frame.as_ref())
+                {
+                    if let Some(Out::Batch(v)) = pending.take() {
                         let n = v[0].len();
                         if wr.write_all(&v[0]).await.is_err() {
-                            return;
+                            return None;
                         }
                         let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
                         continue;
@@ -1137,11 +1465,13 @@ async fn writer_task(
                 }
             }
         }
-        let mut close = pending.take().is_some_and(|f| push(f, &mut scratch));
-        // Coalesce everything already queued into one encrypted write.
-        while scratch.len() <= (1 << 20) {
+        let mut stop = pending
+            .take()
+            .map_or(WriterStop::Continue, |f| push(f, &mut scratch, &reconfig_flag, &start_cfg_frame));
+        // Coalesce everything already queued into one encrypted write unless stopping/reconfiguring.
+        while stop == WriterStop::Continue && scratch.len() <= (1 << 20) {
             match rx.try_recv() {
-                Ok(o) => close |= push(o, &mut scratch),
+                Ok(o) => stop = push(o, &mut scratch, &reconfig_flag, &start_cfg_frame),
                 Err(_) => break,
             }
         }
@@ -1151,7 +1481,7 @@ async fn writer_task(
                 enc.encrypt(&mut scratch);
             }
             if wr.write_all(&scratch).await.is_err() {
-                return;
+                return None;
             }
             let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
             if scratch.capacity() > 128 * 1024 {
@@ -1160,11 +1490,19 @@ async fn writer_task(
                 scratch.clear();
             }
         }
-        if close {
-            let _ = wr.shutdown().await;
-            return;
+        match stop {
+            WriterStop::Continue => {}
+            WriterStop::Close => {
+                let _ = wr.shutdown().await;
+                return None;
+            }
+            WriterStop::Reconfigure => {
+                let _ = wr.flush().await;
+                return Some((wr, cipher));
+            }
         }
     }
+    None
 }
 
 

@@ -139,6 +139,17 @@ async fn start_test_server(
     (addr, shared, svc, new_rx)
 }
 
+async fn recv_new_player(rx: &crossbeam_channel::Receiver<NewPlayer>, label: &str) -> NewPlayer {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(np) = rx.try_recv() {
+            return np;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{label}: timed out waiting for NewPlayer");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn online_mode_encrypted_login_skins_and_play_roundtrip() {
     rine_data::init();
@@ -260,7 +271,7 @@ async fn online_mode_encrypted_login_skins_and_play_roundtrip() {
     }
 
     // NewPlayer handed to game loop with verified UUID, skin properties, and ClientInfo
-    let np = new_rx.recv_timeout(Duration::from_secs(3)).expect("NewPlayer");
+    let np = recv_new_player(&new_rx, "NewPlayer").await;
     assert_eq!(np.uuid, expected_uuid);
     assert_eq!(np.name, "Notch");
     assert_eq!(
@@ -486,4 +497,1109 @@ async fn velocity_forwarding_e2e_and_required_resource_pack_decline() {
             _ => {}
         }
     }
+}
+
+#[tokio::test]
+async fn handshake_version_threshold_and_transferred_flag() {
+    let cfg = Config {
+        online_mode: false,
+        accepts_transfers: true,
+        compression_threshold: -1,
+        ..Config::default()
+    };
+    let (addr, _sh, _sv, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+
+    // proto 776 (< 777) -> outdated_client
+    let mut c_old = TestClient::connect(addr).await;
+    c_old
+        .send(handshake::INTENTION, |b| {
+            b.w_varint(PROTOCOL_VERSION - 1);
+            b.w_str("127.0.0.1");
+            b.w_u16(addr.port());
+            b.w_varint(2);
+        })
+        .await;
+    let d_old = c_old.read().await;
+    let mut r = Reader::new(&d_old);
+    assert_eq!(r.varint().unwrap(), login::C_DISCONNECT);
+    assert!(r.string(262144).unwrap().contains("multiplayer.disconnect.outdated_client"));
+
+    // proto 778 (> 777) -> incompatible
+    let mut c_new = TestClient::connect(addr).await;
+    c_new
+        .send(handshake::INTENTION, |b| {
+            b.w_varint(PROTOCOL_VERSION + 1);
+            b.w_str("127.0.0.1");
+            b.w_u16(addr.port());
+            b.w_varint(2);
+        })
+        .await;
+    let d_new = c_new.read().await;
+    let mut r = Reader::new(&d_new);
+    assert_eq!(r.varint().unwrap(), login::C_DISCONNECT);
+    assert!(r.string(262144).unwrap().contains("multiplayer.disconnect.incompatible"));
+
+    // intent = 3 (TRANSFER) carries transferred=true into NewPlayer.info
+    let mut c_tr = TestClient::connect(addr).await;
+    c_tr.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(3);
+    })
+    .await;
+    c_tr.send(login::S_HELLO, |b| {
+        b.w_str("TransferKid");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    let fin = c_tr.read().await;
+    let mut r = Reader::new(&fin);
+    assert_eq!(r.varint().unwrap(), login::C_FINISHED);
+    c_tr.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = c_tr.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                c_tr.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                c_tr.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let np = recv_new_player(&new_rx, "transferred player").await;
+    assert!(np.info.transferred, "transferred flag must be true for intent=3");
+}
+
+#[tokio::test]
+async fn pending_login_duplicate_uuid_disconnects_earlier_session() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        ..Config::default()
+    };
+    let (addr, _sh, _sv, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+
+    // Client 1 enters configuration and pauses before finishing
+    let mut c1 = TestClient::connect(addr).await;
+    c1.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    c1.send(login::S_HELLO, |b| {
+        b.w_str("DupeUser");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    let fin1 = c1.read().await;
+    assert_eq!(Reader::new(&fin1).varint().unwrap(), login::C_FINISHED);
+    c1.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    // Drain initial config packets until select_known_packs (staying in config!)
+    loop {
+        let pkt = c1.read().await;
+        if Reader::new(&pkt).varint().unwrap() == cfg::C_SELECT_KNOWN_PACKS {
+            break;
+        }
+    }
+
+    // Client 2 logs in with the exact same username/UUID concurrently
+    let mut c2 = TestClient::connect(addr).await;
+    c2.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    c2.send(login::S_HELLO, |b| {
+        b.w_str("DupeUser");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    let fin2 = c2.read().await;
+    assert_eq!(Reader::new(&fin2).varint().unwrap(), login::C_FINISHED);
+
+    // Client 1 must be kicked from configuration with duplicate_login
+    let kick = c1.read().await;
+    let mut kr = Reader::new(&kick);
+    assert_eq!(kr.varint().unwrap(), cfg::C_DISCONNECT);
+    let tag = rine_protocol::nbt::read::read_network(&mut kr).unwrap().expect("disconnect nbt");
+    let dbg = format!("{tag:?}");
+    assert!(dbg.contains("multiplayer.disconnect.duplicate_login"), "got {dbg}");
+
+    // Client 2 completes configuration normally
+    c2.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = c2.read().await;
+        match Reader::new(&pkt).varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                c2.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                c2.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let np = recv_new_player(&new_rx, "second player joins").await;
+    assert_eq!(np.name, "DupeUser");
+}
+
+#[tokio::test]
+async fn legacy_ping_tcp_v1_3_v1_4_and_v1_6() {
+    let cfg = Config {
+        online_mode: false,
+        motd: "Legacy Test".into(),
+        max_players: 42,
+        ..Config::default()
+    };
+    let (addr, _sh, _sv, _new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+
+    async fn read_legacy_reply(mut s: TcpStream) -> String {
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp[0], 0xFF, "legacy reply must start with 0xFF");
+        let char_count = u16::from_be_bytes([resp[1], resp[2]]) as usize;
+        assert_eq!(resp.len(), 3 + char_count * 2);
+        let units: Vec<u16> = resp[3..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    // 1.3 ping: [0xFE]
+    let mut s1 = TcpStream::connect(addr).await.unwrap();
+    s1.write_all(&[0xFE]).await.unwrap();
+    let r1 = read_legacy_reply(s1).await;
+    assert_eq!(r1, "Legacy Test\u{00A7}0\u{00A7}42");
+
+    // 1.4-1.5 ping: [0xFE, 0x01]
+    let mut s2 = TcpStream::connect(addr).await.unwrap();
+    s2.write_all(&[0xFE, 0x01]).await.unwrap();
+    let r2 = read_legacy_reply(s2).await;
+    assert_eq!(r2, format!("\u{00A7}1\0127\0{VERSION_NAME}\0Legacy Test\00\042"));
+
+    // 1.6 ping: [0xFE, 0x01, 0xFA, "MC|PingHost", ...]
+    let mut payload = Vec::new();
+    payload.push(74u8);
+    let host: Vec<u16> = "127.0.0.1".encode_utf16().collect();
+    payload.extend_from_slice(&(host.len() as u16).to_be_bytes());
+    for u in host {
+        payload.extend_from_slice(&u.to_be_bytes());
+    }
+    payload.extend_from_slice(&(addr.port() as i32).to_be_bytes());
+
+    let mut pkt = vec![0xFE, 0x01, 0xFA];
+    let ch: Vec<u16> = "MC|PingHost".encode_utf16().collect();
+    pkt.extend_from_slice(&(ch.len() as u16).to_be_bytes());
+    for u in ch {
+        pkt.extend_from_slice(&u.to_be_bytes());
+    }
+    pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    pkt.extend_from_slice(&payload);
+
+    let mut s3 = TcpStream::connect(addr).await.unwrap();
+    s3.write_all(&pkt).await.unwrap();
+    let r3 = read_legacy_reply(s3).await;
+    assert_eq!(r3, format!("\u{00A7}1\0127\0{VERSION_NAME}\0Legacy Test\00\042"));
+}
+
+#[tokio::test]
+async fn login_and_config_cookies_plugin_channels_ping_links_report_details_e2e() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        bug_report_link: "https://example.com/bugs".into(),
+        server_links: vec![
+            crate::config::ServerLinkConfig {
+                known: Some("support".into()),
+                label: None,
+                url: "https://example.com/support".into(),
+            },
+            crate::config::ServerLinkConfig {
+                known: None,
+                label: Some(r#"{"text":"Wiki","color":"gold"}"#.into()),
+                url: "https://example.com/wiki".into(),
+            },
+        ],
+        custom_report_details: vec![("Engine".into(), "Rine".into())],
+        ..Config::default()
+    };
+    let (addr, _sh, svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    svc.set_session_options(SessionOptions {
+        login_cookie_requests: vec!["rinesrv:login_tok".into()],
+        config_store_cookies: vec![("rinesrv:stored".into(), b"v1".to_vec())],
+        config_cookie_requests: vec!["rinesrv:cfg_tok".into()],
+        config_custom_payloads: vec![("rinesrv:hello".into(), b"hi".to_vec())],
+        config_pings: vec![0x55AA],
+        config_resource_pack_pops: Vec::new(),
+        config_transfer: None,
+        ..Default::default()
+    });
+
+    let mut cli = TestClient::connect(addr).await;
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("CookieUser");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+
+    // 1. Login cookie_request -> cookie_response
+    let lcreq = cli.read().await;
+    let mut r = Reader::new(&lcreq);
+    assert_eq!(r.varint().unwrap(), login::C_COOKIE_REQUEST);
+    assert_eq!(r.string(32767).unwrap(), "rinesrv:login_tok");
+    cli.send(login::S_COOKIE_RESPONSE, |b| {
+        b.w_str("rinesrv:login_tok");
+        b.w_bool(true);
+        b.w_varint(3);
+        b.w_slice(b"abc");
+    })
+    .await;
+
+    let fin = cli.read().await;
+    assert_eq!(Reader::new(&fin).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+
+    // Register two plugin channels, unregister one, send custom payload
+    let reg_data = session::encode_channel_list(&["bungee:main", "rinesrv:ui"]);
+    cli.send(cfg::S_CUSTOM_PAYLOAD, |b| {
+        b.w_str("minecraft:register");
+        b.w_slice(&reg_data);
+    })
+    .await;
+    cli.send(cfg::S_CUSTOM_PAYLOAD, |b| {
+        b.w_str("minecraft:unregister");
+        b.w_slice(b"bungee:main");
+    })
+    .await;
+    cli.send(cfg::S_CUSTOM_PAYLOAD, |b| {
+        b.w_str("rinesrv:ui");
+        b.w_slice(b"ping");
+    })
+    .await;
+
+    let mut saw_links = false;
+    let mut saw_details = false;
+    let mut saw_custom_out = false;
+    let mut saw_store_cookie = false;
+    let mut saw_cfg_cookie_req = false;
+    let mut saw_ping = false;
+
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SERVER_LINKS => {
+                assert_eq!(r.varint().unwrap(), 3);
+                saw_links = true;
+            }
+            cfg::C_CUSTOM_REPORT_DETAILS => {
+                assert_eq!(r.varint().unwrap(), 1);
+                assert_eq!(r.string(128).unwrap(), "Engine");
+                assert_eq!(r.string(4096).unwrap(), "Rine");
+                saw_details = true;
+            }
+            cfg::C_CUSTOM_PAYLOAD => {
+                let ch = r.string(32767).unwrap();
+                if ch == "rinesrv:hello" {
+                    assert_eq!(r.rest(), b"hi");
+                    saw_custom_out = true;
+                }
+            }
+            cfg::C_STORE_COOKIE => {
+                assert_eq!(r.string(32767).unwrap(), "rinesrv:stored");
+                assert_eq!(r.byte_array(5120).unwrap(), b"v1");
+                saw_store_cookie = true;
+            }
+            cfg::C_COOKIE_REQUEST => {
+                let key = r.string(32767).unwrap().to_string();
+                assert_eq!(key, "rinesrv:cfg_tok");
+                saw_cfg_cookie_req = true;
+                cli.send(cfg::S_COOKIE_RESPONSE, |b| {
+                    b.w_str(&key);
+                    b.w_bool(true);
+                    b.w_varint(2);
+                    b.w_slice(b"ok");
+                })
+                .await;
+            }
+            cfg::C_PING => {
+                let id = r.i32().unwrap();
+                assert_eq!(id, 0x55AA);
+                saw_ping = true;
+                cli.send(cfg::S_PONG, |b| b.w_i32(id)).await;
+            }
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_links && saw_details && saw_custom_out && saw_store_cookie && saw_cfg_cookie_req && saw_ping);
+
+    let np = recv_new_player(&new_rx, "NewPlayer").await;
+    assert_eq!(np.info.channels, vec!["rinesrv:ui"]);
+    assert_eq!(np.info.config_payloads, vec![("rinesrv:ui".into(), b"ping".to_vec())]);
+    assert_eq!(np.info.acked_pings, vec![0x55AA]);
+    assert!(np.info.cookies.contains(&("rinesrv:login_tok".into(), Some(b"abc".to_vec()))));
+    assert!(np.info.cookies.contains(&("rinesrv:cfg_tok".into(), Some(b"ok".to_vec()))));
+}
+
+#[tokio::test]
+async fn unexpected_config_cookie_response_disconnects_and_config_transfer_works() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        ..Config::default()
+    };
+    let (addr, _sh, svc, _new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+
+    // 1. Unsolicited cfg::S_COOKIE_RESPONSE kicks with unexpected_query_response
+    let mut c1 = TestClient::connect(addr).await;
+    c1.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    c1.send(login::S_HELLO, |b| {
+        b.w_str("BadCookie");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    assert_eq!(Reader::new(&c1.read().await).varint().unwrap(), login::C_FINISHED);
+    c1.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    c1.send(cfg::S_COOKIE_RESPONSE, |b| {
+        b.w_str("evil:unsolicited");
+        b.w_bool(false);
+    })
+    .await;
+    loop {
+        let pkt = c1.read().await;
+        let mut r = Reader::new(&pkt);
+        if r.varint().unwrap() == cfg::C_DISCONNECT {
+            let tag = rine_protocol::nbt::read::read_network(&mut r).unwrap().unwrap();
+            assert!(format!("{tag:?}").contains("multiplayer.disconnect.unexpected_query_response"));
+            break;
+        }
+    }
+
+    // 2. Config-phase C_TRANSFER sends target host & port
+    svc.set_session_options(SessionOptions {
+        config_transfer: Some(("play.example.com".into(), 25566)),
+        ..Default::default()
+    });
+    let mut c2 = TestClient::connect(addr).await;
+    c2.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    c2.send(login::S_HELLO, |b| {
+        b.w_str("MoveMe");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    assert_eq!(Reader::new(&c2.read().await).varint().unwrap(), login::C_FINISHED);
+    c2.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = c2.read().await;
+        let mut r = Reader::new(&pkt);
+        if r.varint().unwrap() == cfg::C_TRANSFER {
+            assert_eq!(r.string(32767).unwrap(), "play.example.com");
+            assert_eq!(r.varint().unwrap(), 25566);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_pack_resource_pack_queue_json_prompt_sha1_pop_and_localized_coc() {
+    let mut coc_dir = std::env::temp_dir();
+    coc_dir.push(format!("rine_coc_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&coc_dir);
+    std::fs::create_dir_all(&coc_dir).unwrap();
+    std::fs::write(coc_dir.join("en_us.txt"), "English rules").unwrap();
+    std::fs::write(coc_dir.join("ru_ru.txt"), "Русские правила").unwrap();
+
+    let valid_sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        enable_code_of_conduct: true,
+        code_of_conduct_dir: coc_dir.to_string_lossy().into_owned(),
+        resource_pack: "https://example.com/pack1.zip".into(),
+        resource_pack_sha1: "not-a-valid-sha1".into(),
+        require_resource_pack: false,
+        resource_pack_prompt: r#"{"text":"Install Pack 1","color":"green"}"#.into(),
+        extra_resource_packs: vec![crate::config::ResourcePackEntry {
+            url: "https://example.com/pack2.zip".into(),
+            id: String::new(),
+            sha1: valid_sha1.into(),
+            required: false,
+            prompt: String::new(),
+        }],
+        ..Config::default()
+    };
+    let (addr, _sh, svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    svc.set_session_options(SessionOptions {
+        config_resource_pack_pops: vec![None],
+        ..Default::default()
+    });
+
+    let mut cli = TestClient::connect(addr).await;
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("PackUser");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    assert_eq!(Reader::new(&cli.read().await).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    // Send Russian locale BEFORE select_known_packs so localized ru_ru.txt is selected!
+    cli.send(cfg::S_CLIENT_INFORMATION, |b| {
+        b.w_str("ru_RU");
+        b.w_i8(10);
+        b.w_varint(0);
+        b.w_bool(true);
+        b.w_u8(0x7f);
+        b.w_varint(1);
+        b.w_bool(false);
+        b.w_bool(true);
+        b.w_varint(0);
+    })
+    .await;
+
+    let mut saw_pop = false;
+    let mut saw_coc = false;
+    let mut packs_seen = 0usize;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_RESOURCE_PACK_POP => {
+                assert!(!r.bool().unwrap());
+                saw_pop = true;
+            }
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_CODE_OF_CONDUCT => {
+                assert_eq!(r.string(32767).unwrap(), "Русские правила");
+                saw_coc = true;
+                cli.send(cfg::S_ACCEPT_CODE_OF_CONDUCT, |_| {}).await;
+            }
+            cfg::C_RESOURCE_PACK_PUSH => {
+                let rp_id = r.uuid().unwrap();
+                let url = r.string(32767).unwrap();
+                let hash = r.string(40).unwrap();
+                let _req = r.bool().unwrap();
+                let has_prompt = r.bool().unwrap();
+                packs_seen += 1;
+                if packs_seen == 1 {
+                    assert_eq!(url, "https://example.com/pack1.zip");
+                    assert_eq!(hash, "", "invalid non-hex SHA-1 must be cleared");
+                    assert!(has_prompt);
+                    let prompt_tag = rine_protocol::nbt::read::read_network(&mut r).unwrap().unwrap();
+                    assert!(matches!(prompt_tag, rine_protocol::nbt::Tag::Compound(_)));
+                    // Non-terminal ACCEPTED + DOWNLOADED, then terminal FAILED_DOWNLOAD (2)
+                    cli.send(cfg::S_RESOURCE_PACK, |b| { b.w_uuid(rp_id); b.w_varint(3); }).await;
+                    cli.send(cfg::S_RESOURCE_PACK, |b| { b.w_uuid(rp_id); b.w_varint(4); }).await;
+                    cli.send(cfg::S_RESOURCE_PACK, |b| { b.w_uuid(rp_id); b.w_varint(2); }).await;
+                } else {
+                    assert_eq!(url, "https://example.com/pack2.zip");
+                    assert_eq!(hash, valid_sha1);
+                    assert!(!has_prompt);
+                    cli.send(cfg::S_RESOURCE_PACK, |b| { b.w_uuid(rp_id); b.w_varint(0); }).await;
+                }
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_pop && saw_coc && packs_seen == 2);
+    let np = recv_new_player(&new_rx, "joined after 2 packs").await;
+    assert_eq!(np.name, "PackUser");
+    let _ = std::fs::remove_dir_all(&coc_dir);
+}
+
+#[tokio::test]
+async fn login_custom_query_exchange_and_unsolicited_rejection() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        ..Config::default()
+    };
+    let (addr, _sh, svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    svc.set_session_options(SessionOptions {
+        login_custom_queries: vec![
+            (42, "rinesrv:handshake".into(), b"hello".to_vec()),
+            (43, "rinesrv:optional".into(), Vec::new()),
+        ],
+        ..Default::default()
+    });
+
+    // 1. Valid answers (one with payload, one absent)
+    let mut cli = TestClient::connect(addr).await;
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("QueryUser");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        assert_eq!(r.varint().unwrap(), login::C_CUSTOM_QUERY);
+        let tx = r.varint().unwrap();
+        let ch = r.string(32767).unwrap().to_string();
+        let data = r.rest().to_vec();
+        seen.push((tx, ch, data));
+    }
+    assert_eq!(seen[0], (42, "rinesrv:handshake".into(), b"hello".to_vec()));
+    assert_eq!(seen[1], (43, "rinesrv:optional".into(), Vec::new()));
+
+    cli.send(login::S_CUSTOM_QUERY_ANSWER, |b| {
+        b.w_varint(42);
+        b.w_bool(true);
+        b.w_slice(b"world");
+    })
+    .await;
+    cli.send(login::S_CUSTOM_QUERY_ANSWER, |b| {
+        b.w_varint(43);
+        b.w_bool(false);
+    })
+    .await;
+
+    assert_eq!(Reader::new(&cli.read().await).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let np = recv_new_player(&new_rx, "joined after login custom queries").await;
+    assert_eq!(
+        np.info.login_query_answers,
+        vec![(42, Some(b"world".to_vec())), (43, None)]
+    );
+
+    // 2. Unsolicited tx_id disconnects with unexpected_query_response
+    let mut bad = TestClient::connect(addr).await;
+    bad.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    bad.send(login::S_HELLO, |b| {
+        b.w_str("BadQuery");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    let _ = bad.read().await;
+    let _ = bad.read().await;
+    bad.send(login::S_CUSTOM_QUERY_ANSWER, |b| {
+        b.w_varint(999);
+        b.w_bool(false);
+    })
+    .await;
+    let disc = bad.read().await;
+    let mut dr = Reader::new(&disc);
+    assert_eq!(dr.varint().unwrap(), login::C_DISCONNECT);
+    assert!(dr.string(32767).unwrap().contains("unexpected_query_response"));
+}
+
+#[tokio::test]
+async fn config_dialogs_post_effects_reset_chat_features_and_click_action() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        initial_enabled_packs: vec![
+            "vanilla".into(),
+            "minecart_improvements".into(),
+            "trade_rebalance".into(),
+        ],
+        initial_disabled_packs: vec!["trade_rebalance".into()],
+        ..Config::default()
+    };
+    let (addr, _sh, svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    let sample_dialog = rine_protocol::nbt::Tag::compound()
+        .with("type", rine_protocol::nbt::Tag::String("minecraft:notice".into()))
+        .with("title", rine_protocol::nbt::Tag::String("Welcome".into()));
+    svc.set_session_options(SessionOptions {
+        config_reset_chat: true,
+        config_post_effects: Some(vec!["minecraft:creeper".into()]),
+        config_show_dialogs: vec![sample_dialog.clone()],
+        config_clear_dialog: true,
+        ..Default::default()
+    });
+
+    let mut cli = TestClient::connect(addr).await;
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("CfgFeatUser");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    assert_eq!(Reader::new(&cli.read().await).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+
+    // Send two custom_click_action packets (one with compound payload, one empty END tag)
+    let click_payload = rine_protocol::nbt::Tag::compound()
+        .with("choice", rine_protocol::nbt::Tag::String("accept".into()));
+    cli.send(cfg::S_CUSTOM_CLICK_ACTION, |b| {
+        b.w_str("rinesrv:confirm");
+        let mut nbt_buf = BytesMut::new();
+        click_payload.write_network(&mut nbt_buf);
+        b.w_varint(nbt_buf.len() as i32);
+        b.w_slice(&nbt_buf);
+    })
+    .await;
+    cli.send(cfg::S_CUSTOM_CLICK_ACTION, |b| {
+        b.w_str("rinesrv:cancel");
+        b.w_varint(1);
+        b.w_u8(rine_protocol::nbt::END);
+    })
+    .await;
+
+    let mut saw_features = Vec::new();
+    let mut saw_reset_chat = false;
+    let mut saw_post_effects = Vec::new();
+    let mut saw_dialog = None;
+    let mut saw_clear_dialog = false;
+
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_UPDATE_ENABLED_FEATURES => {
+                let n = r.varint().unwrap();
+                for _ in 0..n {
+                    saw_features.push(r.string(32767).unwrap().to_string());
+                }
+            }
+            cfg::C_RESET_CHAT => saw_reset_chat = true,
+            cfg::C_POST_EFFECTS => {
+                let n = r.varint().unwrap();
+                for _ in 0..n {
+                    saw_post_effects.push(r.string(32767).unwrap().to_string());
+                }
+            }
+            cfg::C_SHOW_DIALOG => {
+                // Context-free NBT directly (no leading holder varint)
+                saw_dialog = rine_protocol::nbt::read::read_network(&mut r).unwrap();
+            }
+            cfg::C_CLEAR_DIALOG => saw_clear_dialog = true,
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(saw_features, vec!["minecraft:vanilla", "minecraft:minecart_improvements"]);
+    assert!(saw_reset_chat);
+    assert_eq!(saw_post_effects, vec!["minecraft:creeper"]);
+    assert_eq!(saw_dialog, Some(sample_dialog));
+    assert!(saw_clear_dialog);
+
+    let np = recv_new_player(&new_rx, "joined after config features/dialogs").await;
+    assert_eq!(
+        np.info.config_click_actions,
+        vec![
+            ("rinesrv:confirm".into(), Some(click_payload)),
+            ("rinesrv:cancel".into(), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn offline_encryption_should_authenticate_false() {
+    let cfg = Config {
+        online_mode: false,
+        encrypt_offline: true,
+        compression_threshold: -1,
+        // Unreachable session URL proves Mojang hasJoined is NOT contacted.
+        session_server_url: "http://127.0.0.1:1/never-called".into(),
+        ..Config::default()
+    };
+    let (addr, _sh, _svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+
+    let mut cli = TestClient::connect(addr).await;
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("LocalEnc");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+
+    let hello = cli.read().await;
+    let mut hr = Reader::new(&hello);
+    assert_eq!(hr.varint().unwrap(), login::C_HELLO);
+    assert_eq!(hr.string(20).unwrap(), "");
+    let pk_der = hr.byte_array(1024).unwrap().to_vec();
+    let challenge = hr.byte_array(64).unwrap().to_vec();
+    let should_authenticate = hr.bool().unwrap();
+    assert!(!should_authenticate, "offline encryption must set shouldAuthenticate=false");
+
+    let secret = [0x42u8; 16];
+    let enc_secret = crypt::encrypt_pkcs1_der(&pk_der, &secret).unwrap();
+    let enc_challenge = crypt::encrypt_pkcs1_der(&pk_der, &challenge).unwrap();
+    cli.send(login::S_KEY, |b| {
+        b.w_varint(enc_secret.len() as i32);
+        b.w_slice(&enc_secret);
+        b.w_varint(enc_challenge.len() as i32);
+        b.w_slice(&enc_challenge);
+    })
+    .await;
+    cli.enable_encryption(&secret);
+
+    let fin = cli.read().await;
+    let mut fr = Reader::new(&fin);
+    assert_eq!(fr.varint().unwrap(), login::C_FINISHED);
+    assert_eq!(fr.uuid().unwrap(), offline_uuid("LocalEnc"));
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let np = recv_new_player(&new_rx, "joined with offline encryption").await;
+    assert_eq!(np.uuid, offline_uuid("LocalEnc"));
+}
+
+#[tokio::test]
+async fn live_play_to_configuration_reconfiguration_preserves_tcp_and_sends_reset_chat() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: 64,
+        ..Config::default()
+    };
+    let (addr, _sh, _svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    let mut cli = TestClient::connect(addr).await;
+
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("ReconfUser");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+
+    // Compression + Login Finished
+    let comp = cli.read().await;
+    let mut cr = Reader::new(&comp);
+    assert_eq!(cr.varint().unwrap(), login::C_COMPRESSION);
+    let th = cr.varint().unwrap();
+    cli.threshold = th;
+    cli.dec.set_compression(th);
+
+    assert_eq!(Reader::new(&cli.read().await).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // First Play handoff
+    let np1 = recv_new_player(&new_rx, "first play join").await;
+    assert_eq!(np1.name, "ReconfUser");
+
+    // Server initiates Play -> Configuration switch on the SAME TCP socket via standard Out::Batch
+    let start_cfg_frame = encode_frame(&crate::out::start_configuration(), th).0;
+    np1.outbound.send(Out::Batch(vec![start_cfg_frame])).unwrap();
+
+    // Client receives play::C_START_CONFIGURATION (120) and replies play::S_CONFIGURATION_ACKNOWLEDGED (16)
+    let sc = cli.read().await;
+    assert_eq!(Reader::new(&sc).varint().unwrap(), play::C_START_CONFIGURATION);
+    cli.send(play::S_CONFIGURATION_ACKNOWLEDGED, |_| {}).await;
+
+    // Client now runs Configuration again and MUST receive cfg::C_RESET_CHAT (6)
+    let mut saw_reset_chat = false;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_RESET_CHAT => saw_reset_chat = true,
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_reset_chat, "reconfiguration must send cfg::C_RESET_CHAT");
+
+    // Second Play handoff on the exact same TCP connection!
+    let np2 = recv_new_player(&new_rx, "re-entered play after reconfigure").await;
+    assert_eq!(np2.uuid, np1.uuid);
+}
+
+#[tokio::test]
+async fn play_ewma_rate_limiter_disconnects_burst_flooder() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        rate_limit: 5,
+        ..Config::default()
+    };
+    let (addr, _sh, _svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    let mut cli = TestClient::connect(addr).await;
+
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("Flooder");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    assert_eq!(Reader::new(&cli.read().await).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _np = recv_new_player(&new_rx, "flooder joined").await;
+
+    // 25 packets in one burst -> projected EWMA = 0.25 * 25 = 6.25 > 5 -> disconnect.exceeded_packet_rate
+    for _ in 0..25 {
+        cli.send(play::S_CLIENT_TICK_END, |_| {}).await;
+    }
+    let disc = cli.read().await;
+    let mut dr = Reader::new(&disc);
+    assert_eq!(dr.varint().unwrap(), play::C_DISCONNECT);
+    let tag = rine_protocol::nbt::read::read_network(&mut dr).unwrap().unwrap();
+    let s = format!("{tag:?}");
+    assert!(s.contains("exceeded_packet_rate"), "expected exceeded_packet_rate, got {s}");
+}
+
+#[tokio::test]
+async fn play_bounded_inbound_queue_disconnects_unthrottled_flooder() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        rate_limit: 0, // disabled; bounded inbound channel must still cap memory
+        ..Config::default()
+    };
+    let (addr, _sh, _svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    let mut cli = TestClient::connect(addr).await;
+
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("QueueFlood");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    assert_eq!(Reader::new(&cli.read().await).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| {
+                    b.w_varint(1);
+                    b.w_str("minecraft");
+                    b.w_str("core");
+                    b.w_str(VERSION_NAME);
+                })
+                .await;
+            }
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _np = recv_new_player(&new_rx, "queue flooder joined").await;
+
+    // Do NOT drain `_np.inbound`: send INBOUND_CHANNEL_CAP + 8 packets in one batch
+    let single = encode_frame(&packet(play::S_CLIENT_TICK_END, |_| {}), -1).0;
+    let mut flood = Vec::with_capacity(single.len() * (INBOUND_CHANNEL_CAP + 8));
+    for _ in 0..(INBOUND_CHANNEL_CAP + 8) {
+        flood.extend_from_slice(&single);
+    }
+    let _ = cli.sock.write_all(&flood).await;
+
+    let disc = cli.read().await;
+    let mut dr = Reader::new(&disc);
+    assert_eq!(dr.varint().unwrap(), play::C_DISCONNECT);
+    assert_eq!(_np.inbound.len(), INBOUND_CHANNEL_CAP);
 }

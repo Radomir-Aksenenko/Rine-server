@@ -156,8 +156,13 @@ impl<'a> ChunkReader<'a> {
     }
 }
 
+const CK_NONE: u8 = 0;
+const CK_CONTAINER: u8 = 1;
+const CK_SHULKER: u8 = 2;
+
 struct ExplodeLut {
     props: Vec<BlockProps>,
+    container_kind: Vec<u8>,
     tnt_block: u16,
     air_state: u16,
 }
@@ -170,15 +175,44 @@ fn explode_lut() -> &'static ExplodeLut {
         let props = b
             .states
             .iter()
-            .map(|st| BlockProps {
-                air: st.flags & rine_data::blocks::flag::AIR != 0,
-                resistance: st.resistance,
-                breakable: st.hardness >= 0.0,
+            .enumerate()
+            .map(|(sid, st)| {
+                let sid = sid as u16;
+                // `ExplosionDamageCalculator.getBlockExplosionResistance`: max(block, fluid); water & lava = 100.0.
+                let mut resistance = st.resistance;
+                if (st.flags & (rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA) != 0)
+                    || b.get_prop(sid, "waterlogged") == Some("true")
+                {
+                    resistance = resistance.max(100.0);
+                }
+                BlockProps {
+                    air: st.flags & rine_data::blocks::flag::AIR != 0,
+                    resistance,
+                    breakable: st.hardness >= 0.0,
+                }
+            })
+            .collect();
+        let container_kind = b
+            .blocks
+            .iter()
+            .map(|bi| {
+                let short = bi.name.strip_prefix("minecraft:").unwrap_or(&bi.name);
+                if short.ends_with("shulker_box") {
+                    CK_SHULKER
+                } else if matches!(
+                    short,
+                    "chest" | "trapped_chest" | "barrel" | "hopper" | "dispenser" | "dropper" | "furnace" | "smoker" | "blast_furnace"
+                ) || short.ends_with("copper_chest")
+                {
+                    CK_CONTAINER
+                } else {
+                    CK_NONE
+                }
             })
             .collect();
         let tnt_block = b.block("minecraft:tnt").map_or(u16::MAX, |bi| bi.id as u16);
         let air_state = b.default_state("minecraft:air");
-        ExplodeLut { props, tnt_block, air_state }
+        ExplodeLut { props, container_kind, tnt_block, air_state }
     })
 }
 
@@ -224,13 +258,13 @@ impl Grid {
     }
 }
 
-/// Fraction of 8 AABB-corner rays from `c` that reach the player unobstructed.
-fn exposure(rd: &mut ChunkReader, c: [f64; 3], feet: [f64; 3]) -> f64 {
+/// Fraction of 8 AABB-corner rays from `c` that reach an entity box unobstructed.
+fn exposure_box(rd: &mut ChunkReader, c: [f64; 3], feet: [f64; 3], half_w: f64, height: f64) -> f64 {
     let b = &rine_data::get().blocks;
     let mut clear = 0u32;
-    for &x in &[feet[0] - PLAYER_HALF_W, feet[0] + PLAYER_HALF_W] {
-        for &y in &[feet[1], feet[1] + PLAYER_H] {
-            for &z in &[feet[2] - PLAYER_HALF_W, feet[2] + PLAYER_HALF_W] {
+    for &x in &[feet[0] - half_w, feet[0] + half_w] {
+        for &y in &[feet[1], feet[1] + height] {
+            for &z in &[feet[2] - half_w, feet[2] + half_w] {
                 let d = [x - c[0], y - c[1], z - c[2]];
                 let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 let n = ((len / 0.2).ceil() as i32).max(1);
@@ -251,6 +285,11 @@ fn exposure(rd: &mut ChunkReader, c: [f64; 3], feet: [f64; 3]) -> f64 {
         }
     }
     clear as f64 / 8.0
+}
+
+/// Fraction of 8 AABB-corner rays from `c` that reach the player unobstructed.
+fn exposure(rd: &mut ChunkReader, c: [f64; 3], feet: [f64; 3]) -> f64 {
+    exposure_box(rd, c, feet, PLAYER_HALF_W, PLAYER_H)
 }
 
 struct Ids {
@@ -335,19 +374,22 @@ pub fn process_pending(g: &mut Game) {
 /// True if every block a blast of `power` at `c` could reach is air, judged
 /// by whole empty sections. Max ray length: power*1.3/0.225 steps of 0.3.
 fn surely_air(world: &super::world::World, rd: &mut ChunkReader, c: [f64; 3], power: f32) -> bool {
+    let dim = world.dim();
+    let min_y = dim.min_y();
+    let max_y = dim.max_y();
     let reach = (power as f64 * 1.3 / 0.225 * 0.3).ceil() as i32 + 1;
     let (x0, x1) = ((c[0].floor() as i32 - reach) >> 4, (c[0].floor() as i32 + reach) >> 4);
     let (z0, z1) = ((c[2].floor() as i32 - reach) >> 4, (c[2].floor() as i32 + reach) >> 4);
-    let ylo = (c[1].floor() as i32 - reach).max(rine_world::MIN_Y);
-    let yhi = (c[1].floor() as i32 + reach).min(rine_world::MAX_Y);
+    let ylo = (c[1].floor() as i32 - reach).max(min_y);
+    let yhi = (c[1].floor() as i32 + reach).min(max_y);
     if ylo > yhi {
         return true;
     }
-    let (s0, s1) = (((ylo - rine_world::MIN_Y) >> 4) as usize, ((yhi - rine_world::MIN_Y) >> 4) as usize);
+    let (s0, s1) = (((ylo - min_y) >> 4) as usize, ((yhi - min_y) >> 4) as usize);
     for cx in x0..=x1 {
         for cz in z0..=z1 {
             let Some(slot) = world.chunks.get(&rine_world::ChunkPos::new(cx, cz)) else { continue };
-            for sy in s0..=s1 {
+            for sy in s0..=s1.min(slot.chunk.sections.len().saturating_sub(1)) {
                 if !slot.chunk.sections[sy].is_empty() {
                     return surely_air_blocks(rd, c, reach, ylo, yhi);
                 }
@@ -383,10 +425,117 @@ fn surely_air_blocks(rd: &mut ChunkReader, c: [f64; 3], reach: i32, ylo: i32, yh
     true
 }
 
+/// Vanilla `Level.ExplosionInteraction` mapped to its drop-decay & griefing rules (`ServerLevel.explode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplosionKind {
+    Tnt,
+    Block,
+    Mob,
+    /// `Level.ExplosionInteraction.NONE`: damages/knocks back entities without destroying blocks.
+    None,
+}
+
 pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
+    explode_batch_kind(g, rine_world::DimensionId::Overworld, centers, power, false, ExplosionKind::Tnt);
+}
+
+pub fn explode_batch_in(g: &mut Game, dim: rine_world::DimensionId, centers: Vec<[f64; 3]>, power: f32) {
+    explode_batch_kind(g, dim, centers, power, false, ExplosionKind::Tnt);
+}
+
+pub fn explode_batch_in_fire(g: &mut Game, dim: rine_world::DimensionId, centers: Vec<[f64; 3]>, power: f32, fire: bool) {
+    explode_batch_kind(g, dim, centers, power, fire, ExplosionKind::Tnt);
+}
+
+pub fn explode_batch_kind(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    centers: Vec<[f64; 3]>,
+    power: f32,
+    fire: bool,
+    kind: ExplosionKind,
+) {
+    explode_batch_impl(g, dim, centers, power, fire, kind, false, None, "explosion");
+}
+
+/// Explosion with an explicit damage cause (e.g. `"bad_respawn_point"` for Nether/End beds & anchors).
+pub fn explode_batch_cause(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    centers: Vec<[f64; 3]>,
+    power: f32,
+    fire: bool,
+    kind: ExplosionKind,
+    cause: &'static str,
+) {
+    explode_batch_impl(g, dim, centers, power, fire, kind, false, None, cause);
+}
+
+/// Explosion attributed to a player name so `Team.friendlyFire` (`can_harm_player`) is enforced.
+pub fn explode_batch_sourced(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    centers: Vec<[f64; 3]>,
+    power: f32,
+    fire: bool,
+    kind: ExplosionKind,
+    source_player: Option<&str>,
+    cause: &'static str,
+) {
+    explode_batch_impl(g, dim, centers, power, fire, kind, false, source_player, cause);
+}
+
+/// Vanilla `WitherSkull` dangerous (blue) explosion: caps block explosion resistance to
+/// `min(0.8, resistance)` for every block where `WitherBoss.canDestroy(state)` is true.
+pub fn explode_batch_wither_dangerous(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    centers: Vec<[f64; 3]>,
+    power: f32,
+) {
+    explode_batch_impl(g, dim, centers, power, false, ExplosionKind::Mob, true, None, "explosion");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn explode_batch_impl(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    centers: Vec<[f64; 3]>,
+    power: f32,
+    fire: bool,
+    kind: ExplosionKind,
+    wither_dangerous: bool,
+    source_player: Option<&str>,
+    cause: &'static str,
+) {
     if centers.is_empty() || !(power > 0.0) {
         return;
     }
+    if !g.blocks.sculk.is_empty(dim) {
+        for &c in &centers {
+            super::blocks::sculk::emit_game_event(
+                g,
+                dim,
+                super::blocks::sculk::GameEvent::Explode,
+                c,
+                Default::default(),
+            );
+        }
+    }
+    use super::cmd::rules;
+    let destroy_blocks = match kind {
+        ExplosionKind::Mob => g.rules.bool_at(rules::IDX_MOB_GRIEFING),
+        ExplosionKind::Tnt | ExplosionKind::Block => true,
+        ExplosionKind::None => false,
+    };
+    let drop_decay = match kind {
+        ExplosionKind::Block => g.rules.bool_at(rules::IDX_BLOCK_EXPLOSION_DROP_DECAY),
+        ExplosionKind::Mob => g.rules.bool_at(rules::IDX_MOB_EXPLOSION_DROP_DECAY),
+        ExplosionKind::Tnt => g.rules.bool_at(rules::IDX_TNT_EXPLOSION_DROP_DECAY),
+        ExplosionKind::None => false,
+    };
+    let block_drops = g.rules.bool_at(rules::IDX_BLOCK_DROPS);
+    let tnt_explodes = g.rules.bool_at(rules::IDX_TNT_EXPLODES);
     let ids = ids();
     let lut = explode_lut();
     let tick = g.tick;
@@ -396,8 +545,10 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
     let t0 = std::time::Instant::now();
 
     // ---- phase A: block rays, parallel, read-only world
-    let blasts: Vec<Vec<(BlockPos, u16)>> = {
-        let world = &g.world;
+    let blasts: Vec<Vec<(BlockPos, u16)>> = if !destroy_blocks {
+        vec![Vec::new(); centers.len()]
+    } else {
+        let world = g.dim_world(dim);
         centers
             .par_iter()
             .map_init(|| ChunkReader::new(world), |rd, c| {
@@ -405,7 +556,21 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
                     return Vec::new();
                 }
                 let mut out = Vec::with_capacity(64);
-                blast_cells(*c, power, seed_for(*c, tick), |x, y, z| rd.get(x, y, z), |s| lut.props.get(s as usize).copied().unwrap_or_else(|| props_of(s)), &mut out);
+                blast_cells(
+                    *c,
+                    power,
+                    seed_for(*c, tick),
+                    |x, y, z| rd.get(x, y, z),
+                    |s| {
+                        let mut bp = lut.props.get(s as usize).copied().unwrap_or_else(|| props_of(s));
+                        if wither_dangerous && super::entity::ai::wither::can_destroy_state(s) {
+                            bp.resistance = bp.resistance.min(0.8);
+                            bp.breakable = true;
+                        }
+                        bp
+                    },
+                    &mut out,
+                );
                 out
             })
             .collect()
@@ -413,7 +578,7 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
     let counts: Vec<i32> = blasts.iter().map(|v| v.len() as i32).collect();
     let t_a = t0.elapsed();
 
-    // ---- phase C: entity knockback, each entity sums impulses from nearby blasts
+    // ---- phase C: entity knockback & mob damage (`ServerExplosion.hurtEntities`)
     // Entities outside the batch's bounding box (+ reach) skip the grid lookup.
     let mut lo = [f64::MAX; 3];
     let mut hi = [f64::MIN; 3];
@@ -423,49 +588,135 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
             hi[a] = hi[a].max(c[a] + reach);
         }
     }
-    g.entities.list.par_iter_mut().for_each(|e| {
-        if e.removed {
-            return;
-        }
-        let m = e.mid();
-        if (0..3).any(|a| m[a] < lo[a] || m[a] > hi[a]) {
-            return;
-        }
-        let mut acc = [0.0f64; 3];
-        grid.visit(m, |i| {
-            let c = centers[i];
-            let d = [m[0] - c[0], m[1] - c[1], m[2] - c[2]];
-            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            if dist > reach {
-                return;
-            }
-            let impact = 1.0 - dist / reach;
-            let dir = if dist > 1e-9 { [d[0] / dist, d[1] / dist, d[2] / dist] } else { [0.0, 1.0, 0.0] };
-            acc[0] += dir[0] * impact;
-            acc[1] += dir[1] * impact;
-            acc[2] += dir[2] * impact;
-        });
+    let ent_hits: Vec<(usize, [f64; 3], f32)> = {
+        let world = g.dim_world(dim);
+        let effect = &g.cs.effect;
+        g.entities
+            .list
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                if e.removed || e.dim != dim {
+                    return None;
+                }
+                let m = e.mid();
+                if (0..3).any(|a| m[a] < lo[a] || m[a] > hi[a]) {
+                    return None;
+                }
+                let mut acc = [0.0f64; 3];
+                let mut dmg = 0.0f32;
+                if let entity::Kind::Mob(mob) = &e.kind {
+                    if mob.dead {
+                        return None;
+                    }
+                    let (w, h) = e.size();
+                    let half_w = (w * 0.5).max(0.1);
+                    let height = h.max(0.2);
+                    let eye = [e.pos[0], e.pos[1] + height * 0.85, e.pos[2]];
+                    let kb_scale = 1.0
+                        - effect
+                            .attr_value(e.eid, super::cmd::commands::effect::ATTR_EXPLOSION_KNOCKBACK_RES)
+                            .clamp(0.0, 1.0);
+                    let mut rd = ChunkReader::new(world);
+                    grid.visit(eye, |i| {
+                        let c = centers[i];
+                        let d = [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2]];
+                        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        if dist > reach {
+                            return;
+                        }
+                        let impact = (1.0 - dist / reach) * exposure_box(&mut rd, c, e.pos, half_w, height);
+                        if impact <= 0.0 {
+                            return;
+                        }
+                        let dir = if dist > 1e-9 { [d[0] / dist, d[1] / dist, d[2] / dist] } else { [0.0, 1.0, 0.0] };
+                        let kb = impact * kb_scale;
+                        acc[0] += dir[0] * kb;
+                        acc[1] += dir[1] * kb;
+                        acc[2] += dir[2] * kb;
+                        let d_val = ((impact * impact + impact) / 2.0 * 7.0 * reach + 1.0) as f32;
+                        dmg = dmg.max(d_val);
+                    });
+                } else {
+                    grid.visit(m, |i| {
+                        let c = centers[i];
+                        let d = [m[0] - c[0], m[1] - c[1], m[2] - c[2]];
+                        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        if dist > reach {
+                            return;
+                        }
+                        let impact = 1.0 - dist / reach;
+                        let dir = if dist > 1e-9 { [d[0] / dist, d[1] / dist, d[2] / dist] } else { [0.0, 1.0, 0.0] };
+                        acc[0] += dir[0] * impact;
+                        acc[1] += dir[1] * impact;
+                        acc[2] += dir[2] * impact;
+                    });
+                }
+                if acc == [0.0; 3] && dmg <= 0.0 { None } else { Some((idx, acc, dmg)) }
+            })
+            .collect()
+    };
+    let mut mob_damaged: Vec<(i32, bool)> = Vec::new();
+    for (idx, acc, dmg) in ent_hits {
+        let e = &mut g.entities.list[idx];
         if acc != [0.0; 3] {
             e.vel[0] += acc[0];
             e.vel[1] += acc[1];
             e.vel[2] += acc[2];
             e.asleep = false;
         }
-    });
+        if dmg > 0.0 {
+            let inv = g.ent_meta.get(&e.eid).is_some_and(|m| m.invulnerable);
+            let pos = e.pos;
+            let mut vel = e.vel;
+            let on_g = e.on_ground;
+            if let entity::Kind::Mob(m) = &mut e.kind {
+                let res = entity::ai::hurt_mob(m, pos, &mut vel, on_g, inv, dmg, cause, None, None, tick);
+                e.vel = vel;
+                if res.applied {
+                    if res.took_full {
+                        g.entities.extra.push((e.eid, out::frame(out::Meta::new(e.eid).float(9, m.health.max(0.0)).finish())));
+                        mob_damaged.push((e.eid, res.died));
+                    } else if res.died {
+                        mob_damaged.push((e.eid, true));
+                    }
+                }
+            }
+        }
+    }
+    for (eid, died) in mob_damaged {
+        super::interact::broadcast_entity_damage(g, eid, cause, None);
+        if died {
+            g.entities.extra.push((eid, out::frame(out::entity_event(eid, 3))));
+        }
+    }
 
     // ---- phase D: players, exposure-weighted knockback and damage (pre-blast world)
-    let players: Vec<(usize, [f64; 3], [f64; 3], bool, bool)> = g
+    let players: Vec<(usize, [f64; 3], [f64; 3], f64, f64, bool, bool, f64, bool)> = g
         .players
         .iter()
         .flatten()
-        .map(|pl| (pl.slot, pl.pos, pl.eye(), pl.dead, pl.gamemode == 3))
+        .filter(|pl| pl.dim == dim)
+        .map(|pl| {
+            let kb_scale = if pl.gamemode == 1 && pl.flying {
+                0.0
+            } else {
+                1.0 - g
+                    .cs
+                    .effect
+                    .attr_value(pl.eid, super::cmd::commands::effect::ATTR_EXPLOSION_KNOCKBACK_RES)
+                    .clamp(0.0, 1.0)
+            };
+            let can_harm = source_player.map_or(true, |atk| g.cs.scoreboard.can_harm_player(atk, &pl.name));
+            (pl.slot, pl.pos, pl.eye(), pl.half_width(), pl.height(), pl.dead, pl.gamemode == 3, kb_scale, can_harm)
+        })
         .collect();
     let hits: Vec<Hit> = {
-        let world = &g.world;
+        let world = g.dim_world(dim);
         players
             .par_iter()
-            .filter(|(_, _, _, dead, spectator)| !dead && !spectator)
-            .map(|&(slot, feet, eye, _, _)| {
+            .filter(|(_, _, _, _, _, dead, spectator, _, _)| !dead && !spectator)
+            .map(|&(slot, feet, eye, half_w, height, _, _, kb_scale, can_harm)| {
                 let mut rd = ChunkReader::new(world);
                 let mut knock = [0.0f64; 3];
                 let mut nearest_hit: Option<(f64, usize)> = None;
@@ -477,16 +728,19 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
                     if dist > reach {
                         return;
                     }
-                    let impact = (1.0 - dist / reach) * exposure(&mut rd, c, feet);
+                    let impact = (1.0 - dist / reach) * exposure_box(&mut rd, c, feet, half_w, height);
                     if impact <= 0.0 {
                         return;
                     }
                     let dir = if dist > 1e-9 { [d[0] / dist, d[1] / dist, d[2] / dist] } else { [0.0, 1.0, 0.0] };
+                    let kb = impact * kb_scale;
                     for a in 0..3 {
-                        knock[a] += dir[a] * impact;
+                        knock[a] += dir[a] * kb;
                     }
-                    let dmg = ((impact * impact + impact) / 2.0 * 7.0 * reach + 1.0) as f32;
-                    damage = damage.max(dmg);
+                    if can_harm {
+                        let dmg = ((impact * impact + impact) / 2.0 * 7.0 * reach + 1.0) as f32;
+                        damage = damage.max(dmg);
+                    }
                     if nearest_hit.map_or(true, |(d0, _)| dist < d0) {
                         nearest_hit = Some((dist, i));
                     }
@@ -497,7 +751,7 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
     };
     for h in &hits {
         if h.damage > 0.0 {
-            super::interact::damage(g, h.slot, h.damage, "explosion");
+            super::interact::damage(g, h.slot, h.damage, cause);
         }
     }
 
@@ -510,22 +764,76 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
 
     let b = &rine_data::get().blocks;
     let air = lut.air_state;
+    let fire_state = if fire { b.default_state("minecraft:fire") } else { 0 };
     let mut drops: AHashMap<(u32, i32, i32, i32), i32> = AHashMap::new();
+    let mut shulker_drops: Vec<(BlockPos, Stack)> = Vec::new();
     let mut drop_buf = Vec::with_capacity(4);
-    for (pos, st) in all {
-        if !g.world.is_loaded(pos.x, pos.z) {
+    for &(pos, st) in &all {
+        if !g.dim_world(dim).is_loaded(pos.x, pos.z) {
             continue;
         }
-        let is_tnt = b.state(st).block == lut.tnt_block;
-        g.world.set_block(pos, air);
-        if is_tnt {
-            let fuse = 10 + (rand_f64(seed_for([pos.x as f64, pos.y as f64, pos.z as f64], tick)) * 20.0) as i32;
-            entity::spawn_tnt(g, [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5], fuse);
-        } else {
-            loot::block_drops_into(st, 0, &mut drop_buf);
-            for s in &drop_buf {
-                *drops.entry((s.item, pos.x >> 1, pos.y >> 1, pos.z >> 1)).or_insert(0) += s.count;
+        let blk = b.state(st).block;
+        let is_tnt = blk == lut.tnt_block;
+        let ck = lut.container_kind.get(blk as usize).copied().unwrap_or(CK_NONE);
+        if ck == CK_SHULKER {
+            let mut s = Stack::new(b.state(st).item, 1);
+            if dim == rine_world::DimensionId::Overworld {
+                g.add_block_data_to_item(pos, st, &mut s);
             }
+            shulker_drops.push((pos, s));
+        }
+        g.dim_world_mut(dim).set_block(pos, air);
+        if ck != CK_NONE {
+            super::containers::block_removed_in(g, dim, pos, st);
+        }
+        if is_tnt {
+            // `TntBlock.wasExploded` + `ServerExplosion.interactWithBlocks`: only chain-prime when `tnt_explodes` is true.
+            if tnt_explodes {
+                let fuse = 10 + (rand_f64(seed_for([pos.x as f64, pos.y as f64, pos.z as f64], tick)) * 20.0) as i32;
+                entity::spawn_tnt_in(g, dim, [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5], fuse);
+            }
+        } else if block_drops && ck != CK_SHULKER {
+            loot::block_drops_into(st, 0, &mut drop_buf);
+            for (si, s) in drop_buf.iter().enumerate() {
+                let keep = if drop_decay && power > 0.0 {
+                    // `ApplyExplosionDecay.run`: each item survives with probability `1.0 / radius`.
+                    let prob = 1.0_f64 / power as f64;
+                    let base = seed_for(
+                        [pos.x as f64, pos.y as f64, pos.z as f64],
+                        tick ^ ((si as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)),
+                    );
+                    let mut kept = 0i32;
+                    for k in 0..s.count {
+                        if rand_f64(base ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) <= prob {
+                            kept += 1;
+                        }
+                    }
+                    kept
+                } else {
+                    s.count
+                };
+                if keep > 0 {
+                    *drops.entry((s.item, pos.x >> 1, pos.y >> 1, pos.z >> 1)).or_insert(0) += keep;
+                }
+            }
+        }
+    }
+    if fire && fire_state != 0 {
+        for &(pos, _) in &all {
+            let s = seed_for([pos.x as f64, pos.y as f64, pos.z as f64], tick ^ 0xF1AE);
+            if rand_f64(s) < (1.0 / 3.0) {
+                let cur = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+                let below = g.dim_world(dim).get_block(pos.x, pos.y - 1, pos.z);
+                if b.is_air(cur) && b.has(below, rine_data::blocks::flag::FULL_CUBE) {
+                    g.dim_world_mut(dim).set_block(pos, fire_state);
+                }
+            }
+        }
+    }
+    if block_drops {
+        for (pos, s) in shulker_drops {
+            let (at, vel) = crate::item_drops::pop_resource_pos_vel(pos);
+            entity::spawn_item_in(g, dim, at, vel, s, ITEM_DROP_DELAY);
         }
     }
     let mut drops: Vec<((u32, i32, i32, i32), i32)> = drops.into_iter().collect();
@@ -541,7 +849,158 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
             let s = seed_for(center, tick ^ ((n as u64) << 20) ^ k);
             k += 1;
             let vel = [(rand_f64(s) - 0.5) * 0.2, 0.2, (rand_f64(s.rotate_left(17)) - 0.5) * 0.2];
-            super::entity::spawn_item(g, center, vel, Stack::new(item, take), ITEM_DROP_DELAY);
+            super::entity::spawn_item_in(g, dim, center, vel, Stack::new(item, take), ITEM_DROP_DELAY);
+        }
+    }
+
+    if !g.entities.item_frames.is_empty() {
+        let entity_drops = g.rules.bool_at(rules::IDX_ENTITY_DROPS);
+        let reach_sq = (reach as f64) * (reach as f64);
+        let mut broken: Vec<(i32, [f64; 3], [i32; 3], &'static str, Option<Stack>, Option<Stack>)> = Vec::new();
+        for e in &mut g.entities.list {
+            if e.removed || e.dim != dim {
+                continue;
+            }
+            let super::entity::Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) = &mut e.kind else {
+                continue;
+            };
+            if g.ent_meta.get(&e.eid).is_some_and(|m| m.invulnerable) {
+                continue;
+            }
+            let pos = e.pos;
+            let hit = centers.iter().any(|c| {
+                let dx = pos[0] - c[0];
+                let dy = pos[1] - c[1];
+                let dz = pos[2] - c[2];
+                dx * dx + dy * dy + dz * dz <= reach_sq
+            });
+            if !hit {
+                continue;
+            }
+            let custom_name = g.ent_meta.get(&e.eid).and_then(|m| m.custom_name.as_ref()).map(|t| t.to_nbt());
+            let roll = rand_f64(tick ^ (e.eid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) as f32;
+            if let super::entity::ai::misc_ent::FrameHurtOut::BrokeFrame { frame_drop, item_drop, drop_pos, sound } =
+                f.hurt(true, false, entity_drops, roll, custom_name.as_ref())
+            {
+                e.removed = true;
+                broken.push((e.eid, drop_pos, f.block_pos(), sound, frame_drop, item_drop));
+            }
+        }
+        for (eid, drop_pos, bp, sound, frame_drop, item_drop) in broken {
+            g.entities.item_frames.unregister(eid);
+            super::track::sound_near_dim(g, dim, sound, 6, drop_pos, 1.0, 1.0, None);
+            if let Some(st) = frame_drop {
+                super::entity::spawn_item_in(g, dim, drop_pos, [0.0, 0.2, 0.0], st, ITEM_DROP_DELAY);
+            }
+            if let Some(st) = item_drop {
+                super::entity::spawn_item_in(g, dim, drop_pos, [0.0, 0.2, 0.0], st, ITEM_DROP_DELAY);
+            }
+            super::redstone::container_changed(g.dim_world_mut(dim), BlockPos::new(bp[0], bp[1], bp[2]));
+        }
+    }
+    if g.entities.item_frames.has_paintings() {
+        let entity_drops = g.rules.bool_at(rules::IDX_ENTITY_DROPS);
+        let reach_sq = (reach as f64) * (reach as f64);
+        let mut broken_paintings: Vec<([f64; 3], &'static str, Option<Stack>)> = Vec::new();
+        for e in &mut g.entities.list {
+            if e.removed || e.dim != dim {
+                continue;
+            }
+            let super::entity::Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) = &e.kind else {
+                continue;
+            };
+            if g.ent_meta.get(&e.eid).is_some_and(|m| m.invulnerable) {
+                continue;
+            }
+            let pos = e.pos;
+            let hit = centers.iter().any(|c| {
+                let dx = pos[0] - c[0];
+                let dy = pos[1] - c[1];
+                let dz = pos[2] - c[2];
+                dx * dx + dy * dy + dz * dz <= reach_sq
+            });
+            if !hit {
+                continue;
+            }
+            let custom_name = g.ent_meta.get(&e.eid).and_then(|m| m.custom_name.as_ref()).map(|t| t.to_nbt());
+            let (drop, drop_pos, sound) = p.drop_result(false, entity_drops, custom_name.as_ref());
+            e.removed = true;
+            broken_paintings.push((drop_pos, sound, drop));
+        }
+        for (drop_pos, sound, drop) in broken_paintings {
+            g.entities.item_frames.unregister_painting();
+            super::track::sound_near_dim(g, dim, sound, 6, drop_pos, 1.0, 1.0, None);
+            if let Some(st) = drop {
+                super::entity::spawn_item_in(g, dim, drop_pos, [0.0, 0.2, 0.0], st, ITEM_DROP_DELAY);
+            }
+        }
+    }
+    // `ArmorStand.hurtServer`: explosions destroy non-invisible, non-marker, non-invulnerable stands (`brokenByAnything`).
+    {
+        let entity_drops = g.rules.bool_at(rules::IDX_ENTITY_DROPS);
+        let reach_sq = (reach as f64) * (reach as f64);
+        let mut broken_stands: Vec<([f64; 3], Vec<Stack>)> = Vec::new();
+        for e in &mut g.entities.list {
+            if e.removed || e.dim != dim {
+                continue;
+            }
+            let super::entity::Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ArmorStand(stand)) = &mut e.kind else {
+                continue;
+            };
+            let pos = e.pos;
+            let hit = centers.iter().any(|c| {
+                let dx = pos[0] - c[0];
+                let dy = pos[1] - c[1];
+                let dz = pos[2] - c[2];
+                dx * dx + dy * dy + dz * dz <= reach_sq
+            });
+            if !hit {
+                continue;
+            }
+            let invulnerable = g.ent_meta.get(&e.eid).is_some_and(|m| m.invulnerable);
+            if let Some(drops) = stand.hurt_by_explosion(invulnerable, entity_drops) {
+                e.removed = true;
+                broken_stands.push((pos, drops));
+            }
+        }
+        for (pos, drops) in broken_stands {
+            super::track::sound_near_dim(g, dim, "minecraft:entity.armor_stand.break", 6, pos, 1.0, 1.0, None);
+            let above = [pos[0].floor() + 0.5, pos[1].floor() + 1.5, pos[2].floor() + 0.5];
+            for st in drops {
+                super::entity::spawn_item_in(g, dim, above, [0.0, 0.2, 0.0], st, ITEM_DROP_DELAY);
+            }
+        }
+    }
+    // `EndCrystal.hurtServer`: explosions destroy non-invulnerable crystals without chaining explosions.
+    {
+        let reach_sq = (reach as f64) * (reach as f64);
+        let mut destroyed_crystals: Vec<(i32, [f64; 3])> = Vec::new();
+        for e in &mut g.entities.list {
+            if e.removed || e.dim != dim {
+                continue;
+            }
+            if !matches!(e.kind, super::entity::Kind::Utility(super::entity::ai::misc_ent::UtilityKind::EndCrystal { .. })) {
+                continue;
+            }
+            if g.ent_meta.get(&e.eid).is_some_and(|m| m.invulnerable) {
+                continue;
+            }
+            let pos = e.pos;
+            let hit = centers.iter().any(|c| {
+                let dx = pos[0] - c[0];
+                let dy = pos[1] - c[1];
+                let dz = pos[2] - c[2];
+                dx * dx + dy * dy + dz * dz <= reach_sq
+            });
+            if hit {
+                e.removed = true;
+                destroyed_crystals.push((e.eid, pos));
+            }
+        }
+        if dim == rine_world::DimensionId::End {
+            for (eid, pos) in destroyed_crystals {
+                super::dimension::dragon::on_crystal_destroyed(g, eid, pos);
+            }
         }
     }
 
@@ -555,8 +1014,8 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
         .collect();
     let lists: Vec<Vec<usize>> = players
         .par_iter()
-        .filter(|(_, _, _, dead, spectator)| !dead && !spectator)
-        .map(|&(_, _, eye, _, _)| nearest(&centers, eye, PACKETS_PER_PLAYER, PACKET_RANGE))
+        .filter(|(_, _, _, _, _, dead, spectator, _, _)| !dead && !spectator)
+        .map(|&(_, _, eye, _, _, _, _, _, _)| nearest(&centers, eye, PACKETS_PER_PLAYER, PACKET_RANGE))
         .collect();
     for (h, list) in hits.iter().zip(lists.iter()) {
         let Some(pl) = g.player(h.slot) else { continue };
@@ -744,5 +1203,122 @@ mod tests {
             let slow = naive_blast(c, 4.0, 42, world_fn, test_props);
             assert_eq!(fast, slow, "mismatch at {c:?}");
         }
+    }
+
+    #[test]
+    fn waterlogged_blocks_have_fluid_explosion_resistance() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let dry_stairs = b.default_state("minecraft:oak_stairs");
+        let wet_stairs = crate::game::blocks::props::setb(dry_stairs, crate::game::blocks::props::Pr::Waterlogged, true);
+        let dry_p = props_of(dry_stairs);
+        let wet_p = props_of(wet_stairs);
+        assert!(dry_p.resistance < 10.0, "dry oak stairs should have normal resistance");
+        assert!(wet_p.resistance >= 100.0, "waterlogged stairs must inherit water's 100.0 resistance");
+        let out = {
+            let mut v = Vec::new();
+            blast_cells([0.5, 0.5, 0.5], 4.0, 7, |_, _, _| wet_stairs, props_of, &mut v);
+            v
+        };
+        assert!(out.is_empty(), "waterlogged stairs must survive power-4 TNT");
+    }
+
+    #[test]
+    fn explosion_hurts_mobs_and_respects_kb_resistance_and_friendly_fire() {
+        rine_data::init();
+        let cfg = crate::config::Config::default();
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        let mut g = Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let cp = ChunkPos::new(0, 0);
+        let mut chunk = rine_world::Chunk::new_for(cp, rine_world::DimensionId::Overworld);
+        let stone = rine_data::get().blocks.default_state("minecraft:stone");
+        for lx in 0..16 {
+            for lz in 0..16 {
+                chunk.set(lx, 63, lz, stone);
+            }
+        }
+        g.world.chunks.insert(
+            cp,
+            crate::game::world::ChunkSlot {
+                chunk: Box::new(chunk),
+                frame: None,
+                forget_frame: None,
+                viewers: Vec::new(),
+                idle_since: 0,
+                uid: 1,
+            },
+        );
+
+        // Spawn a zombie 2 blocks from blast -> must take explosion damage
+        let zombie_ty = rine_data::get().entities.id("zombie").unwrap() as u16;
+        let zeid = entity::spawn_mob(&mut g, zombie_ty, [6.5, 64.0, 6.5]);
+        let hp_before = match &g.entities.get(zeid).unwrap().kind {
+            entity::Kind::Mob(m) => m.health,
+            _ => unreachable!(),
+        };
+
+        // Add two players on the same team with friendlyFire = false
+        let add_p = |g: &mut Game, slot: usize, name: &str, pos: [f64; 3]| {
+            let (_in_tx, in_rx) = crossbeam_channel::unbounded();
+            let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+            let np = crate::net::NewPlayer {
+                name: name.into(),
+                uuid: uuid::Uuid::new_v4(),
+                properties: Vec::new(),
+                info: crate::net::ClientInfo::default(),
+                inbound: in_rx,
+                outbound: out_tx,
+                alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                backlog: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                saved: None,
+            };
+            let eid = g.alloc_eid();
+            let mut p = crate::game::player::Player::new(np, slot, eid, pos, 0, 8);
+            p.client_loaded = true;
+            p.client_loaded_timeout = 0;
+            g.by_eid.insert(eid, slot);
+            if g.players.len() <= slot {
+                g.players.resize_with(slot + 1, || None);
+            }
+            g.players[slot] = Some(p);
+            eid
+        };
+        let _alice = add_p(&mut g, 0, "Alice", [2.5, 64.0, 2.5]);
+        let bob = add_p(&mut g, 1, "Bob", [6.5, 64.0, 4.5]);
+        let mut team = super::super::cmd::commands::scoreboard::Team::new("t1");
+        team.friendly_fire = false;
+        team.members.push("Alice".into());
+        team.members.push("Bob".into());
+        g.cs.scoreboard.insert_team(team);
+
+        // Give Bob 100% explosion_knockback_resistance
+        g.cs.effect.set_transient_mod(bob, super::super::cmd::commands::effect::ATTR_EXPLOSION_KNOCKBACK_RES, "test:blast", Some(1.0), 0);
+
+        explode_batch_sourced(
+            &mut g,
+            rine_world::DimensionId::Overworld,
+            vec![[6.5, 64.5, 5.5]],
+            4.0,
+            false,
+            ExplosionKind::None,
+            Some("Alice"),
+            "explosion",
+        );
+
+        let hp_after = match &g.entities.get(zeid).unwrap().kind {
+            entity::Kind::Mob(m) => m.health,
+            _ => unreachable!(),
+        };
+        assert!(hp_after < hp_before, "explosion must damage nearby zombie ({hp_before} -> {hp_after})");
+        assert_eq!(g.player(1).unwrap().health, 20.0, "friendlyFire=false must protect teammate Bob from Alice's blast");
     }
 }

@@ -214,23 +214,91 @@ impl NumFmt {
     }
 }
 
+/// Compact numeric criterion classifier (`ObjectiveCriteria`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CriteriaKind {
+    Dummy,
+    Trigger,
+    DeathCount,
+    PlayerKillCount,
+    TotalKillCount,
+    Health,
+    Food,
+    Air,
+    Armor,
+    Xp,
+    Level,
+    TeamKill(u8),
+    KilledByTeam(u8),
+    Stat(crate::stats::StatKey),
+}
+
+pub const LIVE_HEALTH: u8 = 1 << 0;
+pub const LIVE_FOOD: u8 = 1 << 1;
+pub const LIVE_AIR: u8 = 1 << 2;
+pub const LIVE_ARMOR: u8 = 1 << 3;
+pub const LIVE_XP: u8 = 1 << 4;
+pub const LIVE_LEVEL: u8 = 1 << 5;
+
+#[inline]
+fn live_bit(kind: CriteriaKind) -> u8 {
+    match kind {
+        CriteriaKind::Health => LIVE_HEALTH,
+        CriteriaKind::Food => LIVE_FOOD,
+        CriteriaKind::Air => LIVE_AIR,
+        CriteriaKind::Armor => LIVE_ARMOR,
+        CriteriaKind::Xp => LIVE_XP,
+        CriteriaKind::Level => LIVE_LEVEL,
+        _ => 0,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Criteria {
     pub name: String,
+    pub kind: CriteriaKind,
     pub trigger: bool,
     pub read_only: bool,
     /// Default render type is hearts.
     pub hearts: bool,
 }
 
+fn color_id(name: &str) -> Option<u8> {
+    COLOR_NAMES.iter().position(|&c| c == name).map(|i| i as u8)
+}
+
 /// `ObjectiveCriteria` by name (registered customs and stat criteria).
 fn criteria_of(name: &str) -> Criteria {
-    let (read_only, hearts) = match name {
-        "health" => (true, true),
-        "food" | "air" | "armor" | "xp" | "level" => (true, false),
+    let kind = match name {
+        "dummy" => CriteriaKind::Dummy,
+        "trigger" => CriteriaKind::Trigger,
+        "deathCount" => CriteriaKind::DeathCount,
+        "playerKillCount" => CriteriaKind::PlayerKillCount,
+        "totalKillCount" => CriteriaKind::TotalKillCount,
+        "health" => CriteriaKind::Health,
+        "food" => CriteriaKind::Food,
+        "air" => CriteriaKind::Air,
+        "armor" => CriteriaKind::Armor,
+        "xp" => CriteriaKind::Xp,
+        "level" => CriteriaKind::Level,
+        _ => {
+            if let Some(c) = name.strip_prefix("teamkill.").and_then(color_id) {
+                CriteriaKind::TeamKill(c)
+            } else if let Some(c) = name.strip_prefix("killedByTeam.").and_then(color_id) {
+                CriteriaKind::KilledByTeam(c)
+            } else if let Some(sk) = crate::stats::StatKey::parse_criteria(name) {
+                CriteriaKind::Stat(sk)
+            } else {
+                CriteriaKind::Dummy
+            }
+        }
+    };
+    let (read_only, hearts) = match kind {
+        CriteriaKind::Health => (true, true),
+        CriteriaKind::Food | CriteriaKind::Air | CriteriaKind::Armor | CriteriaKind::Xp | CriteriaKind::Level => (true, false),
         _ => (false, false),
     };
-    Criteria { name: name.to_string(), trigger: name == "trigger", read_only, hearts }
+    Criteria { name: name.to_string(), kind, trigger: kind == CriteriaKind::Trigger, read_only, hearts }
 }
 
 #[derive(Clone, Debug)]
@@ -278,7 +346,7 @@ pub struct Team {
 }
 
 impl Team {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
             display: Text::plain(name),
@@ -313,6 +381,12 @@ pub struct State {
     team_idx: AHashMap<String, u32>,
     /// Holder name to team index.
     member_team: AHashMap<String, u32>,
+    /// Secondary index: `Scoreboard.objectivesByCriteria` for O(1) criteria dispatch.
+    by_criteria: AHashMap<CriteriaKind, Vec<u32>>,
+    /// Bitmask of `LIVE_*` criteria that currently have >=1 objective.
+    live_mask: u8,
+    /// Count of objectives whose criterion is a `StatKey` (fast-path guard).
+    stat_obj_count: u32,
 }
 
 impl State {
@@ -340,6 +414,10 @@ impl State {
     pub fn team_names(&self) -> Vec<&str> {
         self.team_idx.keys().map(String::as_str).collect()
     }
+    #[inline]
+    pub fn has_teams(&self) -> bool {
+        !self.team_idx.is_empty()
+    }
     fn display_count(&self, oid: u32) -> usize {
         self.displays.iter().filter(|d| **d == Some(oid)).count()
     }
@@ -355,8 +433,52 @@ impl State {
     fn team_by_name(&self, name: &str) -> Option<u32> {
         self.team_idx.get(name).copied()
     }
-    fn team_of_holder(&self, holder: &str) -> Option<&Team> {
+    pub fn team_of_holder(&self, holder: &str) -> Option<&Team> {
         self.member_team.get(holder).and_then(|t| self.team(*t))
+    }
+    /// O(1) team id lookup for fast pair checks without borrowing `Team`.
+    #[inline]
+    pub fn team_id_of_holder(&self, holder: &str) -> Option<u32> {
+        self.member_team.get(holder).copied()
+    }
+    /// True only when at least one team has `friendlyFire = false` and at least one member.
+    #[inline]
+    pub fn has_disabled_friendly_fire(&self) -> bool {
+        !self.member_team.is_empty() && self.teams.iter().flatten().any(|t| !t.friendly_fire && !t.members.is_empty())
+    }
+    /// Vanilla `Player.canHarmPlayer` / `Team.isAllowFriendlyFire`:
+    /// returns `false` only when both holders are on the same team and `friendly_fire == false`.
+    #[inline]
+    pub fn can_harm_player(&self, attacker: &str, victim: &str) -> bool {
+        if attacker == victim {
+            return true;
+        }
+        let Some(a_tid) = self.member_team.get(attacker) else { return true };
+        let Some(v_tid) = self.member_team.get(victim) else { return true };
+        if a_tid != v_tid {
+            return true;
+        }
+        self.team(*a_tid).map_or(true, |t| t.friendly_fire)
+    }
+    /// Vanilla `EntitySelector.pushableBy` (`Team.CollisionRule`):
+    /// `0 = always`, `1 = never`, `2 = pushOtherTeams`, `3 = pushOwnTeam`.
+    #[inline]
+    pub fn can_push_teams(&self, a_tid: Option<u32>, b_tid: Option<u32>) -> bool {
+        let a_rule = a_tid.and_then(|id| self.team(id)).map_or(0, |t| t.collision);
+        if a_rule == 1 {
+            return false;
+        }
+        let b_rule = b_tid.and_then(|id| self.team(id)).map_or(0, |t| t.collision);
+        if b_rule == 1 {
+            return false;
+        }
+        let same_team = a_tid.is_some() && a_tid == b_tid;
+        (a_rule != 3 && b_rule != 3 || !same_team) && (a_rule != 2 && b_rule != 2 || same_team)
+    }
+    /// Vanilla `EntitySelector.pushableBy` for two scoreboard holder names (player name or entity UUID string).
+    #[inline]
+    pub fn can_push_holders(&self, a: &str, b: &str) -> bool {
+        self.can_push_teams(self.team_id_of_holder(a), self.team_id_of_holder(b))
     }
     fn objectives(&self) -> impl Iterator<Item = (u32, &Objective)> {
         self.objs.iter().enumerate().filter_map(|(i, o)| o.as_ref().map(|o| (i as u32, o)))
@@ -366,13 +488,19 @@ impl State {
     }
     fn insert_objective(&mut self, o: Objective) -> u32 {
         let id = self.objs.len() as u32;
+        let kind = o.criteria.kind;
         self.obj_idx.insert(o.name.clone(), id);
         self.objs.push(Some(o));
         self.obj_holders.push(Vec::new());
+        self.by_criteria.entry(kind).or_default().push(id);
+        self.live_mask |= live_bit(kind);
+        if matches!(kind, CriteriaKind::Stat(_)) {
+            self.stat_obj_count += 1;
+        }
         id
     }
     /// Plain insert used by `load` (no packets, no clients yet).
-    fn insert_team(&mut self, t: Team) -> u32 {
+    pub(crate) fn insert_team(&mut self, t: Team) -> u32 {
         let id = self.teams.len() as u32;
         self.team_idx.insert(t.name.clone(), id);
         for m in &t.members {
@@ -396,6 +524,240 @@ pub fn set_score(g: &mut Game, holder: &Holder, objective: &str, value: i32) {
     let Some(oid) = g.cs.scoreboard.obj_id(objective) else { return };
     let mut a = acc(g, holder, oid);
     acc_set(g, holder, &mut a, value);
+}
+
+/// Bitmask of live player criteria (`LIVE_*`) that have active objectives.
+#[inline]
+pub fn live_criteria_mask(g: &Game) -> u8 {
+    g.cs.scoreboard.live_mask
+}
+
+/// True if any objective tracks a `StatKey` criterion.
+#[inline]
+pub fn has_stat_objectives(g: &Game) -> bool {
+    g.cs.scoreboard.stat_obj_count > 0
+}
+
+/// `ServerPlayer.updateScoreForCriteria(criteria, value)` (`forceWritable = true`).
+pub fn update_criteria(g: &mut Game, holder_name: &str, holder_eid: Option<i32>, kind: CriteriaKind, value: i32) {
+    let oids: Vec<u32> = match g.cs.scoreboard.by_criteria.get(&kind) {
+        Some(v) if !v.is_empty() => v.clone(),
+        _ => return,
+    };
+    let h = Holder { name: holder_name.to_string(), entity: holder_eid };
+    for oid in oids {
+        put_value(g, &h, oid, value);
+    }
+}
+
+/// `Scoreboard.forAllObjectives(criteria, holder, s -> s.add(delta))` (`forceWritable = true`).
+pub fn add_criteria(g: &mut Game, holder_name: &str, holder_eid: Option<i32>, kind: CriteriaKind, delta: i32) {
+    let oids: Vec<u32> = match g.cs.scoreboard.by_criteria.get(&kind) {
+        Some(v) if !v.is_empty() => v.clone(),
+        _ => return,
+    };
+    let h = Holder { name: holder_name.to_string(), entity: holder_eid };
+    for oid in oids {
+        let mut a = acc(g, &h, oid);
+        let cur = g.cs.scoreboard.scores.get(&(a.hid, oid)).map_or(0, |s| s.value);
+        acc_set(g, &h, &mut a, cur.wrapping_add(delta));
+    }
+}
+
+/// `ServerPlayer.die`: increments `deathCount` objectives.
+pub fn on_player_death(g: &mut Game, victim_name: &str, victim_eid: i32) {
+    add_criteria(g, victim_name, Some(victim_eid), CriteriaKind::DeathCount, 1);
+}
+
+/// `ServerPlayer.awardKillScore`: increments `totalKillCount`, `playerKillCount`,
+/// `teamkill.<victim_team_color>`, and `killedByTeam.<killer_team_color>`.
+pub fn on_player_kill(
+    g: &mut Game,
+    killer_name: &str,
+    killer_eid: i32,
+    victim_name: &str,
+    victim_eid: Option<i32>,
+    victim_is_player: bool,
+) {
+    add_criteria(g, killer_name, Some(killer_eid), CriteriaKind::TotalKillCount, 1);
+    if victim_is_player {
+        add_criteria(g, killer_name, Some(killer_eid), CriteriaKind::PlayerKillCount, 1);
+    }
+    let victim_color = g.cs.scoreboard.team_of_holder(victim_name).and_then(|t| t.color);
+    if let Some(c) = victim_color {
+        add_criteria(g, killer_name, Some(killer_eid), CriteriaKind::TeamKill(c), 1);
+    }
+    let killer_color = g.cs.scoreboard.team_of_holder(killer_name).and_then(|t| t.color);
+    if let Some(c) = killer_color {
+        add_criteria(g, victim_name, victim_eid, CriteriaKind::KilledByTeam(c), 1);
+    }
+}
+
+/// Cached `ServerPlayer.lastRecorded*` sentinels for live scoreboard criteria sync.
+#[derive(Debug)]
+pub struct PlayerCriteriaCache {
+    health: f32,
+    food: i32,
+    air: i32,
+    armor: i32,
+    xp: i32,
+    level: i32,
+}
+
+impl Default for PlayerCriteriaCache {
+    fn default() -> Self {
+        Self {
+            health: f32::MIN,
+            food: i32::MIN,
+            air: i32::MIN,
+            armor: i32::MIN,
+            xp: i32::MIN,
+            level: i32::MIN,
+        }
+    }
+}
+
+/// Vanilla `ServerPlayer.doTick` + `checkMovementStatistics` per-tick stat awards and live criteria sync.
+#[allow(clippy::too_many_arguments)]
+pub fn tick_player_stats_and_criteria(
+    g: &mut Game,
+    slot: usize,
+    eid: i32,
+    air: i32,
+    sleeping: bool,
+    jumped: bool,
+    mflags: u8,
+    move_delta: Option<(f64, f64, f64, f64, f64)>,
+    cache: &mut PlayerCriteriaCache,
+) {
+    use crate::stats::custom;
+    let swimming = mflags & (1 << 0) != 0;
+    let eye_in_water = mflags & (1 << 1) != 0;
+    let feet_in_water = mflags & (1 << 2) != 0;
+    let feet_climbable = mflags & (1 << 3) != 0;
+    let on_ground = mflags & (1 << 4) != 0;
+    let sprinting = mflags & (1 << 5) != 0;
+    let sneaking = mflags & (1 << 6) != 0;
+    let fall_flying = mflags & (1 << 7) != 0;
+
+    g.award_custom_stat(slot, custom::PLAY_TIME, 1);
+    g.award_custom_stat(slot, custom::TOTAL_WORLD_TIME, 1);
+    if g.player(slot).is_some_and(|p| !p.dead) {
+        g.award_custom_stat(slot, custom::TIME_SINCE_DEATH, 1);
+    }
+    if sneaking {
+        g.award_custom_stat(slot, custom::SNEAK_TIME, 1);
+    }
+    if !sleeping {
+        g.award_custom_stat(slot, custom::TIME_SINCE_REST, 1);
+    }
+    if jumped {
+        g.award_custom_stat(slot, custom::JUMP, 1);
+    }
+    if let Some((_, dy, _, horiz, dist)) = move_delta {
+        if swimming {
+            let d_cm = ((dist as f32) * 100.0).round() as i32;
+            if d_cm > 0 { g.award_custom_stat(slot, custom::SWIM_ONE_CM, d_cm); }
+        } else if eye_in_water {
+            let d_cm = ((dist as f32) * 100.0).round() as i32;
+            if d_cm > 0 { g.award_custom_stat(slot, custom::WALK_UNDER_WATER_ONE_CM, d_cm); }
+        } else if feet_in_water {
+            let h_cm = ((horiz as f32) * 100.0).round() as i32;
+            if h_cm > 0 { g.award_custom_stat(slot, custom::WALK_ON_WATER_ONE_CM, h_cm); }
+        } else if feet_climbable {
+            if dy > 0.0 { g.award_custom_stat(slot, custom::CLIMB_ONE_CM, (dy * 100.0).round() as i32); }
+        } else if on_ground {
+            let h_cm = ((horiz as f32) * 100.0).round() as i32;
+            if h_cm > 0 {
+                let id = if sprinting { custom::SPRINT_ONE_CM } else if sneaking { custom::CROUCH_ONE_CM } else { custom::WALK_ONE_CM };
+                g.award_custom_stat(slot, id, h_cm);
+            }
+        } else if fall_flying {
+            let d_cm = ((dist as f32) * 100.0).round() as i32;
+            if d_cm > 0 { g.award_custom_stat(slot, custom::AVIATE_ONE_CM, d_cm); }
+        } else {
+            let h_cm = ((horiz as f32) * 100.0).round() as i32;
+            if h_cm > 25 { g.award_custom_stat(slot, custom::FLY_ONE_CM, h_cm); }
+        }
+    }
+
+    if let Some((pname, hp_abs, food_lvl)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.name.clone(), p.health + p.absorption, p.food)) {
+        let mask = live_criteria_mask(g);
+        let armor_val = g.cs.effect.attr_value(eid, super::effect::ATTR_ARMOR).floor() as i32;
+        let (xp_level, _, xp_total) = super::experience::snapshot(g, eid);
+
+        if hp_abs != cache.health {
+            cache.health = hp_abs;
+            if mask & LIVE_HEALTH != 0 { update_criteria(g, &pname, Some(eid), CriteriaKind::Health, hp_abs.ceil() as i32); }
+        }
+        if food_lvl != cache.food {
+            cache.food = food_lvl;
+            if mask & LIVE_FOOD != 0 { update_criteria(g, &pname, Some(eid), CriteriaKind::Food, food_lvl); }
+        }
+        if air != cache.air {
+            cache.air = air;
+            if mask & LIVE_AIR != 0 { update_criteria(g, &pname, Some(eid), CriteriaKind::Air, air); }
+        }
+        if armor_val != cache.armor {
+            cache.armor = armor_val;
+            if mask & LIVE_ARMOR != 0 { update_criteria(g, &pname, Some(eid), CriteriaKind::Armor, armor_val); }
+        }
+        if xp_total != cache.xp {
+            cache.xp = xp_total;
+            if mask & LIVE_XP != 0 { update_criteria(g, &pname, Some(eid), CriteriaKind::Xp, xp_total); }
+        }
+        if xp_level != cache.level {
+            cache.level = xp_level;
+            if mask & LIVE_LEVEL != 0 { update_criteria(g, &pname, Some(eid), CriteriaKind::Level, xp_level); }
+        }
+    }
+}
+
+impl Game {
+    pub fn save_all_stats(&mut self, sync: bool) {
+        let dir = self.shared.config.world_dir.clone();
+        for p in self.players.iter_mut().flatten() {
+            crate::stats::save_for(&dir, p.uuid, &mut p.stats, sync, false);
+        }
+    }
+
+    /// `ServerPlayer.awardStat(stat, count)`: increments player stats and matching scoreboard objectives.
+    #[inline]
+    pub fn award_stat(&mut self, slot: usize, key: crate::stats::StatKey, count: i32) {
+        if count == 0 {
+            return;
+        }
+        let Some(p) = self.player(slot) else { return };
+        p.stats.increment(key, count);
+        if has_stat_objectives(self) {
+            let Some((name, eid)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.name.clone(), p.eid)) else { return };
+            add_criteria(self, &name, Some(eid), CriteriaKind::Stat(key), count);
+        }
+    }
+
+    /// `ServerPlayer.awardStat(Identifier, count)` for custom stats.
+    #[inline]
+    pub fn award_custom_stat(&mut self, slot: usize, custom_id: u32, count: i32) {
+        self.award_stat(slot, crate::stats::StatKey::custom(custom_id), count);
+    }
+
+    /// `ServerPlayer.resetStat(stat)`: resets stat to 0 and sets matching scoreboard objectives to 0.
+    #[inline]
+    pub fn reset_stat(&mut self, slot: usize, key: crate::stats::StatKey) {
+        let Some(p) = self.player(slot) else { return };
+        p.stats.reset(key);
+        if has_stat_objectives(self) {
+            let Some((name, eid)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.name.clone(), p.eid)) else { return };
+            update_criteria(self, &name, Some(eid), CriteriaKind::Stat(key), 0);
+        }
+    }
+
+    /// `ServerStatsCounter.sendStats(player)`: encodes dirty stats as `ClientboundAwardStatsPacket`.
+    pub fn send_player_stats(&mut self, slot: usize) {
+        let Some(p) = self.player(slot) else { return };
+        let pkt = p.stats.encode_dirty_packet();
+        p.send(pkt);
+    }
 }
 
 /// Objective id lookup without allocating.
@@ -673,9 +1035,19 @@ fn remove_objective(g: &mut Game, oid: u32) {
         }
     }
     let sb = &mut g.cs.scoreboard;
-    let Some(name) = sb.obj(oid).map(|o| o.name.clone()) else { return };
+    let Some((name, kind)) = sb.obj(oid).map(|o| (o.name.clone(), o.criteria.kind)) else { return };
     sb.obj_idx.remove(&name);
     sb.objs[oid as usize] = None;
+    if let Some(list) = sb.by_criteria.get_mut(&kind) {
+        list.retain(|&o| o != oid);
+        if list.is_empty() {
+            sb.by_criteria.remove(&kind);
+            sb.live_mask &= !live_bit(kind);
+        }
+    }
+    if matches!(kind, CriteriaKind::Stat(_)) {
+        sb.stat_obj_count = sb.stat_obj_count.saturating_sub(1);
+    }
     let holders = sb.obj_holders.get_mut(oid as usize).map(std::mem::take).unwrap_or_default();
     for hid in holders {
         sb.scores.remove(&(hid, oid));
@@ -1035,7 +1407,15 @@ fn add_team(g: &mut Game, name: &str) -> u32 {
     tid
 }
 
+fn sync_push_team_cache(sb: &State) {
+    crate::game::entity::ai::push::sync_team_collision_cache(sb.member_team.iter().filter_map(|(holder, &tid)| {
+        let t = sb.team(tid)?;
+        Some((holder.as_str(), tid, t.collision))
+    }));
+}
+
 fn team_changed(g: &mut Game, tid: u32) {
+    sync_push_team_cache(&g.cs.scoreboard);
     let pkt = match g.cs.scoreboard.team(tid) {
         Some(t) => team_pkt(t, TEAM_CHANGE, &[]),
         None => return,
@@ -1049,6 +1429,7 @@ fn remove_team(g: &mut Game, tid: u32) {
     for m in &t.members {
         g.cs.scoreboard.member_team.remove(m);
     }
+    sync_push_team_cache(&g.cs.scoreboard);
     bcast(g, team_pkt(&t, TEAM_REMOVE, &[]));
 }
 
@@ -1065,6 +1446,7 @@ fn join_team(g: &mut Game, hname: &str, tid: u32) -> bool {
         sb.member_team.insert(hname.to_string(), tid);
         pkt
     };
+    sync_push_team_cache(&g.cs.scoreboard);
     bcast(g, pkt);
     true
 }
@@ -1077,6 +1459,7 @@ fn leave_team(g: &mut Game, hname: &str) -> bool {
         t.members.retain(|m| m != hname);
         team_pkt(t, TEAM_LEAVE, &[hname.to_string()])
     };
+    sync_push_team_cache(&g.cs.scoreboard);
     bcast(g, pkt);
     true
 }
@@ -1214,6 +1597,7 @@ pub fn load(g: &mut Game, world_dir: &str) {
         }
         sb.insert_team(team);
     }
+    sync_push_team_cache(sb);
 }
 
 fn objective_tag(o: &Objective) -> Tag {
@@ -2766,5 +3150,159 @@ mod tests {
         println!("datapack scoreboard 100k cmds: {:.3}ms (sum={})", dt.as_secs_f64() * 1e3, sum);
         assert_eq!(sum, (50_000i64 * 50_001 / 2) as i32);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn criteria_and_stats_tracking_parity() {
+        use crate::game::player::Player;
+        use crate::net::{ClientInfo, NewPlayer};
+        use rine_protocol::ids::play::C_AWARD_STATS;
+        use std::sync::Arc;
+        rine_data::init();
+        let (mut g, dir) = test_game("sb_criteria_stats");
+        let run = |g: &mut Game, line: &str| {
+            let src = Source::game_loop(g);
+            let ch = g.cmds.parse(line, 4).unwrap();
+            exec::in_context(g, |g| exec::queue_command(g, Arc::from(line), ch, src, None));
+        };
+
+        // Spawn two players: Alice (blue team) and Bob (red team).
+        let spawn_player = |g: &mut Game, name: &str, eid: i32| -> usize {
+            let (_in_tx, in_rx) = crossbeam_channel::unbounded();
+            let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+            let np = NewPlayer {
+                name: name.to_string(),
+                uuid: uuid::Uuid::new_v4(),
+                properties: Vec::new(),
+                info: ClientInfo::default(),
+                inbound: in_rx,
+                outbound: out_tx,
+                alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                backlog: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                addr: "127.0.0.1:0".parse().unwrap(),
+                saved: None,
+            };
+            let slot = g.players.len();
+            let p = Player::new(np, slot, eid, [0.5, 64.0, 0.5], 0, 8);
+            g.players.push(Some(p));
+            g.by_eid.insert(eid, slot);
+            slot
+        };
+        let alice = spawn_player(&mut g, "Alice", 101);
+        let bob = spawn_player(&mut g, "Bob", 102);
+
+        // Register teams & objectives covering live, combat, teamkill, and stat criteria.
+        for cmd in [
+            "team add tblue",
+            "team modify tblue color blue",
+            "team join tblue Alice",
+            "team add tred",
+            "team modify tred color red",
+            "team join tred Bob",
+            "scoreboard objectives add hp health",
+            "scoreboard objectives add fd food",
+            "scoreboard objectives add ar air",
+            "scoreboard objectives add arm armor",
+            "scoreboard objectives add xpt xp",
+            "scoreboard objectives add lvl level",
+            "scoreboard objectives add deaths deathCount",
+            "scoreboard objectives add pkills playerKillCount",
+            "scoreboard objectives add tkills totalKillCount",
+            "scoreboard objectives add tk_red teamkill.red",
+            "scoreboard objectives add kbt_blue killedByTeam.blue",
+            "scoreboard objectives add mined_st minecraft.mined:minecraft.stone",
+            "scoreboard objectives add play minecraft.custom:minecraft.play_time",
+            "scoreboard objectives add tsd minecraft.custom:minecraft.time_since_death",
+        ] {
+            run(&mut g, cmd);
+        }
+        assert_eq!(live_criteria_mask(&g), LIVE_HEALTH | LIVE_FOOD | LIVE_AIR | LIVE_ARMOR | LIVE_XP | LIVE_LEVEL);
+        assert!(has_stat_objectives(&g));
+
+        // 1. Live criteria sync on survival tick (health + absorption rounds up via ceil).
+        if let Some(p) = g.player(alice) {
+            p.health = 15.2;
+            p.absorption = 2.0; // 17.2 -> ceil = 18
+            p.food = 14;
+        }
+        let _ = crate::game::cmd::commands::experience::restore(&mut g, 101, 5, 0.5, 60);
+        crate::game::survival::tick(&mut g);
+        assert_eq!(score(&g, "Alice", "hp"), Some(18));
+        assert_eq!(score(&g, "Alice", "fd"), Some(14));
+        assert_eq!(score(&g, "Alice", "ar"), Some(300));
+        assert_eq!(score(&g, "Alice", "arm"), Some(0));
+        assert_eq!(score(&g, "Alice", "xpt"), Some(60));
+        assert_eq!(score(&g, "Alice", "lvl"), Some(5));
+        assert_eq!(score(&g, "Alice", "play"), Some(1));
+        assert_eq!(score(&g, "Alice", "tsd"), Some(1));
+
+        // 2. Stat award & reset propagate to matching scoreboard objectives.
+        let stone_id = rine_data::get().blocks.block("stone").unwrap().id;
+        g.award_stat(alice, crate::stats::StatKey::mined(stone_id), 4);
+        assert_eq!(score(&g, "Alice", "mined_st"), Some(4));
+        assert_eq!(g.player(alice).unwrap().stats.get(crate::stats::StatKey::mined(stone_id)), 4);
+        g.reset_stat(alice, crate::stats::StatKey::custom(crate::stats::custom::TIME_SINCE_DEATH));
+        assert_eq!(score(&g, "Alice", "tsd"), Some(0));
+        assert_eq!(g.player(alice).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::TIME_SINCE_DEATH)), 0);
+
+        // 3. Combat & teamkill criteria (Alice on blue kills Bob on red).
+        on_player_death(&mut g, "Bob", 102);
+        on_player_kill(&mut g, "Alice", 101, "Bob", Some(102), true);
+        assert_eq!(score(&g, "Bob", "deaths"), Some(1));
+        assert_eq!(score(&g, "Alice", "pkills"), Some(1));
+        assert_eq!(score(&g, "Alice", "tkills"), Some(1));
+        assert_eq!(score(&g, "Alice", "tk_red"), Some(1));
+        assert_eq!(score(&g, "Bob", "kbt_blue"), Some(1));
+
+        // 4. REQUEST_STATS sends C_AWARD_STATS with dirty entries, then 0 entries on repeat.
+        g.player(alice).unwrap().out.clear();
+        g.send_player_stats(alice);
+        let frames = std::mem::take(&mut g.player(alice).unwrap().out);
+        assert_eq!(frames.len(), 1);
+        let mut r = Reader::new(&frames[0]);
+        let _len = r.varint().unwrap();
+        let _data_len = r.varint().unwrap();
+        assert_eq!(r.varint().unwrap(), C_AWARD_STATS);
+        let entry_count = r.varint().unwrap();
+        assert!(entry_count >= 3, "expected dirty stats in first packet, got {entry_count}");
+
+        g.send_player_stats(alice);
+        let frames2 = std::mem::take(&mut g.player(alice).unwrap().out);
+        let mut r2 = Reader::new(&frames2[0]);
+        let _len2 = r2.varint().unwrap();
+        let _data_len2 = r2.varint().unwrap();
+        assert_eq!(r2.varint().unwrap(), C_AWARD_STATS);
+        assert_eq!(r2.varint().unwrap(), 0);
+
+        // 5. Removing objectives clears live_mask and stat_obj_count.
+        for obj in ["hp", "fd", "ar", "arm", "xpt", "lvl", "mined_st", "play", "tsd"] {
+            run(&mut g, &format!("scoreboard objectives remove {obj}"));
+        }
+        assert_eq!(live_criteria_mask(&g), 0);
+        assert!(!has_stat_objectives(&g));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn team_friendly_fire_and_collision_helpers_match_vanilla() {
+        let mut sb = State::default();
+        let mut red = Team::new("red");
+        red.friendly_fire = false;
+        red.collision = 1; // never
+        red.members.push("Alice".into());
+        red.members.push("Bob".into());
+        sb.insert_team(red);
+
+        let mut blue = Team::new("blue");
+        blue.friendly_fire = true;
+        blue.members.push("Carol".into());
+        sb.insert_team(blue);
+
+        assert!(!sb.can_harm_player("Alice", "Bob"), "same team with friendlyFire=false blocks PvP");
+        assert!(sb.can_harm_player("Alice", "Alice"), "self-damage is always allowed");
+        assert!(sb.can_harm_player("Alice", "Carol"), "different teams can harm each other");
+        assert!(sb.can_harm_player("Alice", "Outsider"), "team vs non-team allowed");
+        assert!(!sb.can_push_holders("Alice", "Bob"), "collisionRule=never blocks pushing");
+        assert!(!sb.can_push_holders("Alice", "Carol"), "collisionRule=never blocks pushing across teams");
     }
 }

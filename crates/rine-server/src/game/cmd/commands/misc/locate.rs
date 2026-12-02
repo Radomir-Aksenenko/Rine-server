@@ -1,11 +1,5 @@
-//! /locate (`LocateCommand`).
-//!
-//! Biomes are searched over the loaded chunks: candidate points lie on a
-//! 32-block grid around the source within 6400 blocks, sampled at the source
-//! height. Vanilla samples the biome source (which covers unloaded terrain)
-//! over several heights, so a biome that exists only in unloaded chunks is
-//! reported as not found. Structures and POIs are not generated in Rine, so
-//! they are never found.
+//! /locate (`LocateCommand`): structure, biome (unloaded + loaded terrain across all dimensions
+//! via `BiomeSource.findClosestBiome3d`), and POI (`PoiManager.findClosestWithType`).
 
 use super::brackets;
 use crate::game::cmd::{Commands, Ctx};
@@ -13,11 +7,14 @@ use rine_command::args::misc::ResourceOrTag;
 use rine_command::args::Arg;
 use rine_command::{CmdError, CmdResult};
 use rine_protocol::text::{click_suggest, hover_text, Text};
-use rine_world::ChunkPos;
+use rine_world::poi::PoiType;
 
 const BIOME_REGISTRY: &str = "minecraft:worldgen/biome";
-const MAX_BIOME_RADIUS: i64 = 6400;
-const BIOME_STEP: i64 = 32;
+const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
+const MAX_BIOME_RADIUS: i32 = 6400;
+const BIOME_H_STEP: i32 = 32;
+const BIOME_V_STEP: i32 = 64;
+const POI_SEARCH_RADIUS: i32 = 256;
 
 pub fn register(c: &mut Commands) {
     c.exec("locate structure structure", structure);
@@ -43,18 +40,71 @@ fn target(x: &Ctx, name: &str) -> CmdResult<ResourceOrTag> {
 
 fn structure(x: &mut Ctx) -> CmdResult<i32> {
     let r = target(x, "structure")?;
-    Err(CmdError::tr("commands.locate.structure.not_found", vec![Text::plain(printable(&r))]))
+    let query = printable(&r);
+    let wanted = rine_worldgen::structure::engine::resolve_structure_query(&query);
+    if wanted.is_empty() {
+        return Err(CmdError::tr("commands.locate.structure.invalid", vec![Text::plain(query)]));
+    }
+    let src = x.src.pos;
+    let origin = (src[0].floor() as i32, src[1].floor() as i32, src[2].floor() as i32);
+    let dim = x.src.dim_id();
+    let Some((found_id, pos)) = x.g.dim_world(dim).generator.locate_structure(&wanted, origin, 100) else {
+        return Err(CmdError::tr("commands.locate.structure.not_found", vec![Text::plain(query)]));
+    };
+    let label = if r.tag { format!("{query} ({found_id})") } else { query };
+    let dx = (pos.0 - origin.0) as f32;
+    let dz = (pos.2 - origin.2) as f32;
+    let dist = (dx * dx + dz * dz).sqrt().floor() as i32;
+    let coords = locate_coords([pos.0, pos.1, pos.2], false);
+    x.success(
+        Text::tr("commands.locate.structure.success", vec![Text::plain(label), coords, Text::plain(dist.to_string())]),
+        false,
+    );
+    Ok(dist)
+}
+
+fn poi_matches(r: &ResourceOrTag, pt: PoiType) -> bool {
+    if r.tag {
+        let bare = pt.id().strip_prefix("minecraft:").unwrap_or(pt.id());
+        let tag = r.id.strip_prefix("minecraft:").unwrap_or(&r.id);
+        rine_data::get().registries.tag_contains(POI_REGISTRY, tag, bare)
+    } else {
+        pt.id() == r.id
+    }
 }
 
 fn poi(x: &mut Ctx) -> CmdResult<i32> {
     let r = target(x, "poi")?;
-    Err(CmdError::tr("commands.locate.poi.not_found", vec![Text::plain(printable(&r))]))
+    let src = x.src.pos;
+    let origin = (src[0].floor() as i32, src[1].floor() as i32, src[2].floor() as i32);
+    let dim = x.src.dim_id();
+    let found = x
+        .g
+        .dim_world_mut(dim)
+        .locate_poi(|pt| poi_matches(&r, pt), origin, POI_SEARCH_RADIUS);
+    let Some(rec) = found else {
+        return Err(CmdError::tr("commands.locate.poi.not_found", vec![Text::plain(printable(&r))]));
+    };
+    let label = if r.tag {
+        format!("{} ({})", printable(&r), rec.poi_type.id())
+    } else {
+        printable(&r)
+    };
+    let dx = (rec.pos.0 - origin.0) as f32;
+    let dz = (rec.pos.2 - origin.2) as f32;
+    let dist = (dx * dx + dz * dz).sqrt().floor() as i32;
+    let coords = locate_coords([rec.pos.0, rec.pos.1, rec.pos.2], false);
+    x.success(
+        Text::tr("commands.locate.poi.success", vec![Text::plain(label), coords, Text::plain(dist.to_string())]),
+        false,
+    );
+    Ok(dist)
 }
 
-/// Biome ids (registry ids stored in chunk biome bytes) that match the target.
+/// Biome ids (synced registry ids) that match the target.
 fn matching_biomes(r: &ResourceOrTag) -> Vec<bool> {
     let data = rine_data::get();
-    let reg = data.registries.reg(BIOME_REGISTRY);
+    let reg = data.registries.synced(BIOME_REGISTRY);
     let mut ok = vec![false; 256];
     for (id, slot) in ok.iter_mut().enumerate() {
         let Some(name) = reg.name(id as u32) else { continue };
@@ -73,41 +123,30 @@ fn biome(x: &mut Ctx) -> CmdResult<i32> {
     let r = target(x, "biome")?;
     let ok = matching_biomes(&r);
     let src = x.src.pos;
-    let (sx, sy, sz) = (src[0].floor() as i64, src[1].floor() as i32, src[2].floor() as i64);
-    let mut best: Option<(i64, [i32; 3], u8)> = None;
-    let steps = MAX_BIOME_RADIUS / BIOME_STEP;
-    for gx in -steps..=steps {
-        for gz in -steps..=steps {
-            let (dx, dz) = (gx * BIOME_STEP, gz * BIOME_STEP);
-            let d2 = dx * dx + dz * dz;
-            if d2 > MAX_BIOME_RADIUS * MAX_BIOME_RADIUS {
-                continue;
-            }
-            if let Some(best) = best {
-                if best.0 <= d2 {
-                    continue;
-                }
-            }
-            let (wx, wz) = ((sx + dx) as i32, (sz + dz) as i32);
-            let Some(slot) = x.g.world.chunks.get(&ChunkPos::new(wx.div_euclid(16), wz.div_euclid(16))) else { continue };
-            let b = slot.chunk.biome_at(wx, sy, wz);
-            if ok[b as usize] {
-                best = Some((d2, [wx, sy, wz], b));
-            }
-        }
-    }
-    let Some((_, pos, found)) = best else {
+    let origin = [src[0].floor() as i32, src[1].floor() as i32, src[2].floor() as i32];
+    let dim = x.src.dim_id();
+    let found = x
+        .g
+        .dim_world(dim)
+        .generator
+        .find_closest_biome(origin, MAX_BIOME_RADIUS, BIOME_H_STEP, BIOME_V_STEP, &ok);
+    let Some((pos, found_id)) = found else {
         return Err(CmdError::tr("commands.locate.biome.not_found", vec![Text::plain(printable(&r))]));
     };
-    let found_name = rine_data::get().registries.reg(BIOME_REGISTRY).name(found as u32).unwrap_or("").to_string();
+    let found_name = rine_data::get()
+        .registries
+        .synced(BIOME_REGISTRY)
+        .name(found_id as u32)
+        .unwrap_or("")
+        .to_string();
     let label = if r.tag {
         format!("{} ({found_name})", printable(&r))
     } else {
         printable(&r)
     };
-    let dx = (pos[0] as i64 - sx) as f32;
-    let dy = (pos[1] - sy) as f32;
-    let dz = (pos[2] as i64 - sz) as f32;
+    let dx = (pos[0] - origin[0]) as f32;
+    let dy = (pos[1] - origin[1]) as f32;
+    let dz = (pos[2] - origin[2]) as f32;
     let dist = (dx * dx + dy * dy + dz * dz).sqrt().floor() as i32;
     let coords = locate_coords(pos, true);
     x.success(Text::tr("commands.locate.biome.success", vec![Text::plain(label), coords, Text::plain(dist.to_string())]), false);
@@ -125,4 +164,49 @@ fn locate_coords(pos: [i32; 3], include_y: bool) -> Text {
         .color("green")
         .on_click(click_suggest(format!("/tp @s {} {} {}", pos[0], y, pos[2])))
         .on_hover(hover_text(&Text::key("chat.coordinates.tooltip")))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::game::cmd::exec;
+    use crate::game::cmd::source::Source;
+    use rine_protocol::BlockPos;
+    use rine_world::ChunkPos;
+    use std::sync::Arc;
+
+    fn run_val(g: &mut crate::game::Game, src: Source, cmd: &str) -> (bool, i32) {
+        let res = Arc::new(std::sync::Mutex::new((false, 0i32)));
+        let res2 = res.clone();
+        let mut s = src;
+        s.callback = Some(Arc::new(move |_g, ok, v| {
+            *res2.lock().unwrap() = (ok, v);
+        }));
+        let ch = g.cmds.parse(cmd, s.level).expect("parse cmd");
+        exec::in_context(g, |g| exec::queue_command(g, Arc::from(cmd), ch, s, None));
+        let out = *res.lock().unwrap();
+        out
+    }
+
+    fn run_console(g: &mut crate::game::Game, cmd: &str) -> (bool, i32) {
+        let s = Source::console(g);
+        run_val(g, s, cmd)
+    }
+
+    #[test]
+    fn locate_biome_in_unloaded_world_and_locate_poi() {
+        let mut g = crate::game::redstone::game_tests::setup("locate-biome-poi");
+        // Clear preloaded spawn chunks: `/locate biome` must still find a biome via BiomeSource.
+        g.world.chunks.clear();
+        assert!(g.world.chunks.is_empty());
+        let (ok, _) = run_console(&mut g, "locate biome minecraft:plains");
+        assert!(ok, "/locate biome minecraft:plains must succeed with zero loaded chunks");
+
+        // Place a head bed block -> PoiManager records `minecraft:home`, `/locate poi minecraft:home` finds it.
+        g.world.ensure_chunk(ChunkPos::new(0, 0), 0);
+        let bed_head = rine_data::get().blocks.parse_state("minecraft:red_bed[facing=north,occupied=false,part=head]").unwrap();
+        g.world.set_block(BlockPos::new(5, 64, 5), bed_head);
+        let (ok_poi, dist) = run_console(&mut g, "locate poi minecraft:home");
+        assert!(ok_poi, "/locate poi minecraft:home must find placed bed");
+        assert!(dist <= 256);
+    }
 }

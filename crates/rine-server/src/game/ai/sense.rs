@@ -1,20 +1,19 @@
 //! AI sensory, targeting, player spatial index, Amanatides-Woo DDA line-of-sight,
 //! and vanilla random-position generators (`LandRandomPos`, `DefaultRandomPos`).
 
-use super::mobs::next_int;
-use super::path_type::{floor_level, get_path_type_static, table, BlockLookup, PT_WATER};
+use super::mobs::{
+    next_int, FOOD_ARMADILLO, FOOD_BAMBOO, FOOD_CAMEL, FOOD_CARROT_STICK, FOOD_FISH, FOOD_FLOWER, FOOD_HORSE,
+    FOOD_LLAMA, FOOD_PIG, FOOD_RABBIT, FOOD_RED_MUSHROOM, FOOD_SEAGRASS, FOOD_SEEDS, FOOD_STRIDER, FOOD_WHEAT,
+};
+use super::path_type::{floor_level, get_path_type_static, table, BlockLookup, PathType, PT_NO_COLLISION, PT_WATER};
 use crate::game::player::Player;
 use ahash::AHashMap;
 use rine_world::{ChunkPos, MAX_Y, MIN_Y};
 use std::sync::OnceLock;
+use uuid::Uuid;
 
-pub const FOOD_WHEAT: u8 = 1 << 0;
-pub const FOOD_PIG: u8 = 1 << 1;
-pub const FOOD_SEEDS: u8 = 1 << 2;
-pub const FOOD_RABBIT: u8 = 1 << 3;
-
-pub fn tempt_food_mask(item_id: u32) -> u8 {
-    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
+pub fn tempt_food_mask(item_id: u32) -> u16 {
+    static LUT: OnceLock<Vec<u16>> = OnceLock::new();
     let tbl = LUT.get_or_init(|| {
         let items = &rine_data::get().items;
         items
@@ -24,8 +23,24 @@ pub fn tempt_food_mask(item_id: u32) -> u8 {
                 "wheat" => FOOD_WHEAT,
                 "carrot" => FOOD_PIG | FOOD_RABBIT,
                 "potato" | "beetroot" => FOOD_PIG,
-                "golden_carrot" | "dandelion" => FOOD_RABBIT,
+                "carrot_on_a_stick" => FOOD_CARROT_STICK,
+                "golden_carrot" => FOOD_RABBIT | FOOD_HORSE,
+                "golden_apple" | "enchanted_golden_apple" => FOOD_HORSE,
+                "hay_block" => FOOD_LLAMA,
                 "wheat_seeds" | "melon_seeds" | "pumpkin_seeds" | "beetroot_seeds" | "torchflower_seeds" | "pitcher_pod" => FOOD_SEEDS,
+                "cod" | "salmon" => FOOD_FISH,
+                "dandelion" => FOOD_RABBIT | FOOD_FLOWER,
+                "open_eyeblossom" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip" | "orange_tulip"
+                | "white_tulip" | "pink_tulip" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose"
+                | "torchflower" | "sunflower" | "lilac" | "peony" | "rose_bush" | "pitcher_plant"
+                | "flowering_azalea_leaves" | "flowering_azalea" | "mangrove_propagule" | "cherry_leaves"
+                | "pink_petals" | "wildflowers" | "chorus_flower" | "spore_blossom" | "cactus_flower" => FOOD_FLOWER,
+                "seagrass" => FOOD_SEAGRASS,
+                "bamboo" => FOOD_BAMBOO,
+                "warped_fungus" | "warped_fungus_on_a_stick" => FOOD_STRIDER,
+                "red_mushroom" => FOOD_RED_MUSHROOM,
+                "spider_eye" => FOOD_ARMADILLO,
+                "cactus" => FOOD_CAMEL,
                 _ => 0,
             })
             .collect()
@@ -74,6 +89,7 @@ pub struct TargetSnap {
 #[derive(Clone, Copy, Debug)]
 pub enum ProjectileShot {
     Arrow { start: [f64; 3], vel: [f64; 3], damage: f32 },
+    Trident { start: [f64; 3], vel: [f64; 3] },
     Snowball { start: [f64; 3], vel: [f64; 3] },
     SmallFireball { start: [f64; 3], vel: [f64; 3] },
     LargeFireball { start: [f64; 3], vel: [f64; 3], power: u8 },
@@ -82,11 +98,11 @@ pub enum ProjectileShot {
     BreezeWindCharge { start: [f64; 3], vel: [f64; 3] },
     ShulkerBullet { start: [f64; 3], target_player: Option<usize>, target_mob: Option<i32> },
     LlamaSpit { start: [f64; 3], vel: [f64; 3] },
-    SplashPotion { start: [f64; 3], vel: [f64; 3], effect: u8 },
+    SplashPotion { start: [f64; 3], vel: [f64; 3], potion_id: u16 },
     EvokerFangs { pos: [f64; 3] },
     SummonVex { pos: [f64; 3] },
     SonicBoom { target_player: Option<usize>, target_mob: Option<i32>, damage: f32 },
-    GuardianLaser { target_player: Option<usize>, target_mob: Option<i32>, damage: f32 },
+    GuardianLaser { target_player: Option<usize>, target_mob: Option<i32>, magic_damage: f32, attack_damage: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +125,7 @@ pub enum SpecialRangedKind {
 pub struct PlayerSnap {
     pub slot: usize,
     pub eid: i32,
+    pub uuid: Uuid,
     pub pos: [f64; 3],
     pub eye_y: f64,
     pub look_dir: [f32; 3],
@@ -117,6 +134,14 @@ pub struct PlayerSnap {
     pub dead: bool,
     pub held_main: u32,
     pub held_off: u32,
+    pub dim: rine_world::DimensionId,
+    pub wearing_gold: bool,
+    pub wearing_pumpkin: bool,
+    pub last_hurt_by_eid: Option<i32>,
+    pub last_hurt_by_ts: i32,
+    pub last_hurt_by_no_retaliate: bool,
+    pub last_hurt_target_eid: Option<i32>,
+    pub last_hurt_target_ts: i32,
 }
 
 /// Fast spatial lookup of alive non-spectator players for AI targeting and despawn checks.
@@ -127,14 +152,27 @@ pub struct PlayerIndex {
 
 impl PlayerIndex {
     pub fn from_players(players: &[Option<Player>]) -> Self {
+        static WEAR_IDS: OnceLock<([u32; 4], u32)> = OnceLock::new();
+        let &(gold_ids, pumpkin_id) = WEAR_IDS.get_or_init(|| {
+            let it = &rine_data::get().items;
+            let id = |n: &str| it.by_name(n).map_or(0, |i| i.id);
+            ([id("golden_helmet"), id("golden_chestplate"), id("golden_leggings"), id("golden_boots")], id("carved_pumpkin"))
+        });
         let mut list = Vec::new();
         for p in players.iter().flatten() {
             let yr = (p.yaw as f64).to_radians();
             let pr = (p.pitch as f64).to_radians();
             let cp = pr.cos();
+            let head = p.inv.slots[5].item;
+            let wearing_gold = (5..=8).any(|s| {
+                let id = p.inv.slots[s].item;
+                id != 0 && gold_ids.contains(&id)
+            });
+            let wearing_pumpkin = pumpkin_id != 0 && head == pumpkin_id;
             list.push(PlayerSnap {
                 slot: p.slot,
                 eid: p.eid,
+                uuid: p.uuid,
                 pos: p.pos,
                 eye_y: p.pos[1] + if p.sneaking { 1.27 } else { 1.62 },
                 look_dir: [(-yr.sin() * cp) as f32, (-pr.sin()) as f32, (yr.cos() * cp) as f32],
@@ -143,6 +181,14 @@ impl PlayerIndex {
                 dead: p.dead,
                 held_main: p.inv.hotbar(p.held).item,
                 held_off: p.inv.slots[45].item,
+                dim: p.dim,
+                wearing_gold,
+                wearing_pumpkin,
+                last_hurt_by_eid: p.last_hurt_by_eid,
+                last_hurt_by_ts: p.last_hurt_by_ts,
+                last_hurt_by_no_retaliate: p.last_hurt_by_no_retaliate,
+                last_hurt_target_eid: p.last_hurt_target_eid,
+                last_hurt_target_ts: p.last_hurt_target_ts,
             });
         }
         let grid = if list.len() > 32 {
@@ -158,7 +204,7 @@ impl PlayerIndex {
         Self { list, grid }
     }
 
-    pub fn nearest_tempting(&self, pos: [f64; 3], food_mask: u8, max_dist_sq: f64) -> Option<usize> {
+    pub fn nearest_tempting(&self, pos: [f64; 3], food_mask: u16, max_dist_sq: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         if let Some(grid) = &self.grid {
             let r = (max_dist_sq.sqrt() / 16.0).ceil() as i32 + 1;
@@ -257,6 +303,31 @@ impl PlayerIndex {
         self.list.iter().find(|p| p.slot == slot)
     }
 
+    #[inline]
+    /// Visits alive, non-creative/spectator players inside the axis-aligned box around `center`.
+    #[inline]
+    pub fn for_each_attackable_in_box(&self, center: [f64; 3], half: [f64; 3], mut f: impl FnMut(&PlayerSnap)) {
+        for p in &self.list {
+            if !p.dead
+                && p.gamemode != 1
+                && p.gamemode != 3
+                && (p.pos[0] - center[0]).abs() <= half[0]
+                && (p.pos[1] - center[1]).abs() <= half[1]
+                && (p.pos[2] - center[2]).abs() <= half[2]
+            {
+                f(p);
+            }
+        }
+    }
+    pub fn by_eid(&self, eid: i32) -> Option<&PlayerSnap> {
+        self.list.iter().find(|p| p.eid == eid)
+    }
+
+    #[inline]
+    pub fn by_uuid(&self, uuid: Uuid) -> Option<&PlayerSnap> {
+        self.list.iter().find(|p| p.uuid == uuid)
+    }
+
     pub fn nearest_player(&self, pos: [f64; 3], max_dist: f64, targetable_only: bool) -> Option<(&PlayerSnap, f64)> {
         let max_sq = max_dist * max_dist;
         let mut best: Option<(usize, f64)> = None;
@@ -335,11 +406,35 @@ impl PlayerIndex {
         }
         best
     }
+    /// True if any alive non-creative/non-spectator player within `max_dist` is looking toward `pos` (`Creaking.checkCanMove`).
+    pub fn any_looking_at(&self, pos: [f64; 3], max_dist: f64) -> bool {
+        let max_sq = max_dist * max_dist;
+        for p in &self.list {
+            if p.dead || p.gamemode == 1 || p.gamemode == 3 || p.wearing_pumpkin {
+                continue;
+            }
+            let dx = pos[0] - p.pos[0];
+            let dy = (pos[1] + 1.4) - p.eye_y;
+            let dz = pos[2] - p.pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < 1e-4 || d2 > max_sq {
+                continue;
+            }
+            let dot = (dx * p.look_dir[0] as f64 + dy * p.look_dir[1] as f64 + dz * p.look_dir[2] as f64) / d2.sqrt();
+            if dot > 0.5 {
+                return true;
+            }
+        }
+        false
+    }
 }
 
-/// Vanilla `Enderman.isBeingStaredBy0` dot-product check (`dot > 1.0 - 0.025 / dist`).
+/// Vanilla `Enderman.isBeingStaredBy0` dot-product check (`dot > 1.0 - 0.025 / dist`, pumpkin mask immunity).
 #[inline]
 pub fn is_being_stared_at(mob_pos: [f64; 3], mob_eye_y: f64, p: &PlayerSnap) -> bool {
+    if p.wearing_pumpkin {
+        return false;
+    }
     let dx = mob_pos[0] - p.pos[0];
     let dy = mob_eye_y - p.eye_y;
     let dz = mob_pos[2] - p.pos[2];
@@ -436,7 +531,7 @@ pub fn has_line_of_sight<L: BlockLookup>(lookup: &mut L, from: [f64; 3], to: [f6
             return true;
         }
         let st = lookup.get_block(x, y, z);
-        if st != 0 && (tb.flags(st) & super::path_type::PT_BLOCKS_LIGHT) != 0 {
+        if st != 0 && (tb.flags(st) & (super::path_type::PT_BLOCKS_LIGHT | PT_WATER | super::path_type::PT_LAVA)) == super::path_type::PT_BLOCKS_LIGHT {
             return false;
         }
     }
@@ -499,6 +594,33 @@ pub fn land_random_pos<L: BlockLookup>(
     best
 }
 
+/// Random water block position for `Guardian` `RandomStrollGoal` (`DefaultRandomPos.getPos` in water).
+pub fn water_random_pos<L: BlockLookup>(
+    lookup: &mut L,
+    rng: &mut u64,
+    origin: [f64; 3],
+    xz_range: i32,
+    y_range: i32,
+) -> Option<[i32; 3]> {
+    let ox = origin[0].floor() as i32;
+    let oy = origin[1].floor() as i32;
+    let oz = origin[2].floor() as i32;
+    let tb = table();
+    for _ in 0..10 {
+        let rx = ox + next_int(rng, 2 * xz_range + 1) - xz_range;
+        let ry = (oy + next_int(rng, 2 * y_range + 1) - y_range).clamp(MIN_Y + 1, MAX_Y - 2);
+        let rz = oz + next_int(rng, 2 * xz_range + 1) - xz_range;
+        if !lookup.is_chunk_loaded(rx >> 4, rz >> 4) {
+            continue;
+        }
+        let fl = tb.flags(lookup.get_block(rx, ry, rz));
+        if (fl & (PT_WATER | PT_NO_COLLISION)) == (PT_WATER | PT_NO_COLLISION) {
+            return Some([rx, ry, rz]);
+        }
+    }
+    None
+}
+
 /// Computes a flee position away from `threat_pos` (vanilla `DefaultRandomPos.getPosAway`).
 pub fn pos_away_from<L: BlockLookup>(
     lookup: &mut L,
@@ -536,4 +658,43 @@ pub fn pos_away_from<L: BlockLookup>(
         }
     }
     land_random_pos(lookup, rng, origin, xz_range, y_range, true)
+}
+
+/// Vanilla `TamableAnimal.teleportToAroundBlockPos`: 10 attempts in `[-3..=3, -1..=1, -3..=3]`
+/// excluding the immediate `[-1..=1, *, -1..=1]` core, requiring `Walkable` (no leaves unless `can_fly`).
+pub fn try_teleport_to_owner<L: BlockLookup>(
+    lookup: &mut L,
+    rng: &mut u64,
+    owner_pos: [f64; 3],
+    can_fly: bool,
+) -> Option<[f64; 3]> {
+    let ox = owner_pos[0].floor() as i32;
+    let oy = owner_pos[1].floor() as i32;
+    let oz = owner_pos[2].floor() as i32;
+    let tb = table();
+    for _ in 0..10 {
+        let xd = next_int(rng, 7) - 3;
+        let zd = next_int(rng, 7) - 3;
+        if xd.abs() < 2 && zd.abs() < 2 {
+            continue;
+        }
+        let yd = next_int(rng, 3) - 1;
+        let tx = ox + xd;
+        let ty = (oy + yd).clamp(MIN_Y + 1, MAX_Y - 2);
+        let tz = oz + zd;
+        if !lookup.is_chunk_loaded(tx >> 4, tz >> 4) {
+            continue;
+        }
+        if get_path_type_static(lookup, tx, ty, tz) != PathType::Walkable {
+            continue;
+        }
+        if !can_fly && tb.raw(lookup.get_block(tx, ty - 1, tz)) == PathType::Leaves {
+            continue;
+        }
+        if get_path_type_static(lookup, tx, ty + 1, tz).default_malus() < 0.0 {
+            continue;
+        }
+        return Some([tx as f64 + 0.5, ty as f64, tz as f64 + 0.5]);
+    }
+    None
 }

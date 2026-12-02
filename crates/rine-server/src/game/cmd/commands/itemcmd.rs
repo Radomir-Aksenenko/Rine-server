@@ -7,6 +7,9 @@
 //! run, then any container slot that would be touched fails with a Rine error.
 //! Loot is evaluated only for block loot tables (`loot.rs`).
 
+use crate::components;
+use crate::game::entity::ai::misc_ent::UtilityKind;
+use crate::game::entity::ai::systems::equip::MobEquip;
 use crate::game::cmd::{feedback, lit, Commands, Ctx, SimpleFn};
 use crate::game::containers::craft_result;
 use crate::game::entity::{self, Kind};
@@ -17,12 +20,13 @@ use crate::stack::Stack;
 use crate::game::track;
 use crate::game::Game;
 use crate::out;
+use rine_command::args::item::ItemPredicate;
 use rine_command::args::misc::{self, IdOrInline};
 use rine_command::args::Arg;
-use rine_command::reader::Reader;
 use rine_command::{CmdError, CmdResult};
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::{hover_item, hover_text, Text};
+use rine_world::DimensionId;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -141,6 +145,12 @@ enum Slot {
     Virtual,
     /// `ItemEntity.getSlot(0)`.
     Contents { eid: i32 },
+    /// `LivingEntity.getSlot` for simulated mobs (`MobEquip::slots[0..6]`).
+    MobEquip { eid: i32, idx: usize },
+    /// `ItemFrame.getSlot(0)`.
+    ItemFrame { eid: i32 },
+    /// `ArmorStand` equipment slots (`98..=103`).
+    ArmorStandEquip { eid: i32, idx: usize },
 }
 
 /// Armour item kind from its name (no equipment data is loaded).
@@ -184,6 +194,26 @@ fn entity_slot(g: &Game, eid: i32, id: i32) -> Option<Slot> {
     }
     match g.entities.get(eid).map(|e| &e.kind) {
         Some(Kind::Item { .. }) if id == 0 => Some(Slot::Contents { eid }),
+        Some(Kind::Utility(UtilityKind::ItemFrame(_))) if id == 0 => Some(Slot::ItemFrame { eid }),
+        Some(Kind::Utility(UtilityKind::ArmorStand(_))) => match id {
+            98 => Some(Slot::ArmorStandEquip { eid, idx: 0 }),
+            99 => Some(Slot::ArmorStandEquip { eid, idx: 1 }),
+            100 => Some(Slot::ArmorStandEquip { eid, idx: 2 }),
+            101 => Some(Slot::ArmorStandEquip { eid, idx: 3 }),
+            102 => Some(Slot::ArmorStandEquip { eid, idx: 4 }),
+            103 => Some(Slot::ArmorStandEquip { eid, idx: 5 }),
+            _ => None,
+        },
+        Some(Kind::Mob(_)) => match id {
+            98 => Some(Slot::MobEquip { eid, idx: 0 }),
+            99 => Some(Slot::MobEquip { eid, idx: 1 }),
+            100 => Some(Slot::MobEquip { eid, idx: 2 }),
+            101 => Some(Slot::MobEquip { eid, idx: 3 }),
+            102 => Some(Slot::MobEquip { eid, idx: 4 }),
+            103 => Some(Slot::MobEquip { eid, idx: 5 }),
+            105 | 106 => Some(Slot::Virtual),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -199,6 +229,18 @@ fn get_slot(g: &Game, s: Slot) -> Stack {
         Slot::Virtual => Stack::EMPTY,
         Slot::Contents { eid } => match g.entities.slot_of(eid).map(|i| &g.entities.list[i].kind) {
             Some(Kind::Item { stack, .. }) => stack.clone(),
+            _ => Stack::EMPTY,
+        },
+        Slot::MobEquip { eid, idx } => match g.entities.slot_of(eid).map(|i| &g.entities.list[i].kind) {
+            Some(Kind::Mob(m)) => m.equip.as_deref().map(|eq| eq.slots[idx].clone()).unwrap_or(Stack::EMPTY),
+            _ => Stack::EMPTY,
+        },
+        Slot::ItemFrame { eid } => match g.entities.slot_of(eid).map(|i| &g.entities.list[i].kind) {
+            Some(Kind::Utility(UtilityKind::ItemFrame(f))) => f.item().clone(),
+            _ => Stack::EMPTY,
+        },
+        Slot::ArmorStandEquip { eid, idx } => match g.entities.slot_of(eid).map(|i| &g.entities.list[i].kind) {
+            Some(Kind::Utility(UtilityKind::ArmorStand(stand))) => stand.slots[idx].clone(),
             _ => Stack::EMPTY,
         },
     }
@@ -243,6 +285,34 @@ fn set_slot(g: &mut Game, s: Slot, v: Stack) -> bool {
             }
             true
         }
+        Slot::MobEquip { eid, idx } => {
+            let Some(i) = g.entities.slot_of(eid) else { return false };
+            let e = &mut g.entities.list[i];
+            let Kind::Mob(m) = &mut e.kind else { return false };
+            let eq = m.equip.get_or_insert_with(|| Box::new(MobEquip::default()));
+            eq.slots[idx] = v;
+            eq.dirty_mask |= 1 << idx;
+            true
+        }
+        Slot::ItemFrame { eid } => {
+            let Some(i) = g.entities.slot_of(eid) else { return false };
+            let e = &mut g.entities.list[i];
+            let Kind::Utility(UtilityKind::ItemFrame(f)) = &mut e.kind else { return false };
+            f.set_item(v);
+            let pkt = out::Meta::new(eid).item(9, f.item()).finish();
+            g.broadcast.push(out::frame(pkt));
+            true
+        }
+        Slot::ArmorStandEquip { eid, idx } => {
+            let Some(i) = g.entities.slot_of(eid) else { return false };
+            let e = &mut g.entities.list[i];
+            let Kind::Utility(UtilityKind::ArmorStand(stand)) = &mut e.kind else { return false };
+            stand.set_slot(idx, v);
+            if let Some(pkt) = stand.take_dirty_equipment_frame(eid) {
+                g.entities.extra.push((eid, pkt));
+            }
+            true
+        }
     }
 }
 
@@ -273,7 +343,9 @@ fn slot_arg(x: &Ctx, n: &str) -> CmdResult<SlotName> {
         _ => return Err(unmodelled("slot sources defined in data packs")),
     };
     let name = raw.strip_prefix("minecraft:").unwrap_or(&raw).to_string();
-    let ids = misc::parse_slots(&mut Reader::new(&name)).map_err(|_| CmdError::tr("slot.unknown", vec![lit(&name)]))?;
+    let ids = misc::slot_range_ids(&name)
+        .ok_or_else(|| CmdError::tr("slot.unknown", vec![lit(&name)]))?
+        .to_vec();
     Ok(SlotName { name, ids })
 }
 
@@ -301,8 +373,8 @@ fn container_size(block: &str) -> Option<usize> {
     })
 }
 
-fn container_size_at(g: &Game, pos: [i32; 3], key: &'static str) -> CmdResult<usize> {
-    let state = g.world.get_block(pos[0], pos[1], pos[2]);
+fn container_size_at(g: &Game, dim: DimensionId, pos: [i32; 3], key: &'static str) -> CmdResult<usize> {
+    let state = g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
     let name = rine_data::get().blocks.block_of(state).name.as_str();
     container_size(name).ok_or_else(|| CmdError::tr(key, vec![lit(pos[0]), lit(pos[1]), lit(pos[2])]))
 }
@@ -656,7 +728,7 @@ fn item_set(x: &mut Ctx, verb: &str, kind: &str, from: Option<&str>) -> CmdResul
         }
         Target::Block(pos) => {
             // `BlockItemAccessor`: the slots of the block's container
-            let size = container_size_at(x.g, pos, NOT_CONTAINER_TARGET)?;
+            let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_TARGET)?;
             let mut items = block_slots(pos, size);
             prov.restart();
             let mut count = 0;
@@ -727,7 +799,7 @@ fn source_items(x: &mut Ctx, kind: &str, slot: &SlotName) -> CmdResult<Vec<Stack
         }
     } else {
         let pos = x.block_pos("source")?;
-        let size = container_size_at(x.g, pos, NOT_CONTAINER_SOURCE)?;
+        let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_SOURCE)?;
         let all = block_slots(pos, size);
         for &id in &slot.ids {
             if id >= 0 && (id as usize) < size {
@@ -777,7 +849,7 @@ fn item_modify(x: &mut Ctx, kind: &str) -> CmdResult<i32> {
             }
         }
         Target::Block(pos) => {
-            let size = container_size_at(x.g, pos, NOT_CONTAINER_TARGET)?;
+            let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_TARGET)?;
             let mut items = block_slots(pos, size);
             let mut updated = 0;
             for &id in &slot.ids {
@@ -970,7 +1042,7 @@ fn replace_block(x: &mut Ctx, drops: &[Stack]) -> CmdResult<()> {
     let pos = x.block_pos("targetPos")?;
     let start = slot_int(x, "slot");
     let count = if x.has("count") { x.int("count") } else { drops.len() as i32 };
-    let size = container_size_at(x.g, pos, NOT_CONTAINER_TARGET)?;
+    let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_TARGET)?;
     if start < 0 || start as usize >= size {
         return Err(CmdError::tr("commands.item.target.no_such_slot", vec![lit(start)]));
     }
@@ -983,11 +1055,207 @@ fn replace_block(x: &mut Ctx, drops: &[Stack]) -> CmdResult<()> {
 /// `LootCommand.blockDistribute`: the container check runs, then writing is unmodelled.
 fn insert_block(x: &mut Ctx, drops: &[Stack]) -> CmdResult<()> {
     let pos = x.block_pos("targetPos")?;
-    container_size_at(x.g, pos, NOT_CONTAINER_TARGET)?;
+    container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_TARGET)?;
     if !drops.is_empty() {
         return Err(unmodelled("inserting loot into block containers"));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Execute `if|unless items` & `if|unless slots` (`ExecuteCommand.countItems` / `countSlots`, `SlotSources`)
+// ---------------------------------------------------------------------------
+
+const MAX_SLOT_SOURCE_DEPTH: usize = 64;
+
+#[derive(Clone, Copy)]
+enum SlotProviderRef {
+    Entity(i32),
+    Block { pos: [i32; 3], size: usize },
+}
+
+fn collect_range_stacks(g: &Game, prov: SlotProviderRef, ids: &[i32], out: &mut Vec<Stack>) {
+    match prov {
+        SlotProviderRef::Entity(eid) => {
+            for &id in ids {
+                if let Some(s) = entity_slot(g, eid, id) {
+                    out.push(get_slot(g, s));
+                }
+            }
+        }
+        SlotProviderRef::Block { pos, size } => {
+            let all = block_slots(pos, size);
+            for &id in ids {
+                if id >= 0 && (id as usize) < size {
+                    out.push(all[id as usize].clone());
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates an inline `SlotSource` (`SlotSources`: `empty`, `slot_range`, `group`,
+/// `limit_slots`, `filtered`, `contents`) into `out`.
+fn eval_slot_source_tag(g: &Game, src_entity: Option<i32>, prov: SlotProviderRef, tag: &Tag, depth: usize, out: &mut Vec<Stack>) {
+    if depth >= MAX_SLOT_SOURCE_DEPTH {
+        return;
+    }
+    match tag {
+        // `GroupSlotSource.INLINE_CODEC`: bare list of slot sources
+        Tag::List(terms) => {
+            for term in terms {
+                eval_slot_source_tag(g, src_entity, prov, term, depth + 1, out);
+            }
+        }
+        Tag::Compound(_) => {
+            let Some(ty) = tag.get("type").and_then(|t| t.as_str()) else {
+                return;
+            };
+            let ty = ty.strip_prefix("minecraft:").unwrap_or(ty);
+            match ty {
+                "empty" => {}
+                "slot_range" => {
+                    let Some(range_name) = tag.get("slots").and_then(|t| t.as_str()) else {
+                        return;
+                    };
+                    let Some(ids) = misc::slot_range_ids(range_name) else {
+                        return;
+                    };
+                    let target = match tag.get("source").and_then(|t| t.as_str()) {
+                        None | Some("container") => Some(prov),
+                        Some("this") => src_entity.map(SlotProviderRef::Entity),
+                        _ => None,
+                    };
+                    if let Some(t) = target {
+                        collect_range_stacks(g, t, ids, out);
+                    }
+                }
+                "group" => {
+                    if let Some(Tag::List(terms)) = tag.get("terms") {
+                        for term in terms {
+                            eval_slot_source_tag(g, src_entity, prov, term, depth + 1, out);
+                        }
+                    }
+                }
+                "limit_slots" => {
+                    let Some(inner) = tag.get("slot_source") else { return };
+                    let limit = tag.get("limit").and_then(|t| t.as_long()).unwrap_or(0).max(0) as usize;
+                    let start = out.len();
+                    eval_slot_source_tag(g, src_entity, prov, inner, depth + 1, out);
+                    if out.len() - start > limit {
+                        out.truncate(start + limit);
+                    }
+                }
+                "filtered" => {
+                    let Some(inner) = tag.get("slot_source") else { return };
+                    let Some(filter) = tag.get("item_filter") else { return };
+                    let start = out.len();
+                    eval_slot_source_tag(g, src_entity, prov, inner, depth + 1, out);
+                    let mut keep = start;
+                    for i in start..out.len() {
+                        if super::items::matches_item_filter_tag(filter, &out[i]) {
+                            if keep != i {
+                                out.swap(keep, i);
+                            }
+                            keep += 1;
+                        }
+                    }
+                    out.truncate(keep);
+                }
+                "contents" => {
+                    let Some(inner) = tag.get("slot_source") else { return };
+                    let Some(comp) = tag.get("component").and_then(|t| t.as_str()) else { return };
+                    let comp = comp.strip_prefix("minecraft:").unwrap_or(comp);
+                    let c = components::ids();
+                    let mut parents = Vec::new();
+                    eval_slot_source_tag(g, src_entity, prov, inner, depth + 1, &mut parents);
+                    for s in &parents {
+                        match comp {
+                            "container" => {
+                                if let Some(items) = s.container_slots_exact() {
+                                    out.extend(items);
+                                }
+                            }
+                            "bundle_contents" => {
+                                if let Some(items) = s.item_list_stacks(c.bundle_contents) {
+                                    out.extend(items);
+                                }
+                            }
+                            "charged_projectiles" => {
+                                if let Some(items) = s.item_list_stacks(c.charged_projectiles) {
+                                    out.extend(items);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn eval_slot_source(x: &mut Ctx, kind: &str) -> CmdResult<Vec<Stack>> {
+    let slot_src = match x.arg("slots") {
+        Arg::IdOrInline(v) => v.clone(),
+        _ => return Ok(Vec::new()),
+    };
+    let src_entity = x.src.entity;
+    let mut out = Vec::new();
+    if kind == "entity" {
+        let eids = x.entities("source")?;
+        match &slot_src {
+            IdOrInline::Id(raw) => {
+                let name = raw.strip_prefix("minecraft:").unwrap_or(raw);
+                if let Some(ids) = misc::slot_range_ids(name) {
+                    for eid in eids {
+                        collect_range_stacks(x.g, SlotProviderRef::Entity(eid), ids, &mut out);
+                    }
+                }
+            }
+            IdOrInline::Inline(tag) => {
+                for eid in eids {
+                    eval_slot_source_tag(x.g, src_entity, SlotProviderRef::Entity(eid), tag, 0, &mut out);
+                }
+            }
+        }
+    } else {
+        let pos = x.block_pos("source")?;
+        let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_SOURCE)?;
+        let prov = SlotProviderRef::Block { pos, size };
+        match &slot_src {
+            IdOrInline::Id(raw) => {
+                let name = raw.strip_prefix("minecraft:").unwrap_or(raw);
+                if let Some(ids) = misc::slot_range_ids(name) {
+                    collect_range_stacks(x.g, prov, ids, &mut out);
+                }
+            }
+            IdOrInline::Inline(tag) => {
+                eval_slot_source_tag(x.g, src_entity, prov, tag, 0, &mut out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `ExecuteCommand.countItems`: sums `ItemStack.getCount()` across matching slots.
+pub fn count_items(x: &mut Ctx, kind: &str, pred: &ItemPredicate) -> CmdResult<i32> {
+    let stacks = eval_slot_source(x, kind)?;
+    let mut total: i32 = 0;
+    for s in &stacks {
+        if super::items::matches_item_predicate(pred, s) {
+            total = total.saturating_add(i32::from(s.count));
+        }
+    }
+    Ok(total)
+}
+
+/// `ExecuteCommand.countSlots`: returns `SlotCollection.size()`.
+pub fn count_slots(x: &mut Ctx, kind: &str) -> CmdResult<i32> {
+    let stacks = eval_slot_source(x, kind)?;
+    Ok(stacks.len() as i32)
 }
 
 /// `LootCommand.playerGive`: `Inventory.add` counts a drop when any part fits.
@@ -1025,24 +1293,176 @@ fn spawn_drops(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::game::cmd::exec;
+    use crate::game::cmd::source::Source;
     use crate::game::cmd::Commands;
+    use crate::game::entity::ai::misc_ent::{ItemFrameState, UtilityKind};
+    use rine_protocol::BlockPos;
+    use std::sync::{Arc, Mutex};
 
-    /// Grammar: single slot names and inline item modifiers parse at level 4.
-    /// Multi-slot names (`hotbar.*`) are left out: rine-command rejects them.
+    fn test_game(tag: &str) -> (Game, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rine_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = crate::config::Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            ..crate::config::Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        (Game::new(shared, new_rx, wake_rx, Arc::new(std::sync::atomic::AtomicBool::new(true))), dir)
+    }
+
+    fn run_cmd(g: &mut Game, line: &str) -> CmdResult<i32> {
+        let out = Arc::new(Mutex::new(Ok(0)));
+        let out2 = out.clone();
+        let s = Source::game_loop(g).with_callback(Some(Arc::new(move |_, ok, v| {
+            if let Ok(mut guard) = out2.lock() {
+                *guard = if ok { Ok(v) } else { Err(CmdError::key("fail")) };
+            }
+        })));
+        let ch = g.cmds.parse(line, 4)?;
+        let inp: Arc<str> = Arc::from(line);
+        exec::in_context(g, |g| exec::queue_command(g, inp, ch, s, None));
+        out.lock().map(|g| g.clone()).unwrap_or_else(|_| Err(CmdError::key("lock")))
+    }
+
+    /// Grammar: single slots, wildcard slot ranges (`hotbar.*`, `container.*`),
+    /// inline `SlotSource` SNBT, and inline item modifiers all parse at level 4.
     #[test]
     fn item_forms_parse() {
         rine_data::init();
         let mut c = Commands::new();
         let lines = [
             "item replace entity @s hotbar.0 with stone 5",
+            "item replace entity @s hotbar.* with stone 5",
             "item replace block 0 64 0 contents with stone",
+            "item replace block 0 64 0 container.* with stone",
             "item modify entity @s hotbar.0 {function:\"minecraft:set_count\",count:3}",
             "item modify entity @s hotbar.0 {function:\"set_count\",count:3}",
             "item replace entity @s hotbar.1 from entity @p hotbar.2 {function:\"minecraft:discard\"}",
             "loot give @s loot minecraft:blocks/stone",
+            "execute if items entity @s hotbar.* diamond",
+            "execute if items block 0 64 0 container.* diamond[count={min:1,max:5}]",
+            "execute if slots block 0 64 0 {type:\"minecraft:limit_slots\",slot_source:{type:\"minecraft:slot_range\",slots:\"container.*\"},limit:5}",
         ];
         for l in lines {
             assert!(c.parse(l, 4).is_ok(), "does not parse: {l}");
         }
+    }
+
+    #[test]
+    fn execute_if_items_and_slots_parity() {
+        rine_data::init();
+        let (mut g, dir) = test_game("exec_items_slots");
+        let data = rine_data::get();
+        let chest_st = data.blocks.default_state("minecraft:chest");
+        let stone_st = data.blocks.default_state("minecraft:stone");
+        let diamond = data.items.by_name("minecraft:diamond").expect("diamond").id;
+        let sword = data.items.by_name("minecraft:diamond_sword").expect("diamond_sword").id;
+        let bundle = data.items.by_name("minecraft:bundle").expect("bundle").id;
+        let stone_item = data.items.by_name("minecraft:stone").expect("stone").id;
+
+        // Ensure chunk (0, 0) is loaded and place a chest at (0, 64, 0) and stone at (1, 64, 0).
+        g.world.ensure_chunk(rine_world::ChunkPos::new(0, 0), 0);
+        let chest_pos = BlockPos::new(0, 64, 0);
+        g.world.set_block(chest_pos, chest_st);
+        g.world.set_block(BlockPos::new(1, 64, 0), stone_st);
+
+        let mut damaged_sword = Stack::new(sword, 1);
+        damaged_sword.damage = 15;
+        let mut custom_stone = Stack::new(stone_item, 3);
+        custom_stone.set_component_nbt(components::ids().custom_data, Tag::Compound(vec![("quest".into(), Tag::Byte(1))]));
+        let mut filled_bundle = Stack::new(bundle, 1);
+        filled_bundle.set_bundle_contents(&[Stack::new(diamond, 2), Stack::new(stone_item, 4)], -1);
+
+        let mut chest_items = vec![Stack::EMPTY; 27];
+        chest_items[0] = Stack::new(diamond, 5);
+        chest_items[1] = Stack::new(diamond, 2);
+        chest_items[2] = damaged_sword;
+        chest_items[3] = custom_stone;
+        chest_items[4] = filled_bundle;
+        crate::game::containers::set_block_items(&mut g, chest_pos, chest_items);
+
+        // 1. Block container: `execute if/unless slots` & `execute if/unless items`
+        assert_eq!(run_cmd(&mut g, "execute if slots block 0 64 0 container.*").unwrap(), 27);
+        assert_eq!(run_cmd(&mut g, "execute if slots block 0 64 0 container.0").unwrap(), 1);
+        assert!(run_cmd(&mut g, "execute if slots block 1 64 0 container.*").is_err());
+        assert!(run_cmd(&mut g, "execute unless slots block 1 64 0 container.*").is_err());
+
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.* diamond").unwrap(), 7);
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.0 diamond").unwrap(), 5);
+        assert!(run_cmd(&mut g, "execute if items block 0 64 0 container.* emerald").is_err());
+        assert_eq!(run_cmd(&mut g, "execute unless items block 0 64 0 container.* emerald").unwrap(), 1);
+        assert!(run_cmd(&mut g, "execute unless items block 0 64 0 container.* diamond").is_err());
+
+        // 2. ItemPredicate pseudo-component `count` and sub-predicates (`count~`, `damage~`, `custom_data~`)
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.* diamond[count=5]").unwrap(), 5);
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.* diamond[count={min:1,max:3}]").unwrap(), 2);
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.* diamond[count~{min:4}]").unwrap(), 5);
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.* diamond_sword[damage~{damage:{min:10,max:20}}]").unwrap(), 1);
+        assert!(run_cmd(&mut g, "execute if items block 0 64 0 container.* diamond_sword[damage~{damage:{min:50}}]").is_err());
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.* stone[custom_data~{quest:1b}]").unwrap(), 3);
+        assert!(run_cmd(&mut g, "execute if items block 0 64 0 container.* stone[custom_data~{quest:2b}]").is_err());
+
+        // 3. Inline `SlotSource` types: `empty`, `limit_slots`, `filtered`, `group`, `contents`
+        assert!(run_cmd(&mut g, "execute if slots block 0 64 0 {type:\"minecraft:empty\"}").is_err());
+        assert_eq!(run_cmd(&mut g, "execute unless slots block 0 64 0 {type:\"minecraft:empty\"}").unwrap(), 1);
+        assert_eq!(
+            run_cmd(&mut g, "execute if slots block 0 64 0 {type:\"minecraft:limit_slots\",slot_source:{type:\"minecraft:slot_range\",slots:\"container.*\"},limit:5}").unwrap(),
+            5
+        );
+        assert_eq!(
+            run_cmd(&mut g, "execute if slots block 0 64 0 {type:\"minecraft:filtered\",slot_source:{type:\"minecraft:slot_range\",slots:\"container.*\"},item_filter:{items:\"minecraft:diamond\",count:{min:4}}}").unwrap(),
+            1
+        );
+        assert_eq!(
+            run_cmd(&mut g, "execute if slots block 0 64 0 [{type:\"minecraft:slot_range\",slots:\"container.0\"},{type:\"minecraft:slot_range\",slots:\"container.1\"}]").unwrap(),
+            2
+        );
+        assert_eq!(
+            run_cmd(&mut g, "execute if items block 0 64 0 {type:\"minecraft:contents\",slot_source:{type:\"minecraft:slot_range\",slots:\"container.4\"},component:\"minecraft:bundle_contents\"} diamond").unwrap(),
+            2
+        );
+
+        // 4. Entity slots: ItemEntity, ItemFrame, Mob equipment, and empty selector error
+        assert!(run_cmd(&mut g, "execute if items entity @e[type=cow] weapon.* diamond").is_err());
+
+        entity::spawn_item(&mut g, [0.5, 65.0, 0.5], [0.0; 3], Stack::new(diamond, 4), 0);
+        assert_eq!(run_cmd(&mut g, "execute if slots entity @e[type=item] contents").unwrap(), 1);
+        assert_eq!(run_cmd(&mut g, "execute if items entity @e[type=item] contents diamond").unwrap(), 4);
+        assert!(run_cmd(&mut g, "execute if slots entity @e[type=item] weapon.*").is_err());
+
+        let frame_ty = data.entities.id("item_frame").expect("item_frame") as u16;
+        let (frame_st, fpos, _) = ItemFrameState::place(false, [2, 65, 0], 3);
+        let frame_eid = g.alloc_eid();
+        g.entities.spawn(entity::Ent::new(frame_eid, uuid::Uuid::new_v4(), frame_ty, Kind::Utility(UtilityKind::ItemFrame(Box::new(frame_st))), fpos, [0.0; 3]));
+        assert_eq!(run_cmd(&mut g, "execute if slots entity @e[type=item_frame] contents").unwrap(), 1);
+        assert_eq!(run_cmd(&mut g, "item replace entity @e[type=item_frame] contents with diamond 8").unwrap(), 1);
+        assert_eq!(run_cmd(&mut g, "execute if items entity @e[type=item_frame] contents diamond").unwrap(), 1);
+
+        let zombie_ty = data.entities.id("zombie").expect("zombie") as u16;
+        let z_eid = g.alloc_eid();
+        let z_mob = Box::new(crate::game::entity::ai::MobState::new(zombie_ty));
+        g.entities.spawn(entity::Ent::new(z_eid, uuid::Uuid::new_v4(), zombie_ty, Kind::Mob(z_mob), [3.5, 65.0, 0.5], [0.0; 3]));
+        assert_eq!(run_cmd(&mut g, "execute if slots entity @e[type=zombie] weapon.*").unwrap(), 2);
+        assert_eq!(run_cmd(&mut g, "execute if slots entity @e[type=zombie] armor.*").unwrap(), 5);
+        assert_eq!(run_cmd(&mut g, "item replace entity @e[type=zombie] weapon.mainhand with diamond_sword").unwrap(), 1);
+        assert_eq!(run_cmd(&mut g, "execute if items entity @e[type=zombie] weapon.mainhand diamond_sword").unwrap(), 1);
+
+        // 5. Modifier form (`execute if/unless items ... run ...`)
+        assert_eq!(run_cmd(&mut g, "execute if items block 0 64 0 container.0 diamond run return 42").unwrap(), 42);
+        assert_eq!(run_cmd(&mut g, "execute unless items block 0 64 0 container.0 diamond run return 42").unwrap(), 0);
+        assert_eq!(run_cmd(&mut g, "execute unless items block 0 64 0 container.0 emerald run return 42").unwrap(), 42);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

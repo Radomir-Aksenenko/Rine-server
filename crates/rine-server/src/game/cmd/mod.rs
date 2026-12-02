@@ -358,13 +358,14 @@ impl<'a> Ctx<'a> {
     pub fn block_pos_unchecked(&self, n: &str) -> [i32; 3] {
         self.coords(n).block_pos(&self.pose())
     }
-    /// `getLoadedBlockPos`: loaded chunk and inside build height.
+    /// `getLoadedBlockPos`: loaded chunk and inside build height of the source dimension.
     pub fn block_pos(&self, n: &str) -> CmdResult<[i32; 3]> {
         let p = self.block_pos_unchecked(n);
-        if !self.g.world.is_loaded(p[0], p[2]) {
+        let dim = self.src.dim_id();
+        if !self.g.dim_world(dim).is_loaded(p[0], p[2]) {
             return Err(CmdError::key("argument.pos.unloaded"));
         }
-        if !(rine_world::MIN_Y..rine_world::MIN_Y + rine_world::HEIGHT).contains(&p[1]) {
+        if !(dim.min_y()..dim.min_y() + dim.height()).contains(&p[1]) {
             return Err(CmdError::key("argument.pos.outofworld"));
         }
         Ok(p)

@@ -1,0 +1,621 @@
+//! Multi-dimension orchestration: vanilla 26.3 Overworld, Nether, and End
+//! lifecycle, `C_LOGIN` / `C_RESPAWN` packets, cross-dimension player & entity
+//! teleportation, portals, and the Ender Dragon fight.
+
+pub mod dragon;
+pub mod portal;
+#[cfg(test)]
+mod tests;
+
+use super::Game;
+use crate::out;
+use bytes::BytesMut;
+use rine_protocol::Writer;
+use rine_world::{ChunkPos, DimensionId};
+
+/// `ClientboundRespawnPacket.KEEP_ALL_DATA` (portal travel / End credits return)
+pub const KEEP_ALL_DATA: u8 = 3;
+
+/// Level event `SOUND_PORTAL_TRAVEL` (`LevelEvent.SOUND_PORTAL_TRAVEL = 1032`).
+const LEVEL_EVENT_PORTAL_TRAVEL: i32 = 1032;
+
+/// Pre-resolved per-dimension registry ids (`dimension_type` and `world_clock`).
+#[derive(Clone, Debug)]
+pub struct DimMeta {
+    pub dim_type_ids: [u32; DimensionId::COUNT],
+    pub clock_ids: [Vec<u32>; DimensionId::COUNT],
+    pub hashed_seed: i64,
+}
+
+impl DimMeta {
+    pub fn new(world_seed: i64) -> Self {
+        let regs = &rine_data::get().registries;
+        let dim_reg = regs.synced("minecraft:dimension_type");
+        let clk_reg = regs.synced("minecraft:world_clock");
+        let mut dim_type_ids = [0u32; DimensionId::COUNT];
+        let mut clock_ids: [Vec<u32>; DimensionId::COUNT] = Default::default();
+        for dim in DimensionId::ALL {
+            let idx = dim.index();
+            dim_type_ids[idx] = dim_reg.id(dim.dim_type_key()).unwrap_or(0);
+            if let Some(ck) = dim.default_clock_key() {
+                clock_ids[idx] = clk_reg.id(ck).into_iter().collect();
+            }
+        }
+        Self {
+            dim_type_ids,
+            clock_ids,
+            // Vanilla `BiomeManager.obfuscateSeed`: first 8 bytes (LE) of SHA-256(seed.to_le_bytes()).
+            hashed_seed: rine_worldgen::overworld::biome::obfuscate_seed(world_seed),
+        }
+    }
+
+    #[inline]
+    pub fn dim_type_id(&self, dim: DimensionId) -> u32 {
+        self.dim_type_ids[dim.index()]
+    }
+
+    #[inline]
+    pub fn clocks(&self, dim: DimensionId) -> &[u32] {
+        &self.clock_ids[dim.index()]
+    }
+}
+
+/// Optional flags for `CommonPlayerSpawnInfo` (`previousGameType`, `isDebug`, `isFlat`, `lastDeathLocation`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpawnInfoFlags {
+    pub previous_gamemode: Option<u8>,
+    pub is_debug: bool,
+    pub is_flat: bool,
+    pub last_death_location: Option<(DimensionId, rine_protocol::BlockPos)>,
+}
+
+/// Extra flags for `ClientboundLoginPacket` (`isHardcore`, `reducedDebugInfo`, `showDeathScreen`, `doLimitedCrafting`).
+#[derive(Clone, Copy, Debug)]
+pub struct LoginFlags {
+    pub is_hardcore: bool,
+    pub reduced_debug_info: bool,
+    pub show_death_screen: bool,
+    pub do_limited_crafting: bool,
+    pub enforces_secure_chat: bool,
+    pub spawn: SpawnInfoFlags,
+}
+
+impl Default for LoginFlags {
+    fn default() -> Self {
+        Self {
+            is_hardcore: false,
+            reduced_debug_info: false,
+            show_death_screen: true,
+            do_limited_crafting: false,
+            enforces_secure_chat: false,
+            spawn: SpawnInfoFlags::default(),
+        }
+    }
+}
+
+/// Writes `CommonPlayerSpawnInfo` (vanilla 26.3 `CommonPlayerSpawnInfo.STREAM_CODEC`).
+pub fn write_common_spawn_info(
+    b: &mut BytesMut,
+    meta: &DimMeta,
+    dim: DimensionId,
+    gamemode: u8,
+    portal_cooldown: i32,
+) {
+    write_common_spawn_info_with(b, meta, dim, gamemode, portal_cooldown, SpawnInfoFlags::default());
+}
+
+/// Writes `CommonPlayerSpawnInfo` with explicit `SpawnInfoFlags` (`previousGameType`, `lastDeathLocation`, etc.).
+pub fn write_common_spawn_info_with(
+    b: &mut BytesMut,
+    meta: &DimMeta,
+    dim: DimensionId,
+    gamemode: u8,
+    portal_cooldown: i32,
+    flags: SpawnInfoFlags,
+) {
+    b.w_varint(meta.dim_type_id(dim) as i32);
+    b.w_str(dim.key());
+    b.w_i64(meta.hashed_seed);
+    b.w_varint(gamemode as i32);
+    // Vanilla `GameType.OPTIONAL_STREAM_CODEC` (`ByteBufCodecs.OPTIONAL_VAR_INT`): None => 0, Some(id) => id + 1.
+    b.w_varint(flags.previous_gamemode.map_or(0, |gm| gm as i32 + 1));
+    b.w_bool(flags.is_debug);
+    b.w_bool(flags.is_flat);
+    match flags.last_death_location {
+        Some((death_dim, pos)) => {
+            b.w_bool(true);
+            b.w_str(death_dim.key());
+            b.w_pos(pos);
+        }
+        None => b.w_bool(false),
+    }
+    b.w_varint(portal_cooldown.max(0));
+    b.w_varint(dim.sea_level());
+}
+
+/// Writes `ClientboundLoginPacket` listing all 3 vanilla dimensions and spawning into `dim`.
+pub fn write_login_body(
+    b: &mut BytesMut,
+    meta: &DimMeta,
+    eid: i32,
+    dim: DimensionId,
+    max_players: i32,
+    view: i32,
+    sim_dist: i32,
+    gamemode: u8,
+    portal_cooldown: i32,
+    online_mode: bool,
+) {
+    write_login_body_with(b, meta, eid, dim, max_players, view, sim_dist, gamemode, portal_cooldown, online_mode, LoginFlags::default());
+}
+
+/// Writes `ClientboundLoginPacket` with full vanilla `LoginFlags` (`isHardcore`, gamerule flags, `SpawnInfoFlags`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_login_body_with(
+    b: &mut BytesMut,
+    meta: &DimMeta,
+    eid: i32,
+    dim: DimensionId,
+    max_players: i32,
+    view: i32,
+    sim_dist: i32,
+    gamemode: u8,
+    portal_cooldown: i32,
+    online_mode: bool,
+    flags: LoginFlags,
+) {
+    b.w_i32(eid);
+    b.w_bool(flags.is_hardcore);
+    b.w_varint(DimensionId::COUNT as i32);
+    for d in DimensionId::ALL {
+        b.w_str(d.key());
+    }
+    b.w_varint(max_players);
+    b.w_varint(view);
+    b.w_varint(sim_dist);
+    b.w_bool(flags.reduced_debug_info);
+    b.w_bool(flags.show_death_screen);
+    b.w_bool(flags.do_limited_crafting);
+    write_common_spawn_info_with(b, meta, dim, gamemode, portal_cooldown, flags.spawn);
+    b.w_bool(online_mode);
+    b.w_bool(flags.enforces_secure_chat);
+}
+
+/// Builds `ClientboundRespawnPacket` (`CommonPlayerSpawnInfo` + `dataToKeep`).
+pub fn respawn_packet(
+    meta: &DimMeta,
+    dim: DimensionId,
+    gamemode: u8,
+    portal_cooldown: i32,
+    data_to_keep: u8,
+) -> BytesMut {
+    respawn_packet_with(meta, dim, gamemode, portal_cooldown, data_to_keep, SpawnInfoFlags::default())
+}
+
+/// Builds `ClientboundRespawnPacket` with explicit `SpawnInfoFlags`.
+pub fn respawn_packet_with(
+    meta: &DimMeta,
+    dim: DimensionId,
+    gamemode: u8,
+    portal_cooldown: i32,
+    data_to_keep: u8,
+    flags: SpawnInfoFlags,
+) -> BytesMut {
+    rine_protocol::frame::packet(rine_protocol::ids::play::C_RESPAWN, |b| {
+        write_common_spawn_info_with(b, meta, dim, gamemode, portal_cooldown, flags);
+        b.w_i8(data_to_keep as i8);
+    })
+}
+
+/// Cross-dimension player transition matching vanilla `ServerPlayer.teleport` packet sequence.
+/// Also handles same-dimension respawn when `force_respawn` is true (e.g. death respawn).
+pub fn change_dimension(
+    g: &mut Game,
+    slot: usize,
+    target_dim: DimensionId,
+    pos: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    data_to_keep: u8,
+    play_portal_sound: bool,
+    force_respawn: bool,
+) {
+    let Some((old_dim, eid, gm, prev_gm, last_death, op_level, old_loaded, portal_cd)) =
+        g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+            let old_loaded: Vec<ChunkPos> = p.loaded.iter().copied().collect();
+            (p.dim, p.eid, p.gamemode, p.previous_gamemode, p.last_death_location, g.op_level_of(&p.name), old_loaded, p.portal_cooldown)
+        })
+    else {
+        return;
+    };
+
+    if old_dim == target_dim && !force_respawn {
+        if let Some(p) = g.player(slot) {
+            p.fall_distance = 0.0;
+            p.vel = [0.0; 3];
+            p.teleport(pos[0], pos[1], pos[2], yaw, pitch);
+            if play_portal_sound {
+                p.send(out::level_event(
+                    LEVEL_EVENT_PORTAL_TRAVEL,
+                    rine_protocol::BlockPos::new(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32),
+                    0,
+                ));
+            }
+        }
+        return;
+    }
+
+    // 1. Remove player from old dimension's chunk viewers and despawn from old-dimension trackers.
+    let tick = g.tick;
+    let old_world = g.dim_world_mut(old_dim);
+    for cp in &old_loaded {
+        old_world.remove_viewer(*cp, slot, tick);
+    }
+    let rm_frame = out::frame(out::remove_entities(&[eid]));
+    for (s, other) in g.players.iter_mut().enumerate() {
+        let Some(o) = other.as_mut() else { continue };
+        if s != slot && o.tracked.remove(&eid) {
+            o.out.push(rm_frame.clone());
+        }
+    }
+
+    // Remove End dragon boss bar when leaving The End.
+    if old_dim == DimensionId::End && target_dim != DimensionId::End {
+        g.dragon_fight.remove_player(g.players[slot].as_mut());
+    }
+
+    // 2. Ensure target destination chunk exists so the player lands safely on solid ground.
+    let target_cp = ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32);
+    g.dim_world_mut(target_dim).ensure_chunk(target_cp, tick);
+
+    // 3. Update player state and emit vanilla `ServerPlayer.teleport` packet sequence.
+    let diff_frame = super::cmd::commands::world::difficulty_frame(g);
+    let spawn_frame = super::cmd::commands::world::default_spawn_frame(g);
+    let spawn_flags = SpawnInfoFlags {
+        previous_gamemode: prev_gm,
+        is_debug: g.world.generator.is_debug(),
+        is_flat: g.world.generator.is_flat(),
+        last_death_location: last_death,
+    };
+    let respawn_pkt = respawn_packet_with(&g.dim_meta, target_dim, gm, portal_cd, data_to_keep, spawn_flags);
+    let (clk_time, clk_rate) = super::cmd::commands::world::dim_clock_state(g, target_dim);
+    let time_pkt = out::set_time(g.tick as i64, clk_time, g.dim_meta.clocks(target_dim), clk_rate);
+    let xp_snap = super::cmd::commands::experience::snapshot(g, eid);
+    let xp_pkt = super::cmd::commands::experience::set_packet(xp_snap.0, xp_snap.1, xp_snap.2);
+
+    if old_dim == DimensionId::Overworld && target_dim == DimensionId::Nether {
+        if let Some(p) = g.player(slot) {
+            p.entered_nether_pos = Some(p.pos);
+        }
+    }
+
+    if let Some(p) = g.player(slot) {
+        p.dim = target_dim;
+        p.loaded.clear();
+        p.queue.clear();
+        p.stream_prev = None;
+        p.stream_dirty = true;
+        p.tracked.clear();
+        p.vis_chunk = None;
+        p.unacked = 0;
+        p.max_unacked = 1;
+        p.fall_distance = 0.0;
+        p.vel = [0.0; 3];
+        p.in_portal_this_tick = false;
+        p.portal_entry = None;
+        p.portal_ticks = 0;
+        p.won_game = false;
+
+        // Core respawn + difficulty + permissions
+        p.send(respawn_pkt);
+        p.send_frame(diff_frame);
+        p.send(out::entity_event(eid, 24 + op_level as i8));
+
+        // Position + waiting for chunks + chunk cache center
+        p.teleport(pos[0], pos[1], pos[2], yaw, pitch);
+        p.send(out::game_event(13, 0.0));
+        let c = p.chunk();
+        p.center = c;
+        p.send(out::chunk_center(c.x, c.z));
+
+        // Abilities, time, default spawn, health, XP, inventory, held slot
+        let ab = p.abilities_packet();
+        p.send(ab);
+        p.send(time_pkt);
+        p.send_frame(spawn_frame);
+        p.send(out::set_health(p.health, p.food, p.saturation));
+        p.send(xp_pkt);
+        let inv = p.inventory_packet();
+        p.send(inv);
+        p.send(out::set_held_slot(p.held as i32));
+
+        // Weather sync: dimensions with weather restore rain/thunder; Nether & End clear weather.
+        if !super::cmd::commands::world::dim_can_have_weather(target_dim) {
+            p.send(out::game_event(2, 0.0)); // ClientboundGameEventPacket.STOP_RAINING = 2
+            p.send(out::game_event(7, 0.0)); // RAIN_LEVEL_CHANGE 0
+            p.send(out::game_event(8, 0.0)); // THUNDER_LEVEL_CHANGE 0
+        }
+
+        if play_portal_sound {
+            p.send(out::level_event(
+                LEVEL_EVENT_PORTAL_TRAVEL,
+                rine_protocol::BlockPos::new(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32),
+                0,
+            ));
+        }
+    }
+
+    // Re-sync weather (Overworld) and border and active effects.
+    if target_dim == DimensionId::Overworld {
+        super::cmd::commands::world::sync_weather_to(g, slot);
+    }
+    super::cmd::commands::world::sync_border_to(g, slot);
+    super::cmd::commands::effect::resend_active(g, slot);
+    super::track::equipment_changed(g, slot);
+    super::track::flags_changed(g, slot);
+
+    // Pre-request immediate 3x3 around destination so streaming starts on this very tick.
+    let w = g.dim_world_mut(target_dim);
+    for dx in -1..=1 {
+        for dz in -1..=1 {
+            w.request(ChunkPos::new(target_cp.x + dx, target_cp.z + dz));
+        }
+    }
+
+    // Trigger changed_dimension + location advancements (`story/enter_the_nether`, `story/enter_the_end`, `nether/root`, `end/root`).
+    if old_dim != target_dim {
+        check_dimension_advancements(g, slot, old_dim, target_dim);
+    }
+
+    // If entering The End, initialize dragon fight state immediately.
+    if target_dim == DimensionId::End {
+        dragon::on_player_enter_end(g);
+    }
+}
+
+/// Moves a non-player entity cleanly into `target_dim` at `(pos, vel, rot)`.
+pub fn teleport_entity_dimension(
+    g: &mut Game,
+    eid: i32,
+    target_dim: DimensionId,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    rot: [f32; 2],
+) {
+    let Some(idx) = g.entities.slot_of(eid) else { return };
+    let old_dim = g.entities.list[idx].dim;
+    if old_dim != target_dim {
+        let rm_frame = out::frame(out::remove_entities(&[eid]));
+        for p in g.players.iter_mut().flatten() {
+            if p.tracked.remove(&eid) {
+                p.out.push(rm_frame.clone());
+            }
+        }
+    }
+    let cp = ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32);
+    let tick = g.tick;
+    g.dim_world_mut(target_dim).ensure_chunk(cp, tick);
+    if let Some(e) = g.entities.list.get_mut(idx) {
+        if e.eid == eid && !e.removed {
+            e.dim = target_dim;
+            e.pos = pos;
+            e.sent_pos = pos;
+            e.vel = vel;
+            e.sent_vel = vel;
+            e.rot = rot;
+            e.portal_cooldown = 300;
+            g.entities.fresh.push(eid);
+        }
+    }
+}
+
+/// Per-tick dimension systems: portals (Nether, End, End Gateway) and End Dragon Fight.
+pub fn tick(g: &mut Game) {
+    portal::tick(g);
+    dragon::tick(g);
+}
+
+/// Polls finished chunk loads, entity spawns, and cross-chunk lighting across all 3 dimensions.
+pub fn poll_worlds(g: &mut Game) {
+    let spawn_mobs = g.rules.bool("spawn_mobs");
+    let tick = g.tick;
+    let world_seed = g.world_seed;
+    for dim in DimensionId::ALL {
+        let loaded = g.dim_world_mut(dim).collect_loaded(tick);
+        for &cp in &loaded {
+            super::blocks::sculk::on_chunk_loaded(g, dim, cp);
+            if dim == DimensionId::Overworld {
+                super::blockinv::chunk_loaded(g, cp);
+            }
+        }
+        let (world, entities, next_eid, ent_meta) = match dim {
+            DimensionId::Overworld => (&mut g.world, &mut g.entities, &mut g.next_eid, &mut g.ent_meta),
+            DimensionId::Nether => (&mut g.extra_worlds[0], &mut g.entities, &mut g.next_eid, &mut g.ent_meta),
+            DimensionId::End => (&mut g.extra_worlds[1], &mut g.entities, &mut g.next_eid, &mut g.ent_meta),
+        };
+        world.apply_loaded_entities(entities, next_eid, ent_meta, spawn_mobs, world_seed);
+        let lit = g.dim_world_mut(dim).pump_light();
+        for (frame, cp) in lit {
+            g.send_chunk_viewers_dim(dim, cp, &frame);
+        }
+    }
+}
+
+/// Settles neighbor updates and drains block change packets for Nether and End.
+pub fn settle_extra_worlds(g: &mut Game) {
+    for dim in [DimensionId::Nether, DimensionId::End] {
+        if g.dim_world(dim).has_settle_work() {
+            super::neighbors::settle_dim(g, dim);
+            let changes = g.dim_world_mut(dim).drain_changes();
+            for (frame, cp) in changes {
+                g.send_chunk_viewers_dim(dim, cp, &frame);
+            }
+        }
+    }
+}
+
+/// Unloads idle chunks and queues entity snapshots for Nether and End, keeping per-dim forced chunks.
+pub fn unload_extra_worlds(g: &mut Game) {
+    let tick = g.tick;
+    for (idx, dim) in [(0usize, DimensionId::Nether), (1usize, DimensionId::End)] {
+        let forced = g.cs.world.forced.get(&dim);
+        let unloaded = g.extra_worlds[idx].unload_idle(tick, |cp| {
+            forced.is_some_and(|set| set.contains(&cp.pack()))
+        });
+        if !unloaded.is_empty() {
+            for (cp, tags) in super::entity_data::unload_chunk_entities_in(&mut g.entities, &g.ent_meta, dim, &unloaded) {
+                g.extra_worlds[idx].queue_entity_save(cp, tags);
+            }
+        }
+    }
+}
+
+/// Snapshots entities and saves all dirty chunks across all 3 dimensions.
+pub fn save_all_worlds(g: &mut Game) {
+    for dim in DimensionId::ALL {
+        let loaded_chunks: Vec<ChunkPos> = g.dim_world(dim).chunks.keys().copied().collect();
+        for (cp, tags) in super::entity_data::snapshot_chunk_entities_in(&g.entities, &g.ent_meta, dim, loaded_chunks) {
+            g.dim_world_mut(dim).queue_entity_save(cp, tags);
+        }
+        g.dim_world_mut(dim).save_all();
+    }
+}
+
+/// Vanilla `ServerChunkCache.tickSpawningChunk`: updates `chunk.inhabited_time` and
+/// `chunk.last_update` across Overworld, Nether, and End using reusable scratch storage.
+pub fn tick_chunk_times(g: &mut Game) {
+    let game_time = g.tick as i64;
+    let mut pc_vec = std::mem::take(&mut g.entities.spawn_near_scratch.pc_vec);
+    for dim in DimensionId::ALL {
+        pc_vec.clear();
+        for p in g.players.iter().flatten() {
+            if p.dim == dim && p.gamemode != 3 {
+                let c = p.chunk();
+                if !pc_vec.contains(&c) {
+                    pc_vec.push(c);
+                }
+            }
+        }
+        g.dim_world_mut(dim).tick_inhabited_time(&pc_vec, game_time);
+    }
+    g.entities.spawn_near_scratch.pc_vec = pc_vec;
+}
+
+fn check_dimension_advancements(g: &mut Game, slot: usize, old_dim: DimensionId, dim: DimensionId) {
+    let Some((pos, gm)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.pos, p.gamemode)) else { return };
+    if gm == 3 {
+        return;
+    }
+    let (bx, by, bz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+    let biome_id = g.dim_world(dim).biome_at(bx, by, bz) as u16;
+    let from_id = old_dim.index() as u8;
+    let to_id = dim.index() as u8;
+    let mut completed = Vec::new();
+    if let Some(p) = g.player(slot) {
+        completed.extend(p.advancements.on_changed_dimension(from_id, to_id));
+        completed.extend(p.advancements.on_location(biome_id, to_id));
+    }
+    if !completed.is_empty() {
+        g.finish_advancements(slot, completed, true);
+    }
+}
+
+pub(super) fn cached_chunk_center(cache: &mut Option<(ChunkPos, i32, bytes::Bytes)>, c: ChunkPos, th: i32) -> bytes::Bytes {
+    if let Some((cc, cth, f)) = cache {
+        if *cc == c && *cth == th {
+            return f.clone();
+        }
+    }
+    let f = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_CENTER, th, |b| {
+        b.w_varint(c.x);
+        b.w_varint(c.z);
+    })
+    .0;
+    *cache = Some((c, th, f.clone()));
+    f
+}
+
+pub(super) fn chunk_batch_start_frame() -> bytes::Bytes {
+    static CACHE: std::sync::OnceLock<[bytes::Bytes; 2]> = std::sync::OnceLock::new();
+    let pair = CACHE.get_or_init(|| {
+        let p = rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_START, |_| {});
+        [rine_protocol::frame::encode_frame(&p, -1).0, rine_protocol::frame::encode_frame(&p, 256).0]
+    });
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if th < 0 {
+        pair[0].clone()
+    } else if th >= 16 {
+        pair[1].clone()
+    } else {
+        out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_START, |_| {}))
+    }
+}
+
+pub(super) fn chunk_batch_finished_frame(count: usize) -> bytes::Bytes {
+    const MAX_CACHED: usize = 64;
+    static CACHE: std::sync::OnceLock<[Vec<bytes::Bytes>; 2]> = std::sync::OnceLock::new();
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if count <= MAX_CACHED && (th < 0 || th >= 16) {
+        let pair = CACHE.get_or_init(|| {
+            let build = |mode_th: i32| -> Vec<bytes::Bytes> {
+                (0..=MAX_CACHED)
+                    .map(|n| {
+                        let p = rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_FINISHED, |b| {
+                            b.w_varint(n as i32);
+                        });
+                        rine_protocol::frame::encode_frame(&p, mode_th).0
+                    })
+                    .collect()
+            };
+            [build(-1), build(256)]
+        });
+        return pair[usize::from(th >= 0)][count].clone();
+    }
+    out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_CHUNK_BATCH_FINISHED, |b| {
+        b.w_varint(count as i32);
+    }))
+}
+
+pub(super) fn game_event_chunks_frame() -> bytes::Bytes {
+    static CACHE: std::sync::OnceLock<[bytes::Bytes; 2]> = std::sync::OnceLock::new();
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if th < 0 || th >= 16 {
+        let pair = CACHE.get_or_init(|| {
+            let p = out::game_event(13, 0.0);
+            [rine_protocol::frame::encode_frame(&p, -1).0, rine_protocol::frame::encode_frame(&p, 256).0]
+        });
+        return pair[usize::from(th >= 0)].clone();
+    }
+    out::frame(out::game_event(13, 0.0))
+}
+
+pub(super) fn welcome_frame() -> bytes::Bytes {
+    static CACHE: std::sync::OnceLock<[bytes::Bytes; 2]> = std::sync::OnceLock::new();
+    let make = || {
+        let welcome = rine_protocol::text::Text::plain("Добро пожаловать на ")
+            .color("gray")
+            .push(rine_protocol::text::Text::plain("Rine").color("gold").bold())
+            .push(rine_protocol::text::Text::plain(". /help для списка команд").color("gray"));
+        out::system_chat(&welcome, false)
+    };
+    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+    if th < 0 || th >= 256 {
+        let pair = CACHE.get_or_init(|| {
+            let p = make();
+            [rine_protocol::frame::encode_frame(&p, -1).0, rine_protocol::frame::encode_frame(&p, 256).0]
+        });
+        return pair[usize::from(th >= 0)].clone();
+    }
+    out::frame(make())
+}
+
+/// Vanilla `PlayerList.placeNewPlayer` join broadcast (`multiplayer.player.joined`
+/// or `multiplayer.player.joined.renamed` when the UUID's cached name changed).
+pub(super) fn join_message(name: &str, prev_name: Option<String>) -> rine_protocol::text::Text {
+    let display = rine_protocol::text::Text::plain(name.to_string()).insertion(name.to_string());
+    match prev_name {
+        Some(old) => rine_protocol::text::Text::tr("multiplayer.player.joined.renamed", vec![display, rine_protocol::text::Text::plain(old)]),
+        None => rine_protocol::text::Text::tr("multiplayer.player.joined", vec![display]),
+    }
+    .color("yellow")
+}

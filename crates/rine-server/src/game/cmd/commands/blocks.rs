@@ -5,7 +5,7 @@
 //! per section. Neighbour updates run from the settle pass of the tick, so
 //! `strict` only drops the positions this command queued for that pass.
 
-use crate::game::cmd::commands::execute::block_test;
+use crate::game::cmd::commands::execute::block_test_dim;
 use crate::game::cmd::{lit, Commands, Ctx};
 use crate::game::{containers, entity, loot, Game};
 use crate::out;
@@ -16,9 +16,8 @@ use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
 use rine_protocol::BlockPos;
 use rine_world::chunk::BlockEntity;
-use rine_world::{ChunkPos, MAX_Y, MIN_Y, SECTIONS};
+use rine_world::{ChunkPos, DimensionId};
 
-const OVERWORLD: &str = "minecraft:overworld";
 const BIOME_REG: &str = "minecraft:worldgen/biome";
 
 pub fn register(c: &mut Commands) {
@@ -95,8 +94,8 @@ fn bp(p: [i32; 3]) -> BlockPos {
 }
 
 #[inline]
-fn in_world_y(y: i32) -> bool {
-    (MIN_Y..=MAX_Y).contains(&y)
+fn in_world_y(dim: DimensionId, y: i32) -> bool {
+    (dim.min_y()..=dim.max_y()).contains(&y)
 }
 
 #[inline]
@@ -124,8 +123,8 @@ fn clean_nbt(t: &Tag) -> Tag {
     }
 }
 
-fn remove_be(g: &mut Game, p: [i32; 3]) {
-    let Some(slot) = g.world.chunks.get_mut(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return };
+fn remove_be(g: &mut Game, dim: DimensionId, p: [i32; 3]) {
+    let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return };
     if slot.chunk.block_entities.is_empty() {
         return;
     }
@@ -138,8 +137,8 @@ fn remove_be(g: &mut Game, p: [i32; 3]) {
     }
 }
 
-fn set_be(g: &mut Game, p: [i32; 3], type_id: u32, nbt: Tag) {
-    let Some(slot) = g.world.chunks.get_mut(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return };
+fn set_be(g: &mut Game, dim: DimensionId, p: [i32; 3], type_id: u32, nbt: Tag) {
+    let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return };
     let (lx, lz, y) = ((p[0] & 15) as u8, (p[2] & 15) as u8, p[1] as i16);
     slot.chunk.block_entities.retain(|b| !(b.x == lx && b.z == lz && b.y == y));
     slot.chunk.block_entities.push(BlockEntity { x: lx, y, z: lz, type_id, nbt: Some(nbt) });
@@ -147,48 +146,55 @@ fn set_be(g: &mut Game, p: [i32; 3], type_id: u32, nbt: Tag) {
     slot.chunk.dirty = true;
 }
 
-/// Block entity at `p`: its type and saved NBT.
-fn be_at(g: &Game, p: [i32; 3]) -> Option<(u32, Tag)> {
-    let slot = g.world.chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4))?;
+/// Block entity at `p`: its type and saved NBT (with live container items overlaid).
+fn be_at(g: &Game, dim: DimensionId, p: [i32; 3]) -> Option<(u32, Tag)> {
+    let slot = g.dim_world(dim).chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4))?;
     let (lx, lz, y) = ((p[0] & 15) as u8, (p[2] & 15) as u8, p[1] as i16);
     let be = slot.chunk.block_entities.iter().find(|b| b.x == lx && b.z == lz && b.y == y)?;
-    Some((be.type_id, be.nbt.clone().unwrap_or_else(Tag::compound)))
+    let mut nbt = be.nbt.clone().unwrap_or_else(Tag::compound);
+    if dim == DimensionId::Overworld {
+        let pos = bp(p);
+        if let Some(items) = crate::game::containers::block_items(pos) {
+            crate::game::blockent::put(&mut nbt, "Items", crate::game::blockent::items_tag(&items));
+        }
+    }
+    Some((be.type_id, nbt))
 }
 
 /// Set a state like `level.setBlock(pos, state, flags)`: false when the
 /// chunk is not loaded or the state did not change. A changed position
 /// loses its old block entity.
-fn set_state(g: &mut Game, p: [i32; 3], state: u16) -> bool {
-    if !in_world_y(p[1]) || !g.world.is_loaded(p[0], p[2]) {
+fn set_state(g: &mut Game, dim: DimensionId, p: [i32; 3], state: u16) -> bool {
+    if !in_world_y(dim, p[1]) || !g.dim_world(dim).is_loaded(p[0], p[2]) {
         return false;
     }
-    let old = g.world.set_block(bp(p), state);
+    let old = g.dim_world_mut(dim).set_block(bp(p), state);
     if old == state {
         return false;
     }
-    remove_be(g, p);
+    remove_be(g, dim, p);
     true
 }
 
 /// `BlockInput.place`: the state, then the block entity NBT when the block
 /// has one. False when nothing changed.
-fn place(g: &mut Game, p: [i32; 3], state: u16, nbt: Option<&Tag>) -> bool {
-    if !set_state(g, p, state) {
+fn place(g: &mut Game, dim: DimensionId, p: [i32; 3], state: u16, nbt: Option<&Tag>) -> bool {
+    if !set_state(g, dim, p, state) {
         return false;
     }
     if let (Some(t), Some(ty)) = (nbt, be_type_id(state)) {
-        set_be(g, p, ty, clean_nbt(t));
+        set_be(g, dim, p, ty, clean_nbt(t));
     }
     true
 }
 
 /// `Level.destroyBlock(pos, true)`: break particles, loot, container
 /// contents, then air (or water for waterlogged blocks). False for air.
-fn destroy_block(g: &mut Game, p: [i32; 3]) -> bool {
-    if !g.world.is_loaded(p[0], p[2]) {
+fn destroy_block(g: &mut Game, dim: DimensionId, p: [i32; 3]) -> bool {
+    if !g.dim_world(dim).is_loaded(p[0], p[2]) {
         return false;
     }
-    let st = g.world.get_block(p[0], p[1], p[2]);
+    let st = g.dim_world(dim).get_block(p[0], p[1], p[2]);
     let blocks = &rine_data::get().blocks;
     if blocks.is_air(st) {
         return false;
@@ -203,15 +209,18 @@ fn destroy_block(g: &mut Game, p: [i32; 3]) -> bool {
         b.w_i32(st as i32);
         b.w_bool(false);
     });
-    g.send_chunk_viewers(ChunkPos::new(p[0] >> 4, p[2] >> 4), &f);
-    containers::block_removed(g, bp(p), st);
-    set_state(g, p, new);
+    g.send_chunk_viewers_dim(dim, ChunkPos::new(p[0] >> 4, p[2] >> 4), &f);
+    if dim == DimensionId::Overworld {
+        containers::block_removed(g, bp(p), st);
+    }
+    set_state(g, dim, p, new);
     let mut drops = Vec::new();
     loot::block_drops_into(st, 0, &mut drops);
     for (n, d) in drops.into_iter().enumerate() {
         let off = entity::rand_f64((p[0] as u64) ^ ((p[2] as u64) << 20) ^ ((p[1] as u64) << 40) ^ g.tick ^ n as u64);
-        entity::spawn_item(
+        entity::spawn_item_in(
             g,
+            dim,
             [p[0] as f64 + 0.25 + off * 0.5, p[1] as f64 + 0.25, p[2] as f64 + 0.25 + (1.0 - off) * 0.5],
             [(off - 0.5) * 0.2, 0.2, (0.5 - off) * 0.2],
             d,
@@ -233,19 +242,17 @@ fn volume(lo: [i32; 3], hi: [i32; 3]) -> i64 {
     (hi[0] - lo[0] + 1) as i64 * (hi[1] - lo[1] + 1) as i64 * (hi[2] - lo[2] + 1) as i64
 }
 
-fn check_dimension(x: &Ctx, arg: &str) -> CmdResult<()> {
+fn resolve_dimension(x: &Ctx, arg: &str) -> CmdResult<DimensionId> {
     let id = x.id(arg);
-    if id != OVERWORLD {
-        return Err(CmdError::tr("argument.dimension.invalid", vec![lit(id)]));
-    }
-    Ok(())
+    DimensionId::from_key(id).ok_or_else(|| CmdError::tr("argument.dimension.invalid", vec![lit(id)]))
 }
 
-/// `ChunkMap` loaded check for the chunks spanned by `lo..=hi`.
-fn chunks_loaded(g: &Game, lo: [i32; 3], hi: [i32; 3]) -> bool {
+/// `ChunkMap` loaded check for the chunks spanned by `lo..=hi` in `dim`.
+fn chunks_loaded(g: &Game, dim: DimensionId, lo: [i32; 3], hi: [i32; 3]) -> bool {
+    let w = g.dim_world(dim);
     for cz in (lo[2] >> 4)..=(hi[2] >> 4) {
         for cx in (lo[0] >> 4)..=(hi[0] >> 4) {
-            if !g.world.chunks.contains_key(&ChunkPos::new(cx, cz)) {
+            if !w.chunks.contains_key(&ChunkPos::new(cx, cz)) {
                 return false;
             }
         }
@@ -258,24 +265,25 @@ fn chunks_loaded(g: &Game, lo: [i32; 3], hi: [i32; 3]) -> bool {
 /// `SetBlockCommand.setBlock`. `keep` tests the target is air, `destroy`
 /// breaks the old block first, `strict` skips the neighbour pass.
 fn setblock(x: &mut Ctx, destroy: bool, keep: bool, strict: bool) -> CmdResult<i32> {
+    let dim = x.src.dim_id();
     let pos = x.block_pos("pos")?;
     let (state, nbt) = match x.arg("block") {
         Arg::Block(b) => (b.state, b.nbt.clone()),
         _ => return Err(CmdError::key("commands.setblock.failed")),
     };
     let g = &mut *x.g;
-    if keep && !is_air(g.world.get_block(pos[0], pos[1], pos[2])) {
+    if keep && !is_air(g.dim_world(dim).get_block(pos[0], pos[1], pos[2])) {
         return Err(CmdError::key("commands.setblock.failed"));
     }
     let mut place_needed = true;
     if destroy {
-        destroy_block(g, pos);
-        place_needed = !is_air(state) || !is_air(g.world.get_block(pos[0], pos[1], pos[2]));
+        destroy_block(g, dim, pos);
+        place_needed = !is_air(state) || !is_air(g.dim_world(dim).get_block(pos[0], pos[1], pos[2]));
     }
-    let mark = g.world.touched.len();
-    let placed = !place_needed || place(g, pos, state, nbt.as_ref());
+    let mark = g.dim_world(dim).touched.len();
+    let placed = !place_needed || place(g, dim, pos, state, nbt.as_ref());
     if strict {
-        g.world.touched.truncate(mark);
+        g.dim_world_mut(dim).touched.truncate(mark);
     }
     if !placed {
         return Err(CmdError::key("commands.setblock.failed"));
@@ -336,7 +344,8 @@ fn fill_cmd(x: &mut Ctx) -> CmdResult<i32> {
     if area > limit as i64 {
         return Err(CmdError::tr("commands.fill.toobig", vec![lit(limit), lit(area)]));
     }
-    let count = fill_blocks(&mut *x.g, lo, hi, state, nbt.as_ref(), mode, &filter, strict);
+    let dim = x.src.dim_id();
+    let count = fill_blocks(&mut *x.g, dim, lo, hi, state, nbt.as_ref(), mode, &filter, strict);
     if count == 0 {
         return Err(CmdError::key("commands.fill.failed"));
     }
@@ -346,13 +355,13 @@ fn fill_cmd(x: &mut Ctx) -> CmdResult<i32> {
 
 /// `FillCommand.fillBlocks` loop: x fastest, then y, then z (`betweenClosed`).
 #[allow(clippy::too_many_arguments)]
-fn fill_blocks(g: &mut Game, lo: [i32; 3], hi: [i32; 3], state: u16, nbt: Option<&Tag>, mode: FillMode, filter: &FillFilter, strict: bool) -> i32 {
-    let mark = g.world.touched.len();
+fn fill_blocks(g: &mut Game, dim: DimensionId, lo: [i32; 3], hi: [i32; 3], state: u16, nbt: Option<&Tag>, mode: FillMode, filter: &FillFilter, strict: bool) -> i32 {
+    let mark = g.dim_world(dim).touched.len();
     let air = air_state();
     let mut count = 0;
     for z in lo[2]..=hi[2] {
         for y in lo[1]..=hi[1] {
-            if !in_world_y(y) {
+            if !in_world_y(dim, y) {
                 continue;
             }
             let mut last_cx = i32::MIN;
@@ -361,7 +370,7 @@ fn fill_blocks(g: &mut Game, lo: [i32; 3], hi: [i32; 3], state: u16, nbt: Option
                 let cx = x >> 4;
                 if cx != last_cx {
                     last_cx = cx;
-                    chunk_loaded = g.world.is_loaded(x, z);
+                    chunk_loaded = g.dim_world(dim).is_loaded(x, z);
                 }
                 if !chunk_loaded {
                     continue;
@@ -369,14 +378,14 @@ fn fill_blocks(g: &mut Game, lo: [i32; 3], hi: [i32; 3], state: u16, nbt: Option
                 let p = [x, y, z];
                 let pass = match filter {
                     FillFilter::None => true,
-                    FillFilter::Air => is_air(g.world.get_block(x, y, z)),
-                    FillFilter::Block(pred) => block_test(g, pred, p),
+                    FillFilter::Air => is_air(g.dim_world(dim).get_block(x, y, z)),
+                    FillFilter::Block(pred) => block_test_dim(g, dim, pred, p),
                 };
                 if !pass {
                     continue;
                 }
                 let interior = x != lo[0] && x != hi[0] && y != lo[1] && y != hi[1] && z != lo[2] && z != hi[2];
-                let affected = mode == FillMode::Destroy && destroy_block(g, p);
+                let affected = mode == FillMode::Destroy && destroy_block(g, dim, p);
                 let target = match mode {
                     FillMode::Outline if interior => None,
                     FillMode::Hollow if interior => Some((air, None)),
@@ -389,7 +398,7 @@ fn fill_blocks(g: &mut Game, lo: [i32; 3], hi: [i32; 3], state: u16, nbt: Option
                         }
                     }
                     Some((st, t)) => {
-                        if place(g, p, st, t) || affected {
+                        if place(g, dim, p, st, t) || affected {
                             count += 1;
                         }
                     }
@@ -398,7 +407,7 @@ fn fill_blocks(g: &mut Game, lo: [i32; 3], hi: [i32; 3], state: u16, nbt: Option
         }
     }
     if strict {
-        g.world.touched.truncate(mark);
+        g.dim_world_mut(dim).touched.truncate(mark);
     }
     count
 }
@@ -427,15 +436,19 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
     let masked = path.split(' ').any(|t| t == "masked");
     let filtered = path.split(' ').any(|t| t == "filtered");
 
-    if x.has("sourceDimension") {
-        check_dimension(x, "sourceDimension")?;
-    }
-    let begin = x.block_pos("begin")?;
-    let end = x.block_pos("end")?;
-    if x.has("targetDimension") {
-        check_dimension(x, "targetDimension")?;
-    }
-    let dest = x.block_pos("destination")?;
+    let src_dim = if x.has("sourceDimension") {
+        resolve_dimension(x, "sourceDimension")?
+    } else {
+        x.src.dim_id()
+    };
+    let begin = x.block_pos_unchecked("begin");
+    let end = x.block_pos_unchecked("end");
+    let dst_dim = if x.has("targetDimension") {
+        resolve_dimension(x, "targetDimension")?
+    } else {
+        x.src.dim_id()
+    };
+    let dest = x.block_pos_unchecked("destination");
     let filter = if filtered {
         match x.arg("filter") {
             Arg::BlockPredicate(p) => Some((**p).clone()),
@@ -445,10 +458,10 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
         None
     };
 
-    // only the overworld exists, so source and target are always the same level
     let (from_lo, from_hi) = min_max(begin, end);
     let dest_hi = [dest[0] + from_hi[0] - from_lo[0], dest[1] + from_hi[1] - from_lo[1], dest[2] + from_hi[2] - from_lo[2]];
-    let overlaps = dest[0] <= from_hi[0]
+    let overlaps = src_dim == dst_dim
+        && dest[0] <= from_hi[0]
         && from_lo[0] <= dest_hi[0]
         && dest[1] <= from_hi[1]
         && from_lo[1] <= dest_hi[1]
@@ -463,7 +476,7 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
         return Err(CmdError::tr("commands.clone.toobig", vec![lit(limit), lit(area)]));
     }
     let g = &mut *x.g;
-    if !chunks_loaded(g, from_lo, from_hi) || !chunks_loaded(g, dest, dest_hi) {
+    if !chunks_loaded(g, src_dim, from_lo, from_hi) || !chunks_loaded(g, dst_dim, dest, dest_hi) {
         return Err(CmdError::key("argument.pos.unloaded"));
     }
 
@@ -486,10 +499,10 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
             for x in from_lo[0]..=from_hi[0] {
                 let src = [x, y, z];
                 let dst = [x + offset[0], y + offset[1], z + offset[2]];
-                let st = g.world.get_block(x, y, z);
+                let st = g.dim_world(src_dim).get_block(x, y, z);
                 let pass = match (masked, &filter) {
                     (true, _) => !is_air(st),
-                    (false, Some(pred)) => block_test(g, pred, src),
+                    (false, Some(pred)) => block_test_dim(g, src_dim, pred, src),
                     (false, None) => true,
                 };
                 if !pass {
@@ -501,10 +514,10 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
                 let cp = ChunkPos::new(x >> 4, z >> 4);
                 if cp != last_cp {
                     last_cp = cp;
-                    chunk_has_be = g.world.chunks.get(&cp).is_some_and(|s| !s.chunk.block_entities.is_empty());
+                    chunk_has_be = g.dim_world(src_dim).chunks.get(&cp).is_some_and(|s| !s.chunk.block_entities.is_empty());
                 }
                 if chunk_has_be {
-                    if let Some((ty, nbt)) = be_at(g, src) {
+                    if let Some((ty, nbt)) = be_at(g, src_dim, src) {
                         with_be.push((dst, st, ty, nbt));
                         continue;
                     }
@@ -518,10 +531,11 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
         }
     }
 
-    let mark = g.world.touched.len();
+    let mark_src = g.dim_world(src_dim).touched.len();
+    let mark_dst = g.dim_world(dst_dim).touched.len();
     if mode == CloneMode::Move {
         for p in clear {
-            set_state(g, p, air);
+            set_state(g, src_dim, p, air);
         }
     }
     // vanilla counts a position when the copy differs from the barrier it
@@ -531,27 +545,28 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
         if st != barrier {
             count += 1;
         }
-        set_state(g, dst, st);
+        set_state(g, dst_dim, dst, st);
     }
     for &(dst, st, _, _) in &with_be {
         if st != barrier {
             count += 1;
         }
-        set_state(g, dst, st);
+        set_state(g, dst_dim, dst, st);
     }
     for &(dst, st) in &other {
         if st != barrier {
             count += 1;
         }
-        set_state(g, dst, st);
+        set_state(g, dst_dim, dst, st);
     }
     for (dst, st, ty, nbt) in with_be {
         if be_type_id(st).is_some() {
-            set_be(g, dst, ty, nbt);
+            set_be(g, dst_dim, dst, ty, nbt);
         }
     }
     if strict {
-        g.world.touched.truncate(mark);
+        g.dim_world_mut(src_dim).touched.truncate(mark_src);
+        g.dim_world_mut(dst_dim).touched.truncate(mark_dst);
     }
     if count == 0 {
         return Err(CmdError::key("commands.clone.failed"));
@@ -594,10 +609,11 @@ fn fillbiome_cmd(x: &mut Ctx) -> CmdResult<i32> {
     if volume > limit as i64 {
         return Err(CmdError::tr("commands.fillbiome.toobig", vec![lit(limit), lit(volume)]));
     }
+    let dim = x.src.dim_id();
     let g = &mut *x.g;
     for cz in (lo[2] >> 4)..=(hi[2] >> 4) {
         for cx in (lo[0] >> 4)..=(hi[0] >> 4) {
-            if !g.world.chunks.contains_key(&ChunkPos::new(cx, cz)) {
+            if !g.dim_world(dim).chunks.contains_key(&ChunkPos::new(cx, cz)) {
                 return Err(CmdError::key("argument.pos.unloaded"));
             }
         }
@@ -617,20 +633,22 @@ fn fillbiome_cmd(x: &mut Ctx) -> CmdResult<i32> {
         }
     };
 
+    let min_y = dim.min_y();
+    let n_sec = dim.sections();
     let mut total: i32 = 0;
     let mut changed_chunks = Vec::new();
     for cz in (lo[2] >> 4)..=(hi[2] >> 4) {
         for cx in (lo[0] >> 4)..=(hi[0] >> 4) {
             let cp = ChunkPos::new(cx, cz);
-            let Some(slot) = g.world.chunks.get_mut(&cp) else { continue };
+            let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&cp) else { continue };
             let mut changed = 0;
-            for sy in 0..SECTIONS {
+            for sy in 0..n_sec.min(slot.chunk.sections.len()) {
                 let sec = &mut slot.chunk.sections[sy];
                 for qy in 0..4 {
                     for qz in 0..4 {
                         for qx in 0..4 {
                             let bx = cx * 16 + qx * 4;
-                            let by = MIN_Y + sy as i32 * 16 + qy * 4;
+                            let by = min_y + sy as i32 * 16 + qy * 4;
                             let bz = cz * 16 + qz * 4;
                             let inside = bx >= lo[0] && bx <= hi[0] && by >= lo[1] && by <= hi[1] && bz >= lo[2] && bz <= hi[2];
                             if !inside {
@@ -660,8 +678,8 @@ fn fillbiome_cmd(x: &mut Ctx) -> CmdResult<i32> {
 
     // resend the changed chunks (vanilla sends biomes only; Rine sends the chunk)
     for cp in changed_chunks {
-        if let Some(f) = g.world.chunk_frame(cp) {
-            g.send_chunk_viewers(cp, &f);
+        if let Some(f) = g.dim_world_mut(dim).chunk_frame(cp) {
+            g.send_chunk_viewers_dim(dim, cp, &f);
         }
     }
     if total == 0 {

@@ -2,8 +2,13 @@
 //! `BanListEntry.DATE_FORMAT` date strings. Dates are written in UTC
 //! (`+0000`); the server has no time zone database.
 
+use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now() -> i64 {
@@ -87,15 +92,131 @@ pub fn read_list(file: &str) -> Vec<Value> {
     }
 }
 
-/// Writes a list as pretty JSON (Gson layout: 2 spaces, `"k": v`).
-pub fn write_list<T: Serialize>(file: &str, items: &[T]) {
-    match serde_json::to_string_pretty(items) {
-        Ok(text) => {
-            if let Err(e) = std::fs::write(file, text) {
-                tracing::warn!("Could not save {file}: {e}");
+type SerializeJob = Box<dyn FnOnce() -> Option<String> + Send>;
+
+struct BgWriter {
+    pending: Mutex<HashMap<String, SerializeJob>>,
+    dirty_gen: AtomicU64,
+    saved_gen: AtomicU64,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+    done_cv: Condvar,
+}
+
+impl BgWriter {
+    fn spawn() -> Arc<Self> {
+        let arc = Arc::new(Self {
+            pending: Mutex::new(HashMap::new()),
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&arc);
+        let _ = std::thread::Builder::new()
+            .name("admin-lists-io".into())
+            .spawn(move || bg.worker_loop());
+        arc
+    }
+
+    fn enqueue(&self, file: String, job: SerializeJob) {
+        self.pending.lock().insert(file, job);
+        self.dirty_gen.fetch_add(1, Ordering::Release);
+        self.wake_cv.notify_one();
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let mut guard = self.wake_lock.lock();
+            while self.dirty_gen.load(Ordering::Acquire) == self.saved_gen.load(Ordering::Acquire) {
+                self.wake_cv.wait(&mut guard);
             }
+            drop(guard);
+            let target = self.dirty_gen.load(Ordering::Acquire);
+            let batch: Vec<(String, SerializeJob)> = {
+                let mut map = self.pending.lock();
+                map.drain().collect()
+            };
+            for (file, job) in batch {
+                if let Some(text) = job() {
+                    write_atomic(&file, &text);
+                }
+            }
+            self.saved_gen.store(target, Ordering::Release);
+            let _g = self.wake_lock.lock();
+            self.done_cv.notify_all();
         }
-        Err(e) => tracing::warn!("Could not serialise {file}: {e}"),
+    }
+
+    fn flush(&self) {
+        let target = self.dirty_gen.load(Ordering::Acquire);
+        let mut guard = self.wake_lock.lock();
+        while self.saved_gen.load(Ordering::Acquire) < target {
+            self.done_cv.wait(&mut guard);
+        }
+    }
+}
+
+static WRITER: OnceLock<Arc<BgWriter>> = OnceLock::new();
+
+#[inline]
+fn writer() -> &'static Arc<BgWriter> {
+    WRITER.get_or_init(BgWriter::spawn)
+}
+
+fn write_atomic(file: &str, text: &str) {
+    let path = Path::new(file);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if let Err(e) = std::fs::write(path, text) {
+        tracing::warn!("Could not save {file}: {e}");
+    }
+}
+
+/// Schedules an asynchronous pretty-JSON list write off the game tick
+/// (Gson layout: 2 spaces, `"k": v`). Serialization and file I/O run on the
+/// background `admin-lists-io` thread.
+pub fn write_list<T: Serialize + Send + 'static>(file: &str, items: Vec<T>) {
+    let path = file.to_string();
+    let path_for_log = path.clone();
+    writer().enqueue(
+        path,
+        Box::new(move || match serde_json::to_string_pretty(&items) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                tracing::warn!("Could not serialise {path_for_log}: {e}");
+                None
+            }
+        }),
+    );
+}
+
+/// Schedules an asynchronous `ops.txt` write off the game tick.
+pub fn write_ops_txt(file: &str, ops: Vec<String>) {
+    let path = file.to_string();
+    writer().enqueue(
+        path,
+        Box::new(move || {
+            let mut t = String::from("# operators, one nickname per line\n");
+            for o in ops {
+                t.push_str(&o);
+                t.push('\n');
+            }
+            Some(t)
+        }),
+    );
+}
+
+/// Blocks until all queued admin-list background writes have finished.
+pub fn flush() {
+    if let Some(w) = WRITER.get() {
+        w.flush();
     }
 }
 

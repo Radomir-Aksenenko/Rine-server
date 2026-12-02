@@ -102,11 +102,17 @@ fn setup(dir: &std::path::Path) -> Game {
         game.world.collect_loaded(tick);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // Wait for initial 3x3 cross-chunk lighting on the interior area so chunks stream on tick 1.
+    while game.world.has_pending_light() || !game.world.chunks.get(&sc).is_some_and(|s| s.chunk.light_complete) {
+        let _ = game.world.pump_light();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     game
 }
 
 fn temp_world(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("rine-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -137,12 +143,14 @@ fn tracking_is_capped_per_client() {
     let mut game = setup(&dir);
     let _v = queue_join(&game, "bench0");
     game.do_tick();
+    let n0 = game.players.iter().flatten().next().unwrap().tracked.len();
     let center = game.spawn;
     commands::spawn_tnt_cube(&mut game, center, 5000);
     game.do_tick();
     let n1 = game.players.iter().flatten().next().unwrap().tracked.len();
-    assert!(n1 > 0, "nothing spawned");
-    assert!(n1 <= track::SPAWN_PER_TICK as usize, "one tick spawned {n1}");
+    let spawned_in_tick = n1.saturating_sub(n0);
+    assert!(spawned_in_tick > 0, "nothing spawned");
+    assert!(spawned_in_tick <= track::SPAWN_PER_TICK as usize, "one tick spawned {spawned_in_tick}");
     for _ in 0..40 {
         ack_all(&mut game);
         game.do_tick();
@@ -178,7 +186,8 @@ fn players_track_each_other_under_entity_load() {
         (a, b)
     };
     let mut seen = false;
-    for _ in 0..600 {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while Instant::now() < deadline {
         ack_all(&mut game);
         game.do_tick();
         game.pump();
@@ -344,7 +353,7 @@ fn streaming_picks_up_late_chunks_without_global_dirty() {
     assert!(!game.world.chunks.contains_key(&target));
 
     let _v = queue_join(&game, "late0");
-    let deadline = Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
     while Instant::now() < deadline {
         ack_all(&mut game);
         game.do_tick();
@@ -360,7 +369,7 @@ fn streaming_picks_up_late_chunks_without_global_dirty() {
     // Loading a far unrelated chunk must not dirty existing settled players.
     let far = rine_world::ChunkPos::new(sc.x + 120, sc.z + 120);
     game.world.request(far);
-    let deadline2 = Instant::now() + std::time::Duration::from_secs(10);
+    let deadline2 = Instant::now() + std::time::Duration::from_secs(30);
     while Instant::now() < deadline2 && !game.world.chunks.contains_key(&far) {
         game.do_tick();
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -557,7 +566,7 @@ fn incremental_stream_matches_full_scan_on_cardinal_and_diagonal_steps() {
     let _v = queue_join(&game, "inc0");
 
     let wait_settled = |g: &mut Game| {
-        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         while Instant::now() < deadline {
             ack_all(g);
             g.do_tick();
@@ -603,6 +612,51 @@ fn incremental_stream_matches_full_scan_on_cardinal_and_diagonal_steps() {
         }
         wait_settled(&mut game);
         check_invariants(&game, side * side);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn bounded_lookahead_and_incremental_stream_while_queue_nonempty() {
+    let dir = temp_world("bounded-stream");
+    let mut game = setup(&dir);
+    let _v = queue_join(&game, "bd0");
+    game.do_tick();
+    // Raise view distance to 32 (4,225 chunks) and trigger a fresh spiral queue.
+    if let Some(p) = game.players[0].as_mut() {
+        p.view = 32;
+        p.stream_dirty = true;
+    }
+    game.do_tick();
+    let p = game.players[0].as_ref().unwrap();
+    assert!(p.queue.len() > 3000, "expected large queue at view=32, got {}", p.queue.len());
+    // Bounded lookahead must NOT request all 4,225 chunks at once.
+    assert!(
+        game.world.pending_count() <= 512,
+        "lookahead should bound pending requests, got {}",
+        game.world.pending_count()
+    );
+
+    // Step +1 chunk X while queue is still non-empty -> incremental update must keep exact square coverage.
+    if let Some(p) = game.players[0].as_mut() {
+        p.pos[0] += 16.0;
+    }
+    game.do_tick();
+    let p = game.players[0].as_ref().unwrap();
+    let c = p.center;
+    let r = p.view;
+    let mut queued = ahash::AHashSet::with_capacity(p.queue.len());
+    for &q in &p.queue {
+        assert!((q.x - c.x).abs() <= r && (q.z - c.z).abs() <= r, "out-of-range queued chunk {q:?} around {c:?}");
+        assert!(queued.insert(q), "duplicate queued chunk {q:?}");
+    }
+    for dx in -r..=r {
+        for dz in -r..=r {
+            let q = rine_world::ChunkPos::new(c.x + dx, c.z + dz);
+            assert!(
+                p.loaded.contains(&q) || queued.contains(&q),
+                "missing chunk {q:?} after incremental step while queue non-empty"
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

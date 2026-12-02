@@ -8,8 +8,9 @@ use parking_lot::RwLock;
 use rand::seq::SliceRandom;
 use rine_protocol::frame::packet;
 use rine_protocol::ids::play;
-use rine_protocol::text::{json_str, Text};
+use rine_protocol::text::{json_str, Content, Text};
 use rine_protocol::{Writer, PROTOCOL_VERSION, VERSION_NAME};
+use serde_json::Value;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -149,6 +150,82 @@ impl PlayerSnapshot {
     }
 }
 
+/// Parses a vanilla JSON text component (`ComponentSerialization.CODEC`) into [`Text`].
+/// Accepts JSON objects, arrays, strings, numbers, and booleans.
+pub fn parse_json_text(raw: &str) -> Option<Text> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    text_from_json_value(&val)
+}
+
+/// Parses `raw` as a JSON text component when it starts with `{` or `[`,
+/// falling back to `Text::plain(raw)` for ordinary plain-text MOTDs.
+pub fn parse_text_or_plain(raw: &str) -> Text {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Some(t) = parse_json_text(trimmed) {
+            return t;
+        }
+    }
+    Text::plain(raw)
+}
+
+fn text_from_json_value(val: &Value) -> Option<Text> {
+    match val {
+        Value::String(s) => Some(Text::plain(s.clone())),
+        Value::Bool(b) => Some(Text::plain(b.to_string())),
+        Value::Number(n) => Some(Text::plain(n.to_string())),
+        Value::Array(arr) => {
+            let mut it = arr.iter();
+            let mut root = text_from_json_value(it.next()?)?;
+            for elem in it {
+                if let Some(child) = text_from_json_value(elem) {
+                    root.extra.push(child);
+                }
+            }
+            Some(root)
+        }
+        Value::Object(map) => {
+            let mut out = if let Some(key) = map.get("translate").and_then(Value::as_str) {
+                let fallback = map.get("fallback").and_then(Value::as_str).map(str::to_string);
+                let with = map
+                    .get("with")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(text_from_json_value).collect())
+                    .unwrap_or_default();
+                Text {
+                    content: Content::Translate { key: key.to_string().into(), fallback, with },
+                    ..Default::default()
+                }
+            } else if let Some(kb) = map.get("keybind").and_then(Value::as_str) {
+                Text { content: Content::Keybind(kb.to_string()), ..Default::default() }
+            } else {
+                let text = map.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                Text::plain(text)
+            };
+            if let Some(c) = map.get("color").and_then(Value::as_str) {
+                out.color = Some(c.to_string().into());
+            }
+            out.bold = map.get("bold").and_then(Value::as_bool);
+            out.italic = map.get("italic").and_then(Value::as_bool);
+            out.underlined = map.get("underlined").and_then(Value::as_bool);
+            out.strikethrough = map.get("strikethrough").and_then(Value::as_bool);
+            out.obfuscated = map.get("obfuscated").and_then(Value::as_bool);
+            out.font = map.get("font").and_then(Value::as_str).map(str::to_string);
+            out.insertion = map.get("insertion").and_then(Value::as_str).map(str::to_string);
+            out.shadow_color = map.get("shadow_color").and_then(Value::as_i64).map(|v| v as i32);
+            if let Some(extra) = map.get("extra").and_then(Value::as_array) {
+                for elem in extra {
+                    if let Some(child) = text_from_json_value(elem) {
+                        out.extra.push(child);
+                    }
+                }
+            }
+            Some(out)
+        }
+        Value::Null => None,
+    }
+}
+
 /// Builds the vanilla `ServerStatus` JSON response (`ServerStatus.CODEC`).
 pub fn build_status_json(
     motd: &str,
@@ -158,12 +235,41 @@ pub fn build_status_json(
     snapshot: &PlayerSnapshot,
     icon: Option<&ServerIcon>,
 ) -> String {
-    let (snap_count, sample) = snapshot.sample_json(hide_online);
-    let online = snap_count.max(online_fallback);
-    let mut json = format!(
-        "{{\"version\":{{\"name\":\"{VERSION_NAME}\",\"protocol\":{PROTOCOL_VERSION}}},\"players\":{{\"max\":{max_players},\"online\":{online},\"sample\":{sample}}},\"description\":{},\"enforcesSecureChat\":false",
+    build_status_json_with_secure(motd, max_players, online_fallback, hide_online, false, snapshot, icon)
+}
+
+/// Builds the vanilla `ServerStatus` JSON response with explicit `enforcesSecureChat`.
+pub fn build_status_json_with_secure(
+    motd: &str,
+    max_players: u32,
+    online_fallback: usize,
+    hide_online: bool,
+    enforces_secure_chat: bool,
+    snapshot: &PlayerSnapshot,
+    icon: Option<&ServerIcon>,
+) -> String {
+    let trimmed = motd.trim();
+    let description_json = if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && parse_json_text(trimmed).is_some()
+    {
+        parse_json_text(trimmed).unwrap_or_else(|| Text::plain(motd)).to_json()
+    } else {
         json_str(motd)
+    };
+    let mut json = format!(
+        "{{\"version\":{{\"name\":\"{VERSION_NAME}\",\"protocol\":{PROTOCOL_VERSION}}}"
     );
+    if !hide_online {
+        let (snap_count, sample) = snapshot.sample_json(false);
+        let online = snap_count.max(online_fallback);
+        json.push_str(&format!(
+            ",\"players\":{{\"max\":{max_players},\"online\":{online},\"sample\":{sample}}}"
+        ));
+    }
+    json.push_str(",\"description\":");
+    json.push_str(&description_json);
+    json.push_str(",\"enforcesSecureChat\":");
+    json.push_str(if enforces_secure_chat { "true" } else { "false" });
     if let Some(icon) = icon {
         json.push_str(",\"favicon\":");
         json.push_str(&json_str(icon.data_uri()));
@@ -175,7 +281,7 @@ pub fn build_status_json(
 /// Builds `ClientboundServerDataPacket` (`play::C_SERVER_DATA`, id 88).
 pub fn build_server_data_packet(motd: &str, icon: Option<&ServerIcon>) -> BytesMut {
     packet(play::C_SERVER_DATA, |b| {
-        Text::plain(motd).write_network_nbt(b);
+        parse_text_or_plain(motd).write_network_nbt(b);
         match icon {
             Some(ic) => {
                 b.w_bool(true);
@@ -234,7 +340,35 @@ mod tests {
 
         let hidden = build_status_json("Hello", 20, 2, true, &snap, None);
         let hv: serde_json::Value = serde_json::from_str(&hidden).expect("valid json");
-        assert!(hv["players"]["sample"].as_array().unwrap().is_empty());
+        assert!(hv.get("players").is_none(), "players key must be omitted when hide_online_players=true");
         assert!(hv.get("favicon").is_none());
+        assert_eq!(hv["enforcesSecureChat"], false);
+    }
+
+    #[test]
+    fn status_json_and_server_data_support_json_motd_and_secure_chat() {
+        let snap = PlayerSnapshot::default();
+        let motd = r#"{"text":"Rine","color":"gold","bold":true,"extra":[{"text":" 26.3","color":"aqua"}]}"#;
+        let json = build_status_json_with_secure(motd, 20, 0, false, true, &snap, None);
+        let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(v["enforcesSecureChat"], true);
+        assert_eq!(v["description"]["text"], "Rine");
+        assert_eq!(v["description"]["color"], "gold");
+        assert_eq!(v["description"]["bold"], true);
+        assert_eq!(v["description"]["extra"][0]["text"], " 26.3");
+
+        // ServerData packet encodes the parsed JSON component as a Compound NBT tag (0x0A), not bare String (0x08).
+        let pkt = build_server_data_packet(motd, None);
+        let mut r = rine_protocol::Reader::new(&pkt);
+        assert_eq!(r.varint().unwrap(), play::C_SERVER_DATA);
+        let tag = rine_protocol::nbt::read::read_network(&mut r).unwrap().expect("nbt tag");
+        match tag {
+            rine_protocol::nbt::Tag::Compound(fields) => {
+                assert!(fields.iter().any(|(k, v)| k == "text" && *v == rine_protocol::nbt::Tag::String("Rine".into())));
+                assert!(fields.iter().any(|(k, v)| k == "color" && *v == rine_protocol::nbt::Tag::String("gold".into())));
+            }
+            other => panic!("expected Compound NBT for JSON MOTD, got {other:?}"),
+        }
+        assert!(!r.bool().unwrap());
     }
 }

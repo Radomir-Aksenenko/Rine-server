@@ -5,12 +5,13 @@
 //! commands through a bounded channel, waking the game loop immediately.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch, Semaphore};
 
 const TYPE_RESPONSE: i32 = 0;
 const TYPE_EXEC_COMMAND: i32 = 2;
@@ -19,6 +20,9 @@ const TYPE_AUTH: i32 = 3;
 const MAX_PACKET_LEN: usize = 4096;
 const MAX_RESPONSE_CHUNK: usize = 4096;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(300);
+const ACCEPT_POLL: Duration = Duration::from_millis(100);
+/// Maximum concurrent RCON TCP connections.
+pub const MAX_RCON_CLIENTS: usize = 64;
 
 /// An authenticated RCON command forwarded to the game thread.
 pub struct RconCommand {
@@ -33,6 +37,7 @@ pub async fn listen(
     password: String,
     cmd_tx: crossbeam_channel::Sender<RconCommand>,
     wake: crossbeam_channel::Sender<()>,
+    running: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     if password.is_empty() {
         tracing::warn!("RCON enabled without password — refusing to start RCON listener");
@@ -40,17 +45,43 @@ pub async fn listen(
     }
     let listener = TcpListener::bind(&bind).await?;
     tracing::info!("RCON listening on {bind}");
+    serve_listener(listener, password, cmd_tx, wake, running, MAX_RCON_CLIENTS).await
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    password: String,
+    cmd_tx: crossbeam_channel::Sender<RconCommand>,
+    wake: crossbeam_channel::Sender<()>,
+    running: Arc<AtomicBool>,
+    max_clients: usize,
+) -> anyhow::Result<()> {
     let password = Arc::new(password);
-    loop {
-        let (sock, addr) = listener.accept().await?;
+    let permits = Arc::new(Semaphore::new(max_clients));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    while running.load(Ordering::Relaxed) {
+        let accepted = tokio::time::timeout(ACCEPT_POLL, listener.accept()).await;
+        let Ok(res) = accepted else { continue };
+        let (mut sock, addr) = res?;
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            tracing::warn!("RCON connection limit ({max_clients}) reached; rejecting {addr}");
+            let _ = sock.shutdown().await;
+            continue;
+        };
         let _ = sock.set_nodelay(true);
         let pass = password.clone();
         let tx = cmd_tx.clone();
         let wake = wake.clone();
+        let rx = shutdown_rx.clone();
         tokio::spawn(async move {
-            let _ = handle_client(sock, addr, &pass, tx, wake).await;
+            let _permit = permit;
+            let _ = handle_client(sock, addr, &pass, tx, wake, rx).await;
         });
     }
+    // Signal all active RCON clients to shut down cleanly.
+    let _ = shutdown_tx.send(true);
+    Ok(())
 }
 
 async fn handle_client(
@@ -59,13 +90,25 @@ async fn handle_client(
     password: &str,
     cmd_tx: crossbeam_channel::Sender<RconCommand>,
     wake: crossbeam_channel::Sender<()>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let mut authed = false;
     let mut len_buf = [0u8; 4];
     let mut body = Vec::with_capacity(1460);
 
     loop {
-        match tokio::time::timeout(CLIENT_TIMEOUT, sock.read_exact(&mut len_buf)).await {
+        if *shutdown.borrow() {
+            let _ = sock.shutdown().await;
+            return Ok(());
+        }
+        let read_len = tokio::select! {
+            _ = shutdown.changed() => {
+                let _ = sock.shutdown().await;
+                return Ok(());
+            }
+            res = tokio::time::timeout(CLIENT_TIMEOUT, sock.read_exact(&mut len_buf)) => res,
+        };
+        match read_len {
             Ok(Ok(_)) => {}
             _ => return Ok(()),
         }
@@ -75,7 +118,14 @@ async fn handle_client(
         }
         let pkt_len = pkt_len as usize;
         body.resize(pkt_len, 0);
-        if tokio::time::timeout(CLIENT_TIMEOUT, sock.read_exact(&mut body)).await.is_err() {
+        let read_body = tokio::select! {
+            _ = shutdown.changed() => {
+                let _ = sock.shutdown().await;
+                return Ok(());
+            }
+            res = tokio::time::timeout(CLIENT_TIMEOUT, sock.read_exact(&mut body)) => res,
+        };
+        if !matches!(read_body, Ok(Ok(_))) {
             return Ok(());
         }
         let req_id = i32::from_le_bytes([body[0], body[1], body[2], body[3]]);
@@ -178,10 +228,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<RconCommand>();
         let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let (_sd_tx, sd_rx) = watch::channel(false);
 
         tokio::spawn(async move {
             let (sock, peer) = listener.accept().await.unwrap();
-            let _ = handle_client(sock, peer, "secret123", cmd_tx, wake_tx).await;
+            let _ = handle_client(sock, peer, "secret123", cmd_tx, wake_tx, sd_rx).await;
         });
 
         // Fake game loop answering one command.
@@ -210,5 +261,52 @@ mod tests {
         assert_eq!(id, 3);
         assert_eq!(kind, TYPE_RESPONSE);
         assert_eq!(body, "ran: list");
+    }
+
+    #[tokio::test]
+    async fn rcon_graceful_shutdown_and_client_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded::<RconCommand>();
+        let (wake_tx, _wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let running = Arc::new(AtomicBool::new(true));
+
+        let srv = tokio::spawn(serve_listener(
+            listener,
+            "pw".into(),
+            cmd_tx,
+            wake_tx,
+            running.clone(),
+            2,
+        ));
+
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        write_packet(&mut c1, 1, TYPE_AUTH, "pw").await.unwrap();
+        assert_eq!(read_rcon_packet(&mut c1).await.0, 1);
+        write_packet(&mut c2, 2, TYPE_AUTH, "pw").await.unwrap();
+        assert_eq!(read_rcon_packet(&mut c2).await.0, 2);
+
+        // 3rd concurrent client exceeds max_clients=2 and is closed immediately
+        let mut c3 = TcpStream::connect(addr).await.unwrap();
+        let mut probe = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), c3.read(&mut probe))
+            .await
+            .expect("3rd client should close promptly")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+
+        // Flip running=false -> server exits and closes active clients cleanly
+        running.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("rcon server should shut down promptly")
+            .unwrap()
+            .unwrap();
+        let n1 = tokio::time::timeout(Duration::from_secs(2), c1.read(&mut probe))
+            .await
+            .expect("active client should observe EOF on shutdown")
+            .unwrap_or(0);
+        assert_eq!(n1, 0);
     }
 }

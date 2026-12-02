@@ -643,6 +643,11 @@ fn prop_name(p: P) -> Option<&'static str> {
         P::Unstable => "unstable",
         P::Attachment => "attachment",
         P::InWall => "in_wall",
+        P::Crafting => "crafting",
+        P::SculkSensorPhase => "sculk_sensor_phase",
+        P::Shrieking => "shrieking",
+        P::CanSummon => "can_summon",
+        P::SideChain => "side_chain",
     })
 }
 

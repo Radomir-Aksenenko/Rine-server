@@ -1,13 +1,8 @@
-//! Ice, frosted ice, snow layers and precipitation: `IceBlock.randomTick`
-//! and `melt`, `FrostedIceBlock` (scheduled aging, neighbour melting),
-//! `SnowLayerBlock` (survival, light melting, `updateShape`), and
-//! `ServerLevel.tickPrecipitation` with `Biome.shouldFreeze` / `shouldSnow`
-//! and the cauldron `handlePrecipitation` methods.
-//!
-//! Not ported: `IceBlock.afterDestroy` (player breaking, not a tick),
-//! `Block.pushEntitiesUp` (entities inside a growing snow layer), the
-//! ultra-warm `WATER_EVAPORATES` branch (overworld only: ice always melts
-//! into water), and the frosted ice config of Paper (defaults used).
+//! Ice, frosted ice, snow layers and precipitation: `IceBlock.randomTick`,
+//! `IceBlock.afterDestroy`, `IceBlock.melt`, `FrostedIceBlock` (scheduled aging,
+//! neighbour melting), `SnowLayerBlock` (survival, light melting, `updateShape`,
+//! `Block.pushEntitiesUp`), and `ServerLevel.tickPrecipitation` with
+//! `Biome.shouldFreeze` / `shouldSnow` and cauldron `handlePrecipitation`.
 
 use super::props::{geti, seti, Pr};
 use super::{block_of, block_tag, default_state, is_air, local_brightness, rule_int, Beh, Rng};
@@ -38,6 +33,7 @@ struct T {
     powder_cauldron_state: u16,
     cannot_support_snow: Vec<bool>,
     support_override_snow: Vec<bool>,
+    ice_melts_above: Vec<bool>,
     /// Per-state flags: F_SUPPORTS_SNOW | F_WATER | F_WATER_SOURCE.
     flags_state: Vec<u8>,
 }
@@ -50,6 +46,7 @@ fn t() -> &'static T {
         let snow = super::block_id("snow");
         let cannot_support_snow = block_tag("cannot_support_snow_layer");
         let support_override_snow = block_tag("support_override_snow_layer");
+        let ice_melts_above = block_tag("ice_melts_when_destroyed_above");
         let mut flags_state = vec![0u8; d.blocks.states.len()];
         for (idx, flag_slot) in flags_state.iter_mut().enumerate() {
             let st = idx as u16;
@@ -83,9 +80,20 @@ fn t() -> &'static T {
             powder_cauldron_state: default_state("powder_snow_cauldron"),
             cannot_support_snow,
             support_override_snow,
+            ice_melts_above,
             flags_state,
         }
     })
+}
+
+/// Vanilla `IceBlock.afterDestroy`: `belowState.is(BlockTags.ICE_MELTS_WHEN_DESTROYED_ABOVE) || belowState.liquid()`.
+#[inline]
+pub fn ice_melts_above(below_st: u16) -> bool {
+    let b = &rine_data::get().blocks;
+    let blk = b.state(below_st).block as usize;
+    t().ice_melts_above.get(blk).copied().unwrap_or(false)
+        || b.has(below_st, flag::WATER)
+        || b.has(below_st, flag::LAVA)
 }
 
 pub fn classify(n: &str) -> Option<Beh> {
@@ -108,9 +116,12 @@ fn in_build_height(y: i32) -> bool {
     (MIN_Y..=MAX_Y).contains(&y)
 }
 
-/// `IceBlock.melt` in the overworld: the block becomes water, then its
-/// neighbours are told (`level.neighborChanged(pos, water, null)`).
+/// `IceBlock.melt`: evaporates to air in ultra-warm dimensions, else turns to water.
 fn melt<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
+    if l.dim().water_evaporates() {
+        engine::remove_block(rs, l, pos, false);
+        return;
+    }
     let t = t();
     engine::set_block(rs, l, pos, t.water_state, fl::ALL, UPDATE_LIMIT);
     engine::neighbor_changed_at(rs, l, pos, t.water);
@@ -252,6 +263,57 @@ pub fn precipitation<L: Lvl>(rs: &mut Rs, l: &mut L, x: i32, z: i32, rng: &mut R
     precipitation_with(rs, l, x, z, rng, max);
 }
 
+/// Vanilla `Block.pushEntitiesUp(oldSnow, newSnow, level, pos)`: lifts players and
+/// entities whose AABB intersects the newly added collision slab `(old-1)/8 .. (new-1)/8`.
+pub fn push_entities_up<L: Lvl>(l: &mut L, pos: BlockPos, old_layers: i32, new_layers: i32) {
+    if new_layers <= 1 || new_layers <= old_layers {
+        return;
+    }
+    let dim = l.dim();
+    let Some(g) = l.game() else { return };
+    let bx0 = pos.x as f64;
+    let bx1 = bx0 + 1.0;
+    let bz0 = pos.z as f64;
+    let bz1 = bz0 + 1.0;
+    let slab_min_y = pos.y as f64 + (old_layers - 1).max(0) as f64 / 8.0;
+    let slab_max_y = pos.y as f64 + (new_layers - 1).min(7) as f64 / 8.0;
+
+    for p in g.players.iter_mut().flatten() {
+        if p.dim != dim || p.dead || p.gamemode == 3 {
+            continue;
+        }
+        let hw = 0.3;
+        let h = 1.8;
+        if p.pos[0] + hw > bx0
+            && p.pos[0] - hw < bx1
+            && p.pos[2] + hw > bz0
+            && p.pos[2] - hw < bz1
+            && p.pos[1] < slab_max_y
+            && p.pos[1] + h > slab_min_y
+        {
+            p.pos[1] = slab_max_y;
+        }
+    }
+
+    let ent_data = &rine_data::get().entities;
+    for e in &mut g.entities.list {
+        if e.removed || e.dim != dim {
+            continue;
+        }
+        let (w, h) = ent_data.get(e.ty as u32).map_or((0.6f64, 1.8f64), |t| (t.width as f64, t.height as f64));
+        let hw = w * 0.5;
+        if e.pos[0] + hw > bx0
+            && e.pos[0] - hw < bx1
+            && e.pos[2] + hw > bz0
+            && e.pos[2] - hw < bz1
+            && e.pos[1] < slab_max_y
+            && e.pos[1] + h > slab_min_y
+        {
+            e.pos[1] = slab_max_y;
+        }
+    }
+}
+
 /// `tickPrecipitation` with the snow height limit given (tests use it).
 fn precipitation_with<L: Lvl>(rs: &mut Rs, l: &mut L, x: i32, z: i32, rng: &mut Rng, max_snow: i32) {
     let t = t();
@@ -270,6 +332,7 @@ fn precipitation_with<L: Lvl>(rs: &mut Rs, l: &mut L, x: i32, z: i32, rng: &mut 
             if block_of(st) == t.snow {
                 let layers = geti(st, Pr::Layers);
                 if layers < max_snow.min(8) {
+                    push_entities_up(l, top, layers, layers + 1);
                     engine::set_block(rs, l, top, seti(st, Pr::Layers, layers + 1), fl::ALL, UPDATE_LIMIT);
                 }
             } else {
@@ -623,5 +686,15 @@ mod tests {
                 "water_source mismatch st={st}"
             );
         }
+    }
+
+    #[test]
+    fn ice_after_destroy_melts_over_solid_or_liquid_only() {
+        rine_data::init();
+        assert!(ice_melts_above(s("stone")));
+        assert!(ice_melts_above(s("water")));
+        assert!(ice_melts_above(s("lava")));
+        assert!(!ice_melts_above(s("air")));
+        assert!(!ice_melts_above(s("short_grass")));
     }
 }

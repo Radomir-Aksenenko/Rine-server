@@ -42,6 +42,20 @@ fn lagging(p: &Player) -> bool {
     p.backlog.load(Ordering::Relaxed) > BACKLOG_SOFT
 }
 
+/// Vanilla `Marker.getAddEntityPacket`: markers are server-only and must never
+/// be tracked or sent to clients (`clientTrackingRange == 0`).
+#[inline]
+fn is_untracked_type(type_id: u16) -> bool {
+    static MARKER_ID: OnceLock<Option<u16>> = OnceLock::new();
+    let marker = *MARKER_ID.get_or_init(|| {
+        rine_data::get()
+            .registries
+            .id("minecraft:entity_type", "minecraft:marker")
+            .map(|id| id as u16)
+    });
+    marker == Some(type_id)
+}
+
 /// Chunk offsets within `r`, nearest (Chebyshev distance) first.
 fn offsets(r: i32) -> Cow<'static, [(i32, i32)]> {
     static LUT: OnceLock<Vec<Vec<(i32, i32)>>> = OnceLock::new();
@@ -84,14 +98,15 @@ pub fn spawn_fresh(g: &mut Game) {
     for eid in fresh {
         let Some(i) = entities.slot_of(eid) else { continue };
         let Some(e) = entities.list.get(i) else { continue };
-        if e.removed || e.eid != eid {
+        if e.removed || e.eid != eid || is_untracked_type(e.ty) {
             continue;
         }
         let c = e.chunk();
+        let edim = e.dim;
         let range = e.track_range();
         let mut encoded: Option<Bytes> = None;
         for p in players.iter_mut().flatten() {
-            if p.tracked.contains(&eid) || p.tracked.len() >= MAX_TRACKED || p.spawned_tick >= SPAWN_PER_TICK || lagging(p) {
+            if p.dim != edim || p.tracked.contains(&eid) || p.tracked.len() >= MAX_TRACKED || p.spawned_tick >= SPAWN_PER_TICK || lagging(p) {
                 continue;
             }
             if !in_view(c, p.chunk(), p.view, range) || !p.loaded.contains(&c) {
@@ -204,6 +219,7 @@ struct PlayerSpawnEntry {
     pitch: f32,
     flags: u8,
     pose: i32,
+    ticks_frozen: i32,
     health: f32,
     sleep: Option<rine_protocol::BlockPos>,
     main_hand: i32,
@@ -214,17 +230,7 @@ struct PlayerSpawnEntry {
 
 impl PlayerSpawnEntry {
     fn from_player(p: &Player) -> Self {
-        let pose = if p.sleep.is_some() {
-            super::sleep::POSE_SLEEPING
-        } else if p.fall_flying {
-            1
-        } else if p.spin_attack_ticks > 0 {
-            4
-        } else if p.sneaking && !p.flying {
-            5
-        } else {
-            0
-        };
+        let pose = p.pose as i32;
         let main = p.inv.hotbar(p.held);
         let off = p.inv.slots[45].clone();
         let [a0, a1, a2, a3] = [
@@ -241,6 +247,7 @@ impl PlayerSpawnEntry {
             pitch: p.pitch,
             flags: shared_flags(p),
             pose,
+            ticks_frozen: p.ticks_frozen,
             health: p.health.max(0.0),
             sleep: p.sleep,
             main_hand: p.info.main_hand.clamp(0, 1),
@@ -267,9 +274,13 @@ impl PlayerSpawnEntry {
                 self.yaw,
                 0,
             );
-            let meta = out::Meta::new(self.eid)
+            let mut mb = out::Meta::new(self.eid)
                 .byte(0, self.flags)
-                .pose(6, self.pose)
+                .pose(6, self.pose);
+            if self.ticks_frozen > 0 {
+                mb = mb.varint(7, self.ticks_frozen);
+            }
+            let meta = mb
                 .float(9, self.health)
                 .optional_block_pos(14, self.sleep)
                 .humanoid_arm(15, self.main_hand)
@@ -300,9 +311,9 @@ pub(super) struct TrackScratch {
     moves: FrameLists,
     extra_map: FrameLists,
     removed: AHashSet<i32>,
-    player_chunk: AHashMap<i32, (ChunkPos, u32)>,
+    player_chunk: AHashMap<i32, (rine_world::DimensionId, ChunkPos, u32)>,
     player_snaps: Vec<PlayerSpawnEntry>,
-    player_grid: AHashMap<ChunkPos, Vec<(i32, u32)>>,
+    player_grid: AHashMap<(rine_world::DimensionId, ChunkPos), Vec<(i32, u32)>>,
 }
 
 pub fn tick(g: &mut Game) {
@@ -321,7 +332,8 @@ pub fn tick(g: &mut Game) {
         bucket.clear();
     }
 
-    // ---- 1. movement frames for players
+    // ---- 1. movement frames for players (reused scratch buffer, zero per-player heap allocs)
+    let mut move_scratch = bytes::BytesMut::with_capacity(4096);
     for p in g.players.iter_mut().flatten() {
         let moved = p.pos != p.sent_pos;
         let rotated = (p.yaw, p.pitch) != p.sent_rot;
@@ -343,10 +355,12 @@ pub fn tick(g: &mut Game) {
             out::position_sync(p.eid, new.0, new.1, new.2, p.yaw, p.pitch, p.on_ground)
         });
         if rotated {
-            let mut buf = bytes::BytesMut::with_capacity(64);
-            entity::push_framed(&mut buf, &pk);
-            entity::push_framed(&mut buf, &out::head_rot(p.eid, p.yaw));
-            sc.moves.push(p.eid, buf.freeze());
+            if move_scratch.capacity() < 96 {
+                move_scratch.reserve(4096);
+            }
+            entity::push_framed(&mut move_scratch, &pk);
+            entity::push_framed(&mut move_scratch, &out::head_rot(p.eid, p.yaw));
+            sc.moves.push(p.eid, move_scratch.split().freeze());
         } else {
             sc.moves.push(p.eid, out::frame(pk));
         }
@@ -373,7 +387,7 @@ pub fn tick(g: &mut Game) {
             for bucket in ents.grid.values_mut() {
                 bucket.clear();
             }
-            for e in ents.list.iter().filter(|e| !e.removed) {
+            for e in ents.list.iter().filter(|e| !e.removed && !is_untracked_type(e.ty)) {
                 ents.grid.entry(e.chunk()).or_default().push(e.eid);
             }
             ents.grid.retain(|_, v| !v.is_empty());
@@ -385,18 +399,18 @@ pub fn tick(g: &mut Game) {
         sc.player_snaps.reserve(active_players.saturating_sub(sc.player_snaps.len()));
         for p in g.players.iter().flatten() {
             let idx = sc.player_snaps.len() as u32;
-            sc.player_chunk.insert(p.eid, (p.chunk(), idx));
+            sc.player_chunk.insert(p.eid, (p.dim, p.chunk(), idx));
             sc.player_snaps.push(PlayerSpawnEntry::from_player(p));
         }
         if sc.player_chunk.len() > 64 {
-            for (&eid, &(pc, idx)) in &sc.player_chunk {
-                sc.player_grid.entry(pc).or_default().push((eid, idx));
+            for (&eid, &(pdim, pc, idx)) in &sc.player_chunk {
+                sc.player_grid.entry((pdim, pc)).or_default().push((eid, idx));
             }
             sc.player_grid.retain(|_, v| !v.is_empty());
         }
     } else {
         for p in g.players.iter().flatten() {
-            sc.player_chunk.insert(p.eid, (p.chunk(), u32::MAX));
+            sc.player_chunk.insert(p.eid, (p.dim, p.chunk(), u32::MAX));
         }
     }
     let spawn_cache = SpawnCache::new();
@@ -412,8 +426,8 @@ pub fn tick(g: &mut Game) {
     let has_moves = !moves_ref.is_empty();
     let has_extra = !extra_ref.is_empty();
 
-    // ---- 3. per-viewer pass in parallel
-    g.players.par_iter_mut().flatten().for_each(|p| {
+    // ---- 3. per-viewer pass (sequential below 128 players to avoid rayon barrier jitter)
+    let step_viewer = |p: &mut Player| {
         let mut despawn: Vec<i32> = Vec::new();
         // removed entities
         if any_removed && !p.tracked.is_empty() {
@@ -427,18 +441,20 @@ pub fn tick(g: &mut Game) {
             });
         }
         let c = p.chunk();
+        let pdim = p.dim;
         let view = p.view;
         if full || p.vis_chunk != Some(c) {
             p.vis_chunk = Some(c);
             let loaded = &p.loaded;
-            // despawn whatever left the view (checked at current positions)
+            // despawn whatever left the view or changed dimension (checked at current positions)
             if !p.tracked.is_empty() {
                 p.tracked.retain(|&e| {
                     let at = match player_chunk.get(&e) {
-                        Some(&(pc, _)) => Some((pc, PLAYER_RANGE)),
-                        None => ents.slot_of(e).map(|i| {
+                        Some(&(edim, pc, _)) if edim == pdim => Some((pc, PLAYER_RANGE)),
+                        Some(_) => None,
+                        None => ents.slot_of(e).and_then(|i| {
                             let en = &ents.list[i];
-                            (en.chunk(), en.track_range())
+                            (en.dim == pdim).then(|| (en.chunk(), en.track_range()))
                         }),
                     };
                     let keep = matches!(at, Some((q, r)) if in_view(q, c, view, r) && loaded.contains(&q));
@@ -451,8 +467,8 @@ pub fn tick(g: &mut Game) {
             if !loaded.is_empty() {
                 // players first: they are few and never count against the entity cap
                 if player_chunk.len() <= 64 {
-                    for (&e, &(pc, idx)) in player_chunk.iter() {
-                        if e == p.eid || p.tracked.contains(&e) || !in_view(pc, c, view, PLAYER_RANGE) || !loaded.contains(&pc) {
+                    for (&e, &(edim, pc, idx)) in player_chunk.iter() {
+                        if edim != pdim || e == p.eid || p.tracked.contains(&e) || !in_view(pc, c, view, PLAYER_RANGE) || !loaded.contains(&pc) {
                             continue;
                         }
                         p.out.push(player_snaps_ref[idx as usize].get_frame().clone());
@@ -461,8 +477,8 @@ pub fn tick(g: &mut Game) {
                 } else {
                     let p_offs = offsets(view.min(PLAYER_RANGE));
                     if player_grid_ref.len() < p_offs.len() {
-                        for (&q, list) in player_grid_ref {
-                            if !in_view(q, c, view, PLAYER_RANGE) || !loaded.contains(&q) {
+                        for (&(gdim, q), list) in player_grid_ref {
+                            if gdim != pdim || !in_view(q, c, view, PLAYER_RANGE) || !loaded.contains(&q) {
                                 continue;
                             }
                             p.out.reserve(list.len());
@@ -481,7 +497,7 @@ pub fn tick(g: &mut Game) {
                             if !loaded.contains(&q) {
                                 continue;
                             }
-                            if let Some(list) = player_grid_ref.get(&q) {
+                            if let Some(list) = player_grid_ref.get(&(pdim, q)) {
                                 p.out.reserve(list.len());
                                 p.tracked.reserve(list.len());
                                 for &(e, idx) in list {
@@ -517,7 +533,7 @@ pub fn tick(g: &mut Game) {
                                 }
                                 let Some(i) = ents.slot_of(e) else { continue };
                                 let en = &ents.list[i];
-                                if en.removed {
+                                if en.removed || en.dim != pdim || is_untracked_type(en.ty) {
                                     continue;
                                 }
                                 let ca = en.chunk();
@@ -554,7 +570,12 @@ pub fn tick(g: &mut Game) {
                 }
             }
         }
-    });
+    };
+    if active_players < 128 {
+        g.players.iter_mut().flatten().for_each(step_viewer);
+    } else {
+        g.players.par_iter_mut().flatten().for_each(step_viewer);
+    }
 
     g.entities.track_scratch = sc;
 }
@@ -570,6 +591,9 @@ fn shared_flags(p: &super::player::Player) -> u8 {
     if p.sprinting {
         f |= 0x08;
     }
+    if p.swimming {
+        f |= 0x10;
+    }
     if p.invisible {
         f |= 0x20;
     }
@@ -583,21 +607,10 @@ fn shared_flags(p: &super::player::Player) -> u8 {
 }
 
 fn meta_for(p: &super::player::Player) -> bytes::BytesMut {
-    // sleeping beats crouching (`Player.getDesiredPose`)
-    let pose = if p.sleep.is_some() {
-        super::sleep::POSE_SLEEPING
-    } else if p.fall_flying {
-        1
-    } else if p.spin_attack_ticks > 0 {
-        4
-    } else if p.sneaking && !p.flying {
-        5
-    } else {
-        0
-    };
     out::Meta::new(p.eid)
         .byte(0, shared_flags(p))
-        .pose(6, pose)
+        .pose(6, p.pose as i32)
+        .varint(7, p.ticks_frozen)
         .float(9, p.health.max(0.0))
         .optional_block_pos(14, p.sleep)
         .humanoid_arm(15, p.info.main_hand.clamp(0, 1))
@@ -630,7 +643,13 @@ fn equipment_packet(p: &super::player::Player) -> bytes::BytesMut {
 }
 
 /// Send a frame to every player that tracks entity `eid`.
+/// Above 32 players, queues into `g.entities.extra` (O(1)) so `track::tick` distributes
+/// all swings/flags/equipment/events in parallel in one pass instead of O(N^2) during inbound.
 pub fn send_to_trackers(g: &mut Game, eid: i32, f: &Bytes) {
+    if g.players.len() > 32 {
+        g.entities.extra.push((eid, f.clone()));
+        return;
+    }
     for p in g.players.iter_mut().flatten() {
         if p.tracked.contains(&eid) {
             p.out.push(f.clone());
@@ -638,12 +657,12 @@ pub fn send_to_trackers(g: &mut Game, eid: i32, f: &Bytes) {
     }
 }
 
-/// Frame to every player within `range` blocks of `at` (vanilla
+/// Frame to every player in `dim` within `range` blocks of `at` (vanilla
 /// `PlayerList.broadcast`: squared distance below range², `except` skipped).
-pub fn send_near(g: &mut Game, at: [f64; 3], range: f64, except: Option<usize>, f: &Bytes) {
+pub fn send_near_dim(g: &mut Game, dim: rine_world::DimensionId, at: [f64; 3], range: f64, except: Option<usize>, f: &Bytes) {
     let r2 = range * range;
     for p in g.players.iter_mut().flatten() {
-        if Some(p.slot) == except {
+        if p.dim != dim || Some(p.slot) == except {
             continue;
         }
         let d2: f64 = (0..3).map(|i| (p.pos[i] - at[i]).powi(2)).sum();
@@ -653,28 +672,54 @@ pub fn send_near(g: &mut Game, at: [f64; 3], range: f64, except: Option<usize>, 
     }
 }
 
-/// Vanilla `Level.playSound(null, ...)`: heard by everyone within 16 blocks
-/// (`16 * volume` for loud sounds), the source player included.
-pub fn sound_near(g: &mut Game, name: &str, category: i32, at: [f64; 3], volume: f32, pitch: f32, except: Option<usize>) {
+/// Frame to every Overworld player within `range` blocks of `at`.
+pub fn send_near(g: &mut Game, at: [f64; 3], range: f64, except: Option<usize>, f: &Bytes) {
+    send_near_dim(g, rine_world::DimensionId::Overworld, at, range, except, f);
+}
+
+/// Vanilla `Level.playSound` in `dim`: heard by everyone within 16 blocks
+/// (`16 * volume` for loud sounds), the source player included unless excepted.
+pub fn sound_near_dim(g: &mut Game, dim: rine_world::DimensionId, name: &str, category: i32, at: [f64; 3], volume: f32, pitch: f32, except: Option<usize>) {
     let Some(id) = rine_data::get().registries.id("minecraft:sound_event", name) else { return };
     let f = out::frame(out::sound(id, category, at[0], at[1], at[2], volume, pitch, g.tick as i64));
     let range = if volume > 1.0 { 16.0 * volume as f64 } else { 16.0 };
-    send_near(g, at, range, except, &f);
+    send_near_dim(g, dim, at, range, except, &f);
+}
+
+/// Vanilla `Level.playSound(null, ...)` in the Overworld.
+pub fn sound_near(g: &mut Game, name: &str, category: i32, at: [f64; 3], volume: f32, pitch: f32, except: Option<usize>) {
+    sound_near_dim(g, rine_world::DimensionId::Overworld, name, category, at, volume, pitch, except);
 }
 
 pub fn equipment_changed(g: &mut Game, slot: usize) {
-    let Some((eid, armor_items, held_item, f)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+    let Some((eid, armor_stacks, held_stack)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
         (
             p.eid,
-            [p.inv.slots[5].item, p.inv.slots[6].item, p.inv.slots[7].item, p.inv.slots[8].item],
-            p.inv.hotbar(p.held).item,
-            out::frame(equipment_packet(p)),
+            [
+                p.inv.slots[5].clone(),
+                p.inv.slots[6].clone(),
+                p.inv.slots[7].clone(),
+                p.inv.slots[8].clone(),
+            ],
+            p.inv.hotbar(p.held),
         )
     }) else {
         return;
     };
-    send_to_trackers(g, eid, &f);
-    let dirty = g.cs.effect.update_equipment_mods(eid, armor_items, held_item);
+    // Skip encoding when no other player tracks this entity (O(1) bypass above 32 players;
+    // `send_to_trackers` queues into `entities.extra` for parallel distribution in `track::tick`).
+    let has_trackers = g.players.len() > 32 || g.players.iter().flatten().any(|p| p.tracked.contains(&eid));
+    if has_trackers {
+        if let Some(p) = g.players.get(slot).and_then(|o| o.as_ref()) {
+            let f = out::frame(equipment_packet(p));
+            send_to_trackers(g, eid, &f);
+        }
+    }
+    let dirty = g.cs.effect.update_equipment_mods(
+        eid,
+        [&armor_stacks[0], &armor_stacks[1], &armor_stacks[2], &armor_stacks[3]],
+        &held_stack,
+    );
     for (changed, idx) in dirty {
         if changed {
             if let Some(af) = g.cs.effect.attr_frame(eid, idx) {

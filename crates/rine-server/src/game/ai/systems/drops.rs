@@ -3,7 +3,7 @@
 //! Item IDs are resolved once at first access via `OnceLock<DropItemIds>` so mob deaths
 //! perform zero string hashing or registry scans on the game thread.
 
-use super::mobs::next_int;
+use super::super::mobs::{next_f32, next_int};
 use crate::stack::Stack;
 use std::sync::OnceLock;
 
@@ -149,130 +149,167 @@ fn drop_items() -> &'static DropItems {
 }
 
 /// Generates vanilla 26.3 death loot drops for any mob type, respecting `on_fire` (cooked meat),
-/// `killed_by_player` (rare drops), and `slime_size` (only tiny slimes drop slimeballs).
+/// `killed_by_player` (rare drops), `slime_size` (only tiny slimes drop slimeballs), and `looting_lvl`.
 pub fn mob_drops_full(ty: u16, rng: &mut u64, on_fire: bool, killed_by_player: bool, slime_size: u8) -> Vec<Stack> {
+    mob_drops_full_with_looting(ty, rng, on_fire, killed_by_player, slime_size, 0)
+}
+
+/// Same as [`mob_drops_full`] with explicit `looting_lvl` (`EnchantedCountIncreaseFunction`).
+pub fn mob_drops_full_with_looting(
+    ty: u16,
+    rng: &mut u64,
+    on_fire: bool,
+    killed_by_player: bool,
+    slime_size: u8,
+    looting_lvl: i32,
+) -> Vec<Stack> {
     let name = rine_data::get().entities.list.get(ty as usize).map_or("", |t| t.name.as_str());
     let d = drop_items();
+    let loot = looting_lvl.max(0);
     let mut out = Vec::new();
-    let mut push = |item: u32, count: i32| {
+    #[inline]
+    fn push(out: &mut Vec<Stack>, item: u32, count: i32) {
         if item != 0 && count > 0 {
             out.push(Stack::new(item, count));
         }
+    }
+    let push_loot = |out: &mut Vec<Stack>, rng: &mut u64, item: u32, base: i32| {
+        let extra = if loot > 0 { (loot as f32 * next_f32(rng)).round() as i32 } else { 0 };
+        push(out, item, base + extra);
     };
 
     match name {
         "zombie" | "husk" | "zombie_villager" => {
-            push(d.rotten_flesh, next_int(rng, 3));
-            if killed_by_player && next_int(rng, 40) == 0 {
+            let base = next_int(rng, 3);
+            push_loot(&mut out, rng, d.rotten_flesh, base);
+            if killed_by_player && next_f32(rng) < 0.025 + 0.01 * loot as f32 {
                 match next_int(rng, 3) {
-                    0 => push(d.iron_ingot, 1),
-                    1 => push(d.carrot, 1),
-                    _ => push(d.potato, 1),
+                    0 => push(&mut out, d.iron_ingot, 1),
+                    1 => push(&mut out, d.carrot, 1),
+                    _ => push(&mut out, d.potato, 1),
                 }
             }
         }
         "drowned" => {
-            push(d.rotten_flesh, next_int(rng, 3));
-            if killed_by_player && next_int(rng, 9) == 0 {
-                push(d.copper_ingot, 1);
+            let base = next_int(rng, 3);
+            push_loot(&mut out, rng, d.rotten_flesh, base);
+            if killed_by_player && next_f32(rng) < (1.0 / 9.0) + 0.02 * loot as f32 {
+                push(&mut out, d.copper_ingot, 1);
             }
         }
         "zombified_piglin" => {
-            push(d.rotten_flesh, next_int(rng, 2));
-            push(d.gold_nugget, next_int(rng, 2));
-            if killed_by_player && next_int(rng, 40) == 0 {
-                push(d.gold_ingot, 1);
+            let rf = next_int(rng, 2);
+            push_loot(&mut out, rng, d.rotten_flesh, rf);
+            let gn = next_int(rng, 2);
+            push_loot(&mut out, rng, d.gold_nugget, gn);
+            if killed_by_player && next_f32(rng) < 0.025 + 0.01 * loot as f32 {
+                push(&mut out, d.gold_ingot, 1);
             }
         }
         "zoglin" | "zombie_horse" | "camel_husk" => {
-            push(d.rotten_flesh, 1 + next_int(rng, 3));
+            let base = 1 + next_int(rng, 3);
+            push_loot(&mut out, rng, d.rotten_flesh, base);
         }
         "skeleton" | "stray" | "bogged" | "parched" => {
-            push(d.bone, next_int(rng, 3));
-            push(d.arrow, next_int(rng, 3));
+            let b = next_int(rng, 3);
+            push_loot(&mut out, rng, d.bone, b);
+            let a = next_int(rng, 3);
+            push_loot(&mut out, rng, d.arrow, a);
         }
         "skeleton_horse" => {
-            push(d.bone, next_int(rng, 3));
+            let b = next_int(rng, 3);
+            push_loot(&mut out, rng, d.bone, b);
         }
         "wither_skeleton" => {
-            push(d.bone, next_int(rng, 3));
+            let b = next_int(rng, 3);
+            push_loot(&mut out, rng, d.bone, b);
             if next_int(rng, 3) == 0 {
-                push(d.coal, 1);
+                push_loot(&mut out, rng, d.coal, 1);
             }
         }
         "creeper" => {
-            push(d.gunpowder, next_int(rng, 3));
+            let g = next_int(rng, 3);
+            push_loot(&mut out, rng, d.gunpowder, g);
         }
         "spider" | "cave_spider" => {
-            push(d.string, next_int(rng, 3));
+            let s = next_int(rng, 3);
+            push_loot(&mut out, rng, d.string, s);
             if killed_by_player && next_int(rng, 3) == 0 {
-                push(d.spider_eye, 1);
+                push_loot(&mut out, rng, d.spider_eye, 1);
             }
         }
         "enderman" => {
-            push(d.ender_pearl, next_int(rng, 2));
+            let ep = next_int(rng, 2);
+            push_loot(&mut out, rng, d.ender_pearl, ep);
         }
         "slime" => {
             if slime_size <= 1 {
-                push(d.slime_ball, next_int(rng, 3));
+                let sb = next_int(rng, 3);
+                push_loot(&mut out, rng, d.slime_ball, sb);
             }
         }
         "magma_cube" => {
             if slime_size > 1 {
-                let c = next_int(rng, 4) - 2;
-                if c > 0 {
-                    push(d.magma_cream, c);
-                }
+                let c = (next_int(rng, 4) - 2).max(0);
+                push_loot(&mut out, rng, d.magma_cream, c);
             }
         }
         "sulfur_cube" => {
             if slime_size <= 1 {
-                push(d.sulfur, next_int(rng, 2));
+                let su = next_int(rng, 2);
+                push_loot(&mut out, rng, d.sulfur, su);
             }
         }
         "blaze" => {
             if killed_by_player {
-                push(d.blaze_rod, next_int(rng, 2));
+                let br = next_int(rng, 2);
+                push_loot(&mut out, rng, d.blaze_rod, br);
             }
         }
         "ghast" => {
-            push(d.ghast_tear, next_int(rng, 2));
-            push(d.gunpowder, next_int(rng, 3));
+            let gt = next_int(rng, 2);
+            push_loot(&mut out, rng, d.ghast_tear, gt);
+            let gp = next_int(rng, 3);
+            push_loot(&mut out, rng, d.gunpowder, gp);
         }
         "shulker" => {
-            if next_int(rng, 2) == 0 {
-                push(d.shulker_shell, 1);
+            if next_f32(rng) < 0.5 + 0.0625 * loot as f32 {
+                push(&mut out, d.shulker_shell, 1);
             }
         }
         "phantom" => {
             if killed_by_player {
-                push(d.phantom_membrane, next_int(rng, 2));
+                let pm = next_int(rng, 2);
+                push_loot(&mut out, rng, d.phantom_membrane, pm);
             }
         }
         "breeze" => {
             if killed_by_player {
-                push(d.breeze_rod, 1 + next_int(rng, 2));
+                let br = 1 + next_int(rng, 2);
+                push_loot(&mut out, rng, d.breeze_rod, br);
             }
         }
         "guardian" => {
-            push(d.prismarine_shard, next_int(rng, 3));
+            let ps = next_int(rng, 3);
+            push_loot(&mut out, rng, d.prismarine_shard, ps);
             let roll = next_int(rng, 5);
             if roll < 2 {
-                push(if on_fire { d.cooked_cod } else { d.cod }, 1);
+                push_loot(&mut out, rng, if on_fire { d.cooked_cod } else { d.cod }, 1);
             } else if roll < 4 {
-                push(d.prismarine_crystals, 1);
+                push_loot(&mut out, rng, d.prismarine_crystals, 1);
             }
         }
         "elder_guardian" => {
-            push(d.prismarine_shard, next_int(rng, 3));
+            let ps = next_int(rng, 3);
+            push_loot(&mut out, rng, d.prismarine_shard, ps);
             if killed_by_player {
-                push(d.wet_sponge, 1);
+                push(&mut out, d.wet_sponge, 1);
             }
             let roll = next_int(rng, 3);
             if roll == 0 {
-                push(if on_fire { d.cooked_cod } else { d.cod }, 1);
+                push_loot(&mut out, rng, if on_fire { d.cooked_cod } else { d.cod }, 1);
             } else if roll == 1 {
-                push(d.prismarine_crystals, 1);
+                push_loot(&mut out, rng, d.prismarine_crystals, 1);
             }
         }
         "witch" => {
@@ -288,127 +325,148 @@ pub fn mob_drops_full(ty: u16, rng: &mut u64, on_fire: bool, killed_by_player: b
                     5 => d.gunpowder,
                     _ => d.stick,
                 };
-                push(item, next_int(rng, 3));
+                let cnt = next_int(rng, 3);
+                push_loot(&mut out, rng, item, cnt);
             }
-            push(d.redstone, 4 + next_int(rng, 5));
+            push(&mut out, d.redstone, 4 + next_int(rng, 5));
         }
         "evoker" => {
-            push(d.totem_of_undying, 1);
+            push(&mut out, d.totem_of_undying, 1);
             if killed_by_player {
-                push(d.emerald, next_int(rng, 2));
+                let em = next_int(rng, 2);
+                push_loot(&mut out, rng, d.emerald, em);
             }
         }
         "vindicator" => {
             if killed_by_player {
-                push(d.emerald, next_int(rng, 2));
+                let em = next_int(rng, 2);
+                push_loot(&mut out, rng, d.emerald, em);
             }
         }
         "ravager" => {
-            push(d.saddle, 1);
+            push(&mut out, d.saddle, 1);
         }
         "iron_golem" => {
-            push(d.iron_ingot, 3 + next_int(rng, 3));
-            push(d.poppy, next_int(rng, 3));
+            push(&mut out, d.iron_ingot, 3 + next_int(rng, 3));
+            push(&mut out, d.poppy, next_int(rng, 3));
         }
         "copper_golem" => {
-            push(d.copper_ingot, 1 + next_int(rng, 3));
+            push(&mut out, d.copper_ingot, 1 + next_int(rng, 3));
         }
         "snow_golem" => {
-            push(d.snowball, next_int(rng, 16));
+            push(&mut out, d.snowball, next_int(rng, 16));
         }
         "wither" => {
-            push(d.nether_star, 1);
+            push(&mut out, d.nether_star, 1);
         }
         "warden" => {
-            push(d.sculk_catalyst, 1);
+            push(&mut out, d.sculk_catalyst, 1);
         }
         "pig" => {
-            push(if on_fire { d.cooked_porkchop } else { d.porkchop }, 1 + next_int(rng, 3));
+            let base = 1 + next_int(rng, 3);
+            push_loot(&mut out, rng, if on_fire { d.cooked_porkchop } else { d.porkchop }, base);
         }
         "hoglin" => {
-            push(if on_fire { d.cooked_porkchop } else { d.porkchop }, 2 + next_int(rng, 3));
-            push(d.leather, next_int(rng, 2));
+            let p = 2 + next_int(rng, 3);
+            push_loot(&mut out, rng, if on_fire { d.cooked_porkchop } else { d.porkchop }, p);
+            let l = next_int(rng, 2);
+            push_loot(&mut out, rng, d.leather, l);
         }
         "cow" | "mooshroom" => {
-            push(if on_fire { d.cooked_beef } else { d.beef }, 1 + next_int(rng, 3));
-            push(d.leather, next_int(rng, 3));
+            let b = 1 + next_int(rng, 3);
+            push_loot(&mut out, rng, if on_fire { d.cooked_beef } else { d.beef }, b);
+            let l = next_int(rng, 3);
+            push_loot(&mut out, rng, d.leather, l);
         }
         "horse" | "donkey" | "mule" | "llama" | "trader_llama" => {
-            push(d.leather, next_int(rng, 3));
+            let l = next_int(rng, 3);
+            push_loot(&mut out, rng, d.leather, l);
         }
         "sheep" => {
-            push(if on_fire { d.cooked_mutton } else { d.mutton }, 1 + next_int(rng, 2));
-            push(d.white_wool, 1);
+            let m = 1 + next_int(rng, 2);
+            push_loot(&mut out, rng, if on_fire { d.cooked_mutton } else { d.mutton }, m);
+            push(&mut out, d.white_wool, 1);
         }
         "chicken" => {
-            push(if on_fire { d.cooked_chicken } else { d.chicken }, 1);
-            push(d.feather, next_int(rng, 3));
+            push(&mut out, if on_fire { d.cooked_chicken } else { d.chicken }, 1);
+            let f = next_int(rng, 3);
+            push_loot(&mut out, rng, d.feather, f);
         }
         "parrot" => {
-            push(d.feather, 1 + next_int(rng, 2));
+            let f = 1 + next_int(rng, 2);
+            push_loot(&mut out, rng, d.feather, f);
         }
         "rabbit" => {
-            push(d.rabbit_hide, next_int(rng, 2));
-            push(if on_fire { d.cooked_rabbit } else { d.rabbit }, next_int(rng, 2));
-            if killed_by_player && next_int(rng, 10) == 0 {
-                push(d.rabbit_foot, 1);
+            let rh = next_int(rng, 2);
+            push_loot(&mut out, rng, d.rabbit_hide, rh);
+            let r = next_int(rng, 2);
+            push_loot(&mut out, rng, if on_fire { d.cooked_rabbit } else { d.rabbit }, r);
+            if killed_by_player && next_f32(rng) < 0.1 + 0.03 * loot as f32 {
+                push(&mut out, d.rabbit_foot, 1);
             }
         }
         "cat" => {
-            push(d.string, next_int(rng, 3));
+            push(&mut out, d.string, next_int(rng, 3));
         }
         "strider" => {
-            push(d.string, 2 + next_int(rng, 4));
+            let s = 2 + next_int(rng, 4);
+            push_loot(&mut out, rng, d.string, s);
         }
         "squid" => {
-            push(d.ink_sac, 1 + next_int(rng, 3));
+            let i = 1 + next_int(rng, 3);
+            push_loot(&mut out, rng, d.ink_sac, i);
         }
         "glow_squid" => {
-            push(d.glow_ink_sac, 1 + next_int(rng, 3));
+            let i = 1 + next_int(rng, 3);
+            push_loot(&mut out, rng, d.glow_ink_sac, i);
         }
         "cod" => {
-            push(if on_fire { d.cooked_cod } else { d.cod }, 1);
+            push(&mut out, if on_fire { d.cooked_cod } else { d.cod }, 1);
             if next_int(rng, 20) == 0 {
-                push(d.bone_meal, 1);
+                push(&mut out, d.bone_meal, 1);
             }
         }
         "salmon" => {
-            push(if on_fire { d.cooked_salmon } else { d.salmon }, 1);
+            push(&mut out, if on_fire { d.cooked_salmon } else { d.salmon }, 1);
             if next_int(rng, 20) == 0 {
-                push(d.bone_meal, 1);
+                push(&mut out, d.bone_meal, 1);
             }
         }
         "pufferfish" => {
-            push(d.pufferfish, 1);
+            push(&mut out, d.pufferfish, 1);
             if next_int(rng, 20) == 0 {
-                push(d.bone_meal, 1);
+                push(&mut out, d.bone_meal, 1);
             }
         }
         "tropical_fish" => {
-            push(d.tropical_fish, 1);
+            push(&mut out, d.tropical_fish, 1);
             if next_int(rng, 20) == 0 {
-                push(d.bone_meal, 1);
+                push(&mut out, d.bone_meal, 1);
             }
         }
         "dolphin" => {
-            push(if on_fire { d.cooked_cod } else { d.cod }, next_int(rng, 2));
+            let c = next_int(rng, 2);
+            push_loot(&mut out, rng, if on_fire { d.cooked_cod } else { d.cod }, c);
         }
         "polar_bear" => {
             if next_int(rng, 4) < 3 {
-                push(if on_fire { d.cooked_cod } else { d.cod }, next_int(rng, 3));
+                let c = next_int(rng, 3);
+                push_loot(&mut out, rng, if on_fire { d.cooked_cod } else { d.cod }, c);
             } else {
-                push(if on_fire { d.cooked_salmon } else { d.salmon }, next_int(rng, 3));
+                let s = next_int(rng, 3);
+                push_loot(&mut out, rng, if on_fire { d.cooked_salmon } else { d.salmon }, s);
             }
         }
         "turtle" => {
-            push(d.seagrass, next_int(rng, 3));
+            let sg = next_int(rng, 3);
+            push_loot(&mut out, rng, d.seagrass, sg);
         }
         "panda" => {
-            push(d.bamboo, 1);
+            push(&mut out, d.bamboo, 1);
         }
         "nautilus" | "zombie_nautilus" => {
             if next_int(rng, 2) == 0 {
-                push(d.nautilus_shell, 1);
+                push(&mut out, d.nautilus_shell, 1);
             }
         }
         _ => {}

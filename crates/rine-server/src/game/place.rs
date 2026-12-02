@@ -136,36 +136,37 @@ fn wall_variant(name: &str) -> Option<String> {
 fn faces_player(name: &str) -> bool {
     matches!(
         name,
-        "chest" | "trapped_chest" | "ender_chest" | "furnace" | "blast_furnace" | "smoker" | "lectern" | "carved_pumpkin" | "jack_o_lantern" | "beehive" | "loom" | "stonecutter" | "crafter"
+        "chest" | "trapped_chest" | "ender_chest" | "furnace" | "blast_furnace" | "smoker" | "lectern" | "carved_pumpkin" | "jack_o_lantern" | "beehive" | "loom" | "stonecutter" | "chiseled_bookshelf"
     ) || name.ends_with("glazed_terracotta")
-        || name.ends_with("anvil")
+        || name.ends_with("_shelf")
+        || name.ends_with("copper_golem_statue")
 }
 
 /// Short name of the block at `p` (without the `minecraft:` prefix).
-fn name_at(g: &Game, p: BlockPos) -> &'static str {
-    short(&blocks().block_of(g.world.get_block(p.x, p.y, p.z)).name)
+fn name_at(w: &super::world::World, p: BlockPos) -> &'static str {
+    short(&blocks().block_of(w.get_block(p.x, p.y, p.z)).name)
 }
 
-fn state_at(g: &Game, p: BlockPos) -> u16 {
-    g.world.get_block(p.x, p.y, p.z)
+fn state_at(w: &super::world::World, p: BlockPos) -> u16 {
+    w.get_block(p.x, p.y, p.z)
 }
 
 /// Solid block that can carry a placed block (motion-blocking or full cube).
-fn solid(g: &Game, p: BlockPos) -> bool {
-    let st = state_at(g, p);
+fn solid(w: &super::world::World, p: BlockPos) -> bool {
+    let st = state_at(w, p);
     let b = blocks();
     b.has(st, flag::SOLID) || b.has(st, flag::FULL_CUBE)
 }
 
 /// Air or a replaceable block (grass, snow layer, flowers, water-like fluids).
-fn free(g: &Game, p: BlockPos) -> bool {
-    let st = state_at(g, p);
+fn free(w: &super::world::World, p: BlockPos) -> bool {
+    let st = state_at(w, p);
     let b = blocks();
     b.is_air(st) || b.has(st, flag::REPLACEABLE)
 }
 
-fn water(g: &Game, p: BlockPos) -> bool {
-    blocks().has(state_at(g, p), flag::WATER)
+fn water(w: &super::world::World, p: BlockPos) -> bool {
+    blocks().has(state_at(w, p), flag::WATER)
 }
 
 /// Set a property if the block has it (and the value is valid), otherwise return the state unchanged.
@@ -178,30 +179,180 @@ fn has_prop(b: &Blocks, st: u16, prop: &str) -> bool {
 }
 
 /// Plants and crops need suitable ground; cactus and sugar cane have extra rules.
-fn ground_ok(g: &Game, pos: BlockPos, name: &str) -> bool {
+fn ground_ok(w: &super::world::World, pos: BlockPos, name: &str) -> bool {
     let below_pos = pos.offset(0, -1, 0);
-    let below = name_at(g, below_pos);
+    let below = name_at(w, below_pos);
     match name {
-        "cactus" => matches!(below, "cactus" | "sand" | "red_sand") && !HORIZONTAL.iter().any(|&d| solid(g, pos.relative(d))),
+        "cactus" => matches!(below, "cactus" | "sand" | "red_sand") && !HORIZONTAL.iter().any(|&d| solid(w, pos.relative(d))),
         "sugar_cane" => {
             below == "sugar_cane"
                 || (matches!(below, "sand" | "red_sand" | "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "mud")
-                    && HORIZONTAL.iter().any(|&d| water(g, below_pos.relative(d))))
+                    && HORIZONTAL.iter().any(|&d| water(w, below_pos.relative(d))))
         }
         "dead_bush" => is_soil(below) || matches!(below, "sand" | "red_sand") || below.ends_with("terracotta"),
         _ => is_soil(below),
     }
 }
 
+const MULTIFACE_BLOCKS: [&str; 3] = ["glow_lichen", "sculk_vein", "resin_clump"];
+
+#[inline]
+fn is_multiface(name: &str) -> bool {
+    MULTIFACE_BLOCKS.contains(&name)
+}
+
+#[inline]
+fn is_candle(name: &str) -> bool {
+    name == "candle" || name.ends_with("_candle")
+}
+
+#[inline]
+fn segment_prop(name: &str) -> Option<&'static str> {
+    match name {
+        "pink_petals" | "wildflowers" => Some("flower_amount"),
+        "leaf_litter" => Some("segment_amount"),
+        _ => None,
+    }
+}
+
+#[inline]
+fn prop_u8(b: &Blocks, st: u16, prop: &str) -> Option<u8> {
+    b.get_prop(st, prop).and_then(|v| v.parse().ok())
+}
+
+#[inline]
+fn has_any_vacant_face(b: &Blocks, st: u16) -> bool {
+    (0..6u8).any(|d| b.get_prop(st, face_name(d)) == Some("false"))
+}
+
+/// Vanilla `Direction.orderedByNearest` (returns protocol dir ids: 0=D,1=U,2=N,3=S,4=W,5=E).
+fn ordered_by_nearest(yaw: f32, pitch: f32) -> [u8; 6] {
+    let p_rad = pitch.to_radians();
+    let y_rad = -yaw.to_radians();
+    let sin_p = p_rad.sin();
+    let cos_p = p_rad.cos();
+    let sin_y = y_rad.sin();
+    let cos_y = y_rad.cos();
+    let east = sin_y > 0.0;
+    let up = sin_p < 0.0;
+    let south = cos_y > 0.0;
+    let x_mag = if east { sin_y } else { -sin_y };
+    let y_mag = if up { -sin_p } else { sin_p };
+    let z_mag = if south { cos_y } else { -cos_y };
+    let x_horiz = x_mag * cos_p;
+    let z_horiz = z_mag * cos_p;
+    let dx: u8 = if east { 5 } else { 4 };
+    let dy: u8 = if up { 1 } else { 0 };
+    let dz: u8 = if south { 3 } else { 2 };
+    let (a, b, c) = if x_mag > z_mag {
+        if y_mag > x_horiz {
+            (dy, dx, dz)
+        } else if z_horiz > y_mag {
+            (dx, dz, dy)
+        } else {
+            (dx, dy, dz)
+        }
+    } else if y_mag > z_horiz {
+        (dy, dz, dx)
+    } else if x_horiz > y_mag {
+        (dz, dx, dy)
+    } else {
+        (dz, dy, dx)
+    };
+    [a, b, c, opposite(c), opposite(b), opposite(a)]
+}
+
+/// Vanilla `BlockState.canBeReplaced(BlockPlaceContext)` for stackable, slab, snow, and multiface blocks.
+/// `is_clicked` is true when testing the clicked block itself, false when testing the adjacent target block.
+pub fn can_replace_block(
+    existing: u16,
+    place_state: u16,
+    face: u8,
+    cursor: (f32, f32, f32),
+    sneaking: bool,
+    is_clicked: bool,
+) -> bool {
+    let b = blocks();
+    if b.is_air(existing) {
+        return !is_clicked;
+    }
+    let ex_blk = b.block_of(existing);
+    let pl_blk = b.block_of(place_state);
+    let same = ex_blk.id == pl_blk.id;
+    let ex_name = short(&ex_blk.name);
+
+    if ex_name.ends_with("_slab") {
+        if !same {
+            return false;
+        }
+        return match b.get_prop(existing, "type") {
+            Some("bottom") => !is_clicked || face == 1 || (face >= 2 && cursor.1 > 0.5),
+            Some("top") => !is_clicked || face == 0 || (face >= 2 && cursor.1 <= 0.5),
+            _ => false,
+        };
+    }
+    if ex_name == "snow" {
+        let layers = prop_u8(b, existing, "layers").unwrap_or(1);
+        return if !same || layers >= 8 {
+            layers == 1
+        } else {
+            !is_clicked || face == 1
+        };
+    }
+    if is_candle(ex_name) {
+        let count = prop_u8(b, existing, "candles").unwrap_or(1);
+        return !sneaking && same && count < 4;
+    }
+    if ex_name == "sea_pickle" {
+        let count = prop_u8(b, existing, "pickles").unwrap_or(1);
+        return !sneaking && same && count < 4;
+    }
+    if let Some(prop) = segment_prop(ex_name) {
+        let count = prop_u8(b, existing, prop).unwrap_or(1);
+        return !sneaking && same && count < 4;
+    }
+    if ex_name == "turtle_egg" {
+        let count = prop_u8(b, existing, "eggs").unwrap_or(1);
+        return !sneaking && same && count < 4;
+    }
+    if is_multiface(ex_name) {
+        return !same || has_any_vacant_face(b, existing);
+    }
+    b.has(existing, flag::REPLACEABLE)
+}
+
 /// Final state for a block placed at `pos` (the target, already checked for air/replaceable).
 /// `face` is the clicked face of the neighbouring block, so the support is `pos.relative(opposite(face))`.
 /// Returns None when placement is invalid.
 pub fn placement_state(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f32), yaw: f32, pitch: f32) -> Option<u16> {
-    let st = placed(g, default, pos, face, cursor, yaw, pitch)?;
-    Some(set(blocks(), st, "waterlogged", "false"))
+    placement_state_dim(g, rine_world::DimensionId::Overworld, default, pos, face, cursor, yaw, pitch)
 }
 
-fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f32), yaw: f32, pitch: f32) -> Option<u16> {
+#[allow(clippy::too_many_arguments)]
+pub fn placement_state_dim(g: &Game, dim: rine_world::DimensionId, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f32), yaw: f32, pitch: f32) -> Option<u16> {
+    let b = blocks();
+    let w = g.dim_world(dim);
+    let existing = state_at(w, pos);
+    let st = placed(w, default, pos, face, cursor, yaw, pitch)?;
+    // Preserve waterlogged state when stacking/merging onto an existing same-block state (except double slabs).
+    let stacked_same = b.block_of(existing).id == b.block_of(st).id && b.get_prop(st, "type") != Some("double");
+    let in_water = if stacked_same {
+        b.get_prop(existing, "waterlogged") == Some("true")
+    } else {
+        super::fluids::fluid_of(existing).is_some_and(|f| f.kind == super::fluids::Kind::Water && f.source)
+            && b.get_prop(st, "type") != Some("double")
+    };
+    let st = set(b, st, "waterlogged", if in_water { "true" } else { "false" });
+    // `CampfireBlock.getStateForPlacement`: `LIT = !replacedWater`.
+    let st = if super::blocks::campfire::is_campfire_state(st) && in_water {
+        super::blocks::campfire::state_with_lit(st, false)
+    } else {
+        st
+    };
+    Some(st)
+}
+
+fn placed(w: &super::world::World, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f32), yaw: f32, pitch: f32) -> Option<u16> {
     let b = blocks();
     let default = set(b, default, "axis", axis_for_face(face));
     let name = short(&b.block_of(default).name);
@@ -212,13 +363,121 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
     let side = face >= 2;
     let top = top_half(face, cursor.1);
 
+    // `SnowLayerBlock.getStateForPlacement`: stack layers 1..=8.
+    if name == "snow" {
+        let cur = state_at(w, pos);
+        if b.block_of(cur).id == b.block_of(default).id {
+            let layers = prop_u8(b, cur, "layers").unwrap_or(1);
+            if layers >= 8 {
+                return None;
+            }
+            let next = (layers + 1).min(8);
+            const NUMS: [&str; 9] = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
+            return Some(set(b, cur, "layers", NUMS[next as usize]));
+        }
+        return Some(default);
+    }
+
+    // `CandleBlock.getStateForPlacement`: stack candles 1..=4, preserving `lit`.
+    if is_candle(name) {
+        let cur = state_at(w, pos);
+        if b.block_of(cur).id == b.block_of(default).id {
+            let n = prop_u8(b, cur, "candles").unwrap_or(1);
+            if n >= 4 {
+                return None;
+            }
+            const NUMS: [&str; 5] = ["0", "1", "2", "3", "4"];
+            return Some(set(b, cur, "candles", NUMS[(n + 1) as usize]));
+        }
+        return Some(default);
+    }
+
+    // `SeaPickleBlock.getStateForPlacement`: stack pickles 1..=4.
+    if name == "sea_pickle" {
+        let cur = state_at(w, pos);
+        if b.block_of(cur).id == b.block_of(default).id {
+            let n = prop_u8(b, cur, "pickles").unwrap_or(1);
+            if n >= 4 {
+                return None;
+            }
+            const NUMS: [&str; 5] = ["0", "1", "2", "3", "4"];
+            return Some(set(b, cur, "pickles", NUMS[(n + 1) as usize]));
+        }
+        return Some(default);
+    }
+
+    // `SegmentableBlock.getStateForPlacement`: `pink_petals`, `wildflowers`, `leaf_litter` (1..=4 + facing).
+    if let Some(prop) = segment_prop(name) {
+        let cur = state_at(w, pos);
+        if b.block_of(cur).id == b.block_of(default).id {
+            let n = prop_u8(b, cur, prop).unwrap_or(1);
+            if n >= 4 {
+                return None;
+            }
+            const NUMS: [&str; 5] = ["0", "1", "2", "3", "4"];
+            return Some(set(b, cur, prop, NUMS[(n + 1) as usize]));
+        }
+        let below_ok = if name == "leaf_litter" {
+            super::redstone::data::sturdy(state_at(w, pos.offset(0, -1, 0)), super::redstone::data::UP)
+        } else {
+            is_soil(name_at(w, pos.offset(0, -1, 0)))
+        };
+        if !below_ok {
+            return None;
+        }
+        return Some(set(b, default, "facing", toward));
+    }
+
+    // `TurtleEggBlock.getStateForPlacement`: stack eggs 1..=4, preserving `hatch`.
+    if name == "turtle_egg" {
+        let cur = state_at(w, pos);
+        if b.block_of(cur).id == b.block_of(default).id {
+            let n = prop_u8(b, cur, "eggs").unwrap_or(1);
+            if n >= 4 {
+                return None;
+            }
+            const NUMS: [&str; 5] = ["0", "1", "2", "3", "4"];
+            return Some(set(b, cur, "eggs", NUMS[(n + 1) as usize]));
+        }
+        return Some(default);
+    }
+
+    // `MultifaceBlock.getStateForPlacement`: `glow_lichen`, `sculk_vein`, `resin_clump`.
+    if is_multiface(name) {
+        let cur = state_at(w, pos);
+        let same = b.block_of(cur).id == b.block_of(default).id;
+        let mut dirs = ordered_by_nearest(yaw, pitch);
+        if !same {
+            // `BlockPlaceContext.getNearestLookingDirections`: promote `opposite(face)` when not replacing clicked block.
+            let pref = opposite(face);
+            if let Some(idx) = dirs.iter().position(|&d| d == pref) {
+                if idx > 0 {
+                    dirs.copy_within(0..idx, 1);
+                    dirs[0] = pref;
+                }
+            }
+        }
+        for d in dirs {
+            let pname = face_name(d);
+            if same && b.get_prop(cur, pname) == Some("true") {
+                continue;
+            }
+            let nst = state_at(w, pos.relative(d));
+            if super::redstone::data::sturdy(nst, opposite(d)) {
+                let base = if same { cur } else { default };
+                return Some(set(b, base, pname, "true"));
+            }
+        }
+        return None;
+    }
+
     // plants, cactus, sugar cane
     if is_plant(name) {
-        if !ground_ok(g, pos, name) {
+        if !ground_ok(w, pos, name) {
             return None;
         }
         if TALL_PLANTS.contains(&name) {
-            if !free(g, pos.offset(0, 1, 0)) {
+            if !free(w, pos.offset(0, 1, 0)) {
                 return None;
             }
             return Some(set(b, default, "half", "lower"));
@@ -226,7 +485,7 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
         return Some(default);
     }
     if name == "cactus" || name == "sugar_cane" {
-        return ground_ok(g, pos, name).then_some(default);
+        return ground_ok(w, pos, name).then_some(default);
     }
 
     // torches: floor on top, wall torch on the side, never on the underside
@@ -234,10 +493,10 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
         let prefix = name.strip_suffix("torch")?;
         return match face {
             0 => None,
-            1 => solid(g, support).then_some(default),
+            1 => solid(w, support).then_some(default),
             _ => {
                 let wall = b.block(&format!("{prefix}wall_torch"))?;
-                solid(g, support).then(|| set(b, wall.default_state as u16, "facing", face_name(face)))
+                solid(w, support).then(|| set(b, wall.default_state as u16, "facing", face_name(face)))
             }
         };
     }
@@ -246,18 +505,33 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
         if !side {
             return None;
         }
-        return solid(g, support).then(|| set(b, default, "facing", face_name(face)));
+        return solid(w, support).then(|| set(b, default, "facing", face_name(face)));
     }
 
+    // `CampfireBlock.getStateForPlacement`: `SIGNAL_FIRE = isSmokeSource(below)`, `FACING = horizontalDirection`.
+    if name == "campfire" || name == "soul_campfire" {
+        let below = state_at(w, pos.offset(0, -1, 0));
+        let signal = super::blocks::campfire::is_smoke_source(below);
+        let st = set(b, default, "facing", away);
+        return Some(super::blocks::campfire::state_with_signal_fire(st, signal));
+    }
     if name == "lantern" || name == "soul_lantern" {
         let hanging = face == 0;
         let attach = if hanging { pos.offset(0, 1, 0) } else { pos.offset(0, -1, 0) };
-        return solid(g, attach).then(|| set(b, default, "hanging", if hanging { "true" } else { "false" }));
+        return solid(w, attach).then(|| set(b, default, "hanging", if hanging { "true" } else { "false" }));
     }
 
-    // rails and redstone wire need a block below
-    if name.ends_with("rail") || name == "redstone_wire" {
-        return solid(g, pos.offset(0, -1, 0)).then_some(default);
+    // `BaseRailBlock.getStateForPlacement` + `canSurvive`: rigid floor below, initial shape by player facing.
+    if name.ends_with("rail") {
+        let below = state_at(w, pos.offset(0, -1, 0));
+        if !super::redstone::data::sturdy_rigid(below, super::redstone::data::UP) {
+            return None;
+        }
+        let shape = if matches!(away, "east" | "west") { "east_west" } else { "north_south" };
+        return Some(set(b, default, "shape", shape));
+    }
+    if name == "redstone_wire" {
+        return solid(w, pos.offset(0, -1, 0)).then_some(default);
     }
 
     // signs (standing, wall, hanging, wall hanging): the item's placement
@@ -271,10 +545,10 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
         let grounded = name.ends_with("_banner");
         return match face {
             0 => None,
-            1 => (!grounded || solid(g, support)).then(|| set(b, default, "rotation", &rotation16(yaw).to_string())),
+            1 => (!grounded || solid(w, support)).then(|| set(b, default, "rotation", &rotation16(yaw).to_string())),
             _ => {
-                let w = b.block(&wall)?;
-                solid(g, support).then(|| set(b, w.default_state as u16, "facing", face_name(face)))
+                let wb = b.block(&wall)?;
+                solid(w, support).then(|| set(b, wb.default_state as u16, "facing", face_name(face)))
             }
         };
     }
@@ -286,7 +560,7 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
             0 => set(b, set(b, default, "face", "ceiling"), "facing", away),
             _ => set(b, set(b, default, "face", "wall"), "facing", face_name(face)),
         };
-        return solid(g, support).then_some(st);
+        return solid(w, support).then_some(st);
     }
 
     if name.ends_with("_stairs") {
@@ -295,15 +569,14 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
     }
 
     if name.ends_with("_slab") {
-        // A slab of the same kind already at pos: complete it into a double slab.
-        // interact.rs currently targets the adjacent air block, so this only applies when the caller passes the slab itself.
-        let cur = state_at(g, pos);
+        // `SlabBlock.getStateForPlacement`: replacing a single slab of the same kind makes a dry double slab.
+        let cur = state_at(w, pos);
         if b.block_of(cur).id == b.block_of(default).id {
-            let half = b.get_prop(cur, "type");
-            if (face == 1 && half == Some("bottom")) || (face == 0 && half == Some("top")) {
-                return Some(set(b, cur, "type", "double"));
+            if b.get_prop(cur, "type") == Some("double") {
+                return None;
             }
-            return None;
+            let dbl = set(b, cur, "type", "double");
+            return Some(set(b, dbl, "waterlogged", "false"));
         }
         return Some(set(b, default, "type", if top { "top" } else { "bottom" }));
     }
@@ -316,7 +589,7 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
     }
 
     if name.ends_with("_door") {
-        if !free(g, pos.offset(0, 1, 0)) {
+        if !free(w, pos.offset(0, 1, 0)) {
             return None;
         }
         let st = set(b, default, "facing", away);
@@ -325,7 +598,7 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
 
     if name.ends_with("_bed") {
         // head goes one block in the facing direction
-        if !free(g, pos.relative(h_to_dir(h))) {
+        if !free(w, pos.relative(h_to_dir(h))) {
             return None;
         }
         let st = set(b, default, "facing", away);
@@ -345,6 +618,18 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
     if matches!(name, "piston" | "sticky_piston" | "dispenser" | "dropper" | "observer" | "barrel") {
         return Some(set(b, default, "facing", face_name(look_facing(yaw, pitch))));
     }
+    if name == "crafter" {
+        // `CrafterBlock.getStateForPlacement`: FrontAndTop orientation from nearest look direction.
+        let orient = match look_facing(yaw, pitch) {
+            0 => ["down_north", "down_east", "down_south", "down_west"][(h & 3) as usize],
+            1 => ["up_south", "up_west", "up_north", "up_east"][(h & 3) as usize],
+            2 => "north_up",
+            3 => "south_up",
+            4 => "west_up",
+            _ => "east_up",
+        };
+        return Some(set(b, default, "orientation", orient));
+    }
     if matches!(name, "end_rod" | "lightning_rod") || name.ends_with("amethyst_cluster") || name.ends_with("amethyst_bud") {
         return Some(set(b, default, "facing", face_name(face)));
     }
@@ -354,6 +639,13 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
         return Some(set(b, default, "facing", face_name(dir)));
     }
 
+    if name.ends_with("anvil") {
+        // `AnvilBlock.getStateForPlacement`: `context.getHorizontalDirection().getClockWise()`.
+        return Some(set(b, default, "facing", ["south", "west", "north", "east"][((h + 1) & 3) as usize]));
+    }
+    if name == "decorated_pot" {
+        return Some(set(b, set(b, default, "facing", away), "cracked", "false"));
+    }
     if faces_player(name) {
         return Some(set(b, default, "facing", toward));
     }
@@ -363,30 +655,34 @@ fn placed(g: &Game, default: u16, pos: BlockPos, face: u8, cursor: (f32, f32, f3
 
 /// Second halves and other parts placed after the main block.
 pub fn after_place(g: &mut Game, pos: BlockPos, state: u16) {
+    after_place_dim(g, rine_world::DimensionId::Overworld, pos, state);
+}
+
+pub fn after_place_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, state: u16) {
     let b = blocks();
     // doors and tall plants: upper half above
     if b.get_prop(state, "half") == Some("lower") {
         if let Some(upper) = b.with_prop(state, "half", "upper") {
-            g.world.set_block(pos.offset(0, 1, 0), upper);
+            g.dim_world_mut(dim).set_block(pos.offset(0, 1, 0), upper);
         }
     }
     // beds: head one block in the facing direction
     if b.get_prop(state, "part") == Some("foot") {
         if let Some(dir) = b.get_prop(state, "facing").and_then(dir_of_name) {
             if let Some(head) = b.with_prop(state, "part", "head") {
-                g.world.set_block(pos.relative(dir), head);
+                g.dim_world_mut(dim).set_block(pos.relative(dir), head);
             }
         }
     }
 }
 
 /// Right click on a block. Returns true when the click was handled (no placement follows).
-pub fn interact_block(g: &mut Game, _slot: usize, pos: BlockPos, state: u16, held: Stack, inv_slot: usize) -> bool {
+pub fn interact_block(g: &mut Game, slot: usize, pos: BlockPos, state: u16, held: Stack, inv_slot: usize) -> bool {
     let b = blocks();
     let name = short(&b.block_of(state).name);
 
     // levers, buttons, diodes, wire, doors, trapdoors, fence gates, note blocks
-    if super::redstone::use_block(g, _slot, pos, state) {
+    if super::redstone::use_block(g, slot, pos, state) {
         return true;
     }
 
@@ -395,13 +691,21 @@ pub fn interact_block(g: &mut Game, _slot: usize, pos: BlockPos, state: u16, hel
         if !igniters.contains(&Some(held.item)) {
             return false;
         }
+        // `TntBlock.useItemOn`: when `tnt_explodes` is false, notify overlay and return PASS.
+        if !g.rules.bool_at(super::cmd::rules::IDX_TNT_EXPLODES) {
+            if let Some(p) = g.player(slot) {
+                p.send(crate::out::action_bar(&rine_protocol::text::Text::key("block.minecraft.tnt.disabled")));
+            }
+            return false;
+        }
+        let dim = g.player(slot).map_or(rine_world::DimensionId::Overworld, |p| p.dim);
         // `TntBlock.useItemOn`: prime (entity + sound), remove the block,
         // then wear the flint and steel or use up the fire charge
-        g.world.set_block(pos, 0);
-        prime_tnt(g, pos);
+        g.dim_world_mut(dim).set_block(pos, 0);
+        prime_tnt_in(g, dim, pos);
         if Some(held.item) == items::id("flint_and_steel") {
-            super::durability::wear(g, _slot, inv_slot, 1);
-        } else if let Some(p) = g.player(_slot) {
+            super::durability::wear(g, slot, inv_slot, 1);
+        } else if let Some(p) = g.player(slot) {
             if p.gamemode != 1 {
                 let s = &mut p.inv.slots[inv_slot];
                 s.count -= 1;
@@ -410,7 +714,7 @@ pub fn interact_block(g: &mut Game, _slot: usize, pos: BlockPos, state: u16, hel
                 }
                 let (sid, it) = (p.inv.state_id, p.inv.slots[inv_slot].clone());
                 p.send(crate::out::container_slot(0, sid, inv_slot as i16, &it));
-                super::track::equipment_changed(g, _slot);
+                super::track::equipment_changed(g, slot);
             }
         }
         return true;
@@ -422,9 +726,16 @@ pub fn interact_block(g: &mut Game, _slot: usize, pos: BlockPos, state: u16, hel
 /// `TntBlock.prime`: the primed entity and `entity.tnt.primed` (blocks,
 /// volume 1, pitch 1) at the block centre.
 pub fn prime_tnt(g: &mut Game, pos: BlockPos) {
+    prime_tnt_in(g, rine_world::DimensionId::Overworld, pos);
+}
+
+pub fn prime_tnt_in(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) {
+    if !g.rules.bool_at(super::cmd::rules::IDX_TNT_EXPLODES) {
+        return;
+    }
     let at = [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5];
-    entity::spawn_tnt(g, at, 80);
-    super::track::sound_near(g, "minecraft:entity.tnt.primed", 4, at, 1.0, 1.0, None);
+    entity::spawn_tnt_in(g, dim, at, 80);
+    super::track::sound_near_dim(g, dim, "minecraft:entity.tnt.primed", 4, at, 1.0, 1.0, None);
 }
 
 #[cfg(test)]

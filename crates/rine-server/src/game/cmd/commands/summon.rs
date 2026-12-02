@@ -41,10 +41,8 @@ fn spawn(x: &mut Ctx, ty: &str, pos: [f64; 3], nbt: Tag, finalize: bool) -> CmdR
 }
 
 /// `SummonCommand.createEntity`: bounds, peaceful check, `Entity.load` of
-/// the given NBT on a fresh entity, then snap to the position. `finalize`
-/// (`Mob.finalizeSpawn`: random equipment, variants) is not modelled yet.
+/// the given NBT on a fresh entity, optional `Mob.finalizeSpawn`, then snap to position.
 pub fn create_entity(g: &mut Game, src: &Source, ty: &str, pos: [f64; 3], tag: &Tag, finalize: bool) -> CmdResult<i32> {
-    let _ = (src, finalize);
     let types = &rine_data::get().entities;
     let Some(info) = types.by_name(ty) else { return Err(CmdError::key("commands.summon.failed")) };
     if !info.summon {
@@ -59,7 +57,7 @@ pub fn create_entity(g: &mut Game, src: &Source, ty: &str, pos: [f64; 3], tag: &
     let ty = info.id as u16;
     let ids = entity_data::ids();
     let kind = if ty == ids.item {
-        Kind::Item { stack: Stack::EMPTY, pickup_delay: 0 }
+        Kind::Item { stack: Stack::EMPTY, pickup_delay: 0, health: 5 }
     } else if ty == ids.tnt {
         Kind::Tnt { fuse: 80 }
     } else if ty == ids.falling_block {
@@ -69,13 +67,28 @@ pub fn create_entity(g: &mut Game, src: &Source, ty: &str, pos: [f64; 3], tag: &
     };
     let eid = g.alloc_eid();
     let mut e = Ent::new(eid, Uuid::new_v4(), ty, kind, pos, [0.0; 3]);
+    e.dim = src.dim_id();
     let mut meta = EntMeta::default();
     entity_data::load(&mut e, &mut meta, tag);
-    // snapTo(pos, yRot, xRot)
-    e.pos = pos;
-    e.sent_pos = pos;
+    // snapTo(pos, yRot, xRot): ItemFrame.setPos keeps its block-face offset from Facing.
+    if !matches!(e.kind, Kind::Utility(crate::game::entity::ai::misc_ent::UtilityKind::ItemFrame(_))) {
+        e.pos = pos;
+    }
+    e.sent_pos = e.pos;
     e.sent_vel = e.vel;
     if let Kind::Mob(m) = &mut e.kind {
+        if finalize {
+            let bx = pos[0].floor() as i32;
+            let by = pos[1].floor() as i32;
+            let bz = pos[2].floor() as i32;
+            let biome_id = g
+                .dim_world(e.dim)
+                .chunks
+                .get(&rine_world::ChunkPos::of_block(bx, bz))
+                .map_or(0, |s| s.chunk.biome_at(bx & 15, by, bz & 15));
+            let diff = super::world::local_difficulty_at(g, e.dim, rine_protocol::BlockPos::new(bx, by, bz));
+            let _ = crate::game::entity::ai::finalize::finalize_mob_spawn(m, biome_id, diff, false, 0);
+        }
         m.y_head_rot = e.rot[0];
         m.y_body_rot = e.rot[0];
         m.sent_rot = e.rot;

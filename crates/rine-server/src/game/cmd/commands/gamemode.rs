@@ -32,16 +32,33 @@ pub fn set_self(g: &mut crate::game::Game, slot: usize, mode: u8) {
     set_mode(&mut x, &[slot], mode);
 }
 
+fn change_player_mode(g: &mut crate::game::Game, slot: usize, mode: u8) -> bool {
+    let Some(old_gm) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.gamemode) else {
+        return false;
+    };
+    if old_gm == mode {
+        return false;
+    }
+    if let Some(p) = g.player(slot) {
+        p.previous_gamemode = Some(old_gm);
+    }
+    crate::game::cmd::commands::apply_gamemode(g, slot, mode);
+    if let Some(p) = g.player(slot) {
+        p.sync_abilities_to_gamemode();
+        let ab = p.abilities_packet();
+        p.send(ab);
+    }
+    true
+}
+
 fn set_mode(x: &mut Ctx, slots: &[usize], mode: u8) -> i32 {
     let mut count = 0;
     for &slot in slots {
         // ServerPlayer.setGameMode: no change, no message
-        let Some(p) = x.g.players[slot].as_ref() else { continue };
-        if p.gamemode == mode {
+        let Some(eid) = x.g.players[slot].as_ref().map(|p| p.eid) else { continue };
+        if !change_player_mode(x.g, slot, mode) {
             continue;
         }
-        let eid = p.eid;
-        crate::game::cmd::commands::apply_gamemode(x.g, slot, mode);
         let m = Text::key(format!("gameMode.{}", NAMES[mode as usize]));
         if x.src.entity == Some(eid) {
             x.success(Text::tr("commands.gamemode.success.self", vec![m]), true);
@@ -59,11 +76,20 @@ fn set_mode(x: &mut Ctx, slots: &[usize], mode: u8) -> i32 {
     count
 }
 
-/// `DefaultGameModeCommands.setMode` (no `force-gamemode`: count 0).
+/// `DefaultGameModeCommands.setMode` + `MinecraftServer.enforceGameTypeForPlayers`.
 fn default_mode(x: &mut Ctx) -> CmdResult<i32> {
     let mode = x.enum_("gamemode");
     x.g.default_gamemode = mode;
+    let mut count = 0i32;
+    if x.g.shared.config.force_gamemode {
+        let len = x.g.players.len();
+        for slot in 0..len {
+            if change_player_mode(x.g, slot, mode) {
+                count += 1;
+            }
+        }
+    }
     let m = Text::key(format!("gameMode.{}", NAMES[mode as usize]));
     x.success(Text::tr("commands.defaultgamemode.success", vec![m]), true);
-    Ok(0)
+    Ok(count)
 }

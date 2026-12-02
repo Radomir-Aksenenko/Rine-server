@@ -63,6 +63,12 @@ struct T {
     /// Per state id: `getNext(BlockState)` = next block's default state with
     /// `withPropertiesOf(state)`, NONE16 if none.
     next_state: Vec<u16>,
+    /// Per state id: `WeatheringCopper.getPrevious(state)`, NONE16 if none.
+    prev_state: Vec<u16>,
+    /// Per state id: `WeatheringCopper.getFirst(state)`, NONE16 if none.
+    first_state: Vec<u16>,
+    /// Per block id: true for waxed copper blocks (`HoneycombItem.WAX_OFF_BY_BLOCK`).
+    is_waxed: Vec<bool>,
     v_lower: u8,
     v_right: u8,
 }
@@ -82,10 +88,28 @@ fn build() -> T {
         next: vec![NONE16; nb],
         gate: vec![Gate::None; nb],
         next_state: vec![NONE16; b.states.len()],
+        prev_state: vec![NONE16; b.states.len()],
+        first_state: vec![NONE16; b.states.len()],
+        is_waxed: vec![false; nb],
         v_lower: vid("lower"),
         v_right: vid("right"),
     };
+    let copy_props = |src: &BlockInfo, dst: &BlockInfo, s: u16| -> u16 {
+        let mut n = dst.default_state as u16;
+        for p in &src.props {
+            let Some(v) = b.get_prop(s, &p.name) else { continue };
+            if let Some(m) = b.with_prop(n, &p.name, v) {
+                n = m;
+            }
+        }
+        n
+    };
     for names in FAMILIES.iter() {
+        for n in names.iter() {
+            if let Some(waxed) = b.block(&format!("waxed_{n}")) {
+                t.is_waxed[waxed.id as usize] = true;
+            }
+        }
         let infos: Vec<&BlockInfo> = names.iter().filter_map(|n| b.block(n)).collect();
         // A missing name is reported by `families_exist_in_data`.
         if infos.len() != 4 {
@@ -102,19 +126,21 @@ fn build() -> T {
             t.next[id] = if a < 3 { infos[a + 1].id as u16 } else { NONE16 };
             t.gate[id] = gate;
         }
-        // `withPropertiesOf`: start from the next default, copy each property
+        // `withPropertiesOf`: start from the target default, copy each property
         // of the source that the target also has (`trySetValue`).
         for a in 0..3 {
             let (src, dst) = (infos[a], infos[a + 1]);
             for s in src.min_state..src.min_state + src.state_count {
-                let mut n = dst.default_state as u16;
-                for p in &src.props {
-                    let Some(v) = b.get_prop(s as u16, &p.name) else { continue };
-                    if let Some(m) = b.with_prop(n, &p.name, v) {
-                        n = m;
-                    }
+                t.next_state[s as usize] = copy_props(src, dst, s as u16);
+            }
+        }
+        for a in 0..4 {
+            let (src, first) = (infos[a], infos[0]);
+            for s in src.min_state..src.min_state + src.state_count {
+                t.first_state[s as usize] = copy_props(src, first, s as u16);
+                if a > 0 {
+                    t.prev_state[s as usize] = copy_props(src, infos[a - 1], s as u16);
                 }
-                t.next_state[s as usize] = n;
             }
         }
     }
@@ -208,6 +234,182 @@ fn roll_chance(own: u8, older: i32, same: i32) -> f32 {
     let chance = (older + 1) as f32 / (older + same + 1) as f32;
     let modifier = if own == 0 { 0.75f32 } else { 1.0f32 };
     chance * chance * modifier
+}
+
+/// `LightningBolt.clearCopperOnLightningStrike`: resets struck copper to unaffected
+/// and runs 3..=5 random walks of 1..=8 steps cleaning adjacent copper blocks.
+pub fn clear_on_lightning_strike<L: Lvl>(rs: &mut Rs, l: &mut L, struck_pos: BlockPos, rng: &mut Rng) {
+    let t = t();
+    let struck_state = l.get(struck_pos);
+    let is_weathering = t.age_state.get(struck_state as usize).copied().unwrap_or(NOT_WEATHERING) != NOT_WEATHERING;
+    let is_waxed = t.is_waxed.get(block_of(struck_state) as usize).copied().unwrap_or(false);
+    if !is_weathering && !is_waxed {
+        return;
+    }
+    if is_weathering {
+        let first = t.first_state.get(struck_state as usize).copied().unwrap_or(NONE16);
+        if first != NONE16 && first != struck_state {
+            engine::set_block(rs, l, struck_pos, first, fl::ALL, UPDATE_LIMIT);
+        }
+    }
+    let strikes = rng.next_int(3) + 3;
+    for _ in 0..strikes {
+        let steps = rng.next_int(8) + 1;
+        let mut work = struck_pos;
+        for _ in 0..steps {
+            let mut next_work = None;
+            for _ in 0..10 {
+                let cand = work.offset(rng.next_int(3) - 1, rng.next_int(3) - 1, rng.next_int(3) - 1);
+                let cst = l.get(cand);
+                if t.age_state.get(cst as usize).copied().unwrap_or(NOT_WEATHERING) != NOT_WEATHERING {
+                    let prev = t.prev_state.get(cst as usize).copied().unwrap_or(NONE16);
+                    if prev != NONE16 {
+                        engine::set_block(rs, l, cand, prev, fl::ALL, UPDATE_LIMIT);
+                    }
+                    l.level_event(3002, cand, -1); // LevelEvent.PARTICLES_ELECTRIC_SPARK
+                    next_work = Some(cand);
+                    break;
+                }
+            }
+            match next_work {
+                Some(p) => work = p,
+                None => break,
+            }
+        }
+    }
+}
+
+/// Vanilla 26.3 `CopperGolemStatueBlock` & `WeatheringCopperGolemStatueBlock` helpers.
+pub const SOUND_BECOME_STATUE: &str = "minecraft:entity.copper_golem_become_statue";
+pub const SOUND_GOLEM_SPAWN: &str = "minecraft:entity.copper_golem.spawn";
+
+struct StatueLut {
+    is_statue: Vec<bool>,
+    is_unwaxed_unaffected: Vec<bool>,
+    is_waxed_statue: Vec<bool>,
+    next_pose: Vec<u16>,
+    pose_signal: Vec<u8>,
+    facing_yaw: Vec<f32>,
+    waterlogged: Vec<bool>,
+    is_axe: Vec<bool>,
+    honeycomb_item: u32,
+}
+
+fn statue_lut() -> &'static StatueLut {
+    static SL: OnceLock<StatueLut> = OnceLock::new();
+    SL.get_or_init(|| {
+        let d = rine_data::get();
+        let b = &d.blocks;
+        let n = b.states.len();
+        let mut is_statue = vec![false; n];
+        let mut is_unwaxed_unaffected = vec![false; n];
+        let mut is_waxed_statue = vec![false; n];
+        let mut next_pose = vec![NONE16; n];
+        let mut pose_signal = vec![0u8; n];
+        let mut facing_yaw = vec![0.0f32; n];
+        let mut waterlogged = vec![false; n];
+
+        for bi in &b.blocks {
+            let short = bi.name.strip_prefix("minecraft:").unwrap_or(&bi.name);
+            if !short.ends_with("copper_golem_statue") {
+                continue;
+            }
+            let waxed = short.starts_with("waxed_");
+            let unaffected = short == "copper_golem_statue";
+            for s in bi.min_state..bi.min_state + bi.state_count {
+                let st = s as u16;
+                let si = s as usize;
+                is_statue[si] = true;
+                is_waxed_statue[si] = waxed;
+                is_unwaxed_unaffected[si] = unaffected;
+                waterlogged[si] = b.get_prop(st, "waterlogged") == Some("true");
+                facing_yaw[si] = match b.get_prop(st, "facing") {
+                    Some("south") => 0.0,
+                    Some("west") => 90.0,
+                    Some("north") => 180.0,
+                    Some("east") => -90.0,
+                    _ => 0.0,
+                };
+                let (sig, nxt) = match b.get_prop(st, "copper_golem_pose") {
+                    Some("standing") => (1u8, "sitting"),
+                    Some("sitting") => (2, "running"),
+                    Some("running") => (3, "star"),
+                    Some("star") => (4, "standing"),
+                    _ => (1, "sitting"),
+                };
+                pose_signal[si] = sig;
+                next_pose[si] = b.with_prop(st, "copper_golem_pose", nxt).unwrap_or(st);
+            }
+        }
+        let mut is_axe = vec![false; d.items.items.len()];
+        if let Some(names) = d.registries.tag("minecraft:item", "minecraft:axes") {
+            for name in names {
+                if let Some(it) = d.items.by_name(name) {
+                    if let Some(slot) = is_axe.get_mut(it.id as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        let honeycomb_item = d.items.by_name("minecraft:honeycomb").map_or(u32::MAX, |i| i.id);
+        StatueLut {
+            is_statue,
+            is_unwaxed_unaffected,
+            is_waxed_statue,
+            next_pose,
+            pose_signal,
+            facing_yaw,
+            waterlogged,
+            is_axe,
+            honeycomb_item,
+        }
+    })
+}
+
+#[inline]
+pub fn is_statue(st: u16) -> bool {
+    statue_lut().is_statue.get(st as usize).copied().unwrap_or(false)
+}
+
+#[inline]
+pub fn is_unaffected_unwaxed_statue(st: u16) -> bool {
+    statue_lut().is_unwaxed_unaffected.get(st as usize).copied().unwrap_or(false)
+}
+
+#[inline]
+pub fn is_waxed_statue(st: u16) -> bool {
+    statue_lut().is_waxed_statue.get(st as usize).copied().unwrap_or(false)
+}
+
+#[inline]
+pub fn statue_next_pose(st: u16) -> Option<u16> {
+    let nxt = statue_lut().next_pose.get(st as usize).copied().unwrap_or(NONE16);
+    (nxt != NONE16).then_some(nxt)
+}
+
+#[inline]
+pub fn statue_pose_signal(st: u16) -> u8 {
+    statue_lut().pose_signal.get(st as usize).copied().unwrap_or(0)
+}
+
+#[inline]
+pub fn statue_facing_yaw(st: u16) -> f32 {
+    statue_lut().facing_yaw.get(st as usize).copied().unwrap_or(0.0)
+}
+
+#[inline]
+pub fn statue_waterlogged(st: u16) -> bool {
+    statue_lut().waterlogged.get(st as usize).copied().unwrap_or(false)
+}
+
+#[inline]
+pub fn is_axe_item(item_id: u32) -> bool {
+    statue_lut().is_axe.get(item_id as usize).copied().unwrap_or(false)
+}
+
+#[inline]
+pub fn is_honeycomb_item(item_id: u32) -> bool {
+    item_id == statue_lut().honeycomb_item
 }
 
 #[cfg(test)]
@@ -468,5 +670,61 @@ mod tests {
         }
         assert!(changed);
         assert_eq!(name_of(w.get(p)), "exposed_copper_chest");
+    }
+
+    #[test]
+    fn lightning_cleans_copper_and_waxed_triggers_walk_without_unwaxing() {
+        rine_data::init();
+        let mut rs = Rs::default();
+        let mut rng = Rng::new(77);
+        let center = BlockPos::new(0, 64, 0);
+        let fill_shell = |w: &mut TW| {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if dx != 0 || dy != 0 || dz != 0 {
+                            w.put(center.offset(dx, dy, dz), s("oxidized_copper"));
+                        }
+                    }
+                }
+            }
+        };
+        let count_cleaned = |w: &TW| -> usize {
+            let mut n = 0;
+            for dx in -2..=2 {
+                for dy in -2..=2 {
+                    for dz in -2..=2 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let st = w.get(center.offset(dx, dy, dz));
+                        if st != 0 && name_of(st) != "oxidized_copper" {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
+
+        let mut w = TW::new();
+        let rod = setb(setv(s("oxidized_lightning_rod"), Pr::Facing, vid("east")), Pr::Powered, true);
+        w.put(center, rod);
+        fill_shell(&mut w);
+        clear_on_lightning_strike(&mut rs, &mut w, center, &mut rng);
+        let struck_after = w.get(center);
+        assert_eq!(name_of(struck_after), "lightning_rod");
+        assert_eq!(getv(struck_after, Pr::Facing), vid("east"));
+        assert!(getb(struck_after, Pr::Powered));
+        assert!(count_cleaned(&w) >= 1, "random walk must deoxidize nearby copper");
+
+        // Waxed rod stays waxed, still cleans adjacent unwaxed copper.
+        let mut w2 = TW::new();
+        let waxed = s("waxed_oxidized_lightning_rod");
+        w2.put(center, waxed);
+        fill_shell(&mut w2);
+        clear_on_lightning_strike(&mut rs, &mut w2, center, &mut rng);
+        assert_eq!(w2.get(center), waxed);
+        assert!(count_cleaned(&w2) >= 1, "waxed copper strike must still run cleaning walk");
     }
 }

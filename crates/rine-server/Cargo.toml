@@ -16,6 +16,7 @@ rine-command = { path = "../rine-command" }
 rine-plugin = { path = "../rine-plugin" }
 rine-worldgen = { path = "../rine-worldgen" }
 bytes.workspace = true
+flate2.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 serde.workspace = true

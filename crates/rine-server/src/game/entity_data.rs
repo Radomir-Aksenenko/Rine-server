@@ -115,9 +115,10 @@ pub fn other_kind(ty: u16) -> Kind {
         "egg" => return Kind::Throwable { kind: ThrowableKind::Egg, owner_eid: 0 },
         "ender_pearl" => return Kind::Throwable { kind: ThrowableKind::EnderPearl, owner_eid: 0 },
         "experience_bottle" => return Kind::Throwable { kind: ThrowableKind::ExperienceBottle, owner_eid: 0 },
-        "splash_potion" => return Kind::Throwable { kind: ThrowableKind::SplashPotion { effect: 0 }, owner_eid: 0 },
-        "lingering_potion" => return Kind::Throwable { kind: ThrowableKind::LingeringPotion { effect: 0 }, owner_eid: 0 },
+        "splash_potion" => return Kind::Throwable { kind: ThrowableKind::SplashPotion(crate::potion::PotionRef::default()), owner_eid: 0 },
+        "lingering_potion" => return Kind::Throwable { kind: ThrowableKind::LingeringPotion(crate::potion::PotionRef::default()), owner_eid: 0 },
         "llama_spit" => return Kind::Throwable { kind: ThrowableKind::LlamaSpit, owner_eid: 0 },
+        "area_effect_cloud" => return Kind::AreaEffectCloud(Box::default()),
         "small_fireball" => return Kind::HurtingProj { kind: HurtingProjKind::SmallFireball, owner_eid: 0 },
         "fireball" => return Kind::HurtingProj { kind: HurtingProjKind::LargeFireball { power: 1 }, owner_eid: 0 },
         "dragon_fireball" => return Kind::HurtingProj { kind: HurtingProjKind::DragonFireball, owner_eid: 0 },
@@ -139,7 +140,7 @@ pub fn other_kind(ty: u16) -> Kind {
             };
         }
         "eye_of_ender" => return Kind::SpecialProj { kind: SpecialProjKind::EyeOfEnder { target_x: 0, target_z: 0, survive_after_death: true }, owner_eid: 0 },
-        "fishing_bobber" => return Kind::SpecialProj { kind: SpecialProjKind::FishingBobber { in_water: false }, owner_eid: 0 },
+        "fishing_bobber" => return Kind::SpecialProj { kind: SpecialProjKind::FishingBobber(super::projectile::FishingBobberState::default()), owner_eid: 0 },
         _ => {}
     }
     if let Some(vc) = ai::vehicle::classify_vehicle(name) {
@@ -332,7 +333,8 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
     let types = &rine_data::get().entities;
     // addAdditionalSaveData of the simulated types
     match &e.kind {
-        Kind::Item { stack, pickup_delay } => {
+        Kind::Item { stack, pickup_delay, health } => {
+            put(&mut c, "Health", Tag::Short(*health));
             put(&mut c, "Age", Tag::Short(e.age as i16));
             put(&mut c, "PickupDelay", Tag::Short(*pickup_delay as i16));
             put(&mut c, "Item", stack.to_nbt());
@@ -343,6 +345,7 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Time", Tag::Int(e.age));
         }
         Kind::Mob(mob) => {
+            let prof = super::entity::ai::mobs::profile(e.ty);
             put(&mut c, "Health", Tag::Float(mob.health));
             put(&mut c, "HurtTime", Tag::Short(mob.hurt_time as i16));
             put(&mut c, "DeathTime", Tag::Short(mob.death_time as i16));
@@ -351,20 +354,98 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             if mob.no_ai {
                 put(&mut c, "NoAI", Tag::bool(true));
             }
-            if types.knows_key(e.ty as u32, "IsBaby") {
+            if prof.uses_age_nbt {
+                put(&mut c, "Age", Tag::Int(mob.baby_age));
+            } else if types.knows_key(e.ty as u32, "IsBaby") {
                 put(&mut c, "IsBaby", Tag::bool(mob.is_baby));
             }
-            if super::entity::ai::mobs::profile(e.ty).archetype == super::entity::ai::mobs::MobArchetype::Creeper {
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::Creeper {
                 put(&mut c, "powered", Tag::bool(mob.powered));
                 put(&mut c, "Fuse", Tag::Short(mob.max_swell as i16));
                 put(&mut c, "ExplosionRadius", Tag::Byte(mob.explosion_radius as i8));
                 put(&mut c, "ignited", Tag::bool(mob.ignited));
             }
-            if super::entity::ai::mobs::profile(e.ty).archetype == super::entity::ai::mobs::MobArchetype::Slime {
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::Slime {
                 put(&mut c, "Size", Tag::Int(i32::from(mob.slime_size.saturating_sub(1))));
             }
-            if super::entity::ai::mobs::profile(e.ty).archetype == super::entity::ai::mobs::MobArchetype::Sheep {
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::Sheep {
                 put(&mut c, "Sheared", Tag::bool(mob.sheared));
+                put(&mut c, "Color", Tag::Byte((mob.variant & 0x0F) as i8));
+            }
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::WitherBoss {
+                put(&mut c, "Invul", Tag::Int(mob.wither_invuln()));
+            }
+            if mob.tamed {
+                put(&mut c, "Sitting", Tag::bool(mob.sitting));
+                if let Some(u) = mob.owner_uuid {
+                    let bytes = u.as_u128();
+                    put(&mut c, "Owner", Tag::IntArray(vec![
+                        (bytes >> 96) as i32,
+                        (bytes >> 64) as i32,
+                        (bytes >> 32) as i32,
+                        bytes as i32,
+                    ]));
+                }
+            }
+            let ename = types.list.get(e.ty as usize).map_or("", |t| t.name.as_str());
+            let (vt, svt) = crate::components::variants::variant_nbt_for_save(ename, mob.variant, mob.sound_variant);
+            if let Some((k, v)) = vt {
+                put(&mut c, k, v);
+            }
+            if let Some((k, v)) = svt {
+                put(&mut c, k, v);
+            }
+            match ename {
+                "wolf" | "cat" => put(&mut c, "CollarColor", Tag::Byte(mob.collar_color as i8)),
+                "snow_golem" => put(&mut c, "Pumpkin", Tag::bool(mob.snow_pumpkin)),
+                "pufferfish" => put(&mut c, "PuffState", Tag::Int(i32::from(mob.puff_state))),
+                "villager" => {
+                    if let Some(m) = mob.merchant.as_deref() {
+                        put(
+                            &mut c,
+                            "VillagerData",
+                            Tag::compound()
+                                .with("type", Tag::String(crate::trading::villager_type_name(m.data.vtype).to_string()))
+                                .with("profession", Tag::String(crate::trading::profession_name(m.data.prof).to_string()))
+                                .with("level", Tag::Int(m.data.level)),
+                        );
+                        put(&mut c, "VillagerDataFinalized", Tag::bool(m.data_finalized));
+                        put(&mut c, "Xp", Tag::Int(m.villager_xp));
+                        put(&mut c, "FoodLevel", Tag::Byte(m.food_level));
+                        put(&mut c, "LastRestock", Tag::Long(m.last_restock_time));
+                        put(&mut c, "LastGossipDecay", Tag::Long(m.last_gossip_decay));
+                        put(&mut c, "RestocksToday", Tag::Int(m.restocks_today));
+                        if !m.gossips.is_empty() {
+                            put(&mut c, "Gossips", m.gossips.to_nbt());
+                        }
+                        if let Some(offers) = &m.offers {
+                            let recipes: Vec<Tag> = offers.iter().map(crate::trading::MerchantOffer::to_nbt).collect();
+                            put(&mut c, "Offers", Tag::compound().with("Recipes", Tag::List(recipes)));
+                        }
+                    }
+                }
+                "wandering_trader" => {
+                    if let Some(m) = mob.merchant.as_deref() {
+                        put(&mut c, "DespawnDelay", Tag::Int(m.despawn_delay));
+                        if let Some(offers) = &m.offers {
+                            let recipes: Vec<Tag> = offers.iter().map(crate::trading::MerchantOffer::to_nbt).collect();
+                            put(&mut c, "Offers", Tag::compound().with("Recipes", Tag::List(recipes)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(eq) = mob.equip.as_deref() {
+                if eq.can_pick_up_loot {
+                    put(&mut c, "CanPickUpLoot", Tag::bool(true));
+                }
+                let (eq_tag, dc_tag) = super::entity::ai::equip::equip_to_nbt(eq);
+                if let Some(et) = eq_tag {
+                    put(&mut c, "equipment", et);
+                }
+                if let Some(dt) = dc_tag {
+                    put(&mut c, "drop_chances", dt);
+                }
             }
         }
         Kind::Arrow { damage, in_ground, in_ground_time, pickup, crit, .. } => {
@@ -382,6 +463,27 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
         }
         Kind::Minecart(mc) if mc.kind == super::entity::ai::vehicle::MinecartKind::Tnt => {
             put(&mut c, "fuse", Tag::Int(mc.fuse));
+        }
+        Kind::AreaEffectCloud(cloud) => {
+            cloud.save_nbt(&mut c, e.age);
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => {
+            f.save_nbt(&mut c);
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) => {
+            p.save_nbt(&mut c);
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ArmorStand(stand)) => {
+            stand.save_nbt(&mut c);
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::EndCrystal { show_bottom, beam_target }) => {
+            if let Some(bp) = beam_target {
+                put(&mut c, "beam_target", Tag::IntArray(vec![bp.x, bp.y, bp.z]));
+            }
+            put(&mut c, "ShowBottom", Tag::Byte(i8::from(*show_bottom)));
+        }
+        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
+            put(&mut c, "dangerous", Tag::bool(*dangerous));
         }
         Kind::Throwable { .. }
         | Kind::HurtingProj { .. }
@@ -460,8 +562,9 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
     let ty_id = e.ty;
     let mut own: &[&str] = &[];
     match &mut e.kind {
-        Kind::Item { stack, pickup_delay } => {
-            own = &["Age", "PickupDelay", "Item"];
+        Kind::Item { stack, pickup_delay, health } => {
+            own = &["Health", "Age", "PickupDelay", "Item"];
+            *health = t.get_short_or("Health", 5);
             e.age = t.get_short_or("Age", 0) as i32;
             *pickup_delay = t.get_short_or("PickupDelay", 0) as i32;
             // an item without a valid stack is discarded
@@ -487,6 +590,7 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                 "NoAI",
                 "PersistenceRequired",
                 "LeftHanded",
+                "Age",
                 "IsBaby",
                 "powered",
                 "Fuse",
@@ -494,32 +598,126 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                 "ignited",
                 "Size",
                 "Sheared",
+                "Color",
+                "CollarColor",
+                "Sitting",
+                "Owner",
+                "Pumpkin",
+                "PuffState",
+                "RabbitType",
+                "Variant",
+                "CanPickUpLoot",
+                "equipment",
+                "drop_chances",
+                "VillagerData",
+                "VillagerDataFinalized",
+                "Xp",
+                "FoodLevel",
+                "LastRestock",
+                "LastGossipDecay",
+                "RestocksToday",
+                "Gossips",
+                "Offers",
+                "DespawnDelay",
             ];
-            let hp_default = super::entity::ai::mobs::profile(ty_id).max_health;
-            mob.health = t.get("Health").and_then(Tag::as_float).unwrap_or(hp_default);
+            let prof = super::entity::ai::mobs::profile(ty_id);
+            mob.health = t.get("Health").and_then(Tag::as_float).unwrap_or(prof.max_health);
             mob.hurt_time = t.get_short_or("HurtTime", 0) as i32;
             mob.death_time = t.get_short_or("DeathTime", 0) as i32;
             mob.dead = mob.health <= 0.0;
             mob.no_ai = t.get_bool_or("NoAI", false);
             mob.persistence_required = t.get_bool_or("PersistenceRequired", false);
             mob.left_handed = t.get_bool_or("LeftHanded", false);
-            if types.knows_key(ty_id as u32, "IsBaby") {
+            if prof.uses_age_nbt {
+                mob.baby_age = t.get_int_or("Age", 0);
+                mob.is_baby = mob.baby_age < 0;
+            } else if types.knows_key(ty_id as u32, "IsBaby") {
                 mob.is_baby = t.get_bool_or("IsBaby", false);
             }
-            if super::entity::ai::mobs::profile(ty_id).archetype == super::entity::ai::mobs::MobArchetype::Creeper {
+            mob.sent_is_baby = mob.is_baby;
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::Creeper {
                 mob.powered = t.get_bool_or("powered", false);
                 mob.max_swell = t.get_short_or("Fuse", 30).max(1) as i32;
                 mob.explosion_radius = t.get("ExplosionRadius").and_then(Tag::as_byte).unwrap_or(3).max(0) as u8;
                 mob.ignited = t.get_bool_or("ignited", false);
             }
-            if super::entity::ai::mobs::profile(ty_id).archetype == super::entity::ai::mobs::MobArchetype::Slime {
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::Slime {
                 if let Some(sz) = t.get("Size").and_then(Tag::as_int) {
                     mob.set_slime_size((sz + 1).clamp(1, 127) as u8);
                 }
             }
-            if super::entity::ai::mobs::profile(ty_id).archetype == super::entity::ai::mobs::MobArchetype::Sheep {
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::Sheep {
                 mob.sheared = t.get_bool_or("Sheared", false);
+                mob.variant = i32::from(t.get("Color").and_then(Tag::as_byte).unwrap_or(0) & 0x0F);
             }
+            if prof.archetype == super::entity::ai::mobs::MobArchetype::WitherBoss {
+                if let Some(w) = mob.wither.as_deref_mut() {
+                    w.invuln = t.get_int_or("Invul", 0).max(0);
+                    w.sent_invuln = w.invuln;
+                }
+            }
+            mob.sitting = t.get_bool_or("Sitting", false);
+            if let Some(u) = t.get_uuid("Owner") {
+                mob.owner_uuid = Some(u);
+                mob.tamed = true;
+            }
+            let ename = types.list.get(ty_id as usize).map_or("", |x| x.name.as_str());
+            let (vid, svid) = crate::components::variants::resolve_entity_variant_from_nbt(ename, t);
+            if let Some(v) = vid {
+                mob.variant = v;
+            }
+            if let Some(sv) = svid {
+                mob.sound_variant = sv;
+            }
+            match ename {
+                "wolf" | "cat" => {
+                    mob.collar_color = (t.get("CollarColor").and_then(Tag::as_byte).unwrap_or(14) as u8).min(15);
+                }
+                "snow_golem" => mob.snow_pumpkin = t.get_bool_or("Pumpkin", true),
+                "pufferfish" => mob.puff_state = t.get_int_or("PuffState", 0).clamp(0, 2) as u8,
+                "villager" => {
+                    if let Some(m) = mob.merchant.as_deref_mut() {
+                        if let Some(vd) = t.get("VillagerData") {
+                            if let Some(vt) = vd.get_str("type").and_then(crate::trading::villager_type_id) {
+                                m.data.vtype = vt;
+                            }
+                            if let Some(pr) = vd.get_str("profession").and_then(crate::trading::profession_id) {
+                                m.data.prof = pr;
+                            }
+                            m.data.level = vd.get_int_or("level", 1).clamp(1, 5);
+                        }
+                        if let Some(v) = vid {
+                            if let Ok(vt) = u8::try_from(v) {
+                                m.data.vtype = vt;
+                            }
+                        }
+                        m.data_finalized = t.get_bool_or("VillagerDataFinalized", false);
+                        m.villager_xp = t.get_int_or("Xp", 0).max(0);
+                        m.food_level = t.get("FoodLevel").and_then(Tag::as_byte).unwrap_or(0);
+                        m.last_restock_time = t.get("LastRestock").and_then(Tag::as_long).unwrap_or(0);
+                        m.last_gossip_decay = t.get("LastGossipDecay").and_then(Tag::as_long).unwrap_or(0);
+                        m.restocks_today = t.get_int_or("RestocksToday", 0).max(0);
+                        if let Some(gs) = t.get("Gossips") {
+                            m.gossips = crate::trading::GossipContainer::from_nbt(gs);
+                        }
+                        if let Some(Tag::List(recipes)) = t.get("Offers").and_then(|o| o.get("Recipes")) {
+                            m.offers = Some(recipes.iter().filter_map(crate::trading::MerchantOffer::from_nbt).collect());
+                        }
+                        mob.variant = m.data.vtype as i32;
+                    }
+                }
+                "wandering_trader" => {
+                    if let Some(m) = mob.merchant.as_deref_mut() {
+                        m.despawn_delay = t.get_int_or("DespawnDelay", 0);
+                        if let Some(Tag::List(recipes)) = t.get("Offers").and_then(|o| o.get("Recipes")) {
+                            m.offers = Some(recipes.iter().filter_map(crate::trading::MerchantOffer::from_nbt).collect());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            mob.equip = super::entity::ai::equip::equip_from_nbt(t);
+            mob.sent_variant_hash = mob.variant_meta_hash();
             mob.fire_ticks = m.fire;
             mob.air_supply = m.air;
             mob.fall_distance = m.fall_distance;
@@ -547,8 +745,67 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             own = &["fuse"];
             mc.fuse = t.get_int_or("fuse", -1);
         }
-        Kind::Throwable { .. }
-        | Kind::HurtingProj { .. }
+        Kind::AreaEffectCloud(cloud) => {
+            own = &[
+                "Age",
+                "Duration",
+                "WaitTime",
+                "ReapplicationDelay",
+                "DurationOnUse",
+                "RadiusOnUse",
+                "RadiusPerTick",
+                "Radius",
+                "Owner",
+                "custom_particle",
+                "potion_contents",
+                "potion_duration_scale",
+            ];
+            cloud.load_nbt(t, &mut e.age);
+        }
+        Kind::Throwable { kind, .. } => {
+            if matches!(kind, super::projectile::ThrowableKind::SplashPotion(_) | super::projectile::ThrowableKind::LingeringPotion(_)) {
+                own = &["Item"];
+                if let Some(st) = t.get("Item").and_then(Stack::from_nbt) {
+                    let (contents, scale) = st.potion_contents();
+                    let (pr, _custom) = crate::potion::PotionRef::from_contents(&contents, scale);
+                    match kind {
+                        super::projectile::ThrowableKind::SplashPotion(r) => *r = pr,
+                        super::projectile::ThrowableKind::LingeringPotion(r) => *r = pr,
+                        _ => {}
+                    }
+                    e.spawn_meta = Some(crate::out::frame(crate::out::Meta::new(e.eid).item(8, &st).finish()));
+                }
+            }
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => {
+            own = &["block_pos", "Item", "ItemRotation", "ItemDropChance", "Facing", "Invisible", "Fixed"];
+            let (new_pos, new_rot) = f.load_nbt(t, e.pos);
+            e.pos = new_pos;
+            e.rot = new_rot;
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) => {
+            own = &["facing", "block_pos", "variant"];
+            let (new_pos, new_rot) = p.load_nbt(t, e.pos);
+            e.pos = new_pos;
+            e.rot = new_rot;
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ArmorStand(stand)) => {
+            own = &["Invisible", "Small", "ShowArms", "DisabledSlots", "NoBasePlate", "Marker", "Pose", "equipment"];
+            stand.load_nbt(t);
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::EndCrystal { show_bottom, beam_target }) => {
+            own = &["beam_target", "ShowBottom"];
+            *show_bottom = t.get("ShowBottom").and_then(Tag::as_int).map_or(true, |v| v != 0);
+            *beam_target = t.get("beam_target").and_then(|v| match v {
+                Tag::IntArray(a) if a.len() >= 3 => Some(rine_protocol::BlockPos::new(a[0], a[1], a[2])),
+                _ => None,
+            });
+        }
+        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
+            own = &["dangerous"];
+            *dangerous = t.get_bool_or("dangerous", false);
+        }
+        Kind::HurtingProj { .. }
         | Kind::SpecialProj { .. }
         | Kind::Boat(_)
         | Kind::Minecart(_)
@@ -572,18 +829,23 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
         }
     }
     m.extra = (!extra.is_empty()).then_some(Tag::Compound(extra));
-    e.spawn_data = spawn_data(e.ty, m.extra.as_ref());
+    e.spawn_data = spawn_data(e.ty, &e.kind, m.extra.as_ref());
     e.spawn_meta = meta_frame(e, m);
     e.asleep = false;
 }
 
 /// `data` of `ClientboundAddEntityPacket` from `getAddEntityPacket`: the 3D
 /// direction for item frames (`Facing`) and paintings (`facing`, 2D).
-fn spawn_data(ty: u16, extra: Option<&Tag>) -> i32 {
+fn spawn_data(ty: u16, kind: &Kind, extra: Option<&Tag>) -> i32 {
+    if let Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) = kind {
+        return i32::from(f.facing());
+    }
+    if let Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) = kind {
+        return i32::from(p.facing());
+    }
     let name = rine_data::get().entities.list[ty as usize].name.as_str();
     let get = |k: &str| extra.and_then(|t| t.get(k)).and_then(Tag::as_int);
     match name {
-        "item_frame" | "glow_item_frame" => get("Facing").filter(|d| (0..6).contains(d)).unwrap_or(0),
         // Direction.from2DDataValue: south, west, north, east -> 3, 4, 2, 5
         "painting" => [3, 4, 2, 5][get("facing").unwrap_or(0).rem_euclid(4) as usize],
         _ => 0,
@@ -591,16 +853,24 @@ fn spawn_data(ty: u16, extra: Option<&Tag>) -> i32 {
 }
 
 /// Base synched data that differs from the defaults (`Entity.defineSynchedData`):
-/// 0 shared flags (glowing), 1 air, 2 custom name, 3 name visible, 4 silent,
+/// 0 shared flags (invisible, glowing), 1 air, 2 custom name, 3 name visible, 4 silent,
 /// 5 no gravity, 7 ticks frozen. Encoded once; `None` when all are default.
 pub fn meta_frame(e: &Ent, m: &EntMeta) -> Option<Bytes> {
-    let default = !m.glowing && m.air == 300 && m.custom_name.is_none() && !m.custom_name_visible && !m.silent && !e.no_gravity && m.ticks_frozen == 0;
+    let invisible = matches!(
+        &e.kind,
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) if f.is_invisible()
+    ) || matches!(
+        &e.kind,
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ArmorStand(s)) if s.is_invisible()
+    );
+    let default = !m.glowing && !invisible && m.air == 300 && m.custom_name.is_none() && !m.custom_name_visible && !m.silent && !e.no_gravity && m.ticks_frozen == 0;
     if default {
         return None;
     }
     let mut b = crate::out::Meta::new(e.eid);
-    if m.glowing {
-        b = b.byte(0, 0x40);
+    let flags = (if m.glowing { 0x40 } else { 0 }) | (if invisible { 0x20 } else { 0 });
+    if flags != 0 {
+        b = b.byte(0, flags);
     }
     if m.air != 300 {
         b = b.varint(1, i32::from(m.air));
@@ -662,7 +932,7 @@ pub fn decode_saved_entity(tag: &Tag, next_eid: &mut i32) -> Option<(Ent, EntMet
     *next_eid += 1;
     let i = ids();
     let kind = if ty == i.item {
-        Kind::Item { stack: Stack::EMPTY, pickup_delay: 0 }
+        Kind::Item { stack: Stack::EMPTY, pickup_delay: 0, health: 5 }
     } else if ty == i.tnt {
         Kind::Tnt { fuse: 80 }
     } else if ty == i.falling_block {
@@ -701,6 +971,17 @@ pub fn spawn_loaded_entities(
     ent_meta: &mut AHashMap<i32, EntMeta>,
     loaded: Vec<(ChunkPos, Vec<Tag>)>,
 ) {
+    spawn_loaded_entities_in(ents, next_eid, ent_meta, rine_world::DimensionId::Overworld, loaded);
+}
+
+/// Dimension-aware variant of `spawn_loaded_entities`.
+pub fn spawn_loaded_entities_in(
+    ents: &mut Entities,
+    next_eid: &mut i32,
+    ent_meta: &mut AHashMap<i32, EntMeta>,
+    dim: rine_world::DimensionId,
+    loaded: Vec<(ChunkPos, Vec<Tag>)>,
+) {
     if loaded.is_empty() {
         return;
     }
@@ -712,7 +993,8 @@ pub fn spawn_loaded_entities(
                     continue;
                 }
             }
-            if let Some((e, meta)) = decode_saved_entity(tag, next_eid) {
+            if let Some((mut e, meta)) = decode_saved_entity(tag, next_eid) {
+                e.dim = dim;
                 let eid = e.eid;
                 live_uuids.insert(e.uuid);
                 ents.spawn(e);
@@ -722,10 +1004,20 @@ pub fn spawn_loaded_entities(
     }
 }
 
-/// Snapshots all live saveable entities grouped by chunk for `chunks` (including empty entries so cleared chunks update disk).
+/// Snapshots all live saveable entities grouped by chunk for `chunks` in Overworld.
 pub fn snapshot_chunk_entities(
     ents: &Entities,
     ent_meta: &AHashMap<i32, EntMeta>,
+    chunks: impl IntoIterator<Item = ChunkPos>,
+) -> Vec<(ChunkPos, Vec<Tag>)> {
+    snapshot_chunk_entities_in(ents, ent_meta, rine_world::DimensionId::Overworld, chunks)
+}
+
+/// Dimension-aware variant of `snapshot_chunk_entities`.
+pub fn snapshot_chunk_entities_in(
+    ents: &Entities,
+    ent_meta: &AHashMap<i32, EntMeta>,
+    dim: rine_world::DimensionId,
     chunks: impl IntoIterator<Item = ChunkPos>,
 ) -> Vec<(ChunkPos, Vec<Tag>)> {
     let mut by_chunk: AHashMap<ChunkPos, Vec<Tag>> = chunks.into_iter().map(|cp| (cp, Vec::new())).collect();
@@ -733,7 +1025,7 @@ pub fn snapshot_chunk_entities(
         return Vec::new();
     }
     for e in &ents.list {
-        if e.removed || !e.info().save {
+        if e.removed || e.dim != dim || !e.info().save {
             continue;
         }
         let cp = e.chunk();
@@ -744,10 +1036,20 @@ pub fn snapshot_chunk_entities(
     by_chunk.into_iter().collect()
 }
 
-/// Serializes and marks removed all entities inside `unloaded` chunks.
+/// Serializes and marks removed all entities inside `unloaded` chunks in Overworld.
 pub fn unload_chunk_entities(
     ents: &mut Entities,
     ent_meta: &AHashMap<i32, EntMeta>,
+    unloaded: &[ChunkPos],
+) -> Vec<(ChunkPos, Vec<Tag>)> {
+    unload_chunk_entities_in(ents, ent_meta, rine_world::DimensionId::Overworld, unloaded)
+}
+
+/// Dimension-aware variant of `unload_chunk_entities`.
+pub fn unload_chunk_entities_in(
+    ents: &mut Entities,
+    ent_meta: &AHashMap<i32, EntMeta>,
+    dim: rine_world::DimensionId,
     unloaded: &[ChunkPos],
 ) -> Vec<(ChunkPos, Vec<Tag>)> {
     if unloaded.is_empty() {
@@ -755,7 +1057,7 @@ pub fn unload_chunk_entities(
     }
     let mut by_chunk: AHashMap<ChunkPos, Vec<Tag>> = unloaded.iter().copied().map(|cp| (cp, Vec::new())).collect();
     for e in &mut ents.list {
-        if e.removed {
+        if e.removed || e.dim != dim {
             continue;
         }
         let cp = e.chunk();
@@ -852,19 +1154,37 @@ pub fn spawn_from_egg(
             }
         }
     }
+    if stack.apply_mob_components_to_nbt(info.name.as_str(), &mut load_tag) {
+        has_tag = true;
+    }
     if let Some(cn) = stack.component_nbt(c.custom_name) {
         super::blockent::put(&mut load_tag, "CustomName", cn.clone());
         has_tag = true;
     }
+    let prof = super::entity::ai::mobs::profile(ty);
     if baby {
-        super::blockent::put(&mut load_tag, "Age", Tag::Int(-24000));
-        super::blockent::put(&mut load_tag, "IsBaby", Tag::Byte(1));
+        // Exact vanilla `SpawnEggItem.spawnOffspringFromSpawnEgg`: only mobs that can be babies spawn offspring.
+        if prof.baby_meta_idx == 0 {
+            return None;
+        }
+        if prof.uses_age_nbt {
+            super::blockent::put(&mut load_tag, "Age", Tag::Int(-24000));
+        } else {
+            super::blockent::put(&mut load_tag, "IsBaby", Tag::Byte(1));
+        }
         has_tag = true;
     }
+    let has_rot = load_tag.get("Rotation").is_some();
     if has_tag {
         load(&mut e, &mut meta, &load_tag);
+    } else if let Kind::Mob(m) = &mut e.kind {
+        let diff = super::entity::ai::finalize::DifficultyInstance::new(2, tick as i64, 0);
+        let _ = super::entity::ai::finalize::finalize_mob_spawn(m, 0, diff, false, 0);
     }
     e.pos = pos;
+    if !baby && !has_rot {
+        e.rot = [yaw, 0.0];
+    }
     e.sent_pos = pos;
     e.sent_vel = e.vel;
     if let Kind::Mob(m) = &mut e.kind {
@@ -904,8 +1224,8 @@ pub fn spawn_throwable_with(
         super::projectile::ThrowableKind::Egg => ids.egg,
         super::projectile::ThrowableKind::EnderPearl => ids.ender_pearl,
         super::projectile::ThrowableKind::ExperienceBottle => ents.id("experience_bottle").map_or(ids.snowball, |v| v as u16),
-        super::projectile::ThrowableKind::SplashPotion { .. } => ents.id("splash_potion").map_or(ids.snowball, |v| v as u16),
-        super::projectile::ThrowableKind::LingeringPotion { .. } => ents.id("lingering_potion").map_or(ids.snowball, |v| v as u16),
+        super::projectile::ThrowableKind::SplashPotion(_) => ents.id("splash_potion").map_or(ids.snowball, |v| v as u16),
+        super::projectile::ThrowableKind::LingeringPotion(_) => ents.id("lingering_potion").map_or(ids.snowball, |v| v as u16),
         super::projectile::ThrowableKind::LlamaSpit => ents.id("llama_spit").map_or(ids.snowball, |v| v as u16),
     };
     let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
@@ -917,10 +1237,270 @@ pub fn spawn_throwable_with(
     e.sent_vel = vel;
     e.spawn_data = owner_eid;
     if let Some(st) = item_meta {
+        if let super::projectile::ThrowableKind::SplashPotion(pr) | super::projectile::ThrowableKind::LingeringPotion(pr) = kind {
+            if pr.has_custom {
+                let (contents, _) = st.potion_contents();
+                entities.custom_potions.insert(eid, contents);
+            }
+        }
         e.spawn_meta = Some(crate::out::frame(crate::out::Meta::new(eid).item(8, st).finish()));
     }
     entities.spawn(e);
     eid
+}
+
+impl Entities {
+    /// Vanilla `BowItem.releaseUsing` -> `Projectile.shootFromRotation` for player-fired arrows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_player_arrow(
+        &mut self,
+        next_eid: &mut i32,
+        owner_eid: i32,
+        eye: [f64; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+        owner_vel: [f64; 3],
+        owner_on_ground: bool,
+        power: f32,
+        pickup: u8,
+        crit: bool,
+        seed: u64,
+        kind: super::projectile::ArrowKind,
+        custom: Option<crate::potion::PotionContentsData>,
+    ) -> i32 {
+        let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, power * 3.0, 1.0, owner_vel, owner_on_ground, seed);
+        let pos = [eye[0], eye[1] - 0.1, eye[2]];
+        let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+        let eid = *next_eid;
+        *next_eid += 1;
+        let ty = match kind {
+            super::projectile::ArrowKind::Spectral => rine_data::get().entities.id("spectral_arrow").map_or(ids().arrow, |v| v as u16),
+            _ => ids().arrow,
+        };
+        let mut e = Ent::new(
+            eid,
+            uuid::Uuid::new_v4(),
+            ty,
+            Kind::Arrow { kind, owner_eid, damage: 2.0, in_ground: false, in_ground_time: 0, pickup, crit },
+            pos,
+            vel,
+        );
+        e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
+        e.sent_pos = pos;
+        e.sent_vel = vel;
+        e.spawn_data = owner_eid;
+        if let Some(c) = custom {
+            let col = c.color();
+            self.custom_potions.insert(eid, c);
+            let mut m = crate::out::Meta::new(eid);
+            if crit {
+                m = m.byte(8, 1);
+            }
+            m = m.varint(11, col);
+            e.spawn_meta = Some(crate::out::frame(m.finish()));
+        }
+        self.spawn(e);
+        eid
+    }
+
+    /// Vanilla `SnowballItem`/`EggItem`/`EnderpearlItem.use` -> `Projectile.shootFromRotation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_throwable(
+        &mut self,
+        next_eid: &mut i32,
+        kind: super::projectile::ThrowableKind,
+        owner_eid: i32,
+        eye: [f64; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+        owner_vel: [f64; 3],
+        owner_on_ground: bool,
+        seed: u64,
+    ) -> i32 {
+        let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, 1.5, 1.0, owner_vel, owner_on_ground, seed);
+        let pos = [eye[0], eye[1] - 0.1, eye[2]];
+        let ents = &rine_data::get().entities;
+        let idt = ids();
+        let ty = match kind {
+            super::projectile::ThrowableKind::Snowball => idt.snowball,
+            super::projectile::ThrowableKind::Egg => idt.egg,
+            super::projectile::ThrowableKind::EnderPearl => idt.ender_pearl,
+            super::projectile::ThrowableKind::ExperienceBottle => ents.id("experience_bottle").map_or(idt.snowball, |v| v as u16),
+            super::projectile::ThrowableKind::SplashPotion { .. } => ents.id("splash_potion").map_or(idt.snowball, |v| v as u16),
+            super::projectile::ThrowableKind::LingeringPotion { .. } => ents.id("lingering_potion").map_or(idt.snowball, |v| v as u16),
+            super::projectile::ThrowableKind::LlamaSpit => ents.id("llama_spit").map_or(idt.snowball, |v| v as u16),
+        };
+        let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
+        let eid = *next_eid;
+        *next_eid += 1;
+        let mut e = Ent::new(eid, uuid::Uuid::new_v4(), ty, Kind::Throwable { kind, owner_eid }, pos, vel);
+        e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
+        e.sent_pos = pos;
+        e.sent_vel = vel;
+        e.spawn_data = owner_eid;
+        self.spawn(e);
+        eid
+    }
+}
+
+/// Packs spawn + metadata frames for an entity into a single contiguous `Bytes` buffer.
+pub fn spawn_frame_packed(e: &Ent) -> Bytes {
+    let mut buf = bytes::BytesMut::with_capacity(128);
+    let v = (e.vel[0], e.vel[1], e.vel[2]);
+    let data = match e.kind {
+        Kind::Falling { state } => state as i32,
+        _ => e.spawn_data,
+    };
+    let (yaw, pitch) = (e.rot[0], e.rot[1]);
+    let head_yaw = match &e.kind {
+        Kind::Mob(m) => m.y_head_rot,
+        _ => yaw,
+    };
+    let (sx, sy, sz) = match &e.kind {
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) => {
+            let bp = p.block_pos();
+            (bp[0] as f64, bp[1] as f64, bp[2] as f64)
+        }
+        _ => (e.pos[0], e.pos[1], e.pos[2]),
+    };
+    let add = crate::out::add_entity(e.eid, e.uuid, e.ty as u32, sx, sy, sz, v, pitch, yaw, head_yaw, data);
+    super::entity::push_framed(&mut buf, &add);
+    match &e.kind {
+        Kind::Item { stack, .. } => super::entity::push_framed(&mut buf, &crate::out::Meta::new(e.eid).item(8, stack).finish()),
+        Kind::Tnt { fuse } => {
+            let tnt = rine_data::get().blocks.default_state("tnt");
+            super::entity::push_framed(&mut buf, &crate::out::Meta::new(e.eid).varint(8, *fuse).block_state(9, tnt).finish());
+        }
+        Kind::Mob(m) => {
+            if let Some(raw) = m.spawn_metadata_raw(e.eid) {
+                super::entity::push_framed(&mut buf, &raw);
+            }
+            if let Some(eq) = m.equip.as_deref() {
+                if let Some(raw) = super::entity::ai::equip::spawn_equipment_packet_raw(e.eid, eq) {
+                    super::entity::push_framed(&mut buf, &raw);
+                }
+            }
+        }
+        Kind::XpOrb { value, .. } => {
+            super::entity::push_framed(&mut buf, &crate::out::Meta::new(e.eid).varint(8, *value).finish());
+        }
+        Kind::Arrow { kind, crit, .. } => {
+            if e.spawn_meta.is_none() {
+                let mut m = crate::out::Meta::new(e.eid);
+                let mut any = false;
+                if *crit {
+                    m = m.byte(8, 1);
+                    any = true;
+                }
+                if let super::projectile::ArrowKind::Tipped(pr) = kind {
+                    if !pr.has_custom {
+                        let c = pr.simple_contents();
+                        if !c.is_empty() {
+                            m = m.varint(11, c.color());
+                            any = true;
+                        }
+                    }
+                }
+                if any {
+                    super::entity::push_framed(&mut buf, &m.finish());
+                }
+            }
+        }
+        Kind::AreaEffectCloud(cloud) => {
+            let m = cloud_spawn_meta(cloud, e.eid);
+            buf.extend_from_slice(&m);
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => {
+            if let Some(raw) = f.encode_spawn_meta(e.eid) {
+                super::entity::push_framed(&mut buf, &raw);
+            }
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) => {
+            let raw = p.encode_spawn_meta(e.eid);
+            super::entity::push_framed(&mut buf, &raw);
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ArmorStand(stand)) => {
+            if let Some(raw) = stand.encode_spawn_meta(e.eid) {
+                super::entity::push_framed(&mut buf, &raw);
+            }
+            if let Some(raw) = stand.encode_spawn_equipment_raw(e.eid) {
+                super::entity::push_framed(&mut buf, &raw);
+            }
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::EndCrystal { show_bottom, beam_target }) => {
+            if let Some(raw) = super::entity::ai::misc_ent::encode_end_crystal_spawn_meta(e.eid, *show_bottom, *beam_target) {
+                super::entity::push_framed(&mut buf, &raw);
+            }
+        }
+        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous: true }, .. } => {
+            if e.spawn_meta.is_none() {
+                super::entity::push_framed(&mut buf, &crate::out::Meta::new(e.eid).boolean(8, true).finish());
+            }
+        }
+        Kind::Falling { .. }
+        | Kind::Throwable { .. }
+        | Kind::HurtingProj { .. }
+        | Kind::SpecialProj { .. }
+        | Kind::Boat(_)
+        | Kind::Minecart(_)
+        | Kind::Utility(_)
+        | Kind::Other { .. } => {}
+    }
+    if let Some(m) = &e.spawn_meta {
+        buf.extend_from_slice(m);
+    }
+    buf.freeze()
+}
+
+/// Spawns a dispensed throwable projectile (XP bottle, potions, snowball, egg) and returns its LevelEvent id.
+#[allow(clippy::too_many_arguments)]
+pub fn dispense_throwable(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    uk: crate::item_use::ItemUseKind,
+    stack: &Stack,
+    at: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    seed: u64,
+) -> i32 {
+    let (tk, spd, meta_item) = match uk {
+        crate::item_use::ItemUseKind::ExperienceBottle => (super::entity::ThrowableKind::ExperienceBottle, 1.375f32, false),
+        crate::item_use::ItemUseKind::SplashPotion | crate::item_use::ItemUseKind::LingeringPotion => {
+            let (contents, scale) = stack.potion_contents();
+            let (pr, _) = crate::potion::PotionRef::from_contents(&contents, scale);
+            let tk = if matches!(uk, crate::item_use::ItemUseKind::SplashPotion) {
+                super::entity::ThrowableKind::SplashPotion(pr)
+            } else {
+                super::entity::ThrowableKind::LingeringPotion(pr)
+            };
+            (tk, 1.375, true)
+        }
+        _ if crate::combat_data::item(stack.item).is_snowball() => (super::entity::ThrowableKind::Snowball, 1.1, false),
+        _ => (super::entity::ThrowableKind::Egg, 1.1, false),
+    };
+    let ms = meta_item.then(|| stack.with_count(1));
+    spawn_throwable_with(entities, next_eid, tk, 0, at, yaw, pitch, 0.0, spd, [0.0; 3], true, ms.as_ref(), seed);
+    1002
+}
+
+/// Encodes initial synched entity metadata (`DATA_RADIUS=8`, `DATA_WAITING=9`, `DATA_PARTICLE=10`) for `AreaEffectCloud`.
+pub fn cloud_spawn_meta(cloud: &crate::potion::AreaEffectCloudState, eid: i32) -> Bytes {
+    let mut m = crate::out::Meta::new(eid)
+        .float(8, cloud.radius.clamp(0.0, 32.0))
+        .boolean(9, cloud.sent_waiting);
+    let pt_reg = rine_data::get().registries.find("minecraft:particle_type");
+    m = match cloud.effective_particle() {
+        crate::potion::CloudParticle::DragonBreath(power) => {
+            let pid = pt_reg.and_then(|r| r.id("minecraft:dragon_breath")).unwrap_or(15) as i32;
+            m.particle_power(10, pid, power)
+        }
+        crate::potion::CloudParticle::EntityEffect(color) => {
+            let pid = pt_reg.and_then(|r| r.id("minecraft:entity_effect")).unwrap_or(28) as i32;
+            m.particle_color(10, pid, color)
+        }
+    };
+    crate::out::frame(m.finish())
 }
 
 /// Spawns a firework rocket with exact vanilla `FireworkRocketEntity` synched metadata.
@@ -928,6 +1508,22 @@ pub fn spawn_throwable_with(
 pub fn spawn_firework_rocket(
     entities: &mut Entities,
     next_eid: &mut i32,
+    owner_eid: i32,
+    pos: [f64; 3],
+    vel: [f64; 3],
+    stack: &Stack,
+    attached: Option<(usize, i32)>,
+    shot_at_angle: bool,
+    seed: u64,
+) -> i32 {
+    spawn_firework_rocket_in(entities, next_eid, rine_world::DimensionId::Overworld, owner_eid, pos, vel, stack, attached, shot_at_angle, seed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_firework_rocket_in(
+    entities: &mut Entities,
+    next_eid: &mut i32,
+    dim: rine_world::DimensionId,
     owner_eid: i32,
     pos: [f64; 3],
     vel: [f64; 3],
@@ -960,6 +1556,7 @@ pub fn spawn_firework_rocket(
         pos,
         vel,
     );
+    e.dim = dim;
     e.sent_pos = pos;
     e.sent_vel = vel;
     e.spawn_data = owner_eid;
@@ -1024,7 +1621,7 @@ pub fn spawn_directed_arrow(
     let vel = [dir[0] * s, dir[1] * s, dir[2] * s];
     let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
     let name = match kind {
-        super::projectile::ArrowKind::Normal => "arrow",
+        super::projectile::ArrowKind::Normal | super::projectile::ArrowKind::Tipped(_) => "arrow",
         super::projectile::ArrowKind::Spectral => "spectral_arrow",
         super::projectile::ArrowKind::Trident => "trident",
     };
@@ -1077,29 +1674,60 @@ pub fn spawn_eye_of_ender(
     eid
 }
 
-/// Spawns a `FishingBobber` projectile (`FishingHook`).
+/// Spawns a `FishingBobber` projectile (`FishingHook(Player, Level, luck, lureSpeed)`).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_fishing_bobber(
     entities: &mut Entities,
     next_eid: &mut i32,
     owner_eid: i32,
-    eye: [f64; 3],
+    dim: rine_world::DimensionId,
+    player_pos: [f64; 3],
+    eye_y: f64,
     yaw_deg: f32,
     pitch_deg: f32,
+    luck: u8,
+    lure_speed: u16,
     seed: u64,
 ) -> i32 {
     let ty = rine_data::get().entities.id("fishing_bobber").unwrap_or(0) as u16;
-    let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, 0.8, 1.0, [0.0; 3], true, seed);
-    let pos = [eye[0], eye[1] - 0.1, eye[2]];
+    let xr = (pitch_deg as f64).to_radians();
+    let yr = (yaw_deg as f64).to_radians();
+    let y_cos = (-yr - std::f64::consts::PI).cos();
+    let y_sin = (-yr - std::f64::consts::PI).sin();
+    let x_cos = -(-xr).cos();
+    let x_sin = (-xr).sin();
+    let pos = [player_pos[0] - y_sin * 0.3, eye_y, player_pos[2] - y_cos * 0.3];
+    let my = if x_cos.abs() < 1e-6 {
+        if x_sin > 0.0 { 5.0 } else { -5.0 }
+    } else {
+        (-(x_sin / x_cos)).clamp(-5.0, 5.0)
+    };
+    let (mx, mz) = (-y_sin, -y_cos);
+    let dist = (mx * mx + my * my + mz * mz).sqrt().max(1e-6);
+    let tri = |s: u64| 0.5 + 0.0103365 * (super::entity::rand_f64(s) - super::entity::rand_f64(s ^ 0x9E37_79B9_7F4A_7C15));
+    let vel = [
+        mx * (0.6 / dist + tri(seed.wrapping_add(1))),
+        my * (0.6 / dist + tri(seed.wrapping_add(2))),
+        mz * (0.6 / dist + tri(seed.wrapping_add(3))),
+    ];
+    let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
     let eid = *next_eid;
     *next_eid += 1;
     let mut e = Ent::new(
         eid,
         uuid::Uuid::new_v4(),
         ty,
-        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::FishingBobber { in_water: false }, owner_eid },
+        Kind::SpecialProj {
+            kind: super::projectile::SpecialProjKind::FishingBobber(
+                super::projectile::FishingBobberState::new(luck, lure_speed, seed ^ (eid as u64)),
+            ),
+            owner_eid,
+        },
         pos,
         vel,
     );
+    e.dim = dim;
+    e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
     e.sent_pos = pos;
     e.sent_vel = vel;
     e.spawn_data = owner_eid;
@@ -1145,6 +1773,34 @@ mod tests {
         assert_eq!(saved.get("IsBaby"), Some(&Tag::Byte(1)));
         assert_eq!(saved.get("NoGravity"), Some(&Tag::Byte(1)));
         assert_eq!(saved.get("CustomName"), Some(&Tag::String("Boss".into())));
+
+        // Right-clicking an AgeableMob (chicken) with its spawn egg produces a baby (`Age = -24000`, meta index 16).
+        let chicken_egg = Stack::new(d.items.by_name("chicken_spawn_egg").unwrap().id, 1);
+        let chicken_ty = d.entities.id("chicken").unwrap() as u16;
+        let cid = spawn_from_egg(&mut ents, &mut meta, 3, 10, false, chicken_ty, [1.5, 64.0, 1.5], &chicken_egg, false, true).unwrap();
+        let cent = ents.get(cid).unwrap();
+        let crate::game::entity::Kind::Mob(cmob) = &cent.kind else { panic!("expected chicken mob") };
+        assert!(cmob.is_baby);
+        assert_eq!(cmob.baby_age, -24_000);
+        assert_eq!(save(cent, meta.get(&cid)).get("Age"), Some(&Tag::Int(-24_000)));
+        let cmeta = cmob.spawn_metadata_raw(cid).expect("baby chicken must emit metadata");
+        assert!(cmeta.windows(3).any(|w| w == [16, 8, 1]));
+
+        // Piglin baby uses `IsBaby` NBT and metadata index 17 (not 16).
+        let piglin_egg = Stack::new(d.items.by_name("piglin_spawn_egg").unwrap().id, 1);
+        let piglin_ty = d.entities.id("piglin").unwrap() as u16;
+        let pid = spawn_from_egg(&mut ents, &mut meta, 4, 10, false, piglin_ty, [2.5, 64.0, 2.5], &piglin_egg, false, true).unwrap();
+        let pent = ents.get(pid).unwrap();
+        let crate::game::entity::Kind::Mob(pmob) = &pent.kind else { panic!("expected piglin mob") };
+        assert!(pmob.is_baby);
+        assert_eq!(save(pent, meta.get(&pid)).get("IsBaby"), Some(&Tag::Byte(1)));
+        let pmeta = pmob.spawn_metadata_raw(pid).expect("baby piglin must emit metadata");
+        assert!(pmeta.windows(3).any(|w| w == [17, 8, 1]));
+
+        // Non-baby mobs (creeper) return None when clicking with spawn egg (`baby = true`).
+        let creeper_egg = Stack::new(d.items.by_name("creeper_spawn_egg").unwrap().id, 1);
+        let creeper_ty = d.entities.id("creeper").unwrap() as u16;
+        assert!(spawn_from_egg(&mut ents, &mut meta, 5, 10, false, creeper_ty, [3.5, 64.0, 3.5], &creeper_egg, false, true).is_none());
     }
 
     #[test]

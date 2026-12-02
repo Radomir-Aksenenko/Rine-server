@@ -1205,6 +1205,7 @@ name = "rine-data"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "flate2",
  "rine-protocol",
  "serde",
  "serde_json",
@@ -1245,6 +1246,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "crossbeam-channel",
+ "flate2",
  "hmac",
  "md-5",
  "parking_lot",
@@ -1299,9 +1301,11 @@ name = "rine-worldgen"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "flate2",
  "md-5",
  "parking_lot",
  "rine-data",
+ "rine-protocol",
  "serde",
  "serde_json",
 ]

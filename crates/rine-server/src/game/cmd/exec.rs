@@ -24,7 +24,9 @@ fn rule_int(rules: &super::rules::GameRules, slot: &OnceLock<Option<usize>>, nam
 
 #[inline]
 fn is_direct_exec(g: &Game, chain: &Chain) -> bool {
-    chain.modifiers.is_empty() && chain.executable.command.is_none_or(|n| !matches!(g.cmds.executor(n), Some(Executor::Custom(_))))
+    g.exec.tracer.is_none()
+        && chain.modifiers.is_empty()
+        && chain.executable.command.is_none_or(|n| !matches!(g.cmds.executor(n), Some(Executor::Custom(_))))
 }
 
 /// `CommandResultCallback`.
@@ -138,6 +140,82 @@ pub struct Entry {
 
 pub const MAX_QUEUE: usize = 10_000_000;
 
+/// Vanilla `TraceCallbacks` / `DebugCommand.Tracer` output collector.
+#[derive(Default)]
+pub struct Tracer {
+    out: String,
+    last_indent: u32,
+    waiting_for_result: bool,
+}
+
+impl Tracer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn indent(&mut self, value: u32) {
+        for _ in 0..=value {
+            self.out.push_str("    ");
+        }
+    }
+
+    fn indent_and_save(&mut self, value: u32) {
+        self.indent(value);
+        self.last_indent = value;
+    }
+
+    fn new_line(&mut self) {
+        if self.waiting_for_result {
+            self.out.push('\n');
+            self.waiting_for_result = false;
+        }
+    }
+
+    pub fn write_header(&mut self, line: &str) {
+        self.new_line();
+        self.out.push_str(line);
+        self.out.push('\n');
+    }
+
+    pub fn on_command(&mut self, depth: u32, command: &str) {
+        self.new_line();
+        self.indent_and_save(depth);
+        self.out.push_str("[C] ");
+        self.out.push_str(command);
+        self.waiting_for_result = true;
+    }
+
+    pub fn on_return(&mut self, depth: u32, command: &str, result: i32) {
+        use std::fmt::Write;
+        if self.waiting_for_result {
+            let _ = writeln!(self.out, " -> {result}");
+            self.waiting_for_result = false;
+        } else {
+            self.indent_and_save(depth);
+            let _ = writeln!(self.out, "[R = {result}] {command}");
+        }
+    }
+
+    pub fn on_call(&mut self, depth: u32, function: &str, size: usize) {
+        use std::fmt::Write;
+        self.new_line();
+        self.indent_and_save(depth);
+        let _ = writeln!(self.out, "[F] {function} size={size}");
+    }
+
+    pub fn on_error(&mut self, message: &str) {
+        self.new_line();
+        self.indent_and_save(self.last_indent + 1);
+        self.out.push_str("[E] ");
+        self.out.push_str(message);
+    }
+
+    pub fn finish(mut self) -> String {
+        self.new_line();
+        self.out
+    }
+}
+
 #[derive(Default)]
 pub struct ExecState {
     pub queue: VecDeque<Entry>,
@@ -149,6 +227,8 @@ pub struct ExecState {
     pub current_depth: u32,
     /// A run loop is active (nested invocations just queue).
     pub active: bool,
+    /// Active command tracer (`ExecutionContext.tracer()`, set by `/debug function`).
+    pub tracer: Option<Tracer>,
 }
 
 impl ExecState {
@@ -289,6 +369,9 @@ fn run_entry(g: &mut Game, e: Entry) {
         }
         Action::Call { func, cb, return_parent, source } => {
             g.exec.increment_cost();
+            if let Some(tr) = g.exec.tracer.as_mut() {
+                tr.on_call(frame.depth, &func.id, func.lines.len());
+            }
             let new_depth = frame.depth + 1;
             let control = if return_parent { frame.control } else { FrameControl::DiscardFrom(new_depth) };
             let nf = Frame { depth: new_depth, ret: cb, control };
@@ -308,6 +391,13 @@ fn run_entry(g: &mut Game, e: Entry) {
 /// `BuildContexts.execute`.
 #[allow(clippy::too_many_arguments)]
 fn build(g: &mut Game, frame: &Frame, input: Arc<str>, chain: Arc<Chain>, mut stage: usize, mut mods: Mods, original: Source, mut sources: Vec<Source>) {
+    // Vanilla `BuildContexts.TopLevel` / `BuildContexts.Unbound` trace at command start (stage == 0),
+    // whereas `BuildContexts.Continuation` (stage > 0) does not re-emit `[C]`.
+    if stage == 0 {
+        if let Some(tr) = g.exec.tracer.as_mut() {
+            tr.on_command(frame.depth, &input);
+        }
+    }
     let fork_limit = g.exec.fork_limit;
     while stage < chain.modifiers.len() {
         let ctx = &chain.modifiers[stage];
@@ -403,8 +493,9 @@ fn build(g: &mut Game, frame: &Frame, input: Arc<str>, chain: Arc<Chain>, mut st
 }
 
 /// `ExecuteCommand.execute` + `ContextChain.runExecutable`.
-fn execute(g: &mut Game, _input: &str, mods: Mods, chain: &Arc<Chain>, source: Source) {
+fn execute(g: &mut Game, input: &str, mods: Mods, chain: &Arc<Chain>, source: Source) {
     g.exec.increment_cost();
+    let depth = g.exec.current_depth;
     let exe = &chain.executable;
     let Some(node) = exe.command else { return };
     let Some(Executor::Simple(f)) = g.cmds.executor(node) else {
@@ -421,7 +512,12 @@ fn execute(g: &mut Game, _input: &str, mods: Mods, chain: &Arc<Chain>, source: S
         f(&mut c)
     };
     match r {
-        Ok(v) => call_cb(g, &source.callback, true, v),
+        Ok(v) => {
+            if let Some(tr) = g.exec.tracer.as_mut() {
+                tr.on_return(depth, input, v);
+            }
+            call_cb(g, &source.callback, true, v);
+        }
         Err(e) => {
             call_cb(g, &source.callback, false, 0);
             if !mods.forked() {
@@ -434,6 +530,9 @@ fn execute(g: &mut Game, _input: &str, mods: Mods, chain: &Arc<Chain>, source: S
 /// `ExecutionCommandSource.handleError`.
 pub fn handle_error(g: &mut Game, src: &Source, e: &CmdError, forked: bool) {
     if !forked {
+        if let Some(tr) = g.exec.tracer.as_mut() {
+            tr.on_error(&e.msg.plain_string());
+        }
         super::feedback::send_failure(g, src, &e.msg);
     }
 }

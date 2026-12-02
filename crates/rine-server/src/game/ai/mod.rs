@@ -6,9 +6,8 @@
 //! are applied deterministically on the main game thread.
 
 pub mod control;
-pub mod drops;
-pub mod effects;
 pub mod fluid;
+pub mod goal_types;
 pub mod goals;
 pub mod misc_ent;
 pub mod mobs;
@@ -18,7 +17,10 @@ pub mod push;
 pub mod sense;
 pub mod spatial;
 pub mod spawn;
+pub mod systems;
 pub mod vehicle;
+
+pub use systems::{drops, effects, equip, finalize, interact_mob, wither};
 
 use self::control::{BodyRotationControl, LookControl, MoveControl, PathNavigation};
 use self::goals::{
@@ -83,10 +85,43 @@ pub struct MobState {
     pub panic_ticks: i32,
     pub golem_cooldown: i32,
     pub shulker_peek: u8,
-    pub wither_invuln: i32,
+    pub guardian_moving: bool,
+    pub guardian_attack_target: i32,
+    pub guardian_stroll_trigger: bool,
+    pub wither: Option<Box<wither::WitherState>>,
     pub baby_age: i32,
     pub in_love: i32,
+    pub love_cause: Option<uuid::Uuid>,
     pub ambient_sound_time: i32,
+    // Vanilla `Squid` / `GlowSquid` tentacle cycle and dark-ticks state
+    pub tentacle_movement: f32,
+    pub tentacle_speed: f32,
+    pub squid_swim_vec: [f32; 3],
+    pub dark_ticks: i32,
+    /// Optional 6-slot equipment + drop chances + `CanPickUpLoot` (`None` on unequipped mobs).
+    pub equip: Option<Box<equip::MobEquip>>,
+    // Compact variant & per-mob visual/behavioral state (sheep color, biome variant, tame, puff, etc.)
+    pub variant: i32,
+    pub sound_variant: i32,
+    pub collar_color: u8,
+    pub tamed: bool,
+    pub sitting: bool,
+    pub owner_uuid: Option<uuid::Uuid>,
+    pub puff_state: u8,
+    pub armadillo_state: u8,
+    pub bee_flags: u8,
+    pub sting_death_ticks: i32,
+    pub snow_pumpkin: bool,
+    pub zombify_ticks: i32,
+    pub slowness_ticks: u16,
+    pub strider_cold: bool,
+    pub enderman_angry: bool,
+    pub breed_cooldown: i32,
+    pub active_effects: Option<Box<crate::potion::MobActiveEffects>>,
+    pub merchant: Option<Box<crate::trading::MerchantState>>,
+    pub last_lightning_eid: i32,
+    pub skeleton_trap: bool,
+    pub skeleton_trap_time: u16,
     pub rng: u64,
     pub move_ctrl: MoveControl,
     pub look_ctrl: LookControl,
@@ -100,6 +135,11 @@ pub struct MobState {
     pub sent_swell_dir: i8,
     pub sent_climbing: bool,
     pub sent_shulker_peek: u8,
+    pub sent_guardian_moving: bool,
+    pub sent_guardian_attack_target: i32,
+    pub sent_is_baby: bool,
+    pub sent_dark_ticks: i32,
+    pub sent_variant_hash: u64,
 }
 
 impl MobState {
@@ -114,7 +154,16 @@ impl MobState {
         } else {
             0
         };
-        let wither_invuln = if p.archetype == MobArchetype::WitherBoss { 220 } else { 0 };
+        let wither = (p.archetype == MobArchetype::WitherBoss).then(|| Box::new(wither::WitherState::default()));
+        let tentacle_speed = 1.0 / (next_f32(&mut seed) + 1.0) * 0.2;
+        let ent_short = rine_data::get().entities.list.get(ty as usize).map_or("", |e| e.name.as_str());
+        let persistence_required = ent_short == "elder_guardian";
+        let variant = if ent_short == "villager" { crate::trading::VTYPE_PLAINS as i32 } else { 0 };
+        let merchant = match ent_short {
+            "villager" => Some(Box::new(crate::trading::MerchantState::new_villager(crate::trading::VTYPE_PLAINS))),
+            "wandering_trader" => Some(Box::new(crate::trading::MerchantState::new_wandering_trader())),
+            _ => None,
+        };
         Self {
             ty,
             health: max_health,
@@ -129,7 +178,7 @@ impl MobState {
             sent_rot: [0.0; 2],
             sent_head_rot: 0.0,
             no_ai: false,
-            persistence_required: false,
+            persistence_required,
             left_handed: false,
             is_baby: false,
             no_action_time: 0,
@@ -161,10 +210,40 @@ impl MobState {
             panic_ticks: 0,
             golem_cooldown: 0,
             shulker_peek: 0,
-            wither_invuln,
+            guardian_moving: false,
+            guardian_attack_target: 0,
+            guardian_stroll_trigger: false,
+            wither,
             baby_age: 0,
             in_love: 0,
+            love_cause: None,
             ambient_sound_time: -mobs::mob_sounds(ty).ambient_interval,
+            tentacle_movement: 0.0,
+            tentacle_speed,
+            squid_swim_vec: [0.0; 3],
+            dark_ticks: 0,
+            equip: None,
+            variant,
+            sound_variant: 0,
+            collar_color: 14, // vanilla DyeColor.RED
+            tamed: false,
+            sitting: false,
+            owner_uuid: None,
+            puff_state: 0,
+            armadillo_state: 0,
+            bee_flags: 0,
+            sting_death_ticks: 0,
+            snow_pumpkin: true,
+            zombify_ticks: 0,
+            slowness_ticks: 0,
+            strider_cold: false,
+            enderman_angry: false,
+            breed_cooldown: 0,
+            active_effects: None,
+            merchant,
+            last_lightning_eid: 0,
+            skeleton_trap: false,
+            skeleton_trap_time: 0,
             rng: seed | 1,
             move_ctrl: MoveControl::default(),
             look_ctrl: LookControl::default(),
@@ -177,8 +256,17 @@ impl MobState {
             sent_swell_dir: -1,
             sent_climbing: false,
             sent_shulker_peek: 0,
+            sent_guardian_moving: false,
+            sent_guardian_attack_target: 0,
+            sent_is_baby: false,
+            sent_dark_ticks: 0,
+            sent_variant_hash: 0,
         }
     }
+
+    /// Vanilla `WitherBoss.makeInvulnerable`: 220 invuln ticks and 1/3 max health.
+    #[inline] pub fn wither_make_invulnerable(&mut self) { if let Some(w) = self.wither.as_deref_mut() { self.health = w.make_invulnerable(self.max_health); } }
+    #[inline] pub fn wither_invuln(&self) -> i32 { self.wither.as_deref().map_or(0, |w| w.invuln) }
 
     pub fn set_slime_size(&mut self, size: u8) {
         let s = size.clamp(1, 127);
@@ -191,8 +279,11 @@ impl MobState {
 
     pub fn reseed(&mut self, eid: i32) {
         self.rng = ((eid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((self.ty as u64) << 32) ^ 0xA076_1D64_78BD_642F) | 1;
-        if profile(self.ty).archetype == MobArchetype::Chicken {
+        let arch = profile(self.ty).archetype;
+        if arch == MobArchetype::Chicken {
             self.egg_time = 6000 + next_int(&mut self.rng, 6000);
+        } else if arch == MobArchetype::AquaticSquid {
+            self.tentacle_speed = 1.0 / (next_f32(&mut self.rng) + 1.0) * 0.2;
         }
     }
 
@@ -202,10 +293,246 @@ impl MobState {
         if self.fire_ticks > 0 {
             f |= 0x01;
         }
-        if glowing {
+        if let Some(fx) = self.active_effects.as_deref() {
+            if fx.invisible() {
+                f |= 0x20;
+            }
+            if glowing || fx.glowing() {
+                f |= 0x40;
+            }
+        } else if glowing {
             f |= 0x40;
         }
         f
+    }
+
+    pub fn add_effect(&mut self, effect: u8, dur: i32, amp: u8) -> bool {
+        let mname = rine_data::get().entities.list.get(self.ty as usize).map_or("", |e| e.name.as_str());
+        let is_undead = (profile(self.ty).role_mask & mobs::ROLE_UNDEAD) != 0;
+        if !crate::potion::can_mob_be_affected(mname, is_undead, effect) {
+            return false;
+        }
+        let fx = self.active_effects.get_or_insert_with(Box::default);
+        let changed = fx.add(effect, dur, amp);
+        if effect == crate::potion::EFF_HEALTH_BOOST {
+            let bonus = 4.0 * (amp as f32 + 1.0);
+            self.max_health = profile(self.ty).max_health + bonus;
+        }
+        changed
+    }
+
+    #[inline]
+    pub fn has_effect(&self, effect: u8) -> bool {
+        self.active_effects.as_deref().is_some_and(|fx| fx.amp_of(effect).is_some())
+    }
+
+    /// Triggers Guardian stroll and returns whether spikes thorns (`!isMoving`) are active (`Guardian.hurtServer`).
+    #[inline]
+    pub fn on_guardian_hurt(&mut self) -> bool {
+        if profile(self.ty).archetype != MobArchetype::Guardian {
+            return false;
+        }
+        self.guardian_stroll_trigger = true;
+        !self.guardian_moving
+    }
+
+    /// Compact O(1) hash of mob-specific variant / visual synched metadata fields.
+    #[inline]
+    pub fn variant_meta_hash(&self) -> u64 {
+        let mut h = (self.variant as u32 as u64)
+            ^ ((self.sound_variant as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ ((self.sheared as u64) << 32)
+            ^ ((self.collar_color as u64) << 33)
+            ^ ((self.tamed as u64) << 41)
+            ^ ((self.sitting as u64) << 42)
+            ^ ((self.puff_state as u64) << 43)
+            ^ ((self.armadillo_state as u64) << 46)
+            ^ ((self.bee_flags as u64) << 49)
+            ^ ((self.snow_pumpkin as u64) << 57)
+            ^ ((self.strider_cold as u64) << 58)
+            ^ ((self.enderman_angry as u64) << 59);
+        if let Some(u) = self.owner_uuid {
+            let b = u.as_u128();
+            h ^= (b as u64) ^ ((b >> 64) as u64);
+        }
+        if let Some(m) = self.merchant.as_deref() {
+            h ^= (m.unhappy_counter as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((m.data.vtype as u64) << 8)
+                ^ ((m.data.prof as u64) << 16)
+                ^ ((m.data.level as u64) << 24)
+                ^ ((m.data_finalized as u64) << 31);
+        }
+        h
+    }
+
+    /// Writes exact vanilla 26.3 mob-specific variant/state metadata entries into `b`.
+    /// Returns `(b, wrote_any)`. All indices and serializer IDs match `Paper-26.3` (`AgeableMob` has 16=baby, 17=age_locked).
+    pub fn write_variant_metadata(&self, mut b: out::Meta, only_non_default: bool) -> (out::Meta, bool) {
+        let name = rine_data::get()
+            .entities
+            .list
+            .get(self.ty as usize)
+            .map_or("", |e| e.name.as_str());
+        let mut wrote = false;
+        let emit_tv = |b: out::Meta, w: &mut bool, idx: u8, ser: i32, val: i32| -> out::Meta {
+            if !only_non_default || val != 0 { *w = true; b.typed_varint(idx, ser, val) } else { b }
+        };
+        match name {
+            "sheep" => {
+                let wool = ((self.variant & 0x0F) as u8) | if self.sheared { 0x10 } else { 0 };
+                if !only_non_default || wool != 0 { b = b.byte(18, wool); wrote = true; }
+            }
+            "cow" => {
+                b = emit_tv(b, &mut wrote, 18, 23, self.variant); // COW_VARIANT = 23
+                b = emit_tv(b, &mut wrote, 19, 24, self.sound_variant); // COW_SOUND_VARIANT = 24
+            }
+            "pig" => {
+                b = emit_tv(b, &mut wrote, 19, 28, self.variant); // PIG_VARIANT = 28 (18=DATA_BOOST_TIME)
+                b = emit_tv(b, &mut wrote, 20, 29, self.sound_variant); // PIG_SOUND_VARIANT = 29
+            }
+            "chicken" => {
+                b = emit_tv(b, &mut wrote, 18, 30, self.variant); // CHICKEN_VARIANT = 30
+                b = emit_tv(b, &mut wrote, 19, 31, self.sound_variant); // CHICKEN_SOUND_VARIANT = 31
+            }
+            "frog" => { b = emit_tv(b, &mut wrote, 18, 27, self.variant); } // FROG_VARIANT = 27
+            "wolf" => {
+                let tflags = (self.sitting as u8) | ((self.tamed as u8) << 2);
+                if !only_non_default || tflags != 0 { b = b.byte(18, tflags); wrote = true; }
+                if !only_non_default || self.owner_uuid.is_some() { b = b.optional_uuid(19, self.owner_uuid); wrote = true; }
+                if !only_non_default || self.collar_color != 14 { b = b.varint(21, i32::from(self.collar_color)); wrote = true; }
+                b = emit_tv(b, &mut wrote, 23, 25, self.variant); // WOLF_VARIANT = 25
+                b = emit_tv(b, &mut wrote, 24, 26, self.sound_variant); // WOLF_SOUND_VARIANT = 26
+            }
+            "cat" => {
+                let tflags = (self.sitting as u8) | ((self.tamed as u8) << 2);
+                if !only_non_default || tflags != 0 { b = b.byte(18, tflags); wrote = true; }
+                if !only_non_default || self.owner_uuid.is_some() { b = b.optional_uuid(19, self.owner_uuid); wrote = true; }
+                b = emit_tv(b, &mut wrote, 20, 21, self.variant); // CAT_VARIANT = 21
+                if !only_non_default || self.collar_color != 14 { b = b.varint(23, i32::from(self.collar_color)); wrote = true; }
+                b = emit_tv(b, &mut wrote, 24, 22, self.sound_variant); // CAT_SOUND_VARIANT = 22
+            }
+            "zombie_nautilus" => { b = emit_tv(b, &mut wrote, 21, 32, self.variant); } // ZOMBIE_NAUTILUS_VARIANT = 32 (20=DASH)
+            "parrot" => {
+                let tflags = (self.sitting as u8) | ((self.tamed as u8) << 2);
+                if !only_non_default || tflags != 0 {
+                    b = b.byte(18, tflags);
+                    wrote = true;
+                }
+                if !only_non_default || self.owner_uuid.is_some() {
+                    b = b.optional_uuid(19, self.owner_uuid);
+                    wrote = true;
+                }
+                if !only_non_default || self.variant != 0 {
+                    b = b.varint(20, self.variant);
+                    wrote = true;
+                }
+            }
+            "fox" | "rabbit" | "mooshroom" | "axolotl" => {
+                if !only_non_default || self.variant != 0 {
+                    b = b.varint(18, self.variant);
+                    wrote = true;
+                }
+            }
+            "horse" => {
+                if !only_non_default || self.tamed {
+                    b = b.byte(18, if self.tamed { 0x02 } else { 0 });
+                    wrote = true;
+                }
+                if !only_non_default || self.variant != 0 {
+                    b = b.varint(19, self.variant);
+                    wrote = true;
+                }
+            }
+            "skeleton_horse" | "zombie_horse" | "donkey" | "mule" => {
+                if !only_non_default || self.tamed {
+                    b = b.byte(18, if self.tamed { 0x02 } else { 0 });
+                    wrote = true;
+                }
+            }
+            "copper_golem" => {
+                if !only_non_default || self.variant != 0 {
+                    b = b.typed_varint(16, 38, self.variant); // WEATHERING_COPPER_STATE = 38
+                    wrote = true;
+                }
+            }
+            "llama" | "trader_llama" => {
+                if !only_non_default || self.variant != 0 {
+                    b = b.varint(21, self.variant);
+                    wrote = true;
+                }
+            }
+            "villager" => {
+                if let Some(m) = self.merchant.as_deref() {
+                    if !only_non_default || m.unhappy_counter != 0 {
+                        b = b.varint(18, m.unhappy_counter);
+                        wrote = true;
+                    }
+                    if !only_non_default || m.data.vtype != 2 || m.data.prof != 0 || m.data.level != 1 {
+                        b = b.villager_data(19, m.data.vtype as i32, m.data.prof as i32, m.data.level);
+                        wrote = true;
+                    }
+                    if !only_non_default || m.data_finalized {
+                        b = b.boolean(20, m.data_finalized);
+                        wrote = true;
+                    }
+                } else if !only_non_default || self.variant != 0 {
+                    b = b.villager_data(19, self.variant, 0, 1);
+                    wrote = true;
+                }
+            }
+            "wandering_trader" => {
+                if let Some(m) = self.merchant.as_deref() {
+                    if !only_non_default || m.unhappy_counter != 0 {
+                        b = b.varint(18, m.unhappy_counter);
+                        wrote = true;
+                    }
+                }
+            }
+            "pufferfish" => {
+                if !only_non_default || self.puff_state != 0 {
+                    b = b.varint(17, i32::from(self.puff_state));
+                    wrote = true;
+                }
+            }
+            "salmon" | "tropical_fish" => {
+                if !only_non_default || self.variant != 0 {
+                    b = b.varint(17, self.variant);
+                    wrote = true;
+                }
+            }
+            "strider" => {
+                if !only_non_default || self.strider_cold {
+                    b = b.boolean(19, self.strider_cold);
+                    wrote = true;
+                }
+            }
+            "bee" => {
+                if !only_non_default || self.bee_flags != 0 {
+                    b = b.byte(18, self.bee_flags);
+                    wrote = true;
+                }
+            }
+            "armadillo" => {
+                if !only_non_default || self.armadillo_state != 0 {
+                    b = b.typed_varint(18, 36, i32::from(self.armadillo_state)); // ARMADILLO_STATE = 36
+                    wrote = true;
+                }
+            }
+            "snow_golem" => {
+                if !only_non_default || !self.snow_pumpkin {
+                    b = b.byte(16, if self.snow_pumpkin { 0x10 } else { 0x00 });
+                    wrote = true;
+                }
+            }
+            "enderman" => {
+                if !only_non_default || self.enderman_angry {
+                    b = b.boolean(17, self.enderman_angry).boolean(18, self.enderman_angry);
+                    wrote = true;
+                }
+            }
+            _ => {}
+        }
+        (b, wrote)
     }
 
     /// Initial spawn metadata differences from vanilla defaults (unframed payload).
@@ -213,42 +540,72 @@ impl MobState {
         let p = profile(self.ty);
         let fire = self.fire_ticks > 0;
         let hp_diff = (self.health - self.max_health).abs() > 1e-4;
-        let creeper_diff = p.archetype == MobArchetype::Creeper && (self.swell_dir != -1 || self.powered || self.ignited);
         let spider_diff = p.archetype == MobArchetype::Spider && self.climbing;
         let slime_diff = p.archetype == MobArchetype::Slime && self.slime_size != 1;
-        let baby_diff = self.is_baby && matches!(p.archetype, MobArchetype::Zombie | MobArchetype::PassiveAnimal | MobArchetype::Sheep | MobArchetype::Chicken);
+        let baby_diff = self.is_baby && p.baby_meta_idx != 0;
+        let dark_diff = p.archetype == MobArchetype::AquaticSquid && self.dark_ticks > 0;
         let no_ai_diff = self.no_ai || self.left_handed;
 
-        if !fire && !hp_diff && !creeper_diff && !spider_diff && !slime_diff && !baby_diff && !no_ai_diff {
-            return None;
-        }
         let mut b = out::Meta::new(eid);
+        let mut any = false;
         if fire {
             b = b.byte(0, 0x01);
+            any = true;
         }
         if hp_diff {
             b = b.float(9, self.health.max(0.0));
+            any = true;
         }
         if no_ai_diff {
             let mf = (self.no_ai as u8) | ((self.left_handed as u8) << 1);
             b = b.byte(15, mf);
+            any = true;
         }
         if p.archetype == MobArchetype::Creeper {
             if self.swell_dir != -1 {
                 b = b.varint(16, i32::from(self.swell_dir));
+                any = true;
             }
             if self.powered {
                 b = b.boolean(17, true);
+                any = true;
             }
             if self.ignited {
                 b = b.boolean(18, true);
+                any = true;
             }
-        } else if p.archetype == MobArchetype::Spider && self.climbing {
+        } else if spider_diff {
             b = b.byte(16, 0x01);
-        } else if p.archetype == MobArchetype::Slime && self.slime_size != 1 {
-            b = b.varint(16, i32::from(self.slime_size));
-        } else if self.is_baby {
-            b = b.boolean(16, true);
+            any = true;
+        } else if slime_diff {
+            // Vanilla 26.3 `AbstractCubeMob` extends `AgeableMob` (16=DATA_BABY_ID, 17=AGE_LOCKED, 18=ID_SIZE).
+            b = b.varint(18, i32::from(self.slime_size));
+            any = true;
+        } else if p.archetype == MobArchetype::Guardian {
+            if self.guardian_moving {
+                b = b.boolean(16, true);
+                any = true;
+            }
+            if self.guardian_attack_target != 0 {
+                b = b.varint(17, self.guardian_attack_target);
+                any = true;
+            }
+        } else if let Some(w) = self.wither.as_deref() {
+            let (nb, w_any) = wither::write_spawn_meta(w, b);
+            b = nb;
+            any |= w_any;
+        }
+        if baby_diff {
+            b = b.boolean(p.baby_meta_idx, true);
+            any = true;
+        }
+        if dark_diff {
+            b = b.varint(18, self.dark_ticks);
+            any = true;
+        }
+        let (b, vw) = self.write_variant_metadata(b, true);
+        if !any && !vw {
+            return None;
         }
         Some(b.finish())
     }
@@ -260,6 +617,8 @@ pub struct MobRules {
     pub fire_damage: bool,
     pub drowning_damage: bool,
     pub mob_griefing: bool,
+    pub in_nether: bool,
+    pub dim: rine_world::DimensionId,
 }
 
 impl Default for MobRules {
@@ -269,6 +628,8 @@ impl Default for MobRules {
             fire_damage: true,
             drowning_damage: true,
             mob_griefing: true,
+            in_nether: false,
+            dim: rine_world::DimensionId::Overworld,
         }
     }
 }
@@ -282,15 +643,26 @@ pub struct MobTickOut {
     pub explode: Option<[f64; 3]>,
     pub eat_block: Option<([i32; 3], u8)>,
     pub trample_egg: Option<[i32; 3]>,
+    pub trample_farmland: Option<[i32; 3]>,
+    pub melt_powder_snow: Option<[i32; 3]>,
     pub lay_egg: bool,
     pub summon_golem: bool,
     pub place_snow: Option<[i32; 3]>,
     pub alert_others: Option<(u64, MobTarget)>,
     pub died: bool,
     pub poof: bool,
+    pub entity_event: Option<i8>,
+    pub elder_effect: bool,
     pub hurt_event: Option<&'static str>,
     pub sound: Option<(&'static str, i32, f32, f32)>,
     pub meta_frame: Option<Bytes>,
+    pub equip_frame: Option<Bytes>,
+    pub convert_to: Option<(&'static str, &'static str)>,
+    pub infested_silverfish: u8,
+    pub discard: bool,
+    pub villager_work: bool,
+    pub trigger_skeleton_trap: bool,
+    pub wither_spawn_explode: Option<[f64; 3]>, pub wither_spawn_sound: bool, pub wither_break_blocks: bool, pub wither_side_shots: [Option<([f64; 3], [f64; 3], bool)>; 2], pub bubble_surface_pos: Option<[i32; 3]>,
 }
 
 /// Result of `hurt_mob`, handled on the game thread for packets and loot.
@@ -299,25 +671,30 @@ pub struct HurtMobResult {
     pub applied: bool,
     pub took_full: bool,
     pub died: bool,
+    pub squirt_ink: bool,
+    pub infested_silverfish: u8,
     pub knock_vel: [f64; 3],
-}
-
-#[inline]
-fn damage_with_armor(dmg: f32, armor: f32) -> f32 {
-    if armor <= 0.0 {
-        return dmg;
-    }
-    let eff = (armor / 5.0).max(armor - dmg / 2.0).clamp(0.0, 20.0);
-    dmg * (1.0 - eff / 25.0)
-}
-
-#[inline]
-fn bypasses_armor(cause: &str) -> bool {
-    matches!(cause, "fall" | "out_of_world" | "void" | "drown" | "on_fire" | "in_fire" | "magic")
 }
 
 /// Vanilla `LivingEntity.hurtServer` + `LivingEntity.knockback` for mobs.
 pub fn hurt_mob(
+    mob: &mut MobState,
+    pos: [f64; 3],
+    vel: &mut [f64; 3],
+    on_ground: bool,
+    invulnerable: bool,
+    amount: f32,
+    cause: &'static str,
+    attacker_player_slot: Option<usize>,
+    attacker_pos: Option<[f64; 3]>,
+    tick: u64,
+) -> HurtMobResult {
+    hurt_mob_with_breach(mob, pos, vel, on_ground, invulnerable, amount, cause, attacker_player_slot, attacker_pos, tick, 0)
+}
+
+/// Vanilla `LivingEntity.hurtServer` + `LivingEntity.knockback` for mobs with optional Breach level.
+#[allow(clippy::too_many_arguments)]
+pub fn hurt_mob_with_breach(
     mob: &mut MobState,
     pos: [f64; 3],
     vel: &mut [f64; 3],
@@ -328,21 +705,26 @@ pub fn hurt_mob(
     attacker_player_slot: Option<usize>,
     attacker_pos: Option<[f64; 3]>,
     tick: u64,
+    breach_lvl: u8,
 ) -> HurtMobResult {
     if invulnerable || mob.dead || mob.health <= 0.0 {
-        return HurtMobResult { applied: false, took_full: false, died: false, knock_vel: *vel };
+        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
     }
     if amount < 0.0 || !amount.is_finite() {
         amount = 0.0;
     }
 
     let prof = profile(mob.ty);
+    // Vanilla `WitherBoss.hurtServer`: immune to drown/wither/wither_skull and while invuln > 0.
+    if prof.archetype == MobArchetype::WitherBoss && (matches!(cause, "drown" | "wither" | "wither_skull") || (mob.wither_invuln() > 0 && !crate::combat_data::bypasses_invulnerability(cause))) {
+        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
+    }
     let mut took_full = true;
     let effective_dmg;
 
-    if mob.hurt_cooldown > 10 && !matches!(cause, "out_of_world" | "void") {
+    if mob.hurt_cooldown > 10 && !crate::combat_data::bypasses_invulnerability(cause) {
         if amount <= mob.last_hurt {
-            return HurtMobResult { applied: false, took_full: false, died: false, knock_vel: *vel };
+            return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
         }
         effective_dmg = amount - mob.last_hurt;
         mob.last_hurt = amount;
@@ -354,17 +736,52 @@ pub fn hurt_mob(
         effective_dmg = amount;
     }
 
-    let final_dmg = if bypasses_armor(cause) {
-        effective_dmg
-    } else {
-        damage_with_armor(effective_dmg, prof.armor)
-    };
+    let (mut total_armor, total_toughness, total_kb_res, epf) =
+        equip::armor_stats(prof.armor, prof.knockback_resistance, mob.equip.as_deref(), cause);
+    // Vanilla `Shulker.COVERED_ARMOR_MODIFIER`: +20 armor when shell is closed (`shulker_peek == 0`)
+    if prof.archetype == MobArchetype::Shulker && mob.shulker_peek == 0 {
+        total_armor += 20.0;
+    }
+    let mut final_dmg = equip::apply_armor_and_protection_ex(
+        effective_dmg,
+        total_armor,
+        total_toughness,
+        epf,
+        crate::combat_data::bypasses_armor(cause),
+        crate::combat_data::bypasses_enchantments(cause),
+        breach_lvl,
+    );
+    // Vanilla `Witch.getDamageAfterMagicAbsorb`: 85% resistance to magic damage
+    if prof.archetype == MobArchetype::Witch && cause == "magic" {
+        final_dmg *= 0.15;
+    }
+    if !matches!(cause, "out_of_world" | "void" | "generic_kill") {
+        if let Some(fx) = mob.active_effects.as_deref() {
+            final_dmg *= fx.resistance_multiplier();
+        }
+    }
+    // Vanilla `Armadillo`: rolls up when hurt and reduces incoming damage by 50% while rolled
+    if rine_data::get().entities.list.get(mob.ty as usize).is_some_and(|e| e.name == "armadillo") {
+        if mob.armadillo_state == 2 {
+            final_dmg = (final_dmg - 1.0).max(0.0) * 0.5;
+        } else if attacker_pos.is_some() {
+            mob.armadillo_state = 2;
+        }
+    }
     if final_dmg <= 0.0 && amount == 0.0 {
-        return HurtMobResult { applied: false, took_full: false, died: false, knock_vel: *vel };
+        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
     }
 
     mob.no_action_time = 0;
+    if prof.archetype == MobArchetype::Guardian {
+        mob.guardian_stroll_trigger = true;
+    } else if let Some(w) = mob.wither.as_deref_mut() {
+        w.on_hurt();
+    }
     mob.health = (mob.health - final_dmg).max(0.0);
+    if mob.sitting && rine_data::get().entities.list.get(mob.ty as usize).is_some_and(|e| matches!(e.name.as_str(), "wolf" | "parrot")) {
+        mob.sitting = false;
+    }
 
     if let Some(slot) = attacker_player_slot {
         mob.last_hurt_by = Some(MobTarget::Player(slot));
@@ -383,7 +800,7 @@ pub fn hurt_mob(
                 xd = (next_f32(&mut mob.rng) as f64 - next_f32(&mut mob.rng) as f64) * 0.01;
                 zd = (next_f32(&mut mob.rng) as f64 - next_f32(&mut mob.rng) as f64) * 0.01;
             }
-            let power = 0.4 * (1.0 - prof.knockback_resistance as f64).max(0.0);
+            let power = 0.4 * (1.0 - total_kb_res as f64).max(0.0);
             if power > 0.0 {
                 let len = (xd * xd + zd * zd).sqrt();
                 let (ux, uz) = (xd / len, zd / len);
@@ -396,6 +813,25 @@ pub fn hurt_mob(
         }
     }
 
+    let squirt_ink = if prof.archetype == MobArchetype::AquaticSquid {
+        if rine_data::get().entities.list.get(mob.ty as usize).is_some_and(|e| e.name == "glow_squid") {
+            mob.dark_ticks = 100;
+        }
+        attacker_pos.is_some()
+    } else {
+        false
+    };
+
+    let infested_silverfish = if took_full
+        && final_dmg > 0.0
+        && mob.has_effect(crate::potion::EFF_INFESTED)
+        && next_f32(&mut mob.rng) <= 0.1
+    {
+        1 + next_int(&mut mob.rng, 2) as u8
+    } else {
+        0
+    };
+
     let died = if mob.health <= 0.0 && !mob.dead {
         mob.dead = true;
         mob.death_time = 0;
@@ -404,12 +840,13 @@ pub fn hurt_mob(
         false
     };
 
-    HurtMobResult { applied: true, took_full, died, knock_vel: *vel }
+    HurtMobResult { applied: true, took_full, died, squirt_ink, infested_silverfish, knock_vel: *vel }
 }
 
 /// Extra sprint/knockback impulse on an already-hurt mob.
 pub fn knock_mob_dir(mob: &MobState, vel: &mut [f64; 3], on_ground: bool, power: f64, xd: f64, zd: f64) {
-    let power = power * (1.0 - profile(mob.ty).knockback_resistance as f64).max(0.0);
+    let (_, _, kb_res, _) = equip::armor_stats(0.0, profile(mob.ty).knockback_resistance, mob.equip.as_deref(), "");
+    let power = power * (1.0 - kb_res as f64).max(0.0);
     if power <= 0.0 {
         return;
     }
@@ -580,13 +1017,51 @@ pub fn tick_mob(
     if mob.in_love > 0 {
         mob.in_love -= 1;
     }
-    if mob.is_baby {
+    if mob.breed_cooldown > 0 {
+        mob.breed_cooldown -= 1;
+    }
+    if mob.is_baby && prof.uses_age_nbt {
         mob.baby_age += 1;
         if mob.baby_age >= 0 {
             mob.is_baby = false;
         }
     }
+    if prof.archetype == MobArchetype::AquaticSquid && mob.dark_ticks > 0 {
+        mob.dark_ticks -= 1;
+    }
     mob.no_action_time += 1;
+
+    // 3b. Active mob potion effects (`MobEffectInstance.tickServer`)
+    if let Some(fx) = mob.active_effects.as_deref_mut() {
+        let fx_out = fx.tick(tick as i32);
+        let empty = fx.list.is_empty();
+        if fx_out.heal > 0.0 && mob.health < mob.max_health {
+            mob.health = (mob.health + fx_out.heal).min(mob.max_health);
+        }
+        if fx_out.poison && mob.health > 1.0 && !invulnerable {
+            let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "magic", None, None, tick);
+            if hr.took_full && out.hurt_event.is_none() {
+                out.hurt_event = Some("magic");
+            }
+        }
+        if fx_out.wither && !invulnerable {
+            let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "wither", None, None, tick);
+            if hr.took_full && out.hurt_event.is_none() {
+                out.hurt_event = Some("wither");
+            }
+            if hr.died {
+                out.died = true;
+                return out;
+            }
+        }
+        if empty {
+            mob.active_effects = None;
+            mob.max_health = prof.max_health;
+            if mob.health > mob.max_health {
+                mob.health = mob.max_health;
+            }
+        }
+    }
 
     // 4. Special archetype timers (Creeper, Chicken egg, Wither regen/invuln, Witch heal, Villager Iron Golem farm)
     if prof.archetype == MobArchetype::Creeper {
@@ -611,16 +1086,13 @@ pub fn tick_mob(
             mob.egg_time = 6000 + next_int(&mut mob.rng, 6000);
         }
     } else if prof.archetype == MobArchetype::WitherBoss {
-        if mob.wither_invuln > 0 {
-            mob.wither_invuln -= 1;
-            if mob.wither_invuln == 0 {
-                out.explode = Some([pos[0], pos[1] + 2.0, pos[2]]);
-            }
-            if mob.wither_invuln % 10 == 0 {
-                mob.health = (mob.health + 10.0).min(mob.max_health);
-            }
-        } else if tick % 20 == 0 && mob.health < mob.max_health {
-            mob.health = (mob.health + 1.0).min(mob.max_health);
+        if difficulty == 0 { *removed = true; return out; }
+        if let Some(w) = mob.wither.as_deref_mut() {
+            let wout = wither::tick_wither_step(cache, w, eid, *pos, vel, rot, mob.y_body_rot, eye_height as f64, &mut mob.health, mob.max_health, mob.target, &mut mob.rng, players, mobs_grid, tick, difficulty, rules.mob_griefing);
+            out.wither_spawn_explode = wout.spawn_explode;
+            out.wither_spawn_sound = wout.spawn_sound;
+            out.wither_break_blocks = wout.break_blocks;
+            out.wither_side_shots = wout.side_shots;
         }
     } else if prof.archetype == MobArchetype::Witch && tick % 60 == 0 && mob.health < mob.max_health {
         mob.health = (mob.health + 4.0).min(mob.max_health);
@@ -631,6 +1103,8 @@ pub fn tick_mob(
             out.summon_golem = true;
             mob.golem_cooldown = 600;
         }
+    } else if mob_name == "elder_guardian" && ((tick as i64 + eid as i64) % 1200) == 0 {
+        out.elder_effect = true;
     }
 
     let tb = table();
@@ -639,7 +1113,7 @@ pub fn tick_mob(
     let bz = pos[2].floor() as i32;
     let feet_st = cache.get_block(bx, by, bz);
     let feet_flags = tb.flags(feet_st);
-    let fire_immune = ent_info.fire_immune;
+    let fire_immune = ent_info.fire_immune || mob.active_effects.as_deref().is_some_and(|fx| fx.fire_resistance());
     let fluid = fluid::sample_entity_fluids(cache, *pos, width, height, eye_height as f64, !prof.no_gravity_travel);
     mob.in_water = fluid.in_water();
     mob.in_lava = fluid.in_lava();
@@ -648,7 +1122,6 @@ pub fn tick_mob(
     }
     if !prof.no_gravity_travel {
         fluid.apply_currents(vel, false);
-        fluid.apply_bubble_column(vel, Some(&mut mob.fall_distance));
     }
 
     // Water sensitivity (Enderman, Blaze, SnowGolem, Strider) + Enderman teleport out of water
@@ -688,7 +1161,16 @@ pub fn tick_mob(
     let is_day = is_daytime(day_time);
     if prof.burns_in_sun && is_day && !mob.in_water && cache.can_see_sky(bx, (pos[1] + eye_height as f64).floor() as i32, bz) {
         if next_f32(&mut mob.rng) * 30.0 < 1.2 {
-            mob.fire_ticks = mob.fire_ticks.max(160);
+            // Exact vanilla `Mob.burnUndead`: head slot blocks sun and takes 0..=1 durability wear
+            if equip::has_sun_helmet(mob.equip.as_deref()) {
+                if let Some(eq) = mob.equip.as_deref_mut() {
+                    if let Some(ev) = equip::wear_sun_helmet(eq, &mut mob.rng) {
+                        out.entity_event = Some(ev);
+                    }
+                }
+            } else {
+                mob.fire_ticks = mob.fire_ticks.max(160);
+            }
         }
     }
     if mob.fire_ticks > 0 {
@@ -707,10 +1189,18 @@ pub fn tick_mob(
     if prof.can_swim_only {
         if !mob.in_water {
             mob.air_supply = (mob.air_supply - 1).max(-20);
-            if *on_ground {
-                vel[1] += 0.4;
-                vel[0] += (next_f32(&mut mob.rng) as f64 * 2.0 - 1.0) * 0.05;
-                vel[2] += (next_f32(&mut mob.rng) as f64 * 2.0 - 1.0) * 0.05;
+            // Vanilla: Fish/Guardians flop on land; Squid (`Squid.aiStep`) does NOT flop.
+            if *on_ground && prof.archetype != MobArchetype::AquaticSquid {
+                if prof.archetype == MobArchetype::Guardian {
+                    vel[1] += 0.5;
+                    vel[0] += (next_f32(&mut mob.rng) * 2.0 - 1.0) as f64 * 0.4;
+                    vel[2] += (next_f32(&mut mob.rng) * 2.0 - 1.0) as f64 * 0.4;
+                    rot[0] = next_f32(&mut mob.rng) * 360.0;
+                } else {
+                    vel[1] += 0.4;
+                    vel[0] += (next_f32(&mut mob.rng) as f64 * 2.0 - 1.0) * 0.05;
+                    vel[2] += (next_f32(&mut mob.rng) as f64 * 2.0 - 1.0) * 0.05;
+                }
                 *on_ground = false;
                 let ms = mobs::mob_sounds(mob.ty);
                 if let Some(flop) = ms.flop {
@@ -734,7 +1224,7 @@ pub fn tick_mob(
         } else {
             mob.air_supply = 300;
         }
-    } else if fluid.eye_in_water && !prof.can_breathe_underwater {
+    } else if fluid.eye_in_water && !fluid.eye_in_bubble_column && !prof.can_breathe_underwater && !mob.active_effects.as_deref().is_some_and(|fx| fx.water_breathing()) {
         mob.air_supply = (mob.air_supply - 1).max(-20);
         if mob.air_supply <= -20 {
             mob.air_supply = 0;
@@ -786,18 +1276,163 @@ pub fn tick_mob(
         }
     }
 
+    // 5c. Per-species special vanilla mechanics (Pufferfish, Bee, Witch, Strider, Armadillo, Enderman, Conversions)
+    match mob_name {
+        "pufferfish" => {
+            if let Some((near_p, d2)) = players.nearest_player(*pos, 3.5, true) {
+                if mob.puff_state < 2 && tick % 20 == 0 {
+                    mob.puff_state += 1;
+                    out.sound = Some(("minecraft:entity.puffer_fish.blow_up", 6, 1.0, 1.0));
+                }
+                if d2 <= 2.25 && mob.puff_state > 0 && tick % 20 == 0 {
+                    out.attack_player = Some((near_p.slot, 1.0 + mob.puff_state as f32, eid, *pos));
+                    out.sound = Some(("minecraft:entity.puffer_fish.sting", 6, 1.0, 1.0));
+                }
+            } else if mob.puff_state > 0 && tick % 40 == 0 {
+                mob.puff_state -= 1;
+                out.sound = Some(("minecraft:entity.puffer_fish.blow_out", 6, 1.0, 1.0));
+            }
+        }
+        "bee" => {
+            if (mob.bee_flags & 0x04) != 0 {
+                mob.sting_death_ticks -= 1;
+                if mob.sting_death_ticks <= 0 {
+                    mob.health = 0.0;
+                    mob.dead = true;
+                    out.died = true;
+                    return out;
+                }
+            }
+        }
+        "witch" => {
+            if mob.health < mob.max_health * 0.75 && tick % 80 == 0 {
+                mob.health = (mob.health + 4.0).min(mob.max_health);
+                out.sound = Some(("minecraft:entity.witch.drink", 6, 1.0, 1.0));
+            }
+        }
+        "strider" => {
+            mob.strider_cold = !mob.in_lava;
+        }
+        "armadillo" => {
+            if mob.armadillo_state == 2 && mob.hurt_time == 0 && tick % 80 == 0 {
+                if players.nearest_player(*pos, 7.0, true).is_none() {
+                    mob.armadillo_state = 0;
+                }
+            }
+        }
+        "enderman" => {
+            mob.enderman_angry = mob.target.is_some();
+        }
+        "piglin" | "piglin_brute" if !rules.in_nether => {
+            mob.zombify_ticks += 1;
+            if mob.zombify_ticks >= 300 {
+                out.convert_to = Some(("zombified_piglin", "minecraft:entity.piglin.converted_to_zombified"));
+                return out;
+            }
+        }
+        "hoglin" if !rules.in_nether => {
+            mob.zombify_ticks += 1;
+            if mob.zombify_ticks >= 300 {
+                out.convert_to = Some(("zoglin", "minecraft:entity.hoglin.converted_to_zoglin"));
+                return out;
+            }
+        }
+        "zombie" if fluid.eye_in_water => {
+            mob.zombify_ticks += 1;
+            if mob.zombify_ticks >= 600 {
+                out.convert_to = Some(("drowned", "minecraft:entity.zombie.converted_to_drowned"));
+                return out;
+            }
+        }
+        "husk" if fluid.eye_in_water => {
+            mob.zombify_ticks += 1;
+            if mob.zombify_ticks >= 600 {
+                out.convert_to = Some(("zombie", "minecraft:entity.husk.converted_to_zombie"));
+                return out;
+            }
+        }
+        "tadpole" => {
+            mob.zombify_ticks += 1;
+            if mob.zombify_ticks >= 24_000 {
+                out.convert_to = Some(("frog", "minecraft:entity.tadpole.grow_up"));
+                return out;
+            }
+        }
+        "skeleton_horse" if mob.skeleton_trap => {
+            if !mob.persistence_required {
+                let t = mob.skeleton_trap_time;
+                mob.skeleton_trap_time = t.saturating_add(1);
+                if t >= 18000 {
+                    out.discard = true;
+                    return out;
+                }
+            }
+            if !mob.no_ai && players.nearest_player(*pos, 10.0, false).is_some() {
+                out.trigger_skeleton_trap = true;
+            }
+        }
+        "villager" | "wandering_trader" => {
+            if let Some(m) = mob.merchant.as_deref_mut() {
+                if m.unhappy_counter > 0 {
+                    m.unhappy_counter -= 1;
+                }
+                if m.is_wandering_trader {
+                    // `WanderingTrader.maybeDespawn`
+                    if m.trading_player.is_none() && m.despawn_delay > 0 {
+                        m.despawn_delay -= 1;
+                        if m.despawn_delay <= 0 {
+                            out.discard = true;
+                            return out;
+                        }
+                    }
+                } else {
+                    if let Some(u) = m.last_traded_player.take() {
+                        m.gossips.add(u, crate::trading::GossipType::Trading, 2);
+                        if out.entity_event.is_none() {
+                            out.entity_event = Some(14);
+                        }
+                    }
+                    crate::trading::maybe_decay_gossip(m, tick as i64);
+                    if !mob.is_baby && !mob.no_ai && tick.wrapping_add(eid as u64) % 40 == 0 {
+                        out.villager_work = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     // 6. AI Decision & Control step (`Mob.serverAiStep`)
     mob.jumping = false;
     mob.zza = 0.0;
     mob.xxa = 0.0;
-    if !mob.no_ai && !(prof.archetype == MobArchetype::WitherBoss && mob.wither_invuln > 0) {
-        mob.nav.avoid_sun = prof.burns_in_sun && is_day;
+    let is_trading = mob.merchant.as_deref().is_some_and(|m| m.trading_player.is_some());
+    if let Some(pslot) = mob.merchant.as_deref().and_then(|m| m.trading_player) {
+        mob.nav.stop();
+        if let Some(ps) = players.by_slot(pslot) {
+            mob.look_ctrl.set_look_at(ps.pos[0], ps.pos[1] + 1.62, ps.pos[2], 30.0, 30.0);
+        }
+    }
+    let creaking_frozen = prof.archetype == MobArchetype::Creaking && players.any_looking_at(*pos, 32.0);
+    let armadillo_rolled = mob_name == "armadillo" && mob.armadillo_state == 2;
+    if !mob.no_ai && !mob.sitting && !is_trading && !creaking_frozen && !armadillo_rolled && !(prof.archetype == MobArchetype::WitherBoss && mob.wither_invuln() > 0) {
+        mob.nav.avoid_sun = prof.burns_in_sun && is_day && !equip::has_sun_helmet(mob.equip.as_deref());
+        let (weapon_dmg_bonus, _, _) = equip::mainhand_attack_bonus(mob.equip.as_deref());
+        let (bow_power, _, _) = equip::bow_enchants(mob.equip.as_deref());
+        let bow_power_bonus = if bow_power > 0 { 0.5 * (bow_power as f32) + 0.5 } else { 0.0 };
+        let has_bow = equip::holds_bow(mob.equip.as_deref());
+        let has_crossbow = equip::holds_crossbow(mob.equip.as_deref());
+        let has_trident = equip::holds_trident(mob.equip.as_deref());
         let mut attack_player_out: Option<(usize, f32)> = None;
         let mut attack_mob_out: Option<(i32, f32, f32)> = None;
+        let mut eat_start_out = false;
+        let mut teleport_out: Option<[f64; 3]> = None;
         let eye_y = pos[1] + eye_height as f64;
         {
             let mut gm = GoalMob {
                 eid,
+                ty: mob.ty,
+                dim: rules.dim,
                 pos: *pos,
                 eye_y,
                 width: width as f32,
@@ -805,19 +1440,36 @@ pub fn tick_mob(
                 in_water: mob.in_water,
                 in_lava: mob.in_lava,
                 is_baby: mob.is_baby,
+                in_love: mob.in_love,
+                tamed: mob.tamed,
+                sitting: mob.sitting,
+                owner_uuid: mob.owner_uuid,
                 fire_ticks: mob.fire_ticks,
                 difficulty,
+                sky_darken: spawn::sky_darken(day_time),
+                no_action_time: mob.no_action_time,
+                mob_name,
+                slime_size: mob.slime_size,
+                weapon_dmg_bonus,
+                bow_power_bonus,
+                has_bow,
+                has_crossbow,
+                has_trident,
                 prof,
                 rng: &mut mob.rng,
                 vel,
                 y_rot: &mut rot[0],
                 jumping: &mut mob.jumping,
+                squid_swim_vec: &mut mob.squid_swim_vec,
                 target: &mut mob.target,
                 last_hurt_by: mob.last_hurt_by,
                 last_hurt_timestamp: mob.last_hurt_by_timestamp,
                 swell_dir: &mut mob.swell_dir,
                 panic_ticks: &mut mob.panic_ticks,
                 shulker_peek: &mut mob.shulker_peek,
+                guardian_attack_target: &mut mob.guardian_attack_target,
+                guardian_stroll_trigger: &mut mob.guardian_stroll_trigger,
+                entity_event_out: &mut out.entity_event,
                 move_ctrl: &mut mob.move_ctrl,
                 look_ctrl: &mut mob.look_ctrl,
                 nav: &mut mob.nav,
@@ -825,6 +1477,8 @@ pub fn tick_mob(
                 attack_mob_out: &mut attack_mob_out,
                 shot_out: &mut out.shot,
                 eat_block_out: &mut out.eat_block,
+                eat_start_out: &mut eat_start_out,
+                teleport_out: &mut teleport_out,
                 trample_egg_out: &mut out.trample_egg,
                 alert_others_out: &mut out.alert_others,
             };
@@ -832,36 +1486,106 @@ pub fn tick_mob(
             tick_selector(&mut mob.goals, &mut gm, cache, players, mobs_grid, tick, is_day);
         }
 
+        if eat_start_out && out.entity_event.is_none() {
+            out.entity_event = Some(10); // EntityEvent.EAT_GRASS
+        }
         if out.eat_block.is_some() {
             mob.sheared = false;
+            if mob.is_baby && mob.baby_age < 0 {
+                mob.baby_age = (mob.baby_age + 1200).min(0);
+                if mob.baby_age >= 0 {
+                    mob.is_baby = false;
+                }
+            }
         }
+        if let Some(tp) = teleport_out {
+            *pos = tp;
+            *vel = [0.0; 3];
+            mob.fall_distance = 0.0;
+            mob.nav.stop();
+        }
+        let atk_delta = mob.active_effects.as_deref().map_or(0.0, |fx| fx.attack_damage_delta());
         if let Some((pslot, dmg)) = attack_player_out {
-            out.attack_player = Some((pslot, dmg, eid, *pos));
+            out.attack_player = Some((pslot, (dmg + atk_delta).max(0.0), eid, *pos));
         }
         if let Some((target_eid, dmg, up_launch)) = attack_mob_out {
-            out.attack_mob = Some((target_eid, dmg, up_launch, eid, *pos));
+            out.attack_mob = Some((target_eid, (dmg + atk_delta).max(0.0), up_launch, eid, *pos));
         }
 
-        if prof.archetype != MobArchetype::Shulker {
-            mob.nav.tick(*pos, width as f32, prof.movement_speed, &mut mob.move_ctrl);
+        if prof.archetype != MobArchetype::Shulker && prof.archetype != MobArchetype::AquaticSquid {
+            let eff_speed = mob.active_effects.as_deref().map_or(1.0, |fx| fx.speed_multiplier());
+            mob.nav.tick(*pos, width as f32, prof.movement_speed * eff_speed, &mut mob.move_ctrl);
             out.path_req = mob.nav.build_request(ent_idx, *pos, width as f32, height as f32, prof);
 
-            let baby_speed = if mob.is_baby { 1.5 } else { 1.0 };
-            mob.move_ctrl.tick(
-                cache,
-                *pos,
-                &mut rot[0],
-                width as f32,
-                prof.movement_speed * baby_speed,
-                prof.step_height,
-                &mut mob.zza,
-                &mut mob.xxa,
-                &mut mob.speed,
-                &mut mob.jumping,
-            );
+            let baby_speed = if mob.is_baby { prof.baby_speed_mult } else { 1.0 };
+            let land_mult = if !mob.in_water { prof.land_speed_mult } else { 1.0 };
+            let cold_mult = if mob.strider_cold { 0.66 } else { 1.0 };
+            let slow_mult = if mob.slowness_ticks > 0 {
+                mob.slowness_ticks -= 1;
+                0.4
+            } else {
+                1.0
+            };
+            let move_speed = prof.movement_speed * baby_speed * land_mult * cold_mult * slow_mult * eff_speed;
+            if prof.archetype == MobArchetype::Guardian {
+                tick_guardian_move_control(mob, eid, tick, *pos, vel, &mut rot[0], move_speed);
+            } else {
+                mob.move_ctrl.tick(
+                    cache,
+                    *pos,
+                    &mut rot[0],
+                    width as f32,
+                    move_speed,
+                    prof.step_height,
+                    *on_ground,
+                    mob.in_water || mob.in_lava,
+                    &mut mob.zza,
+                    &mut mob.xxa,
+                    &mut mob.speed,
+                    &mut mob.jumping,
+                );
+            }
         }
-        let nav_active = !mob.nav.is_done();
-        mob.look_ctrl.tick([pos[0], eye_y, pos[2]], &mut mob.y_head_rot, mob.y_body_rot, &mut rot[1], nav_active);
+        if prof.archetype != MobArchetype::AquaticSquid {
+            let nav_active = !mob.nav.is_done();
+            mob.look_ctrl.tick([pos[0], eye_y, pos[2]], &mut mob.y_head_rot, mob.y_body_rot, &mut rot[1], nav_active);
+            if prof.archetype == MobArchetype::Guardian && mob.guardian_attack_target != 0 {
+                rot[0] = mob.y_head_rot;
+            }
+        }
+    }
+
+    // 6b. Exact vanilla `Squid.aiStep` tentacle propulsion cycle
+    if prof.archetype == MobArchetype::AquaticSquid {
+        mob.tentacle_movement += mob.tentacle_speed;
+        if mob.tentacle_movement > std::f32::consts::TAU {
+            mob.tentacle_movement -= std::f32::consts::TAU;
+            if next_int(&mut mob.rng, 10) == 0 {
+                mob.tentacle_speed = 1.0 / (next_f32(&mut mob.rng) + 1.0) * 0.2;
+            }
+            out.entity_event = Some(19); // EntityEvent.SQUID_ANIM_SYNCH
+        }
+        if mob.in_water {
+            if mob.tentacle_movement < std::f32::consts::PI {
+                let scale = mob.tentacle_movement / std::f32::consts::PI;
+                if scale > 0.75 && !mob.no_ai {
+                    vel[0] = mob.squid_swim_vec[0] as f64;
+                    vel[1] = mob.squid_swim_vec[1] as f64;
+                    vel[2] = mob.squid_swim_vec[2] as f64;
+                }
+            } else {
+                vel[0] *= 0.9;
+                vel[1] *= 0.9;
+                vel[2] *= 0.9;
+            }
+            let target_yaw = -(vel[0].atan2(vel[2]).to_degrees() as f32);
+            mob.y_body_rot += control::wrap_degrees(target_yaw - mob.y_body_rot) * 0.1;
+            rot[0] = mob.y_body_rot;
+            mob.y_head_rot = mob.y_body_rot;
+        } else {
+            let yd = if no_gravity { vel[1] } else { vel[1] - 0.08 };
+            *vel = [0.0, yd * 0.98_f32 as f64, 0.0];
+        }
     }
 
     // 7. Jump trigger (`LivingEntity.aiStep`)
@@ -869,14 +1593,13 @@ pub fn tick_mob(
         if mob.in_water || mob.in_lava {
             vel[1] += if mob.nav.is_done() && prof.can_swim_only { 0.03999999910593033 } else { 0.04 };
         } else if *on_ground && mob.jump_ticks == 0 {
-            let jump_y = if (feet_flags & PT_COBWEB) != 0 {
-                0.21
-            } else if mob_name == "magma_cube" {
+            let jf = fluid::block_jump_factor(cache, *pos) as f64;
+            let base_jump = if mob_name == "magma_cube" {
                 0.42 + (mob.slime_size as f64) * 0.1
             } else {
                 0.42
             };
-            vel[1] = jump_y;
+            vel[1] = base_jump * jf;
             mob.jump_ticks = 10;
         }
     } else {
@@ -885,14 +1608,13 @@ pub fn tick_mob(
 
     // 8. Vanilla physics (`LivingEntity.travel`)
     let prev_pos = *pos;
-    if (feet_flags & PT_COBWEB) != 0 && prof.archetype != MobArchetype::Spider {
-        vel[0] *= 0.25;
-        vel[1] *= 0.05;
-        vel[2] *= 0.25;
-    }
 
     if prof.archetype == MobArchetype::Shulker {
         *vel = [0.0; 3];
+    } else if prof.archetype == MobArchetype::AquaticSquid {
+        // Exact vanilla `Squid.travel`: only `move(MoverType.SELF, deltaMovement)` (no generic fluid drag).
+        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        mob.horizontal_collision = hcol;
     } else if prof.archetype == MobArchetype::Vex {
         pos[0] += vel[0];
         pos[1] += vel[1];
@@ -908,6 +1630,9 @@ pub fn tick_mob(
         vel[0] *= slow;
         vel[1] = if prof.can_swim_only { vel[1] * 0.9 } else { (vel[1] - 0.02) * 0.8 };
         vel[2] *= slow;
+        if prof.archetype == MobArchetype::Guardian && !mob.guardian_moving && mob.target.is_none() {
+            vel[1] -= 0.005;
+        }
     } else if mob.in_lava && !prof.no_gravity_travel {
         move_relative(vel, 0.02, mob.xxa, mob.zza, rot[0]);
         let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
@@ -924,7 +1649,11 @@ pub fn tick_mob(
             1.0
         };
         let friction_factor = if *on_ground {
-            mob.speed * (0.21600002 / (friction * friction * friction))
+            if friction > 0.6 {
+                mob.speed * (0.21600002 / (friction * friction * friction))
+            } else {
+                mob.speed
+            }
         } else {
             0.02
         };
@@ -932,37 +1661,69 @@ pub fn tick_mob(
             move_relative(vel, friction_factor, mob.xxa, mob.zza, rot[0]);
         }
         if on_climbable {
+            mob.fall_distance = 0.0;
             vel[0] = vel[0].clamp(-0.15, 0.15);
             vel[2] = vel[2].clamp(-0.15, 0.15);
             vel[1] = vel[1].max(-0.15);
-            if mob.horizontal_collision {
-                vel[1] = 0.2;
-            }
         }
         let prev_ground = *on_ground;
+        let pre_vel_y = vel[1];
         let (delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
         mob.horizontal_collision = hcol;
-        if prof.archetype == MobArchetype::Spider {
-            mob.climbing = hcol;
+        // Exact vanilla `LivingEntity.handleRelativeFrictionAndCalculateMovement`: climb upward after `move` on collision/jump.
+        if (mob.horizontal_collision || mob.jumping) && on_climbable {
+            vel[1] = 0.2;
         }
         if !*on_ground && vel[1] < 0.0 && matches!(prof.archetype, MobArchetype::Chicken | MobArchetype::Blaze) {
             vel[1] *= 0.6;
         }
+        let effect_pos = [pos[0].floor() as i32, (pos[1] - 0.2).floor() as i32, pos[2].floor() as i32];
+        let effect_state = cache.get_block(effect_pos[0], effect_pos[1], effect_pos[2]);
         if *on_ground && !prev_ground {
             let safe = prof.safe_fall_dist as f64;
-            if !prof.fall_immune && mob.fall_distance > safe && !mob.in_water && rules.fall_damage {
-                let raw_dmg = (mob.fall_distance - safe).ceil() as f32;
+            let fall_dist = mob.fall_distance;
+            let (eff_fall, dmg_mult, cause) = match fluid::fluid_table().fall_kind(effect_state) {
+                fluid::BlockFallKind::Slime => (fall_dist, 0.0_f32, "fall"),
+                fluid::BlockFallKind::Hay => (fall_dist, 0.2_f32, "fall"),
+                fluid::BlockFallKind::Honey => {
+                    if out.entity_event.is_none() {
+                        out.entity_event = Some(54); // EntityEvent.HONEY_JUMP
+                    }
+                    if out.sound.is_none() {
+                        out.sound = Some(("minecraft:block.honey_block.slide", 7, 1.0, 1.0));
+                    }
+                    (fall_dist, 0.2_f32, "fall")
+                }
+                fluid::BlockFallKind::PowderSnow => (fall_dist, 0.0_f32, "fall"),
+                fluid::BlockFallKind::HalfFall => (fall_dist * 0.5, 1.0_f32, "fall"),
+                fluid::BlockFallKind::Stalagmite => (fall_dist + 2.5, 2.0_f32, "stalagmite"),
+                fluid::BlockFallKind::Farmland => {
+                    if fluid::should_trample_farmland(fall_dist, width, height, next_f32(&mut mob.rng), rules.mob_griefing) {
+                        out.trample_farmland = Some(effect_pos);
+                    }
+                    (fall_dist, 1.0_f32, "fall")
+                }
+                fluid::BlockFallKind::Normal => (fall_dist, 1.0_f32, "fall"),
+            };
+            if dmg_mult > 0.0
+                && !prof.fall_immune
+                && !mob.active_effects.as_deref().is_some_and(|fx| fx.slow_falling())
+                && eff_fall > safe
+                && !mob.in_water
+                && rules.fall_damage
+            {
+                let raw_dmg = ((eff_fall - safe) * dmg_mult as f64).ceil() as f32;
                 if raw_dmg > 0.0 {
-                    let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, raw_dmg, "fall", None, None, tick);
+                    let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, raw_dmg, cause, None, None, tick);
                     if hr.took_full && out.hurt_event.is_none() {
-                        out.hurt_event = Some("fall");
+                        out.hurt_event = Some(cause);
                     }
                     if hr.died {
                         out.died = true;
                     }
                 }
                 if prof.archetype == MobArchetype::Creeper && !mob.dead {
-                    mob.swell = (mob.swell + (mob.fall_distance * 1.5) as i32).min(mob.max_swell - 5);
+                    mob.swell = (mob.swell + (fall_dist * 1.5) as i32).min(mob.max_swell - 5);
                 }
             }
             mob.fall_distance = 0.0;
@@ -973,10 +1734,32 @@ pub fn tick_mob(
         }
 
         let gravity = if no_gravity || prof.no_gravity_travel { 0.0 } else { 0.08 };
+        // Vanilla 26.3 `Entity.restituteMovementAfterCollisions` (SlimeBlock, BedBlock, ShelfMushroomBlock bounce)
+        if !mob.dead && *on_ground {
+            if let Some((bounce_vy, play_shelf)) = fluid::restitute_vertical_bounce(
+                effect_state,
+                pre_vel_y,
+                delta[1],
+                gravity,
+                0.98_f32 as f64,
+                true,
+                false,
+            ) {
+                vel[1] = bounce_vy;
+                if play_shelf && out.sound.is_none() {
+                    out.sound = Some(("minecraft:block.shelf_mushroom.bounce", 4, 1.0, 1.0));
+                }
+            }
+            fluid::apply_slime_step_on(effect_state, vel, false);
+        }
         let drag = (friction * 0.91) as f64;
         vel[0] *= drag;
         vel[1] = if prof.no_gravity_travel { vel[1] * 0.91 } else { (vel[1] - gravity) * 0.98_f32 as f64 };
         vel[2] *= drag;
+        // Exact vanilla `Spider.tick()`: update climbing flag from this tick's horizontalCollision after `super.tick()`.
+        if prof.archetype == MobArchetype::Spider {
+            mob.climbing = mob.horizontal_collision;
+        }
     }
 
     if prof.archetype == MobArchetype::SnowGolem && rules.mob_griefing && *on_ground && tick % 4 == 0 {
@@ -988,18 +1771,40 @@ pub fn tick_mob(
         }
     }
 
-    // 8b. Vanilla inside-block & step-on hazards
+    // 8b. Vanilla inside-block & step-on hazards (`LivingEntity.java:3792` -> `applyEffectsFromBlocks`)
+    if prof.archetype != MobArchetype::Shulker {
+        out.bubble_surface_pos = fluid::apply_bubble_column_effects(cache, prev_pos, *pos, width, height, fluid::BubbleMode::Standard, vel, Some(&mut mob.fall_distance)).above_pos;
+    }
     let berry_immune = matches!(mob_name, "fox" | "bee");
     let wither_immune = matches!(mob_name, "wither" | "wither_skeleton");
-    let hz = fluid::sample_block_hazards(cache, *pos, prev_pos, width, height, *on_ground, fire_immune, berry_immune, wither_immune);
+    let cobweb_immune = prof.archetype == MobArchetype::Spider || prof.archetype == MobArchetype::WitherBoss;
+    let hz = fluid::sample_block_hazards(cache, *pos, prev_pos, width, height, *on_ground, fire_immune, berry_immune, wither_immune, cobweb_immune);
     if hz.ground_speed_factor < 1.0 && *on_ground {
         vel[0] *= hz.ground_speed_factor;
         vel[2] *= hz.ground_speed_factor;
     }
     if let Some(sm) = hz.stuck_mul {
+        mob.fall_distance = 0.0; // Entity.makeStuckInBlock resets fallDistance
         vel[0] *= sm[0];
         vel[1] *= sm[1];
         vel[2] *= sm[2];
+    }
+    if hz.in_powder_snow && mob.fire_ticks > 0 {
+        mob.fire_ticks = 0; // PowderSnowBlock.entityInside extinguishes fire
+        if rules.mob_griefing {
+            out.melt_powder_snow = hz.powder_snow_pos;
+        }
+    }
+    if fluid::try_honey_slide(cache, *pos, vel, width, height, *on_ground) {
+        mob.fall_distance = 0.0;
+        if next_int(&mut mob.rng, 5) == 0 {
+            if out.sound.is_none() {
+                out.sound = Some(("minecraft:block.honey_block.slide", 7, 1.0, 1.0));
+            }
+            if out.entity_event.is_none() {
+                out.entity_event = Some(53); // EntityEvent.HONEY_SLIDE
+            }
+        }
     }
     if hz.set_fire_ticks > mob.fire_ticks {
         mob.fire_ticks = hz.set_fire_ticks;
@@ -1021,8 +1826,10 @@ pub fn tick_mob(
         }
     }
 
-    // 9. Update body rotation (`BodyRotationControl.clientTick`)
-    mob.body_ctrl.tick(pos[0] - prev_pos[0], pos[2] - prev_pos[2], rot[0], mob.y_head_rot, &mut mob.y_body_rot);
+    // 9. Update body rotation (`BodyRotationControl.clientTick`; Squid manages y_body_rot directly in aiStep)
+    if prof.archetype != MobArchetype::AquaticSquid {
+        mob.body_ctrl.tick(pos[0] - prev_pos[0], pos[2] - prev_pos[2], rot[0], mob.y_head_rot, &mut mob.y_body_rot);
+    }
 
     // 10. Diff synched metadata (zero alloc if unchanged)
     let cur_flags = mob.shared_flags(glowing);
@@ -1032,8 +1839,15 @@ pub fn tick_mob(
     let swell_dirty = prof.archetype == MobArchetype::Creeper && mob.swell_dir != mob.sent_swell_dir;
     let climb_dirty = prof.archetype == MobArchetype::Spider && mob.climbing != mob.sent_climbing;
     let peek_dirty = prof.archetype == MobArchetype::Shulker && mob.shulker_peek != mob.sent_shulker_peek;
+    let g_moving_dirty = prof.archetype == MobArchetype::Guardian && mob.guardian_moving != mob.sent_guardian_moving;
+    let g_target_dirty = prof.archetype == MobArchetype::Guardian && mob.guardian_attack_target != mob.sent_guardian_attack_target;
+    let wither_dirty = mob.wither.as_deref().is_some_and(wither::is_meta_dirty);
+    let baby_dirty = prof.baby_meta_idx != 0 && mob.is_baby != mob.sent_is_baby;
+    let dark_dirty = mob_name == "glow_squid" && mob.dark_ticks != mob.sent_dark_ticks;
+    let cur_vhash = mob.variant_meta_hash();
+    let variant_dirty = cur_vhash != mob.sent_variant_hash;
 
-    if flags_dirty || hp_dirty || swell_dirty || climb_dirty || peek_dirty {
+    if flags_dirty || hp_dirty || swell_dirty || climb_dirty || peek_dirty || g_moving_dirty || g_target_dirty || wither_dirty || baby_dirty || dark_dirty || variant_dirty {
         let mut b = out::Meta::new(eid);
         if flags_dirty {
             b = b.byte(0, cur_flags);
@@ -1055,10 +1869,74 @@ pub fn tick_mob(
             b = b.byte(17, mob.shulker_peek);
             mob.sent_shulker_peek = mob.shulker_peek;
         }
+        if g_moving_dirty {
+            b = b.boolean(16, mob.guardian_moving);
+            mob.sent_guardian_moving = mob.guardian_moving;
+        }
+        if g_target_dirty {
+            b = b.varint(17, mob.guardian_attack_target);
+            mob.sent_guardian_attack_target = mob.guardian_attack_target;
+        }
+        if wither_dirty { if let Some(w) = mob.wither.as_deref_mut() { b = wither::write_dirty_meta(w, b); } }
+        if baby_dirty {
+            b = b.boolean(prof.baby_meta_idx, mob.is_baby);
+            mob.sent_is_baby = mob.is_baby;
+        }
+        if dark_dirty {
+            b = b.varint(18, mob.dark_ticks);
+            mob.sent_dark_ticks = mob.dark_ticks;
+        }
+        if variant_dirty {
+            let (nb, _) = mob.write_variant_metadata(b, false);
+            b = nb;
+            mob.sent_variant_hash = cur_vhash;
+        }
         out.meta_frame = Some(out::frame(b.finish()));
     }
 
+    if let Some(eq) = mob.equip.as_deref_mut() {
+        if let Some(pkt) = equip::take_dirty_equipment_packet(eid, eq) {
+            out.equip_frame = Some(out::frame(pkt));
+        }
+    }
+
     out
+}
+
+/// Vanilla `Guardian.GuardianMoveControl.tick`: wavy swim impulse and `DATA_ID_MOVING` sync.
+fn tick_guardian_move_control(
+    mob: &mut MobState,
+    eid: i32,
+    tick: u64,
+    pos: [f64; 3],
+    vel: &mut [f64; 3],
+    y_rot: &mut f32,
+    move_speed: f32,
+) {
+    if mob.move_ctrl.op == control::MoveOp::MoveTo && !mob.nav.is_done() {
+        mob.move_ctrl.op = control::MoveOp::Wait;
+        let dx = mob.move_ctrl.wanted_x - pos[0];
+        let dy = mob.move_ctrl.wanted_y - pos[1];
+        let dz = mob.move_ctrl.wanted_z - pos[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+        let target_yaw = (dz.atan2(dx).to_degrees() as f32) - 90.0;
+        *y_rot = control::rotlerp(*y_rot, target_yaw, 90.0);
+        mob.y_body_rot = *y_rot;
+        let target_speed = (mob.move_ctrl.speed_modifier as f32) * move_speed;
+        mob.speed += 0.125 * (target_speed - mob.speed);
+        let t = (tick as f64) + (eid as f64);
+        let push = (t * 0.5).sin() * 0.05;
+        let y_push = (t * 0.75).sin() * 0.05;
+        let rad = (*y_rot as f64).to_radians();
+        let (cos, sin) = (rad.cos(), rad.sin());
+        vel[0] += push * cos;
+        vel[1] += y_push * (sin + cos) * 0.25 + (mob.speed as f64) * (dy / len) * 0.1;
+        vel[2] += push * sin;
+        mob.guardian_moving = true;
+    } else {
+        mob.speed = 0.0;
+        mob.guardian_moving = false;
+    }
 }
 
 /// Applies solved path to a mob's navigation state.
@@ -1073,662 +1951,21 @@ pub fn mob_drops(ty: u16, rng: &mut u64) -> Vec<Stack> {
 
 /// Vanilla loot drops with fire/player/slime-size context.
 pub fn mob_drops_ctx(ty: u16, rng: &mut u64, on_fire: bool, killed_by_player: bool, slime_size: u8) -> Vec<Stack> {
-    drops::mob_drops_full(ty, rng, on_fire, killed_by_player, slime_size)
+    drops::mob_drops_full_with_looting(ty, rng, on_fire, killed_by_player, slime_size, 0)
+}
+
+/// Vanilla loot drops with fire/player/slime-size/looting context.
+pub fn mob_drops_ctx_with_looting(
+    ty: u16,
+    rng: &mut u64,
+    on_fire: bool,
+    killed_by_player: bool,
+    slime_size: u8,
+    looting_lvl: i32,
+) -> Vec<Stack> {
+    drops::mob_drops_full_with_looting(ty, rng, on_fire, killed_by_player, slime_size, looting_lvl)
 }
 
 #[cfg(test)]
-mod bench {
-    use super::*;
-    use crate::config::Config;
-    use crate::game::{entity, Game};
-    use crate::net::{offline_uuid, ClientInfo, NewPlayer, Out, Shared};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AO};
-    use std::sync::Arc;
-    use std::time::Instant;
-
-    fn env_usize(key: &str, default: usize) -> usize {
-        std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    }
-
-    fn percentile(sorted: &[f64], p: f64) -> f64 {
-        if sorted.is_empty() {
-            return 0.0;
-        }
-        let i = ((sorted.len() - 1) as f64 * p).round() as usize;
-        sorted[i]
-    }
-
-    #[test]
-    fn hurt_mob_respects_invulnerability_and_dies_after_20_ticks() {
-        rine_data::init();
-        let zombie = rine_data::get().entities.id("zombie").unwrap() as u16;
-        let mut m = MobState::new(zombie);
-        m.reseed(100);
-        let mut vel = [0.0; 3];
-        let r1 = hurt_mob(&mut m, [0.5, 64.0, 0.5], &mut vel, true, false, 6.0, "player_attack", Some(0), Some([2.5, 64.0, 0.5]), 1);
-        assert!(r1.applied && r1.took_full && !r1.died);
-        assert!(m.health < 20.0);
-        // Smaller hit inside 10-tick cooldown is rejected
-        let r2 = hurt_mob(&mut m, [0.5, 64.0, 0.5], &mut vel, true, false, 4.0, "player_attack", Some(0), Some([2.5, 64.0, 0.5]), 2);
-        assert!(!r2.applied);
-        // Lethal hit triggers death
-        let r3 = hurt_mob(&mut m, [0.5, 64.0, 0.5], &mut vel, true, false, 100.0, "out_of_world", None, None, 25);
-        assert!(r3.applied && r3.died && m.dead);
-    }
-
-    #[test]
-    fn spawn_attack_noai_and_creeper_swell_work_end_to_end() {
-        rine_data::init();
-        let dir = std::env::temp_dir().join(format!("rine-ai-int-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let config = Config { world_dir: dir.to_string_lossy().into_owned(), plugins_dir: dir.join("plugins").to_string_lossy().into_owned(), ..Config::default() };
-        let (new_tx, new_rx) = crossbeam_channel::unbounded();
-        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
-        let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
-        let mut g = Game::new(shared.clone(), new_rx, wake_rx, Arc::new(AtomicBool::new(true)));
-        g.day_time = 15000;
-
-        let sc = rine_world::ChunkPos::of_block(g.spawn[0] as i32, g.spawn[2] as i32);
-        for dx in -2..=2 {
-            for dz in -2..=2 {
-                g.world.request(rine_world::ChunkPos::new(sc.x + dx, sc.z + dz));
-            }
-        }
-        while g.world.chunks.len() < 25 {
-            let t = g.tick;
-            g.world.collect_loaded(t);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        // Join a survival player at spawn
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
-        let (_in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
-        let _ = shared.new_players.send(NewPlayer {
-            uuid: offline_uuid("ai_tester"),
-            name: "ai_tester".to_string(),
-            properties: Vec::new(),
-            info: ClientInfo { view_distance: 6, ..Default::default() },
-            addr: "127.0.0.1:1".parse().unwrap(),
-            inbound: in_rx,
-            outbound: tx,
-            alive: Arc::new(AtomicBool::new(true)),
-            backlog: Arc::new(AtomicUsize::new(0)),
-            saved: None,
-        });
-        g.do_tick();
-        let (slot, ppos) = {
-            let p = g.players.iter().flatten().next().unwrap();
-            (p.slot, p.pos)
-        };
-        let px = ppos[0].floor() as i32;
-        let py = ppos[1].floor() as i32;
-        let pz = ppos[2].floor() as i32;
-        // Flat stone platform right below player
-        for dx in -6..=6 {
-            for dz in -6..=6 {
-                g.world.set_block(rine_protocol::BlockPos::new(px + dx, py - 1, pz + dz), rine_data::get().blocks.default_state("stone"));
-                for dy in 0..4 {
-                    g.world.set_block(rine_protocol::BlockPos::new(px + dx, py + dy, pz + dz), 0);
-                }
-            }
-        }
-
-        // 1. Spawn a pig, give it full attack cooldown, hit it with bare hand -> takes damage and knockback
-        let pig_ty = rine_data::get().entities.id("pig").unwrap() as u16;
-        let pig_eid = entity::spawn_mob(&mut g, pig_ty, [px as f64 + 2.5, py as f64, pz as f64 + 0.5]);
-        g.player(slot).unwrap().attack_ticks = 20;
-        crate::game::interact::attack(&mut g, slot, pig_eid);
-        let pig_ent = g.entities.get(pig_eid).unwrap();
-        let entity::Kind::Mob(pig_m) = &pig_ent.kind else { panic!("expected Mob") };
-        assert!(pig_m.health < 10.0, "pig should take damage from player attack");
-        assert!(pig_ent.vel[0] > 0.0, "pig should receive knockback away from attacker");
-
-        // 2. Kill pig via fatal damage -> entity dies after 20 ticks
-        for _ in 0..3 {
-            for _ in 0..25 {
-                g.do_tick();
-            }
-            if g.entities.get(pig_eid).is_none() {
-                break;
-            }
-            g.player(slot).unwrap().attack_ticks = 20;
-            crate::game::interact::attack(&mut g, slot, pig_eid);
-        }
-
-        // 3. NoAI zombie does not move horizontally toward player
-        let zombie_ty = rine_data::get().entities.id("zombie").unwrap() as u16;
-        let z_eid = entity::spawn_mob(&mut g, zombie_ty, [px as f64 - 2.5, py as f64, pz as f64 + 0.5]);
-        if let Some(i) = g.entities.slot_of(z_eid) {
-            if let entity::Kind::Mob(m) = &mut g.entities.list[i].kind {
-                m.no_ai = true;
-            }
-        }
-        let z_start = g.entities.get(z_eid).unwrap().pos;
-        for _ in 0..10 {
-            g.do_tick();
-        }
-        let z_end = g.entities.get(z_eid).unwrap().pos;
-        assert!((z_end[0] - z_start[0]).abs() < 1e-6 && (z_end[2] - z_start[2]).abs() < 1e-6, "NoAI mob must stay still");
-
-        // 4. Creeper right next to survival player acquires target, swells, and explodes within ~80 ticks
-        let creeper_ty = rine_data::get().entities.id("creeper").unwrap() as u16;
-        let c_eid = entity::spawn_mob(&mut g, creeper_ty, [ppos[0] + 1.5, py as f64, ppos[2]]);
-        let mut exploded = false;
-        for _ in 0..80 {
-            g.do_tick();
-            if g.entities.get(c_eid).is_none() {
-                exploded = true;
-                break;
-            }
-        }
-        assert!(exploded, "creeper next to survival player should swell and explode");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn skeleton_fires_arrow_and_cow_tempts_to_wheat() {
-        rine_data::init();
-        let dir = std::env::temp_dir().join(format!("rine-ai-range-tempt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let config = Config {
-            world_dir: dir.to_string_lossy().into_owned(),
-            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
-            ..Config::default()
-        };
-        let (new_tx, new_rx) = crossbeam_channel::unbounded();
-        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
-        let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
-        let mut g = Game::new(shared.clone(), new_rx, wake_rx, Arc::new(AtomicBool::new(true)));
-        g.day_time = 15000;
-        if let Some(idx) = crate::game::cmd::rules::GameRules::index("spawn_mobs") {
-            g.rules.set(idx, crate::game::cmd::rules::Value::Bool(false));
-        }
-
-        let sc = rine_world::ChunkPos::of_block(g.spawn[0] as i32, g.spawn[2] as i32);
-        for dx in -2..=2 {
-            for dz in -2..=2 {
-                g.world.request(rine_world::ChunkPos::new(sc.x + dx, sc.z + dz));
-            }
-        }
-        while g.world.chunks.len() < 25 {
-            let t = g.tick;
-            g.world.collect_loaded(t);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
-        let (_in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
-        let _ = shared.new_players.send(NewPlayer {
-            uuid: offline_uuid("ranged_tester"),
-            name: "ranged_tester".to_string(),
-            properties: Vec::new(),
-            info: ClientInfo { view_distance: 6, ..Default::default() },
-            addr: "127.0.0.1:1".parse().unwrap(),
-            inbound: in_rx,
-            outbound: tx,
-            alive: Arc::new(AtomicBool::new(true)),
-            backlog: Arc::new(AtomicUsize::new(0)),
-            saved: None,
-        });
-        g.do_tick();
-
-        let (slot, ppos) = {
-            let p = g.players.iter().flatten().next().unwrap();
-            (p.slot, p.pos)
-        };
-        let px = ppos[0].floor() as i32;
-        let py = ppos[1].floor() as i32;
-        let pz = ppos[2].floor() as i32;
-        let stone = rine_data::get().blocks.default_state("stone");
-        for dx in -10..=10 {
-            for dz in -10..=10 {
-                g.world.set_block(rine_protocol::BlockPos::new(px + dx, py - 1, pz + dz), stone);
-                for dy in 0..4 {
-                    g.world.set_block(rine_protocol::BlockPos::new(px + dx, py + dy, pz + dz), 0);
-                }
-            }
-        }
-
-        // Give player wheat in active hotbar slot so cows are tempted
-        let wheat = rine_data::get().items.by_name("wheat").unwrap().id;
-        if let Some(p) = g.player(slot) {
-            p.held = 0;
-            p.inv.slots[36] = Stack::new(wheat, 1);
-        }
-
-        let skel_ty = rine_data::get().entities.id("skeleton").unwrap() as u16;
-        entity::spawn_mob(&mut g, skel_ty, [ppos[0] + 6.0, py as f64, ppos[2]]);
-        let cow_ty = rine_data::get().entities.id("cow").unwrap() as u16;
-        let cow_eid = entity::spawn_mob(&mut g, cow_ty, [ppos[0] - 5.0, py as f64, ppos[2]]);
-
-        let mut saw_arrow = false;
-        let mut cow_moved_toward_player = false;
-        for _ in 0..80 {
-            if let Some(p) = g.player(slot) {
-                p.health = 20.0;
-                p.dead = false;
-            }
-            g.do_tick();
-            if g.entities.list.iter().any(|e| matches!(e.kind, entity::Kind::Arrow { .. })) {
-                saw_arrow = true;
-            }
-            if let Some(cow) = g.entities.get(cow_eid) {
-                if cow.pos[0] > ppos[0] - 4.7 {
-                    cow_moved_toward_player = true;
-                }
-            }
-        }
-        let dbg = g.entities.get(cow_eid).map(|c| {
-            if let entity::Kind::Mob(m) = &c.kind {
-                format!("pos={:?} on_ground={} speed={} xxa={} zza={} no_ai={} path={:?} locked={:?} mob={}", c.pos, c.on_ground, m.speed, m.xxa, m.zza, m.no_ai, m.nav.path.as_ref().map(|p| p.nodes.len()), m.goals.locked_flags, cow_ty)
-            } else {
-                "not_mob".into()
-            }
-        });
-        assert!(saw_arrow, "skeleton should fire an arrow projectile");
-        assert!(cow_moved_toward_player, "cow should move toward player holding wheat (ppos={ppos:?}, cow={dbg:?}, held={:?})", g.player(slot).map(|p| (p.held, p.inv.hotbar(p.held))));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Release benchmark: `RINE_BENCH_MOBS=1000` (or `5000`) active AI mobs with pathfinding & viewers.
-    #[test]
-    #[ignore]
-    fn bench_entities_ai() {
-        rine_data::init();
-        let mob_count = env_usize("RINE_BENCH_MOBS", 1000);
-        let viewers = env_usize("RINE_BENCH_VIEWERS", 10);
-        let ticks = env_usize("RINE_BENCH_TICKS", 200);
-        let dir = std::env::temp_dir().join(format!("rine-bench-ai-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-
-        let config = Config { world_dir: dir.to_string_lossy().into_owned(), plugins_dir: dir.join("plugins").to_string_lossy().into_owned(), ..Config::default() };
-        let (new_tx, new_rx) = crossbeam_channel::unbounded();
-        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
-        let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
-        let running = Arc::new(AtomicBool::new(true));
-        let mut g = Game::new(shared.clone(), new_rx, wake_rx, running);
-        g.day_time = 15000; // night so undead do not burn out
-        if let Some(idx) = crate::game::cmd::rules::GameRules::index("spawn_mobs") {
-            g.rules.set(idx, crate::game::cmd::rules::Value::Bool(false));
-        }
-
-        let sc = rine_world::ChunkPos::of_block(g.spawn[0] as i32, g.spawn[2] as i32);
-        let r = 8;
-        for dx in -r..=r {
-            for dz in -r..=r {
-                g.world.request(rine_world::ChunkPos::new(sc.x + dx, sc.z + dz));
-            }
-        }
-        while g.world.chunks.len() < ((2 * r + 1) * (2 * r + 1)) as usize {
-            let t = g.tick;
-            g.world.collect_loaded(t);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        let mut keep_rx = Vec::new();
-        for i in 0..viewers {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
-            let (_in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
-            keep_rx.push(_in_tx);
-            let bl = Arc::new(AtomicUsize::new(0));
-            let bl2 = bl.clone();
-            std::thread::spawn(move || {
-                while let Some(o) = rx.blocking_recv() {
-                    if let Out::Batch(v) = o {
-                        let n: usize = v.iter().map(|b| b.len()).sum();
-                        bl2.fetch_sub(n, AO::Relaxed);
-                    }
-                }
-            });
-            let _ = shared.new_players.send(NewPlayer {
-                uuid: offline_uuid(&format!("aibench{i}")),
-                name: format!("aibench{i}"),
-                properties: Vec::new(),
-                info: ClientInfo { view_distance: 10, ..Default::default() },
-                addr: "127.0.0.1:1".parse().unwrap(),
-                inbound: in_rx,
-                outbound: tx,
-                alive: Arc::new(AtomicBool::new(true)),
-                backlog: bl,
-                saved: None,
-            });
-        }
-        g.do_tick();
-        for (i, p) in g.players.iter_mut().flatten().enumerate() {
-            let angle = (i as f64) * std::f64::consts::TAU / (viewers.max(1) as f64);
-            let vx = g.spawn[0] + angle.cos() * 24.0;
-            let vz = g.spawn[2] + angle.sin() * 24.0;
-            let cp = rine_world::ChunkPos::of_block(vx.floor() as i32, vz.floor() as i32);
-            let vy = g
-                .world
-                .chunks
-                .get(&cp)
-                .map(|s| s.chunk.world_surface[(vx.floor() as usize & 15) + (vz.floor() as usize & 15) * 16] as f64 + MIN_Y as f64)
-                .unwrap_or(g.spawn[1]);
-            p.pos = [vx, vy, vz];
-        }
-
-        let types = &rine_data::get().entities;
-        let mob_tys = [
-            types.id("zombie").unwrap() as u16,
-            types.id("skeleton").unwrap() as u16,
-            types.id("creeper").unwrap() as u16,
-            types.id("spider").unwrap() as u16,
-            types.id("pig").unwrap() as u16,
-            types.id("cow").unwrap() as u16,
-        ];
-        for i in 0..mob_count {
-            let ty = mob_tys[i % mob_tys.len()];
-            let angle = (i as f64) * 0.37;
-            let dist = 4.0 + (i as f64 / mob_count.max(1) as f64) * 60.0;
-            let x = g.spawn[0] + angle.cos() * dist;
-            let z = g.spawn[2] + angle.sin() * dist;
-            let cp = rine_world::ChunkPos::of_block(x.floor() as i32, z.floor() as i32);
-            let y = g
-                .world
-                .chunks
-                .get(&cp)
-                .map(|s| s.chunk.world_surface[(x.floor() as usize & 15) + (z.floor() as usize & 15) * 16] as f64 + MIN_Y as f64)
-                .unwrap_or(g.spawn[1]);
-            entity::spawn_mob(&mut g, ty, [x, y, z]);
-        }
-
-        let mut samples = Vec::with_capacity(ticks);
-        let wall0 = Instant::now();
-        for _ in 0..ticks {
-            for p in g.players.iter_mut().flatten() {
-                p.unacked = 0;
-                p.health = 20.0;
-                p.dead = false;
-            }
-            let t0 = Instant::now();
-            g.do_tick();
-            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        let wall = wall0.elapsed().as_secs_f64();
-        let (mut alive, mut chasing, mut pathing) = (0usize, 0usize, 0usize);
-        for e in &g.entities.list {
-            if !e.removed {
-                if let entity::Kind::Mob(m) = &e.kind {
-                    alive += 1;
-                    if m.target.is_some() {
-                        chasing += 1;
-                    }
-                    if m.nav.path.is_some() {
-                        pathing += 1;
-                    }
-                }
-            }
-        }
-        samples.sort_by(|a, b| a.total_cmp(b));
-        let over50 = samples.iter().filter(|&&x| x > 50.0).count();
-        println!(
-            "RESULT mobs={mob_count} viewers={viewers} ticks={ticks} wall={wall:.2}s tick_ms p50={:.2} p90={:.2} p99={:.2} max={:.2} over50ms={over50} alive={alive} chasing={chasing} pathing={pathing}",
-            percentile(&samples, 0.5),
-            percentile(&samples, 0.9),
-            percentile(&samples, 0.99),
-            samples.last().copied().unwrap_or(0.0),
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn make_flat_game(tag: &str) -> (Game, usize, std::path::PathBuf, crossbeam_channel::Sender<bytes::BytesMut>) {
-        rine_data::init();
-        let dir = std::env::temp_dir().join(format!("rine-ent-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let config = Config {
-            world_dir: dir.to_string_lossy().into_owned(),
-            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
-            ..Config::default()
-        };
-        let (new_tx, new_rx) = crossbeam_channel::unbounded();
-        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
-        let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
-        let running = Arc::new(AtomicBool::new(true));
-        let mut g = Game::new(shared.clone(), new_rx, wake_rx, running);
-        g.day_time = 15000; // night
-        if let Some(idx) = crate::game::cmd::rules::GameRules::index("spawn_mobs") {
-            g.rules.set(idx, crate::game::cmd::rules::Value::Bool(false));
-        }
-        let stone = rine_data::get().blocks.default_state("stone");
-        for cx in -2..=2 {
-            for cz in -2..=2 {
-                let cp = rine_world::ChunkPos::new(cx, cz);
-                let mut c = rine_world::Chunk::new(cp);
-                for x in 0..16 {
-                    for z in 0..16 {
-                        c.set_raw(x, 63, z, stone);
-                    }
-                }
-                c.finish_bulk();
-                g.world.chunks.insert(cp, crate::game::world::ChunkSlot {
-                    chunk: Box::new(c),
-                    frame: None,
-                    forget_frame: None,
-                    viewers: Vec::new(),
-                    idle_since: 0,
-                    uid: 1,
-                });
-            }
-        }
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
-        let (in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
-        let bl = Arc::new(AtomicUsize::new(0));
-        let bl2 = bl.clone();
-        std::thread::spawn(move || {
-            while let Some(o) = rx.blocking_recv() {
-                if let Out::Batch(v) = o {
-                    let n: usize = v.iter().map(|b| b.len()).sum();
-                    bl2.fetch_sub(n, AO::Relaxed);
-                }
-            }
-        });
-        let _ = shared.new_players.send(NewPlayer {
-            uuid: offline_uuid(&format!("tester_{tag}")),
-            name: format!("tester_{tag}"),
-            properties: Vec::new(),
-            info: ClientInfo { view_distance: 8, ..Default::default() },
-            addr: "127.0.0.1:1".parse().unwrap(),
-            inbound: in_rx,
-            outbound: tx,
-            alive: Arc::new(AtomicBool::new(true)),
-            backlog: bl,
-            saved: None,
-        });
-        g.do_tick();
-        let slot = g.players.iter().flatten().next().unwrap().slot;
-        if let Some(p) = g.player(slot) {
-            p.pos = [0.5, 64.0, 0.5];
-            p.gamemode = 1; // creative so hostile mobs don't distract mob-vs-mob tests
-        }
-        (g, slot, dir, in_tx)
-    }
-
-    #[test]
-    fn all_161_vanilla_entities_classify_and_tick_cleanly() {
-        let (mut g, _slot, dir, _keep) = make_flat_game("all161");
-        let types = &rine_data::get().entities;
-        assert!(types.list.len() >= 150, "expected full vanilla 26.3 entity registry, got {}", types.list.len());
-
-        let mut simulated = 0usize;
-        for t in &types.list {
-            let name = t.name.as_str();
-            if matches!(name, "player" | "item" | "tnt" | "falling_block") {
-                continue;
-            }
-            let ty = t.id as u16;
-            let k = crate::game::entity_data::other_kind(ty);
-            assert!(
-                !matches!(k, entity::Kind::Other { .. }),
-                "entity `{name}` (id={ty}) fell back to inert Kind::Other!"
-            );
-            let x = ((simulated % 16) as f64) * 1.5 - 12.0;
-            let z = ((simulated / 16) as f64) * 1.5 - 12.0;
-            entity::spawn_mob(&mut g, ty, [x, 64.0, z]);
-            simulated += 1;
-        }
-        assert!(simulated >= 150);
-
-        for _ in 0..30 {
-            g.do_tick();
-        }
-        for e in &g.entities.list {
-            assert!(e.pos.iter().all(|v| v.is_finite()), "NaN/Inf pos in entity {:?}", e.info().name);
-            assert!(e.vel.iter().all(|v| v.is_finite()), "NaN/Inf vel in entity {:?}", e.info().name);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn vanilla_farm_behaviors_work_end_to_end() {
-        let (mut g, _slot, dir, _keep) = make_flat_game("farms");
-        let ents = &rine_data::get().entities;
-        let ty = |n: &str| ents.id(n).unwrap() as u16;
-
-        // 1. Iron Golem attacks Zombie and launches it upward
-        let golem_eid = entity::spawn_mob(&mut g, ty("iron_golem"), [8.5, 64.0, 8.5]);
-        let zomb_eid = entity::spawn_mob(&mut g, ty("zombie"), [9.8, 64.0, 8.5]);
-
-        // 2. Enderman aggros Endermite (Endermite farm!)
-        let em_eid = entity::spawn_mob(&mut g, ty("enderman"), [-8.5, 64.0, 8.5]);
-        let mite_eid = entity::spawn_mob(&mut g, ty("endermite"), [-6.5, 64.0, 8.5]);
-
-        // 3. Creeper flees Cat (Creeper farm!)
-        let cr_eid = entity::spawn_mob(&mut g, ty("creeper"), [8.5, 64.0, -8.5]);
-        let _cat_eid = entity::spawn_mob(&mut g, ty("cat"), [7.0, 64.0, -8.5]);
-
-        // 4. Lightning transforms Creeper -> Powered, Pig -> Zombified Piglin, Villager -> Witch
-        let lc_eid = entity::spawn_mob(&mut g, ty("creeper"), [-12.5, 64.0, -12.5]);
-        let lp_eid = entity::spawn_mob(&mut g, ty("pig"), [-12.0, 64.0, -12.5]);
-        let lv_eid = entity::spawn_mob(&mut g, ty("villager"), [-13.0, 64.0, -12.5]);
-        let _bolt = entity::spawn_mob(&mut g, ty("lightning_bolt"), [-12.5, 64.0, -12.5]);
-
-        // 5. Hopper minecart sucks item through a full stone block above it
-        let hmc_eid = entity::spawn_mob(&mut g, ty("hopper_minecart"), [0.5, 64.0, 12.5]);
-        let stone = rine_data::get().blocks.default_state("stone");
-        crate::game::redstone::set_block(&mut g, rine_protocol::BlockPos::new(0, 65, 12), stone);
-        let coal = rine_data::get().items.by_name("coal").unwrap().id;
-        entity::spawn_item(&mut g, [0.5, 65.2, 12.5], [0.0; 3], crate::stack::Stack::new(coal, 1), 10);
-
-        // 6. Riding / mounting syncs passenger position to vehicle
-        let boat_eid = entity::spawn_mob(&mut g, ty("oak_boat"), [14.5, 64.0, 0.5]);
-        let cow_eid = entity::spawn_mob(&mut g, ty("cow"), [14.5, 64.0, 0.5]);
-        assert!(super::effects::mount_entity(&mut g.entities, |_| false, cow_eid, boat_eid));
-
-        // 7. Slime splitting on death
-        let slime_eid = entity::spawn_mob(&mut g, ty("slime"), [-14.5, 64.0, 0.5]);
-        if let Some(si) = g.entities.slot_of(slime_eid) {
-            if let entity::Kind::Mob(m) = &mut g.entities.list[si].kind {
-                m.set_slime_size(4);
-                m.health = 1.0;
-            }
-        }
-        // Hurt slime fatally via lightning or mob_death helper
-        let mut s_rng = 42u64;
-        super::effects::handle_mob_death(&mut g, slime_eid, ty("slime"), [-14.5, 64.0, 0.5], &mut s_rng, false, false, 4);
-
-        let mut zomb_damaged = false;
-        let mut enderman_targeted_mite = false;
-        for _ in 0..45 {
-            g.do_tick();
-            if let Some(z) = g.entities.get(zomb_eid) {
-                if let entity::Kind::Mob(m) = &z.kind {
-                    if m.health < m.max_health {
-                        zomb_damaged = true;
-                    }
-                }
-            } else {
-                zomb_damaged = true; // killed by iron golem!
-            }
-            if let Some(em) = g.entities.get(em_eid) {
-                if let entity::Kind::Mob(m) = &em.kind {
-                    if m.target == Some(super::goals::MobTarget::Mob(mite_eid)) {
-                        enderman_targeted_mite = true;
-                    }
-                }
-            }
-        }
-        let _ = (golem_eid, hmc_eid);
-
-        assert!(zomb_damaged, "Iron Golem should damage/kill adjacent Zombie");
-        assert!(enderman_targeted_mite, "Enderman should target nearby Endermite");
-        let cr_x = g.entities.get(cr_eid).map_or(0.0, |e| e.pos[0]);
-        assert!(cr_x > 9.0, "Creeper should flee away from Cat (x={cr_x})");
-
-        let lc_powered = g.entities.get(lc_eid).is_some_and(|e| matches!(&e.kind, entity::Kind::Mob(m) if m.powered));
-        assert!(lc_powered, "Lightning bolt must charge Creeper");
-        assert!(g.entities.get(lp_eid).is_none(), "Lightning bolt must replace Pig");
-        assert!(g.entities.get(lv_eid).is_none(), "Lightning bolt must replace Villager");
-        assert!(g.entities.list.iter().any(|e| !e.removed && e.ty == ty("zombified_piglin")), "Pig struck by lightning must become Zombified Piglin");
-        assert!(g.entities.list.iter().any(|e| !e.removed && e.ty == ty("witch")), "Villager struck by lightning must become Witch");
-        assert!(!g.entities.list.iter().any(|e| !e.removed && matches!(&e.kind, entity::Kind::Item { stack, .. } if stack.item == coal)), "Hopper minecart must suck coal through full stone block");
-        let small_slimes = g.entities.list.iter().filter(|e| !e.removed && e.ty == ty("slime") && matches!(&e.kind, entity::Kind::Mob(m) if m.slime_size == 2)).count();
-        assert!((2..=4).contains(&small_slimes), "Size-4 slime must split into 2..=4 size-2 slimes, got {small_slimes}");
-        assert!(super::effects::dismount_entity(&mut g.entities, cow_eid), "Mounted cow should dismount cleanly");
-
-        // 8. Vanilla slime chunk formula sanity (~10% density across 400 chunks)
-        let mut sc_count = 0usize;
-        for cx in -10..10 {
-            for cz in -10..10 {
-                if super::spawn::is_slime_chunk(123456789, cx, cz) {
-                    sc_count += 1;
-                }
-            }
-        }
-        assert!((20..=70).contains(&sc_count), "Slime chunk density should be ~10% (40/400), got {sc_count}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Release benchmark: 1000 mixed mobs (ground/flying/aquatic/farm/boss) + 1000 minecarts.
-    #[test]
-    #[ignore]
-    fn bench_farms_and_vehicles() {
-        let (mut g, _slot, dir, _keep) = make_flat_game("benchfv");
-        let ents = &rine_data::get().entities;
-        let mix = [
-            "zombie", "skeleton", "creeper", "spider", "enderman", "iron_golem",
-            "villager", "sheep", "chicken", "phantom", "blaze", "ghast",
-            "cod", "slime", "shulker", "warden", "wither",
-        ];
-        let mob_n = env_usize("RINE_BENCH_MOBS", 1000);
-        let cart_n = env_usize("RINE_BENCH_CARTS", 1000);
-        let ticks = env_usize("RINE_BENCH_TICKS", 200);
-        for i in 0..mob_n {
-            let ty = ents.id(mix[i % mix.len()]).unwrap() as u16;
-            let a = (i as f64) * 0.41;
-            let r = 3.0 + (i as f64 / mob_n.max(1) as f64) * 24.0;
-            entity::spawn_mob(&mut g, ty, [a.cos() * r, 64.0, a.sin() * r]);
-        }
-        let mc_ty = ents.id("minecart").unwrap() as u16;
-        for i in 0..cart_n {
-            let gx = ((i / 4) % 25) as f64 - 12.0;
-            let gz = ((i / 100) as f64) * 2.0 - 10.0;
-            let eid = entity::spawn_mob(&mut g, mc_ty, [gx + (i % 4) as f64 * 0.08, 64.0, gz]);
-            if let Some(si) = g.entities.slot_of(eid) {
-                g.entities.list[si].vel = [0.25, 0.0, 0.0];
-            }
-        }
-        let mut samples = Vec::with_capacity(ticks);
-        let wall0 = Instant::now();
-        for _ in 0..ticks {
-            let t0 = Instant::now();
-            g.do_tick();
-            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        let wall = wall0.elapsed().as_secs_f64();
-        samples.sort_by(|a, b| a.total_cmp(b));
-        let over50 = samples.iter().filter(|&&x| x > 50.0).count();
-        println!(
-            "RESULT_FV mobs={mob_n} carts={cart_n} ticks={ticks} wall={wall:.2}s tick_ms p50={:.2} p90={:.2} p99={:.2} max={:.2} over50ms={over50}",
-            percentile(&samples, 0.5),
-            percentile(&samples, 0.9),
-            percentile(&samples, 0.99),
-            samples.last().copied().unwrap_or(0.0),
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "systems/tests.rs"]
+mod bench;

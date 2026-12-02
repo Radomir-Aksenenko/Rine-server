@@ -58,6 +58,19 @@ pub fn register_all(c: &mut Commands) {
     world::register(c);
 }
 
+/// Vanilla `Waypoint.Icon` shared between `misc::waypoint` and `world` locator bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaypointIcon {
+    pub style: String,
+    pub color: Option<i32>,
+}
+
+impl Default for WaypointIcon {
+    fn default() -> Self {
+        Self { style: "minecraft:default".to_string(), color: None }
+    }
+}
+
 /// State of command subsystems, one field per module that keeps any.
 #[derive(Default)]
 pub struct States {
@@ -65,11 +78,19 @@ pub struct States {
     pub storage: ahash::AHashMap<String, rine_protocol::nbt::Tag>,
     pub bossbar: bossbar::State,
     pub stopwatch: stopwatch::State,
+    pub random: random::State,
     pub function: function::State,
     pub world: world::State,
     pub effect: effect::State,
+    pub experience: experience::State,
     pub scoreboard: scoreboard::State,
     pub cmdblock: crate::game::cmd::cmdblock::State,
+    pub players: parking_lot::Mutex<Option<players::State>>,
+    pub postfx: ahash::AHashMap<uuid::Uuid, Vec<String>>,
+    pub waypoint: ahash::AHashMap<uuid::Uuid, WaypointIcon>,
+    pub profiling: misc::profiling::State,
+    /// Reloaded datapack loot predicates (`data/<ns>/predicate/*.json`).
+    pub predicates: ahash::AHashMap<String, crate::components::loot_cond::CompiledCondition>,
 }
 
 /// Change a player's game mode (state, abilities, tab list), no message.

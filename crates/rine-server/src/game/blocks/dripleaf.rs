@@ -412,6 +412,16 @@ pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) 
     }
 }
 
+/// `BigDripleafBlock.onProjectileHit`: immediately tilts to `Tilt.FULL` with sound and schedules 100t reset.
+pub fn on_projectile_hit<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) -> bool {
+    let t = t();
+    if block_of(st) != t.big {
+        return false;
+    }
+    tilt_and_schedule(rs, l, st, pos, t.v_full, Some(SOUND_TILT_DOWN));
+    true
+}
+
 /// `BigDripleafBlock.entityInside` for entities whose feet are at `feet_y`
 /// in the cell `pos` (the caller checked the box overlaps the cell and that
 /// the entity is on the ground). Only the head tilts.

@@ -195,21 +195,40 @@ pub fn send_success(g: &mut Game, src: &Source, t: &Text, broadcast: bool) {
 }
 
 fn broadcast_to_admins(g: &mut Game, src: &Source, t: &Text) {
+    let send_fb = g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK);
+    let log_cmd = src.output != Output::Console && g.rules.bool_at(super::rules::IDX_LOG_ADMIN_COMMANDS);
+    if !send_fb && !log_cmd {
+        return;
+    }
     let msg = Text::tr("chat.type.admin", vec![(*src.display).clone(), t.clone()]).color("gray").italic();
-    if g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK) {
+    if send_fb {
+        let mut frame_color: Option<bytes::Bytes> = None;
+        let mut frame_plain: Option<bytes::Bytes> = None;
         for slot in 0..g.players.len() {
-            let Some(p) = g.players[slot].as_ref() else { continue };
-            if Output::Player(p.eid) == src.output {
+            let Some((eid, accepts, colors, is_op)) = g.players[slot].as_ref().map(|p| {
+                (p.eid, p.accepts_system(false), p.info.chat_colors, g.op_level_of(&p.name) >= 2)
+            }) else {
+                continue;
+            };
+            if !accepts || !is_op || Output::Player(eid) == src.output {
                 continue;
             }
-            if g.op_level_of(&p.name) >= 2 {
-                if let Some(p) = g.players[slot].as_mut() {
-                    p.msg(&msg);
+            if let Some(p) = g.players[slot].as_mut() {
+                if colors {
+                    let f = frame_color.get_or_insert_with(|| crate::out::frame(crate::out::system_chat(&msg, false)));
+                    p.send_frame(f.clone());
+                } else {
+                    let f = frame_plain.get_or_insert_with(|| {
+                        let mut stripped = msg.clone();
+                        stripped.color = None;
+                        crate::out::frame(crate::out::system_chat(&stripped, false))
+                    });
+                    p.send_frame(f.clone());
                 }
             }
         }
     }
-    if src.output != Output::Console && g.rules.bool_at(super::rules::IDX_LOG_ADMIN_COMMANDS) {
+    if log_cmd {
         tracing::info!("{}", super::render_plain(&msg));
     }
 }

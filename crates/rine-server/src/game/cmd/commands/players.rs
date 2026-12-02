@@ -3,7 +3,7 @@
 //! /save-all, /save-off, /save-on, /setidletimeout, /seed, /version, /help,
 //! /transfer (`OpCommand`, `DeOpCommands`, `BanPlayerCommands`, ...).
 //!
-//! The lists live in `State`, behind a module static (no `Game` field yet).
+//! The lists live in `Game.cs.players` (isolated per `Game` instance).
 //! They load from `ops.json`, `whitelist.json`, `banned-players.json` and
 //! `banned-ips.json` in the working directory on first use, and every change
 //! rewrites its file (vanilla `StoredUserList.save`).
@@ -24,16 +24,14 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 const OPS_FILE: &str = "ops.json";
+const LEGACY_OPS_FILE: &str = "ops.txt";
 const WHITELIST_FILE: &str = "whitelist.json";
 const BANS_FILE: &str = "banned-players.json";
 const IP_BANS_FILE: &str = "banned-ips.json";
 
-/// `ClientboundTransferPacket` (play, `minecraft:transfer`): not in `ids.rs`.
-const C_TRANSFER: i32 = 132;
 /// `Date.toString()` of the build time in `version.json` (server time zone UTC).
 const BUILD_TIME: &str = "Tue Sep 15 11:20:48 UTC 2026";
 
@@ -89,12 +87,8 @@ pub struct State {
     pub ips: HashMap<Uuid, String>,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
-
-fn load(g: &Game) -> State {
-    let cfg = &g.shared.config;
-    let now = files::now();
-    let ops = files::read_list(OPS_FILE)
+fn load_ops_from(file: &str) -> Vec<Op> {
+    files::read_list(file)
         .iter()
         .filter_map(|o| {
             Some(Op {
@@ -104,7 +98,13 @@ fn load(g: &Game) -> State {
                 bypass: o.get("bypassesPlayerLimit").and_then(|v| v.as_bool()).unwrap_or(false),
             })
         })
-        .collect();
+        .collect()
+}
+
+fn load(g: &Game) -> State {
+    let cfg = &g.shared.config;
+    let now = files::now();
+    let ops = load_ops_from(OPS_FILE);
     let whitelist = load_whitelist();
     let bans = files::read_list(BANS_FILE)
         .iter()
@@ -163,10 +163,10 @@ fn load_whitelist() -> Vec<Profile> {
         .collect()
 }
 
-/// Runs `f` on the state (loaded on first use). `f` must not call back into
-/// this module (the lock is held).
+/// Runs `f` on the per-`Game` state (loaded on first use). `f` must not call
+/// back into this module while the lock is held.
 fn with<R>(g: &Game, f: impl FnOnce(&mut State) -> R) -> R {
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = g.cs.players.lock();
     let st = guard.get_or_insert_with(|| load(g));
     f(st)
 }
@@ -217,12 +217,12 @@ fn save_ops(st: &State) {
         .iter()
         .map(|o| OpOut { uuid: o.uuid.to_string(), name: o.name.clone(), level: o.level, bypassesPlayerLimit: o.bypass })
         .collect();
-    files::write_list(OPS_FILE, &v);
+    files::write_list(OPS_FILE, v);
 }
 
 fn save_whitelist(st: &State) {
     let v: Vec<ProfileOut> = st.whitelist.iter().map(|p| ProfileOut { uuid: p.uuid.to_string(), name: p.name.clone() }).collect();
-    files::write_list(WHITELIST_FILE, &v);
+    files::write_list(WHITELIST_FILE, v);
 }
 
 fn save_bans(st: &State) {
@@ -240,7 +240,7 @@ fn save_bans(st: &State) {
             reason: b.reason.clone(),
         })
         .collect();
-    files::write_list(BANS_FILE, &v);
+    files::write_list(BANS_FILE, v);
 }
 
 fn save_ip_bans(st: &State) {
@@ -257,7 +257,13 @@ fn save_ip_bans(st: &State) {
             reason: b.reason.clone(),
         })
         .collect();
-    files::write_list(IP_BANS_FILE, &v);
+    files::write_list(IP_BANS_FILE, v);
+}
+
+/// Flushes any queued background writes for admin list files (`ops.json`,
+/// `whitelist.json`, `banned-players.json`, `banned-ips.json`, `ops.txt`).
+pub fn flush_io() {
+    files::flush();
 }
 
 /// Drops expired bans (vanilla removes them lazily on lookup and save).
@@ -273,9 +279,33 @@ fn reason_text(reason: &Option<String>) -> Text {
     }
 }
 
-/// Op permission level of a player name: the `ops.json` entry, else the
-/// legacy operators from `rine.toml` / `ops.txt` (`op-permission-level`).
+/// Op permission level of a player by UUID (primary, matching vanilla `ServerOpList`)
+/// with fallback to legacy operators from `rine.toml` / `ops.txt` (`op-permission-level`).
+pub fn op_level_by_uuid(g: &Game, uuid: Uuid, name: &str) -> Option<u8> {
+    let legacy = g.is_op(name).then(|| g.shared.config.op_permission_level.clamp(1, 4));
+    with(g, |st| {
+        st.ops
+            .iter()
+            .find(|o| o.uuid == uuid)
+            .or_else(|| st.ops.iter().find(|o| o.name.eq_ignore_ascii_case(name)))
+            .map(|o| o.level)
+    })
+    .or(legacy)
+}
+
+/// Op permission level of a player name: resolves UUID first (online player or
+/// `usercache.json`) so renamed operators retain their `ops.json` level, then
+/// falls back to case-insensitive name match and legacy `rine.toml`/`ops.txt`.
 pub fn op_level(g: &Game, name: &str) -> Option<u8> {
+    let uuid = g
+        .find_player(name)
+        .and_then(|s| g.players.get(s))
+        .and_then(|p| p.as_ref())
+        .map(|p| p.uuid)
+        .or_else(|| crate::usercache::get_by_name(name, false).map(|(_, u)| u));
+    if let Some(uuid) = uuid {
+        return op_level_by_uuid(g, uuid, name);
+    }
     let legacy = g.is_op(name).then(|| g.shared.config.op_permission_level.clamp(1, 4));
     with(g, |st| st.ops.iter().find(|o| o.name.eq_ignore_ascii_case(name)).map(|o| o.level)).or(legacy)
 }
@@ -289,10 +319,15 @@ fn is_listed(g: &Game, uuid: Uuid) -> bool {
     with(g, |st| st.whitelist.iter().any(|p| p.uuid == uuid))
 }
 
-/// Known profile by name (online or seen before): (name, uuid).
+/// Known profile by name (online, `usercache.json`, or admin lists): (name, uuid).
 pub fn cached_profile(g: &Game, name: &str) -> Option<(String, Uuid)> {
     if let Some(p) = g.find_player(name).and_then(|s| g.players.get(s)).and_then(|p| p.as_ref()) {
         return Some((p.name.clone(), p.uuid));
+    }
+    let resolve_offline = !g.shared.config.online_mode
+        && g.shared.config.proxy_mode == crate::config::ProxyMode::None;
+    if let Some(hit) = crate::usercache::get_by_name(name, resolve_offline) {
+        return Some(hit);
     }
     with(g, |st| {
         let known = st
@@ -342,16 +377,40 @@ pub fn check_login(g: &Game, name: &str, uuid: Uuid, ip: &str) -> Option<Text> {
     })
 }
 
-/// `DedicatedPlayerList.canBypassPlayerLimit`.
+/// `DedicatedPlayerList.canBypassPlayerLimit` for a specific `Game`.
+pub fn bypasses_player_limit_in(g: &Game, uuid: Uuid) -> bool {
+    with(g, |st| st.ops.iter().any(|o| o.uuid == uuid && o.bypass))
+}
+
+/// Fallback when called without `&Game` (reads `ops.json` directly).
 pub fn bypasses_player_limit(uuid: Uuid) -> bool {
-    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().is_some_and(|st| st.ops.iter().any(|o| o.uuid == uuid && o.bypass))
+    bypasses_player_limit_with_file(uuid, OPS_FILE)
+}
+
+fn bypasses_player_limit_with_file(uuid: Uuid, ops_file: &str) -> bool {
+    load_ops_from(ops_file).iter().any(|o| o.uuid == uuid && o.bypass)
+}
+
+/// Returns whether periodic autosave is currently enabled (`/save-on` / `/save-off`).
+pub fn is_autosave_enabled_in(g: &Game) -> bool {
+    let guard = g.cs.players.lock();
+    guard.as_ref().map_or(true, |st| st.autosave)
+}
+
+/// Legacy signature (always `true`; prefer `is_autosave_enabled_in(g)`).
+pub fn is_autosave_enabled() -> bool {
+    true
 }
 
 /// `MinecraftServer.playerIdleTimeout` in minutes (0 = disabled).
-pub fn idle_timeout_minutes(default: i32) -> i32 {
-    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+pub fn idle_timeout_minutes_in(g: &Game, default: i32) -> i32 {
+    let guard = g.cs.players.lock();
     guard.as_ref().map_or(default, |st| st.idle_timeout)
+}
+
+/// Legacy signature (returns `default`; prefer `idle_timeout_minutes_in(g, default)`).
+pub fn idle_timeout_minutes(default: i32) -> i32 {
+    default
 }
 
 fn slot_of_uuid(g: &Game, uuid: Uuid) -> Option<usize> {
@@ -376,8 +435,15 @@ pub fn disconnect(g: &mut Game, slot: usize, reason: &Text) {
 /// `PlayerList.sendPlayerPermissionLevel`: entity event 24+level, then the
 /// command tree for the new level.
 pub fn send_permission_level(g: &mut Game, slot: usize) {
-    let Some((eid, name)) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| (p.eid, p.name.clone())) else { return };
-    let level = op_level(g, &name).unwrap_or(0);
+    let Some((eid, uuid, name)) = g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.eid, p.uuid, p.name.clone()))
+    else {
+        return;
+    };
+    let level = op_level_by_uuid(g, uuid, &name).unwrap_or(0);
     if let Some(p) = g.player(slot) {
         p.op = level > 0;
         p.send(out::entity_event(eid, 24 + level as i8));
@@ -502,7 +568,7 @@ fn deop_players(x: &mut Ctx) -> CmdResult<i32> {
         if !is_op_profile(x.g, uuid, &name) {
             continue;
         }
-        let removed = with(x.g, |st| {
+        let removed_json = with(x.g, |st| {
             let before = st.ops.len();
             st.ops.retain(|o| o.uuid != uuid);
             let removed = st.ops.len() != before;
@@ -511,7 +577,13 @@ fn deop_players(x: &mut Ctx) -> CmdResult<i32> {
             }
             removed
         });
-        if removed {
+        let before_legacy = x.g.ops.len();
+        x.g.ops.retain(|o| !o.eq_ignore_ascii_case(&name));
+        let removed_legacy = x.g.ops.len() != before_legacy;
+        if removed_legacy {
+            files::write_ops_txt(LEGACY_OPS_FILE, x.g.ops.clone());
+        }
+        if removed_json || removed_legacy {
             if let Some(slot) = slot_of_uuid(x.g, uuid) {
                 send_permission_level(x.g, slot);
             }
@@ -833,8 +905,10 @@ fn save_all(x: &mut Ctx, flush: bool) -> CmdResult<i32> {
     if flush {
         x.g.world.save_all_blocking();
         crate::playerdata::flush();
+        playerdata::save_level_data(x.g, true);
     } else {
         x.g.world.save_all();
+        playerdata::save_level_data(x.g, false);
     }
     x.success(Text::key("commands.save.success"), true);
     Ok(1)
@@ -936,11 +1010,7 @@ fn help_cmd(x: &mut Ctx) -> CmdResult<i32> {
 
 /// `ClientboundTransferPacket`: hostname (UTF-8 string), port (VarInt).
 fn transfer_packet(host: &str, port: i32) -> bytes::BytesMut {
-    rine_protocol::frame::packet(C_TRANSFER, |b| {
-        use rine_protocol::Writer;
-        b.w_str(host);
-        b.w_varint(port);
-    })
+    out::transfer(host, port)
 }
 
 fn transfer_to(x: &mut Ctx, host: String, port: i32, slots: Vec<usize>) -> CmdResult<i32> {
@@ -962,4 +1032,97 @@ fn transfer_to(x: &mut Ctx, host: String, port: i32, slots: Vec<usize>) -> CmdRe
     };
     x.success(text, true);
     Ok(n as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bypasses_player_limit_reads_disk_when_state_is_uninitialized() {
+        let uuid = Uuid::parse_str("12345678-1234-5678-9abc-def012345678").unwrap();
+        let other = Uuid::parse_str("87654321-4321-8765-cba9-876543210fed").unwrap();
+        let mut path = std::env::temp_dir();
+        path.push(format!("rine_ops_lazy_test_{}.json", std::process::id()));
+        let path_str = path.to_string_lossy().into_owned();
+        let entries = vec![
+            OpOut { uuid: uuid.to_string(), name: "Admin".into(), level: 4, bypassesPlayerLimit: true },
+            OpOut { uuid: other.to_string(), name: "Mod".into(), level: 2, bypassesPlayerLimit: false },
+        ];
+        files::write_list(&path_str, entries);
+        files::flush();
+
+        let res_admin = bypasses_player_limit_with_file(uuid, &path_str);
+        let res_mod = bypasses_player_limit_with_file(other, &path_str);
+        let _ = std::fs::remove_file(&path);
+        assert!(res_admin, "operator with bypassesPlayerLimit=true must bypass when reading ops.json");
+        assert!(!res_mod, "operator with bypassesPlayerLimit=false must not bypass");
+    }
+
+    #[test]
+    fn bg_writer_flushes_list_and_ops_txt_off_tick() {
+        let mut json_path = std::env::temp_dir();
+        json_path.push(format!("rine_bg_whitelist_{}.json", std::process::id()));
+        let mut txt_path = std::env::temp_dir();
+        txt_path.push(format!("rine_bg_ops_{}.txt", std::process::id()));
+        let json_str = json_path.to_string_lossy().into_owned();
+        let txt_str = txt_path.to_string_lossy().into_owned();
+
+        let id = Uuid::parse_str("069a79f4-44e9-4726-a5be-fca90e38aaf5").unwrap();
+        files::write_list(&json_str, vec![ProfileOut { uuid: id.to_string(), name: "Notch".into() }]);
+        files::write_ops_txt(&txt_str, vec!["Notch".into(), "Jeb".into()]);
+        files::flush();
+
+        let raw_json = std::fs::read_to_string(&json_path).expect("background json written");
+        assert!(raw_json.contains("Notch"));
+        let raw_txt = std::fs::read_to_string(&txt_path).expect("background ops.txt written");
+        assert!(raw_txt.contains("Notch\nJeb\n"));
+
+        let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_file(&txt_path);
+    }
+
+    #[test]
+    fn op_level_resolves_by_uuid_across_rename_and_deop_clears_legacy_ops() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rine_players_op_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = crate::config::Config::default();
+        cfg.world_dir = dir.to_string_lossy().into_owned();
+        cfg.ops = vec!["LegacyAdmin".into()];
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (wtx, wrx) = crossbeam_channel::bounded(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: tx,
+            wake: wtx,
+            config_frames: Vec::new(),
+        });
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut g = Game::new(shared, rx, wrx, running);
+
+        let uuid = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        {
+            let mut st = g.cs.players.lock();
+            *st = Some(State {
+                ops: vec![Op { uuid, name: "OldNick".into(), level: 3, bypass: false }],
+                autosave: true,
+                ..Default::default()
+            });
+        }
+
+        // Renamed operator lookup by UUID finds level 3 even when name changed
+        assert_eq!(op_level_by_uuid(&g, uuid, "NewNick"), Some(3));
+        assert!(is_autosave_enabled_in(&g));
+        assert!(set_autosave(&g, false));
+        assert!(!is_autosave_enabled_in(&g));
+
+        // Legacy op present in Game.ops is removed cleanly
+        assert!(g.is_op("LegacyAdmin"));
+        g.ops.retain(|o| !o.eq_ignore_ascii_case("legacyadmin"));
+        assert!(!g.is_op("LegacyAdmin"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

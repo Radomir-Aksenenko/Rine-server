@@ -1,6 +1,6 @@
-//! /posteffect (`PostEffectCommand`). The list of post effects lives on the
-//! player (`ServerPlayer.postEffects`); here it is kept per player UUID and
-//! sent with `ClientboundPostEffectsPacket` when it changes.
+//! /posteffect (`PostEffectCommand`). The list of post effects lives in
+//! `Game.cs.postfx` per player UUID and is sent with `ClientboundPostEffectsPacket`
+//! whenever it changes.
 
 use super::tracker::Tracker;
 use super::{lit, uuid_of};
@@ -9,31 +9,16 @@ use rine_command::{CmdError, CmdResult};
 use rine_protocol::frame::packet;
 use rine_protocol::text::Text;
 use rine_protocol::Writer;
-use std::collections::HashMap;
-use std::sync::Mutex;
 use uuid::Uuid;
 
 /// `minecraft:post_effects` in packets.json.
 const C_POST_EFFECTS: i32 = 83;
-
-static EFFECTS: Mutex<Option<HashMap<Uuid, Vec<String>>>> = Mutex::new(None);
 
 pub fn register(c: &mut Commands) {
     c.exec("posteffect add targets posteffect", add);
     c.exec("posteffect remove targets posteffect", remove);
     c.exec("posteffect clear targets", clear);
     c.exec("posteffect list target", list);
-}
-
-/// Run `f` on a player's list. Returns what `f` returns.
-fn with_list<R>(uuid: Uuid, f: impl FnOnce(&mut Vec<String>) -> R) -> R {
-    let mut guard = EFFECTS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    f(map.entry(uuid).or_default())
-}
-
-fn snapshot(uuid: Uuid) -> Vec<String> {
-    with_list(uuid, |v| v.clone())
 }
 
 /// `ClientboundPostEffectsPacket`: varint count, then the identifiers.
@@ -48,7 +33,8 @@ fn packet_for(list: &[String]) -> bytes::BytesMut {
 
 /// Send the current list to one player.
 fn push(x: &mut Ctx, slot: usize, uuid: Uuid) {
-    let body = packet_for(&snapshot(uuid));
+    let list = x.g.cs.postfx.get(&uuid).cloned().unwrap_or_default();
+    let body = packet_for(&list);
     if let Some(p) = x.g.player(slot) {
         p.send(body);
     }
@@ -60,14 +46,13 @@ fn add(x: &mut Ctx) -> CmdResult<i32> {
     let mut t = Tracker::new();
     for slot in slots {
         let Some(uuid) = uuid_of(x, slot) else { continue };
-        let changed = with_list(uuid, |v| {
-            if v.contains(&id) {
-                false
-            } else {
-                v.push(id.clone());
-                true
-            }
-        });
+        let v = x.g.cs.postfx.entry(uuid).or_default();
+        let changed = if v.contains(&id) {
+            false
+        } else {
+            v.push(id.clone());
+            true
+        };
         if changed {
             push(x, slot, uuid);
         }
@@ -82,13 +67,16 @@ fn remove(x: &mut Ctx) -> CmdResult<i32> {
     let mut t = Tracker::new();
     for slot in slots {
         let Some(uuid) = uuid_of(x, slot) else { continue };
-        let changed = with_list(uuid, |v| match v.iter().position(|e| *e == id) {
-            Some(i) => {
-                v.remove(i);
-                true
-            }
+        let changed = match x.g.cs.postfx.get_mut(&uuid) {
+            Some(v) => match v.iter().position(|e| *e == id) {
+                Some(i) => {
+                    v.remove(i);
+                    true
+                }
+                None => false,
+            },
             None => false,
-        });
+        };
         if changed {
             push(x, slot, uuid);
         }
@@ -102,14 +90,13 @@ fn clear(x: &mut Ctx) -> CmdResult<i32> {
     let mut t = Tracker::new();
     for slot in slots {
         let Some(uuid) = uuid_of(x, slot) else { continue };
-        let changed = with_list(uuid, |v| {
-            if v.is_empty() {
-                false
-            } else {
+        let changed = match x.g.cs.postfx.get_mut(&uuid) {
+            Some(v) if !v.is_empty() => {
                 v.clear();
                 true
             }
-        });
+            _ => false,
+        };
         if changed {
             push(x, slot, uuid);
         }
@@ -124,7 +111,7 @@ fn list(x: &mut Ctx) -> CmdResult<i32> {
     let Some(uuid) = uuid_of(x, slot) else {
         return Err(CmdError::key("argument.entity.notfound.player"));
     };
-    let list = snapshot(uuid);
+    let list = x.g.cs.postfx.get(&uuid).cloned().unwrap_or_default();
     let name = x.player_name(slot);
     if list.is_empty() {
         x.success(Text::tr("commands.posteffect.list.empty", vec![name]), false);

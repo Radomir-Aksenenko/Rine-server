@@ -465,6 +465,9 @@ pub fn final_tick<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
     if m.progress_o >= 1.0 {
         return;
     }
+    if m.progress < 1.0 {
+        l.piston_push_entities(pos, m.state, m.dir, m.extending, m.progress, 1.0);
+    }
     rs.moving.remove(&pos);
     if kind(l.get(pos)) == K::MovingPiston {
         let ns = if m.source { t().ids.air_state } else { update_from_neighbour_shapes(rs, l, m.state, pos) };
@@ -504,7 +507,9 @@ pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
                 }
             }
         } else {
-            m.progress = (m.progress + 0.5).min(1.0);
+            let new_progress = (m.progress + 0.5).min(1.0);
+            l.piston_push_entities(pos, m.state, m.dir, m.extending, m.progress, new_progress);
+            m.progress = new_progress;
             rs.moving.insert(pos, m);
             keep.push((pos, uid));
         }

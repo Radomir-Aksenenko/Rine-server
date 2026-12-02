@@ -83,9 +83,39 @@ pub struct AdvDef {
     pub criteria_names: Vec<String>,
     pub requirements: Vec<Vec<u16>>,
     pub reward_xp: i32,
+    pub reward_loot: Vec<String>,
+    pub reward_recipes: Vec<String>,
+    pub reward_function: Option<String>,
     pub sends_telemetry: bool,
     pub x: f32,
     pub y: f32,
+}
+
+/// Extracted reward specification (`AdvancementRewards`).
+#[derive(Clone, Debug, Default)]
+pub struct AdvancementRewards {
+    pub experience: i32,
+    pub loot: Vec<String>,
+    pub recipes: Vec<String>,
+    pub function: Option<String>,
+}
+
+impl AdvancementRewards {
+    pub fn parse_json(v: &Value) -> Self {
+        let experience = v.get("experience").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let loot = match v.get("loot") {
+            Some(Value::String(s)) => vec![norm_ns(s)],
+            Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).map(norm_ns).collect(),
+            _ => Vec::new(),
+        };
+        let recipes = v
+            .get("recipes")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(norm_ns).collect())
+            .unwrap_or_default();
+        let function = v.get("function").and_then(Value::as_str).map(norm_ns);
+        Self { experience, loot, recipes, function }
+    }
 }
 
 impl AdvDef {
@@ -110,105 +140,18 @@ impl AdvDef {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ItemCond {
-    /// Specific matching item ids (expanded from single id, array or `#tag`).
-    items: Vec<u32>,
-    min_count: i32,
-}
-
-impl ItemCond {
-    fn matches_item(&self, item: u32) -> bool {
-        self.items.is_empty() || self.items.contains(&item)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct StringMatcher {
-    /// Canonical `"minecraft:..."` names (expanded from single id, array or `#tag`).
-    values: Vec<String>,
-}
-
-impl StringMatcher {
-    fn matches(&self, name: &str) -> bool {
-        self.values.is_empty() || self.values.iter().any(|v| v == name)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct InvEntry {
-    adv: u16,
-    crit: u16,
-    conds: Vec<ItemCond>,
-}
-
-#[derive(Clone, Debug)]
-struct KillEntry {
-    adv: u16,
-    crit: u16,
-    entity: Option<StringMatcher>,
-}
-
-#[derive(Clone, Debug)]
-struct BlockEntry {
-    adv: u16,
-    crit: u16,
-    block: Option<StringMatcher>,
-}
-
-#[derive(Clone, Debug)]
-struct ItemEntry {
-    adv: u16,
-    crit: u16,
-    item: Option<ItemCond>,
-}
-
-#[derive(Clone, Debug)]
-struct UseOnBlockEntry {
-    adv: u16,
-    crit: u16,
-    block: Option<StringMatcher>,
-    item: Option<ItemCond>,
-}
-
-#[derive(Clone, Debug)]
-struct LocationEntry {
-    adv: u16,
-    crit: u16,
-    biome: Option<StringMatcher>,
-    dimension: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct SimpleEntry {
-    adv: u16,
-    crit: u16,
-}
-
-#[derive(Clone, Debug)]
-struct EffectsEntry {
-    adv: u16,
-    crit: u16,
-    required: Vec<String>,
-}
+mod dispatch;
+pub mod predicates;
+mod triggers;
+pub use predicates::PlayerLocationCtx;
+use triggers::TriggerIndex;
 
 /// Precompiled vanilla advancement registry and trigger indices.
 pub struct Registry {
     pub defs: Vec<AdvDef>,
     by_id: AHashMap<String, u16>,
     pub roots: Vec<u16>,
-    inv_triggers: Vec<InvEntry>,
-    kill_triggers: Vec<KillEntry>,
-    placed_triggers: Vec<BlockEntry>,
-    enter_block_triggers: Vec<BlockEntry>,
-    consume_triggers: Vec<ItemEntry>,
-    bucket_triggers: Vec<ItemEntry>,
-    use_on_block_triggers: Vec<UseOnBlockEntry>,
-    location_triggers: Vec<LocationEntry>,
-    slept_triggers: Vec<SimpleEntry>,
-    totem_triggers: Vec<SimpleEntry>,
-    tick_triggers: Vec<SimpleEntry>,
-    effects_triggers: Vec<EffectsEntry>,
+    triggers: TriggerIndex,
 }
 
 impl Registry {
@@ -322,226 +265,6 @@ fn norm_ns(s: &str) -> String {
     if s.contains(':') { s.to_string() } else { format!("minecraft:{s}") }
 }
 
-fn expand_item_ids(v: &Value) -> Vec<u32> {
-    let data = rine_data::get();
-    let reg = data.registries.reg("minecraft:item");
-    let mut out = Vec::new();
-    let mut add_one = |s: &str| {
-        if let Some(tag) = s.strip_prefix('#') {
-            if let Some(reg_tags) = data.registries.tags.get("minecraft:item") {
-                let key = norm_ns(tag);
-                if let Some(entries) = reg_tags.get(&key).or_else(|| reg_tags.get(tag)) {
-                    for e in entries {
-                        if let Some(id) = reg.id_with_default_ns(e) {
-                            out.push(id);
-                        }
-                    }
-                }
-            }
-        } else if let Some(id) = reg.id_with_default_ns(s) {
-            out.push(id);
-        }
-    };
-    match v {
-        Value::String(s) => add_one(s),
-        Value::Array(arr) => {
-            for e in arr {
-                if let Some(s) = e.as_str() {
-                    add_one(s);
-                }
-            }
-        }
-        _ => {}
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-fn expand_names(v: &Value, registry_name: &str) -> Vec<String> {
-    let data = rine_data::get();
-    let mut out = Vec::new();
-    let mut add_one = |s: &str| {
-        if let Some(tag) = s.strip_prefix('#') {
-            if let Some(reg_tags) = data.registries.tags.get(registry_name) {
-                let key = norm_ns(tag);
-                if let Some(entries) = reg_tags.get(&key).or_else(|| reg_tags.get(tag)) {
-                    for e in entries {
-                        out.push(norm_ns(e));
-                    }
-                }
-            }
-        } else {
-            out.push(norm_ns(s));
-        }
-    };
-    match v {
-        Value::String(s) => add_one(s),
-        Value::Array(arr) => {
-            for e in arr {
-                if let Some(s) = e.as_str() {
-                    add_one(s);
-                }
-            }
-        }
-        _ => {}
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn parse_item_cond(obj: &Value) -> ItemCond {
-    let items = obj.get("items").map(expand_item_ids).unwrap_or_default();
-    let min_count = match obj.get("count") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(1) as i32,
-        Some(Value::Object(m)) => m.get("min").and_then(Value::as_i64).unwrap_or(1) as i32,
-        _ => 1,
-    };
-    ItemCond { items, min_count }
-}
-
-fn extract_entity_matcher(v: &Value) -> Option<StringMatcher> {
-    // 26.3 format: either `{ type: "entity_properties", predicate: { "minecraft:entity_type": ... } }`
-    // or array of loot conditions containing an `entity_properties` entry, or direct `{ type: ... }`.
-    match v {
-        Value::Array(arr) => arr.iter().find_map(extract_entity_matcher),
-        Value::Object(map) => {
-            if let Some(pred) = map.get("predicate") {
-                if let Some(et) = pred.get("minecraft:entity_type").or_else(|| pred.get("type")) {
-                    let vals = expand_names(et, "minecraft:entity_type");
-                    if !vals.is_empty() {
-                        return Some(StringMatcher { values: vals });
-                    }
-                }
-            }
-            if let Some(et) = map.get("minecraft:entity_type").or_else(|| map.get("type")) {
-                if et.as_str() != Some("minecraft:entity_properties") {
-                    let vals = expand_names(et, "minecraft:entity_type");
-                    if !vals.is_empty() {
-                        return Some(StringMatcher { values: vals });
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn has_unsupported_keys(v: &Value, banned: &[&str]) -> bool {
-    match v {
-        Value::Array(arr) => arr.iter().any(|e| has_unsupported_keys(e, banned)),
-        Value::Object(map) => {
-            for (k, val) in map {
-                if banned.contains(&k.as_str()) {
-                    return true;
-                }
-                if has_unsupported_keys(val, banned) {
-                    return true;
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn extract_location_block(v: &Value) -> Option<StringMatcher> {
-    match v {
-        Value::Array(arr) => arr.iter().find_map(extract_location_block),
-        Value::Object(map) => {
-            if map.get("type").and_then(Value::as_str) == Some("minecraft:any_of") {
-                return None;
-            }
-            if let Some(terms) = map.get("terms").and_then(Value::as_array) {
-                return terms.iter().find_map(extract_location_block);
-            }
-            if let Some(b) = map.get("blocks") {
-                let vals = expand_names(b, "minecraft:block");
-                if !vals.is_empty() {
-                    return Some(StringMatcher { values: vals });
-                }
-            }
-            if let Some(blk) = map.get("block") {
-                if let Some(s) = blk.as_str() {
-                    return Some(StringMatcher { values: vec![norm_ns(s)] });
-                }
-                if let Some(b) = blk.get("blocks") {
-                    let vals = expand_names(b, "minecraft:block");
-                    if !vals.is_empty() {
-                        return Some(StringMatcher { values: vals });
-                    }
-                }
-            }
-            if let Some(pred) = map.get("predicate") {
-                return extract_location_block(pred);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn extract_location_item(v: &Value) -> Option<ItemCond> {
-    match v {
-        Value::Array(arr) => arr.iter().find_map(extract_location_item),
-        Value::Object(map) => {
-            if let Some(terms) = map.get("terms").and_then(Value::as_array) {
-                return terms.iter().find_map(extract_location_item);
-            }
-            let kind = map.get("type").or_else(|| map.get("condition")).and_then(Value::as_str);
-            if kind == Some("minecraft:match_tool") {
-                let pred = map.get("predicate")?;
-                if has_unsupported_keys(pred, &["predicates", "components"]) {
-                    return None;
-                }
-                let ic = parse_item_cond(pred);
-                return (!ic.items.is_empty()).then_some(ic);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn extract_biome_dim(v: &Value) -> (Option<StringMatcher>, Option<String>) {
-    match v {
-        Value::Array(arr) => {
-            for e in arr {
-                let r = extract_biome_dim(e);
-                if r.0.is_some() || r.1.is_some() {
-                    return r;
-                }
-            }
-            (None, None)
-        }
-        Value::Object(map) => {
-            if let Some(pred) = map.get("predicate") {
-                if has_unsupported_keys(
-                    pred,
-                    &["structures", "minecraft:equipment", "minecraft:stepping_on", "vehicle", "position"],
-                ) {
-                    return (None, None);
-                }
-                if let Some(loc) = pred.get("minecraft:location").or_else(|| pred.get("location")) {
-                    return extract_biome_dim(loc);
-                }
-                return extract_biome_dim(pred);
-            }
-            if has_unsupported_keys(v, &["structures", "position", "smokey", "block", "fluid"]) {
-                return (None, None);
-            }
-            let biome = map
-                .get("biomes")
-                .map(|b| StringMatcher { values: expand_names(b, "minecraft:worldgen/biome") })
-                .filter(|m| !m.values.is_empty());
-            let dim = map.get("dimension").and_then(Value::as_str).map(norm_ns);
-            (biome, dim)
-        }
-        _ => (None, None),
-    }
-}
 
 fn load_registry() -> Registry {
     let raw: Value = serde_json::from_str(rine_data::raw::ADVANCEMENTS).unwrap_or(Value::Null);
@@ -550,18 +273,7 @@ fn load_registry() -> Registry {
             defs: Vec::new(),
             by_id: AHashMap::new(),
             roots: Vec::new(),
-            inv_triggers: Vec::new(),
-            kill_triggers: Vec::new(),
-            placed_triggers: Vec::new(),
-            enter_block_triggers: Vec::new(),
-            consume_triggers: Vec::new(),
-            bucket_triggers: Vec::new(),
-            use_on_block_triggers: Vec::new(),
-            location_triggers: Vec::new(),
-            slept_triggers: Vec::new(),
-            totem_triggers: Vec::new(),
-            tick_triggers: Vec::new(),
-            effects_triggers: Vec::new(),
+            triggers: TriggerIndex::default(),
         };
     };
 
@@ -573,18 +285,7 @@ fn load_registry() -> Registry {
     }
 
     let mut defs = Vec::with_capacity(keys.len());
-    let mut inv_triggers = Vec::new();
-    let mut kill_triggers = Vec::new();
-    let mut placed_triggers = Vec::new();
-    let mut enter_block_triggers = Vec::new();
-    let mut consume_triggers = Vec::new();
-    let mut bucket_triggers = Vec::new();
-    let mut use_on_block_triggers = Vec::new();
-    let mut location_triggers = Vec::new();
-    let mut slept_triggers = Vec::new();
-    let mut totem_triggers = Vec::new();
-    let mut tick_triggers = Vec::new();
-    let mut effects_triggers = Vec::new();
+    let mut triggers = TriggerIndex::default();
 
     for (i, id) in keys.iter().enumerate() {
         let idx = i as u16;
@@ -615,7 +316,8 @@ fn load_registry() -> Registry {
             })
         });
 
-        let reward_xp = v.get("rewards").and_then(|r| r.get("experience")).and_then(Value::as_i64).unwrap_or(0) as i32;
+        let rewards = v.get("rewards").map(AdvancementRewards::parse_json).unwrap_or_default();
+        let reward_xp = rewards.experience;
         let sends_telemetry = v.get("sends_telemetry_event").and_then(Value::as_bool).unwrap_or(false);
 
         let mut criteria_names = Vec::new();
@@ -631,114 +333,7 @@ fn load_registry() -> Registry {
                 let cv = &crits[ck];
                 let trig = cv.get("trigger").and_then(Value::as_str).unwrap_or("");
                 let cond = cv.get("conditions");
-                match trig {
-                    "minecraft:inventory_changed" => {
-                        let skip = cond.is_some_and(|c| has_unsupported_keys(c, &["slots", "components", "predicates"]));
-                        if !skip {
-                            let conds: Vec<ItemCond> = cond
-                                .and_then(|c| c.get("items"))
-                                .and_then(Value::as_array)
-                                .map(|arr| arr.iter().map(parse_item_cond).collect())
-                                .unwrap_or_default();
-                            if !conds.is_empty() && conds.iter().all(|ic| !ic.items.is_empty()) {
-                                inv_triggers.push(InvEntry { adv: idx, crit: cidx, conds });
-                            }
-                        }
-                    }
-                    "minecraft:player_killed_entity" => {
-                        let skip = cond.is_some_and(|c| {
-                            has_unsupported_keys(c, &["killing_blow", "minecraft:distance", "minecraft:location"])
-                        });
-                        if !skip {
-                            let entity = cond.and_then(|c| c.get("entity")).and_then(extract_entity_matcher);
-                            if entity.is_some() {
-                                kill_triggers.push(KillEntry { adv: idx, crit: cidx, entity });
-                            }
-                        }
-                    }
-                    "minecraft:placed_block" => {
-                        let loc = cond.and_then(|c| c.get("location"));
-                        let skip = loc.is_some_and(|l| has_unsupported_keys(l, &["state", "offsetX", "offsetY", "offsetZ"]));
-                        if !skip {
-                            let block = loc.and_then(extract_location_block);
-                            if block.is_some() {
-                                placed_triggers.push(BlockEntry { adv: idx, crit: cidx, block });
-                            }
-                        }
-                    }
-                    "minecraft:enter_block" => {
-                        let skip = cond.is_some_and(|c| has_unsupported_keys(c, &["state"]));
-                        if !skip {
-                            let block = cond
-                                .and_then(|c| c.get("blocks").or_else(|| c.get("block")))
-                                .map(|b| StringMatcher { values: expand_names(b, "minecraft:block") })
-                                .filter(|m| !m.values.is_empty());
-                            if block.is_some() {
-                                enter_block_triggers.push(BlockEntry { adv: idx, crit: cidx, block });
-                            }
-                        }
-                    }
-                    "minecraft:consume_item" => {
-                        let skip = cond.is_some_and(|c| has_unsupported_keys(c, &["components", "predicates"]));
-                        if !skip {
-                            let item = cond.and_then(|c| c.get("item")).map(parse_item_cond);
-                            let valid = match &item {
-                                None => cond.is_none_or(|c| c.as_object().is_some_and(|m| m.is_empty())),
-                                Some(ic) => !ic.items.is_empty(),
-                            };
-                            if valid {
-                                consume_triggers.push(ItemEntry { adv: idx, crit: cidx, item });
-                            }
-                        }
-                    }
-                    "minecraft:filled_bucket" => {
-                        let skip = cond.is_some_and(|c| has_unsupported_keys(c, &["components", "predicates"]));
-                        if !skip {
-                            let item = cond.and_then(|c| c.get("item")).map(parse_item_cond).filter(|ic| !ic.items.is_empty());
-                            if item.is_some() {
-                                bucket_triggers.push(ItemEntry { adv: idx, crit: cidx, item });
-                            }
-                        }
-                    }
-                    "minecraft:item_used_on_block" => {
-                        let loc = cond.and_then(|c| c.get("location"));
-                        let skip = loc.is_some_and(|l| has_unsupported_keys(l, &["state", "smokey", "biomes", "predicates"]));
-                        if !skip {
-                            let block = loc.and_then(extract_location_block);
-                            let item = loc.and_then(extract_location_item);
-                            if block.is_some() && item.is_some() {
-                                use_on_block_triggers.push(UseOnBlockEntry { adv: idx, crit: cidx, block, item });
-                            }
-                        }
-                    }
-                    "minecraft:location" => {
-                        let (biome, dimension) = cond.and_then(|c| c.get("player")).map(extract_biome_dim).unwrap_or((None, None));
-                        if biome.is_some() || dimension.is_some() {
-                            location_triggers.push(LocationEntry { adv: idx, crit: cidx, biome, dimension });
-                        }
-                    }
-                    "minecraft:slept_in_bed" => slept_triggers.push(SimpleEntry { adv: idx, crit: cidx }),
-                    "minecraft:used_totem" => totem_triggers.push(SimpleEntry { adv: idx, crit: cidx }),
-                    "minecraft:tick" => {
-                        if cond.is_none_or(|c| c.as_object().is_some_and(|m| m.is_empty())) {
-                            tick_triggers.push(SimpleEntry { adv: idx, crit: cidx });
-                        }
-                    }
-                    "minecraft:effects_changed" => {
-                        let skip = cond.is_some_and(|c| c.get("source").is_some());
-                        if !skip {
-                            let req: Vec<String> = cond
-                                .and_then(|c| c.get("effects"))
-                                .and_then(Value::as_object)
-                                .map(|m| m.keys().map(|k| norm_ns(k)).collect())
-                                .unwrap_or_default();
-                            if !req.is_empty() {
-                                effects_triggers.push(EffectsEntry { adv: idx, crit: cidx, required: req });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                triggers.register_criterion(idx, cidx, trig, cond);
             }
         }
 
@@ -766,6 +361,9 @@ fn load_registry() -> Registry {
             criteria_names,
             requirements,
             reward_xp,
+            reward_loot: rewards.loot,
+            reward_recipes: rewards.recipes,
+            reward_function: rewards.function,
             sends_telemetry,
             x: 0.0,
             y: 0.0,
@@ -803,23 +401,8 @@ fn load_registry() -> Registry {
         }
     }
 
-    Registry {
-        defs,
-        by_id,
-        roots,
-        inv_triggers,
-        kill_triggers,
-        placed_triggers,
-        enter_block_triggers,
-        consume_triggers,
-        bucket_triggers,
-        use_on_block_triggers,
-        location_triggers,
-        slept_triggers,
-        totem_triggers,
-        tick_triggers,
-        effects_triggers,
-    }
+    triggers.finalize_ids();
+    Registry { defs, by_id, roots, triggers }
 }
 
 // -------------------------------------------------- vanilla TreeNodePosition
@@ -965,7 +548,7 @@ fn layout_tree(defs: &mut [AdvDef], root_adv: u16) {
             change += nodes[c].change;
             shift += nodes[c].shift + change;
         }
-        let mid = (nodes[children[0]].y + nodes[*children.last().unwrap()].y) / 2.0;
+        let mid = (nodes[children[0]].y + nodes[children[children.len() - 1]].y) / 2.0;
         if let Some(ps) = nodes[me].prev_sib {
             nodes[me].y = nodes[ps].y + 1.0;
             nodes[me].mod_ = nodes[me].y - mid;
@@ -1238,200 +821,6 @@ impl PlayerAdvancements {
         }
 
         Some(encode_update_packet(reg, is_first, &added, &removed, &progress_out, &self.progress, show_advancements))
-    }
-
-    // --------------------------------------------------------- gameplay triggers
-
-    pub fn on_inventory_changed(&mut self, slots: &[Stack]) -> Vec<Completed> {
-        let reg = registry();
-        let mut done = Vec::new();
-        for e in &reg.inv_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            let ok = e.conds.iter().all(|cond| {
-                let mut total = 0i32;
-                for s in slots {
-                    if !s.is_empty() && cond.matches_item(s.item) {
-                        total += s.count;
-                        if total >= cond.min_count {
-                            return true;
-                        }
-                    }
-                }
-                false
-            });
-            if ok {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_kill_entity(&mut self, entity_name: &str) -> Vec<Completed> {
-        let reg = registry();
-        let full = norm_ns(entity_name);
-        let mut done = Vec::new();
-        for e in &reg.kill_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            if e.entity.as_ref().is_none_or(|m| m.matches(&full)) {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_placed_block(&mut self, block_name: &str) -> Vec<Completed> {
-        let reg = registry();
-        let full = norm_ns(block_name);
-        let mut done = Vec::new();
-        for e in &reg.placed_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            if e.block.as_ref().is_none_or(|m| m.matches(&full)) {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_consume_item(&mut self, item: u32) -> Vec<Completed> {
-        let reg = registry();
-        let mut done = Vec::new();
-        for e in &reg.consume_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            if e.item.as_ref().is_none_or(|c| c.matches_item(item)) {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_filled_bucket(&mut self, item: u32) -> Vec<Completed> {
-        let reg = registry();
-        let mut done = Vec::new();
-        for e in &reg.bucket_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            if e.item.as_ref().is_none_or(|c| c.matches_item(item)) {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_item_used_on_block(&mut self, block_name: &str, item: u32) -> Vec<Completed> {
-        let reg = registry();
-        let full = norm_ns(block_name);
-        let mut done = Vec::new();
-        for e in &reg.use_on_block_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            let block_ok = e.block.as_ref().is_none_or(|m| m.matches(&full));
-            let item_ok = e.item.as_ref().is_none_or(|c| c.matches_item(item));
-            if block_ok && item_ok {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_slept_in_bed(&mut self) -> Vec<Completed> {
-        self.trigger_simple(&registry().slept_triggers)
-    }
-
-    pub fn on_used_totem(&mut self) -> Vec<Completed> {
-        self.trigger_simple(&registry().totem_triggers)
-    }
-
-    pub fn on_enter_block(&mut self, block_name: &str) -> Vec<Completed> {
-        let reg = registry();
-        let full = norm_ns(block_name);
-        let mut done = Vec::new();
-        for e in &reg.enter_block_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            if e.block.as_ref().is_none_or(|m| m.matches(&full)) {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_location(&mut self, biome: &str, dimension: &str) -> Vec<Completed> {
-        let reg = registry();
-        let bfull = norm_ns(biome);
-        let dfull = norm_ns(dimension);
-        let mut done = Vec::new();
-        for e in &reg.location_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            let b_ok = e.biome.as_ref().is_none_or(|m| m.matches(&bfull));
-            let d_ok = e.dimension.as_deref().is_none_or(|d| d == dfull);
-            if b_ok && d_ok {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_effects_changed(&mut self, active: &[&str]) -> Vec<Completed> {
-        let reg = registry();
-        let mut done = Vec::new();
-        for e in &reg.effects_triggers {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            let ok = !e.required.is_empty() && e.required.iter().all(|r| active.iter().any(|a| norm_ns(a) == *r));
-            if ok {
-                if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                    done.push(c);
-                }
-            }
-        }
-        done
-    }
-
-    pub fn on_tick(&mut self) -> Vec<Completed> {
-        self.trigger_simple(&registry().tick_triggers)
-    }
-
-    fn trigger_simple(&mut self, list: &[SimpleEntry]) -> Vec<Completed> {
-        let mut done = Vec::new();
-        for e in list {
-            if self.is_done(e.adv) || self.has_criterion(e.adv, e.crit) {
-                continue;
-            }
-            if let (_, Some(c)) = self.award(e.adv, e.crit) {
-                done.push(c);
-            }
-        }
-        done
     }
 
     // --------------------------------------------------------- persistence
@@ -1810,34 +1199,37 @@ mod tests {
     #[test]
     fn no_spurious_advancements_for_enter_block_place_or_kill() {
         rine_data::init();
+        let data = rine_data::get();
         let mut pa = PlayerAdvancements::new();
         let _ = pa.flush_packet(false);
 
         // Entering grass or water in Overworld must NOT grant `end/enter_end_gateway`
         let gw = registry().by_id("minecraft:end/enter_end_gateway").unwrap();
-        assert!(pa.on_enter_block("minecraft:short_grass").is_empty());
-        assert!(pa.on_enter_block("minecraft:water").is_empty());
+        assert!(pa.on_enter_block(data.blocks.default_state("minecraft:short_grass")).is_empty());
+        assert!(pa.on_enter_block(data.blocks.default_state("minecraft:water")).is_empty());
         assert!(!pa.is_done(gw));
-        assert!(!pa.on_enter_block("minecraft:end_gateway").is_empty());
+        assert!(!pa.on_enter_block(data.blocks.default_state("minecraft:end_gateway")).is_empty());
         assert!(pa.is_done(gw));
 
         // Placing dirt must NOT grant `husbandry/plant_seed`; planting wheat MUST
         let seed_adv = registry().by_id("minecraft:husbandry/plant_seed").unwrap();
-        assert!(pa.on_placed_block("minecraft:dirt").is_empty());
+        assert!(pa.on_placed_block(data.blocks.default_state("minecraft:dirt")).is_empty());
         assert!(!pa.is_done(seed_adv));
-        assert!(!pa.on_placed_block("minecraft:wheat").is_empty());
+        assert!(!pa.on_placed_block(data.blocks.default_state("minecraft:wheat")).is_empty());
         assert!(pa.is_done(seed_adv));
 
         // Killing a skeleton normally must grant `kill_a_mob`, NOT `sniper_duel`
         let sniper = registry().by_id("minecraft:adventure/sniper_duel").unwrap();
         let kill_mob = registry().by_id("minecraft:adventure/kill_a_mob").unwrap();
-        let _ = pa.on_kill_entity("minecraft:skeleton");
+        let skel_ty = data.entities.id("skeleton").unwrap() as u16;
+        let _ = pa.on_kill_entity(skel_ty);
         assert!(pa.is_done(kill_mob));
         assert!(!pa.is_done(sniper));
 
         // Location trigger recognizes `minecraft:location` biomes in 26.3 format
         let adv_time = registry().by_id("minecraft:adventure/adventuring_time").unwrap();
-        let _ = pa.on_location("minecraft:plains", "minecraft:overworld");
+        let plains_id = data.registries.find("minecraft:worldgen/biome").unwrap().id_with_default_ns("minecraft:plains").unwrap() as u16;
+        let _ = pa.on_location(plains_id, 0);
         let plains_idx = registry()
             .get(adv_time)
             .unwrap()
@@ -1846,5 +1238,139 @@ mod tests {
             .position(|c| c == "minecraft:plains")
             .unwrap() as u16;
         assert!(pa.has_criterion(adv_time, plains_idx));
+    }
+
+    #[test]
+    fn vanilla_26_3_criteria_triggers_parity() {
+        rine_data::init();
+        let data = rine_data::get();
+        let reg = registry();
+        let mut pa = PlayerAdvancements::new();
+        let _ = pa.flush_packet(false);
+
+        // 1. ChangeDimensionTrigger: Nether & End
+        let enter_nether = reg.by_id("minecraft:story/enter_the_nether").unwrap();
+        let nether_root = reg.by_id("minecraft:nether/root").unwrap();
+        let enter_end = reg.by_id("minecraft:story/enter_the_end").unwrap();
+        let end_root = reg.by_id("minecraft:end/root").unwrap();
+        assert!(pa.on_changed_dimension(1, 0).is_empty());
+        assert!(!pa.is_done(enter_nether));
+        let _ = pa.on_changed_dimension(0, 1);
+        assert!(pa.is_done(enter_nether));
+        assert!(pa.is_done(nether_root));
+        assert!(!pa.is_done(enter_end));
+        let _ = pa.on_changed_dimension(0, 2);
+        assert!(pa.is_done(enter_end));
+        assert!(pa.is_done(end_root));
+
+        // 2. BredAnimalsTrigger: breed_an_animal + bred_all_animals criterion
+        let cow_ty = data.entities.id("cow").unwrap() as u16;
+        let bred_any = reg.by_id("minecraft:husbandry/breed_an_animal").unwrap();
+        let bred_all = reg.by_id("minecraft:husbandry/bred_all_animals").unwrap();
+        let _ = pa.on_bred_animals(cow_ty, cow_ty, cow_ty);
+        assert!(pa.is_done(bred_any));
+        let cow_crit = reg.get(bred_all).unwrap().criteria_names.iter().position(|c| c == "minecraft:cow").unwrap() as u16;
+        assert!(pa.has_criterion(bred_all, cow_crit));
+
+        // 3. TameAnimalTrigger: tame_an_animal + wolf/cat variant criteria
+        let wolf_ty = data.entities.id("wolf").unwrap() as u16;
+        let cat_ty = data.entities.id("cat").unwrap() as u16;
+        let tame_any = reg.by_id("minecraft:husbandry/tame_an_animal").unwrap();
+        let whole_pack = reg.by_id("minecraft:husbandry/whole_pack").unwrap();
+        let complete_cat = reg.by_id("minecraft:husbandry/complete_catalogue").unwrap();
+        let ashen_id = data.registries.synced("minecraft:wolf_variant").entries.iter().position(|e| e == "minecraft:ashen").unwrap() as i32;
+        let all_black_id = data.registries.synced("minecraft:cat_variant").entries.iter().position(|e| e == "minecraft:all_black").unwrap() as i32;
+        let _ = pa.on_tame_animal(wolf_ty, ashen_id);
+        assert!(pa.is_done(tame_any));
+        let ashen_crit = reg.get(whole_pack).unwrap().criteria_names.iter().position(|c| c == "minecraft:ashen").unwrap() as u16;
+        assert!(pa.has_criterion(whole_pack, ashen_crit));
+        let black_crit = reg.get(complete_cat).unwrap().criteria_names.iter().position(|c| c == "minecraft:all_black").unwrap() as u16;
+        assert!(!pa.has_criterion(complete_cat, black_crit));
+        let _ = pa.on_tame_animal(cat_ty, all_black_id);
+        assert!(pa.has_criterion(complete_cat, black_crit));
+
+        // 4. FishingRodHookedTrigger: fishy_business
+        let rod = data.items.by_name("fishing_rod").unwrap().id;
+        let stick = data.items.by_name("stick").unwrap().id;
+        let salmon = data.items.by_name("salmon").unwrap().id;
+        let fishy = reg.by_id("minecraft:husbandry/fishy_business").unwrap();
+        assert!(pa.on_fishing_rod_hooked(rod, stick).is_empty());
+        assert!(!pa.is_done(fishy));
+        assert!(!pa.on_fishing_rod_hooked(rod, salmon).is_empty());
+        assert!(pa.is_done(fishy));
+
+        // 5. TradeTrigger: trade + trade_at_world_height (y >= 319.0)
+        let trade = reg.by_id("minecraft:adventure/trade").unwrap();
+        let trade_high = reg.by_id("minecraft:adventure/trade_at_world_height").unwrap();
+        let _ = pa.on_villager_trade(64.0);
+        assert!(pa.is_done(trade));
+        assert!(!pa.is_done(trade_high));
+        let _ = pa.on_villager_trade(319.0);
+        assert!(pa.is_done(trade_high));
+
+        // 6. EntityHurtPlayerTrigger (story/deflect_arrow) & KilledTrigger (adventure/root)
+        let deflect = reg.by_id("minecraft:story/deflect_arrow").unwrap();
+        let adv_root = reg.by_id("minecraft:adventure/root").unwrap();
+        assert!(pa.on_entity_hurt_player(false, true).is_empty());
+        assert!(pa.on_entity_hurt_player(true, false).is_empty());
+        assert!(!pa.is_done(deflect));
+        let _ = pa.on_entity_hurt_player(true, true);
+        assert!(pa.is_done(deflect));
+        let zombie_ty = data.entities.id("zombie").unwrap() as u16;
+        let _ = pa.on_entity_killed_player(zombie_ty);
+        assert!(pa.is_done(adv_root));
+
+        // 7. PlayerHurtEntityTrigger: shoot_arrow & throw_trident
+        let arrow_ty = data.entities.id("arrow").unwrap() as u16;
+        let trident_ty = data.entities.id("trident").unwrap() as u16;
+        let shoot_arrow = reg.by_id("minecraft:adventure/shoot_arrow").unwrap();
+        let throw_trident = reg.by_id("minecraft:adventure/throw_trident").unwrap();
+        let _ = pa.on_player_hurt_entity(arrow_ty, true, 6.0, false);
+        assert!(pa.is_done(shoot_arrow));
+        assert!(!pa.is_done(throw_trident));
+        let _ = pa.on_player_hurt_entity(trident_ty, true, 8.0, false);
+        assert!(pa.is_done(throw_trident));
+
+        // 8. SummonedEntityTrigger: iron_golem, wither, ender_dragon
+        let golem_ty = data.entities.id("iron_golem").unwrap() as u16;
+        let wither_ty = data.entities.id("wither").unwrap() as u16;
+        let dragon_ty = data.entities.id("ender_dragon").unwrap() as u16;
+        let _ = pa.on_summoned_entity(golem_ty);
+        let _ = pa.on_summoned_entity(wither_ty);
+        let _ = pa.on_summoned_entity(dragon_ty);
+        assert!(pa.is_done(reg.by_id("minecraft:adventure/summon_iron_golem").unwrap()));
+        assert!(pa.is_done(reg.by_id("minecraft:nether/summon_wither").unwrap()));
+        assert!(pa.is_done(reg.by_id("minecraft:end/respawn_dragon").unwrap()));
+
+        // 9. ItemUsedOnLocationTrigger with exact state properties (charges=4 respawn_anchor + wax_on)
+        let anchor_def = data.blocks.default_state("minecraft:respawn_anchor");
+        let anchor_4 = data.blocks.with_prop(anchor_def, "charges", "4").unwrap();
+        let glowstone = data.items.by_name("glowstone").unwrap().id;
+        let charge_adv = reg.by_id("minecraft:nether/charge_respawn_anchor").unwrap();
+        assert!(pa.on_item_used_on_block(anchor_def, glowstone).is_empty());
+        assert!(!pa.is_done(charge_adv));
+        assert!(!pa.on_item_used_on_block(anchor_4, glowstone).is_empty());
+        assert!(pa.is_done(charge_adv));
+
+        // 10. RecipeCraftedTrigger: crafters_crafting_crafters + decorated_pot with 4 sherds
+        let crafter_item = data.items.by_name("crafter").unwrap().id;
+        let pot_item = data.items.by_name("decorated_pot").unwrap().id;
+        let brick_item = data.items.by_name("brick").unwrap().id;
+        let sherd_item = data.items.by_name("angler_pottery_sherd").unwrap().id;
+        let crafter_adv = reg.by_id("minecraft:adventure/crafters_crafting_crafters").unwrap();
+        let pot_adv = reg.by_id("minecraft:adventure/craft_decorated_pot_using_only_sherds").unwrap();
+        let _ = pa.on_crafter_recipe_crafted(crafter_item, &[]);
+        assert!(pa.is_done(crafter_adv));
+        assert!(pa.on_recipe_crafted(pot_item, &[sherd_item, sherd_item, sherd_item, brick_item]).is_empty());
+        assert!(!pa.is_done(pot_adv));
+        assert!(!pa.on_recipe_crafted(pot_item, &[sherd_item, sherd_item, sherd_item, sherd_item]).is_empty());
+        assert!(pa.is_done(pot_adv));
+
+        // 11. EffectsChangedTrigger: bitmask check for nether/all_potions
+        let all_potions = reg.by_id("minecraft:nether/all_potions").unwrap();
+        assert!(pa.on_effects_changed(0).is_empty());
+        assert!(!pa.is_done(all_potions));
+        assert!(!pa.on_effects_changed(u64::MAX).is_empty());
+        assert!(pa.is_done(all_potions));
     }
 }

@@ -9,6 +9,62 @@ use crate::game::player::Player;
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use rine_world::ChunkPos;
+use std::cell::RefCell;
+
+const NO_TEAM: u32 = u32::MAX;
+
+/// Thread-local cache of non-empty team memberships for zero-alloc collision checks on the game thread.
+#[derive(Default)]
+struct TeamCollCache {
+    by_name: AHashMap<String, (u32, u8)>,
+    by_uuid: AHashMap<uuid::Uuid, (u32, u8)>,
+}
+
+thread_local! {
+    static TEAM_COLL_CACHE: RefCell<TeamCollCache> = RefCell::new(TeamCollCache::default());
+}
+
+/// Replaces the thread-local team collision lookup cache from `scoreboard` whenever teams change.
+/// When no team has a non-`always` collision rule, the cache stays empty for a 1-branch fast path.
+pub fn sync_team_collision_cache<'a>(entries: impl Iterator<Item = (&'a str, u32, u8)>) {
+    TEAM_COLL_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.by_name.clear();
+        cache.by_uuid.clear();
+        let mut any_non_always = false;
+        let mut tmp: Vec<(&str, u32, u8)> = Vec::new();
+        for (holder, tid, rule) in entries {
+            if rule != 0 {
+                any_non_always = true;
+            }
+            tmp.push((holder, tid, rule));
+        }
+        if !any_non_always {
+            return;
+        }
+        for (holder, tid, rule) in tmp {
+            if let Ok(u) = uuid::Uuid::parse_str(holder) {
+                cache.by_uuid.insert(u, (tid, rule));
+            } else {
+                cache.by_name.insert(holder.to_string(), (tid, rule));
+            }
+        }
+    });
+}
+
+/// Exact vanilla `EntitySelector.pushableBy` (`Team.CollisionRule`):
+/// `0 = always`, `1 = never`, `2 = pushOtherTeams`, `3 = pushOwnTeam`.
+#[inline]
+pub fn can_push_pair(a_tid: u32, a_rule: u8, b_tid: u32, b_rule: u8) -> bool {
+    if a_rule == 1 || b_rule == 1 {
+        return false;
+    }
+    if a_rule == 0 && b_rule == 0 {
+        return true;
+    }
+    let same = a_tid != NO_TEAM && a_tid == b_tid;
+    (a_rule != 3 && b_rule != 3 || !same) && (a_rule != 2 && b_rule != 2 || same)
+}
 
 #[derive(Clone, Copy)]
 pub struct PushSnap {
@@ -24,6 +80,8 @@ pub struct PushSnap {
     pub cell_start: u32,
     pub cell_len: u16,
     pub is_mob: bool,
+    pub team_id: u32,
+    pub coll_rule: u8,
 }
 
 #[derive(Default)]
@@ -47,7 +105,18 @@ fn cell_of(v: f64) -> i32 {
 }
 
 #[inline]
-fn insert_mob_snap(scratch: &mut PushScratch, ent_idx: usize, x: f64, y: f64, z: f64, hw: f64, h: f64) {
+#[allow(clippy::too_many_arguments)]
+fn insert_mob_snap(
+    scratch: &mut PushScratch,
+    ent_idx: usize,
+    x: f64,
+    y: f64,
+    z: f64,
+    hw: f64,
+    h: f64,
+    team_id: u32,
+    coll_rule: u8,
+) {
     let cx0 = cell_of(x - hw);
     let cx1 = cell_of(x + hw);
     let cy0 = cell_of(y);
@@ -89,11 +158,23 @@ fn insert_mob_snap(scratch: &mut PushScratch, ent_idx: usize, x: f64, y: f64, z:
         cell_start,
         cell_len,
         is_mob: true,
+        team_id,
+        coll_rule,
     });
 }
 
 #[inline]
-fn insert_player_snap_if_occupied(scratch: &mut PushScratch, x: f64, y: f64, z: f64, hw: f64, h: f64) {
+#[allow(clippy::too_many_arguments)]
+fn insert_player_snap_if_occupied(
+    scratch: &mut PushScratch,
+    x: f64,
+    y: f64,
+    z: f64,
+    hw: f64,
+    h: f64,
+    team_id: u32,
+    coll_rule: u8,
+) {
     let cx0 = cell_of(x - hw);
     let cx1 = cell_of(x + hw);
     let cy0 = cell_of(y);
@@ -129,11 +210,14 @@ fn insert_player_snap_if_occupied(scratch: &mut PushScratch, x: f64, y: f64, z: 
             cell_start: 0,
             cell_len: 0,
             is_mob: false,
+            team_id,
+            coll_rule,
         });
     }
 }
 
-/// Computes vanilla `Entity.push` separation velocities and `max_entity_cramming` triggers in parallel.
+/// Computes vanilla `Entity.push` separation velocities and `max_entity_cramming` triggers in parallel,
+/// honoring `Team.collisionRule` via the thread-local cache synced by `scoreboard`.
 /// Returns a borrowed slice of `(ent_idx, cramming_damage)` pairs stored in `scratch`.
 pub fn run_push_and_cramming<'a>(
     list: &mut [Ent],
@@ -142,6 +226,34 @@ pub fn run_push_and_cramming<'a>(
     scratch: &'a mut PushScratch,
     max_cramming: i32,
 ) -> &'a [(usize, f32)] {
+    TEAM_COLL_CACHE.with(|c| {
+        let cache = c.borrow();
+        let active = !cache.by_name.is_empty() || !cache.by_uuid.is_empty();
+        run_push_and_cramming_with_teams(list, players, sim_chunks, scratch, max_cramming, |name, uuid| {
+            if !active {
+                return None;
+            }
+            if let Some(u) = uuid {
+                cache.by_uuid.get(&u).copied()
+            } else {
+                cache.by_name.get(name).copied()
+            }
+        })
+    })
+}
+
+/// Variant of `run_push_and_cramming` taking an explicit `(holder_name, entity_uuid) -> Option<(team_id, collision_rule)>` lookup.
+pub fn run_push_and_cramming_with_teams<'a, F>(
+    list: &mut [Ent],
+    players: &[Option<Player>],
+    sim_chunks: Option<&AHashSet<ChunkPos>>,
+    scratch: &'a mut PushScratch,
+    max_cramming: i32,
+    team_of: F,
+) -> &'a [(usize, f32)]
+where
+    F: Fn(&str, Option<uuid::Uuid>) -> Option<(u32, u8)>,
+{
     scratch.snaps.clear();
     scratch.cell_map.clear();
     scratch.cell_coords.clear();
@@ -164,7 +276,8 @@ pub fn run_push_and_cramming<'a>(
             continue;
         }
         let (w, h) = e.size();
-        insert_mob_snap(scratch, idx, e.pos[0], e.pos[1], e.pos[2], w * 0.5, h);
+        let (tid, rule) = team_of("", Some(e.uuid)).unwrap_or((NO_TEAM, 0));
+        insert_mob_snap(scratch, idx, e.pos[0], e.pos[1], e.pos[2], w * 0.5, h, tid, rule);
     }
 
     let mob_snaps_len = scratch.snaps.len();
@@ -176,7 +289,8 @@ pub fn run_push_and_cramming<'a>(
         if p.dead || p.gamemode == 3 {
             continue;
         }
-        insert_player_snap_if_occupied(scratch, p.pos[0], p.pos[1], p.pos[2], 0.3, 1.8);
+        let (tid, rule) = team_of(&p.name, None).unwrap_or((NO_TEAM, 0));
+        insert_player_snap_if_occupied(scratch, p.pos[0], p.pos[1], p.pos[2], 0.3, 1.8, tid, rule);
     }
 
     if scratch.snaps.len() <= 1 {
@@ -211,7 +325,7 @@ pub fn run_push_and_cramming<'a>(
     let cell_starts = &scratch.cell_starts;
     let cell_items = &scratch.cell_items;
 
-    scratch.deltas.par_iter_mut().enumerate().for_each(|(ai, out)| {
+    let step_one = |(ai, out): (usize, &mut (usize, f64, f64, bool))| {
         let a = &snaps[ai];
         let ax0 = a.x - a.hw;
         let ax1 = a.x + a.hw;
@@ -252,6 +366,9 @@ pub fn run_push_and_cramming<'a>(
                 {
                     continue;
                 }
+                if !can_push_pair(a.team_id, a.coll_rule, b.team_id, b.coll_rule) {
+                    continue;
+                }
                 overlaps += 1;
                 let mut xa = b.x - a.x;
                 let mut za = b.z - a.z;
@@ -274,7 +391,12 @@ pub fn run_push_and_cramming<'a>(
         if push_x != 0.0 || push_z != 0.0 || crammed {
             *out = (a.ent_idx, push_x, push_z, crammed);
         }
-    });
+    };
+    if mob_snaps_len < 1536 {
+        scratch.deltas.iter_mut().enumerate().for_each(step_one);
+    } else {
+        scratch.deltas.par_iter_mut().enumerate().for_each(step_one);
+    }
 
     for &(ent_idx, px, pz, crammed) in &scratch.deltas {
         if ent_idx == usize::MAX {
@@ -292,6 +414,211 @@ pub fn run_push_and_cramming<'a>(
         }
     }
     &scratch.hurt_cram
+}
+
+#[derive(Clone, Copy)]
+struct CramEntry {
+    x: f64,
+    y: f64,
+    z: f64,
+    hw: f64,
+    h: f64,
+    tid: u32,
+    rule: u8,
+    player_slot: i32,
+}
+
+#[derive(Default)]
+struct PlayerCramScratch {
+    entries: Vec<CramEntry>,
+    cell_map: AHashMap<(u8, i32, i32, i32), u32>,
+    cell_counts: Vec<u32>,
+    cell_pairs: Vec<(u32, u32)>,
+    cell_starts: Vec<u32>,
+    cell_cursors: Vec<u32>,
+    cell_items: Vec<u32>,
+    candidates: Vec<(usize, u8, [f64; 3], f64, u32, u8)>,
+}
+
+thread_local! {
+    static PLAYER_CRAM: RefCell<PlayerCramScratch> = RefCell::new(PlayerCramScratch::default());
+}
+
+/// Vanilla `LivingEntity.pushEntities` player cramming (`DamageTypes.CRAMMING`):
+/// fills `out` with player slots that overlap `>= max_cramming` pushable entities
+/// (respecting `Team.collisionRule` and 1/4 per-tick chance). Zero per-tick heap allocations.
+pub fn find_crammed_players(
+    list: &[Ent],
+    players: &[Option<Player>],
+    max_cramming: i32,
+    now_tick: u64,
+    is_climbable: impl Fn(usize) -> bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    if max_cramming <= 0 {
+        return;
+    }
+    let alive_players = players.iter().flatten().filter(|p| !p.dead && p.gamemode != 3).count();
+    if list.len().saturating_add(alive_players) < max_cramming as usize {
+        return;
+    }
+    TEAM_COLL_CACHE.with(|tc| {
+        let cache = tc.borrow();
+        let teams_active = !cache.by_name.is_empty() || !cache.by_uuid.is_empty();
+        PLAYER_CRAM.with(|cell| {
+            let mut cg_guard = cell.borrow_mut();
+            let cg = &mut *cg_guard;
+            cg.candidates.clear();
+            for (slot, opt) in players.iter().enumerate() {
+                let Some(p) = opt.as_ref() else { continue };
+                if p.dead || !(p.gamemode == 0 || p.gamemode == 2) || p.spawn_invulnerable_time > 0 || (!p.client_loaded && p.client_loaded_timeout > 0) || (p.hurt_cooldown > 10 && p.last_hurt >= 6.0) {
+                    continue;
+                }
+                let mut z = now_tick
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ ((p.eid as u64).wrapping_mul(0x517C_C1B7_2722_0A95))
+                    ^ 0xC4A3_0001;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                if (z & 3) != 0 {
+                    continue;
+                }
+                let (tid, rule) = if teams_active {
+                    cache.by_name.get(p.name.as_str()).copied().unwrap_or((NO_TEAM, 0))
+                } else {
+                    (NO_TEAM, 0)
+                };
+                if rule == 1 || is_climbable(slot) {
+                    continue;
+                }
+                let h = crate::game::player::pose_height(p.pose);
+                cg.candidates.push((slot, p.dim.index() as u8, p.pos, h, tid, rule));
+            }
+            if cg.candidates.is_empty() {
+                return;
+            }
+            cg.entries.clear();
+            cg.cell_map.clear();
+            cg.cell_counts.clear();
+            cg.cell_pairs.clear();
+            let mut max_hw = 0.5f64;
+            let mut max_h = 2.0f64;
+            let push_entry = |cg: &mut PlayerCramScratch, dim_i: u8, e: CramEntry| {
+                let idx = cg.entries.len() as u32;
+                let key = (dim_i, cell_of(e.x), cell_of(e.y + e.h * 0.5), cell_of(e.z));
+                let cid = match cg.cell_map.get(&key) {
+                    Some(&id) => id,
+                    None => {
+                        let id = cg.cell_counts.len() as u32;
+                        cg.cell_map.insert(key, id);
+                        cg.cell_counts.push(0);
+                        id
+                    }
+                };
+                cg.cell_counts[cid as usize] += 1;
+                cg.cell_pairs.push((cid, idx));
+                cg.entries.push(e);
+            };
+            for e in list {
+                if e.removed || e.vehicle_eid != 0 {
+                    continue;
+                }
+                let pushable = match &e.kind {
+                    Kind::Mob(m) => !m.dead,
+                    Kind::Boat(_) | Kind::Minecart(_) => true,
+                    _ => false,
+                };
+                if !pushable {
+                    continue;
+                }
+                let (w, h) = e.size();
+                let hw = w * 0.5;
+                if hw > max_hw { max_hw = hw; }
+                if h > max_h { max_h = h; }
+                let (tid, rule) = if teams_active {
+                    cache.by_uuid.get(&e.uuid).copied().unwrap_or((NO_TEAM, 0))
+                } else {
+                    (NO_TEAM, 0)
+                };
+                push_entry(cg, e.dim.index() as u8, CramEntry {
+                    x: e.pos[0], y: e.pos[1], z: e.pos[2], hw, h, tid, rule, player_slot: i32::MIN,
+                });
+            }
+            for (slot, opt) in players.iter().enumerate() {
+                let Some(p) = opt.as_ref() else { continue };
+                if p.dead || p.gamemode == 3 {
+                    continue;
+                }
+                let h = crate::game::player::pose_height(p.pose);
+                let (tid, rule) = if teams_active {
+                    cache.by_name.get(p.name.as_str()).copied().unwrap_or((NO_TEAM, 0))
+                } else {
+                    (NO_TEAM, 0)
+                };
+                push_entry(cg, p.dim.index() as u8, CramEntry {
+                    x: p.pos[0], y: p.pos[1], z: p.pos[2], hw: 0.3, h, tid, rule, player_slot: slot as i32,
+                });
+            }
+            let n_cells = cg.cell_counts.len();
+            cg.cell_starts.clear();
+            cg.cell_starts.reserve(n_cells + 1);
+            let mut sum = 0u32;
+            cg.cell_starts.push(0);
+            for &cnt in &cg.cell_counts {
+                sum += cnt;
+                cg.cell_starts.push(sum);
+            }
+            cg.cell_cursors.clear();
+            cg.cell_cursors.extend_from_slice(&cg.cell_starts[..n_cells]);
+            cg.cell_items.resize(cg.cell_pairs.len(), 0);
+            for &(cid, idx) in &cg.cell_pairs {
+                let dst = cg.cell_cursors[cid as usize] as usize;
+                cg.cell_cursors[cid as usize] += 1;
+                cg.cell_items[dst] = idx;
+            }
+            let rx = ((0.3 + max_hw) * 0.5).ceil() as i32 + 1;
+            let ry = ((2.0 + max_h) * 0.5).ceil() as i32 + 1;
+            let needed = max_cramming as usize;
+            for &(slot, dim_i, pos, h, tid, rule) in &cg.candidates {
+                let (px0, px1) = (pos[0] - 0.3, pos[0] + 0.3);
+                let (py0, py1) = (pos[1], pos[1] + h);
+                let (pz0, pz1) = (pos[2] - 0.3, pos[2] + 0.3);
+                let (cx0, cy0, cz0) = (cell_of(pos[0]), cell_of(pos[1] + h * 0.5), cell_of(pos[2]));
+                let mut count = 0usize;
+                'search: for cx in (cx0 - rx)..=(cx0 + rx) {
+                    for cy in (cy0 - ry)..=(cy0 + ry) {
+                        for cz in (cz0 - rx)..=(cz0 + rx) {
+                            let Some(&cid) = cg.cell_map.get(&(dim_i, cx, cy, cz)) else { continue };
+                            let s0 = cg.cell_starts[cid as usize] as usize;
+                            let s1 = cg.cell_starts[cid as usize + 1] as usize;
+                            for &eidx in &cg.cell_items[s0..s1] {
+                                let e = cg.entries[eidx as usize];
+                                if e.player_slot == slot as i32 {
+                                    continue;
+                                }
+                                if px0 >= e.x + e.hw || px1 <= e.x - e.hw
+                                    || py0 >= e.y + e.h || py1 <= e.y
+                                    || pz0 >= e.z + e.hw || pz1 <= e.z - e.hw
+                                {
+                                    continue;
+                                }
+                                if teams_active && !can_push_pair(tid, rule, e.tid, e.rule) {
+                                    continue;
+                                }
+                                count += 1;
+                                if count >= needed {
+                                    out.push(slot);
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[cfg(test)]
@@ -443,5 +770,34 @@ mod tests {
             assert!((e.vel[0] - expected[i][0]).abs() < 1e-12, "mob {i} vx mismatch: {} vs {}", e.vel[0], expected[i][0]);
             assert!((e.vel[2] - expected[i][1]).abs() < 1e-12, "mob {i} vz mismatch: {} vs {}", e.vel[2], expected[i][1]);
         }
+    }
+
+    #[test]
+    fn team_collision_rules_enforced_in_push_and_cramming() {
+        rine_data::init();
+        let zombie_ty = rine_data::get().entities.id("zombie").unwrap() as u16;
+        let u0 = Uuid::from_u128(1);
+        let u1 = Uuid::from_u128(2);
+        let mk = |eid: i32, u: Uuid, x: f64| {
+            Ent::new(eid, u, zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [x, 64.0, 0.0], [0.0; 3])
+        };
+
+        // collisionRule = never (1): overlapping mobs neither push nor cram
+        let mut ents = vec![mk(1, u0, 0.0), mk(2, u1, 0.2)];
+        let mut scratch = PushScratch::default();
+        let hits = run_push_and_cramming_with_teams(&mut ents, &[], None, &mut scratch, 1, |_, u| {
+            if u == Some(u0) || u == Some(u1) { Some((1, 1)) } else { None }
+        });
+        assert!(hits.is_empty());
+        assert_eq!(ents[0].vel[0], 0.0);
+        assert_eq!(ents[1].vel[0], 0.0);
+
+        // Exact vanilla EntitySelector.pushableBy matrix:
+        assert!(can_push_pair(1, 0, 1, 0)); // always + always
+        assert!(!can_push_pair(1, 1, 2, 0)); // never blocks all
+        assert!(!can_push_pair(1, 3, 1, 3)); // pushOwnTeam blocks same team
+        assert!(can_push_pair(1, 3, 2, 0)); // pushOwnTeam allows other team
+        assert!(can_push_pair(1, 2, 1, 2)); // pushOtherTeams allows same team
+        assert!(!can_push_pair(1, 2, 2, 0)); // pushOtherTeams blocks other team
     }
 }

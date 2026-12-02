@@ -4,7 +4,7 @@
 //! parallel batch solving rather than running A* synchronously inside the entity loop.
 
 use super::mobs::MobProfile;
-use super::path_type::{table, BlockLookup, PT_FENCE_OR_WALL};
+use super::path_type::{table, BlockLookup, PathType, PT_FENCE_OR_WALL, PT_NO_COLLISION};
 use super::pathfind::{MobPathParams, PathRequest, PathResult};
 
 #[inline]
@@ -78,7 +78,8 @@ impl MoveControl {
         self.speed_modifier = 0.25;
     }
 
-    /// Runs `MoveControl.tick`, updating `y_rot`, `speed`, `zza`, `xxa`, and `jumping`.
+    /// Runs vanilla `MoveControl.tick`, updating `y_rot`, `speed`, `zza`, `xxa`, and `jumping`.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick<L: BlockLookup>(
         &mut self,
         lookup: &mut L,
@@ -87,6 +88,8 @@ impl MoveControl {
         width: f32,
         base_speed: f32,
         step_height: f32,
+        on_ground: bool,
+        in_liquid: bool,
         zza: &mut f32,
         xxa: &mut f32,
         speed: &mut f32,
@@ -118,9 +121,17 @@ impl MoveControl {
                 let bz = pos[2].floor() as i32;
                 let st = lookup.get_block(bx, by, bz);
                 let tb = table();
-                let need_jump = dy > step_height as f64 && horiz_sq < (width.max(1.0) as f64).powi(2);
-                let blocked_fence = !need_jump && (tb.flags(st) & PT_FENCE_OR_WALL) != 0;
-                if need_jump || blocked_fence {
+                let flags = tb.flags(st);
+                let raw_pt = tb.raw(st);
+                let is_door = matches!(raw_pt, PathType::DoorOpen | PathType::DoorWoodClosed | PathType::DoorIronClosed);
+                let is_fence = (flags & PT_FENCE_OR_WALL) != 0;
+                let feet_has_shape = st != 0 && (flags & PT_NO_COLLISION) == 0;
+                let shape_top = by as f64 + tb.floor_y(st) as f64;
+                // Exact vanilla `MoveControl.tick`:
+                // `yd > maxUpStep && xd*xd + zd*zd < max(1.0, width)` OR non-empty collision at feet (not doors/fences).
+                let need_jump = (dy > step_height as f64 && horiz_sq < width.max(1.0) as f64)
+                    || (feet_has_shape && pos[1] < shape_top && !is_door && !is_fence);
+                if need_jump {
                     *jumping = true;
                     self.op = MoveOp::Jump;
                 }
@@ -144,7 +155,7 @@ impl MoveControl {
                 let probe_x = (pos[0] + move_x).floor() as i32;
                 let probe_y = pos[1].floor() as i32;
                 let probe_z = (pos[2] + move_z).floor() as i32;
-                if super::path_type::get_path_type_static(lookup, probe_x, probe_y, probe_z) != super::path_type::PathType::Walkable {
+                if super::path_type::get_path_type_static(lookup, probe_x, probe_y, probe_z) != PathType::Walkable {
                     self.strafe_forwards = 1.0;
                     self.strafe_right = 0.0;
                 }
@@ -156,7 +167,9 @@ impl MoveControl {
             MoveOp::Jump => {
                 *speed = (self.speed_modifier as f32) * base_speed;
                 *zza = *speed;
-                self.op = MoveOp::Wait;
+                if on_ground || in_liquid {
+                    self.op = MoveOp::Wait;
+                }
             }
         }
     }
@@ -266,6 +279,8 @@ pub struct PathNavigation {
     pub repath_cooldown: i32,
     pub pending_req: Option<([i32; 3], i32, f64, bool)>,
     pub avoid_sun: bool,
+    /// Vanilla `WallClimberNavigation.pathToPosition` fallback for spiders.
+    pub wall_target: Option<[i32; 3]>,
 }
 
 impl Default for PathNavigation {
@@ -284,6 +299,7 @@ impl Default for PathNavigation {
             repath_cooldown: 0,
             pending_req: None,
             avoid_sun: false,
+            wall_target: None,
         }
     }
 }
@@ -302,6 +318,7 @@ impl PathNavigation {
         self.path = None;
         self.node_idx = 0;
         self.pending_req = None;
+        self.wall_target = None;
     }
 
     /// Queues a path request to be solved in parallel on the entity tick pool.
@@ -382,6 +399,21 @@ impl PathNavigation {
             self.repath_cooldown -= 1;
         }
         if self.is_done() {
+            // Exact vanilla `WallClimberNavigation.tick`: walk directly toward target so spiders climb walls.
+            if let Some(tp) = self.wall_target {
+                let tx = tp[0] as f64 + 0.5;
+                let ty = tp[1] as f64 + 0.5;
+                let tz = tp[2] as f64 + 0.5;
+                let w_sq = (width as f64) * (width as f64);
+                let d3 = (tx - pos[0]).powi(2) + (ty - pos[1]).powi(2) + (tz - pos[2]).powi(2);
+                let d2_xz = (tx - pos[0]).powi(2) + (tz - pos[2]).powi(2);
+                let arrived = d3 < w_sq || (pos[1] > tp[1] as f64 && d2_xz < w_sq);
+                if arrived {
+                    self.wall_target = None;
+                } else {
+                    move_ctrl.set_wanted_pos(tp[0] as f64, tp[1] as f64, tp[2] as f64, self.speed_modifier);
+                }
+            }
             return;
         }
 

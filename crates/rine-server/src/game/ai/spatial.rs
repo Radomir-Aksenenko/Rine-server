@@ -11,7 +11,10 @@
 //! Because every 8x8 cell caches the bitwise OR of all `role_mask`s inside it, cells that
 //! contain no matching entity type are skipped in a single bitwise AND instruction.
 
-use super::mobs::{profile, ROLE_ADULT, ROLE_ANGRY, ROLE_BABY, ROLE_BREEDING, ROLE_LIVING_ANY, ROLE_SMALL_SLIME};
+use super::mobs::{
+    profile, ROLE_ADULT, ROLE_ANGRY, ROLE_BABY, ROLE_BREEDING, ROLE_LIVING_ANY, ROLE_PANICKING, ROLE_SITTING,
+    ROLE_SMALL_SLIME, ROLE_TAMED,
+};
 use crate::game::entity::{Ent, Kind};
 
 const CELL_SHIFT: i32 = 3; // 8x8 blocks per horizontal cell
@@ -230,6 +233,15 @@ impl MobSpatialGrid {
             if m.in_love > 0 {
                 rm |= ROLE_BREEDING;
             }
+            if m.tamed {
+                rm |= ROLE_TAMED;
+            }
+            if m.panic_ticks > 0 || m.fire_ticks > 0 {
+                rm |= ROLE_PANICKING;
+            }
+            if m.sitting {
+                rm |= ROLE_SITTING;
+            }
             let cx = (e.pos[0].floor() as i32) >> CELL_SHIFT;
             let cz = (e.pos[2].floor() as i32) >> CELL_SHIFT;
             let ci = self.get_or_insert_cell(Self::pack_cell(cx, cz));
@@ -328,6 +340,108 @@ impl MobSpatialGrid {
         best.map(|(i, d2)| (&self.snaps[i], d2))
     }
 
+    /// Finds the nearest alive mob within `max_dist` matching ALL bits in `req_mask`
+    /// (`(role_mask & req_mask) == req_mask`) and `(role_mask & forbid_mask) == 0`.
+    pub fn nearest_matching_all(
+        &self,
+        pos: [f64; 3],
+        max_dist: f64,
+        req_mask: u64,
+        forbid_mask: u64,
+        exclude_eid: i32,
+        same_ty: Option<u16>,
+    ) -> Option<(&MobSnap, f64)> {
+        if self.snaps.is_empty() {
+            return None;
+        }
+        let max_sq = max_dist * max_dist;
+        let x0 = ((pos[0] - max_dist).floor() as i32) >> CELL_SHIFT;
+        let x1 = ((pos[0] + max_dist).floor() as i32) >> CELL_SHIFT;
+        let z0 = ((pos[2] - max_dist).floor() as i32) >> CELL_SHIFT;
+        let z1 = ((pos[2] + max_dist).floor() as i32) >> CELL_SHIFT;
+
+        let mut best: Option<(usize, f64)> = None;
+        for cx in x0..=x1 {
+            for cz in z0..=z1 {
+                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                if (cell.role_mask & req_mask) != req_mask {
+                    continue;
+                }
+                let end = (cell.start + cell.count) as usize;
+                for &si in &self.order[cell.start as usize..end] {
+                    let s = &self.snaps[si as usize];
+                    if s.eid == exclude_eid {
+                        continue;
+                    }
+                    if (s.role_mask & req_mask) != req_mask || (s.role_mask & forbid_mask) != 0 {
+                        continue;
+                    }
+                    if let Some(ty) = same_ty {
+                        if s.ty != ty {
+                            continue;
+                        }
+                    }
+                    let dx = s.pos[0] - pos[0];
+                    let dy = s.pos[1] - pos[1];
+                    let dz = s.pos[2] - pos[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 <= max_sq && best.is_none_or(|(_, bd)| d2 < bd) {
+                        best = Some((si as usize, d2));
+                    }
+                }
+            }
+        }
+        best.map(|(i, d2)| (&self.snaps[i], d2))
+    }
+
+    /// Finds the nearest matching adult parent inside `[-horiz..=horiz, -vert..=vert, -horiz..=horiz]`
+    /// matching `FollowParentGoal`'s `boundingBox.inflate(8.0, 4.0, 8.0)`.
+    pub fn nearest_matching_parent(
+        &self,
+        pos: [f64; 3],
+        horiz_dist: f64,
+        vert_dist: f64,
+        req_mask: u64,
+        exclude_eid: i32,
+        same_ty: u16,
+    ) -> Option<(&MobSnap, f64)> {
+        if self.snaps.is_empty() {
+            return None;
+        }
+        let x0 = ((pos[0] - horiz_dist).floor() as i32) >> CELL_SHIFT;
+        let x1 = ((pos[0] + horiz_dist).floor() as i32) >> CELL_SHIFT;
+        let z0 = ((pos[2] - horiz_dist).floor() as i32) >> CELL_SHIFT;
+        let z1 = ((pos[2] + horiz_dist).floor() as i32) >> CELL_SHIFT;
+
+        let mut best: Option<(usize, f64)> = None;
+        for cx in x0..=x1 {
+            for cz in z0..=z1 {
+                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                if (cell.role_mask & req_mask) == 0 {
+                    continue;
+                }
+                let end = (cell.start + cell.count) as usize;
+                for &si in &self.order[cell.start as usize..end] {
+                    let s = &self.snaps[si as usize];
+                    if s.eid == exclude_eid || s.ty != same_ty || (s.role_mask & req_mask) == 0 {
+                        continue;
+                    }
+                    let dx = s.pos[0] - pos[0];
+                    let dy = s.pos[1] - pos[1];
+                    let dz = s.pos[2] - pos[2];
+                    if dx.abs() > horiz_dist || dy.abs() > vert_dist || dz.abs() > horiz_dist {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if best.is_none_or(|(_, bd)| d2 <= bd) {
+                        best = Some((si as usize, d2));
+                    }
+                }
+            }
+        }
+        best.map(|(i, d2)| (&self.snaps[i], d2))
+    }
+
     /// Visits every mob within `max_dist` matching `req_mask` (with 1-cycle empty-cell skip).
     pub fn for_each_in_radius(
         &self,
@@ -364,6 +478,50 @@ impl MobSpatialGrid {
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 <= max_sq {
                         f(s, d2);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visits every mob whose bounding box intersects `[min, max]` and matches `req_mask`.
+    pub fn for_each_in_aabb(
+        &self,
+        min: [f64; 3],
+        max: [f64; 3],
+        req_mask: u64,
+        mut f: impl FnMut(&MobSnap),
+    ) {
+        if self.snaps.is_empty() {
+            return;
+        }
+        let x0 = ((min[0] - 2.0).floor() as i32) >> CELL_SHIFT;
+        let x1 = ((max[0] + 2.0).floor() as i32) >> CELL_SHIFT;
+        let z0 = ((min[2] - 2.0).floor() as i32) >> CELL_SHIFT;
+        let z1 = ((max[2] + 2.0).floor() as i32) >> CELL_SHIFT;
+
+        for cx in x0..=x1 {
+            for cz in z0..=z1 {
+                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                if (cell.role_mask & req_mask) == 0 {
+                    continue;
+                }
+                let end = (cell.start + cell.count) as usize;
+                for &si in &self.order[cell.start as usize..end] {
+                    let s = &self.snaps[si as usize];
+                    if (s.role_mask & req_mask) == 0 {
+                        continue;
+                    }
+                    let hw = f64::from(s.hw);
+                    let h = f64::from(s.h);
+                    if s.pos[0] + hw >= min[0]
+                        && s.pos[0] - hw <= max[0]
+                        && s.pos[1] + h >= min[1]
+                        && s.pos[1] <= max[1]
+                        && s.pos[2] + hw >= min[2]
+                        && s.pos[2] - hw <= max[2]
+                    {
+                        f(s);
                     }
                 }
             }

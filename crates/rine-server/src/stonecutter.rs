@@ -13,6 +13,31 @@ use rine_protocol::Writer;
 use serde_json::Value;
 use std::sync::OnceLock;
 
+/// Canonical 21 vanilla 26.3 brewing reagent items (`RecipePropertySet.BREWING_REAGENTS`).
+pub const BREWING_REAGENT_NAMES: [&str; 21] = [
+    "blaze_powder",
+    "breeze_rod",
+    "cobweb",
+    "dragon_breath",
+    "fermented_spider_eye",
+    "ghast_tear",
+    "glistering_melon_slice",
+    "glowstone_dust",
+    "golden_carrot",
+    "gunpowder",
+    "magma_cream",
+    "nether_wart",
+    "phantom_membrane",
+    "pufferfish",
+    "rabbit_foot",
+    "redstone",
+    "slime_block",
+    "spider_eye",
+    "stone",
+    "sugar",
+    "turtle_helmet",
+];
+
 struct StonecutEntry {
     ingredients: Vec<u32>,
     result: Stack,
@@ -24,6 +49,12 @@ struct StonecutterLut {
     furnace_inputs: Vec<u32>,
     blast_inputs: Vec<u32>,
     smoker_inputs: Vec<u32>,
+    campfire_inputs: Vec<u32>,
+    smithing_base: Vec<u32>,
+    smithing_template: Vec<u32>,
+    smithing_addition: Vec<u32>,
+    brewing_inputs: Vec<u32>,
+    brewing_reagents: Vec<u32>,
 }
 
 static LUT: OnceLock<StonecutterLut> = OnceLock::new();
@@ -51,10 +82,8 @@ fn resolve_items(v: &Value, out_ids: &mut Vec<u32>) {
             }
         }
         Value::Object(map) => {
-            if let Some(item) = map.get("item").and_then(Value::as_str) {
-                if let Some(id) = reg.id("minecraft:item", item) {
-                    out_ids.push(id);
-                }
+            if let Some(item) = map.get("item") {
+                resolve_items(item, out_ids);
             } else if let Some(tag) = map.get("tag").and_then(Value::as_str) {
                 if let Some(list) = reg.tags.get("minecraft:item").and_then(|m| m.get(tag)) {
                     for name in list {
@@ -84,6 +113,12 @@ fn lut() -> &'static StonecutterLut {
         let mut furnace_inputs: Vec<u32> = Vec::new();
         let mut blast_inputs: Vec<u32> = Vec::new();
         let mut smoker_inputs: Vec<u32> = Vec::new();
+        let mut campfire_inputs: Vec<u32> = Vec::new();
+        let mut smithing_base: Vec<u32> = Vec::new();
+        let mut smithing_template: Vec<u32> = Vec::new();
+        let mut smithing_addition: Vec<u32> = Vec::new();
+        let mut brewing_inputs: Vec<u32> = Vec::new();
+        let mut brewing_reagents: Vec<u32> = Vec::new();
 
         if let Some(map) = root.as_object() {
             for (key, r) in map {
@@ -117,6 +152,30 @@ fn lut() -> &'static StonecutterLut {
                             resolve_items(iv, &mut smoker_inputs);
                         }
                     }
+                    "minecraft:campfire_cooking" => {
+                        if let Some(iv) = r.get("ingredient") {
+                            resolve_items(iv, &mut campfire_inputs);
+                        }
+                    }
+                    "minecraft:smithing_transform" | "minecraft:smithing_trim" => {
+                        if let Some(bv) = r.get("base") {
+                            resolve_items(bv, &mut smithing_base);
+                        }
+                        if let Some(tv) = r.get("template") {
+                            resolve_items(tv, &mut smithing_template);
+                        }
+                        if let Some(av) = r.get("addition") {
+                            resolve_items(av, &mut smithing_addition);
+                        }
+                    }
+                    "minecraft:brewing" => {
+                        if let Some(iv) = r.get("input") {
+                            resolve_items(iv, &mut brewing_inputs);
+                        }
+                        if let Some(rv) = r.get("reagent") {
+                            resolve_items(rv, &mut brewing_reagents);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -129,6 +188,18 @@ fn lut() -> &'static StonecutterLut {
         blast_inputs.dedup();
         smoker_inputs.sort_unstable();
         smoker_inputs.dedup();
+        campfire_inputs.sort_unstable();
+        campfire_inputs.dedup();
+        smithing_base.sort_unstable();
+        smithing_base.dedup();
+        smithing_template.sort_unstable();
+        smithing_template.dedup();
+        smithing_addition.sort_unstable();
+        smithing_addition.dedup();
+        brewing_inputs.sort_unstable();
+        brewing_inputs.dedup();
+        brewing_reagents.sort_unstable();
+        brewing_reagents.dedup();
 
         let mut entries = Vec::with_capacity(raw_stonecut.len());
         let mut by_input: AHashMap<u32, Vec<Stack>> = AHashMap::new();
@@ -139,7 +210,19 @@ fn lut() -> &'static StonecutterLut {
             entries.push(StonecutEntry { ingredients: ing, result: res });
         }
 
-        StonecutterLut { entries, by_input, furnace_inputs, blast_inputs, smoker_inputs }
+        StonecutterLut {
+            entries,
+            by_input,
+            furnace_inputs,
+            blast_inputs,
+            smoker_inputs,
+            campfire_inputs,
+            smithing_base,
+            smithing_template,
+            smithing_addition,
+            brewing_inputs,
+            brewing_reagents,
+        }
     })
 }
 
@@ -173,10 +256,17 @@ pub fn update_recipes_frame() -> Bytes {
                 .unwrap_or(5) as i32;
             out::frame_packet(C_UPDATE_RECIPES, |b| {
                 // 1. Map<ResourceKey<RecipePropertySet>, RecipePropertySet>
-                let sets: [(&str, &[u32]); 3] = [
+                // Matches vanilla `RecipeManager.PROPERTY_SETS` (9 sets).
+                let sets: [(&str, &[u32]); 9] = [
                     ("minecraft:furnace_input", &t.furnace_inputs),
                     ("minecraft:blast_furnace_input", &t.blast_inputs),
                     ("minecraft:smoker_input", &t.smoker_inputs),
+                    ("minecraft:campfire_input", &t.campfire_inputs),
+                    ("minecraft:smithing_base", &t.smithing_base),
+                    ("minecraft:smithing_template", &t.smithing_template),
+                    ("minecraft:smithing_addition", &t.smithing_addition),
+                    ("minecraft:brewing_input", &t.brewing_inputs),
+                    ("minecraft:brewing_reagent", &t.brewing_reagents),
                 ];
                 b.w_varint(sets.len() as i32);
                 for (name, ids) in sets {
@@ -218,6 +308,50 @@ mod tests {
         let list = recipes_for(stone);
         assert!(!list.is_empty(), "stone should have stonecutter recipes");
         assert!(list.iter().any(|s| s.item == stone_slab && s.count == 2));
+
+
         assert!(!update_recipes_frame().is_empty());
+    }
+
+    #[test]
+    fn update_recipes_includes_brewing_property_sets() {
+        let data = rine_data::init();
+        let frame = update_recipes_frame();
+        let mut dec = rine_protocol::frame::FrameDecoder::default();
+        dec.set_compression(crate::out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed));
+        dec.feed(&frame);
+        let payload = dec.next().unwrap().unwrap();
+        let mut r = rine_protocol::Reader::new(&payload);
+        let pid = r.varint().unwrap();
+        assert_eq!(pid, C_UPDATE_RECIPES);
+        let count = r.varint().unwrap();
+        assert_eq!(count, 9, "vanilla RecipeManager.PROPERTY_SETS has 9 sets");
+        let mut found_input = Vec::new();
+        let mut found_reagent = Vec::new();
+        for _ in 0..count {
+            let name = r.string(32767).unwrap();
+            let n = r.varint().unwrap();
+            let mut ids = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                ids.push(r.varint().unwrap() as u32);
+            }
+            if name == "minecraft:brewing_input" {
+                found_input = ids;
+            } else if name == "minecraft:brewing_reagent" {
+                found_reagent = ids;
+            }
+        }
+        let potion = data.items.by_name("potion").unwrap().id;
+        let splash = data.items.by_name("splash_potion").unwrap().id;
+        let lingering = data.items.by_name("lingering_potion").unwrap().id;
+        let nether_wart = data.items.by_name("nether_wart").unwrap().id;
+        let blaze_powder = data.items.by_name("blaze_powder").unwrap().id;
+        assert_eq!(found_input.len(), 3, "data-driven brewing_input has 3 potion bottle types");
+        assert!(found_input.contains(&potion), "brewing_input must include potion");
+        assert!(found_input.contains(&splash), "brewing_input must include splash_potion");
+        assert!(found_input.contains(&lingering), "brewing_input must include lingering_potion");
+        assert!(found_reagent.contains(&nether_wart), "brewing_reagent must include nether_wart");
+        assert!(found_reagent.contains(&blaze_powder), "brewing_reagent must include blaze_powder");
+        assert_eq!(found_reagent.len(), 21, "all 21 vanilla brewing reagents must be synced from recipes");
     }
 }

@@ -65,7 +65,7 @@ impl Source {
             output: Output::Player(p.eid),
             pos: p.pos,
             rot: [p.pitch, p.yaw],
-            dim: OVERWORLD,
+            dim: p.dim.key(),
             level,
             text_name: Arc::from(p.name.as_str()),
             display: Arc::new(super::feedback::player_display_name(g, slot)),
@@ -173,6 +173,10 @@ impl Source {
     }
     pub fn with_dim(&self, dim: &'static str) -> Source {
         Source { dim, ..self.clone() }
+    }
+    #[inline]
+    pub fn dim_id(&self) -> rine_world::DimensionId {
+        rine_world::DimensionId::from_key(self.dim).unwrap_or(rine_world::DimensionId::Overworld)
     }
     /// `withEntity`: name and display name follow the entity.
     pub fn with_entity(&self, g: &Game, eid: i32) -> Source {

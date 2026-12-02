@@ -182,13 +182,14 @@ fn pos_relatives(x: &Ctx, name: &str, rot_arg: Option<&str>) -> u32 {
 
 /// `TeleportCommand.teleportToPos`.
 fn teleport_pos(x: &mut Ctx, eids: Vec<i32>, dest: [f64; 3], rel: u32, rot: Option<[f32; 2]>, look: Option<Look>) -> CmdResult<i32> {
+    let target_dim = x.src.dim_id();
     for &e in &eids {
         match rot {
             // rot = [xRot, yRot]
-            Some(r) => perform_teleport(x.g, x.src, e, dest, rel, r[1], r[0], look)?,
+            Some(r) => perform_teleport(x.g, x.src, target_dim, e, dest, rel, r[1], r[0], look)?,
             None => {
                 let cur = select::entity_rot(x.g, e);
-                perform_teleport(x.g, x.src, e, dest, rel, cur[1], cur[0], look)?;
+                perform_teleport(x.g, x.src, target_dim, e, dest, rel, cur[1], cur[0], look)?;
             }
         }
     }
@@ -214,7 +215,8 @@ fn teleport_entity(x: &mut Ctx, eids: Vec<i32>, dest: i32) -> CmdResult<i32> {
         // destination is read per entity, as in Java
         let p = select::entity_pos(x.g, dest).unwrap_or([0.0; 3]);
         let r = select::entity_rot(x.g, dest);
-        perform_teleport(x.g, x.src, e, p, 0, r[1], r[0], None)?;
+        let target_dim = select::entity_dim(x.g, dest);
+        perform_teleport(x.g, x.src, target_dim, e, p, 0, r[1], r[0], None)?;
     }
     let n = eids.len();
     let t = if n == 1 {
@@ -227,21 +229,46 @@ fn teleport_entity(x: &mut Ctx, eids: Vec<i32>, dest: i32) -> CmdResult<i32> {
 }
 
 /// `TeleportCommand.performTeleport`: bounds check, relative resolution,
-/// teleport, optional look, then zero the vertical speed and land.
+/// teleport (including cross-dimension transitions), optional look, then zero vertical speed and land.
 #[allow(clippy::too_many_arguments)]
-fn perform_teleport(g: &mut Game, src: &Source, eid: i32, dest: [f64; 3], rel: u32, y_rot: f32, x_rot: f32, look: Option<Look>) -> CmdResult<()> {
+fn perform_teleport(
+    g: &mut Game,
+    src: &Source,
+    target_dim: rine_world::DimensionId,
+    eid: i32,
+    dest: [f64; 3],
+    rel: u32,
+    y_rot: f32,
+    x_rot: f32,
+    look: Option<Look>,
+) -> CmdResult<()> {
     if !in_spawnable_bounds(dest) {
         return Err(CmdError::key("commands.teleport.invalidPosition"));
     }
     let cur = select::entity_pos(g, eid).unwrap_or([0.0; 3]);
     let cur_rot = select::entity_rot(g, eid);
+    let cur_dim = select::entity_dim(g, eid);
     let mut change = [0.0f64; 3];
     for i in 0..3 {
         change[i] = if rel & REL_POSITION[i] != 0 { dest[i] - cur[i] } else { dest[i] };
     }
     let y = if rel & REL_Y_ROT != 0 { y_rot - cur_rot[1] } else { y_rot };
     let xr = if rel & REL_X_ROT != 0 { x_rot - cur_rot[0] } else { x_rot };
-    teleport_to(g, eid, change, rel, wrap_degrees(y), wrap_degrees(xr));
+    if cur_dim != target_dim {
+        let mut abs = [0.0f64; 3];
+        for i in 0..3 {
+            abs[i] = if rel & REL_POSITION[i] != 0 { cur[i] + change[i] } else { change[i] };
+        }
+        let yaw = wrap_degrees(if rel & REL_Y_ROT != 0 { cur_rot[1] + y } else { y });
+        let pitch = wrap_degrees(if rel & REL_X_ROT != 0 { cur_rot[0] + xr } else { xr }).clamp(-90.0, 90.0);
+        if let Some(&slot) = g.by_eid.get(&eid) {
+            crate::game::dimension::change_dimension(g, slot, target_dim, abs, yaw, pitch, 3, false, false);
+        } else {
+            crate::game::dimension::teleport_entity_dimension(g, eid, target_dim, abs, [0.0; 3], [yaw, pitch]);
+        }
+    } else {
+        teleport_to(g, eid, change, rel, wrap_degrees(y), wrap_degrees(xr));
+    }
     if let Some(l) = look {
         look_at(g, src, eid, l);
     }

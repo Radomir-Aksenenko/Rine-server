@@ -18,15 +18,35 @@
 //! - `on_place` / `neighbor_changed` likewise.
 //! Random ticks come from `random::tick`, once per game tick.
 
+pub mod beacon;
 pub mod bed;
+pub mod beehive;
+pub mod bookshelf;
+pub mod brewing;
+pub mod bubble;
+pub mod campfire;
 pub mod cauldron;
+pub mod conduit;
 pub mod copper;
+pub mod coral;
+pub mod crafter;
+pub mod creaking_heart;
 pub mod crops;
+pub mod decorated_pot;
+pub mod dig;
 pub mod dripleaf;
 pub mod falling;
 pub mod grass;
 pub mod interact;
+pub mod jukebox;
 pub mod leaves;
+pub mod anvil;
+pub mod enchanting;
+pub mod grindstone;
+pub mod smithing;
+pub mod cartography;
+pub mod loom;
+pub mod lectern;
 pub mod misc;
 pub mod near;
 pub mod fire;
@@ -35,12 +55,16 @@ pub mod props;
 pub mod random;
 pub mod rng;
 pub mod shape;
+pub mod shelf;
 pub mod signs;
 pub mod snow;
+pub mod sulfur;
 pub mod tools;
 pub mod uses;
 pub mod sponge;
 pub mod sapling;
+pub mod scaffolding;
+pub mod sculk;
 pub mod bonemeal;
 mod feature_growth;
 pub mod growth;
@@ -50,6 +74,8 @@ pub(crate) fn prepare_feature_growth() {
 }
 #[cfg(test)]
 pub mod testw;
+#[cfg(test)]
+mod parity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -77,6 +103,50 @@ use rine_protocol::BlockPos;
 pub use rng::Rng;
 use std::sync::OnceLock;
 
+/// Active ringing bells (`BellBlockEntity` server-side resonance & raider highlighting).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BellRingState {
+    pub ticks: i32,
+    pub shaking: bool,
+    pub resonating: bool,
+    pub resonation_ticks: i32,
+}
+
+/// Sparse tracker for currently ringing bells (empty when no bell is ringing).
+#[derive(Default)]
+pub struct BellTracker {
+    entries: ahash::AHashMap<(rine_world::DimensionId, BlockPos), BellRingState>,
+}
+
+impl BellTracker {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn on_ring(&mut self, dim: rine_world::DimensionId, pos: BlockPos) {
+        let e = self.entries.entry((dim, pos)).or_default();
+        e.ticks = 0;
+        e.shaking = true;
+        e.resonation_ticks = 0;
+    }
+
+    pub fn keys(&self) -> Vec<(rine_world::DimensionId, BlockPos)> {
+        self.entries.keys().copied().collect()
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, dim: rine_world::DimensionId, pos: BlockPos) -> Option<&mut BellRingState> {
+        self.entries.get_mut(&(dim, pos))
+    }
+
+    #[inline]
+    pub fn remove(&mut self, dim: rine_world::DimensionId, pos: BlockPos) {
+        self.entries.remove(&(dim, pos));
+    }
+}
+
 /// Block behaviour state kept on the game.
 pub struct State {
     pub random: random::State,
@@ -84,12 +154,34 @@ pub struct State {
     pub near: near::Grid,
     /// Base seed of the random streams (clock-seeded, as vanilla's level random).
     pub seed: u64,
+    /// Per-world Sculk & Vibration listener state (`GameEventDispatcher` / `VibrationSystem`).
+    pub sculk: sculk::SculkState,
+    /// Tracked `ConduitBlockEntity` positions across loaded chunks.
+    pub conduits: conduit::Tracker,
+    /// Tracked `PotentSulfurBlockEntity` positions across loaded chunks.
+    pub sulfurs: sulfur::Tracker,
+    /// Active ringing `BellBlockEntity` positions for raider glowing resonance.
+    pub bells: BellTracker,
+    /// Tracked `CreakingHeartBlockEntity` positions across loaded chunks.
+    pub creaking_hearts: creaking_heart::Tracker,
+    /// Tracked `BeehiveBlockEntity` positions across loaded chunks.
+    pub beehives: beehive::Tracker,
 }
 
 impl Default for State {
     fn default() -> Self {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        Self { random: Default::default(), near: Default::default(), seed: t ^ 0x5DEE_CE66_D1CE_4E5B }
+        Self {
+            random: Default::default(),
+            near: Default::default(),
+            seed: t ^ 0x5DEE_CE66_D1CE_4E5B,
+            sculk: Default::default(),
+            conduits: Default::default(),
+            sulfurs: Default::default(),
+            bells: Default::default(),
+            creaking_hearts: Default::default(),
+            beehives: Default::default(),
+        }
     }
 }
 
@@ -310,6 +402,24 @@ pub enum Beh {
     DripleafStem,
     /// `SmallDripleafBlock` (two-block plant).
     SmallDripleaf,
+    /// `CoralBlock` (live coral blocks that dry out when not touching water).
+    CoralBlock,
+    /// `CoralPlantBlock` / `BaseCoralPlantBlock` (live & dead coral plants).
+    CoralPlant,
+    /// `CoralFanBlock` / `BaseCoralFanBlock` (live & dead floor coral fans).
+    CoralFan,
+    /// `CoralWallFanBlock` / `BaseCoralWallFanBlock` (live & dead wall coral fans).
+    CoralWallFan,
+    /// `LiquidBlock` for water (schedules bubble columns over soul sand / magma).
+    Water,
+    /// `BubbleColumnBlock` (propagation, survival, 5-tick updates).
+    BubbleColumn,
+    /// `PotentSulfurBlock` (26.3 geyser state machine).
+    PotentSulfur,
+    /// `ScaffoldingBlock` (distance 0..=7, bottom, collapse/fall).
+    Scaffolding,
+    /// `CreakingHeartBlock` (pale oak log axis frame, awake/dormant/uprooted).
+    CreakingHeart,
 }
 
 struct Table {
@@ -401,6 +511,21 @@ fn classify(n: &str) -> Beh {
         return b;
     }
     if let Some(b) = signs::classify(n) {
+        return b;
+    }
+    if let Some(b) = coral::classify(n) {
+        return b;
+    }
+    if let Some(b) = bubble::classify(n) {
+        return b;
+    }
+    if let Some(b) = sulfur::classify(n) {
+        return b;
+    }
+    if let Some(b) = scaffolding::classify(n) {
+        return b;
+    }
+    if let Some(b) = creaking_heart::classify(n) {
         return b;
     }
     Beh::None
@@ -549,10 +674,15 @@ pub fn placement<L: Lvl>(l: &L, st: u16, pos: BlockPos, ctx: &PlaceCtx) -> Optio
         Beh::Stairs | Beh::Fence | Beh::Bars | Beh::Wall | Beh::FenceGate | Beh::Door | Beh::Chorus | Beh::HugeMushroom => shape::placement(l, st, pos, ctx),
         Beh::Leaves => Some(leaves::placement(l, st, pos)),
         Beh::ChorusPlant => Some(misc::chorus_placement(l, st, pos)),
+        Beh::Speleothem => misc::speleothem_placement(l, st, pos, ctx),
         Beh::Bamboo | Beh::GrowHead | Beh::GrowBody | Beh::Vine | Beh::AmethystCluster => plants::placement(l, st, pos, ctx),
         Beh::Sign => signs::placement(l, st, pos, ctx),
         Beh::BigDripleaf | Beh::SmallDripleaf => dripleaf::placement(l, st, pos, ctx),
         Beh::ConcretePowder => Some(falling::placement(l, st, pos)),
+        Beh::CoralBlock | Beh::CoralPlant | Beh::CoralFan | Beh::CoralWallFan => coral::placement(l, st, pos, ctx),
+        Beh::PotentSulfur => Some(sulfur::placement(l, st, pos)),
+        Beh::Scaffolding => scaffolding::placement(l, st, pos, ctx),
+        Beh::CreakingHeart => Some(creaking_heart::placement(l, st, pos)),
         _ => Some(st),
     }
 }
@@ -593,6 +723,10 @@ pub fn precipitation<L: Lvl>(rs: &mut Rs, l: &mut L, x: i32, z: i32, rng: &mut R
 /// `BlockState.updateShape` for blocks the redstone engine does not handle.
 /// `dir` points from `pos` to the changed neighbor `npos`, now `nst`.
 pub fn update_shape<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, dir: u8, npos: BlockPos, nst: u16) -> u16 {
+    // Vanilla `SimpleWaterloggedBlock.updateShape`: any waterlogged block schedules a water fluid tick.
+    if props::getb(st, props::Pr::Waterlogged) {
+        l.schedule_water_tick(pos);
+    }
     match beh(st) {
         Beh::None | Beh::Door => st,
         Beh::Crop | Beh::Stem | Beh::NetherWart | Beh::Cocoa | Beh::SweetBerry | Beh::PitcherCrop => crops::update_shape(rs, l, st, pos, dir, npos, nst),
@@ -612,6 +746,12 @@ pub fn update_shape<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, dir:
         Beh::Farmland | Beh::DriedGhast | Beh::ChorusFlower | Beh::ChorusPlant | Beh::Speleothem | Beh::SporeBlossom => misc::update_shape(rs, l, st, pos, dir, nst),
         Beh::Bed => bed::update_shape(st, dir, nst),
         Beh::BigDripleaf | Beh::DripleafStem | Beh::SmallDripleaf => dripleaf::update_shape(rs, l, st, pos, dir, nst),
+        Beh::CoralBlock | Beh::CoralPlant | Beh::CoralFan | Beh::CoralWallFan => coral::update_shape(rs, l, st, pos, dir),
+        Beh::Water => bubble::water_update_shape(rs, l, st, pos, dir, nst),
+        Beh::BubbleColumn => bubble::bubble_update_shape(rs, l, st, pos, dir, nst),
+        Beh::PotentSulfur => sulfur::update_shape(l, st, pos),
+        Beh::Scaffolding => scaffolding::update_shape(rs, l, st, pos),
+        Beh::CreakingHeart => creaking_heart::update_shape(rs, l, st, pos),
         #[allow(unreachable_patterns)]
         _ => st,
     }
@@ -628,6 +768,11 @@ pub fn tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
         Beh::FrostedIce => snow::tick(rs, l, st, pos),
         Beh::Composter => uses::tick(rs, l, st, pos),
         Beh::Falling | Beh::ConcretePowder | Beh::DragonEgg | Beh::Brushable => falling::tick(rs, l, st, pos),
+        Beh::CoralBlock | Beh::CoralPlant | Beh::CoralFan | Beh::CoralWallFan => coral::tick(rs, l, st, pos),
+        Beh::Water => bubble::water_tick(rs, l, st, pos),
+        Beh::BubbleColumn => bubble::bubble_tick(rs, l, st, pos),
+        Beh::Scaffolding => scaffolding::tick(rs, l, st, pos),
+        Beh::CreakingHeart => creaking_heart::tick(rs, l, st, pos),
         _ => misc::tick(rs, l, st, pos),
     }
 }
@@ -641,7 +786,18 @@ pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16
         Beh::Composter => uses::on_place(rs, l, st, pos),
         Beh::Sponge => sponge::on_place(rs, l, st, pos, old),
         Beh::Falling | Beh::ConcretePowder | Beh::DragonEgg | Beh::Brushable => falling::on_place(rs, l, st, pos),
+        Beh::CoralPlant | Beh::CoralFan | Beh::CoralWallFan => coral::on_place(rs, l, st, pos),
+        Beh::Water => bubble::water_on_place(rs, l, st, pos),
+        Beh::PotentSulfur => sulfur::on_place(rs, l, st, pos),
+        Beh::Scaffolding => scaffolding::on_place(rs, l, pos),
         _ => {}
+    }
+}
+
+/// `setPlacedBy` for blocks the redstone engine does not know.
+pub fn placed_by<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
+    if beh(st) == Beh::CoralBlock {
+        coral::placed_by(rs, l, st, pos);
     }
 }
 
@@ -652,6 +808,7 @@ pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
         Beh::Bell => uses::neighbor_changed(rs, l, st, pos),
         Beh::BigDripleaf => dripleaf::neighbor_changed(rs, l, st, pos),
         Beh::Sponge => sponge::neighbor_changed(rs, l, pos),
+        Beh::Water => bubble::water_neighbor_changed(rs, l, st, pos),
         _ => {}
     }
 }

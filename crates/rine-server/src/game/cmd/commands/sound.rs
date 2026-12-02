@@ -157,10 +157,13 @@ fn play(x: &mut Ctx, slots: &[usize], category: u8, pos: [f64; 3], volume: f32, 
     // The seed is drawn once, before the loop, even when nobody hears it.
     let seed = (((next_u32() as u64) << 32) | next_u32() as u64) as i64;
 
+    let src_dim = x.src.dim_id();
     let mut sent = Vec::with_capacity(slots.len());
     for &slot in slots {
-        // Every player is in the overworld: Rine has one level.
         let Some(player) = x.g.players.get(slot).and_then(|p| p.as_ref()) else { continue };
+        if player.dim != src_dim {
+            continue;
+        }
         let at = player.pos;
         let (dx, dy, dz) = (pos[0] - at[0], pos[1] - at[1], pos[2] - at[2]);
         let dist_sqr = dx * dx + dy * dy + dz * dz;
@@ -289,17 +292,30 @@ fn emit(
     force: bool,
     viewers: Option<Vec<usize>>,
 ) -> CmdResult<i32> {
-    let (type_id, name) = match x.arg("name") {
-        Arg::Particle(p) => (particle_type(p)?, p.id.clone()),
+    let (type_id, extra, name) = match x.arg("name") {
+        Arg::Particle(p) => {
+            let (id, extra) = encode_particle_options(p)?;
+            (id, extra, p.id.clone())
+        }
         _ => return Err(CmdError::key("commands.particle.failed")),
     };
-    let players = viewers.unwrap_or_else(|| x.g.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|_| i)).collect());
+    let src_dim = x.src.dim_id();
+    let players = viewers.unwrap_or_else(|| {
+        x.g.players
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.as_ref().filter(|pl| pl.dim == src_dim).map(|_| i))
+            .collect()
+    });
 
-    let f = out::frame(level_particles(type_id, force, pos, delta, speed, count));
+    let f = out::frame(level_particles(type_id, &extra, force, pos, delta, speed, count));
     let radius = if force { 512.0 } else { 32.0 };
     let mut n = 0;
     for slot in players {
         let Some(p) = x.g.players.get(slot).and_then(|p| p.as_ref()) else { continue };
+        if p.dim != src_dim {
+            continue;
+        }
         // `BlockPos.closerToCenterThan`: the player's block centre must be in range
         let (bx, by, bz) = (p.pos[0].floor() + 0.5, p.pos[1].floor() + 0.5, p.pos[2].floor() + 0.5);
         let (dx, dy, dz) = (bx - pos[0], by - pos[1], bz - pos[2]);
@@ -318,21 +334,236 @@ fn emit(
     Ok(n)
 }
 
-/// Registry id of a particle type. Only types without options are encoded;
-/// the others fail with `commands.particle.failed` until their codecs exist.
-fn particle_type(p: &ParticleArg) -> CmdResult<u32> {
-    let has_options = p.options.as_ref().is_some_and(|t| !matches!(t, Tag::Compound(v) if v.is_empty()));
-    let short = p.id.strip_prefix("minecraft:").unwrap_or(&p.id);
-    if has_options || !SIMPLE_PARTICLES.contains(&short) {
-        return Err(CmdError::key("commands.particle.failed"));
+fn opt_field<'a>(fields: &'a [(String, Tag)], key: &str) -> Option<&'a Tag> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn tag_f32(t: &Tag) -> Option<f32> {
+    match t {
+        Tag::Byte(v) => Some(*v as f32),
+        Tag::Short(v) => Some(*v as f32),
+        Tag::Int(v) => Some(*v as f32),
+        Tag::Long(v) => Some(*v as f32),
+        Tag::Float(v) => Some(*v),
+        Tag::Double(v) => Some(*v as f32),
+        _ => None,
     }
-    rine_data::get().registries.id("minecraft:particle_type", &p.id).ok_or_else(|| CmdError::key("commands.particle.failed"))
+}
+
+fn tag_f64(t: &Tag) -> Option<f64> {
+    match t {
+        Tag::Byte(v) => Some(*v as f64),
+        Tag::Short(v) => Some(*v as f64),
+        Tag::Int(v) => Some(*v as f64),
+        Tag::Long(v) => Some(*v as f64),
+        Tag::Float(v) => Some(*v as f64),
+        Tag::Double(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn tag_i32(t: &Tag) -> Option<i32> {
+    match t {
+        Tag::Byte(v) => Some(*v as i32),
+        Tag::Short(v) => Some(*v as i32),
+        Tag::Int(v) => Some(*v),
+        Tag::Long(v) => Some(*v as i32),
+        _ => None,
+    }
+}
+
+fn f32_to_channel(v: f32) -> u32 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u32
+}
+
+/// Decodes `ExtraCodecs.RGB_COLOR_CODEC` (24-bit RGB integer or `[r, g, b]` floats).
+fn parse_rgb(t: &Tag) -> Option<i32> {
+    match t {
+        Tag::Int(v) => Some(*v & 0x00FF_FFFF),
+        Tag::List(v) if v.len() == 3 => {
+            let r = f32_to_channel(tag_f32(&v[0])?);
+            let g = f32_to_channel(tag_f32(&v[1])?);
+            let b = f32_to_channel(tag_f32(&v[2])?);
+            Some(((r << 16) | (g << 8) | b) as i32)
+        }
+        _ => None,
+    }
+}
+
+/// Decodes `ExtraCodecs.ARGB_COLOR_CODEC` (32-bit ARGB integer or `[r, g, b, a]` floats).
+fn parse_argb(t: &Tag) -> Option<i32> {
+    match t {
+        Tag::Int(v) => Some(*v),
+        Tag::List(v) if v.len() == 4 => {
+            let r = f32_to_channel(tag_f32(&v[0])?);
+            let g = f32_to_channel(tag_f32(&v[1])?);
+            let b = f32_to_channel(tag_f32(&v[2])?);
+            let a = f32_to_channel(tag_f32(&v[3])?);
+            Some(((a << 24) | (r << 16) | (g << 8) | b) as i32)
+        }
+        _ => None,
+    }
+}
+
+fn parse_block_state_id(t: &Tag) -> Option<u32> {
+    let blocks = &rine_data::get().blocks;
+    match t {
+        Tag::String(s) => {
+            let norm = if s.contains(':') { s.clone() } else { format!("minecraft:{s}") };
+            blocks.block(&norm).map(|b| b.default_state)
+        }
+        Tag::Compound(c) => {
+            let Tag::String(s) = opt_field(c, "Name")? else { return None };
+            let norm = if s.contains(':') { s.clone() } else { format!("minecraft:{s}") };
+            let b = blocks.block(&norm)?;
+            let mut sid = b.default_state as u16;
+            if let Some(Tag::Compound(props)) = opt_field(c, "Properties") {
+                for (k, v) in props {
+                    if let Tag::String(val) = v {
+                        if let Some(next) = blocks.with_prop(sid, k, val) {
+                            sid = next;
+                        }
+                    }
+                }
+            }
+            Some(sid as u32)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves the particle registry id and encodes its Vanilla 26.3 `ParticleOptions`
+/// wire payload (immediately following the type VarInt in `ParticleTypes.STREAM_CODEC`).
+pub(crate) fn encode_particle_options(p: &ParticleArg) -> CmdResult<(u32, BytesMut)> {
+    let fail = || CmdError::key("commands.particle.failed");
+    let data = rine_data::get();
+    let type_id = data.registries.id("minecraft:particle_type", &p.id).ok_or_else(fail)?;
+    let fields: &[(String, Tag)] = match p.options.as_ref() {
+        Some(Tag::Compound(c)) => c.as_slice(),
+        Some(_) => return Err(fail()),
+        None => &[],
+    };
+    let short = p.id.strip_prefix("minecraft:").unwrap_or(&p.id);
+    let mut b = BytesMut::new();
+    match short {
+        "dust" => {
+            let rgb = opt_field(fields, "color").and_then(parse_rgb).ok_or_else(fail)?;
+            let scale = opt_field(fields, "scale").and_then(tag_f32).ok_or_else(fail)?;
+            b.w_i32(rgb);
+            b.w_f32(scale);
+        }
+        "dust_color_transition" => {
+            let from = opt_field(fields, "from_color").and_then(parse_rgb).ok_or_else(fail)?;
+            let to = opt_field(fields, "to_color").and_then(parse_rgb).ok_or_else(fail)?;
+            let scale = opt_field(fields, "scale").and_then(tag_f32).ok_or_else(fail)?;
+            b.w_i32(from);
+            b.w_i32(to);
+            b.w_f32(scale);
+        }
+        "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
+            let sid = opt_field(fields, "block_state").and_then(parse_block_state_id).ok_or_else(fail)?;
+            b.w_varint(sid as i32);
+        }
+        "item" => {
+            let item_tag = opt_field(fields, "item").ok_or_else(fail)?;
+            let (raw_id, count) = match item_tag {
+                Tag::String(s) => (s.as_str(), 1i32),
+                Tag::Compound(c) => {
+                    let Tag::String(s) = opt_field(c, "id").ok_or_else(fail)? else { return Err(fail()) };
+                    let cnt = opt_field(c, "count").and_then(tag_i32).unwrap_or(1).clamp(1, 99);
+                    (s.as_str(), cnt)
+                }
+                _ => return Err(fail()),
+            };
+            let norm = if raw_id.contains(':') { raw_id.to_string() } else { format!("minecraft:{raw_id}") };
+            if norm == "minecraft:air" {
+                return Err(fail());
+            }
+            let item_id = data.items.by_name(&norm).map(|it| it.id).ok_or_else(fail)?;
+            // `ItemStackTemplate.STREAM_CODEC`: item holder varint, count varint, empty component patch (0 added, 0 removed)
+            b.w_varint(item_id as i32);
+            b.w_varint(count);
+            b.w_varint(0);
+            b.w_varint(0);
+        }
+        "entity_effect" | "tinted_leaves" | "flash" => {
+            let argb = opt_field(fields, "color").and_then(parse_argb).ok_or_else(fail)?;
+            b.w_i32(argb);
+        }
+        "effect" | "instant_effect" => {
+            let rgb = opt_field(fields, "color").and_then(parse_rgb).unwrap_or(-1);
+            let power = opt_field(fields, "power").and_then(tag_f32).unwrap_or(1.0);
+            b.w_i32(rgb);
+            b.w_f32(power);
+        }
+        "dragon_breath" => {
+            let power = opt_field(fields, "power").and_then(tag_f32).unwrap_or(1.0);
+            b.w_f32(power);
+        }
+        "sculk_charge" => {
+            let roll = opt_field(fields, "roll").and_then(tag_f32).ok_or_else(fail)?;
+            b.w_f32(roll);
+        }
+        "shriek" => {
+            let delay = opt_field(fields, "delay").and_then(tag_i32).ok_or_else(fail)?;
+            b.w_varint(delay);
+        }
+        "vibration" => {
+            let Tag::Compound(dest) = opt_field(fields, "destination").ok_or_else(fail)? else { return Err(fail()) };
+            let Tag::String(ty) = opt_field(dest, "type").ok_or_else(fail)? else { return Err(fail()) };
+            let arrival = opt_field(fields, "arrival_in_ticks").and_then(tag_i32).ok_or_else(fail)?;
+            match ty.strip_prefix("minecraft:").unwrap_or(ty.as_str()) {
+                "block" => {
+                    let [bx, by, bz] = match opt_field(dest, "pos") {
+                        Some(Tag::IntArray(a)) if a.len() == 3 => [a[0], a[1], a[2]],
+                        Some(Tag::List(v)) if v.len() == 3 => {
+                            [tag_i32(&v[0]).ok_or_else(fail)?, tag_i32(&v[1]).ok_or_else(fail)?, tag_i32(&v[2]).ok_or_else(fail)?]
+                        }
+                        _ => return Err(fail()),
+                    };
+                    // `PositionSourceType.BLOCK` = 0, followed by `BlockPos`
+                    b.w_varint(0);
+                    b.w_pos(rine_protocol::BlockPos::new(bx, by, bz));
+                }
+                "entity" => {
+                    let eid = opt_field(dest, "source_entity").and_then(tag_i32).unwrap_or(0);
+                    let y_off = opt_field(dest, "y_offset").and_then(tag_f32).unwrap_or(0.0);
+                    // `PositionSourceType.ENTITY` = 1, entity id varint, yOffset f32
+                    b.w_varint(1);
+                    b.w_varint(eid);
+                    b.w_f32(y_off);
+                }
+                _ => return Err(fail()),
+            }
+            b.w_varint(arrival);
+        }
+        "trail" => {
+            let Tag::List(t) = opt_field(fields, "target").ok_or_else(fail)? else { return Err(fail()) };
+            if t.len() != 3 {
+                return Err(fail());
+            }
+            let x = tag_f64(&t[0]).ok_or_else(fail)?;
+            let y = tag_f64(&t[1]).ok_or_else(fail)?;
+            let z = tag_f64(&t[2]).ok_or_else(fail)?;
+            let rgb = opt_field(fields, "color").and_then(parse_rgb).ok_or_else(fail)?;
+            let duration = opt_field(fields, "duration").and_then(tag_i32).ok_or_else(fail)?;
+            b.w_f64(x);
+            b.w_f64(y);
+            b.w_f64(z);
+            b.w_i32(rgb);
+            b.w_varint(duration);
+        }
+        other if SIMPLE_PARTICLES.contains(&other) => {}
+        _ => return Err(fail()),
+    }
+    Ok((type_id, b))
 }
 
 /// `ClientboundLevelParticlesPacket` with `RandomizationType.DEFAULT`.
-fn level_particles(type_id: u32, force: bool, pos: [f64; 3], delta: [f64; 3], speed: f32, count: i32) -> BytesMut {
+fn level_particles(type_id: u32, extra: &[u8], force: bool, pos: [f64; 3], delta: [f64; 3], speed: f32, count: i32) -> BytesMut {
     packet(C_LEVEL_PARTICLES, |b| {
         b.w_varint(type_id as i32);
+        b.extend_from_slice(extra);
         b.w_bool(force); // overrideLimiter
         b.w_bool(false); // alwaysShow
         b.w_f64(pos[0]);

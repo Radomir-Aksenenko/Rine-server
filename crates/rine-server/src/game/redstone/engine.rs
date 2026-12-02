@@ -72,16 +72,64 @@ pub trait Lvl {
     fn prime_tnt(&mut self, p: BlockPos);
     /// Entities touching the box (spectators excluded).
     fn count_entities(&self, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize;
+    /// Any non-ignoring entity touching the box (`!Entity.isIgnoringBlockTriggers`).
+    fn has_trigger_entity(&self, min: [f64; 3], max: [f64; 3]) -> bool {
+        self.count_entities(min, max, false) > 0
+    }
+    /// Whether any `AbstractMinecart` intersects `[min, max]` (`DetectorRailBlock.checkPressed`).
+    fn has_minecart(&self, _min: [f64; 3], _max: [f64; 3]) -> bool {
+        false
+    }
+    /// Comparator analog output of a powered `DetectorRailBlock` (`DetectorRailBlock.getAnalogOutputSignal`).
+    fn detector_rail_signal(&self, _min: [f64; 3], _max: [f64; 3]) -> u8 {
+        0
+    }
     /// Comparator reading of a container block (chest, barrel, furnace...).
     fn container_signal(&self, p: BlockPos, st: u16) -> Option<u8>;
+    /// Comparator reading of a `ShelfBlockEntity` (`0..=7` bitmask).
+    fn shelf_signal(&self, _p: BlockPos) -> u8 {
+        0
+    }
+    /// Comparator reading of a `DecoratedPotBlockEntity` (`0..=15`).
+    fn decorated_pot_signal(&self, _p: BlockPos) -> u8 {
+        0
+    }
+    /// Comparator reading of a `CreakingHeartBlockEntity` (`0..=15`).
+    fn creaking_heart_signal(&self, _p: BlockPos) -> u8 {
+        0
+    }
     /// Players looking into a chest (trapped chest output).
     fn chest_viewers(&self, p: BlockPos) -> u8;
+    /// Whether a jukebox at `p` is currently playing a song (`JukeboxBlock.ownSignal`).
+    fn jukebox_playing(&self, _p: BlockPos) -> bool {
+        false
+    }
+    /// `SculkSensorBlockEntity.getLastVibrationFrequency` for comparator output.
+    fn sculk_sensor_frequency(&self, _p: BlockPos) -> u8 {
+        0
+    }
+    /// Called when `SculkShriekerBlock.tick` finishes its 90-tick `SHRIEKING` state.
+    fn on_shrieker_end(&mut self, _p: BlockPos) {}
+    /// Whether any `AbstractArrow` intersects the block at `pos` (`ButtonBlock.checkPressed`).
+    fn has_arrow_in(&self, _pos: BlockPos) -> bool {
+        false
+    }
+    /// Custom note block sound from a `SkullBlockEntity` above `pos` (`NoteBlock.getCustomSoundId`).
+    fn note_block_sound(&self, _pos: BlockPos) -> Option<String> {
+        None
+    }
+    /// Comparator reading of a single `ItemFrame` at `p` facing `dir` (`ComparatorBlock.getItemFrame`).
+    fn item_frame_signal(&self, _p: BlockPos, _dir: u8) -> Option<u8> {
+        None
+    }
     /// Uniform in [0, 1).
     fn rand(&mut self) -> f32;
     /// `DispenserBlock.dispenseFrom` (the default: an empty dispenser clicks).
     fn dispense(&mut self, p: BlockPos, _st: u16) {
         self.level_event(1001, p, 0);
     }
+    /// `CrafterBlock.setBlockEntityTriggered`.
+    fn crafter_set_triggered(&mut self, _p: BlockPos, _triggered: bool) {}
     /// Custom block hooks (command blocks...). Return true when handled.
     fn hook_neighbor(&mut self, _rs: &mut Rs, _p: BlockPos, _st: u16) -> bool {
         false
@@ -144,6 +192,28 @@ pub trait Lvl {
     /// Escape hatch to the whole game for behaviour the trait does not cover.
     fn game(&mut self) -> Option<&mut crate::game::Game> {
         None
+    }
+    /// Dimension this level view belongs to.
+    fn dim(&self) -> rine_world::DimensionId {
+        rine_world::DimensionId::Overworld
+    }
+    /// Player slot acting on this level, if any.
+    fn actor_slot(&self) -> Option<usize> {
+        None
+    }
+    /// Schedule a water fluid tick at `pos` (`SimpleWaterloggedBlock.updateShape`).
+    fn schedule_water_tick(&mut self, _p: BlockPos) {}
+    /// `PistonMovingBlockEntity.moveCollidedEntities` + `moveStuckEntities`.
+    #[allow(clippy::too_many_arguments)]
+    fn piston_push_entities(
+        &mut self,
+        _pos: BlockPos,
+        _moved_state: u16,
+        _dir: u8,
+        _extending: bool,
+        _old_progress: f32,
+        _new_progress: f32,
+    ) {
     }
 }
 
@@ -289,6 +359,44 @@ impl Rs {
         }
         self.heap.push(Reverse(Tick { due, prio: pr, sub: self.sub, pos, block: blk }));
         self.sub += 1;
+    }
+
+    /// Snapshot pending and parked block ticks belonging to chunk `(cx, cz)` for Anvil persistence.
+    pub fn snapshot_chunk_ticks(&self, cx: i32, cz: i32, now: u64) -> Vec<rine_world::chunk::SavedTick> {
+        let blocks = &rine_data::get().blocks.blocks;
+        let mut out = Vec::new();
+        let mut push_tick = |t: &Tick| {
+            let Some(bi) = blocks.get(t.block as usize) else { return };
+            out.push(rine_world::chunk::SavedTick {
+                id: bi.name.clone(),
+                x: t.pos.x,
+                y: t.pos.y,
+                z: t.pos.z,
+                delay: (t.due as i64 - now as i64).max(0) as i32,
+                priority: t.prio as i32,
+            });
+        };
+        for Reverse(t) in &self.heap {
+            if (t.pos.x >> 4) == cx && (t.pos.z >> 4) == cz {
+                push_tick(t);
+            }
+        }
+        if let Some(list) = self.parked.get(&(cx, cz)) {
+            for t in list {
+                push_tick(t);
+            }
+        }
+        out
+    }
+
+    /// Remove all pending and parked block ticks belonging to chunk `(cx, cz)`.
+    pub fn clear_chunk_ticks(&mut self, cx: i32, cz: i32) {
+        self.parked.remove(&(cx, cz));
+        let before = self.pending.len();
+        self.pending.retain(|(p, _)| (p.x >> 4) != cx || (p.z >> 4) != cz);
+        if self.pending.len() != before {
+            self.heap.retain(|Reverse(t)| (t.pos.x >> 4) != cx || (t.pos.z >> 4) != cz);
+        }
     }
 
     /// A chunk loaded: its overdue ticks run in the next tick pass, in the
@@ -845,9 +953,39 @@ pub fn is_signal_source(rs: &Rs, st: u16) -> bool {
         | K::Daylight
         | K::Target
         | K::Lectern
+        | K::Jukebox
         | K::TrappedChest
         | K::TripwireHook
-        | K::DetectorRail => true,
+        | K::DetectorRail
+        | K::LightningRod
+        | K::SculkSensor { .. } => true,
+        _ => false,
+    }
+}
+/// `Block.defaultBlockState().isSignalSource()` by block id.
+#[inline]
+pub fn is_block_signal_source(rs: &Rs, blk: u16) -> bool {
+    match block_kind(blk) {
+        K::Wire => rs.wire_signals,
+        K::Lever
+        | K::Button(_)
+        | K::Plate { .. }
+        | K::Weighted(_)
+        | K::Torch
+        | K::WallTorch
+        | K::Repeater
+        | K::Comparator
+        | K::Observer
+        | K::RedstoneBlock
+        | K::Daylight
+        | K::Target
+        | K::Lectern
+        | K::Jukebox
+        | K::TrappedChest
+        | K::TripwireHook
+        | K::DetectorRail
+        | K::LightningRod
+        | K::SculkSensor { .. } => true,
         _ => false,
     }
 }
@@ -891,7 +1029,7 @@ pub fn block_signal<L: Lvl>(rs: &Rs, l: &L, st: u16, pos: BlockPos, dir: u8) -> 
                 }
             }
         }
-        K::Lever | K::Button(_) | K::Lectern | K::TripwireHook | K::DetectorRail => pw(on(st, P::Powered)),
+        K::Lever | K::Button(_) | K::Lectern | K::TripwireHook | K::DetectorRail | K::LightningRod => pw(on(st, P::Powered)),
         K::Plate { .. } | K::Weighted(_) => plate_signal(st),
         K::Torch => pw(on(st, P::Lit) && dir != UP),
         K::WallTorch => pw(on(st, P::Lit) && get(st, P::Facing) != dir),
@@ -906,6 +1044,14 @@ pub fn block_signal<L: Lvl>(rs: &Rs, l: &L, st: u16, pos: BlockPos, dir: u8) -> 
         K::RedstoneBlock => 15,
         K::Daylight | K::Target => get(st, P::Power),
         K::TrappedChest => l.chest_viewers(pos).min(15),
+        K::Jukebox => pw(l.jukebox_playing(pos)),
+        K::SculkSensor { calibrated } => {
+            if calibrated && dir == get(st, P::Facing) {
+                0
+            } else {
+                get(st, P::Power)
+            }
+        }
         _ => 0,
     }
 }
@@ -945,7 +1091,14 @@ pub fn block_direct_signal<L: Lvl>(rs: &Rs, l: &L, st: u16, pos: BlockPos, dir: 
                 0
             }
         }
-        K::TripwireHook => pw(on(st, P::Powered) && get(st, P::Facing) == dir),
+        K::TripwireHook | K::LightningRod => pw(on(st, P::Powered) && get(st, P::Facing) == dir),
+        K::SculkSensor { .. } => {
+            if dir == UP {
+                block_signal(rs, l, st, pos, dir)
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
 }
@@ -986,6 +1139,18 @@ fn analog_table() -> &'static [u8] {
                     }
                     "respawn_anchor" => ((num(st, "charges") as f32 / 4.0) * 15.0).floor() as u8,
                     "beehive" | "bee_nest" => num(st, "honey_level") as u8,
+                    "detector_rail" => 0xFD,
+                    "sculk_sensor" | "calibrated_sculk_sensor" => 0xFC,
+                    "decorated_pot" => 0xFA,
+                    "creaking_heart" => 0xF9,
+                    _ if n.ends_with("_shelf") => 0xFB,
+                    _ if n.ends_with("copper_golem_statue") => match b.get_prop(st, "copper_golem_pose") {
+                        Some("standing") => 1,
+                        Some("sitting") => 2,
+                        Some("running") => 3,
+                        Some("star") => 4,
+                        _ => 1,
+                    },
                     _ if n.ends_with("copper_bulb") => 0xFE,
                     _ => 0xFF,
                 }
@@ -1003,9 +1168,38 @@ fn instrument_table() -> &'static [&'static str] {
     })
 }
 
-/// `getAnalogOutputSignal`.
+/// `getAnalogOutputSignal` (default directionless entry point for tests/callers).
 pub fn analog_output<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> u8 {
+    analog_output_dir(l, st, pos, opposite(get(st, P::Facing)))
+}
+
+/// `BlockState.getAnalogOutputSignal(level, pos, direction)`.
+pub fn analog_output_dir<L: Lvl>(l: &L, st: u16, pos: BlockPos, dir: u8) -> u8 {
     match analog_table().get(st as usize).copied().unwrap_or(0xFF) {
+        0xF9 => l.creaking_heart_signal(pos),
+        0xFA => l.decorated_pot_signal(pos),
+        0xFB => {
+            if dir == opposite(get(st, P::Facing)) {
+                l.shelf_signal(pos)
+            } else {
+                0
+            }
+        }
+        0xFC => {
+            if get(st, P::SculkSensorPhase) == SCULK_PHASE_ACTIVE {
+                l.sculk_sensor_frequency(pos)
+            } else {
+                0
+            }
+        }
+        0xFD => {
+            if on(st, P::Powered) {
+                let (min, max) = super::rails::detector_search_bb(pos);
+                l.detector_rail_signal(min, max)
+            } else {
+                0
+            }
+        }
         0xFE => {
             if on(l.get(pos), P::Lit) {
                 15
@@ -1098,8 +1292,7 @@ pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
             }
         }
         K::Tnt => {
-            if has_neighbor_signal(rs, l, pos) {
-                prime(l, pos);
+            if has_neighbor_signal(rs, l, pos) && prime(l, pos) {
                 remove_block(rs, l, pos, false);
             }
         }
@@ -1134,6 +1327,18 @@ pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
                 set_block(rs, l, pos, setb(st, P::Triggered, false), fl::CLIENTS | fl::INVISIBLE, UPDATE_LIMIT);
             }
         }
+        K::Crafter => {
+            let sig = has_neighbor_signal(rs, l, pos);
+            let trig = on(st, P::Triggered);
+            if sig && !trig {
+                schedule(rs, l, pos, block(st), 4, prio::NORMAL);
+                set_block(rs, l, pos, setb(st, P::Triggered, true), fl::CLIENTS, UPDATE_LIMIT);
+                l.crafter_set_triggered(pos, true);
+            } else if !sig && trig {
+                set_block(rs, l, pos, setb(setb(st, P::Triggered, false), P::Crafting, false), fl::CLIENTS, UPDATE_LIMIT);
+                l.crafter_set_triggered(pos, false);
+            }
+        }
         K::Piston { .. } => piston::check_if_extend(rs, l, pos, st),
         K::PistonHead => {
             if piston::head_can_survive(l, st, pos) {
@@ -1142,11 +1347,32 @@ pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
             }
         }
         K::PoweredRail | K::ActivatorRail | K::Rail | K::DetectorRail => {
-            let _ = piston;
-            super::rails::neighbor_changed(rs, l, st, pos, from);
+            super::rails::neighbor_changed(rs, l, st, pos, from, piston);
         }
         K::Daylight => {
             rs.daylight.insert(pos);
+        }
+        K::Skull => {
+            let sig = has_neighbor_signal(rs, l, pos);
+            if sig != on(st, P::Powered) {
+                set_block(rs, l, pos, setb(st, P::Powered, sig), fl::CLIENTS, UPDATE_LIMIT);
+            }
+        }
+        K::Shelf => {
+            let sig = has_neighbor_signal(rs, l, pos);
+            if sig != on(st, P::Powered) {
+                let mut ns = setb(st, P::Powered, sig);
+                if !sig {
+                    ns = set(ns, P::SideChain, 0);
+                }
+                set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
+                let snd = if sig {
+                    crate::game::blocks::shelf::SOUND_ACTIVATE
+                } else {
+                    crate::game::blocks::shelf::SOUND_DEACTIVATE
+                };
+                l.sound(snd, pos, 1.0, 1.0, CAT_BLOCKS, false);
+            }
         }
         _ => {}
     }
@@ -1181,10 +1407,7 @@ fn tick_block<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
         }
         K::Button(_) => {
             if on(st, P::Powered) {
-                // no arrows in the world: the button is released
-                set_block(rs, l, pos, setb(st, P::Powered, false), fl::ALL, UPDATE_LIMIT);
-                attached_update_neighbours(rs, l, pos, st);
-                button_sound(l, st, pos, false);
+                button_check_pressed(rs, l, pos, st);
             }
         }
         K::Plate { .. } | K::Weighted(_) => {
@@ -1198,13 +1421,61 @@ fn tick_block<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
                 set_block(rs, l, pos, set(st, P::Power, 0), fl::ALL, UPDATE_LIMIT);
             }
         }
-        K::Dispenser | K::Dropper => l.dispense(pos, st),
+        K::Tripwire => {
+            let mut h = TripwireHost(rs, l);
+            super::tripwire::wire_tick(&mut h, pos, st);
+        }
+        K::TripwireHook => {
+            let mut h = TripwireHost(rs, l);
+            super::tripwire::hook_tick(&mut h, pos, st);
+        }
+        K::Dispenser | K::Dropper | K::Crafter => l.dispense(pos, st),
+        K::LightningRod => {
+            if on(st, P::Powered) {
+                set_block(rs, l, pos, setb(st, P::Powered, false), fl::ALL, UPDATE_LIMIT);
+                update_neighbors_at(rs, l, rel(pos, opposite(get(st, P::Facing))), block(st));
+            }
+        }
+        K::Lectern => {
+            // `LecternBlock.tick` -> `changePowered(level, pos, state, false)`.
+            if on(st, P::Powered) {
+                set_block(rs, l, pos, setb(st, P::Powered, false), fl::ALL, UPDATE_LIMIT);
+                update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+            }
+        }
+        K::DetectorRail => super::rails::detector_tick(rs, l, pos, st),
+        K::SculkSensor { .. } => {
+            let phase = get(st, P::SculkSensorPhase);
+            if phase == SCULK_PHASE_ACTIVE {
+                // `SculkSensorBlock.deactivate`
+                let ns = set(set(st, P::SculkSensorPhase, SCULK_PHASE_COOLDOWN), P::Power, 0);
+                set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
+                schedule(rs, l, pos, block(st), 10, prio::NORMAL);
+                update_neighbors_at(rs, l, pos, block(st));
+                update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+            } else if phase == SCULK_PHASE_COOLDOWN {
+                // `SculkSensorBlock.tick` (COOLDOWN -> INACTIVE)
+                let ns = set(st, P::SculkSensorPhase, SCULK_PHASE_INACTIVE);
+                set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
+                if !on(st, P::Waterlogged) {
+                    let pitch = l.rand() * 0.2 + 0.8;
+                    l.sound("minecraft:block.sculk_sensor.clicking_stop", pos, 1.0, pitch, 4, false);
+                }
+            }
+        }
+        K::SculkShrieker => {
+            // `SculkShriekerBlock.tick`
+            if on(st, P::Shrieking) {
+                set_block(rs, l, pos, setb(st, P::Shrieking, false), fl::ALL, UPDATE_LIMIT);
+                l.on_shrieker_end(pos);
+            }
+        }
         _ => {}
     }
 }
 
 /// `BlockState.onPlace`.
-pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16, _piston: bool) {
+pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16, piston: bool) {
     let changed = block(old) != block(st);
     match kind(st) {
         K::Wire => {
@@ -1236,8 +1507,7 @@ pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16
             }
         }
         K::Tnt => {
-            if changed && has_neighbor_signal(rs, l, pos) {
-                prime(l, pos);
+            if changed && has_neighbor_signal(rs, l, pos) && prime(l, pos) {
                 remove_block(rs, l, pos, false);
             }
         }
@@ -1261,7 +1531,34 @@ pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16
         }
         K::Rail | K::PoweredRail | K::ActivatorRail | K::DetectorRail => {
             if changed {
-                super::rails::on_place(rs, l, st, pos);
+                super::rails::on_place(rs, l, st, pos, piston);
+            }
+        }
+        K::Tripwire => {
+            if changed {
+                let mut h = TripwireHost(rs, l);
+                super::tripwire::wire_update_source(&mut h, pos, st);
+            }
+        }
+        K::LightningRod => {
+            if changed && on(st, P::Powered) && !has_scheduled(rs, pos, block(st)) {
+                schedule(rs, l, pos, block(st), 8, prio::NORMAL);
+            }
+        }
+        K::SculkSensor { .. } => {
+            // `SculkSensorBlock.onPlace`
+            if changed && get(st, P::Power) > 0 && !has_scheduled(rs, pos, block(st)) {
+                set_block(rs, l, pos, set(st, P::Power, 0), fl::CLIENTS | fl::KNOWN_SHAPE, UPDATE_LIMIT);
+            }
+        }
+        K::Shelf => {
+            let updates = if on(st, P::Powered) {
+                crate::game::blocks::shelf::plan_power_up(&|q| l.get(q), pos, st, old)
+            } else {
+                crate::game::blocks::shelf::plan_power_down(&|q| l.get(q), pos, st)
+            };
+            for (up, ust) in updates {
+                set_block(rs, l, up, ust, fl::ALL, UPDATE_LIMIT);
             }
         }
         _ => crate::game::blocks::on_place(rs, l, st, pos, old),
@@ -1312,6 +1609,41 @@ pub fn after_removal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, pis
             }
         }
         K::Rail | K::PoweredRail | K::ActivatorRail | K::DetectorRail => super::rails::after_removal(rs, l, st, pos, piston),
+        K::Tripwire => {
+            let mut h = TripwireHost(rs, l);
+            super::tripwire::wire_after_removal(&mut h, st, pos, piston);
+        }
+        K::TripwireHook => {
+            let mut h = TripwireHost(rs, l);
+            super::tripwire::hook_after_removal(&mut h, st, pos, piston);
+        }
+        K::LightningRod => {
+            if on(st, P::Powered) {
+                update_neighbors_at(rs, l, rel(pos, opposite(get(st, P::Facing))), block(st));
+            }
+        }
+        K::Lectern => {
+            // `LecternBlock.affectNeighborsAfterRemoval`
+            if on(st, P::Powered) {
+                update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+            }
+            update_comparators(rs, l, pos, block(st));
+        }
+        K::SculkSensor { .. } => {
+            // `SculkSensorBlock.affectNeighborsAfterRemoval`
+            if get(st, P::SculkSensorPhase) == SCULK_PHASE_ACTIVE {
+                update_neighbors_at(rs, l, pos, block(st));
+                update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+            }
+            update_comparators(rs, l, pos, block(st));
+        }
+        K::Shelf => {
+            let updates = crate::game::blocks::shelf::plan_power_down(&|q| l.get(q), pos, st);
+            for (up, ust) in updates {
+                set_block(rs, l, up, ust, fl::ALL, UPDATE_LIMIT);
+            }
+            update_comparators(rs, l, pos, block(st));
+        }
         _ => {
             if has_analog(st) {
                 update_comparators(rs, l, pos, block(st));
@@ -1412,6 +1744,8 @@ fn update_shape_redstone<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos,
                 st
             }
         }
+        K::Tripwire => super::tripwire::wire_update_shape(st, dir, nst),
+        K::TripwireHook => super::tripwire::hook_update_shape(&LvlView(l), st, pos, dir),
         _ => st,
     }
 }
@@ -1425,6 +1759,90 @@ pub fn update_from_neighbour_shapes<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos
         s = update_shape(rs, l, s, pos, d, np, ns);
     }
     s
+}
+
+/// `LightningRodBlock.onLightningStrike`: powers the rod, notifies neighbors on
+/// the attached face, schedules the 8-tick unpower tick, and emits electric sparks.
+pub fn lightning_rod_strike<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
+    let st = l.get(pos);
+    if kind(st) != K::LightningRod {
+        return;
+    }
+    set_block(rs, l, pos, setb(st, P::Powered, true), fl::ALL, UPDATE_LIMIT);
+    update_neighbors_at(rs, l, rel(pos, opposite(get(st, P::Facing))), block(st));
+    schedule(rs, l, pos, block(st), 8, prio::NORMAL);
+    // `Direction.Axis.ordinal()`: X=0, Y=1, Z=2 (`data::axis` is 0=Y, 1=Z, 2=X).
+    let axis_ord = match get(st, P::Facing) {
+        WEST | EAST => 0,
+        DOWN | UP => 1,
+        _ => 2,
+    };
+    l.level_event(3002, pos, axis_ord);
+}
+
+/// `SculkSensorBlock.activate`: sets `PHASE=ACTIVE`, `POWER=power`, schedules
+/// `30` ticks (`10` for calibrated), updates neighbors at `pos` and `pos.below()`,
+/// and plays `SCULK_CLICKING` if not waterlogged.
+pub fn sculk_sensor_activate<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, power: u8) -> bool {
+    let st = l.get(pos);
+    let K::SculkSensor { calibrated } = kind(st) else { return false };
+    if get(st, P::SculkSensorPhase) != SCULK_PHASE_INACTIVE {
+        return false;
+    }
+    let ns = set(set(st, P::SculkSensorPhase, SCULK_PHASE_ACTIVE), P::Power, power.clamp(1, 15));
+    set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
+    let active_ticks = if calibrated { 10 } else { 30 };
+    schedule(rs, l, pos, block(st), active_ticks, prio::NORMAL);
+    update_neighbors_at(rs, l, pos, block(st));
+    update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+    if !on(st, P::Waterlogged) {
+        let pitch = l.rand() * 0.2 + 0.8;
+        l.sound("minecraft:block.sculk_sensor.clicking", pos, 1.0, pitch, 4, false);
+    }
+    true
+}
+
+/// `SculkShriekerBlockEntity.shriek` block-state and 90-tick schedule step.
+pub fn sculk_shrieker_start<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
+    let st = l.get(pos);
+    if kind(st) != K::SculkShrieker {
+        return;
+    }
+    set_block(rs, l, pos, setb(st, P::Shrieking, true), fl::CLIENTS, UPDATE_LIMIT);
+    schedule(rs, l, pos, block(st), 90, prio::NORMAL);
+}
+
+/// `LecternBlock.resetBookState`: sets `powered=false, has_book`, updates neighbors below and comparators.
+pub fn lectern_reset_book_state<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, has_book: bool) {
+    let st = l.get(pos);
+    if kind(st) != K::Lectern {
+        return;
+    }
+    let next = crate::game::blocks::lectern::with_book_and_powered(st, has_book, false);
+    set_block(rs, l, pos, next, fl::ALL, UPDATE_LIMIT);
+    update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+    update_comparators(rs, l, pos, block(st));
+}
+
+/// `LecternBlock.signalPageChange`: sets `powered=true`, updates neighbors below,
+/// schedules the 2-tick unpower impulse, emits `SOUND_PAGE_TURN` (1043), and updates comparators.
+pub fn lectern_signal_page_change<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
+    let st = l.get(pos);
+    if kind(st) != K::Lectern {
+        return;
+    }
+    set_block(rs, l, pos, setb(st, P::Powered, true), fl::ALL, UPDATE_LIMIT);
+    update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+    schedule(
+        rs,
+        l,
+        pos,
+        block(st),
+        crate::game::blocks::lectern::PAGE_CHANGE_IMPULSE_TICKS,
+        prio::NORMAL,
+    );
+    l.level_event(crate::game::blocks::lectern::LEVEL_EVENT_PAGE_TURN, pos, 0);
+    update_comparators(rs, l, pos, block(st));
 }
 
 // ------------------------------------------------------------------ wire
@@ -1654,12 +2072,19 @@ fn comparator_input<L: Lvl>(rs: &Rs, l: &L, pos: BlockPos, st: u16) -> u8 {
     let tp = rel(pos, f);
     let ts = l.get(tp);
     if has_analog(ts) {
-        r = analog_output(l, ts, tp);
+        r = analog_output_dir(l, ts, tp, opposite(f));
     } else if r < 15 && conductor(ts) {
         let tp2 = rel(tp, f);
         let ts2 = l.get(tp2);
-        if has_analog(ts2) {
-            r = analog_output(l, ts2, tp2);
+        let frame = l.item_frame_signal(tp2, f);
+        let blk = if has_analog(ts2) { Some(analog_output_dir(l, ts2, tp2, opposite(f))) } else { None };
+        if let Some(best) = match (frame, blk) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        } {
+            r = best;
         }
     }
     r
@@ -1869,6 +2294,58 @@ pub fn lever_pull<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     l.sound("block.lever.click", pos, 0.3, if on(ns, P::Powered) { 0.6 } else { 0.5 }, CAT_BLOCKS, false);
 }
 
+/// Whether a button block is wooden (`BlockSetType.canButtonBeActivatedByArrows`).
+#[inline]
+pub fn button_can_arrow(st: u16) -> bool {
+    matches!(t().set[block(st) as usize], Set::Wooden | Set::Cherry | Set::Bamboo | Set::Nether)
+}
+
+/// `ButtonBlock.checkPressed`: wooden buttons stay pressed while an arrow intersects them.
+pub fn button_check_pressed<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
+    let K::Button(ticks) = kind(st) else { return };
+    let should_press = button_can_arrow(st) && l.has_arrow_in(pos);
+    let was_pressed = on(st, P::Powered);
+    if should_press != was_pressed {
+        set_block(rs, l, pos, setb(st, P::Powered, should_press), fl::ALL, UPDATE_LIMIT);
+        attached_update_neighbours(rs, l, pos, st);
+        button_sound(l, st, pos, should_press);
+    }
+    if should_press {
+        schedule(rs, l, pos, block(st), ticks as u32, prio::NORMAL);
+    }
+}
+
+/// `TargetBlock.onProjectileHit` -> `updateRedstoneOutput`: power 1..=15 by hit distance from face center,
+/// 20 ticks for arrows/tridents, 8 ticks for other projectiles.
+pub fn target_projectile_hit<L: Lvl>(
+    rs: &mut Rs,
+    l: &mut L,
+    pos: BlockPos,
+    st: u16,
+    face: u8,
+    hit_pos: [f64; 3],
+    is_arrow: bool,
+) -> u8 {
+    if kind(st) != K::Target {
+        return 0;
+    }
+    let fx = (hit_pos[0] - hit_pos[0].floor() - 0.5).abs();
+    let fy = (hit_pos[1] - hit_pos[1].floor() - 0.5).abs();
+    let fz = (hit_pos[2] - hit_pos[2].floor() - 0.5).abs();
+    let dist = match face {
+        DOWN | UP => fx.max(fz),
+        NORTH | SOUTH => fx.max(fy),
+        _ => fy.max(fz),
+    };
+    let power = ((15.0 * ((0.5 - dist) / 0.5).clamp(0.0, 1.0)).ceil() as u8).max(1);
+    let duration = if is_arrow { 20 } else { 8 };
+    if !has_scheduled(rs, pos, block(st)) {
+        set_block(rs, l, pos, set(st, P::Power, power), fl::ALL, UPDATE_LIMIT);
+        schedule(rs, l, pos, block(st), duration, prio::NORMAL);
+    }
+    power
+}
+
 /// `ButtonBlock.press`.
 pub fn button_press<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     let K::Button(ticks) = kind(st) else { return };
@@ -1975,8 +2452,13 @@ pub fn plate_entity_inside<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u1
 
 // ------------------------------------------------------------------ misc blocks
 
-fn prime<L: Lvl>(l: &mut L, pos: BlockPos) {
+/// `TntBlock.prime`: returns false when `tnt_explodes` is disabled so the TNT block stays intact.
+fn prime<L: Lvl>(l: &mut L, pos: BlockPos) -> bool {
+    if l.rules().is_some_and(|r| !r.bool_at(crate::game::cmd::rules::IDX_TNT_EXPLODES)) {
+        return false;
+    }
     l.prime_tnt(pos);
+    true
 }
 
 fn copper_bulb_flip<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
@@ -2109,16 +2591,51 @@ fn play_note<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     }
 }
 
+/// Sound event id for a non-custom `NoteBlockInstrument` (`NoteBlockInstrument.java:9-34`).
+pub(crate) fn note_sound_for_instrument(ins: &str) -> (&'static str, bool) {
+    match ins {
+        "zombie" => ("block.note_block.imitate.zombie", false),
+        "skeleton" => ("block.note_block.imitate.skeleton", false),
+        "creeper" => ("block.note_block.imitate.creeper", false),
+        "dragon" => ("block.note_block.imitate.ender_dragon", false),
+        "wither_skeleton" => ("block.note_block.imitate.wither_skeleton", false),
+        "piglin" => ("block.note_block.imitate.piglin", false),
+        "basedrum" => ("block.note_block.basedrum", true),
+        "snare" => ("block.note_block.snare", true),
+        "hat" => ("block.note_block.hat", true),
+        "bass" => ("block.note_block.bass", true),
+        "flute" => ("block.note_block.flute", true),
+        "bell" => ("block.note_block.bell", true),
+        "guitar" => ("block.note_block.guitar", true),
+        "chime" => ("block.note_block.chime", true),
+        "xylophone" => ("block.note_block.xylophone", true),
+        "iron_xylophone" => ("block.note_block.iron_xylophone", true),
+        "cow_bell" => ("block.note_block.cow_bell", true),
+        "didgeridoo" => ("block.note_block.didgeridoo", true),
+        "bit" => ("block.note_block.bit", true),
+        "banjo" => ("block.note_block.banjo", true),
+        "pling" => ("block.note_block.pling", true),
+        "trumpet" => ("block.note_block.trumpet", true),
+        "trumpet_exposed" => ("block.note_block.trumpet_exposed", true),
+        "trumpet_oxidized" => ("block.note_block.trumpet_oxidized", true),
+        "trumpet_weathered" => ("block.note_block.trumpet_weathered", true),
+        _ => ("block.note_block.harp", true),
+    }
+}
+
 /// `NoteBlock.triggerEvent`.
 fn note_event<L: Lvl>(l: &mut L, st: u16, pos: BlockPos) -> bool {
     let ins = instrument_name(st);
     if ins == "custom_head" {
-        return false;
+        let Some(sound_id) = l.note_block_sound(pos) else {
+            return false;
+        };
+        l.sound(&sound_id, pos, 3.0, 1.0, CAT_RECORDS, false);
+        return true;
     }
-    let tunable = !matches!(ins, "zombie" | "skeleton" | "creeper" | "dragon" | "wither_skeleton" | "piglin");
+    let (name, tunable) = note_sound_for_instrument(ins);
     let pitch = if tunable { 2f32.powf((get(st, P::Note) as f32 - 12.0) / 12.0) } else { 1.0 };
-    let name = format!("block.note_block.{ins}");
-    l.sound(&name, pos, 3.0, pitch, CAT_RECORDS, false);
+    l.sound(name, pos, 3.0, pitch, CAT_RECORDS, false);
     true
 }
 
@@ -2281,7 +2798,16 @@ pub fn placed_by<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
             }
         }
         K::Piston { .. } => piston::check_if_extend(rs, l, pos, st),
-        _ => {}
+        K::Crafter => {
+            if on(st, P::Triggered) {
+                schedule(rs, l, pos, block(st), 4, prio::NORMAL);
+            }
+        }
+        K::TripwireHook => {
+            let mut h = TripwireHost(rs, l);
+            super::tripwire::hook_placed_by(&mut h, pos, st);
+        }
+        _ => crate::game::blocks::placed_by(rs, l, st, pos),
     }
 }
 
@@ -2304,16 +2830,76 @@ pub fn placement_state<L: Lvl>(rs: &Rs, l: &L, pos: BlockPos, st: u16) -> u16 {
             }
         }
         K::Note => note_with_instrument(l, st, pos),
+        K::Crafter => setb(st, P::Triggered, has_neighbor_signal(rs, l, pos)),
+        K::Skull | K::Shelf => setb(st, P::Powered, has_neighbor_signal(rs, l, pos)),
+        K::Tripwire => super::tripwire::wire_placement(&LvlView(l), pos),
         _ => st,
     }
 }
 
-/// Players and other entities standing in pressure plates (vanilla
+/// Players and other entities standing in pressure plates or tripwires (vanilla
 /// `entityInside` from the entity movement pass).
 pub fn entity_inside<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
     let st = l.get(pos);
-    if matches!(kind(st), K::Plate { .. } | K::Weighted(_)) {
-        plate_entity_inside(rs, l, pos, st);
+    match kind(st) {
+        K::Plate { .. } | K::Weighted(_) => plate_entity_inside(rs, l, pos, st),
+        K::Tripwire => {
+            let mut h = TripwireHost(rs, l);
+            super::tripwire::wire_entity_inside(&mut h, pos, st);
+        }
+        K::DetectorRail => super::rails::detector_entity_inside(rs, l, pos, st),
+        K::Button(_) => {
+            if !on(st, P::Powered) && button_can_arrow(st) {
+                button_check_pressed(rs, l, pos, st);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct LvlView<'a, L>(&'a L);
+
+impl<L: Lvl> super::tripwire::BlockView for LvlView<'_, L> {
+    #[inline]
+    fn get(&self, pos: BlockPos) -> u16 {
+        self.0.get(pos)
+    }
+}
+
+struct TripwireHost<'a, L>(&'a mut Rs, &'a mut L);
+
+impl<L: Lvl> super::tripwire::Host for TripwireHost<'_, L> {
+    #[inline]
+    fn get(&self, pos: BlockPos) -> u16 {
+        self.1.get(pos)
+    }
+    #[inline]
+    fn set_block(&mut self, pos: BlockPos, st: u16) {
+        set_block(self.0, self.1, pos, st, fl::ALL, UPDATE_LIMIT);
+    }
+    #[inline]
+    fn schedule_tick(&mut self, pos: BlockPos, blk: u16, delay: u32) {
+        schedule(self.0, self.1, pos, blk, delay, prio::NORMAL);
+    }
+    #[inline]
+    fn has_scheduled_tick(&self, pos: BlockPos, blk: u16) -> bool {
+        has_scheduled(self.0, pos, blk)
+    }
+    #[inline]
+    fn update_neighbors(&mut self, pos: BlockPos, blk: u16) {
+        update_neighbors_at(self.0, self.1, pos, blk);
+    }
+    #[inline]
+    fn has_trigger_entity(&self, min: [f64; 3], max: [f64; 3]) -> bool {
+        self.1.has_trigger_entity(min, max)
+    }
+    #[inline]
+    fn sound(&mut self, name: &str, pos: BlockPos, vol: f32, pitch: f32) {
+        self.1.sound(name, pos, vol, pitch, CAT_BLOCKS, false);
+    }
+    #[inline]
+    fn rand(&mut self) -> f32 {
+        self.1.rand()
     }
 }
 

@@ -40,14 +40,32 @@ pub const ROLE_ENDERMAN: u64 = 1 << 28;
 pub const ROLE_FOX: u64 = 1 << 29;
 pub const ROLE_CHICKEN: u64 = 1 << 30;
 pub const ROLE_SPIDER: u64 = 1 << 31;
+pub const ROLE_GUARDIAN_PREY: u64 = 1 << 32;
 // Runtime state bits (bits 48..63)
 pub const ROLE_BABY: u64 = 1 << 48;
 pub const ROLE_ADULT: u64 = 1 << 49;
 pub const ROLE_BREEDING: u64 = 1 << 50;
 pub const ROLE_ANGRY: u64 = 1 << 51;
-#[allow(dead_code)]
 pub const ROLE_TAMED: u64 = 1 << 52;
+pub const ROLE_PANICKING: u64 = 1 << 53;
+pub const ROLE_SITTING: u64 = 1 << 54;
 pub const ROLE_LIVING_ANY: u64 = 1 << 63;
+
+pub const FOOD_WHEAT: u16 = 1 << 0;
+pub const FOOD_PIG: u16 = 1 << 1;
+pub const FOOD_SEEDS: u16 = 1 << 2;
+pub const FOOD_RABBIT: u16 = 1 << 3;
+pub const FOOD_HORSE: u16 = 1 << 4;
+pub const FOOD_LLAMA: u16 = 1 << 5;
+pub const FOOD_FISH: u16 = 1 << 6;
+pub const FOOD_FLOWER: u16 = 1 << 7;
+pub const FOOD_SEAGRASS: u16 = 1 << 8;
+pub const FOOD_BAMBOO: u16 = 1 << 9;
+pub const FOOD_STRIDER: u16 = 1 << 10;
+pub const FOOD_CARROT_STICK: u16 = 1 << 11;
+pub const FOOD_RED_MUSHROOM: u16 = 1 << 12;
+pub const FOOD_ARMADILLO: u16 = 1 << 13;
+pub const FOOD_CAMEL: u16 = 1 << 14;
 
 /// Vanilla `net.minecraft.world.entity.MobCategory`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -190,7 +208,17 @@ pub struct MobProfile {
     #[allow(dead_code)]
     pub attack_speed_mod: f32,
     pub stroll_speed_mod: f32,
-    pub tempt_food_mask: u8,
+    /// Vanilla `SmoothSwimmingMoveControl` outside-water speed multiplier (`1.0` for regular land mobs,
+    /// `0.1` for Frog/Dolphin/Tadpole, `0.5` for Axolotl, `0.0` for pure swimmers/fish/squid).
+    pub land_speed_mult: f32,
+    /// SynchedEntityData index for `DATA_BABY_ID` (`0` = cannot be baby, `16` = AgeableMob/Zombie/Zoglin, `17` = Piglin).
+    pub baby_meta_idx: u8,
+    /// True for baby-capable `AgeableMob` subclasses that serialize `Age` (int, -24000..0) and grow up;
+    /// false for `Zombie`/`Piglin`/`Zoglin` which serialize `IsBaby` (bool) and never grow up.
+    pub uses_age_nbt: bool,
+    /// Vanilla `SPEED_MODIFIER_BABY`: `1.5` for Zombie family, `1.2` for Piglin, `1.0` for all other mobs.
+    pub baby_speed_mult: f32,
+    pub tempt_food_mask: u16,
     pub nav_mode: NavMode,
     pub role_mask: u64,
 }
@@ -221,6 +249,10 @@ impl MobProfile {
         xp_reward: 0,
         attack_speed_mod: 1.0,
         stroll_speed_mod: 1.0,
+        land_speed_mult: 1.0,
+        baby_meta_idx: 0,
+        uses_age_nbt: false,
+        baby_speed_mult: 1.0,
         tempt_food_mask: 0,
         nav_mode: NavMode::Ground,
         role_mask: 0,
@@ -274,10 +306,39 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
         xp_reward: if category == MobCategory::Monster { 5 } else { 1 },
         attack_speed_mod: 1.0,
         stroll_speed_mod: 1.0,
+        land_speed_mult: 1.0,
+        baby_meta_idx: 0,
+        uses_age_nbt: false,
+        baby_speed_mult: 1.0,
         tempt_food_mask: 0,
         nav_mode: NavMode::Ground,
         role_mask,
     };
+
+    // Vanilla 26.3 baby capability (`AgeableMob.canBeABaby`, `Zombie`, `Piglin`, `Zoglin`).
+    match name {
+        "cow" | "mooshroom" | "pig" | "sheep" | "chicken" | "rabbit" | "horse" | "donkey"
+        | "mule" | "skeleton_horse" | "zombie_horse" | "camel" | "llama" | "trader_llama"
+        | "wolf" | "cat" | "ocelot" | "fox" | "polar_bear" | "panda" | "turtle" | "goat"
+        | "sniffer" | "armadillo" | "strider" | "bee" | "hoglin" | "villager" | "squid"
+        | "glow_squid" | "dolphin" | "axolotl" | "nautilus" | "happy_ghast" | "sulfur_cube" => {
+            p.baby_meta_idx = 16;
+            p.uses_age_nbt = true;
+        }
+        "zombie" | "zombie_villager" | "husk" | "drowned" | "zombified_piglin" => {
+            p.baby_meta_idx = 16;
+            p.baby_speed_mult = 1.5;
+        }
+        "piglin" => {
+            // `Piglin` extends `AbstractPiglin` (16=DATA_IMMUNE_TO_ZOMBIFICATION, 17=DATA_BABY_ID).
+            p.baby_meta_idx = 17;
+            p.baby_speed_mult = 1.2;
+        }
+        "zoglin" => {
+            p.baby_meta_idx = 16;
+        }
+        _ => {}
+    }
 
     match name {
         // ---- Passive farm & land animals ----
@@ -285,41 +346,42 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 10.0;
             p.movement_speed = 0.25;
-            p.tempt_food_mask = 1 << 1;
+            p.tempt_food_mask = FOOD_PIG | FOOD_CARROT_STICK;
         }
         "cow" | "mooshroom" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 10.0;
             p.movement_speed = 0.2;
-            p.tempt_food_mask = 1 << 0;
+            p.tempt_food_mask = FOOD_WHEAT;
         }
         "sheep" => {
             p.archetype = MobArchetype::Sheep;
             p.max_health = 8.0;
             p.movement_speed = 0.23;
-            p.tempt_food_mask = 1 << 0;
+            p.tempt_food_mask = FOOD_WHEAT;
         }
         "chicken" => {
             p.archetype = MobArchetype::Chicken;
             p.max_health = 4.0;
             p.movement_speed = 0.25;
             p.fall_immune = true;
-            p.tempt_food_mask = 1 << 2;
+            p.tempt_food_mask = FOOD_SEEDS;
         }
         "rabbit" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 3.0;
             p.movement_speed = 0.3;
+            p.stroll_speed_mod = 0.6;
             p.attack_damage = 3.0;
-            p.tempt_food_mask = 1 << 3;
+            p.tempt_food_mask = FOOD_RABBIT;
         }
         "horse" | "donkey" | "mule" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = if name == "horse" { 22.0 } else { 20.0 };
-            p.movement_speed = 0.225;
+            p.movement_speed = if name == "horse" { 0.225 } else { 0.175 };
             p.step_height = 1.0;
             p.safe_fall_dist = 6.0;
-            p.tempt_food_mask = 1 << 0;
+            p.tempt_food_mask = FOOD_HORSE;
         }
         "skeleton_horse" => {
             p.archetype = MobArchetype::PassiveAnimal;
@@ -334,17 +396,19 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.movement_speed = 0.2;
             p.step_height = 1.0;
             p.can_breathe_underwater = true;
+            p.tempt_food_mask = FOOD_RED_MUSHROOM;
         }
         "camel" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 32.0;
             p.movement_speed = 0.09;
             p.step_height = 1.5;
+            p.tempt_food_mask = FOOD_CAMEL;
         }
         "camel_husk" => {
             p.archetype = MobArchetype::Zombie;
             p.max_health = 32.0;
-            p.movement_speed = 0.2;
+            p.movement_speed = 0.09;
             p.step_height = 1.5;
             p.attack_damage = 4.0;
             p.burns_in_sun = false;
@@ -355,24 +419,26 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.movement_speed = 0.225;
             p.step_height = 1.0;
             p.follow_range = 40.0;
-            p.tempt_food_mask = 1 << 0;
+            p.tempt_food_mask = FOOD_LLAMA;
         }
         "sniffer" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 14.0;
             p.movement_speed = 0.1;
-            p.tempt_food_mask = 1 << 2;
+            p.tempt_food_mask = FOOD_SEEDS;
         }
         "armadillo" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 12.0;
             p.movement_speed = 0.14;
+            p.tempt_food_mask = FOOD_ARMADILLO;
         }
         "strider" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 20.0;
             p.movement_speed = 0.175;
             p.water_sensitive = true;
+            p.tempt_food_mask = FOOD_STRIDER;
         }
         "turtle" => {
             p.archetype = MobArchetype::PassiveAnimal;
@@ -381,6 +447,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.step_height = 1.0;
             p.can_breathe_underwater = true;
             p.nav_mode = NavMode::Amphibious;
+            p.tempt_food_mask = FOOD_SEAGRASS;
         }
         "goat" => {
             p.archetype = MobArchetype::PassiveAnimal;
@@ -388,13 +455,14 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.movement_speed = 0.2;
             p.attack_damage = 2.0;
             p.safe_fall_dist = 10.0;
-            p.tempt_food_mask = 1 << 0;
+            p.tempt_food_mask = FOOD_WHEAT;
         }
         "panda" => {
             p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 20.0;
             p.movement_speed = 0.15;
             p.attack_damage = 6.0;
+            p.tempt_food_mask = FOOD_BAMBOO;
         }
         "wolf" => {
             p.archetype = MobArchetype::Wolf;
@@ -408,6 +476,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.movement_speed = 0.3;
             p.attack_damage = 3.0;
             p.fall_immune = true;
+            p.tempt_food_mask = FOOD_FISH;
         }
         "fox" => {
             p.archetype = MobArchetype::Fox;
@@ -428,6 +497,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Frog;
             p.max_health = 10.0;
             p.movement_speed = 1.0;
+            p.land_speed_mult = 0.1; // SmoothSwimmingMoveControl outsideWaterSpeedModifier=0.1F
             p.attack_damage = 10.0;
             p.step_height = 1.0;
             p.safe_fall_dist = 5.0;
@@ -436,10 +506,19 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
         }
 
         // ---- NPCs & Golems ----
-        "villager" | "wandering_trader" => {
+        "villager" => {
             p.archetype = MobArchetype::Villager;
             p.max_health = 20.0;
             p.movement_speed = 0.5;
+            p.stroll_speed_mod = 0.5;
+            p.xp_reward = 0;
+        }
+        "wandering_trader" => {
+            // Vanilla `DefaultAttributes`: uses `Mob.createMobAttributes()` (MOVEMENT_SPEED=0.7), stroll 0.35.
+            p.archetype = MobArchetype::Villager;
+            p.max_health = 20.0;
+            p.movement_speed = 0.7;
+            p.stroll_speed_mod = 0.35;
             p.xp_reward = 0;
         }
         "iron_golem" => {
@@ -488,6 +567,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.no_gravity_travel = true;
             p.fall_immune = true;
             p.nav_mode = NavMode::Fly;
+            p.tempt_food_mask = FOOD_FLOWER;
         }
         "parrot" => {
             p.archetype = MobArchetype::FlyingPassive;
@@ -526,6 +606,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::AquaticFish;
             p.max_health = 3.0;
             p.movement_speed = 0.7;
+            p.land_speed_mult = 0.0;
             p.can_swim_only = true;
             p.can_breathe_underwater = true;
             p.can_float = false;
@@ -535,6 +616,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::AquaticFish;
             p.max_health = 6.0;
             p.movement_speed = 1.0;
+            p.land_speed_mult = 0.1;
             p.can_swim_only = true;
             p.can_breathe_underwater = true;
             p.can_float = false;
@@ -545,6 +627,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::AquaticSquid;
             p.max_health = 10.0;
             p.movement_speed = 0.7;
+            p.land_speed_mult = 0.0;
             p.can_swim_only = true;
             p.can_breathe_underwater = true;
             p.can_float = false;
@@ -554,6 +637,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::AquaticSmart;
             p.max_health = 10.0;
             p.movement_speed = 1.2;
+            p.land_speed_mult = 0.1;
             p.attack_damage = 3.0;
             p.can_swim_only = true;
             p.can_breathe_underwater = false;
@@ -564,6 +648,8 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::AquaticSmart;
             p.max_health = 14.0;
             p.movement_speed = 1.0;
+            p.land_speed_mult = 0.5;
+            p.stroll_speed_mod = 0.5;
             p.attack_damage = 2.0;
             p.step_height = 1.0;
             p.can_breathe_underwater = true;
@@ -574,6 +660,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::AquaticSmart;
             p.max_health = 15.0;
             p.movement_speed = if name == "zombie_nautilus" { 1.1 } else { 1.0 };
+            p.land_speed_mult = 0.0;
             p.attack_damage = 3.0;
             p.knockback_resistance = 0.3;
             p.can_swim_only = true;
@@ -585,6 +672,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Guardian;
             p.max_health = 30.0;
             p.movement_speed = 0.5;
+            p.land_speed_mult = 0.0;
             p.attack_damage = 6.0;
             p.can_swim_only = true;
             p.can_breathe_underwater = true;
@@ -596,6 +684,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Guardian;
             p.max_health = 80.0;
             p.movement_speed = 0.3;
+            p.land_speed_mult = 0.0;
             p.attack_damage = 8.0;
             p.can_swim_only = true;
             p.can_breathe_underwater = true;
@@ -734,6 +823,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Hoglin;
             p.max_health = 40.0;
             p.movement_speed = 0.3;
+            p.stroll_speed_mod = 0.4;
             p.attack_damage = 6.0;
             p.attack_knockback = 1.0;
             p.knockback_resistance = 0.6;
@@ -742,6 +832,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Zoglin;
             p.max_health = 40.0;
             p.movement_speed = 0.3;
+            p.stroll_speed_mod = 0.4;
             p.attack_damage = 6.0;
             p.attack_knockback = 1.0;
             p.knockback_resistance = 0.6;
@@ -840,6 +931,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Breeze;
             p.max_health = 30.0;
             p.movement_speed = 0.63;
+            p.stroll_speed_mod = 0.6;
             p.follow_range = 24.0;
             p.attack_damage = 3.0;
             p.fall_immune = true;
@@ -849,7 +941,8 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Shulker;
             p.max_health = 30.0;
             p.movement_speed = 0.0;
-            p.armor = 20.0;
+            // Base armor is 0; `COVERED_ARMOR_MODIFIER` (+20) is applied dynamically in `hurt_mob` when closed (`shulker_peek == 0`).
+            p.armor = 0.0;
             p.no_gravity_travel = true;
             p.fall_immune = true;
         }
@@ -857,6 +950,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Warden;
             p.max_health = 500.0;
             p.movement_speed = 0.3;
+            p.stroll_speed_mod = 0.5;
             p.attack_damage = 30.0;
             p.attack_knockback = 1.5;
             p.knockback_resistance = 1.0;
@@ -868,6 +962,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.archetype = MobArchetype::Creaking;
             p.max_health = 1.0;
             p.movement_speed = 0.4;
+            p.stroll_speed_mod = 0.3;
             p.attack_damage = 3.0;
             p.follow_range = 32.0;
             p.step_height = 1.0625;
@@ -955,7 +1050,9 @@ fn compute_role_mask(name: &str, category: MobCategory) -> u64 {
         "sheep" => m |= ROLE_SHEEP | ROLE_PASSIVE_ANIMAL,
         "rabbit" => m |= ROLE_RABBIT | ROLE_PASSIVE_ANIMAL,
         "skeleton" | "stray" | "bogged" | "wither_skeleton" | "parched" => m |= ROLE_SKELETON_GROUP,
-        "cod" | "salmon" | "tropical_fish" | "pufferfish" | "squid" | "glow_squid" | "tadpole" => m |= ROLE_AQUATIC_PREY,
+        "cod" | "salmon" | "tropical_fish" | "pufferfish" | "tadpole" => m |= ROLE_AQUATIC_PREY,
+        "squid" | "glow_squid" => m |= ROLE_AQUATIC_PREY | ROLE_GUARDIAN_PREY,
+        "axolotl" => m |= ROLE_GUARDIAN_PREY,
         "guardian" | "elder_guardian" => m |= ROLE_DROWNED_GUARDIAN,
         "shulker" => m |= ROLE_SHULKER,
         "bee" => m |= ROLE_BEE,
@@ -1067,6 +1164,7 @@ fn build_mob_sounds(ty: u16, name: &str, cat: MobCategory) -> MobSounds {
         "breeze" => resolve("minecraft:entity.breeze.idle_ground"),
         "sniffer" => resolve("minecraft:entity.sniffer.idle"),
         "turtle" => resolve("minecraft:entity.turtle.ambient_land"),
+        "guardian" | "elder_guardian" => resolve(&format!("minecraft:entity.{stem}.ambient_land")),
         _ => resolve(&format!("minecraft:entity.{stem}.ambient")),
     };
 
@@ -1075,6 +1173,7 @@ fn build_mob_sounds(ty: u16, name: &str, cat: MobCategory) -> MobSounds {
         "dolphin" => resolve("minecraft:entity.dolphin.ambient_water"),
         "drowned" => resolve("minecraft:entity.drowned.ambient_water"),
         "skeleton_horse" => resolve("minecraft:entity.skeleton_horse.ambient_water"),
+        "guardian" | "elder_guardian" => resolve(&format!("minecraft:entity.{stem}.ambient")),
         _ => None,
     };
 
@@ -1094,6 +1193,7 @@ fn build_mob_sounds(ty: u16, name: &str, cat: MobCategory) -> MobSounds {
     let ambient_interval = match name {
         "villager" | "wandering_trader" | "pig" | "cow" | "sheep" | "chicken" => 80,
         "cat" | "wolf" | "fox" | "horse" | "donkey" | "mule" | "llama" => 120,
+        "guardian" | "elder_guardian" => 160,
         _ => 80,
     };
     let _ = ty;

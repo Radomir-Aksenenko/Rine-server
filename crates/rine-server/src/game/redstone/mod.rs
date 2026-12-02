@@ -14,10 +14,13 @@
 //!   called from vanilla `neighborChanged` and from scheduled ticks.
 //! - `schedule_tick(g, pos, delay, priority)`: vanilla `scheduleTick`.
 
+mod be_runtime;
 pub mod data;
 pub mod engine;
 pub mod piston;
 pub mod rails;
+pub mod tripwire;
+pub use be_runtime::decorated_pot_projectile_hit_dim;
 #[cfg(test)]
 pub(crate) mod game_tests;
 #[cfg(test)]
@@ -30,8 +33,9 @@ pub use engine::Rs;
 use engine::{fl, Lvl};
 use parking_lot::RwLock;
 use rine_protocol::BlockPos;
-use rine_world::{ChunkPos, MAX_Y, MIN_Y};
+use rine_world::ChunkPos;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 /// A block change waiting for its redstone side effects.
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +46,8 @@ pub enum RsEvent {
     Placed(BlockPos),
     /// Container contents changed (`updateNeighbourForOutputSignal`).
     Analog(BlockPos),
+    /// Jukebox song started/stopped (`updateNeighborsAt` + `updateNeighbourForOutputSignal`).
+    Jukebox(BlockPos),
     /// Number of players looking into a chest changed (trapped chest).
     Viewers(BlockPos),
 }
@@ -101,25 +107,25 @@ fn hooks_of(block: u16) -> Option<BlockHooks> {
 
 /// Vanilla `Level.hasNeighborSignal(pos)`.
 pub fn has_neighbor_signal(g: &Game, pos: BlockPos) -> bool {
-    engine::has_neighbor_signal(&g.world.redstone, &View { g }, pos)
+    engine::has_neighbor_signal(&g.world.redstone, &View { g, dim: rine_world::DimensionId::Overworld }, pos)
 }
 
 /// Vanilla `Level.getBestNeighborSignal(pos)`.
 pub fn best_neighbor_signal(g: &Game, pos: BlockPos) -> u8 {
-    engine::best_neighbor_signal(&g.world.redstone, &View { g }, pos)
+    engine::best_neighbor_signal(&g.world.redstone, &View { g, dim: rine_world::DimensionId::Overworld }, pos)
 }
 
 /// Vanilla `Level.getSignal(pos, direction)`; `dir` is a protocol direction
 /// id pointing from the asking block to `pos`.
 pub fn signal(g: &Game, pos: BlockPos, dir: u8) -> u8 {
-    engine::signal(&g.world.redstone, &View { g }, pos, dir)
+    engine::signal(&g.world.redstone, &View { g, dim: rine_world::DimensionId::Overworld }, pos, dir)
 }
 
 /// Vanilla `scheduleTick(pos, block, delay, priority)` for the block now at
 /// `pos`; priority -3 (extremely high) ..= 3 (extremely low).
 pub fn schedule_tick(g: &mut Game, pos: BlockPos, delay: u32, priority: i8) {
     let st = g.world.get_block(pos.x, pos.y, pos.z);
-    let v = View { g: &*g };
+    let v = View { g: &*g, dim: rine_world::DimensionId::Overworld };
     let (loaded, time) = (v.loaded(pos), v.time());
     if loaded {
         g.world.redstone.schedule_at(pos, block(st), time + delay as u64, priority);
@@ -139,24 +145,49 @@ pub fn set_block(g: &mut Game, pos: BlockPos, st: u16) {
     });
 }
 
+/// `LecternBlock.resetBookState`.
+pub fn lectern_reset_book_state(g: &mut Game, pos: BlockPos, has_book: bool) {
+    lectern_reset_book_state_dim(g, rine_world::DimensionId::Overworld, pos, has_book);
+}
+
+pub fn lectern_reset_book_state_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, has_book: bool) {
+    with_engine_dim(g, dim, None, |rs, l| {
+        engine::lectern_reset_book_state(rs, l, pos, has_book);
+    });
+}
+
+/// `LecternBlock.signalPageChange`.
+pub fn lectern_signal_page_change(g: &mut Game, pos: BlockPos) {
+    lectern_signal_page_change_dim(g, rine_world::DimensionId::Overworld, pos);
+}
+
+pub fn lectern_signal_page_change_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) {
+    with_engine_dim(g, dim, None, |rs, l| {
+        engine::lectern_signal_page_change(rs, l, pos);
+    });
+}
+
 /// Right click on a redstone block (lever, button, repeater, comparator,
 /// wire, daylight detector, note block, wooden door/trapdoor, fence gate).
 pub fn use_block(g: &mut Game, slot: usize, pos: BlockPos, st: u16) -> bool {
     if kind(st) == K::None {
         return false;
     }
-    let look = match g.player(slot) {
-        Some(p) => match super::place::horizontal_dir(p.yaw) {
-            0 => data::SOUTH,
-            1 => data::WEST,
-            2 => data::NORTH,
-            _ => data::EAST,
-        },
-        None => data::NORTH,
+    let (dim, look) = match g.player(slot) {
+        Some(p) => (
+            p.dim,
+            match super::place::horizontal_dir(p.yaw) {
+                0 => data::SOUTH,
+                1 => data::WEST,
+                2 => data::NORTH,
+                _ => data::EAST,
+            },
+        ),
+        None => (rine_world::DimensionId::Overworld, data::NORTH),
     };
-    process(g);
+    process_dim(g, dim);
     let mut done = false;
-    with_engine(g, Some(slot), |rs, l| done = engine::use_block(rs, l, pos, st, look));
+    with_engine_dim(g, dim, Some(slot), |rs, l| done = engine::use_block(rs, l, pos, st, look));
     done
 }
 
@@ -172,12 +203,52 @@ pub enum UseStep {
 /// Run one step of a right click on the block at `pos` through the block
 /// families. Effects on the player come back in the result.
 pub fn blocks_use(g: &mut Game, slot: usize, pos: BlockPos, ctx: &crate::game::blocks::UseCtx, step: UseStep) -> crate::game::blocks::Res {
-    use crate::game::blocks::{interact as bi, Res};
-    process(g);
+    use crate::game::blocks::{copper, decorated_pot, interact as bi, shelf, Res};
+    let dim = g.player(slot).map_or(rine_world::DimensionId::Overworld, |p| p.dim);
+    process_dim(g, dim);
+    if step == UseStep::Block {
+        let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+        if shelf::is_shelf(st) {
+            return be_runtime::interact_shelf(g, slot, dim, pos, st, ctx);
+        }
+        if decorated_pot::is_decorated_pot(st) {
+            return be_runtime::interact_decorated_pot(g, slot, dim, pos, st, ctx);
+        }
+        if copper::is_statue(st) {
+            return be_runtime::interact_copper_statue(g, slot, dim, pos, st, ctx);
+        }
+        if crate::game::blocks::scaffolding::is_scaffolding(st)
+            && crate::game::blocks::scaffolding::is_scaffolding_item(ctx.item)
+        {
+            return be_runtime::interact_scaffolding(g, slot, dim, pos, ctx);
+        }
+        static LODESTONE: OnceLock<u16> = OnceLock::new();
+        let lodestone = *LODESTONE.get_or_init(|| crate::game::blocks::block_id("lodestone"));
+        if block(st) == lodestone && crate::item_use::is_compass(ctx.item) {
+            return be_runtime::interact_lodestone_compass(g, slot, dim, pos, ctx);
+        }
+        if crate::game::blocks::beehive::is_beehive(st) {
+            let r = be_runtime::interact_beehive(g, slot, dim, pos, st, ctx);
+            if r != Res::Pass {
+                return r;
+            }
+        }
+    } else if step == UseStep::Item {
+        // Vanilla `ItemStack.useOn`: Adventure mode (`!mayBuild`) requires matching `can_place_on`.
+        let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+        if let Some(p) = g.players.get(slot).and_then(|o| o.as_ref()) {
+            if p.gamemode == 2 {
+                let inv_slot = if ctx.main_hand { 36 + p.held as usize } else { 45 };
+                if !p.inv.slots[inv_slot].can_place_on_state(st) {
+                    return Res::Pass;
+                }
+            }
+        }
+    }
     let seed = g.blocks.seed ^ g.tick.wrapping_mul(0x2545_F491_4F6C_DD1D);
     let mut rng = crate::game::blocks::Rng::derive(seed, pos.x as i64, ((pos.y as i64) << 32) ^ pos.z as i64);
     let mut res = Res::Pass;
-    with_engine(g, Some(slot), |rs, l| {
+    with_engine_dim(g, dim, Some(slot), |rs, l| {
         let st = l.get(pos);
         res = match step {
             UseStep::Block => match bi::use_item_on(rs, l, st, pos, ctx, &mut rng) {
@@ -194,10 +265,14 @@ pub fn blocks_use(g: &mut Game, slot: usize, pos: BlockPos, ctx: &crate::game::b
 /// Placement corrections (`getStateForPlacement`) for a block about to be
 /// placed by a player.
 pub fn placement_state(g: &Game, pos: BlockPos, st: u16) -> u16 {
+    placement_state_dim(g, rine_world::DimensionId::Overworld, pos, st)
+}
+
+pub fn placement_state_dim(g: &Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16) -> u16 {
     if kind(st) == K::None {
         return st;
     }
-    engine::placement_state(&g.world.redstone, &View { g }, pos, st)
+    engine::placement_state(&g.dim_world(dim).redstone, &View { g, dim }, pos, st)
 }
 
 /// Players on the ground above big dripleaf heads (`BigDripleafBlock.entityInside`).
@@ -209,12 +284,61 @@ pub(crate) fn dripleaf_feet(g: &mut Game, hits: &[(BlockPos, f64)]) {
 /// (`blocks::placement`): connections, shapes, persistence. None when the
 /// block cannot be placed there.
 pub fn blocks_placement(g: &Game, pos: BlockPos, st: u16, ctx: &crate::game::blocks::PlaceCtx) -> Option<u16> {
-    crate::game::blocks::placement(&View { g }, st, pos, ctx)
+    blocks_placement_dim(g, rine_world::DimensionId::Overworld, pos, st, ctx)
+}
+
+pub fn blocks_placement_dim(g: &Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16, ctx: &crate::game::blocks::PlaceCtx) -> Option<u16> {
+    let view = View { g, dim };
+    if kind(st) == K::TripwireHook {
+        return tripwire::hook_placement(&view, st, pos, ctx.yaw);
+    }
+    crate::game::blocks::placement(&view, st, pos, ctx)
+}
+
+/// `BlockState.attack` on left-click in Survival (DragonEgg teleport, RedstoneOre light).
+pub fn attack_block_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16) {
+    use crate::game::blocks::{beh, Beh};
+    match beh(st) {
+        Beh::DragonEgg => {
+            let seed = g.tick ^ (pos.x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((pos.z as u64) << 17);
+            let mut rng = crate::game::blocks::Rng::new(seed);
+            with_engine_dim(g, dim, None, |rs, l| {
+                crate::game::blocks::falling::dragon_teleport(rs, l, st, pos, &mut rng);
+            });
+        }
+        Beh::RedstoneOre => {
+            with_engine_dim(g, dim, None, |rs, l| {
+                crate::game::blocks::misc::redstone_ore_touch(rs, l, st, pos);
+            });
+        }
+        _ => {}
+    }
+}
+
+/// `TripWireBlock.playerWillDestroy`: disarm tripwire silently before removal when mined with shears.
+pub fn disarm_tripwire_if_shears(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16, main_hand_item: u32) {
+    if kind(st) != K::Tripwire || main_hand_item == 0 {
+        return;
+    }
+    static SHEARS: OnceLock<u32> = OnceLock::new();
+    let shears = *SHEARS.get_or_init(|| super::items::id("shears").unwrap_or(u32::MAX));
+    if main_hand_item != shears {
+        return;
+    }
+    let disarmed = data::setb(st, data::P::Disarmed, true);
+    let w = g.dim_world_mut(dim);
+    w.rs_mute = true;
+    w.set_block(pos, disarmed);
+    w.rs_mute = false;
 }
 
 /// A player placed the block at `pos`; call after the `set_block`.
 pub fn placed(g: &mut Game, pos: BlockPos) {
-    g.world.rs_events.push(RsEvent::Placed(pos));
+    placed_dim(g, rine_world::DimensionId::Overworld, pos);
+}
+
+pub fn placed_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) {
+    g.dim_world_mut(dim).rs_events.push(RsEvent::Placed(pos));
 }
 
 /// A container's contents changed (comparators update).
@@ -226,19 +350,67 @@ pub fn container_changed(w: &mut super::world::World, pos: BlockPos) {
 pub fn viewers_changed(w: &mut super::world::World, pos: BlockPos) {
     w.rs_events.push(RsEvent::Viewers(pos));
 }
+/// A jukebox song started or stopped (`JukeboxBlockEntity.onSongChanged`).
+pub fn jukebox_changed(w: &mut super::world::World, pos: BlockPos) {
+    w.rs_events.push(RsEvent::Jukebox(pos));
+}
 
-/// Run the side effects of queued block changes. Called before the block
-/// changes of a pass are sent.
+/// Run the side effects of queued block changes across all dimensions.
 pub fn process(g: &mut Game) {
+    for dim in rine_world::DimensionId::ALL {
+        process_dim(g, dim);
+    }
+}
+
+fn process_dim(g: &mut Game, dim: rine_world::DimensionId) {
     for _ in 0..64 {
-        if g.world.rs_events.is_empty() {
+        if g.dim_world(dim).rs_events.is_empty() {
             return;
         }
-        let mut evs = std::mem::take(&mut g.world.rs_events);
-        with_engine(g, None, |rs, l| {
+        let mut evs = std::mem::take(&mut g.dim_world_mut(dim).rs_events);
+        with_engine_dim(g, dim, None, |rs, l| {
             for e in evs.iter().copied() {
                 match e {
-                    RsEvent::Set(p, old, new) => engine::external_set(rs, l, p, old, new),
+                    RsEvent::Set(p, old, new) => {
+                        let gt = l.time() as i64;
+                        if let Some(game) = l.game() {
+                            if super::blocks::conduit::is_conduit(new) {
+                                game.blocks.conduits.register(dim, p);
+                            } else if super::blocks::conduit::is_conduit(old) {
+                                game.blocks.conduits.remove(dim, p);
+                            }
+                            if super::blocks::creaking_heart::is_creaking_heart(new) {
+                                game.blocks.creaking_hearts.track(dim, p);
+                            } else if super::blocks::creaking_heart::is_creaking_heart(old) {
+                                if let Some(hr) = game.blocks.creaking_hearts.remove(dim, p) {
+                                    if let Some(ceid) = hr.creaking_eid {
+                                        if let Some(idx) = game.entities.slot_of(ceid) {
+                                            game.entities.list[idx].removed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if super::blocks::beehive::is_beehive(new) {
+                                game.blocks.beehives.track(dim, p);
+                            } else if super::blocks::beehive::is_beehive(old) {
+                                game.blocks.beehives.remove(dim, p);
+                            }
+                            if super::blocks::sulfur::is_potent_sulfur(new) {
+                                game.blocks.sulfurs.register(dim, p, gt);
+                                if super::blocks::sulfur::sulfur_state_of(new) == Some(super::blocks::sulfur::SulfurState::Dormant)
+                                    && !matches!(
+                                        super::blocks::sulfur::sulfur_state_of(old),
+                                        Some(super::blocks::sulfur::SulfurState::Dormant | super::blocks::sulfur::SulfurState::Erupting)
+                                    )
+                                {
+                                    game.blocks.sulfurs.reset_countdown(dim, p);
+                                }
+                            } else if super::blocks::sulfur::is_potent_sulfur(old) {
+                                game.blocks.sulfurs.remove(dim, p);
+                            }
+                        }
+                        engine::external_set(rs, l, p, old, new);
+                    }
                     RsEvent::Placed(p) => engine::placed_by(rs, l, p),
                     RsEvent::Analog(p) => {
                         let st = l.get(p);
@@ -251,65 +423,134 @@ pub fn process(g: &mut Game) {
                             engine::update_neighbors_at(rs, l, p.offset(0, -1, 0), block(st));
                         }
                     }
+                    RsEvent::Jukebox(p) => {
+                        let st = l.get(p);
+                        engine::update_neighbors_at(rs, l, p, block(st));
+                        engine::update_comparators(rs, l, p, block(st));
+                    }
                 }
             }
         });
         evs.clear();
-        if g.world.rs_events.is_empty() {
-            g.world.rs_events = evs;
+        if g.dim_world(dim).rs_events.is_empty() {
+            g.dim_world_mut(dim).rs_events = evs;
         }
     }
 }
 
 /// Scheduled block ticks (`blockTicks.tick`). Runs before the fluid ticks.
-///
-/// Changes queued earlier in this game tick (player packets) are processed
-/// first with the previous tick's time, as vanilla handles packets between
-/// ticks; then the level time advances (`tickTime`).
 pub fn tick_scheduled(g: &mut Game) {
-    process(g);
-    g.world.rs_time = g.tick;
-    chunks_loaded(g);
-    with_engine(g, None, |rs, l| engine::run_block_ticks(rs, l));
+    let now = g.tick;
+    for dim in rine_world::DimensionId::ALL {
+        process_dim(g, dim);
+        g.dim_world_mut(dim).rs_time = now;
+        chunks_loaded_dim(g, dim);
+        if dim != rine_world::DimensionId::Overworld && g.dim_world(dim).chunks.is_empty() {
+            continue;
+        }
+        with_engine_dim(g, dim, None, |rs, l| engine::run_block_ticks(rs, l));
+    }
 }
 
 /// Positions in a freshly generated or loaded chunk whose redstone block
-/// entity data must be rebuilt: daylight detectors (ticker) and comparators
-/// (stored output). Runs on the loading thread.
-pub fn load_scan(c: &rine_world::Chunk) -> Vec<BlockPos> {
+/// entity data must be rebuilt (`Daylight` | `Comparator`) and lightning rods
+/// indexed for O(1) strike attraction. Runs on the loading thread.
+/// Off-tick scan result for a loaded chunk: redstone components, lightning rods,
+/// and `water[level=0]` positions sitting directly above bubble-column enablers.
+pub struct LoadScan {
+    pub rs: Vec<BlockPos>,
+    pub rods: Vec<BlockPos>,
+    pub bubbles: Vec<BlockPos>,
+}
+
+pub fn load_scan(c: &rine_world::Chunk) -> LoadScan {
     let tb = data::t();
-    let wanted = |st: u16| matches!(tb.kind[block(st) as usize], K::Daylight | K::Comparator);
-    let mut out = Vec::new();
+    let water_src = super::blocks::bubble::water_source_state();
+    let wanted = |st: u16| {
+        matches!(tb.kind[block(st) as usize], K::Daylight | K::Comparator | K::LightningRod)
+            || super::blocks::conduit::is_conduit(st)
+            || super::blocks::sulfur::is_potent_sulfur(st)
+            || super::blocks::creaking_heart::is_creaking_heart(st)
+            || super::blocks::beehive::is_beehive(st)
+    };
+    let mut rs_out = Vec::new();
+    let mut rods_out = Vec::new();
+    let mut bubbles_out = Vec::new();
+    let n_sec = c.sections.len();
     let at = |y0: i32, i: usize| BlockPos::new(c.pos.x * 16 + (i & 15) as i32, y0 + (i >> 8) as i32, c.pos.z * 16 + ((i >> 4) & 15) as i32);
     for (si, sec) in c.sections.iter().enumerate() {
         if sec.non_air == 0 {
             continue;
         }
-        let y0 = MIN_Y + (si as i32) * 16;
+        let y0 = c.min_y() + (si as i32) * 16;
         match &sec.blocks {
-            None if wanted(sec.single) => out.extend((0..4096).map(|i| at(y0, i))),
-            None => {}
+            None => {
+                if wanted(sec.single) {
+                    let is_rod = tb.kind[block(sec.single) as usize] == K::LightningRod;
+                    let dst = if is_rod { &mut rods_out } else { &mut rs_out };
+                    dst.extend((0..4096).map(|i| at(y0, i)));
+                }
+                if super::blocks::bubble::enables_bubble_column(sec.single) && si + 1 < n_sec {
+                    let above = &c.sections[si + 1];
+                    match &above.blocks {
+                        None => {
+                            if above.single == water_src {
+                                bubbles_out.extend((0..256usize).map(|i| {
+                                    BlockPos::new(c.pos.x * 16 + (i & 15) as i32, y0 + 16, c.pos.z * 16 + ((i >> 4) & 15) as i32)
+                                }));
+                            }
+                        }
+                        Some(arr) => {
+                            for (i, &ast) in arr.iter().take(256).enumerate() {
+                                if ast == water_src {
+                                    bubbles_out.push(BlockPos::new(
+                                        c.pos.x * 16 + (i & 15) as i32,
+                                        y0 + 16,
+                                        c.pos.z * 16 + ((i >> 4) & 15) as i32,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Some(arr) => {
                 for (i, &st) in arr.iter().enumerate() {
                     if wanted(st) {
-                        out.push(at(y0, i));
+                        if tb.kind[block(st) as usize] == K::LightningRod {
+                            rods_out.push(at(y0, i));
+                        } else {
+                            rs_out.push(at(y0, i));
+                        }
+                    }
+                    if super::blocks::bubble::enables_bubble_column(st) {
+                        let is_water_above = if i < 3840 {
+                            arr[i + 256] == water_src
+                        } else if si + 1 < n_sec {
+                            c.sections[si + 1].get(i & 255) == water_src
+                        } else {
+                            false
+                        };
+                        if is_water_above {
+                            bubbles_out.push(at(y0, i).offset(0, 1, 0));
+                        }
                     }
                 }
             }
         }
     }
-    out
+    LoadScan { rs: rs_out, rods: rods_out, bubbles: bubbles_out }
 }
 
 /// Rebuild block entity data for redstone blocks of chunks loaded since the
 /// last call: daylight detectors start ticking, comparators recompute their
 /// output on the next tick.
-fn chunks_loaded(g: &mut Game) {
-    if g.world.rs_loaded.is_empty() {
+fn chunks_loaded_dim(g: &mut Game, dim: rine_world::DimensionId) {
+    if g.dim_world(dim).rs_loaded.is_empty() {
         return;
     }
-    let list = std::mem::take(&mut g.world.rs_loaded);
-    with_engine(g, None, |rs, l| {
+    let list = std::mem::take(&mut g.dim_world_mut(dim).rs_loaded);
+    with_engine_dim(g, dim, None, |rs, l| {
         for &p in &list {
             let st = l.get(p);
             match kind(st) {
@@ -322,7 +563,20 @@ fn chunks_loaded(g: &mut Game) {
                         engine::schedule(rs, l, p, block(st), 1, engine::prio::NORMAL);
                     }
                 }
-                _ => {}
+                _ => {
+                    let gt = l.time() as i64;
+                    if let Some(game) = l.game() {
+                        if super::blocks::conduit::is_conduit(st) {
+                            game.blocks.conduits.register(dim, p);
+                        } else if super::blocks::sulfur::is_potent_sulfur(st) {
+                            game.blocks.sulfurs.register(dim, p, gt);
+                        } else if super::blocks::creaking_heart::is_creaking_heart(st) {
+                            game.blocks.creaking_hearts.track(dim, p);
+                        } else if super::blocks::beehive::is_beehive(st) {
+                            game.blocks.beehives.track(dim, p);
+                        }
+                    }
+                }
             }
         }
     });
@@ -332,9 +586,19 @@ fn chunks_loaded(g: &mut Game) {
 /// A position is skipped when its block changed since it was sampled
 /// (vanilla reads the state at the moment of the tick).
 pub fn random_ticks(g: &mut Game, hits: &[crate::game::blocks::random::Hit], rng: &mut crate::game::blocks::Rng) {
+    random_ticks_dim(g, rine_world::DimensionId::Overworld, hits, rng);
+}
+
+/// Run random ticks for sampled positions in the specified dimension.
+pub fn random_ticks_dim(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    hits: &[crate::game::blocks::random::Hit],
+    rng: &mut crate::game::blocks::Rng,
+) {
     use crate::game::blocks::{self, random::Hit};
     let lava = rine_data::blocks::flag::LAVA;
-    with_engine(g, None, |rs, l| {
+    with_engine_dim(g, dim, None, |rs, l| {
         for h in hits {
             match *h {
                 Hit::Block(p, sampled) => {
@@ -359,45 +623,198 @@ pub fn random_ticks(g: &mut Game, hits: &[crate::game::blocks::random::Hit], rng
 }
 
 /// Block events (pistons, note blocks), entities on pressure plates and
-/// the block entity tickers (moving pistons, daylight detectors).
+/// the block entity tickers (moving pistons, daylight detectors) across all dimensions.
 pub fn tick_late(g: &mut Game) {
     process(g);
     let inside = entities_on_plates(g);
-    with_engine(g, None, |rs, l| {
-        engine::run_block_events(rs, l);
-        for p in inside {
-            engine::entity_inside(rs, l, p);
+    for (di, dim) in rine_world::DimensionId::ALL.into_iter().enumerate() {
+        if dim != rine_world::DimensionId::Overworld && g.dim_world(dim).chunks.is_empty() && inside[di].is_empty() {
+            continue;
         }
-        engine::tick_block_entities(rs, l);
+        with_engine_dim(g, dim, None, |rs, l| {
+            engine::run_block_events(rs, l);
+            for &p in &inside[di] {
+                engine::entity_inside(rs, l, p);
+            }
+            engine::tick_block_entities(rs, l);
+        });
+    }
+    be_runtime::tick_conduits(g);
+    be_runtime::tick_potent_sulfurs(g);
+    be_runtime::tick_bells(g);
+    be_runtime::tick_cauldron_entities(g);
+    be_runtime::tick_creaking_hearts(g);
+    be_runtime::tick_beehives(g);
+}
+
+/// Vanilla `LightningBolt` block side effects: fire spawning, `LightningRodBlock.onLightningStrike`,
+/// and `clearCopperOnLightningStrike`.
+pub fn on_lightning_strike_blocks(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    pos: [f64; 3],
+    initial_strike: bool,
+    visual_only: bool,
+    fire_sources: Option<usize>,
+    seed: u64,
+) {
+    let mut rng = crate::game::blocks::Rng::new(seed ^ g.tick);
+    with_engine_dim(g, dim, None, |rs, l| {
+        if !visual_only {
+            if let Some(extra) = fire_sources {
+                let block_pos = BlockPos::new(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+                crate::game::blocks::fire::spawn_lightning_fire(rs, l, block_pos, extra, &mut rng);
+            }
+        }
+        if initial_strike {
+            let strike_pos = BlockPos::new(pos[0].floor() as i32, (pos[1] - 1.0e-6).floor() as i32, pos[2].floor() as i32);
+            engine::lightning_rod_strike(rs, l, strike_pos);
+            crate::game::blocks::copper::clear_on_lightning_strike(rs, l, strike_pos, &mut rng);
+        }
     });
 }
 
-/// Plate positions touched by players and entities this tick.
-fn entities_on_plates(g: &Game) -> Vec<BlockPos> {
-    let mut out = Vec::new();
-    let mut seen: Option<ahash::AHashSet<BlockPos>> = None;
-    let mut last_cp = ChunkPos::new(i32::MIN, i32::MIN);
+/// `SculkSensorBlock.activate` wired through the redstone engine.
+pub fn sculk_sensor_activate_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, power: u8) -> bool {
+    let mut activated = false;
+    with_engine_dim(g, dim, None, |rs, l| {
+        activated = engine::sculk_sensor_activate(rs, l, pos, power);
+    });
+    activated
+}
+
+/// `CalibratedSculkSensorBlockEntity.VibrationUser.getBackSignal`.
+pub fn calibrated_back_signal_dim(g: &Game, dim: rine_world::DimensionId, pos: BlockPos, facing: u8) -> u8 {
+    let back_dir = data::opposite(facing);
+    let back_pos = pos.relative(back_dir);
+    let rs = &g.dim_world(dim).redstone;
+    let view = View { g, dim };
+    engine::signal(rs, &view, back_pos, back_dir)
+}
+
+/// Unified `BlockState.onProjectileHit` dispatcher for `TargetBlock`, `BigDripleafBlock`,
+/// `BellBlock`, and `DecoratedPotBlock`.
+pub fn on_projectile_block_hit_dim(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    pos: BlockPos,
+    face: u8,
+    hit_pos: [f64; 3],
+    is_arrow: bool,
+) -> bool {
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    if kind(st) == K::Target {
+        return target_hit_dim(g, dim, pos, face, hit_pos, is_arrow) > 0;
+    }
+    if super::blocks::decorated_pot::is_decorated_pot(st) {
+        return decorated_pot_projectile_hit_dim(g, dim, pos);
+    }
+    let beh = super::blocks::beh(st);
+    if beh == super::blocks::Beh::BigDripleaf {
+        let mut hit = false;
+        with_engine_dim(g, dim, None, |rs, l| {
+            hit = super::blocks::dripleaf::on_projectile_hit(rs, l, st, pos);
+        });
+        return hit;
+    }
+    if beh == super::blocks::Beh::Bell {
+        let hit_y = (hit_pos[1] - pos.y as f64).clamp(0.0, 1.0) as f32;
+        let mut hit = false;
+        with_engine_dim(g, dim, None, |rs, l| {
+            let _ = rs;
+            hit = super::blocks::uses::bell_projectile_hit(l, st, pos, face, hit_y);
+        });
+        return hit;
+    }
+    false
+}
+
+/// `TargetBlock.onProjectileHit`: sets target power `1..=15` and schedules reset (`20t` arrow/trident, `8t` other).
+pub fn target_hit_dim(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    pos: BlockPos,
+    face: u8,
+    hit_pos: [f64; 3],
+    is_arrow: bool,
+) -> u8 {
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    if kind(st) != K::Target {
+        return 0;
+    }
+    let mut power = 0;
+    with_engine_dim(g, dim, None, |rs, l| {
+        power = engine::target_projectile_hit(rs, l, pos, st, face, hit_pos, is_arrow);
+    });
+    power
+}
+
+/// `SculkShriekerBlockEntity.shriek` state + 90-tick schedule through the redstone engine.
+pub fn sculk_shrieker_start_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) {
+    with_engine_dim(g, dim, None, |rs, l| {
+        engine::sculk_shrieker_start(rs, l, pos);
+    });
+}
+
+fn bat_entity_type() -> u16 {
+    static BAT: OnceLock<u16> = OnceLock::new();
+    *BAT.get_or_init(|| rine_data::get().entities.id("minecraft:bat").map_or(u16::MAX, |v| v as u16))
+}
+
+#[inline]
+fn is_ignoring_block_triggers(e: &entity::Ent) -> bool {
+    e.ty == bat_entity_type()
+        || match &e.kind {
+            entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ArmorStand(s)) => s.is_marker(),
+            entity::Kind::Utility(
+                entity::ai::misc_ent::UtilityKind::OminousItemSpawner { .. }
+                | entity::ai::misc_ent::UtilityKind::DisplayOrMarker,
+            ) => true,
+            _ => false,
+        }
+}
+
+#[inline]
+fn dim_idx(dim: rine_world::DimensionId) -> usize {
+    match dim {
+        rine_world::DimensionId::Overworld => 0,
+        rine_world::DimensionId::Nether => 1,
+        rine_world::DimensionId::End => 2,
+    }
+}
+
+/// Plate, tripwire, and detector-rail positions touched by players and entities
+/// this tick, grouped by dimension (`Overworld`, `Nether`, `End`).
+fn entities_on_plates(g: &Game) -> [Vec<BlockPos>; 3] {
+    let mut out: [Vec<BlockPos>; 3] = Default::default();
+    let mut seen: [Option<ahash::AHashSet<BlockPos>>; 3] = Default::default();
+    let mut last_key = (rine_world::DimensionId::Overworld, ChunkPos::new(i32::MIN, i32::MIN));
     let mut last_chunk: Option<&rine_world::Chunk> = None;
-    let mut visit = |min: [f64; 3], max: [f64; 3]| {
+    let mut visit = |dim: rine_world::DimensionId, min: [f64; 3], max: [f64; 3], can_trigger_tripwire: bool, is_minecart: bool, is_arrow: bool| {
+        let di = dim_idx(dim);
+        let min_y = dim.min_y();
+        let max_y = dim.max_y();
         let e = 1e-7;
         let x0 = (min[0] + e).floor() as i32;
         let x1 = (max[0] - e).floor() as i32;
-        let y0 = MIN_Y.max((min[1] + e).floor() as i32);
-        let y1 = MAX_Y.min((max[1] - e).floor() as i32);
+        let y0 = min_y.max((min[1] + e).floor() as i32);
+        let y1 = max_y.min((max[1] - e).floor() as i32);
         let z0 = (min[2] + e).floor() as i32;
         let z1 = (max[2] - e).floor() as i32;
         if y0 > y1 {
             return;
         }
+        let dim_chunks = &g.dim_world(dim).chunks;
         for x in x0..=x1 {
             let cx = x >> 4;
             for y in y0..=y1 {
-                let si = ((y - MIN_Y) >> 4) as usize;
+                let si = ((y - min_y) >> 4) as usize;
                 for z in z0..=z1 {
                     let cp = ChunkPos::new(cx, z >> 4);
-                    if cp != last_cp {
-                        last_cp = cp;
-                        last_chunk = g.world.chunks.get(&cp).map(|s| &*s.chunk);
+                    let key = (dim, cp);
+                    if key != last_key {
+                        last_key = key;
+                        last_chunk = dim_chunks.get(&cp).map(|s| &*s.chunk);
                     }
                     let Some(c) = last_chunk else { continue };
                     let Some(sec) = c.sections.get(si) else { continue };
@@ -405,20 +822,34 @@ fn entities_on_plates(g: &Game) -> Vec<BlockPos> {
                         continue;
                     }
                     let st = if sec.blocks.is_some() { c.get(x & 15, y, z & 15) } else { sec.single };
-                    if matches!(kind(st), K::Plate { .. } | K::Weighted(_)) {
+                    let hit = match kind(st) {
+                        K::Plate { .. } | K::Weighted(_) => true,
+                        K::Tripwire => {
+                            can_trigger_tripwire
+                                && !data::on(st, data::P::Powered)
+                                && {
+                                    let (wmin, wmax) = tripwire::wire_bounds(BlockPos::new(x, y, z), st);
+                                    intersects((min, max), wmin, wmax)
+                                }
+                        }
+                        K::DetectorRail => is_minecart && !data::on(st, data::P::Powered),
+                        K::Button(_) => is_arrow && !data::on(st, data::P::Powered) && engine::button_can_arrow(st),
+                        _ => false,
+                    };
+                    if hit {
                         let p = BlockPos::new(x, y, z);
-                        let is_new = match &mut seen {
+                        let is_new = match &mut seen[di] {
                             Some(set) => set.insert(p),
-                            None if out.len() >= 16 => {
-                                let mut set: ahash::AHashSet<BlockPos> = out.iter().copied().collect();
+                            None if out[di].len() >= 16 => {
+                                let mut set: ahash::AHashSet<BlockPos> = out[di].iter().copied().collect();
                                 let ins = set.insert(p);
-                                seen = Some(set);
+                                seen[di] = Some(set);
                                 ins
                             }
-                            None => !out.contains(&p),
+                            None => !out[di].contains(&p),
                         };
                         if is_new {
-                            out.push(p);
+                            out[di].push(p);
                         }
                     }
                 }
@@ -430,14 +861,21 @@ fn entities_on_plates(g: &Game) -> Vec<BlockPos> {
             continue;
         }
         let (min, max) = player_box(p);
-        visit(min, max);
+        visit(p.dim, min, max, true, false, false);
     }
     for e in &g.entities.list {
         if e.removed {
             continue;
         }
         let (min, max) = entity_box(e);
-        visit(min, max);
+        visit(
+            e.dim,
+            min,
+            max,
+            !is_ignoring_block_triggers(e),
+            matches!(e.kind, entity::Kind::Minecart(_)),
+            matches!(e.kind, entity::Kind::Arrow { .. }),
+        );
     }
     out
 }
@@ -460,12 +898,37 @@ fn intersects(a: ([f64; 3], [f64; 3]), min: [f64; 3], max: [f64; 3]) -> bool {
 
 /// Run engine code against the game. The engine state is taken out of the
 /// world for the call and put back in the hooks.
+#[cfg(test)]
+pub(crate) fn test_misc_tick(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16) {
+    with_engine_dim(g, dim, None, |rs, l| crate::game::blocks::misc::tick(rs, l, st, pos));
+}
+
+#[cfg(test)]
+pub(crate) fn test_misc_random_tick(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16) {
+    let mut rng = crate::game::blocks::Rng::new(g.tick ^ 0x517cc1b727220a95);
+    with_engine_dim(g, dim, None, |rs, l| crate::game::blocks::misc::random_tick(rs, l, st, pos, &mut rng));
+}
+
+#[cfg(test)]
+pub(crate) fn test_note_block_sound(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) -> Option<String> {
+    let mut out = None;
+    with_engine_dim(g, dim, None, |_rs, l| {
+        out = l.note_block_sound(pos);
+    });
+    out
+}
+
 fn with_engine(g: &mut Game, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut GameLvl)) {
-    let mut rs = std::mem::take(&mut g.world.redstone);
+    with_engine_dim(g, rine_world::DimensionId::Overworld, actor, f);
+}
+
+fn with_engine_dim(g: &mut Game, dim: rine_world::DimensionId, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut GameLvl)) {
+    let mut rs = std::mem::take(&mut g.dim_world_mut(dim).redstone);
     {
         let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut l = GameLvl {
             g,
+            dim,
             actor,
             rng: seed,
             cache: std::cell::Cell::new(NO_CHUNK),
@@ -474,12 +937,13 @@ fn with_engine(g: &mut Game, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut 
         f(&mut rs, &mut l);
     }
     // anything scheduled from hooks while the state was out
-    let inner = std::mem::replace(&mut g.world.redstone, rs);
-    g.world.redstone.absorb(inner);
+    let inner = std::mem::replace(&mut g.dim_world_mut(dim).redstone, rs);
+    g.dim_world_mut(dim).redstone.absorb(inner);
 }
 
 struct GameLvl<'a> {
     g: &'a mut Game,
+    dim: rine_world::DimensionId,
     actor: Option<usize>,
     rng: u64,
     /// Last chunk read by `chunk()` (most reads of a block tick hit the same
@@ -496,13 +960,13 @@ impl GameLvl<'_> {
     fn chunk(&self, cp: ChunkPos) -> Option<&rine_world::Chunk> {
         let (cpos, mut ptr) = self.cache.get();
         if cpos != cp || ptr.is_null() {
-            ptr = self.g.world.chunks.get(&cp).map_or(std::ptr::null(), |s| &*s.chunk as *const rine_world::Chunk);
+            ptr = self.g.dim_world(self.dim).chunks.get(&cp).map_or(std::ptr::null(), |s| &*s.chunk as *const rine_world::Chunk);
             if ptr.is_null() {
                 return None;
             }
             self.cache.set((cp, ptr));
         }
-        // SAFETY: `ptr` points into `self.g.world.chunks`, which only changes
+        // SAFETY: `ptr` points into `self.g.dim_world(self.dim).chunks`, which only changes
         // through `&mut self` (every such method clears the cache first), so
         // the slot is still there and nothing mutable aliases it now.
         Some(unsafe { &*ptr })
@@ -527,7 +991,11 @@ fn chunk_of(p: BlockPos) -> ChunkPos {
 }
 
 fn read_sky_in_chunk(c: &rine_world::Chunk, p: BlockPos) -> u8 {
-    let si = ((p.y - MIN_Y) >> 4) as usize;
+    if !c.dim.has_skylight() {
+        return 0;
+    }
+    let min_y = c.min_y();
+    let si = ((p.y - min_y) >> 4) as usize;
     let Some(sec) = c.sections.get(si) else { return 0 };
     let (lx, ly, lz) = ((p.x & 15) as usize, (p.y & 15) as usize, (p.z & 15) as usize);
     match &sec.sky {
@@ -536,25 +1004,28 @@ fn read_sky_in_chunk(c: &rine_world::Chunk, p: BlockPos) -> u8 {
             (arr[i >> 1] >> ((i & 1) * 4)) & 15
         }
         None => {
-            let h = c.motion_blocking[lx + lz * 16] as i32 + MIN_Y - 1;
+            let h = c.motion_blocking[lx + lz * 16] as i32 + min_y - 1;
             if p.y >= h { 15 } else { 0 }
         }
     }
 }
 
-fn read_sky(g: &Game, p: BlockPos) -> u8 {
-    if p.y > MAX_Y {
-        return 15;
-    }
-    if p.y < MIN_Y {
+fn read_sky_dim(g: &Game, dim: rine_world::DimensionId, p: BlockPos) -> u8 {
+    if !dim.has_skylight() {
         return 0;
     }
-    let Some(slot) = g.world.chunks.get(&chunk_of(p)) else { return 0 };
+    if p.y > dim.max_y() {
+        return 15;
+    }
+    if p.y < dim.min_y() {
+        return 0;
+    }
+    let Some(slot) = g.dim_world(dim).chunks.get(&chunk_of(p)) else { return 0 };
     read_sky_in_chunk(&slot.chunk, p)
 }
 
 fn read_block_light_in_chunk(c: &rine_world::Chunk, p: BlockPos) -> u8 {
-    let si = ((p.y - MIN_Y) >> 4) as usize;
+    let si = ((p.y - c.min_y()) >> 4) as usize;
     let Some(sec) = c.sections.get(si) else { return 0 };
     match &sec.block_light {
         Some(arr) => {
@@ -565,10 +1036,95 @@ fn read_block_light_in_chunk(c: &rine_world::Chunk, p: BlockPos) -> u8 {
     }
 }
 
-fn count_in(g: &Game, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize {
+fn has_trigger_in(g: &Game, dim: rine_world::DimensionId, min: [f64; 3], max: [f64; 3]) -> bool {
+    for p in g.players.iter().flatten() {
+        if p.dim == dim && p.gamemode != 3 && intersects(player_box(p), min, max) {
+            return true;
+        }
+    }
+    for e in &g.entities.list {
+        if !e.removed && e.dim == dim && !is_ignoring_block_triggers(e) && intersects(entity_box(e), min, max) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_minecart_in(g: &Game, dim: rine_world::DimensionId, min: [f64; 3], max: [f64; 3]) -> bool {
+    for e in &g.entities.list {
+        if !e.removed && e.dim == dim && matches!(e.kind, entity::Kind::Minecart(_)) && intersects(entity_box(e), min, max) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Vanilla `DetectorRailBlock.getAnalogOutputSignal`: command block minecart `SuccessCount`
+/// takes priority over container minecarts (`Chest` 27 slots, `Hopper` 5 slots).
+fn detector_rail_signal_in(g: &Game, dim: rine_world::DimensionId, min: [f64; 3], max: [f64; 3]) -> u8 {
+    use entity::ai::vehicle::MinecartKind;
+    let mut first_container: Option<(i32, usize)> = None;
+    for e in &g.entities.list {
+        if e.removed || e.dim != dim {
+            continue;
+        }
+        let entity::Kind::Minecart(mc) = e.kind else { continue };
+        if !intersects(entity_box(e), min, max) {
+            continue;
+        }
+        match mc.kind {
+            MinecartKind::CommandBlock => {
+                let sc = g
+                    .ent_meta
+                    .get(&e.eid)
+                    .and_then(|m| m.extra.as_ref())
+                    .and_then(|t| t.get_int("SuccessCount"))
+                    .unwrap_or(0);
+                return sc.clamp(0, 15) as u8;
+            }
+            MinecartKind::Chest if first_container.is_none() => first_container = Some((e.eid, 27)),
+            MinecartKind::Hopper if first_container.is_none() => first_container = Some((e.eid, 5)),
+            _ => {}
+        }
+    }
+    let Some((eid, slots)) = first_container else { return 0 };
+    let Some(items) = g
+        .ent_meta
+        .get(&eid)
+        .and_then(|m| m.extra.as_ref())
+        .and_then(|t| t.get("Items"))
+        .map(rine_protocol::nbt::Tag::as_list)
+    else {
+        return 0;
+    };
+    let reg = rine_data::get().registries.reg("minecraft:item");
+    let mut fullness = 0f32;
+    let mut any = false;
+    for entry in items {
+        let slot = entry.get_byte_or("Slot", 0) as i32;
+        if slot < 0 || (slot as usize) >= slots {
+            continue;
+        }
+        let Some(id_str) = entry.get_str("id") else { continue };
+        let Some(item_id) = reg.id_with_default_ns(id_str) else { continue };
+        let count = entry.get_int_or("count", 1);
+        if count <= 0 {
+            continue;
+        }
+        any = true;
+        fullness += count as f32 / super::player::max_stack(item_id).max(1) as f32;
+    }
+    if !any {
+        return 0;
+    }
+    ((fullness / slots as f32) * 14.0).floor() as u8 + 1
+}
+
+fn count_in(g: &Game, dim: rine_world::DimensionId, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize {
     let mut n = 0usize;
     for p in g.players.iter().flatten() {
-        if p.gamemode != 3
+        if p.dim == dim
+            && p.gamemode != 3
             && p.pos[0] + 0.3 > min[0]
             && p.pos[0] - 0.3 < max[0]
             && p.pos[2] + 0.3 > min[2]
@@ -581,7 +1137,7 @@ fn count_in(g: &Game, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize 
     }
     if !living_only {
         for e in &g.entities.list {
-            if !e.removed && e.pos[1] < max[1] && intersects(entity_box(e), min, max) {
+            if !e.removed && e.dim == dim && e.pos[1] < max[1] && intersects(entity_box(e), min, max) {
                 n += 1;
             }
         }
@@ -591,19 +1147,19 @@ fn count_in(g: &Game, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize 
 
 impl Lvl for GameLvl<'_> {
     fn get(&self, p: BlockPos) -> u16 {
-        if !(MIN_Y..=MAX_Y).contains(&p.y) {
+        if !(self.dim.min_y()..=self.dim.max_y()).contains(&p.y) {
             return 0;
         }
         self.chunk(chunk_of(p)).map_or(0, |c| c.get(p.x & 15, p.y, p.z & 15))
     }
 
     fn loaded(&self, p: BlockPos) -> bool {
-        (MIN_Y..=MAX_Y).contains(&p.y) && self.chunk(chunk_of(p)).is_some()
+        (self.dim.min_y()..=self.dim.max_y()).contains(&p.y) && self.chunk(chunk_of(p)).is_some()
     }
 
     fn raw_set(&mut self, p: BlockPos, st: u16) -> u16 {
         self.cache.set(NO_CHUNK);
-        let w = &mut self.g.world;
+        let w = self.g.dim_world_mut(self.dim);
         w.rs_mute = true;
         let old = w.set_block(p, st);
         w.rs_mute = false;
@@ -611,7 +1167,7 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn time(&self) -> u64 {
-        self.g.world.rs_time
+        self.g.dim_world(self.dim).rs_time
     }
 
     fn day_time(&self) -> i64 {
@@ -619,10 +1175,13 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn sky_light(&self, p: BlockPos) -> u8 {
-        if p.y > MAX_Y {
+        if !self.dim.has_skylight() {
+            return 0;
+        }
+        if p.y > self.dim.max_y() {
             return 15;
         }
-        if p.y < MIN_Y {
+        if p.y < self.dim.min_y() {
             return 0;
         }
         self.chunk(chunk_of(p)).map_or(0, |c| read_sky_in_chunk(c, p))
@@ -631,7 +1190,7 @@ impl Lvl for GameLvl<'_> {
     fn level_event(&mut self, ev: i32, p: BlockPos, data: i32) {
         self.cache.set(NO_CHUNK);
         let f = out::frame(out::level_event(ev, p, data));
-        self.g.send_chunk_viewers(chunk_of(p), &f);
+        self.g.send_chunk_viewers_dim(self.dim, chunk_of(p), &f);
     }
 
     fn sound(&mut self, name: &str, p: BlockPos, vol: f32, pitch: f32, cat: i32, skip_actor: bool) {
@@ -640,7 +1199,7 @@ impl Lvl for GameLvl<'_> {
         self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let f = out::frame(out::sound(id, cat, p.x as f64 + 0.5, p.y as f64 + 0.5, p.z as f64 + 0.5, vol, pitch, self.rng as i64));
         let skip = if skip_actor { self.actor } else { None };
-        self.g.send_chunk_viewers_except(chunk_of(p), &f, skip);
+        self.g.send_chunk_viewers_except_dim(self.dim, chunk_of(p), &f, skip);
     }
 
     fn block_event_packet(&mut self, p: BlockPos, blk: u16, a: u8, b: u8) {
@@ -652,17 +1211,19 @@ impl Lvl for GameLvl<'_> {
             w.w_u8(b);
             w.w_varint(blk as i32);
         }));
-        self.g.send_chunk_viewers(chunk_of(p), &f);
+        self.g.send_chunk_viewers_dim(self.dim, chunk_of(p), &f);
     }
 
     fn drop_block(&mut self, p: BlockPos, st: u16) {
         self.cache.set(NO_CHUNK);
+        let dim = self.dim;
         super::loot::block_drops_into(st, 0, &mut self.drop_buf);
         for i in 0..self.drop_buf.len() {
             let d = self.drop_buf[i].clone();
             let off = entity::rand_f64((p.x as u64) ^ ((p.z as u64) << 20) ^ ((p.y as u64) << 40) ^ self.g.tick);
-            entity::spawn_item(
+            entity::spawn_item_in(
                 self.g,
+                dim,
                 [p.x as f64 + 0.25 + off * 0.5, p.y as f64 + 0.25, p.z as f64 + 0.25 + (1.0 - off) * 0.5],
                 [(off - 0.5) * 0.2, 0.2, (0.5 - off) * 0.2],
                 d,
@@ -672,26 +1233,109 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn prime_tnt(&mut self, p: BlockPos) {
+        if !self.g.rules.bool_at(super::cmd::rules::IDX_TNT_EXPLODES) {
+            return;
+        }
         self.cache.set(NO_CHUNK);
-        entity::spawn_tnt(self.g, [p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5], 80);
+        let dim = self.dim;
+        entity::spawn_tnt_in(self.g, dim, [p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5], 80);
         self.sound("entity.tnt.primed", p, 1.0, 1.0, engine::CAT_BLOCKS, false);
     }
 
     fn count_entities(&self, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize {
-        count_in(self.g, min, max, living_only)
+        count_in(self.g, self.dim, min, max, living_only)
+    }
+    fn has_trigger_entity(&self, min: [f64; 3], max: [f64; 3]) -> bool {
+        has_trigger_in(self.g, self.dim, min, max)
+    }
+    fn has_arrow_in(&self, pos: BlockPos) -> bool {
+        let min = [pos.x as f64, pos.y as f64, pos.z as f64];
+        let max = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0];
+        self.g.entities.list.iter().any(|e| {
+            !e.removed
+                && e.dim == self.dim
+                && matches!(e.kind, entity::Kind::Arrow { .. })
+                && intersects(entity_box(e), min, max)
+        })
+    }
+    fn note_block_sound(&self, pos: BlockPos) -> Option<String> {
+        let above = pos.offset(0, 1, 0);
+        if !(self.dim.min_y()..=self.dim.max_y()).contains(&above.y) {
+            return None;
+        }
+        let c = self.chunk(chunk_of(above))?;
+        super::blockent::find(c, above)
+            .and_then(|be| be.nbt.as_ref())
+            .and_then(|nbt| nbt.get_str("note_block_sound"))
+            .map(str::to_owned)
+    }
+    fn has_minecart(&self, min: [f64; 3], max: [f64; 3]) -> bool {
+        has_minecart_in(self.g, self.dim, min, max)
+    }
+    fn detector_rail_signal(&self, min: [f64; 3], max: [f64; 3]) -> u8 {
+        detector_rail_signal_in(self.g, self.dim, min, max)
     }
 
     fn container_signal(&self, p: BlockPos, st: u16) -> Option<u8> {
-        super::containers::analog_signal(p, st)
+        super::containers::analog_signal_in(self.dim, p, st)
+    }
+    fn shelf_signal(&self, p: BlockPos) -> u8 {
+        self.g
+            .dim_world(self.dim)
+            .chunks
+            .get(&chunk_of(p))
+            .and_then(|s| super::blockent::find(&s.chunk, p))
+            .map(|be| super::blocks::shelf::Shelf::from_nbt(be.nbt.as_ref()).analog_signal())
+            .unwrap_or(0)
+    }
+    fn decorated_pot_signal(&self, p: BlockPos) -> u8 {
+        self.g
+            .dim_world(self.dim)
+            .chunks
+            .get(&chunk_of(p))
+            .and_then(|s| super::blockent::find(&s.chunk, p))
+            .map(|be| super::blocks::decorated_pot::DecoratedPot::from_nbt(be.nbt.as_ref()).analog_signal())
+            .unwrap_or(0)
+    }
+    fn creaking_heart_signal(&self, p: BlockPos) -> u8 {
+        let st = self.get(p);
+        if super::blocks::creaking_heart::heart_state(st) == Some(super::blocks::creaking_heart::HeartState::Uprooted) {
+            return 0;
+        }
+        self.g.blocks.creaking_hearts.signal(self.dim, p)
     }
 
     fn chest_viewers(&self, p: BlockPos) -> u8 {
-        super::containers::viewers_at_pos(p)
+        super::containers::viewers_at_pos_in(self.dim, p)
+    }
+    fn jukebox_playing(&self, p: BlockPos) -> bool {
+        super::containers::jukebox_playing_in(self.dim, p)
+    }
+    fn sculk_sensor_frequency(&self, p: BlockPos) -> u8 {
+        self.g.blocks.sculk.last_vibration_frequency(self.dim, p)
+    }
+    fn on_shrieker_end(&mut self, p: BlockPos) {
+        self.g.blocks.sculk.queue_shrieker_respond(self.dim, p);
+    }
+
+    fn item_frame_signal(&self, p: BlockPos, dir: u8) -> Option<u8> {
+        self.g.entities.item_frames.analog_at(self.dim, p, dir, |eid| {
+            let e = self.g.entities.get(eid).filter(|e| !e.removed)?;
+            match &e.kind {
+                entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => Some((e.dim, f)),
+                _ => None,
+            }
+        })
     }
 
     fn dispense(&mut self, p: BlockPos, st: u16) {
         self.cache.set(NO_CHUNK);
-        super::blockinv::dispense(self.g, p, st);
+        super::blockinv::dispense_in(self.g, self.dim, p, st);
+    }
+
+    fn crafter_set_triggered(&mut self, p: BlockPos, triggered: bool) {
+        self.cache.set(NO_CHUNK);
+        super::containers::crafter_set_triggered_in(self.g, self.dim, p, triggered);
     }
 
     fn rand(&mut self) -> f32 {
@@ -706,23 +1350,26 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn block_light(&self, p: BlockPos) -> u8 {
-        if !(MIN_Y..=MAX_Y).contains(&p.y) {
+        if !(self.dim.min_y()..=self.dim.max_y()).contains(&p.y) {
             return 0;
         }
         self.chunk(chunk_of(p)).map_or(0, |c| read_block_light_in_chunk(c, p))
     }
 
     fn raining(&self) -> bool {
-        self.g.cs.world.weather.raining
+        self.dim.has_skylight() && self.g.cs.world.weather.raining
     }
 
     fn sky_darken(&self) -> u8 {
+        if !self.dim.has_skylight() {
+            return 0;
+        }
         let w = &self.g.cs.world.weather;
         crate::game::blocks::sky_darken(self.g.day_time, w.rain_level, w.thunder_level)
     }
 
     fn thundering(&self) -> bool {
-        self.g.cs.world.weather.thundering
+        self.dim.has_skylight() && self.g.cs.world.weather.thundering
     }
 
     fn biome(&self, p: BlockPos) -> u8 {
@@ -730,29 +1377,31 @@ impl Lvl for GameLvl<'_> {
     }
 
     fn bone_meal_biome(&self, p: BlockPos) -> u8 {
-        let (x, y, z) = self.g.world.generator.bone_meal_biome_sample(p.x, p.y, p.z);
+        let (x, y, z) = self.g.dim_world(self.dim).generator.bone_meal_biome_sample(p.x, p.y, p.z);
         self.biome(BlockPos { x, y, z })
     }
 
     fn temperature(&self, biome: u8, p: BlockPos) -> f32 {
-        self.g.world.generator.temperature(biome, p.x, p.y, p.z)
+        self.g.dim_world(self.dim).generator.temperature(biome, p.x, p.y, p.z)
     }
 
     fn has_precipitation(&self, biome: u8) -> bool {
-        self.g.world.generator.has_precipitation(biome)
+        self.g.dim_world(self.dim).generator.has_precipitation(biome)
     }
 
     fn height_motion_blocking(&self, x: i32, z: i32) -> i32 {
+        let min_y = self.dim.min_y();
         match self.chunk(ChunkPos::new(x >> 4, z >> 4)) {
-            Some(c) => c.motion_blocking[(x & 15) as usize + (z & 15) as usize * 16] as i32 + MIN_Y,
-            None => MIN_Y,
+            Some(c) => c.motion_blocking[(x & 15) as usize + (z & 15) as usize * 16] as i32 + min_y,
+            None => min_y,
         }
     }
 
     fn height_world_surface(&self, x: i32, z: i32) -> i32 {
+        let min_y = self.dim.min_y();
         match self.chunk(ChunkPos::new(x >> 4, z >> 4)) {
-            Some(c) => c.world_surface[(x & 15) as usize + (z & 15) as usize * 16] as i32 + MIN_Y,
-            None => MIN_Y,
+            Some(c) => c.world_surface[(x & 15) as usize + (z & 15) as usize * 16] as i32 + min_y,
+            None => min_y,
         }
     }
 
@@ -762,17 +1411,12 @@ impl Lvl for GameLvl<'_> {
 
     fn pop_resource(&mut self, p: BlockPos, item: u32, count: i32) {
         self.cache.set(NO_CHUNK);
-        // `Block.popResource`: random offset of +-0.25, random small velocity
-        let r = |s: u64| entity::rand_f64(s);
-        let k = (p.x as u64) ^ ((p.z as u64) << 21) ^ ((p.y as u64) << 42) ^ self.g.tick.wrapping_mul(31) ^ item as u64;
-        let (ox, oy, oz) = (r(k) - 0.5, r(k ^ 1) - 0.5, r(k ^ 2) - 0.5);
-        entity::spawn_item(
-            self.g,
-            [p.x as f64 + 0.5 + ox * 0.5, p.y as f64 + 0.5 + oy * 0.5 - 0.125, p.z as f64 + 0.5 + oz * 0.5],
-            [(r(k ^ 3) - 0.5) * 0.2, 0.2, (r(k ^ 4) - 0.5) * 0.2],
-            crate::stack::Stack::new(item, count),
-            10,
-        );
+        if !self.g.rules.bool("block_drops") {
+            return;
+        }
+        let dim = self.dim;
+        let (at, vel) = crate::item_drops::pop_resource_pos_vel(p);
+        entity::spawn_item_in(self.g, dim, at, vel, crate::stack::Stack::new(item, count), 10);
     }
 
     fn game(&mut self) -> Option<&mut Game> {
@@ -780,48 +1424,84 @@ impl Lvl for GameLvl<'_> {
         Some(self.g)
     }
 
+    fn dim(&self) -> rine_world::DimensionId {
+        self.dim
+    }
+
+    fn actor_slot(&self) -> Option<usize> {
+        self.actor
+    }
+
     fn hook_neighbor(&mut self, rs: &mut Rs, p: BlockPos, st: u16) -> bool {
         self.cache.set(NO_CHUNK);
         let Some(f) = hooks_of(block(st)).and_then(|h| h.neighbor_changed) else { return false };
-        std::mem::swap(rs, &mut self.g.world.redstone);
+        let dim = self.dim;
+        std::mem::swap(rs, &mut self.g.dim_world_mut(dim).redstone);
         f(self.g, p, st);
-        std::mem::swap(rs, &mut self.g.world.redstone);
+        std::mem::swap(rs, &mut self.g.dim_world_mut(dim).redstone);
         true
     }
 
     fn hook_tick(&mut self, rs: &mut Rs, p: BlockPos, st: u16) -> bool {
         self.cache.set(NO_CHUNK);
         let Some(f) = hooks_of(block(st)).and_then(|h| h.tick) else { return false };
-        std::mem::swap(rs, &mut self.g.world.redstone);
+        let dim = self.dim;
+        std::mem::swap(rs, &mut self.g.dim_world_mut(dim).redstone);
         f(self.g, p, st);
-        std::mem::swap(rs, &mut self.g.world.redstone);
+        std::mem::swap(rs, &mut self.g.dim_world_mut(dim).redstone);
         true
+    }
+
+    fn schedule_water_tick(&mut self, p: BlockPos) {
+        let due = self.g.tick + super::fluids::Kind::Water.tick_delay();
+        self.g.dim_world_mut(self.dim).fluids.schedule(p, super::fluids::Kind::Water, due);
+    }
+
+    fn piston_push_entities(
+        &mut self,
+        pos: BlockPos,
+        moved_state: u16,
+        dir: u8,
+        extending: bool,
+        old_progress: f32,
+        new_progress: f32,
+    ) {
+        self.cache.set(NO_CHUNK);
+        be_runtime::piston_push_entities(self.g, self.dim, pos, moved_state, dir, extending, old_progress, new_progress);
     }
 }
 
 /// Read-only view for signal queries from other modules.
 struct View<'a> {
     g: &'a Game,
+    dim: rine_world::DimensionId,
+}
+
+impl tripwire::BlockView for View<'_> {
+    #[inline]
+    fn get(&self, p: BlockPos) -> u16 {
+        self.g.dim_world(self.dim).get_block(p.x, p.y, p.z)
+    }
 }
 
 impl Lvl for View<'_> {
     fn get(&self, p: BlockPos) -> u16 {
-        self.g.world.get_block(p.x, p.y, p.z)
+        self.g.dim_world(self.dim).get_block(p.x, p.y, p.z)
     }
     fn loaded(&self, p: BlockPos) -> bool {
-        (MIN_Y..=MAX_Y).contains(&p.y) && self.g.world.is_loaded(p.x, p.z)
+        (self.dim.min_y()..=self.dim.max_y()).contains(&p.y) && self.g.dim_world(self.dim).is_loaded(p.x, p.z)
     }
     fn raw_set(&mut self, _p: BlockPos, _st: u16) -> u16 {
         0
     }
     fn time(&self) -> u64 {
-        self.g.world.rs_time
+        self.g.dim_world(self.dim).rs_time
     }
     fn day_time(&self) -> i64 {
         self.g.day_time
     }
     fn sky_light(&self, p: BlockPos) -> u8 {
-        read_sky(self.g, p)
+        read_sky_dim(self.g, self.dim, p)
     }
     fn level_event(&mut self, _ev: i32, _p: BlockPos, _data: i32) {}
     fn sound(&mut self, _name: &str, _p: BlockPos, _vol: f32, _pitch: f32, _cat: i32, _skip_actor: bool) {}
@@ -829,21 +1509,96 @@ impl Lvl for View<'_> {
     fn drop_block(&mut self, _p: BlockPos, _st: u16) {}
     fn prime_tnt(&mut self, _p: BlockPos) {}
     fn count_entities(&self, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize {
-        count_in(self.g, min, max, living_only)
+        count_in(self.g, self.dim, min, max, living_only)
+    }
+    fn has_trigger_entity(&self, min: [f64; 3], max: [f64; 3]) -> bool {
+        has_trigger_in(self.g, self.dim, min, max)
+    }
+    fn has_arrow_in(&self, pos: BlockPos) -> bool {
+        let min = [pos.x as f64, pos.y as f64, pos.z as f64];
+        let max = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0];
+        self.g.entities.list.iter().any(|e| {
+            !e.removed
+                && e.dim == self.dim
+                && matches!(e.kind, entity::Kind::Arrow { .. })
+                && intersects(entity_box(e), min, max)
+        })
+    }
+    fn note_block_sound(&self, pos: BlockPos) -> Option<String> {
+        let above = pos.offset(0, 1, 0);
+        if !(self.dim.min_y()..=self.dim.max_y()).contains(&above.y) {
+            return None;
+        }
+        let c = &self.g.dim_world(self.dim).chunks.get(&chunk_of(above))?.chunk;
+        super::blockent::find(c, above)
+            .and_then(|be| be.nbt.as_ref())
+            .and_then(|nbt| nbt.get_str("note_block_sound"))
+            .map(str::to_owned)
+    }
+    fn has_minecart(&self, min: [f64; 3], max: [f64; 3]) -> bool {
+        has_minecart_in(self.g, self.dim, min, max)
+    }
+    fn detector_rail_signal(&self, min: [f64; 3], max: [f64; 3]) -> u8 {
+        detector_rail_signal_in(self.g, self.dim, min, max)
     }
     fn container_signal(&self, p: BlockPos, st: u16) -> Option<u8> {
-        super::containers::analog_signal(p, st)
+        super::containers::analog_signal_in(self.dim, p, st)
+    }
+    fn shelf_signal(&self, p: BlockPos) -> u8 {
+        self.g
+            .dim_world(self.dim)
+            .chunks
+            .get(&chunk_of(p))
+            .and_then(|s| super::blockent::find(&s.chunk, p))
+            .map(|be| super::blocks::shelf::Shelf::from_nbt(be.nbt.as_ref()).analog_signal())
+            .unwrap_or(0)
+    }
+    fn decorated_pot_signal(&self, p: BlockPos) -> u8 {
+        self.g
+            .dim_world(self.dim)
+            .chunks
+            .get(&chunk_of(p))
+            .and_then(|s| super::blockent::find(&s.chunk, p))
+            .map(|be| super::blocks::decorated_pot::DecoratedPot::from_nbt(be.nbt.as_ref()).analog_signal())
+            .unwrap_or(0)
+    }
+    fn creaking_heart_signal(&self, p: BlockPos) -> u8 {
+        let st = self.get(p);
+        if super::blocks::creaking_heart::heart_state(st) == Some(super::blocks::creaking_heart::HeartState::Uprooted) {
+            return 0;
+        }
+        self.g.blocks.creaking_hearts.signal(self.dim, p)
     }
     fn chest_viewers(&self, p: BlockPos) -> u8 {
-        super::containers::viewers_at_pos(p)
+        super::containers::viewers_at_pos_in(self.dim, p)
+    }
+    fn jukebox_playing(&self, p: BlockPos) -> bool {
+        super::containers::jukebox_playing_in(self.dim, p)
+    }
+    fn sculk_sensor_frequency(&self, p: BlockPos) -> u8 {
+        self.g.blocks.sculk.last_vibration_frequency(self.dim, p)
+    }
+
+    fn item_frame_signal(&self, p: BlockPos, dir: u8) -> Option<u8> {
+        self.g.entities.item_frames.analog_at(self.dim, p, dir, |eid| {
+            let e = self.g.entities.get(eid).filter(|e| !e.removed)?;
+            match &e.kind {
+                entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => Some((e.dim, f)),
+                _ => None,
+            }
+        })
     }
     fn height_world_surface(&self, x: i32, z: i32) -> i32 {
-        match self.g.world.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) {
-            Some(s) => s.chunk.world_surface[(x & 15) as usize + (z & 15) as usize * 16] as i32 + MIN_Y,
-            None => MIN_Y,
+        let min_y = self.dim.min_y();
+        match self.g.dim_world(self.dim).chunks.get(&ChunkPos::new(x >> 4, z >> 4)) {
+            Some(s) => s.chunk.world_surface[(x & 15) as usize + (z & 15) as usize * 16] as i32 + min_y,
+            None => min_y,
         }
     }
     fn rand(&mut self) -> f32 {
         0.5
+    }
+    fn dim(&self) -> rine_world::DimensionId {
+        self.dim
     }
 }

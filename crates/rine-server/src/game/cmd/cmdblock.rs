@@ -361,7 +361,11 @@ fn perform(g: &mut Game, pos: [i32; 3], d: &mut Data) -> bool {
         return true;
     }
     d.success_count = 0;
-    if g.shared.config.enable_command_block && !d.command.is_empty() {
+    // `BaseCommandBlock.performCommand` + `ServerLevel.isCommandBlockEnabled` (`GameRules.COMMAND_BLOCKS_WORK`).
+    if g.shared.config.enable_command_block
+        && g.rules.bool_at(super::rules::IDX_COMMAND_BLOCKS_WORK)
+        && !d.command.is_empty()
+    {
         d.last_output = None;
         write(g, pos, d);
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));

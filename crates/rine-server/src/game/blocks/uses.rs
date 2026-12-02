@@ -8,8 +8,7 @@
 //! `UseOut`. The composter's scheduled tick and `onPlace`, and the bell's
 //! `neighborChanged` ring, are hooks of the engine dispatchers in `mod.rs`.
 //!
-//! Not here: the jukebox (discs need the `jukebox_playable` item component,
-//! which Rine does not model), composter hopper input and output, the bell's
+//! Not here: composter hopper input and output, the bell's
 //! raid glow and resonance, arrows hitting bells, particles and game events.
 
 use super::{ItemOp, Res, UseCtx, UseOut};
@@ -441,11 +440,27 @@ fn bell_use<L: Lvl>(l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx) -> Res {
     Res::swing()
 }
 
+/// `BellBlock.onProjectileHit` -> `onHit(..., requireHitFromCorrectSide = true)`.
+pub fn bell_projectile_hit<L: Lvl>(l: &mut L, st: u16, pos: BlockPos, face: u8, hit_y: f32) -> bool {
+    if super::beh(st) != Beh::Bell {
+        return false;
+    }
+    if !bell_proper_hit(st, face, hit_y) {
+        return false;
+    }
+    ring(l, st, pos, face);
+    true
+}
+
 /// `BellBlock.attemptToRing` as seen from the clients: the ring event, then
-/// the sound to everyone. The bell block entity swing is client-only state.
+/// the sound to everyone, plus starts server-side resonance tracking (`BellBlockEntity`).
 fn ring<L: Lvl>(l: &mut L, st: u16, pos: BlockPos, dir: u8) {
     l.block_event_packet(pos, block_of(st), EVENT_BELL_RING, dir);
     l.sound("block.bell.use", pos, 2.0, 1.0, CAT_BLOCKS, false);
+    let dim = l.dim();
+    if let Some(g) = l.game() {
+        g.blocks.bells.on_ring(dim, pos);
+    }
 }
 
 // ------------------------------------------------------------------ composter
@@ -492,8 +507,9 @@ fn composter_use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: Bloc
     let at = [pos.x as f64 + 0.5 + dx as f64, pos.y as f64 + 1.01, pos.z as f64 + 0.5 + dz as f64];
     // `new ItemEntity(...)`: random velocity, then `setDefaultPickUpDelay()`
     let vel = [rng.next_double() * 0.2 - 0.1, 0.2, rng.next_double() * 0.2 - 0.1];
+    let dim = l.dim();
     if let Some(g) = l.game() {
-        crate::game::entity::spawn_item(g, at, vel, Stack::new(bone, 1), 10);
+        crate::game::entity::spawn_item_in(g, dim, at, vel, Stack::new(bone, 1), 10);
     } else {
         l.pop_resource(pos, bone, 1);
     }
@@ -611,9 +627,8 @@ fn candle_cake_use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: Bl
 
 // ------------------------------------------------------------------ respawn anchor
 
-/// `RespawnAnchorBlock.useItemOn` with glowstone. The offhand check of
-/// vanilla (PASS when the offhand holds glowstone) is not modelled: `UseCtx`
-/// has no offhand item.
+/// `RespawnAnchorBlock.useItemOn`: charges with glowstone, or returns `PASS` when main-hand
+/// is used while offhand holds glowstone and the anchor can still be charged.
 fn anchor_use_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx) -> Res {
     let charges = geti(st, Pr::Charges);
     if ctx.item == t().glowstone && charges < 4 {
@@ -629,17 +644,40 @@ fn anchor_use_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
     Res::TryEmptyHand
 }
 
-/// `RespawnAnchorBlock.useWithoutItem`. Rine has only the overworld, where
-/// `RESPAWN_ANCHOR_WORKS` is false everywhere, so a charged anchor explodes.
+/// `RespawnAnchorBlock.useWithoutItem`: in Nether (`respawn_anchor_works`),
+/// sets the player's respawn point; in Overworld/End, removes and explodes with fire.
 fn anchor_use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) -> Res {
     if geti(st, Pr::Charges) == 0 {
         return Res::Pass;
     }
-    // `explode`: remove the block first, then the blast at its centre
+    let dim = l.dim();
+    if dim.respawn_anchor_works() {
+        let actor = l.actor_slot();
+        if let (Some(slot), Some(g)) = (actor, l.game()) {
+            let r = crate::game::cmd::commands::world::Respawn {
+                dim,
+                pos: [pos.x, pos.y, pos.z],
+                yaw: 0.0,
+                pitch: 0.0,
+                forced: false,
+            };
+            crate::game::sleep::set_respawn(g, slot, r, true);
+        }
+        l.sound("block.respawn_anchor.set_spawn", pos, 1.0, 1.0, CAT_BLOCKS, false);
+        return Res::swing();
+    }
+    // `explode`: remove the block first, then the blast at its centre (power 5, fire)
     engine::remove_block(rs, l, pos, false);
     if let Some(g) = l.game() {
         let c = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
-        crate::game::explosion::explode_batch(g, vec![c], ANCHOR_POWER);
+        crate::game::explosion::explode_batch_kind(
+            g,
+            dim,
+            vec![c],
+            ANCHOR_POWER,
+            true,
+            crate::game::explosion::ExplosionKind::Block,
+        );
     }
     Res::swing()
 }

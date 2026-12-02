@@ -42,26 +42,26 @@ pub fn register(c: &mut Commands) {
         tag_list(x, targets)
     });
 
-    c.exec("damage target amount", |x| do_damage(x, "generic"));
+    c.exec("damage target amount", |x| do_damage(x, "generic", None, None, None));
     c.exec("damage target amount damageType", |x| {
         let cause = damage_cause(x);
-        do_damage(x, &cause)
+        do_damage(x, &cause, None, None, None)
     });
     c.exec("damage target amount damageType at location", |x| {
-        let _ = x.vec3("location");
+        let loc = x.vec3("location");
         let cause = damage_cause(x);
-        do_damage(x, &cause)
+        do_damage(x, &cause, Some(loc), None, None)
     });
     c.exec("damage target amount damageType by entity", |x| {
-        let _ = x.entity("entity")?;
+        let direct = x.entity("entity")?;
         let cause = damage_cause(x);
-        do_damage(x, &cause)
+        do_damage(x, &cause, None, Some(direct), Some(direct))
     });
     c.exec("damage target amount damageType by entity from cause", |x| {
-        let _ = x.entity("entity")?;
-        let _ = x.entity("cause")?;
+        let direct = x.entity("entity")?;
+        let attacker = x.entity("cause")?;
         let cause = damage_cause(x);
-        do_damage(x, &cause)
+        do_damage(x, &cause, None, Some(direct), Some(attacker))
     });
 
     c.exec("ride target mount vehicle", |x| {
@@ -152,8 +152,16 @@ fn kill_one(g: &mut Game, eid: i32) {
             p.gamemode = saved;
         }
     } else if let Some(i) = g.entities.slot_of(eid) {
-        g.entities.list[i].removed = true;
-        g.ent_meta.remove(&eid);
+        let is_mob = matches!(g.entities.list[i].kind, crate::game::entity::Kind::Mob(_));
+        if is_mob {
+            if let crate::game::entity::Kind::Mob(m) = &mut g.entities.list[i].kind {
+                m.hurt_cooldown = 0;
+            }
+            crate::game::entity::ai::systems::effects::hurt_mob_by_idx(g, i, f32::MAX, "generic_kill", 0, None);
+        } else {
+            g.entities.list[i].removed = true;
+            g.ent_meta.remove(&eid);
+        }
     }
 }
 
@@ -264,16 +272,95 @@ fn damage_cause(x: &Ctx) -> String {
     id.strip_prefix("minecraft:").unwrap_or(id).to_string()
 }
 
-/// `DamageCommand.damage`. The attacker of `by`/`from` is not passed on:
-/// Rine's damage path takes no attacker.
-fn do_damage(x: &mut Ctx, cause: &str) -> CmdResult<i32> {
+fn static_damage_cause(cause: &str) -> &'static str {
+    match cause {
+        "arrow" => "arrow",
+        "bad_respawn_point" => "bad_respawn_point",
+        "cactus" => "cactus",
+        "campfire" => "campfire",
+        "cramming" => "cramming",
+        "dragon_breath" => "dragon_breath",
+        "drown" => "drown",
+        "dry_out" => "dry_out",
+        "ender_pearl" => "ender_pearl",
+        "explosion" => "explosion",
+        "fall" => "fall",
+        "falling_anvil" => "falling_anvil",
+        "falling_block" => "falling_block",
+        "falling_stalactite" => "falling_stalactite",
+        "fireball" => "fireball",
+        "fireworks" => "fireworks",
+        "fly_into_wall" => "fly_into_wall",
+        "freeze" => "freeze",
+        "generic" => "generic",
+        "generic_kill" => "generic_kill",
+        "hot_floor" => "hot_floor",
+        "in_fire" => "in_fire",
+        "in_wall" => "in_wall",
+        "indirect_magic" => "indirect_magic",
+        "lava" => "lava",
+        "lightning_bolt" => "lightning_bolt",
+        "mace_smash" => "mace_smash",
+        "magic" => "magic",
+        "mob_attack" => "mob_attack",
+        "mob_attack_no_aggro" => "mob_attack_no_aggro",
+        "mob_projectile" => "mob_projectile",
+        "on_fire" => "on_fire",
+        "out_of_world" => "out_of_world",
+        "outside_border" => "outside_border",
+        "player_attack" => "player_attack",
+        "player_explosion" => "player_explosion",
+        "sonic_boom" => "sonic_boom",
+        "spear" => "spear",
+        "spit" => "spit",
+        "stalagmite" => "stalagmite",
+        "starve" => "starve",
+        "sting" => "sting",
+        "sweet_berry_bush" => "sweet_berry_bush",
+        "thorns" => "thorns",
+        "thrown" => "thrown",
+        "trident" => "trident",
+        "unattributed_fireball" => "unattributed_fireball",
+        "wind_charge" => "wind_charge",
+        "wither" => "wither",
+        "wither_skull" => "wither_skull",
+        _ => "generic",
+    }
+}
+
+/// `DamageCommand.damage`: hurts players and living mobs with full `at`/`by`/`from` source metadata.
+fn do_damage(
+    x: &mut Ctx,
+    cause: &str,
+    source_pos: Option<[f64; 3]>,
+    direct_eid: Option<i32>,
+    cause_eid: Option<i32>,
+) -> CmdResult<i32> {
     let target = x.entity("target")?;
     let amount = x.float("amount");
-    let slot = x.g.by_eid.get(&target).copied();
-    let applied = match slot {
-        Some(s) => interact::damage(x.g, s, amount, cause),
-        // non-living entities cannot be hurt
-        None => false,
+    let effective_pos = source_pos
+        .or_else(|| direct_eid.and_then(|id| crate::game::cmd::select::entity_pos(x.g, id)))
+        .or_else(|| cause_eid.and_then(|id| crate::game::cmd::select::entity_pos(x.g, id)));
+    let applied = if let Some(&s) = x.g.by_eid.get(&target) {
+        if direct_eid.is_some() || cause_eid.is_some() {
+            interact::damage_with_source(x.g, s, amount, cause, cause_eid, direct_eid, effective_pos)
+        } else if let Some(pos) = source_pos {
+            interact::damage_at(x.g, s, amount, cause, pos)
+        } else {
+            interact::damage(x.g, s, amount, cause)
+        }
+    } else if let Some(midx) = x.g.entities.slot_of(target) {
+        let owner = cause_eid.or(direct_eid).unwrap_or(0);
+        crate::game::entity::ai::systems::effects::hurt_mob_by_idx(
+            x.g,
+            midx,
+            amount,
+            static_damage_cause(cause),
+            owner,
+            effective_pos,
+        )
+    } else {
+        false
     };
     if !applied {
         return Err(CmdError::key("commands.damage.invulnerable"));
@@ -337,5 +424,177 @@ fn send_swing(g: &mut Game, eid: i32, hand: i32, anim: u8, dur: i32) {
                 p.out.push(f);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod batch2_tests {
+    use crate::game::cmd::commands::sound::encode_particle_options;
+    use crate::game::cmd::commands::summon;
+    use crate::game::cmd::exec;
+    use crate::game::cmd::select::{resolve_text, text_from_tag};
+    use crate::game::cmd::source::Source;
+    use crate::game::entity::Kind;
+    use crate::game::player::Player;
+    use crate::net::{ClientInfo, NewPlayer};
+    use crate::stack::Stack;
+    use rine_command::args::misc::parse_particle;
+    use rine_command::Reader;
+    use rine_protocol::nbt::Tag;
+    use rine_protocol::BlockPos;
+    use rine_world::{ChunkPos, DimensionId};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    fn add_player(g: &mut crate::game::Game, name: &str, pos: [f64; 3], dim: DimensionId) -> usize {
+        let (_in_tx, in_rx) = crossbeam_channel::unbounded();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let slot = g.players.len();
+        let eid = g.alloc_eid();
+        let uuid = Uuid::new_v3(&Uuid::NAMESPACE_OID, name.as_bytes());
+        let np = NewPlayer {
+            name: name.to_string(),
+            uuid,
+            properties: Vec::new(),
+            info: ClientInfo::default(),
+            inbound: in_rx,
+            outbound: out_tx,
+            alive: Arc::new(AtomicBool::new(true)),
+            backlog: Arc::new(AtomicUsize::new(0)),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            saved: None,
+        };
+        let mut p = Player::new(np, slot, eid, pos, 0, 8);
+        p.dim = dim;
+        g.ops.push(name.to_string());
+        g.by_eid.insert(eid, slot);
+        g.players.push(Some(p));
+        slot
+    }
+
+    fn run_val(g: &mut crate::game::Game, src: Source, cmd: &str) -> (bool, i32) {
+        let res = Arc::new(std::sync::Mutex::new((false, 0i32)));
+        let res2 = res.clone();
+        let mut s = src;
+        s.callback = Some(Arc::new(move |_g, ok, v| {
+            *res2.lock().unwrap() = (ok, v);
+        }));
+        let ch = g.cmds.parse(cmd, s.level).expect("parse cmd");
+        exec::in_context(g, |g| exec::queue_command(g, Arc::from(cmd), ch, s, None));
+        let out = *res.lock().unwrap();
+        out
+    }
+
+    fn run_console(g: &mut crate::game::Game, cmd: &str) -> (bool, i32) {
+        let s = Source::console(g);
+        run_val(g, s, cmd)
+    }
+
+    #[test]
+    fn damage_kill_enchant_execute_on_selectors_text_and_particles() {
+        let mut g = crate::game::redstone::game_tests::setup("cmd-batch2");
+        g.world.ensure_chunk(ChunkPos::new(0, 0), 0);
+        g.world.ensure_chunk(ChunkPos::new(-2, -2), 0);
+        g.dim_world_mut(DimensionId::Nether).ensure_chunk(ChunkPos::new(0, 0), 0);
+        let pslot = add_player(&mut g, "Alex", [2.5, 64.0, 2.5], DimensionId::Overworld);
+        let peid = g.players[pslot].as_ref().unwrap().eid;
+
+        // 1. `/damage` on mob with `by` source
+        let csrc = Source::console(&g);
+        let z_eid = summon::create_entity(&mut g, &csrc, "minecraft:zombie", [3.5, 64.0, 2.5], &Tag::compound(), false).unwrap();
+        let mob_hp = |g: &crate::game::Game, eid: i32| -> f32 {
+            let e = g.entities.list.iter().find(|e| e.eid == eid).unwrap();
+            match &e.kind { Kind::Mob(m) => m.health, _ => 0.0 }
+        };
+        let hp_before = mob_hp(&g, z_eid);
+        let (ok, _) = run_console(&mut g, "damage @e[type=zombie,limit=1] 5 player_attack by @p");
+        assert!(ok, "/damage on zombie should succeed");
+        assert!(mob_hp(&g, z_eid) < hp_before, "zombie health should decrease after /damage");
+
+        // 2. `/kill` on pig triggers mob death and drops loot when mob_drops=true
+        let csrc = Source::console(&g);
+        let pig_eid = summon::create_entity(&mut g, &csrc, "minecraft:pig", [4.5, 64.0, 2.5], &Tag::compound(), false).unwrap();
+        let items_before = g.entities.list.len();
+        let (ok, _) = run_console(&mut g, "kill @e[type=pig]");
+        assert!(ok, "/kill @e[type=pig] should succeed");
+        let pig_e = g.entities.list.iter().find(|e| e.eid == pig_eid).unwrap();
+        let pig_dead = pig_e.removed || matches!(&pig_e.kind, Kind::Mob(m) if m.health <= 0.0 || m.death_time > 0);
+        assert!(pig_dead, "pig must enter death state");
+        assert!(g.entities.list.len() > items_before, "pig should drop porkchop loot on /kill");
+
+        // 3. `/enchant` validation: max level, incompatible item, exclusive conflict, living mob
+        let stick = rine_data::get().items.by_name("minecraft:stick").unwrap().id;
+        let sword = rine_data::get().items.by_name("minecraft:diamond_sword").unwrap().id;
+        g.players[pslot].as_mut().unwrap().inv.slots[36] = Stack::new(stick, 1);
+        g.players[pslot].as_mut().unwrap().held = 0;
+        let psrc = Source::player(&g, pslot).unwrap();
+        assert!(!run_val(&mut g, psrc.clone(), "enchant @s sharpness 1").0, "sharpness on stick must fail");
+        g.players[pslot].as_mut().unwrap().inv.slots[36] = Stack::new(sword, 1);
+        assert!(!run_val(&mut g, psrc.clone(), "enchant @s sharpness 10").0, "sharpness 10 (>5) must fail");
+        assert!(run_val(&mut g, psrc.clone(), "enchant @s sharpness 5").0, "sharpness 5 on diamond sword must succeed");
+        assert!(!run_val(&mut g, psrc.clone(), "enchant @s smite 1").0, "smite conflicts with sharpness");
+        // Enchant living mob mainhand
+        let z_idx = g.entities.slot_of(z_eid).unwrap();
+        if let Kind::Mob(m) = &mut g.entities.list[z_idx].kind {
+            m.equip.get_or_insert_with(Default::default).slots[0] = Stack::new(sword, 1);
+        }
+        assert!(run_console(&mut g, "enchant @e[type=zombie,limit=1] sharpness 2").0);
+
+        // 4. Selector `advancements=`
+        assert!(!run_console(&mut g, "execute if entity @a[advancements={minecraft:story/root=true}]").0);
+        assert!(run_console(&mut g, "advancement grant Alex only minecraft:story/root").0);
+        assert!(run_console(&mut g, "execute if entity @a[advancements={minecraft:story/root=true}]").0);
+
+        // 5. Selector negative coords `(-16.1, 64, -16.1)` across chunk boundary
+        let csrc = Source::console(&g);
+        let _cow_eid = summon::create_entity(&mut g, &csrc, "minecraft:cow", [-16.1, 64.0, -16.1], &Tag::compound(), false).unwrap();
+        let mut neg_src = Source::console(&g);
+        neg_src.pos = [-16.1, 64.0, -16.1];
+        let (ok, n) = run_val(&mut g, neg_src, "execute if entity @e[type=cow,distance=..3]");
+        assert!(ok && n == 1, "negative-coord selector must find cow at (-16.1, 64, -16.1)");
+
+        // 6. `execute on vehicle` and `execute on passengers`
+        let csrc = Source::console(&g);
+        let horse_eid = summon::create_entity(&mut g, &csrc, "minecraft:horse", [2.5, 64.0, 2.5], &Tag::compound(), false).unwrap();
+        assert!(crate::game::entity::ai::effects::mount_entity(&mut g.entities, |id| id == peid, peid, horse_eid));
+        let (ok_veh, _) = run_console(&mut g, "execute as @p on vehicle if entity @s[type=horse]");
+        assert!(ok_veh, "execute on vehicle should select mounted horse");
+        let (ok_pass, _) = run_console(&mut g, "execute as @e[type=horse,limit=1] on passengers if entity @s[type=player]");
+        assert!(ok_pass, "execute on passengers should select riding player");
+
+        // 7. `execute in minecraft:the_nether if block ... chest{...}`
+        let chest_st = rine_data::get().blocks.default_state("chest");
+        g.dim_world_mut(DimensionId::Nether).set_block(BlockPos::new(1, 64, 1), chest_st);
+        let (ok_set, _) = run_console(&mut g, "execute in minecraft:the_nether run data merge block 1 64 1 {CustomName:'\"Vault\"'}");
+        assert!(ok_set);
+        let (ok_if, _) = run_console(&mut g, "execute in minecraft:the_nether if block 1 64 1 chest{CustomName:'\"Vault\"'}");
+        assert!(ok_if, "execute if block NBT in Nether must match");
+
+        // 8. Text `shadow_color` float array & `hover_event` `show_entity` `name` resolution
+        let tag = Tag::compound()
+            .with("text", Tag::String("hi".into()))
+            .with("shadow_color", Tag::List(vec![Tag::Float(1.0), Tag::Float(0.0), Tag::Float(0.0), Tag::Float(1.0)]))
+            .with(
+                "hover_event",
+                Tag::compound()
+                    .with("action", Tag::String("show_entity".into()))
+                    .with("id", Tag::String("minecraft:pig".into()))
+                    .with("uuid", Tag::IntArray(vec![0, 0, 0, 0]))
+                    .with("name", Tag::compound().with("selector", Tag::String("@s".into()))),
+            );
+        let txt = text_from_tag(&tag);
+        assert_eq!(txt.shadow_color, Some(0xFFFF_0000u32 as i32));
+        let psrc2 = Source::player(&g, pslot).unwrap();
+        let resolved = resolve_text(&g, &psrc2, &txt, Some(peid), 0).unwrap();
+        let hover = resolved.hover.expect("hover_event preserved");
+        let resolved_name = hover.get("name").expect("resolved show_entity name");
+        assert!(format!("{resolved_name:?}").contains("Alex"), "show_entity name selector must resolve to Alex");
+
+        // 9. Parameterized `/particle dust{color:[1.0,0.0,0.0],scale:1.0}`
+        let parsed = parse_particle(&mut Reader::new("dust{color:[1.0,0.0,0.0],scale:1.0}")).unwrap();
+        let (_, payload) = encode_particle_options(&parsed).unwrap();
+        assert_eq!(payload.len(), 8, "dust payload is 4-byte RGB + 4-byte f32 scale");
+        assert!(run_val(&mut g, psrc2, "particle dust{color:[1.0,0.0,0.0],scale:1.0} ~ ~ ~ 0 0 0 0 1").0);
     }
 }

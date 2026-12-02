@@ -5,7 +5,7 @@
 //! After warmup, a thread performs zero heap allocations per pathfind query.
 
 use super::path_type::{
-    floor_level, table, BlockLookup, ChunkBlockCache, NavMode, PathType, PathTypeTable, DEFAULT_MALUS, PATH_TYPE_COUNT, PT_WATER,
+    floor_level, table, BlockLookup, ChunkBlockCache, NavMode, PathType, PathTypeTable, DEFAULT_MALUS, PATH_TYPE_COUNT, PT_NO_COLLISION, PT_WATER,
 };
 use crate::game::world::World;
 use rayon::prelude::*;
@@ -855,8 +855,11 @@ fn find_swim_node<L: BlockLookup>(
             for dz in 0..params.bb_w {
                 let st = lookup.get_block(x + dx, y + dy, z + dz);
                 let fl = tb.flags(st);
-                if (fl & PT_WATER) == 0 {
-                    if params.allow_breaching && st == 0 && (tb.flags(lookup.get_block(x + dx, y + dy - 1, z + dz)) & PT_WATER) != 0 {
+                let open_water = (fl & (PT_WATER | PT_NO_COLLISION)) == (PT_WATER | PT_NO_COLLISION);
+                if !open_water {
+                    let below_fl = tb.flags(lookup.get_block(x + dx, y + dy - 1, z + dz));
+                    let below_open_water = (below_fl & (PT_WATER | PT_NO_COLLISION)) == (PT_WATER | PT_NO_COLLISION);
+                    if params.allow_breaching && st == 0 && below_open_water {
                         is_breach = true;
                     } else {
                         return None;
@@ -1136,7 +1139,7 @@ pub fn solve_paths_parallel(world: &World, requests: &[PathRequest]) -> Vec<Opti
     if batch_id == 0 {
         batch_id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
     }
-    if requests.len() < 4 {
+    if requests.len() < 32 {
         let mut cache = ChunkBlockCache::new(world);
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
@@ -1434,5 +1437,62 @@ mod tests {
         .expect("trapdoor path");
         assert!(res.reached, "mobs must treat open trapdoors as walkable like vanilla mob farms");
         assert!(res.nodes.iter().any(|n| n.x == 3 && n.y == 64));
+    }
+
+    #[test]
+    fn waterlogged_solids_are_blocked_for_swim_and_amphibious_mobs() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let tb = table();
+        let wet_stairs = b.parse_state("stone_brick_stairs[waterlogged=true]").unwrap();
+        let wet_slab = b.parse_state("stone_brick_slab[type=bottom,waterlogged=true]").unwrap();
+        let wet_wall = b.parse_state("stone_brick_wall[waterlogged=true]").unwrap();
+        let wet_chest = b.parse_state("chest[waterlogged=true]").unwrap();
+        let water = b.parse_state("water[level=0]").unwrap();
+
+        assert_eq!(tb.raw(water), PathType::Water);
+        assert_eq!(tb.raw(wet_stairs), PathType::Blocked, "waterlogged stairs must be Blocked, not Water");
+        assert_eq!(tb.raw(wet_slab), PathType::Blocked, "waterlogged slab must be Blocked, not Water");
+        assert_eq!(tb.raw(wet_chest), PathType::Blocked, "waterlogged chest must be Blocked, not Water");
+        assert_eq!(tb.raw(wet_wall), PathType::Fence, "waterlogged wall must be Fence, not Water");
+
+        // Build underwater pool with a solid wall of waterlogged stone_brick_stairs at x=3, y=63..=65
+        let mut gw = TestGrid::new();
+        for x in 0..=6 {
+            for y in 63..=67 {
+                for z in -1..=1 {
+                    gw.set(x, y, z, "water[level=0]");
+                }
+            }
+        }
+        for y in 63..=65 {
+            for z in -1..=1 {
+                gw.set(3, y, z, "stone_brick_stairs[waterlogged=true]");
+            }
+        }
+        let mut swim_params = MobPathParams::for_dims(0.5, 0.5, 3, 0.6);
+        swim_params.nav_mode = NavMode::Swim;
+        swim_params.malus[PathType::Water as usize] = 0.0;
+        let mut scratch = PathScratch::new();
+        let res = solve_path_with(
+            &mut scratch,
+            &mut gw,
+            &PathRequest {
+                ent_idx: 0,
+                start: [1.5, 64.0, 0.5],
+                target: [5, 64, 0],
+                reach_range: 0,
+                max_visited: 400,
+                max_range: 24.0,
+                avoid_sun: false,
+                params: swim_params,
+            },
+        )
+        .expect("swim path around waterlogged stairs");
+        assert!(res.reached, "swim mob should swim over waterlogged stairs at y>=66");
+        assert!(
+            res.nodes.iter().all(|n| !(n.x == 3 && (63..=65).contains(&n.y))),
+            "swim path must never pass through waterlogged stairs"
+        );
     }
 }

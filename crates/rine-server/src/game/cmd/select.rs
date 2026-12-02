@@ -30,6 +30,16 @@ pub fn pose(g: &Game, src: &Source) -> SourcePose {
     SourcePose { pos: src.pos, rot: src.rot, anchor_pos }
 }
 
+/// Dimension of a player or entity (defaults to Overworld if missing).
+pub fn entity_dim(g: &Game, eid: i32) -> rine_world::DimensionId {
+    if let Some(&slot) = g.by_eid.get(&eid) {
+        if let Some(p) = g.players[slot].as_ref() {
+            return p.dim;
+        }
+    }
+    g.entities.get(eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim)
+}
+
 /// Feet position of a player or entity.
 pub fn entity_pos(g: &Game, eid: i32) -> Option<[f64; 3]> {
     if let Some(&slot) = g.by_eid.get(&eid) {
@@ -189,9 +199,108 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
             let data = super::commands::data::entity_nbt(g, eid);
             super::commands::data::compare_nbt(tag, &data, true) != *negated
         }
-        Filter::Advancements(_) => player.is_some() && false,
-        Filter::Predicate { negated, .. } => *negated,
+        Filter::Advancements(checks) => {
+            let Some(p) = player else { return false };
+            let reg = crate::advancements::registry();
+            checks.iter().all(|(adv_id, check)| {
+                let Some(idx) = reg.by_id(adv_id) else { return false };
+                match check {
+                    rine_command::args::selector::AdvancementCheck::Done(expected) => p.advancements.is_done(idx) == *expected,
+                    rine_command::args::selector::AdvancementCheck::Criteria(crits) => {
+                        let Some(def) = reg.get(idx) else { return false };
+                        crits.iter().all(|(cname, expected)| {
+                            def.criteria_names
+                                .iter()
+                                .position(|n| n == cname)
+                                .is_some_and(|ci| p.advancements.has_criterion(idx, ci as u16) == *expected)
+                        })
+                    }
+                }
+            })
+        }
+        Filter::Predicate { id, negated } => {
+            let norm = if id.contains(':') { std::borrow::Cow::Borrowed(id.as_str()) } else { std::borrow::Cow::Owned(format!("minecraft:{id}")) };
+            let matched = g.cs.predicates.get(norm.as_ref()).is_some_and(|cond| {
+                let dim = entity_dim(g, eid);
+                let pos = entity_pos(g, eid).unwrap_or([0.0; 3]);
+                eval_predicate(g, dim, pos, Some(eid), cond)
+            });
+            matched != *negated
+        }
     }
+}
+
+/// Converts a command SNBT `Tag` to `serde_json::Value` for inline `CompiledCondition::parse`.
+pub fn tag_to_json(t: &Tag) -> serde_json::Value {
+    match t {
+        Tag::Byte(b) => serde_json::Value::Bool(*b != 0),
+        Tag::Short(v) => serde_json::Value::from(*v),
+        Tag::Int(v) => serde_json::Value::from(*v),
+        Tag::Long(v) => serde_json::Value::from(*v),
+        Tag::Float(v) => serde_json::Number::from_f64(f64::from(*v)).map_or(serde_json::Value::Null, serde_json::Value::Number),
+        Tag::Double(v) => serde_json::Number::from_f64(*v).map_or(serde_json::Value::Null, serde_json::Value::Number),
+        Tag::String(s) => serde_json::Value::String(s.clone()),
+        Tag::List(l) => serde_json::Value::Array(l.iter().map(tag_to_json).collect()),
+        Tag::ByteArray(a) => serde_json::Value::Array(a.iter().map(|&v| serde_json::Value::from(v)).collect()),
+        Tag::IntArray(a) => serde_json::Value::Array(a.iter().map(|&v| serde_json::Value::from(v)).collect()),
+        Tag::LongArray(a) => serde_json::Value::Array(a.iter().map(|&v| serde_json::Value::from(v)).collect()),
+        Tag::Compound(c) => {
+            let mut m = serde_json::Map::with_capacity(c.len());
+            for (k, v) in c {
+                m.insert(k.clone(), tag_to_json(v));
+            }
+            serde_json::Value::Object(m)
+        }
+    }
+}
+
+/// Evaluates a Vanilla 26.3 `LootItemCondition` against live `Game` state at `(dim, pos, entity)`.
+pub fn eval_predicate(
+    g: &Game,
+    dim: rine_world::DimensionId,
+    pos: [f64; 3],
+    eid: Option<i32>,
+    cond: &crate::components::loot_cond::CompiledCondition,
+) -> bool {
+    let bp = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let w = g.dim_world(dim);
+    let block_state = w.chunks.get(&rine_world::ChunkPos::of_block(bp[0], bp[2])).map(|s| s.chunk.get(bp[0] & 15, bp[1], bp[2] & 15));
+    let biome_name: Option<&str> = w.chunks.get(&rine_world::ChunkPos::of_block(bp[0], bp[2])).and_then(|s| {
+        let bid = s.chunk.biome_at(bp[0] & 15, bp[1], bp[2] & 15);
+        rine_data::get().registries.synced("minecraft:worldgen/biome").name(u32::from(bid))
+    });
+    let mut entity_name: Option<String> = None;
+    let mut entity_on_fire = false;
+    let mut entity_is_baby = false;
+    if let Some(id) = eid {
+        if let Some(&slot) = g.by_eid.get(&id) {
+            if let Some(p) = g.players.get(slot).and_then(|p| p.as_ref()) {
+                entity_name = Some("minecraft:player".to_string());
+                entity_on_fire = p.fire_ticks > 0;
+            }
+        } else if let Some(e) = g.entities.list.iter().find(|e| !e.removed && e.eid == id) {
+            entity_name = rine_data::get().entities.list.get(e.ty as usize).map(|info| format!("minecraft:{}", info.name));
+            entity_on_fire = g.ent_meta.get(&id).is_some_and(|m| m.fire > 0);
+            if let crate::game::entity::Kind::Mob(m) = &e.kind {
+                entity_is_baby = m.baby_age < 0;
+            }
+        }
+    }
+    let ctx = crate::components::loot_cond::LootEvalCtx {
+        block_state,
+        time_of_day: g.day_time,
+        is_raining: g.cs.world.weather.is_raining(),
+        is_thundering: g.cs.world.weather.is_thundering(),
+        biome: biome_name,
+        dimension: Some(dim.key()),
+        pos: Some(bp),
+        entity_name: entity_name.as_deref(),
+        entity_on_fire,
+        entity_is_baby,
+        ..Default::default()
+    };
+    let mut rng = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (bp[0] as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (bp[2] as u64);
+    cond.eval(&ctx, &mut rng)
 }
 
 fn aabb_of(sel: &EntitySelector, pos: [f64; 3]) -> Option<[f64; 6]> {
@@ -209,8 +318,23 @@ fn aabb_of(sel: &EntitySelector, pos: [f64; 3]) -> Option<[f64; 6]> {
     ])
 }
 
-fn matches(g: &Game, eid: i32, sel: &EntitySelector, pos: [f64; 3], aabb: Option<[f64; 6]>) -> bool {
+/// Vanilla `EntitySelector.isWorldLimited()`: distance/volume/coord/proximity selectors restrict to source dimension.
+fn is_world_limited(sel: &EntitySelector) -> bool {
+    sel.x.is_some()
+        || sel.y.is_some()
+        || sel.z.is_some()
+        || sel.dx.is_some()
+        || sel.dy.is_some()
+        || sel.dz.is_some()
+        || sel.distance.is_some()
+        || matches!(sel.sort, Sort::Nearest | Sort::Furthest)
+}
+
+fn matches(g: &Game, src_dim: rine_world::DimensionId, eid: i32, sel: &EntitySelector, pos: [f64; 3], aabb: Option<[f64; 6]>) -> bool {
     if sel.alive_only && !is_alive(g, eid) {
+        return false;
+    }
+    if is_world_limited(sel) && entity_dim(g, eid) != src_dim {
         return false;
     }
     let Some(p) = entity_pos(g, eid) else { return false };
@@ -295,12 +419,23 @@ fn sort_and_limit(g: &Game, sel: &EntitySelector, pos: [f64; 3], v: Vec<i32>) ->
 }
 
 /// Candidate entity ids (non-players) that can match a bounded selector.
-fn entity_candidates(g: &Game, sel: &EntitySelector, pos: [f64; 3], aabb: Option<[f64; 6]>) -> Vec<i32> {
+fn entity_candidates(g: &Game, src_dim: rine_world::DimensionId, sel: &EntitySelector, pos: [f64; 3], aabb: Option<[f64; 6]>) -> Vec<i32> {
+    let dim_limited = is_world_limited(sel);
     let reach = match (aabb, sel.distance.and_then(|d| d.max)) {
-        (Some(b), _) => Some(((b[0] - 2.0) as i32, (b[2] - 2.0) as i32, (b[3] + 2.0) as i32, (b[5] + 2.0) as i32)),
+        (Some(b), _) => Some((
+            (b[0] - 2.0).floor() as i32,
+            (b[2] - 2.0).floor() as i32,
+            (b[3] + 2.0).floor() as i32,
+            (b[5] + 2.0).floor() as i32,
+        )),
         (None, Some(m)) if m < 512.0 => {
             let r = m + 2.0;
-            Some(((pos[0] - r) as i32, (pos[2] - r) as i32, (pos[0] + r) as i32, (pos[2] + r) as i32))
+            Some((
+                (pos[0] - r).floor() as i32,
+                (pos[2] - r).floor() as i32,
+                (pos[0] + r).floor() as i32,
+                (pos[2] + r).floor() as i32,
+            ))
         }
         _ => None,
     };
@@ -310,17 +445,31 @@ fn entity_candidates(g: &Game, sel: &EntitySelector, pos: [f64; 3], aabb: Option
             for cx in (x0 >> 4)..=(x1 >> 4) {
                 for cz in (z0 >> 4)..=(z1 >> 4) {
                     if let Some(list) = g.entities.grid.get(&ChunkPos::new(cx, cz)) {
-                        v.extend_from_slice(list);
+                        for &eid in list {
+                            if !dim_limited || g.entities.get(eid).is_some_and(|e| e.dim == src_dim) {
+                                v.push(eid);
+                            }
+                        }
                     }
                 }
             }
             // the grid is rebuilt periodically: include fresh spawns
-            v.extend_from_slice(&g.entities.fresh);
+            for &eid in &g.entities.fresh {
+                if !dim_limited || g.entities.get(eid).is_some_and(|e| e.dim == src_dim) {
+                    v.push(eid);
+                }
+            }
             v.sort_unstable();
             v.dedup();
             v
         }
-        None => g.entities.list.iter().filter(|e| !e.removed).map(|e| e.eid).collect(),
+        None => g
+            .entities
+            .list
+            .iter()
+            .filter(|e| !e.removed && (!dim_limited || e.dim == src_dim))
+            .map(|e| e.eid)
+            .collect(),
     }
 }
 
@@ -340,11 +489,12 @@ pub fn find_entities(g: &Game, src: &Source, sel: &EntitySelector) -> CmdResult<
         }
         return Ok(g.entities.list.iter().find(|e| e.uuid == u && !e.removed).map(|e| vec![e.eid]).unwrap_or_default());
     }
+    let src_dim = src.dim_id();
     let pos = sel_pos(sel, src);
     let aabb = aabb_of(sel, pos);
     if sel.current_entity {
         return Ok(match src.entity {
-            Some(e) if matches(g, e, sel, pos, aabb) => vec![e],
+            Some(e) if matches(g, src_dim, e, sel, pos, aabb) => vec![e],
             _ => vec![],
         });
     }
@@ -357,17 +507,17 @@ pub fn find_entities(g: &Game, src: &Source, sel: &EntitySelector) -> CmdResult<
             if out.len() >= limit {
                 break;
             }
-            if matches(g, p.eid, sel, pos, aabb) {
+            if matches(g, src_dim, p.eid, sel, pos, aabb) {
                 out.push(p.eid);
             }
         }
     }
     if want_entities {
-        for e in entity_candidates(g, sel, pos, aabb) {
+        for e in entity_candidates(g, src_dim, sel, pos, aabb) {
             if out.len() >= limit {
                 break;
             }
-            if matches(g, e, sel, pos, aabb) {
+            if matches(g, src_dim, e, sel, pos, aabb) {
                 out.push(e);
             }
         }
@@ -385,11 +535,12 @@ pub fn find_players(g: &Game, src: &Source, sel: &EntitySelector) -> CmdResult<V
         let u = uuid::Uuid::from_u128(u);
         return Ok(g.players.iter().flatten().find(|p| p.uuid == u).map(|p| vec![p.slot]).unwrap_or_default());
     }
+    let src_dim = src.dim_id();
     let pos = sel_pos(sel, src);
     let aabb = aabb_of(sel, pos);
     if sel.current_entity {
         return Ok(match src.entity.and_then(|e| g.by_eid.get(&e).copied()) {
-            Some(slot) if g.players[slot].as_ref().is_some_and(|p| matches(g, p.eid, sel, pos, aabb)) => vec![slot],
+            Some(slot) if g.players[slot].as_ref().is_some_and(|p| matches(g, src_dim, p.eid, sel, pos, aabb)) => vec![slot],
             _ => vec![],
         });
     }
@@ -399,7 +550,7 @@ pub fn find_players(g: &Game, src: &Source, sel: &EntitySelector) -> CmdResult<V
         if eids.len() >= limit {
             break;
         }
-        if matches(g, p.eid, sel, pos, aabb) {
+        if matches(g, src_dim, p.eid, sel, pos, aabb) {
             eids.push(p.eid);
         }
     }
@@ -555,6 +706,23 @@ pub fn text_from_tag(t: &Tag) -> Text {
             out.insertion = gs("insertion");
             out.shadow_color = match t.get("shadow_color") {
                 Some(Tag::Int(v)) => Some(*v),
+                Some(Tag::List(items)) if items.len() == 4 => {
+                    let ch = |idx: usize| -> Option<u32> {
+                        let f = match &items[idx] {
+                            Tag::Float(v) => f64::from(*v),
+                            Tag::Double(v) => *v,
+                            Tag::Int(v) => f64::from(*v),
+                            Tag::Byte(v) => f64::from(*v),
+                            _ => return None,
+                        };
+                        Some((f.clamp(0.0, 1.0) * 255.0).floor() as u32 & 0xFF)
+                    };
+                    if let (Some(r), Some(g), Some(b), Some(a)) = (ch(0), ch(1), ch(2), ch(3)) {
+                        Some(((a << 24) | (r << 16) | (g << 8) | b) as i32)
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             out.click = t.get("click_event").cloned().map(Box::new);
@@ -604,11 +772,22 @@ pub fn resolve_text(g: &Game, src: &Source, t: &Text, entity: Option<i32>, depth
     let mut style = t.clone();
     style.extra.clear();
     if let Some(h) = &t.hover {
-        if h.get("action") == Some(&Tag::String("show_text".into())) {
-            if let Some(v) = h.get("value") {
-                let r = resolve_text(g, src, &text_from_tag(v), entity, depth + 1)?;
-                style.hover = Some(Box::new(rine_protocol::text::hover_text(&r)));
+        match h.get("action") {
+            Some(Tag::String(act)) if act == "show_text" => {
+                if let Some(v) = h.get("value") {
+                    let r = resolve_text(g, src, &text_from_tag(v), entity, depth + 1)?;
+                    style.hover = Some(Box::new(rine_protocol::text::hover_text(&r)));
+                }
             }
+            Some(Tag::String(act)) if act == "show_entity" => {
+                if let Some(name_tag) = h.get("name") {
+                    let r = resolve_text(g, src, &text_from_tag(name_tag), entity, depth + 1)?;
+                    let mut updated = (**h).clone();
+                    updated.put("name", r.to_nbt());
+                    style.hover = Some(Box::new(updated));
+                }
+            }
+            _ => {}
         }
     }
     let content = std::mem::take(&mut base.content);

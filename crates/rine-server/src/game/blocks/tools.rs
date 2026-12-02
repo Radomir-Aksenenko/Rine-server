@@ -462,21 +462,25 @@ fn wax_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx) 
     Res::Done(UseOut { item: shrink_always(ctx), ..UseOut::default() })
 }
 
-/// `BoneMealItem.useOn` through `growCrop`. The water branch is not ported.
-///
-/// Feature-based targets share the chunk-generation implementations.
+/// `BoneMealItem.useOn`: `growCrop`, falling back to `growWaterPlant` when clicking
+/// a sturdy face adjacent to a full water source block.
 fn bone_meal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx, rng: &mut Rng) -> Res {
-    if !(crops::bonemeal(rs, l, st, pos, rng)
+    if crops::bonemeal(rs, l, st, pos, rng)
         || plants::bonemeal(rs, l, st, pos, rng)
         || sapling::bonemeal(rs, l, st, pos, rng)
         || growth::bonemeal(rs, l, st, pos, rng)
         || bonemeal::bonemeal(rs, l, st, pos, rng)
-        || super::feature_growth::bone_meal(rs, l, st, pos, rng))
+        || super::feature_growth::bone_meal(rs, l, st, pos, rng)
     {
-        return Res::Pass;
+        l.level_event(EV_PLANT_GROWTH, pos, 15);
+        return Res::Done(UseOut { item: shrink_always(ctx), ..UseOut::default() });
     }
-    l.level_event(EV_PLANT_GROWTH, pos, 15);
-    Res::Done(UseOut { item: shrink_always(ctx), ..UseOut::default() })
+    let rel = relative(pos, ctx.face);
+    if data::sturdy(st, ctx.face) && bonemeal::grow_water_plant(rs, l, rel, Some(ctx.face), rng) {
+        l.level_event(EV_PLANT_GROWTH, rel, 15);
+        return Res::Done(UseOut { item: shrink_always(ctx), ..UseOut::default() });
+    }
+    Res::Pass
 }
 
 /// `FlintAndSteelItem.useOn`.
@@ -494,8 +498,14 @@ fn flint_and_steel<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, face:
     }
     let pitch = rng.next_float() * 0.4 + 0.8;
     l.sound("item.flintandsteel.use", rel, 1.0, pitch, CAT_BLOCKS, true);
+    let dim = l.dim();
     let fire_st = fire::fire_state_at(&*l, rel);
     engine::set_block(rs, l, rel, fire_st, fl::NEIGHBORS | fl::CLIENTS | fl::IMMEDIATE, UPDATE_LIMIT);
+    if matches!(dim, rine_world::DimensionId::Overworld | rine_world::DimensionId::Nether) {
+        if let Some(g) = l.game() {
+            crate::game::dimension::portal::try_light_nether_portal(g.dim_world_mut(dim), rel);
+        }
+    }
     Res::Done(UseOut { item: ItemOp::Damage(1), ..UseOut::default() })
 }
 
@@ -514,8 +524,14 @@ fn fire_charge<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &Use
         }
         let pitch = (rng.next_float() - rng.next_float()) * 0.2 + 1.0;
         l.sound("item.firecharge.use", rel, 1.0, pitch, CAT_BLOCKS, false);
+        let dim = l.dim();
         let fire_st = fire::fire_state_at(&*l, rel);
         engine::set_block(rs, l, rel, fire_st, fl::ALL, UPDATE_LIMIT);
+        if matches!(dim, rine_world::DimensionId::Overworld | rine_world::DimensionId::Nether) {
+            if let Some(g) = l.game() {
+                crate::game::dimension::portal::try_light_nether_portal(g.dim_world_mut(dim), rel);
+            }
+        }
     }
     Res::Done(UseOut { item: shrink_always(ctx), ..UseOut::default() })
 }

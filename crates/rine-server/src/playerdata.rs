@@ -27,7 +27,7 @@ pub const VERSION: u32 = 1;
 /// Inventory slots in window-0 numbering.
 pub const SLOTS: usize = 46;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayerData {
     pub version: u32,
@@ -35,11 +35,17 @@ pub struct PlayerData {
     pub yaw: f32,
     pub pitch: f32,
     pub gamemode: u8,
+    /// Vanilla `previousPlayerGameType`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_gamemode: Option<u8>,
     pub health: f32,
     pub food: i32,
     pub saturation: f32,
     /// Hunger exhaustion accumulated since the last food drop.
     pub exhaustion: f32,
+    /// Vanilla `foodTickTimer` (`FoodData.tickTimer`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub food_tick_timer: i32,
     pub held: u8,
     /// Non-empty inventory slots only.
     pub slots: Vec<SlotData>,
@@ -54,13 +60,243 @@ pub struct PlayerData {
     pub xp_level: i32,
     pub xp_progress: f32,
     pub xp_total: i32,
+    /// Vanilla `XpSeed` (`Player.enchantmentSeed`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub xp_seed: i32,
     /// Vanilla `AbsorptionAmount`.
     pub absorption: f32,
     /// Vanilla `Fire` (`remainingFireTicks`; <= 0 when not burning).
     pub fire_ticks: i16,
+    /// Vanilla `Air` (`Entity.DATA_AIR_SUPPLY_ID`, default `300`).
+    #[serde(default = "default_air")]
+    pub air: i16,
+    /// Vanilla `fall_distance` (`Entity.fallDistance`).
+    #[serde(default)]
+    pub fall_distance: f64,
+    /// Vanilla `Motion` (`Entity.deltaMovement`).
+    #[serde(default)]
+    pub motion: [f64; 3],
+    /// Vanilla `OnGround`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_ground: bool,
+    /// Vanilla `Score` (`Player.DATA_SCORE_ID`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub score: i32,
+    /// Vanilla `PortalCooldown` (`Entity.portalCooldown`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub portal_cooldown: i32,
+    /// Vanilla `abilities` (`Abilities.Packed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<AbilitiesData>,
+    /// Vanilla `LastDeathLocation` (`GlobalPos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_death_location: Option<GlobalPosData>,
+    /// Vanilla `entered_nether_pos` (`Vec3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered_nether_pos: Option<[f64; 3]>,
+    /// Vanilla `warden_spawn_tracker` (`WardenSpawnTracker`).
+    #[serde(default)]
+    pub warden_spawn_tracker: WardenSpawnTrackerData,
+    /// Vanilla `TicksFrozen` (`Entity.DATA_TICKS_FROZEN`, `0..=140`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub ticks_frozen: i32,
     /// Vanilla `active_effects` (`MobEffectInstance`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<EffectData>,
+    /// Vanilla `Dimension` (`minecraft:overworld`, `minecraft:the_nether`, `minecraft:the_end`).
+    #[serde(default = "default_overworld_dim")]
+    pub dimension: String,
+    /// Vanilla `seenCredits`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub seen_credits: bool,
+    /// Vanilla `attributes` (`AttributeInstance.Packed.LIST_CODEC`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attributes: Vec<AttributeData>,
+    /// Vanilla `recipeBook` (`ServerRecipeBook.Packed.CODEC`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_book: Option<RecipeBookData>,
+    /// Vanilla `RootVehicle` (`Attach` UUID + `Entity` NBT compound).
+    #[serde(skip)]
+    pub root_vehicle: Option<RootVehicleData>,
+    /// Vanilla `ShoulderEntityLeft` NBT compound.
+    #[serde(skip)]
+    pub shoulder_left: Option<Tag>,
+    /// Vanilla `ShoulderEntityRight` NBT compound.
+    #[serde(skip)]
+    pub shoulder_right: Option<Tag>,
+}
+
+impl Default for PlayerData {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            pos: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            gamemode: 0,
+            previous_gamemode: None,
+            health: 0.0,
+            food: 0,
+            saturation: 0.0,
+            exhaustion: 0.0,
+            food_tick_timer: 0,
+            held: 0,
+            slots: Vec::new(),
+            cursor: None,
+            ender: Vec::new(),
+            respawn: None,
+            xp_level: 0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            xp_seed: 0,
+            absorption: 0.0,
+            fire_ticks: 0,
+            air: default_air(),
+            fall_distance: 0.0,
+            motion: [0.0; 3],
+            on_ground: false,
+            score: 0,
+            portal_cooldown: 0,
+            abilities: None,
+            last_death_location: None,
+            entered_nether_pos: None,
+            warden_spawn_tracker: WardenSpawnTrackerData::default(),
+            ticks_frozen: 0,
+            effects: Vec::new(),
+            dimension: default_overworld_dim(),
+            seen_credits: false,
+            attributes: Vec::new(),
+            recipe_book: None,
+            root_vehicle: None,
+            shoulder_left: None,
+            shoulder_right: None,
+        }
+    }
+}
+
+/// Vanilla `AttributeModifier` (`id`, `amount`, `operation`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttrModData {
+    pub id: String,
+    pub amount: f64,
+    /// `0 = add_value`, `1 = add_multiplied_base`, `2 = add_multiplied_total`.
+    pub op: u8,
+}
+
+impl Default for AttrModData {
+    fn default() -> Self {
+        Self { id: String::new(), amount: 0.0, op: 0 }
+    }
+}
+
+/// Vanilla `AttributeInstance.Packed` (`attributes` list entry).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttributeData {
+    pub id: String,
+    pub base: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<AttrModData>,
+}
+
+/// Vanilla `ServerRecipeBook.Packed` (`recipeBook` compound).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecipeBookData {
+    pub recipes: Vec<String>,
+    pub to_be_displayed: Vec<String>,
+    pub gui_open: bool,
+    pub filtering_craftable: bool,
+    pub furnace_gui_open: bool,
+    pub furnace_filtering_craftable: bool,
+    pub blast_furnace_gui_open: bool,
+    pub blast_furnace_filtering_craftable: bool,
+    pub smoker_gui_open: bool,
+    pub smoker_filtering_craftable: bool,
+}
+
+/// Vanilla `RootVehicle` (`Attach` UUID int[4] + `Entity` NBT compound).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RootVehicleData {
+    pub attach: [i32; 4],
+    pub entity: Tag,
+}
+
+/// Vanilla `Abilities.Packed` (`abilities` compound in player NBT).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AbilitiesData {
+    pub flying: bool,
+    pub invulnerable: bool,
+    pub may_fly: bool,
+    pub instabuild: bool,
+    pub may_build: bool,
+    pub fly_speed: f32,
+    pub walk_speed: f32,
+}
+
+impl Default for AbilitiesData {
+    fn default() -> Self {
+        Self {
+            flying: false,
+            invulnerable: false,
+            may_fly: false,
+            instabuild: false,
+            may_build: true,
+            fly_speed: 0.05,
+            walk_speed: 0.1,
+        }
+    }
+}
+
+impl AbilitiesData {
+    pub fn for_gamemode(gm: u8) -> Self {
+        Self {
+            flying: gm == 3,
+            invulnerable: gm == 1 || gm == 3,
+            may_fly: gm == 1 || gm == 3,
+            instabuild: gm == 1,
+            may_build: gm != 2 && gm != 3,
+            fly_speed: 0.05,
+            walk_speed: 0.1,
+        }
+    }
+}
+
+/// Vanilla `GlobalPos` (`LastDeathLocation`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalPosData {
+    pub dimension: String,
+    pub pos: [i32; 3],
+}
+
+impl Default for GlobalPosData {
+    fn default() -> Self {
+        Self { dimension: default_overworld_dim(), pos: [0; 3] }
+    }
+}
+
+/// Vanilla `WardenSpawnTracker` (`warden_spawn_tracker` compound).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WardenSpawnTrackerData {
+    pub ticks_since_last_warning: i32,
+    pub warning_level: i32,
+    pub cooldown_ticks: i32,
+}
+
+fn default_air() -> i16 {
+    300
+}
+
+fn default_overworld_dim() -> String {
+    "minecraft:overworld".to_string()
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
 }
 
 /// Serializable `MobEffectInstance` (`active_effects` list entry).
@@ -268,28 +504,31 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
     };
     let ender: Vec<(u8, Tag)> = d.ender.iter().filter_map(|s| Some((s.slot, item_nbt(&s.item)?))).collect();
     let gm = d.gamemode;
+    let ab = d.abilities.unwrap_or_else(|| AbilitiesData::for_gamemode(gm));
     let mut t = Tag::compound()
         .with("DataVersion", Tag::Int(DATA_VERSION))
         .with("Pos", Tag::doubles(&d.pos))
-        .with("Motion", Tag::doubles(&[0.0; 3]))
+        .with("Motion", Tag::doubles(&d.motion))
         .with("Rotation", Tag::floats(&[d.yaw, d.pitch]))
-        .with("fall_distance", Tag::Double(0.0))
+        .with("fall_distance", Tag::Double(d.fall_distance))
         // remainingFireTicks starts at -getFireImmuneTicks() (20 for players)
         .with("Fire", Tag::Short(if d.fire_ticks > 0 { d.fire_ticks } else { -20 }))
-        .with("Air", Tag::Short(300))
-        .with("OnGround", Tag::bool(false))
+        .with("Air", Tag::Short(d.air))
+        .with("OnGround", Tag::bool(d.on_ground))
         .with("Invulnerable", Tag::bool(false))
-        .with("PortalCooldown", Tag::Int(0))
+        .with("PortalCooldown", Tag::Int(d.portal_cooldown.max(0)))
         .with("UUID", rine_protocol::nbt::uuid_tag(uuid))
         .with("Health", Tag::Float(d.health))
         .with("AbsorptionAmount", Tag::Float(d.absorption.max(0.0)))
+        .with("Score", Tag::Int(d.score))
         .with("XpLevel", Tag::Int(d.xp_level))
         .with("XpP", Tag::Float(d.xp_progress))
         .with("XpTotal", Tag::Int(d.xp_total))
+        .with("XpSeed", Tag::Int(d.xp_seed))
         .with("foodLevel", Tag::Int(d.food))
         .with("foodSaturationLevel", Tag::Float(d.saturation))
         .with("foodExhaustionLevel", Tag::Float(d.exhaustion))
-        .with("foodTickTimer", Tag::Int(0))
+        .with("foodTickTimer", Tag::Int(d.food_tick_timer.max(0)))
         .with("playerGameType", Tag::Int(i32::from(gm)))
         .with("SelectedItemSlot", Tag::Int(i32::from(d.held)))
         .with("Inventory", slotted(main))
@@ -297,15 +536,40 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
         .with(
             "abilities",
             Tag::compound()
-                .with("flying", Tag::bool(gm == 3))
-                .with("invulnerable", Tag::bool(gm == 1 || gm == 3))
-                .with("mayfly", Tag::bool(gm == 1 || gm == 3))
-                .with("instabuild", Tag::bool(gm == 1))
-                .with("mayBuild", Tag::bool(gm != 2))
-                .with("flySpeed", Tag::Float(0.05))
-                .with("walkSpeed", Tag::Float(0.1)),
+                .with("flying", Tag::bool(ab.flying || gm == 3))
+                .with("invulnerable", Tag::bool(ab.invulnerable))
+                .with("mayfly", Tag::bool(ab.may_fly))
+                .with("instabuild", Tag::bool(ab.instabuild))
+                .with("mayBuild", Tag::bool(ab.may_build))
+                .with("flySpeed", Tag::Float(ab.fly_speed))
+                .with("walkSpeed", Tag::Float(ab.walk_speed)),
         )
-        .with("Dimension", Tag::String("minecraft:overworld".into()));
+        .with(
+            "warden_spawn_tracker",
+            Tag::compound()
+                .with("ticks_since_last_warning", Tag::Int(d.warden_spawn_tracker.ticks_since_last_warning.max(0)))
+                .with("warning_level", Tag::Int(d.warden_spawn_tracker.warning_level.clamp(0, 4)))
+                .with("cooldown_ticks", Tag::Int(d.warden_spawn_tracker.cooldown_ticks.max(0))),
+        )
+        .with("seenCredits", Tag::bool(d.seen_credits))
+        .with("Dimension", Tag::String(if d.dimension.is_empty() { "minecraft:overworld".into() } else { d.dimension.clone() }));
+    if let Some(prev) = d.previous_gamemode {
+        t.put("previousPlayerGameType", Tag::Int(i32::from(prev.min(3))));
+    }
+    if let Some(death) = &d.last_death_location {
+        t.put(
+            "LastDeathLocation",
+            Tag::compound()
+                .with("dimension", Tag::String(death.dimension.clone()))
+                .with("pos", Tag::IntArray(death.pos.to_vec())),
+        );
+    }
+    if let Some(ep) = d.entered_nether_pos {
+        t.put("entered_nether_pos", Tag::doubles(&ep));
+    }
+    if d.ticks_frozen > 0 {
+        t = t.with("TicksFrozen", Tag::Int(d.ticks_frozen));
+    }
     if !equipment.entries().is_empty() {
         t.put("equipment", equipment);
     }
@@ -335,6 +599,67 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
             c.put("forced", Tag::bool(true));
         }
         t.put("respawn", c);
+    }
+    if !d.attributes.is_empty() {
+        let attr_list: Vec<Tag> = d
+            .attributes
+            .iter()
+            .map(|a| {
+                let mut c = Tag::compound()
+                    .with("id", Tag::String(a.id.clone()))
+                    .with("base", Tag::Double(a.base));
+                if !a.modifiers.is_empty() {
+                    let mods: Vec<Tag> = a
+                        .modifiers
+                        .iter()
+                        .map(|m| {
+                            let op_name = match m.op {
+                                1 => "add_multiplied_base",
+                                2 => "add_multiplied_total",
+                                _ => "add_value",
+                            };
+                            Tag::compound()
+                                .with("id", Tag::String(m.id.clone()))
+                                .with("amount", Tag::Double(m.amount))
+                                .with("operation", Tag::String(op_name.into()))
+                        })
+                        .collect();
+                    c.put("modifiers", Tag::List(mods));
+                }
+                c
+            })
+            .collect();
+        t.put("attributes", Tag::List(attr_list));
+    }
+    if let Some(rb) = &d.recipe_book {
+        t.put(
+            "recipeBook",
+            Tag::compound()
+                .with("recipes", Tag::List(rb.recipes.iter().cloned().map(Tag::String).collect()))
+                .with("toBeDisplayed", Tag::List(rb.to_be_displayed.iter().cloned().map(Tag::String).collect()))
+                .with("isGuiOpen", Tag::bool(rb.gui_open))
+                .with("isFilteringCraftable", Tag::bool(rb.filtering_craftable))
+                .with("isFurnaceGuiOpen", Tag::bool(rb.furnace_gui_open))
+                .with("isFurnaceFilteringCraftable", Tag::bool(rb.furnace_filtering_craftable))
+                .with("isBlastingFurnaceGuiOpen", Tag::bool(rb.blast_furnace_gui_open))
+                .with("isBlastingFurnaceFilteringCraftable", Tag::bool(rb.blast_furnace_filtering_craftable))
+                .with("isSmokerGuiOpen", Tag::bool(rb.smoker_gui_open))
+                .with("isSmokerFilteringCraftable", Tag::bool(rb.smoker_filtering_craftable)),
+        );
+    }
+    if let Some(rv) = &d.root_vehicle {
+        t.put(
+            "RootVehicle",
+            Tag::compound()
+                .with("Attach", Tag::IntArray(rv.attach.to_vec()))
+                .with("Entity", rv.entity.clone()),
+        );
+    }
+    if let Some(sl) = &d.shoulder_left {
+        t.put("ShoulderEntityLeft", sl.clone());
+    }
+    if let Some(sr) = &d.shoulder_right {
+        t.put("ShoulderEntityRight", sr.clone());
     }
     t
 }
@@ -399,16 +724,119 @@ pub fn from_nbt(t: &Tag) -> PlayerData {
         })
         .collect();
     let fire_raw = t.get_short_or("Fire", -20);
+    let dimension = t.get_str("Dimension").unwrap_or("minecraft:overworld").to_string();
+    let seen_credits = t.get_bool_or("seenCredits", false);
+    let gamemode = t.get_int_or("playerGameType", 0).clamp(0, 3) as u8;
+    let previous_gamemode = match t.get("previousPlayerGameType") {
+        Some(Tag::Int(v)) if (0..=3).contains(v) => Some(*v as u8),
+        Some(Tag::Byte(v)) if (0..=3).contains(v) => Some(*v as u8),
+        _ => None,
+    };
+    let fall_distance = match t.get("fall_distance").or_else(|| t.get("FallDistance")) {
+        Some(Tag::Double(v)) if v.is_finite() => (*v).max(0.0),
+        Some(Tag::Float(v)) if v.is_finite() => f64::from(*v).max(0.0),
+        _ => 0.0,
+    };
+    let motion = t.get_doubles::<3>("Motion").unwrap_or([0.0; 3]);
+    let abilities = t.get_compound("abilities").map(|a| {
+        let def = AbilitiesData::for_gamemode(gamemode);
+        AbilitiesData {
+            flying: a.get_bool_or("flying", def.flying),
+            invulnerable: a.get_bool_or("invulnerable", def.invulnerable),
+            may_fly: a.get_bool_or("mayfly", def.may_fly),
+            instabuild: a.get_bool_or("instabuild", def.instabuild),
+            may_build: a.get_bool_or("mayBuild", def.may_build),
+            fly_speed: a.get_float_or("flySpeed", def.fly_speed),
+            walk_speed: a.get_float_or("walkSpeed", def.walk_speed),
+        }
+    });
+    let last_death_location = t.get_compound("LastDeathLocation").and_then(|c| {
+        let p = match c.get("pos")? {
+            Tag::IntArray(v) if v.len() == 3 => [v[0], v[1], v[2]],
+            _ => return None,
+        };
+        Some(GlobalPosData {
+            dimension: c.get_str("dimension").unwrap_or("minecraft:overworld").to_string(),
+            pos: p,
+        })
+    });
+    let entered_nether_pos = t.get_doubles::<3>("entered_nether_pos");
+    let warden_spawn_tracker = t
+        .get_compound("warden_spawn_tracker")
+        .map(|w| WardenSpawnTrackerData {
+            ticks_since_last_warning: w.get_int_or("ticks_since_last_warning", 0).max(0),
+            warning_level: w.get_int_or("warning_level", 0).clamp(0, 4),
+            cooldown_ticks: w.get_int_or("cooldown_ticks", 0).max(0),
+        })
+        .unwrap_or_default();
+    let attributes = t
+        .get_list("attributes")
+        .iter()
+        .filter_map(|e| {
+            let id = e.get_str("id")?.to_string();
+            let base = e.get_double_or("base", 0.0);
+            let modifiers = e
+                .get_list("modifiers")
+                .iter()
+                .filter_map(|m| {
+                    let mid = m.get_str("id")?.to_string();
+                    let amount = m.get_double_or("amount", 0.0);
+                    let op = match m.get_str("operation") {
+                        Some("add_multiplied_base") => 1,
+                        Some("add_multiplied_total") => 2,
+                        _ => 0,
+                    };
+                    Some(AttrModData { id: mid, amount, op })
+                })
+                .collect();
+            Some(AttributeData { id, base, modifiers })
+        })
+        .collect();
+    let recipe_book = t.get_compound("recipeBook").map(|rb| {
+        let str_list = |k: &str| -> Vec<String> {
+            rb.get_list(k)
+                .iter()
+                .filter_map(|v| match v {
+                    Tag::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        RecipeBookData {
+            recipes: str_list("recipes"),
+            to_be_displayed: str_list("toBeDisplayed"),
+            gui_open: rb.get_bool_or("isGuiOpen", false),
+            filtering_craftable: rb.get_bool_or("isFilteringCraftable", false),
+            furnace_gui_open: rb.get_bool_or("isFurnaceGuiOpen", false),
+            furnace_filtering_craftable: rb.get_bool_or("isFurnaceFilteringCraftable", false),
+            blast_furnace_gui_open: rb.get_bool_or("isBlastingFurnaceGuiOpen", false),
+            blast_furnace_filtering_craftable: rb.get_bool_or("isBlastingFurnaceFilteringCraftable", false),
+            smoker_gui_open: rb.get_bool_or("isSmokerGuiOpen", false),
+            smoker_filtering_craftable: rb.get_bool_or("isSmokerFilteringCraftable", false),
+        }
+    });
+    let root_vehicle = t.get_compound("RootVehicle").and_then(|rv| {
+        let attach = match rv.get("Attach")? {
+            Tag::IntArray(a) if a.len() >= 4 => [a[0], a[1], a[2], a[3]],
+            _ => return None,
+        };
+        let entity = rv.get("Entity")?.clone();
+        Some(RootVehicleData { attach, entity })
+    });
+    let shoulder_left = t.get("ShoulderEntityLeft").filter(|v| !v.entries().is_empty()).cloned();
+    let shoulder_right = t.get("ShoulderEntityRight").filter(|v| !v.entries().is_empty()).cloned();
     PlayerData {
         version: VERSION,
         pos,
         yaw: rot[0],
         pitch: rot[1],
-        gamemode: t.get_int_or("playerGameType", 0).clamp(0, 3) as u8,
+        gamemode,
+        previous_gamemode,
         health: t.get_float_or("Health", 20.0),
         food: t.get_int_or("foodLevel", 20),
         saturation: t.get_float_or("foodSaturationLevel", 5.0),
         exhaustion: t.get_float_or("foodExhaustionLevel", 0.0),
+        food_tick_timer: t.get_int_or("foodTickTimer", 0).max(0),
         held: t.get_int_or("SelectedItemSlot", 0).clamp(0, 8) as u8,
         slots,
         cursor: None,
@@ -417,9 +845,28 @@ pub fn from_nbt(t: &Tag) -> PlayerData {
         xp_level: t.get_int_or("XpLevel", 0).max(0),
         xp_progress: t.get_float_or("XpP", 0.0).clamp(0.0, 1.0),
         xp_total: t.get_int_or("XpTotal", 0).max(0),
+        xp_seed: t.get_int_or("XpSeed", 0),
         absorption: t.get_float_or("AbsorptionAmount", 0.0).max(0.0),
         fire_ticks: fire_raw.max(0),
+        air: t.get_short_or("Air", 300),
+        fall_distance,
+        motion,
+        on_ground: t.get_bool_or("OnGround", false),
+        score: t.get_int_or("Score", 0),
+        portal_cooldown: t.get_int_or("PortalCooldown", 0).max(0),
+        abilities,
+        last_death_location,
+        entered_nether_pos,
+        warden_spawn_tracker,
+        ticks_frozen: t.get_int_or("TicksFrozen", 0).clamp(0, 140),
         effects,
+        dimension,
+        seen_credits,
+        attributes,
+        recipe_book,
+        root_vehicle,
+        shoulder_left,
+        shoulder_right,
     }
 }
 
@@ -611,6 +1058,7 @@ mod tests {
             xp_total: 230,
             absorption: 8.0,
             fire_ticks: 120,
+            ticks_frozen: 95,
             effects: vec![EffectData {
                 id: "minecraft:speed".into(),
                 amplifier: 1,
@@ -626,11 +1074,104 @@ mod tests {
         assert_eq!(t.get_int_or("XpTotal", 0), 230);
         assert!((t.get_float_or("AbsorptionAmount", 0.0) - 8.0).abs() < 1e-5);
         assert_eq!(t.get_short_or("Fire", 0), 120);
+        assert_eq!(t.get_int_or("TicksFrozen", 0), 95);
         assert_eq!(t.get_list("active_effects").len(), 1);
         let back = from_nbt(&t);
-        assert_eq!((back.xp_level, back.xp_total, back.fire_ticks), (12, 230, 120));
+        assert_eq!((back.xp_level, back.xp_total, back.fire_ticks, back.ticks_frozen), (12, 230, 120, 95));
         assert!((back.xp_progress - 0.45).abs() < 1e-5);
         assert!((back.absorption - 8.0).abs() < 1e-5);
         assert_eq!(back.effects, d.effects);
+    }
+
+    #[test]
+    fn vanilla_extended_player_fields_round_trip_in_nbt() {
+        rine_data::init();
+        let d = PlayerData {
+            health: 15.0,
+            gamemode: 1,
+            previous_gamemode: Some(0),
+            air: 120,
+            fall_distance: 7.5,
+            motion: [0.25, -0.5, 0.75],
+            on_ground: true,
+            score: 420,
+            portal_cooldown: 240,
+            food_tick_timer: 37,
+            seen_credits: true,
+            abilities: Some(AbilitiesData {
+                flying: true,
+                invulnerable: true,
+                may_fly: true,
+                instabuild: true,
+                may_build: false,
+                fly_speed: 0.12,
+                walk_speed: 0.2,
+            }),
+            last_death_location: Some(GlobalPosData {
+                dimension: "minecraft:the_nether".into(),
+                pos: [12, 64, -34],
+            }),
+            entered_nether_pos: Some([100.5, 70.0, -200.25]),
+            warden_spawn_tracker: WardenSpawnTrackerData {
+                ticks_since_last_warning: 500,
+                warning_level: 3,
+                cooldown_ticks: 150,
+            },
+            attributes: vec![AttributeData {
+                id: "minecraft:max_health".into(),
+                base: 30.0,
+                modifiers: vec![AttrModData { id: "test:bonus".into(), amount: 4.0, op: 0 }],
+            }],
+            recipe_book: Some(RecipeBookData {
+                recipes: vec!["minecraft:oak_planks".into()],
+                to_be_displayed: vec!["minecraft:oak_planks".into()],
+                gui_open: true,
+                filtering_craftable: true,
+                ..Default::default()
+            }),
+            root_vehicle: Some(RootVehicleData {
+                attach: [1, 2, 3, 4],
+                entity: Tag::compound().with("id", Tag::String("minecraft:horse".into())),
+            }),
+            shoulder_left: Some(Tag::compound().with("id", Tag::String("minecraft:parrot".into()))),
+            shoulder_right: Some(Tag::compound().with("id", Tag::String("minecraft:parrot".into()))),
+            ..Default::default()
+        };
+        let t = to_nbt(Uuid::new_v4(), &d);
+        assert_eq!(t.get_short_or("Air", 0), 120);
+        assert!((t.get_double_or("fall_distance", 0.0) - 7.5).abs() < 1e-9);
+        assert_eq!(t.get_doubles::<3>("Motion"), Some([0.25, -0.5, 0.75]));
+        assert!(t.get_bool_or("OnGround", false));
+        assert_eq!(t.get_int_or("Score", 0), 420);
+        assert_eq!(t.get_int_or("PortalCooldown", 0), 240);
+        assert_eq!(t.get_int_or("foodTickTimer", 0), 37);
+        assert_eq!(t.get_int_or("previousPlayerGameType", -1), 0);
+        assert!(t.get_bool_or("seenCredits", false));
+        assert_eq!(t.get_doubles::<3>("entered_nether_pos"), Some([100.5, 70.0, -200.25]));
+        assert_eq!(t.get_list("attributes").len(), 1);
+        assert!(t.get_compound("recipeBook").is_some());
+        assert!(t.get_compound("RootVehicle").is_some());
+        assert!(t.get_compound("ShoulderEntityLeft").is_some());
+        assert!(t.get_compound("ShoulderEntityRight").is_some());
+
+        let back = from_nbt(&t);
+        assert_eq!(back.air, 120);
+        assert!((back.fall_distance - 7.5).abs() < 1e-9);
+        assert_eq!(back.motion, [0.25, -0.5, 0.75]);
+        assert!(back.on_ground);
+        assert_eq!(back.score, 420);
+        assert_eq!(back.portal_cooldown, 240);
+        assert_eq!(back.food_tick_timer, 37);
+        assert_eq!(back.previous_gamemode, Some(0));
+        assert!(back.seen_credits);
+        assert_eq!(back.abilities, d.abilities);
+        assert_eq!(back.last_death_location, d.last_death_location);
+        assert_eq!(back.entered_nether_pos, d.entered_nether_pos);
+        assert_eq!(back.warden_spawn_tracker, d.warden_spawn_tracker);
+        assert_eq!(back.attributes, d.attributes);
+        assert_eq!(back.recipe_book, d.recipe_book);
+        assert_eq!(back.root_vehicle, d.root_vehicle);
+        assert_eq!(back.shoulder_left, d.shoulder_left);
+        assert_eq!(back.shoulder_right, d.shoulder_right);
     }
 }

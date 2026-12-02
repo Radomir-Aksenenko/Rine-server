@@ -20,7 +20,6 @@ use crate::game::redstone::engine::{self, fl, prio, Lvl, UPDATE_LIMIT};
 use crate::game::redstone::Rs;
 use rine_data::blocks::flag;
 use rine_protocol::BlockPos;
-use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
 const F_FREE: u8 = 1 << 0;
@@ -181,22 +180,34 @@ pub fn stuck_in_water(st: u16, cell: u16) -> bool {
 
 /// `FallingBlockEntity.fall`: the block becomes its fluid (water when
 /// waterlogged), the entity takes over the block without waterlogging.
-fn fall<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
+pub(crate) fn fall<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     engine::set_block(rs, l, pos, engine::fluid_legacy(st), fl::ALL, UPDATE_LIMIT);
     let body = if t().flags_state.get(st as usize).copied().unwrap_or(0) & F_WATERLOGGED != 0 {
         setb(st, Pr::Waterlogged, false)
     } else {
         st
     };
+    let dim = l.dim();
     if let Some(g) = l.game() {
-        crate::game::entity::spawn_falling(g, [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5], body);
+        crate::game::entity::spawn_falling_in(g, dim, [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5], body);
     }
 }
 
-/// `FallingBlock.tick` (and `BrushableBlock.tick` without the block entity reset).
-pub fn tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
-    if is_free(l.get(pos.offset(0, -1, 0))) && pos.y >= MIN_Y {
+/// `FallingBlock.tick` and `BrushableBlock.tick` (with `BrushableBlockEntity.checkReset`).
+pub fn tick<L: Lvl>(rs: &mut Rs, l: &mut L, mut st: u16, pos: BlockPos) {
+    let mut reschedule_brush = false;
+    let dim = l.dim();
+    if super::beh(st) == Beh::Brushable {
+        if let Some(g) = l.game() {
+            let (next_st, resched) = crate::game::structures::brush::check_reset(g, dim, pos, st);
+            st = next_st;
+            reschedule_brush = resched;
+        }
+    }
+    if is_free(l.get(pos.offset(0, -1, 0))) && pos.y >= dim.min_y() {
         fall(rs, l, st, pos);
+    } else if reschedule_brush {
+        engine::schedule(rs, l, pos, block_of(st), delay(st), prio::NORMAL);
     }
 }
 
@@ -215,17 +226,30 @@ pub fn update_shape<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) -> u
     st
 }
 
-/// `DragonEggBlock.teleport` (use only; attack is not wired): up to 1000
-/// tries in the 16 x 8 x 16 box, the first air cell with a solid block below.
+/// `DragonEggBlock.teleport`: up to 1000 tries in the 16 x 8 x 16 box,
+/// the first air cell with a solid block below within dimension Y bounds.
 pub fn dragon_teleport<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut Rng) {
+    let min_y = l.dim().min_y();
+    let max_y = l.dim().max_y();
+    let border = l.game().map(|g| g.cs.world.border.bounds_at(g.tick));
     for _ in 0..1000 {
         // argument order of the Java expressions: x1, x2, y1, y2, z1, z2
         let dx = rng.next_int(16) - rng.next_int(16);
         let dy = rng.next_int(8) - rng.next_int(8);
         let dz = rng.next_int(16) - rng.next_int(16);
         let test = pos.offset(dx, dy, dz);
-        // no world border in Lvl; unloaded cells count as air in vanilla but cannot take the egg
-        if l.loaded(test) && is_air(l.get(test)) && !is_air(l.get(test.offset(0, -1, 0))) && (MIN_Y..=MAX_Y).contains(&test.y) {
+        let in_border = border.is_none_or(|(min_x, max_x, min_z, max_z)| {
+            let x = test.x as f64;
+            let z = test.z as f64;
+            x >= min_x && x < max_x && z >= min_z && z < max_z
+        });
+        // unloaded cells count as air in vanilla but cannot take the egg
+        if in_border
+            && l.loaded(test)
+            && is_air(l.get(test))
+            && !is_air(l.get(test.offset(0, -1, 0)))
+            && (min_y..=max_y).contains(&test.y)
+        {
             // BlockUtil.packDifferenceInPosition(pos, test, 16, 8, 16)
             let packed = (((dx + 16) & 0xFF) << 16) | (((dy + 8) & 0xFF) << 8) | ((dz + 16) & 0xFF);
             l.level_event(2015, pos, packed);

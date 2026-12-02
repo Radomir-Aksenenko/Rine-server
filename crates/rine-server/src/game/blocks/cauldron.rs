@@ -1,14 +1,7 @@
 //! Cauldrons: `AbstractCauldronBlock.useItemOn` with the four dispatchers of
-//! `CauldronInteractions` (EMPTY, WATER, LAVA, POWDER_SNOW), bucket
-//! interactions only.
-//!
-//! Not ported: glass bottles and potions, dyed armour, banners and shulker
-//! boxes (they need item components), and the game events and statistics of
-//! every interaction. Those items return `TryEmptyHand`.
-//!
-//! Known gap: vanilla `CONSUME` (lava or powder snow bucket with water above)
-//! does not swing the arm; `Res` has no such variant, so it returns a plain
-//! `Done` and the arm swings.
+//! `CauldronInteractions` (EMPTY, WATER, LAVA, POWDER_SNOW): buckets, glass
+//! bottles, water potions, dyed leather armor, banners, dyed shulker boxes,
+//! and `LayeredCauldronBlock` / `LavaCauldronBlock` `entityInside` effects.
 //!
 //! Drips from stalactites are `misc.rs` (`cauldron_tick`), rain and snow are
 //! `snow.rs` (`handle_precipitation`); both act on the same `Beh::Cauldron`.
@@ -35,27 +28,76 @@ struct T {
     lava: u16,
     /// Powder snow cauldron at level 3.
     powder_full: u16,
+    /// Water cauldron at level 1 (`WATER_CAULDRON` default state).
+    water_one: u16,
     bucket: u32,
     water_bucket: u32,
     lava_bucket: u32,
     powder_bucket: u32,
+    glass_bottle: u32,
+    potion: u32,
+    shulker_box: u32,
+    dyeable: Vec<bool>,
+    banner: Vec<bool>,
+    dyed_shulker: Vec<bool>,
 }
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
-    T_.get_or_init(|| T {
-        cauldron: block_id("cauldron"),
-        water_cauldron: block_id("water_cauldron"),
-        lava_cauldron: block_id("lava_cauldron"),
-        powder_cauldron: block_id("powder_snow_cauldron"),
-        empty: default_state("cauldron"),
-        water_full: seti(default_state("water_cauldron"), Pr::Level, 3),
-        lava: default_state("lava_cauldron"),
-        powder_full: seti(default_state("powder_snow_cauldron"), Pr::Level, 3),
-        bucket: item_id("bucket"),
-        water_bucket: item_id("water_bucket"),
-        lava_bucket: item_id("lava_bucket"),
-        powder_bucket: item_id("powder_snow_bucket"),
+    T_.get_or_init(|| {
+        let d = rine_data::get();
+        let n_items = d.items.items.len();
+        let mut dyeable = vec![false; n_items];
+        if let Some(members) = d
+            .registries
+            .tags
+            .get("minecraft:item")
+            .and_then(|m| m.get("minecraft:cauldron_can_remove_dye").or_else(|| m.get("minecraft:dyeable")))
+        {
+            for name in members {
+                if let Some(id) = d.registries.reg("minecraft:item").id_with_default_ns(name) {
+                    if let Some(slot) = dyeable.get_mut(id as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        let mut banner = vec![false; n_items];
+        let mut dyed_shulker = vec![false; n_items];
+        for it in &d.items.items {
+            let short = it.name.strip_prefix("minecraft:").unwrap_or(&it.name);
+            if short.ends_with("_banner") {
+                if let Some(slot) = banner.get_mut(it.id as usize) {
+                    *slot = true;
+                }
+            } else if short.ends_with("_shulker_box") && short != "shulker_box" {
+                if let Some(slot) = dyed_shulker.get_mut(it.id as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        let water_def = default_state("water_cauldron");
+        T {
+            cauldron: block_id("cauldron"),
+            water_cauldron: block_id("water_cauldron"),
+            lava_cauldron: block_id("lava_cauldron"),
+            powder_cauldron: block_id("powder_snow_cauldron"),
+            empty: default_state("cauldron"),
+            water_full: seti(water_def, Pr::Level, 3),
+            water_one: seti(water_def, Pr::Level, 1),
+            lava: default_state("lava_cauldron"),
+            powder_full: seti(default_state("powder_snow_cauldron"), Pr::Level, 3),
+            bucket: item_id("bucket"),
+            water_bucket: item_id("water_bucket"),
+            lava_bucket: item_id("lava_bucket"),
+            powder_bucket: item_id("powder_snow_bucket"),
+            glass_bottle: item_id("glass_bottle"),
+            potion: item_id("potion"),
+            shulker_box: item_id("shulker_box"),
+            dyeable,
+            banner,
+            dyed_shulker,
+        }
     })
 }
 
@@ -159,6 +201,247 @@ pub fn use_item_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
             l.sound(sound, pos, 1.0, 1.0, CAT_BLOCKS, false);
             Res::Done(UseOut { item: ItemOp::Fill(t.bucket), ..UseOut::default() })
         }
+    }
+}
+
+#[inline]
+fn is_water_potion(stack: &crate::stack::Stack) -> bool {
+    static WATER_ID: OnceLock<Option<u16>> = OnceLock::new();
+    let water_id = *WATER_ID.get_or_init(|| {
+        rine_data::get().registries.id("minecraft:potion", "minecraft:water").map(|v| v as u16)
+    });
+    if let Some(wid) = water_id {
+        if stack.potion_contents().0.potion == Some(wid) {
+            return true;
+        }
+    }
+    let cid = crate::components::ids().potion_contents;
+    stack
+        .component_nbt_cow(cid)
+        .as_deref()
+        .and_then(|tag| tag.get_str("potion"))
+        .is_some_and(|p| p == "minecraft:water" || p == "water")
+}
+
+fn water_potion_stack(potion_id: u32) -> crate::stack::Stack {
+    let mut s = crate::stack::Stack::new(potion_id, 1);
+    s.set_component_nbt(
+        crate::components::ids().potion_contents,
+        rine_protocol::nbt::Tag::compound().with("potion", rine_protocol::nbt::Tag::String("minecraft:water".into())),
+    );
+    s
+}
+
+/// Vanilla `ItemUtils.createFilledResult` on player inventory slot `inv_slot`.
+fn apply_filled_result(
+    g: &mut crate::game::Game,
+    slot: usize,
+    inv_slot: usize,
+    result: crate::stack::Stack,
+    prevent_duplicates_in_creative: bool,
+) {
+    let mut drop_stack = None;
+    if let Some(p) = g.player(slot) {
+        if p.gamemode == 1 {
+            if !prevent_duplicates_in_creative
+                || !p.inv.slots.iter().any(|s| !s.is_empty() && s.same_kind(&result))
+            {
+                let left = p.inv.add(result.clone());
+                if left > 0 {
+                    drop_stack = Some(result.with_count(left));
+                }
+            }
+        } else {
+            let cur = &mut p.inv.slots[inv_slot];
+            cur.count -= 1;
+            if cur.count <= 0 {
+                *cur = result;
+            } else {
+                let left = p.inv.add(result.clone());
+                if left > 0 {
+                    drop_stack = Some(result.with_count(left));
+                }
+            }
+        }
+        let inv = p.inventory_packet();
+        p.send(inv);
+    }
+    crate::game::track::equipment_changed(g, slot);
+    if let Some(s) = drop_stack {
+        crate::game::entity::drop_from_player(g, slot, s, false);
+    }
+}
+
+/// Lowers a water cauldron's fill level by 1 (to empty cauldron when level == 1).
+fn lower_water_level(g: &mut crate::game::Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16) {
+    let t = t();
+    let lvl = geti(st, Pr::Level);
+    let next = if lvl <= 1 { t.empty } else { seti(st, Pr::Level, lvl - 1) };
+    g.dim_world_mut(dim).set_block(pos, next);
+    crate::game::redstone::container_changed(g.dim_world_mut(dim), pos);
+}
+
+/// Component-aware `CauldronInteractions` for water/potion bottles, dyed leather armor,
+/// banners, and dyed shulker boxes. Returns `true` if handled.
+pub fn interact_cauldron(
+    g: &mut crate::game::Game,
+    slot: usize,
+    inv_slot: usize,
+    pos: BlockPos,
+    st: u16,
+    stack: &crate::stack::Stack,
+) -> bool {
+    if stack.is_empty() {
+        return false;
+    }
+    let Some(disp) = disp_of(block_of(st)) else { return false };
+    let Some(dim) = g.player(slot).map(|p| p.dim) else { return false };
+    let t = t();
+    let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+
+    // 1. Empty cauldron + water potion -> water cauldron level 1 + glass bottle
+    if disp == Disp::Empty && stack.item == t.potion && is_water_potion(stack) {
+        g.dim_world_mut(dim).set_block(pos, t.water_one);
+        crate::game::redstone::container_changed(g.dim_world_mut(dim), pos);
+        apply_filled_result(g, slot, inv_slot, crate::stack::Stack::new(t.glass_bottle, 1), true);
+        g.award_custom_stat(slot, crate::stats::custom::USE_CAULDRON, 1);
+        g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
+        crate::game::track::sound_near_dim(g, dim, "minecraft:item.bottle.empty", CAT_BLOCKS, at, 1.0, 1.0, None);
+        return true;
+    }
+
+    if disp != Disp::Water {
+        return false;
+    }
+
+    // 2. Water cauldron + glass bottle -> lower level + water potion
+    if stack.item == t.glass_bottle {
+        lower_water_level(g, dim, pos, st);
+        apply_filled_result(g, slot, inv_slot, water_potion_stack(t.potion), true);
+        g.award_custom_stat(slot, crate::stats::custom::USE_CAULDRON, 1);
+        g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
+        crate::game::track::sound_near_dim(g, dim, "minecraft:item.bottle.fill", CAT_BLOCKS, at, 1.0, 1.0, None);
+        return true;
+    }
+
+    // 3. Water cauldron (level < 3) + water potion -> level + 1 + glass bottle
+    if stack.item == t.potion && is_water_potion(stack) {
+        let lvl = geti(st, Pr::Level);
+        if lvl >= 3 {
+            return false;
+        }
+        g.dim_world_mut(dim).set_block(pos, seti(st, Pr::Level, lvl + 1));
+        crate::game::redstone::container_changed(g.dim_world_mut(dim), pos);
+        apply_filled_result(g, slot, inv_slot, crate::stack::Stack::new(t.glass_bottle, 1), true);
+        g.award_custom_stat(slot, crate::stats::custom::USE_CAULDRON, 1);
+        g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
+        crate::game::track::sound_near_dim(g, dim, "minecraft:item.bottle.empty", CAT_BLOCKS, at, 1.0, 1.0, None);
+        return true;
+    }
+
+    let cids = crate::components::ids();
+
+    // 4. Water cauldron + dyed item (`#cauldron_can_remove_dye` with `minecraft:dyed_color`)
+    if t.dyeable.get(stack.item as usize).copied().unwrap_or(false) && stack.has_component(cids.dyed_color) {
+        lower_water_level(g, dim, pos, st);
+        if let Some(p) = g.player(slot) {
+            if let Some(patch) = p.inv.slots[inv_slot].patch.as_mut() {
+                std::sync::Arc::make_mut(patch).remove(cids.dyed_color);
+                if patch.is_empty() {
+                    p.inv.slots[inv_slot].patch = None;
+                }
+            }
+            let inv = p.inventory_packet();
+            p.send(inv);
+        }
+        crate::game::track::equipment_changed(g, slot);
+        g.award_custom_stat(slot, crate::stats::custom::CLEAN_ARMOR, 1);
+        return true;
+    }
+
+    // 5. Water cauldron + banner with non-empty `minecraft:banner_patterns`
+    if t.banner.get(stack.item as usize).copied().unwrap_or(false) {
+        if let Some(tag) = stack.component_nbt_cow(cids.banner_patterns) {
+            if let rine_protocol::nbt::Tag::List(layers) = tag.as_ref() {
+                if !layers.is_empty() {
+                    let mut next_layers = layers.clone();
+                    next_layers.pop();
+                    let mut cleaned = stack.with_count(1);
+                    if next_layers.is_empty() {
+                        if let Some(patch) = cleaned.patch.as_mut() {
+                            std::sync::Arc::make_mut(patch).remove(cids.banner_patterns);
+                            if patch.is_empty() {
+                                cleaned.patch = None;
+                            }
+                        }
+                    } else {
+                        cleaned.set_component_nbt(cids.banner_patterns, rine_protocol::nbt::Tag::List(next_layers));
+                    }
+                    lower_water_level(g, dim, pos, st);
+                    apply_filled_result(g, slot, inv_slot, cleaned, false);
+                    g.award_custom_stat(slot, crate::stats::custom::CLEAN_BANNER, 1);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 6. Water cauldron + dyed shulker box -> undyed `minecraft:shulker_box` preserving components
+    if t.dyed_shulker.get(stack.item as usize).copied().unwrap_or(false) && t.shulker_box != 0 {
+        let mut cleaned = stack.with_count(1);
+        cleaned.item = t.shulker_box;
+        lower_water_level(g, dim, pos, st);
+        apply_filled_result(g, slot, inv_slot, cleaned, false);
+        g.award_custom_stat(slot, crate::stats::custom::CLEAN_SHULKER_BOX, 1);
+        return true;
+    }
+
+    false
+}
+
+/// Vanilla `LayeredCauldronBlock.entityInside` / `LavaCauldronBlock.entityInside` outcome.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InsideEffect {
+    /// Burning entity is extinguished; cauldron transitions to `next_state`.
+    /// For `powder_snow_cauldron`, melts into `water_cauldron` at `level - 1` (or empty).
+    Extinguish { next_state: u16 },
+    /// `LavaCauldronBlock`: clear freeze, ignite 15s (300t), deal 4.0 lava damage.
+    Lava,
+}
+
+/// Check if an entity AABB `[emin, emax]` intersects the interior fluid volume of a cauldron at `pos`.
+#[inline]
+pub fn inside_effect(st: u16, pos: BlockPos, emin: [f64; 3], emax: [f64; 3]) -> Option<InsideEffect> {
+    let disp = disp_of(block_of(st))?;
+    let t = t();
+    let (content_px, eff) = match disp {
+        Disp::Empty => return None,
+        Disp::Water => {
+            let lvl = geti(st, Pr::Level);
+            let next_state = if lvl <= 1 { t.empty } else { seti(st, Pr::Level, lvl - 1) };
+            (6.0 + 3.0 * lvl as f64, InsideEffect::Extinguish { next_state })
+        }
+        Disp::Powder => {
+            // `LayeredCauldronBlock.handleEntityOnFireInside`: powder snow melts into water at level - 1.
+            let lvl = geti(st, Pr::Level);
+            let next_state = if lvl <= 1 { t.empty } else { seti(t.water_one, Pr::Level, lvl - 1) };
+            (6.0 + 3.0 * lvl as f64, InsideEffect::Extinguish { next_state })
+        }
+        Disp::Lava => (15.0, InsideEffect::Lava),
+    };
+    let bx = pos.x as f64;
+    let by = pos.y as f64;
+    let bz = pos.z as f64;
+    if emin[0] < bx + 14.0 / 16.0
+        && emax[0] > bx + 2.0 / 16.0
+        && emin[2] < bz + 14.0 / 16.0
+        && emax[2] > bz + 2.0 / 16.0
+        && emin[1] < by + content_px / 16.0
+        && emax[1] > by + 4.0 / 16.0
+    {
+        Some(eff)
+    } else {
+        None
     }
 }
 

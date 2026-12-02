@@ -8,7 +8,7 @@
 //! `max` nodes are shared by `result` and `success`; handlers read the
 //! literals of the stage to know which branch was taken.
 
-use super::{bossbar, data, scoreboard, stopwatch, summon};
+use super::{bossbar, data, itemcmd, scoreboard, stopwatch, summon};
 use crate::game::cmd::exec::Callback;
 use crate::game::cmd::source::Source;
 use crate::game::cmd::{lit, select, Commands, Ctx};
@@ -50,7 +50,7 @@ pub fn register(c: &mut Commands) {
             .into_iter()
             .filter_map(|e| {
                 let p = select::entity_pos(x.g, e)?;
-                Some(x.src.with_dim(crate::game::cmd::source::OVERWORLD).with_pos(p).with_rot(select::entity_rot(x.g, e)))
+                Some(x.src.with_dim(select::entity_dim(x.g, e).key()).with_pos(p).with_rot(select::entity_rot(x.g, e)))
             })
             .collect())
     });
@@ -64,11 +64,12 @@ pub fn register(c: &mut Commands) {
     });
     c.modifier("execute positioned over heightmap", false, |x| {
         let p = x.src.pos;
+        let dim = x.src.dim_id();
         let (bx, bz) = (p[0].floor() as i32, p[2].floor() as i32);
-        if !x.g.world.is_loaded(bx, bz) {
+        if !x.g.dim_world(dim).is_loaded(bx, bz) {
             return Err(CmdError::key("argument.pos.unloaded"));
         }
-        let h = height(x.g, x.enum_("heightmap"), bx, bz);
+        let h = height_dim(x.g, dim, x.enum_("heightmap"), bx, bz);
         Ok(vec![x.src.with_pos([p[0], h as f64, p[2]])])
     });
     c.modifier("execute rotated rot", false, |x| {
@@ -130,11 +131,14 @@ pub fn register(c: &mut Commands) {
         let e = summon::create_entity(x.g, &src, &ty, pos, &Tag::compound(), true)?;
         Ok(vec![x.src.with_entity(x.g, e)])
     });
-    for r in RELATIONS {
-        // relations need owners, leashes, vehicles, targets: no Rine entity
-        // has any yet, so every relation yields no sources
-        c.modifier(&format!("execute on {r}"), true, |_x| Ok(Vec::new()));
-    }
+    c.modifier("execute on owner", true, |x| execute_on_relation(x, "owner"));
+    c.modifier("execute on leasher", true, |x| execute_on_relation(x, "leasher"));
+    c.modifier("execute on target", true, |x| execute_on_relation(x, "target"));
+    c.modifier("execute on attacker", true, |x| execute_on_relation(x, "attacker"));
+    c.modifier("execute on vehicle", true, |x| execute_on_relation(x, "vehicle"));
+    c.modifier("execute on controller", true, |x| execute_on_relation(x, "controller"));
+    c.modifier("execute on origin", true, |x| execute_on_relation(x, "origin"));
+    c.modifier("execute on passengers", true, |x| execute_on_relation(x, "passengers"));
 
     for kw in ["if", "unless"] {
         let mut boolean = vec![
@@ -281,6 +285,7 @@ fn numeric(x: &mut Ctx, count: i32) -> CmdResult<i32> {
 
 /// The boolean conditions (`addConditional` users).
 fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
+    let dim = x.src.dim_id();
     match sub(x, 1) {
         "block" => {
             let pos = x.block_pos("pos")?;
@@ -288,11 +293,11 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
                 Some(Arg::BlockPredicate(p)) => &**p,
                 _ => return Ok(false),
             };
-            Ok(block_test(x.g, pred, pos))
+            Ok(block_test_dim(x.g, dim, pred, pos))
         }
         "biome" => {
             let pos = x.block_pos("pos")?;
-            let biome = biome_at(x.g, pos);
+            let biome = biome_at_dim(x.g, dim, pos);
             Ok(match x.arg("biome") {
                 Arg::ResourceOrTag(r) if r.tag => rine_data::get().registries.tag_contains("minecraft:worldgen/biome", &r.id, biome),
                 Arg::ResourceOrTag(r) => r.id == biome,
@@ -300,12 +305,12 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
             })
         }
         "loaded" => {
-            // `isChunkLoaded`: the position must be inside the world
+            // `isChunkLoaded`: the position must be inside the dimension
             let p = x.block_pos_unchecked("pos");
-            if !(rine_world::MIN_Y..rine_world::MIN_Y + rine_world::HEIGHT).contains(&p[1]) {
+            if !(dim.min_y()..dim.min_y() + dim.height()).contains(&p[1]) {
                 return Err(CmdError::key("argument.pos.outofworld"));
             }
-            Ok(x.g.world.is_loaded(p[0], p[2]))
+            Ok(x.g.dim_world(dim).is_loaded(p[0], p[2]))
         }
         "dimension" => {
             let d = x.id("dimension");
@@ -314,8 +319,23 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
                 None => Err(CmdError::tr("argument.dimension.invalid", vec![lit(d)])),
             }
         }
-        // loot predicates are not implemented: no predicate holds
-        "predicate" => Ok(false),
+        "predicate" => {
+            use rine_command::args::misc::IdOrInline;
+            match x.arg("predicate") {
+                Arg::IdOrInline(IdOrInline::Id(id)) => {
+                    let norm = if id.contains(':') { id.clone() } else { format!("minecraft:{id}") };
+                    Ok(x.g.cs.predicates.get(&norm).is_some_and(|cond| {
+                        select::eval_predicate(x.g, dim, x.src.pos, x.src.entity, cond)
+                    }))
+                }
+                Arg::IdOrInline(IdOrInline::Inline(tag)) => {
+                    let json = select::tag_to_json(tag);
+                    let cond = crate::components::loot_cond::CompiledCondition::parse(&json);
+                    Ok(select::eval_predicate(x.g, dim, x.src.pos, x.src.entity, &cond))
+                }
+                _ => Ok(false),
+            }
+        }
         "stopwatch" => {
             let id = x.id("id");
             let range = match x.arg("range") {
@@ -391,16 +411,19 @@ fn count_test(x: &mut Ctx) -> CmdResult<i32> {
             };
             Ok(data::with_data(x.g, &target, |tag| data::path_count(path, tag)))
         }
-        // item containers on entities and blocks are not modelled yet
-        _ => {
+        "items" => {
             let kind = sub(x, 2);
-            if kind == "entity" {
-                x.optional_entities("source")?;
-            } else {
-                x.block_pos("source")?;
-            }
-            Ok(0)
+            let pred = match x.c.arg("item_predicate").map(|a| &a.value) {
+                Some(Arg::ItemPredicate(p)) => p.clone(),
+                _ => return Ok(0),
+            };
+            itemcmd::count_items(x, kind, &pred)
         }
+        "slots" => {
+            let kind = sub(x, 2);
+            itemcmd::count_slots(x, kind)
+        }
+        _ => Ok(0),
     }
 }
 
@@ -412,7 +435,8 @@ fn air_state() -> u16 {
 
 /// `checkRegions`: matching block count, `None` on the first mismatch.
 fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
-    use rine_world::{ChunkPos, HEIGHT, MIN_Y};
+    use rine_world::ChunkPos;
+    let dim = x.src.dim_id();
     let skip_air = last(x) == "masked";
     let a = x.block_pos("start")?;
     let b = x.block_pos("end")?;
@@ -425,15 +449,17 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
     }
     let off = [d[0] - min[0], d[1] - min[1], d[2] - min[2]];
     let air = air_state();
-    let max_y = MIN_Y + HEIGHT;
+    let min_y = dim.min_y();
+    let max_y = min_y + dim.height();
+    let w = x.g.dim_world(dim);
     let mut count = 0;
     for z in min[2]..=max[2] {
         let sz = z >> 4;
         let dz = (z + off[2]) >> 4;
         for y in min[1]..=max[1] {
-            let sy_in = (MIN_Y..max_y).contains(&y);
+            let sy_in = (min_y..max_y).contains(&y);
             let dy = y + off[1];
-            let dy_in = (MIN_Y..max_y).contains(&dy);
+            let dy_in = (min_y..max_y).contains(&dy);
             let mut cur_scx = i32::MIN;
             let mut src_slot = None;
             let mut cur_dcx = i32::MIN;
@@ -443,7 +469,7 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
                     let cx = xx >> 4;
                     if cx != cur_scx {
                         cur_scx = cx;
-                        src_slot = x.g.world.chunks.get(&ChunkPos::new(cx, sz));
+                        src_slot = w.chunks.get(&ChunkPos::new(cx, sz));
                     }
                     src_slot.map_or(0, |sl| sl.chunk.get(xx & 15, y, z & 15))
                 } else {
@@ -457,7 +483,7 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
                     let dcx = qx >> 4;
                     if dcx != cur_dcx {
                         cur_dcx = dcx;
-                        dst_slot = x.g.world.chunks.get(&ChunkPos::new(dcx, dz));
+                        dst_slot = w.chunks.get(&ChunkPos::new(dcx, dz));
                     }
                     dst_slot.map_or(0, |sl| sl.chunk.get(qx & 15, dy, (z + off[2]) & 15))
                 } else {
@@ -467,8 +493,8 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
                     return Ok(None);
                 }
                 if src_slot.is_some_and(|sl| !sl.chunk.block_entities.is_empty()) {
-                    if let Some(be_a) = data::block_entity_nbt(x.g, [xx, y, z]) {
-                        let Some(be_b) = data::block_entity_nbt(x.g, [qx, dy, z + off[2]]) else { return Ok(None) };
+                    if let Some(be_a) = data::block_entity_nbt_in(x.g, dim, [xx, y, z]) {
+                        let Some(be_b) = data::block_entity_nbt_in(x.g, dim, [qx, dy, z + off[2]]) else { return Ok(None) };
                         if strip_pos(be_a) != strip_pos(be_b) {
                             return Ok(None);
                         }
@@ -515,12 +541,16 @@ fn store_data(x: &mut Ctx) -> CmdResult<Vec<Source>> {
     Ok(vec![chain_store(x.src, cb)])
 }
 
-/// `Level.getHeight(type, x, z)` for `Heightmap.Types` ordinals
-/// (WORLD_SURFACE_WG, WORLD_SURFACE, OCEAN_FLOOR_WG, OCEAN_FLOOR,
-/// MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES).
+/// `Level.getHeight(type, x, z)` for `Heightmap.Types` ordinals.
 pub fn height(g: &Game, kind: u8, x: i32, z: i32) -> i32 {
-    use rine_world::{ChunkPos, HEIGHT, MIN_Y};
-    let Some(slot) = g.world.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) else { return MIN_Y };
+    height_dim(g, rine_world::DimensionId::Overworld, kind, x, z)
+}
+
+pub fn height_dim(g: &Game, dim: rine_world::DimensionId, kind: u8, x: i32, z: i32) -> i32 {
+    use rine_world::ChunkPos;
+    let min_y = dim.min_y();
+    let max_y = dim.max_y();
+    let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(x >> 4, z >> 4)) else { return min_y };
     let i = ((x & 15) + (z & 15) * 16) as usize;
     let ch = &slot.chunk;
     let v = match kind {
@@ -530,12 +560,12 @@ pub fn height(g: &Game, kind: u8, x: i32, z: i32) -> i32 {
         _ => {
             // OCEAN_FLOOR: highest motion-blocking block, fluids excluded
             let blocks = &rine_data::get().blocks;
-            let mut y = (MIN_Y + i32::from(ch.world_surface[i]) - 1).min(MIN_Y + HEIGHT - 1);
-            while y >= MIN_Y {
-                let sy = ((y - MIN_Y) >> 4) as usize;
+            let mut y = (min_y + i32::from(ch.world_surface[i]) - 1).min(max_y);
+            while y >= min_y {
+                let sy = ((y - min_y) >> 4) as usize;
                 let s = &ch.sections[sy];
                 if s.blocks.is_none() && blocks.is_air(s.single) {
-                    y = MIN_Y + (sy as i32) * 16 - 1;
+                    y = min_y + (sy as i32) * 16 - 1;
                     continue;
                 }
                 let st = ch.get(x & 15, y, z & 15);
@@ -548,12 +578,12 @@ pub fn height(g: &Game, kind: u8, x: i32, z: i32) -> i32 {
             return y + 1;
         }
     };
-    MIN_Y + i32::from(v)
+    min_y + i32::from(v)
 }
 
-fn biome_at(g: &Game, p: [i32; 3]) -> &'static str {
+fn biome_at_dim(g: &Game, dim: rine_world::DimensionId, p: [i32; 3]) -> &'static str {
     use rine_world::ChunkPos;
-    let Some(slot) = g.world.chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return "" };
+    let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return "" };
     let id = slot.chunk.biome_at(p[0] & 15, p[1], p[2] & 15);
     rine_data::get().registries.synced("minecraft:worldgen/biome").name(u32::from(id)).unwrap_or("")
 }
@@ -567,10 +597,15 @@ fn id_eq(qualified: &str, name: &str) -> bool {
     }
 }
 
-/// `BlockPredicate.test(BlockInWorld)`.
+/// `BlockPredicate.test(BlockInWorld)` in Overworld.
 pub fn block_test(g: &Game, pred: &BlockPredicate, pos: [i32; 3]) -> bool {
+    block_test_dim(g, rine_world::DimensionId::Overworld, pred, pos)
+}
+
+/// `BlockPredicate.test(BlockInWorld)` in `dim`.
+pub fn block_test_dim(g: &Game, dim: rine_world::DimensionId, pred: &BlockPredicate, pos: [i32; 3]) -> bool {
     let blocks = &rine_data::get().blocks;
-    let s = g.world.get_block(pos[0], pos[1], pos[2]);
+    let s = g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
     let name = blocks.block_of(s).name.as_str();
     let (ok, props, nbt) = match pred {
         BlockPredicate::Block { block, props, nbt } => (id_eq(block, name), props, nbt),
@@ -584,6 +619,149 @@ pub fn block_test(g: &Game, pred: &BlockPredicate, pos: [i32; 3]) -> bool {
     }
     match nbt {
         None => true,
-        Some(t) => data::block_entity_nbt(g, pos).is_some_and(|be| data::compare_nbt(t, &be, true)),
+        Some(t) => data::block_entity_nbt_in(g, dim, pos).is_some_and(|be| data::compare_nbt(t, &be, true)),
     }
+}
+
+/// Vanilla `ExecuteCommand.createRelationOperations` (`owner`, `leasher`, `target`,
+/// `attacker`, `vehicle`, `controller`, `origin`, `passengers`).
+fn execute_on_relation(x: &mut Ctx, rel: &str) -> CmdResult<Vec<Source>> {
+    use crate::game::entity::ai::sense::MobTarget;
+    use crate::game::entity::Kind;
+
+    let Some(eid) = x.src.entity else { return Ok(Vec::new()) };
+    let resolve_mob_target = |g: &Game, t: MobTarget| -> Option<i32> {
+        match t {
+            MobTarget::Player(slot) => g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid),
+            MobTarget::Mob(id) => g.entities.get(id).filter(|e| !e.removed).map(|e| e.eid),
+        }
+    };
+    let entity_alive = |g: &Game, id: i32| -> bool {
+        if g.by_eid.contains_key(&id) {
+            return true;
+        }
+        g.entities.get(id).is_some_and(|e| !e.removed)
+    };
+    let find_by_uuid = |g: &Game, u: uuid::Uuid| -> Option<i32> {
+        if let Some(p) = g.players.iter().flatten().find(|p| p.uuid == u) {
+            return Some(p.eid);
+        }
+        g.entities.list.iter().find(|e| !e.removed && e.uuid == u).map(|e| e.eid)
+    };
+
+    let targets: Vec<i32> = match rel {
+        "owner" => x
+            .g
+            .entities
+            .get(eid)
+            .filter(|e| !e.removed)
+            .and_then(|e| match &e.kind {
+                Kind::Mob(m) => m.owner_uuid.and_then(|u| find_by_uuid(x.g, u)),
+                _ => None,
+            })
+            .into_iter()
+            .collect(),
+        "leasher" => Vec::new(),
+        "target" => x
+            .g
+            .entities
+            .get(eid)
+            .filter(|e| !e.removed)
+            .and_then(|e| match &e.kind {
+                Kind::Mob(m) => m.target.and_then(|t| resolve_mob_target(x.g, t)),
+                _ => None,
+            })
+            .into_iter()
+            .collect(),
+        "attacker" => {
+            if let Some(&slot) = x.g.by_eid.get(&eid) {
+                x.g.players
+                    .get(slot)
+                    .and_then(|o| o.as_ref())
+                    .and_then(|p| p.last_hurt_by_eid)
+                    .filter(|&id| entity_alive(x.g, id))
+                    .into_iter()
+                    .collect()
+            } else {
+                x.g.entities
+                    .get(eid)
+                    .filter(|e| !e.removed)
+                    .and_then(|e| match &e.kind {
+                        Kind::Mob(m) => m.last_hurt_by.and_then(|t| resolve_mob_target(x.g, t)),
+                        _ => None,
+                    })
+                    .into_iter()
+                    .collect()
+            }
+        }
+        "vehicle" => {
+            let from_ent = x
+                .g
+                .entities
+                .get(eid)
+                .filter(|e| !e.removed && e.vehicle_eid != 0 && entity_alive(x.g, e.vehicle_eid))
+                .map(|e| e.vehicle_eid);
+            let veh = from_ent.or_else(|| {
+                x.g.entities
+                    .passengers
+                    .iter()
+                    .find(|(&v, ps)| entity_alive(x.g, v) && ps.contains(&eid))
+                    .map(|(&v, _)| v)
+            });
+            veh.into_iter().collect()
+        }
+        "controller" => {
+            let first = x
+                .g
+                .entities
+                .passengers
+                .get(&eid)
+                .and_then(|ps| ps.first().copied())
+                .filter(|&p| entity_alive(x.g, p))
+                .or_else(|| {
+                    x.g.entities
+                        .list
+                        .iter()
+                        .find(|e| !e.removed && e.vehicle_eid == eid)
+                        .map(|e| e.eid)
+                });
+            first.into_iter().collect()
+        }
+        "origin" => x
+            .g
+            .entities
+            .get(eid)
+            .filter(|e| !e.removed)
+            .and_then(|e| match &e.kind {
+                Kind::Arrow { owner_eid, .. }
+                | Kind::Throwable { owner_eid, .. }
+                | Kind::HurtingProj { owner_eid, .. }
+                | Kind::SpecialProj { owner_eid, .. }
+                    if *owner_eid != 0 && entity_alive(x.g, *owner_eid) =>
+                {
+                    Some(*owner_eid)
+                }
+                Kind::AreaEffectCloud(c) if c.owner_eid != 0 && entity_alive(x.g, c.owner_eid) => Some(c.owner_eid),
+                _ => None,
+            })
+            .into_iter()
+            .collect(),
+        "passengers" => {
+            let mut out: Vec<i32> = x
+                .g
+                .entities
+                .passengers
+                .get(&eid)
+                .map(|ps| ps.iter().copied().filter(|&p| entity_alive(x.g, p)).collect())
+                .unwrap_or_default();
+            for e in &x.g.entities.list {
+                if !e.removed && e.vehicle_eid == eid && !out.contains(&e.eid) {
+                    out.push(e.eid);
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
+    Ok(targets.into_iter().map(|t| x.src.with_entity(x.g, t)).collect())
 }

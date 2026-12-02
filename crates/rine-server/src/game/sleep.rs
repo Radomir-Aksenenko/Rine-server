@@ -84,9 +84,61 @@ fn dark_now(g: &Game) -> bool {
     bed::dark_outside(super::blocks::sky_darken(g.day_time, w.rain_level, w.thunder_level))
 }
 
-/// `BlockState.isSuffocating` for the cell above a bed (`Player.freeAt`), approximated by the full-cube flag.
+/// `BlockState.isSuffocating` for the cell above a bed (`Player.freeAt`), matching
+/// vanilla 26.3 (`survival::is_suffocating`: glass/leaves allowed, solid opaque/soul_sand/farmland blocked).
 fn suffocates(g: &Game, p: BlockPos) -> bool {
-    rine_data::get().blocks.has(g.world.get_block(p.x, p.y, p.z), flag::FULL_CUBE)
+    super::survival::is_suffocating(g.world.get_block(p.x, p.y, p.z))
+}
+
+/// Vanilla `ServerPlayer.getBedResult` (`BedSleepingProblem.NOT_SAFE`):
+/// returns true when any living hostile `Monster` (excluding calm `zombified_piglin`)
+/// intersects the `16x10x16` AABB (`±8` horizontal, `±5` vertical) centered at the bed head's bottom center.
+fn has_nearby_hostile_monster(g: &Game, dim: rine_world::DimensionId, head: BlockPos) -> bool {
+    let cx = head.x as f64 + 0.5;
+    let cy = head.y as f64;
+    let cz = head.z as f64 + 0.5;
+    let (min_x, max_x) = (cx - 8.0, cx + 8.0);
+    let (min_y, max_y) = (cy - 5.0, cy + 5.0);
+    let (min_z, max_z) = (cz - 8.0, cz + 8.0);
+    let zpiglin_ty = rine_data::get().entities.id("zombified_piglin").map_or(u16::MAX, |i| i as u16);
+    for e in &g.entities.list {
+        if e.removed || e.dim != dim {
+            continue;
+        }
+        let super::entity::Kind::Mob(m) = &e.kind else { continue };
+        if m.dead {
+            continue;
+        }
+        let prof = super::entity::ai::mobs::profile(e.ty);
+        if prof.category != super::entity::ai::mobs::MobCategory::Monster {
+            continue;
+        }
+        // `ZombifiedPiglin.isPreventingPlayerRest`: only when angry/targeting.
+        if e.ty == zpiglin_ty && m.target.is_none() {
+            continue;
+        }
+        let (w, h) = e.size();
+        let hw = w * 0.5;
+        if e.pos[0] + hw > min_x
+            && e.pos[0] - hw < max_x
+            && e.pos[1] + h > min_y
+            && e.pos[1] < max_y
+            && e.pos[2] + hw > min_z
+            && e.pos[2] - hw < max_z
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_straw_bed(st: u16) -> bool {
+    static STRAW_BED_BLK: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let id = *STRAW_BED_BLK.get_or_init(|| {
+        rine_data::get().blocks.block("minecraft:straw_bed").map_or(u16::MAX, |b| b.id as u16)
+    });
+    id != u16::MAX && rine_data::get().blocks.state(st).block == id
 }
 
 fn overlay(g: &mut Game, slot: usize, key: &'static str) {
@@ -104,7 +156,7 @@ pub fn update_status(g: &mut Game) {
     }
     let (mut active, mut sleeping) = (0, 0);
     for p in g.players.iter().flatten() {
-        if p.gamemode != 3 {
+        if p.dim == rine_world::DimensionId::Overworld && p.gamemode != 3 {
             active += 1;
             if p.sleep.is_some() {
                 sleeping += 1;
@@ -131,12 +183,34 @@ fn announce(g: &mut Game) {
     };
     let f = out::frame(out::action_bar(&text));
     for p in g.players.iter_mut().flatten() {
-        p.send_frame(f.clone());
+        if p.dim == rine_world::DimensionId::Overworld {
+            p.send_frame(f.clone());
+        }
     }
 }
 
 /// Right click on a bed half, after `BedBlock.useWithoutItem` decided what to do.
+/// In dimensions where `!dim.bed_works()` (Nether & End), removes the bed and explodes (power 5.0, fire).
 pub fn bed_use(g: &mut Game, slot: usize, b: BedUse) {
+    let dim = g.player(slot).map_or(rine_world::DimensionId::Overworld, |p| p.dim);
+    if !dim.bed_works() {
+        if let BedUse::Sleep { head, facing } = b {
+            let foot = bed::step_pos(head, crate::game::redstone::data::opposite(facing));
+            g.dim_world_mut(dim).set_block(head, 0);
+            g.dim_world_mut(dim).set_block(foot, 0);
+            let center = [head.x as f64 + 0.5, head.y as f64 + 0.5, head.z as f64 + 0.5];
+            super::explosion::explode_batch_cause(
+                g,
+                dim,
+                vec![center],
+                5.0,
+                true,
+                super::explosion::ExplosionKind::Block,
+                "bad_respawn_point",
+            );
+        }
+        return;
+    }
     match b {
         BedUse::Occupied => overlay(g, slot, "block.minecraft.bed.occupied"),
         BedUse::Sleep { head, facing } => start_sleep(g, slot, head, facing),
@@ -145,8 +219,8 @@ pub fn bed_use(g: &mut Game, slot: usize, b: BedUse) {
 
 /// `ServerPlayer.startSleepInBed` with `getBedResult`, then `Player.startSleepInBed`.
 fn start_sleep(g: &mut Game, slot: usize, head: BlockPos, facing: u8) {
-    let (feet, dead, asleep, yaw, pitch) = match g.player(slot) {
-        Some(p) => (p.pos, p.dead || p.health <= 0.0, p.sleep.is_some(), p.yaw, p.pitch),
+    let (feet, dead, asleep, yaw, pitch, creative, dim) = match g.player(slot) {
+        Some(p) => (p.pos, p.dead || p.health <= 0.0, p.sleep.is_some(), p.yaw, p.pitch, p.gamemode == 1, p.dim),
         None => return,
     };
     // OTHER_PROBLEM (dead, or already asleep): no message
@@ -162,11 +236,13 @@ fn start_sleep(g: &mut Game, slot: usize, head: BlockPos, facing: u8) {
         return overlay(g, slot, "block.minecraft.bed.obstructed");
     }
     // the overworld rule can set the spawn at any time (before the night check)
-    set_respawn(g, slot, Respawn { pos: [head.x, head.y, head.z], yaw, pitch, forced: false }, true);
+    set_respawn(g, slot, Respawn { dim: rine_world::DimensionId::Overworld, pos: [head.x, head.y, head.z], yaw, pitch, forced: false }, true);
     if !dark_now(g) {
         return overlay(g, slot, "block.minecraft.bed.no_sleep");
     }
-    // the monster check of `getBedResult` has nothing to find: Rine has no hostile mobs yet
+    if !creative && has_nearby_hostile_monster(g, dim, head) {
+        return overlay(g, slot, "block.minecraft.bed.not_safe");
+    }
 
     // LivingEntity.startSleeping: occupied bit, pose, sleeping position, no motion
     let st = g.world.get_block(head.x, head.y, head.z);
@@ -177,11 +253,19 @@ fn start_sleep(g: &mut Game, slot: usize, head: BlockPos, facing: u8) {
     let at = [head.x as f64 + 0.5, head.y as f64 + bed::SLEEP_HEIGHT + 0.125, head.z as f64 + 0.5];
     if let Some(p) = g.player(slot) {
         p.sleep = Some(head);
+        p.pose = super::player::POSE_SLEEPING;
         p.sleep_timer = 0;
         p.vel = [0.0; 3];
         p.teleport(at[0], at[1], at[2], yaw, pitch);
     }
     track::flags_changed(g, slot);
+    let stat = if is_straw_bed(st) {
+        crate::stats::custom::SLEEP_IN_STRAW_BED
+    } else {
+        crate::stats::custom::SLEEP_IN_BED
+    };
+    g.award_custom_stat(slot, stat, 1);
+    g.reset_stat(slot, crate::stats::StatKey::custom(crate::stats::custom::TIME_SINCE_REST));
     g.check_slept_advancements(slot);
     if sleep_percentage(g) > 100 {
         overlay(g, slot, "sleep.not_possible");
@@ -191,9 +275,9 @@ fn start_sleep(g: &mut Game, slot: usize, head: BlockPos, facing: u8) {
 
 /// `ServerPlayer.setRespawnPosition(config, showMessage)`: the chat line only
 /// when the point actually moved.
-fn set_respawn(g: &mut Game, slot: usize, r: Respawn, show: bool) {
+pub(crate) fn set_respawn(g: &mut Game, slot: usize, r: Respawn, show: bool) {
     let Some(p) = g.player(slot) else { return };
-    let moved = p.respawn.map_or(true, |o| o.pos != r.pos);
+    let moved = p.respawn.map_or(true, |o| o.pos != r.pos || o.dim != r.dim);
     p.respawn = Some(r);
     if show && moved {
         p.msg(&Text::key("block.minecraft.set_spawn"));
@@ -224,6 +308,7 @@ pub fn stop_sleep(g: &mut Game, slot: usize, forceful: bool, update_list: bool) 
     };
     let Some(p) = g.player(slot) else { return };
     p.sleep = None;
+    p.pose = p.desired_pose();
     p.sleep_timer = countdown(forceful);
     p.teleport(stand[0], stand[1], stand[2], new_yaw, 0.0);
     track::flags_changed(g, slot);
@@ -340,42 +425,191 @@ fn reset_weather(g: &mut Game) {
     w.thunder = 0;
 }
 
-/// Where a respawning player appears: feet, yaw, pitch. A point that no
-/// longer works is dropped and the world spawn is used, as vanilla does
-/// (`missingRespawnBlock`: the config is not copied and the client gets game event 0).
-pub fn spawn_for(g: &mut Game, slot: usize) -> ([f64; 3], f32, f32) {
-    let default = (g.spawn, 0.0, 0.0);
-    let Some(r) = g.player(slot).and_then(|p| p.respawn) else { return default };
-    match resolve_respawn(g, r) {
+/// Where a respawning player appears: dimension, feet, yaw, pitch.
+/// Consumes 1 Respawn Anchor charge on death respawn.
+pub fn spawn_for(g: &mut Game, slot: usize) -> (rine_world::DimensionId, [f64; 3], f32, f32) {
+    spawn_for_inner(g, slot, true)
+}
+
+/// Same as `spawn_for`, without consuming a Respawn Anchor charge (vanilla End exit portal).
+pub fn spawn_for_end_exit(g: &mut Game, slot: usize) -> (rine_world::DimensionId, [f64; 3], f32, f32) {
+    spawn_for_inner(g, slot, false)
+}
+
+fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.abs()
+}
+
+/// Vanilla `PlayerSpawnFinder.findSpawn` / `ServerPlayer.adjustSpawnLocation`:
+/// samples random `(dx, dz)` inside `[-radius, radius]` around `g.spawn` (with `radius`
+/// clamped to world border distance and 0 for Adventure mode), landing on a safe surface block.
+pub fn adjust_world_spawn(g: &mut Game, slot: usize) -> [f64; 3] {
+    let base = g.spawn;
+    let is_adventure = g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.gamemode == 2);
+    if is_adventure {
+        return base;
+    }
+    let mut radius = g.rules.int("respawn_radius").max(0);
+    if radius == 0 {
+        return base;
+    }
+    let sx = base[0].floor() as i32;
+    let sz = base[2].floor() as i32;
+    let dist_to_border = g.cs.world.border.distance_to_border(sx as f64, sz as f64, g.tick).floor() as i32;
+    if dist_to_border < radius {
+        radius = dist_to_border;
+    }
+    if dist_to_border <= 1 {
+        radius = 1;
+    }
+    if radius <= 0 {
+        return base;
+    }
+    let side = (radius as i64) * 2 + 1;
+    let area = (side * side).min(i32::MAX as i64).max(1);
+    let attempts = area.min(64);
+    let coprime = if area <= 16 {
+        (area - 1).max(1)
+    } else {
+        let mut c = 17i64;
+        while gcd_i64(c, area) != 1 {
+            c += 1;
+        }
+        c
+    };
+    static SPAWN_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nonce = SPAWN_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut rng = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (slot as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
+        ^ nonce.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    rng = (rng ^ (rng >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    rng = (rng ^ (rng >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    rng ^= rng >> 31;
+    let offset = (rng % (area as u64)) as i64;
+    let b = &rine_data::get().blocks;
+    let min_y = rine_world::DimensionId::Overworld.min_y();
+    let max_y = rine_world::DimensionId::Overworld.max_y();
+    for i in 0..attempts {
+        let val = (offset + coprime * i) % area;
+        let tx = sx + (val % side) as i32 - radius;
+        let tz = sz + (val / side) as i32 - radius;
+        if !g.world.is_loaded(tx, tz) {
+            continue;
+        }
+        let top_y = g.world.height_motion_blocking(tx, tz).clamp(min_y, max_y);
+        for y in (min_y..=top_y.min(max_y - 2)).rev() {
+            let floor = g.world.get_block(tx, y, tz);
+            if b.has(floor, flag::WATER | flag::LAVA) {
+                break;
+            }
+            if b.has(floor, flag::SOLID) {
+                let feet = g.world.get_block(tx, y + 1, tz);
+                let head = g.world.get_block(tx, y + 2, tz);
+                if !b.has(feet, flag::SOLID | flag::WATER | flag::LAVA)
+                    && !b.has(head, flag::SOLID | flag::WATER | flag::LAVA)
+                {
+                    return [tx as f64 + 0.5, (y + 1) as f64, tz as f64 + 0.5];
+                }
+                break;
+            }
+        }
+    }
+    base
+}
+
+fn spawn_for_inner(g: &mut Game, slot: usize, consume_anchor: bool) -> (rine_world::DimensionId, [f64; 3], f32, f32) {
+    let respawn = g.player(slot).and_then(|p| p.respawn);
+    let Some(r) = respawn else {
+        let pos = adjust_world_spawn(g, slot);
+        return (rine_world::DimensionId::Overworld, pos, 0.0, 0.0);
+    };
+    match resolve_respawn(g, r, consume_anchor) {
         Some(v) => v,
         None => {
             if let Some(p) = g.player(slot) {
                 p.respawn = None;
                 p.send(out::game_event(0, 0.0));
             }
-            default
+            let pos = adjust_world_spawn(g, slot);
+            (rine_world::DimensionId::Overworld, pos, 0.0, 0.0)
         }
     }
 }
 
-/// `ServerPlayer.findRespawnAndUseSpawnBlock` for a bed or a forced point.
-fn resolve_respawn(g: &Game, r: Respawn) -> Option<([f64; 3], f32, f32)> {
+/// `ServerPlayer.findRespawnAndUseSpawnBlock` for a bed, respawn anchor, or forced `/spawnpoint`.
+fn resolve_respawn(g: &mut Game, r: Respawn, consume_anchor: bool) -> Option<(rine_world::DimensionId, [f64; 3], f32, f32)> {
     let head = BlockPos::new(r.pos[0], r.pos[1], r.pos[2]);
-    let st = g.world.get_block(head.x, head.y, head.z);
+    let tick = g.tick;
+    let cp = rine_world::ChunkPos::of_block(head.x, head.z);
+    g.dim_world_mut(r.dim).ensure_chunk(cp, tick);
+    let st = g.dim_world(r.dim).get_block(head.x, head.y, head.z);
     if r.forced {
         // `/spawnpoint`: the cell and the one above must not be solid (`isPossibleToRespawnInThis`)
-        let above = g.world.get_block(head.x, head.y + 1, head.z);
+        let above = g.dim_world(r.dim).get_block(head.x, head.y + 1, head.z);
         let b = &rine_data::get().blocks;
         if b.has(st, flag::SOLID) || b.has(above, flag::SOLID) {
             return None;
         }
-        return Some(([head.x as f64 + 0.5, head.y as f64 + 0.1, head.z as f64 + 0.5], r.yaw, r.pitch));
+        return Some((r.dim, [head.x as f64 + 0.5, head.y as f64 + 0.1, head.z as f64 + 0.5], r.yaw, r.pitch));
     }
-    if !bed::is_bed(st) {
+    let b = &rine_data::get().blocks;
+    // Respawn Anchor in Nether (`respawn_anchor_works`)
+    if r.dim.respawn_anchor_works() && b.block_of(st).name == "minecraft:respawn_anchor" {
+        let charges = crate::game::blocks::props::geti(st, crate::game::blocks::props::Pr::Charges);
+        if charges <= 0 {
+            return None;
+        }
+        let feet = find_anchor_stand_up(g.dim_world(r.dim), head)?;
+        if consume_anchor {
+            let next_st = crate::game::blocks::props::seti(st, crate::game::blocks::props::Pr::Charges, charges - 1);
+            g.dim_world_mut(r.dim).set_block(head, next_st);
+            let upd = out::frame(out::block_update(head, next_st));
+            for p in g.players.iter_mut().flatten() {
+                if p.dim == r.dim {
+                    p.send_frame(upd.clone());
+                }
+            }
+            let at = [head.x as f64 + 0.5, head.y as f64 + 0.5, head.z as f64 + 0.5];
+            track::sound_near_dim(g, r.dim, "minecraft:block.respawn_anchor.deplete", 4, at, 1.0, 1.0, None);
+        }
+        return Some((r.dim, feet, bed::look_at_yaw(feet, head), 0.0));
+    }
+    if !r.dim.bed_works() || !bed::is_bed(st) {
         return None;
     }
-    let feet = bed::stand_up(|q| g.world.get_block(q.x, q.y, q.z), head, bed::facing(st), r.yaw)?;
-    Some((feet, bed::look_at_yaw(feet, head), 0.0))
+    let feet = bed::stand_up(|q| g.dim_world(r.dim).get_block(q.x, q.y, q.z), head, bed::facing(st), r.yaw)?;
+    Some((r.dim, feet, bed::look_at_yaw(feet, head), 0.0))
+}
+
+fn find_anchor_stand_up(w: &crate::game::world::World, pos: BlockPos) -> Option<[f64; 3]> {
+    let b = &rine_data::get().blocks;
+    const OFFSETS: [(i32, i32, i32); 26] = [
+        (0, 0, -1), (-1, 0, 0), (0, 0, 1), (1, 0, 0),
+        (-1, 0, -1), (1, 0, -1), (-1, 0, 1), (1, 0, 1),
+        (0, -1, -1), (-1, -1, 0), (0, -1, 1), (1, -1, 0),
+        (-1, -1, -1), (1, -1, -1), (-1, -1, 1), (1, -1, 1),
+        (0, 1, -1), (-1, 1, 0), (0, 1, 1), (1, 1, 0),
+        (-1, 1, -1), (1, 1, -1), (-1, 1, 1), (1, 1, 1),
+        (0, 1, 0), (0, 2, 0),
+    ];
+    for (dx, dy, dz) in OFFSETS {
+        let (x, y, z) = (pos.x + dx, pos.y + dy, pos.z + dz);
+        let floor = w.get_block(x, y - 1, z);
+        let feet = w.get_block(x, y, z);
+        let head = w.get_block(x, y + 1, z);
+        if b.has(floor, flag::SOLID)
+            && !b.has(feet, flag::SOLID | flag::LAVA)
+            && !b.has(head, flag::SOLID | flag::LAVA)
+        {
+            return Some([x as f64 + 0.5, y as f64, z as f64 + 0.5]);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -426,5 +660,122 @@ mod tests {
         // stopSleepInBed(true, _) -> 0, stopSleepInBed(false, _) -> 100
         assert_eq!(countdown(true), 0);
         assert_eq!(countdown(false), 100);
+    }
+
+    fn make_sleep_game(dim: rine_world::DimensionId, pos: [f64; 3]) -> (Game, usize) {
+        rine_data::init();
+        let cfg = crate::config::Config::default();
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config: cfg,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        let mut g = Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let cp = rine_world::ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32);
+        let mut chunk = rine_world::Chunk::new_for(cp, dim);
+        let stone = rine_data::get().blocks.default_state("minecraft:stone");
+        for lx in 0..16 {
+            for lz in 0..16 {
+                chunk.set(lx, 63, lz, stone);
+            }
+        }
+        g.dim_world_mut(dim).chunks.insert(
+            cp,
+            crate::game::world::ChunkSlot {
+                chunk: Box::new(chunk),
+                frame: None,
+                forget_frame: None,
+                viewers: Vec::new(),
+                idle_since: 0,
+                uid: 1,
+            },
+        );
+        let (_in_tx, in_rx) = crossbeam_channel::unbounded();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let np = crate::net::NewPlayer {
+            name: "Sleeper".into(),
+            uuid: uuid::Uuid::new_v4(),
+            properties: Vec::new(),
+            info: crate::net::ClientInfo::default(),
+            inbound: in_rx,
+            outbound: out_tx,
+            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            backlog: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            saved: None,
+        };
+        let eid = g.alloc_eid();
+        let mut p = crate::game::player::Player::new(np, 0, eid, pos, 0, 8);
+        p.dim = dim;
+        p.on_ground = true;
+        g.by_eid.insert(eid, 0);
+        g.players.push(Some(p));
+        (g, 0)
+    }
+
+    #[test]
+    fn suffocates_allows_glass_and_blocks_stone() {
+        rine_data::init();
+        let b = &rine_data::get().blocks;
+        let glass = b.default_state("minecraft:glass");
+        let stone = b.default_state("minecraft:stone");
+        let air = b.default_state("minecraft:air");
+        assert!(!super::super::survival::is_suffocating(air));
+        assert!(!super::super::survival::is_suffocating(glass), "glass does not suffocate above a bed");
+        assert!(super::super::survival::is_suffocating(stone), "stone suffocates above a bed");
+    }
+
+    #[test]
+    fn not_safe_hostile_monster_check_and_straw_bed_stat() {
+        let (mut g, slot) = make_sleep_game(rine_world::DimensionId::Overworld, [8.5, 64.0, 8.5]);
+        let head = BlockPos::new(8, 64, 8);
+        assert!(!has_nearby_hostile_monster(&g, rine_world::DimensionId::Overworld, head));
+
+        // Spawn a zombie 4 blocks away (inside 8x5x8 box) -> blocks sleep
+        let zombie_ty = rine_data::get().entities.id("zombie").unwrap() as u16;
+        let z_eid = crate::game::entity::spawn_mob(&mut g, zombie_ty, [12.0, 64.0, 8.5]);
+        assert!(has_nearby_hostile_monster(&g, rine_world::DimensionId::Overworld, head));
+        if let Some(idx) = g.entities.slot_of(z_eid) {
+            g.entities.list[idx].removed = true;
+        }
+
+        // Calm zombified_piglin (not angry at player) does NOT block sleep
+        if let Some(zp_ty) = rine_data::get().entities.id("zombified_piglin") {
+            let _ = crate::game::entity::spawn_mob(&mut g, zp_ty as u16, [10.0, 64.0, 8.5]);
+            assert!(!has_nearby_hostile_monster(&g, rine_world::DimensionId::Overworld, head));
+        }
+
+        // straw_bed detection & Respawn Anchor deplete sends block update + sound
+        let b = &rine_data::get().blocks;
+        if let Some(sb) = b.block("minecraft:straw_bed") {
+            assert!(is_straw_bed(sb.default_state as u16));
+        }
+        assert!(!is_straw_bed(b.default_state("minecraft:red_bed")));
+
+        // Respawn Anchor deplete in Nether decrements charge and sends packets
+        let (mut ng, nslot) = make_sleep_game(rine_world::DimensionId::Nether, [8.5, 64.0, 8.5]);
+        let anchor_base = b.default_state("minecraft:respawn_anchor");
+        let anchor_charged = crate::game::blocks::props::seti(anchor_base, crate::game::blocks::props::Pr::Charges, 2);
+        let apos = BlockPos::new(8, 64, 8);
+        ng.dim_world_mut(rine_world::DimensionId::Nether).set_block(apos, anchor_charged);
+        ng.player(nslot).unwrap().out.clear();
+        let res = resolve_respawn(
+            &mut ng,
+            Respawn { dim: rine_world::DimensionId::Nether, pos: [8, 64, 8], yaw: 0.0, pitch: 0.0, forced: false },
+            true,
+        );
+        assert!(res.is_some(), "charged respawn anchor must resolve respawn");
+        let after = ng.dim_world(rine_world::DimensionId::Nether).get_block(8, 64, 8);
+        assert_eq!(crate::game::blocks::props::geti(after, crate::game::blocks::props::Pr::Charges), 1);
+        assert!(ng.player(nslot).unwrap().out.len() >= 2, "must send block update + deplete sound");
+
+        // respawn_radius stays 0 in Adventure mode
+        g.player(slot).unwrap().gamemode = 2;
+        let adv = adjust_world_spawn(&mut g, slot);
+        assert_eq!(adv, g.spawn, "adventure mode disables spawn radius");
     }
 }

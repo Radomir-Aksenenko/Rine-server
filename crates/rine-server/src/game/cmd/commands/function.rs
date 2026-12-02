@@ -420,36 +420,88 @@ impl TimerQueue {
         }
         self.queue.pop_first().map(|(_, (_, t))| t)
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// `TimerQueue.pack`: encodes all pending scheduled events in Vanilla 26.3 format
+    /// (`TimerCallbacks.SERVER_CALLBACKS`: `minecraft:function` / `minecraft:function_tag`).
+    pub fn pack_saved(&self) -> Vec<rine_world::level::ScheduledEventMeta> {
+        self.queue
+            .iter()
+            .map(|(&(trigger_time, _), (id, timer))| {
+                let callback = match timer {
+                    Timer::Function(fn_id) => Tag::compound()
+                        .with("type", Tag::String("minecraft:function".into()))
+                        .with("id", Tag::String(fn_id.clone())),
+                    Timer::Tag(tag_id) => Tag::compound()
+                        .with("type", Tag::String("minecraft:function_tag".into()))
+                        .with("id", Tag::String(tag_id.clone())),
+                };
+                rine_world::level::ScheduledEventMeta {
+                    trigger_time: trigger_time as i64,
+                    id: id.clone(),
+                    callback,
+                }
+            })
+            .collect()
+    }
+
+    /// Restores scheduled events from `data/minecraft/scheduled_events.dat` (or legacy `level.dat`).
+    pub fn load_saved(&mut self, events: &[rine_world::level::ScheduledEventMeta]) {
+        self.queue.clear();
+        self.seq = 0;
+        for ev in events {
+            let ty = ev
+                .callback
+                .get_str("type")
+                .or_else(|| ev.callback.get_str("Type"))
+                .unwrap_or("");
+            let target = ev
+                .callback
+                .get_str("id")
+                .or_else(|| ev.callback.get_str("Name"))
+                .unwrap_or("");
+            if target.is_empty() {
+                continue;
+            }
+            let timer = match ty.strip_prefix("minecraft:").unwrap_or(ty) {
+                "function" => Timer::Function(target.to_string()),
+                "function_tag" => Timer::Tag(target.to_string()),
+                _ => continue,
+            };
+            self.schedule(ev.id.clone(), ev.trigger_time.max(0) as u64, timer);
+        }
+    }
 }
 
 /// `ServerFunctionLibrary.reload` + `ServerFunctionManager.replaceLibrary`.
 pub fn reload(g: &mut Game) {
-    let packs = crate::game::cmd::packs::enabled_dirs(g);
+    let packs = crate::game::cmd::packs::enabled_dirs(
+        &g.shared.config.world_dir,
+        g.cs.world.primary_extras.data_packs.as_ref(),
+    );
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
     let mut tag_files: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut predicates: AHashMap<String, crate::components::loot_cond::CompiledCondition> = AHashMap::new();
     for pack in &packs {
-        let data = pack.join("data");
-        let Ok(namespaces) = std::fs::read_dir(&data) else { continue };
-        for ns in namespaces.flatten() {
-            let Some(nsname) = ns.file_name().to_str().map(str::to_string) else { continue };
-            let fdir = ns.path().join("function");
-            walk(&fdir, &mut |rel, path| {
-                if let Some(p) = rel.strip_suffix(".mcfunction") {
-                    if let Ok(t) = std::fs::read_to_string(path) {
-                        sources.insert(format!("{nsname}:{p}"), t);
-                    }
+        crate::game::cmd::packs::for_each_data_text(pack, |rel, text| {
+            let Some((nsname, rest)) = rel.split_once('/') else { return };
+            if let Some(p) = rest.strip_prefix("function/").and_then(|s| s.strip_suffix(".mcfunction")) {
+                sources.insert(format!("{nsname}:{p}"), text);
+            } else if let Some(p) = rest.strip_prefix("tags/function/").and_then(|s| s.strip_suffix(".json")) {
+                if let Ok(j) = serde_json::from_str(&text) {
+                    tag_files.push((format!("{nsname}:{p}"), j));
                 }
-            });
-            let tdir = ns.path().join("tags").join("function");
-            walk(&tdir, &mut |rel, path| {
-                if let Some(p) = rel.strip_suffix(".json") {
-                    if let Some(j) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()) {
-                        tag_files.push((format!("{nsname}:{p}"), j));
-                    }
+            } else if let Some(p) = rest.strip_prefix("predicate/").and_then(|s| s.strip_suffix(".json")) {
+                if let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) {
+                    predicates.insert(format!("{nsname}:{p}"), crate::components::loot_cond::CompiledCondition::parse(&j));
                 }
-            });
-        }
+            }
+        });
     }
+    g.cs.predicates = predicates;
     let mut functions = AHashMap::new();
     for (id, text) in &sources {
         match compile(g, id, text) {
@@ -530,22 +582,6 @@ fn norm(id: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(format!("minecraft:{id}"))
     }
-}
-
-fn walk(dir: &std::path::Path, f: &mut dyn FnMut(&str, &std::path::Path)) {
-    fn rec(base: &std::path::Path, dir: &std::path::Path, f: &mut dyn FnMut(&str, &std::path::Path)) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                rec(base, &p, f);
-            } else if let Ok(rel) = p.strip_prefix(base) {
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                f(&rel, &p);
-            }
-        }
-    }
-    rec(dir, dir, f);
 }
 
 /// `getGameLoopSender`: silent level-2 console source.

@@ -1,11 +1,29 @@
 //! /datapack and /reload (`DataPackCommand`, `ReloadCommand`) over the pack repository
 //! in [`crate::game::cmd::packs`].
 
-use crate::game::cmd::packs::{available, datapacks_dir, persist, selected, Pack};
+use crate::game::cmd::packs::{self, Pack};
 use crate::game::cmd::{lit, Commands, Ctx};
 use crate::game::Game;
 use rine_command::{CmdError, CmdResult};
 use rine_protocol::text::{hover_text, Text};
+
+fn available(g: &Game) -> Vec<Pack> {
+    packs::available(&g.shared.config.world_dir)
+}
+
+fn selected(g: &Game) -> Vec<Pack> {
+    packs::selected(&g.shared.config.world_dir, g.cs.world.primary_extras.data_packs.as_ref())
+}
+
+fn datapacks_dir(g: &Game) -> std::path::PathBuf {
+    packs::datapacks_dir(&g.shared.config.world_dir)
+}
+
+fn persist(g: &mut Game, sel: &[Pack]) {
+    let tag = packs::encode_selection_tag(&g.shared.config.world_dir, sel);
+    g.cs.world.primary_extras.data_packs = Some(tag);
+    crate::game::playerdata::save_level_data(g, false);
+}
 
 /// Data pack format of 26.3 (`packVersion(SERVER_DATA)` major).
 const DATA_FORMAT: i64 = 121;

@@ -28,7 +28,7 @@ use super::projectile::ArrowStepOut;
 
 #[derive(Clone, Debug)]
 pub enum Kind {
-    Item { stack: Stack, pickup_delay: i32 },
+    Item { stack: Stack, pickup_delay: i32, health: i16 },
     Tnt { fuse: i32 },
     Falling { state: u16 },
     /// Simulated arrow projectile (`AbstractArrow`: arrow, spectral_arrow, trident).
@@ -43,8 +43,10 @@ pub enum Kind {
     Boat(ai::vehicle::BoatState),
     /// Simulated minecart (`AbstractMinecart` and all 7 variants).
     Minecart(ai::vehicle::MinecartState),
-    /// Simulated decoration / utility entity (`AreaEffectCloud`, `EndCrystal`, `LightningBolt`, `ArmorStand`, `ItemFrame`, `Painting`, displays, etc.).
+    /// Simulated decoration / utility entity (`EndCrystal`, `LightningBolt`, `ArmorStand`, `ItemFrame`, `Painting`, displays, etc.).
     Utility(ai::misc_ent::UtilityKind),
+    /// Simulated `AreaEffectCloud` entity (`net.minecraft.world.entity.AreaEffectCloud`).
+    AreaEffectCloud(Box<crate::potion::AreaEffectCloudState>),
     /// Simulated experience orb (`ExperienceOrb`).
     XpOrb { value: i32, count: u16 },
     /// Simulated living mob with vanilla AI, pathfinding, and combat state.
@@ -64,6 +66,7 @@ pub struct Ent {
     pub rot: [f32; 2],
     pub no_gravity: bool,
     pub pos: [f64; 3],
+    pub dim: rine_world::DimensionId,
     pub vel: [f64; 3],
     pub on_ground: bool,
     pub age: i32,
@@ -80,6 +83,8 @@ pub struct Ent {
     pub spawn_meta: Option<Bytes>,
     /// `data` of the spawn packet for types other than falling blocks.
     pub spawn_data: i32,
+    /// Vanilla `Entity.portalCooldown` (300 ticks after portal travel).
+    pub portal_cooldown: i32,
 }
 
 const NO_SLOT: u32 = u32::MAX;
@@ -89,7 +94,7 @@ impl Ent {
         if let Kind::Mob(m) = &mut kind {
             m.reseed(eid);
         }
-        Ent { eid, uuid, ty, kind, rot: [0.0; 2], no_gravity: false, pos, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, vehicle_eid: 0, asleep: false, spawn_meta: None, spawn_data: 0 }
+        Ent { eid, uuid, ty, kind, rot: [0.0; 2], no_gravity: false, pos, dim: rine_world::DimensionId::Overworld, vel, on_ground: false, age: 0, removed: false, sent_pos: pos, sent_vel: vel, vehicle_eid: 0, asleep: false, spawn_meta: None, spawn_data: 0, portal_cooldown: 0 }
     }
     pub fn info(&self) -> &'static rine_data::entities::EntityType {
         &rine_data::get().entities.list[self.ty as usize]
@@ -98,9 +103,19 @@ impl Ent {
     pub fn track_range(&self) -> i32 {
         self.info().track_range
     }
-    /// `(width, height)` of the bounding box.
+    /// `(width, height)` of the bounding box (vanilla baby and slime size scaling).
     pub fn size(&self) -> (f64, f64) {
         let t = self.info();
+        if let Kind::Mob(m) = &self.kind {
+            if ai::mobs::profile(self.ty).archetype == ai::mobs::MobArchetype::Slime && m.slime_size > 0 {
+                let s = 0.5202 * (m.slime_size as f64);
+                return (s, s);
+            }
+            if m.is_baby {
+                return (t.width as f64 * 0.5, t.height as f64 * 0.5);
+            }
+        }
+        if let Kind::Utility(ai::misc_ent::UtilityKind::ArmorStand(s)) = &self.kind { return s.dimensions(); }
         (t.width as f64, t.height as f64)
     }
     pub fn chunk(&self) -> ChunkPos {
@@ -262,6 +277,12 @@ pub struct Entities {
     cart_grid_scratch: AHashMap<(i32, i32), Vec<usize>>,
     /// Reusable snapshot scratch for minecart collision physics.
     cart_snaps_scratch: Vec<ai::vehicle::CartSnap>,
+    /// O(1) spatial index of live `ItemFrame` / `GlowItemFrame` entities.
+    pub item_frames: ai::misc_ent::ItemFrameGrid,
+    /// Custom potion contents/colors/names keyed by entity id (only populated when custom).
+    pub custom_potions: AHashMap<i32, crate::potion::PotionContentsData>,
+    /// Active `WitherBoss` `ServerBossEvent` boss bar tracker (zero cost when no Withers exist).
+    pub wither_bars: ai::wither::WitherBossBarTracker,
 }
 
 impl Entities {
@@ -281,6 +302,8 @@ impl Entities {
             self.mob_total += 1;
         }
         ai::spawn::on_mob_added(&mut self.mob_counts, &e);
+        if let Kind::Utility(ai::misc_ent::UtilityKind::ItemFrame(f)) = &e.kind { let (a, b) = f.bounding_box(); self.item_frames.register(e.eid, e.dim, a, b); }
+        else if matches!(e.kind, Kind::Utility(ai::misc_ent::UtilityKind::Painting(_))) { self.item_frames.register_painting(); }
         self.slot[id] = self.list.len() as u32;
         self.fresh.push(e.eid);
         self.list.push(e);
@@ -295,7 +318,10 @@ impl Entities {
                 if matches!(e.kind, Kind::Mob(_)) {
                     self.mob_total = self.mob_total.saturating_sub(1);
                 }
+                if matches!(e.kind, Kind::Utility(ai::misc_ent::UtilityKind::ItemFrame(_))) { self.item_frames.unregister(e.eid); }
+                else if matches!(e.kind, Kind::Utility(ai::misc_ent::UtilityKind::Painting(_))) { self.item_frames.unregister_painting(); }
                 self.passengers.remove(&e.eid);
+                self.custom_potions.remove(&e.eid);
                 ai::spawn::on_mob_removed(&mut self.mob_counts, &e);
                 self.removed.push(e.eid);
                 self.slot[e.eid as usize] = NO_SLOT;
@@ -310,7 +336,11 @@ impl Entities {
 
     /// Vanilla `ExperienceOrb.award`: splits `amount` into orb tiers and spawns
     /// each orb at `pos` with vanilla random outward velocity.
-    pub fn spawn_xp_orbs(&mut self, next_eid: &mut i32, pos: [f64; 3], mut amount: i32, mut seed: u64) {
+    pub fn spawn_xp_orbs(&mut self, next_eid: &mut i32, pos: [f64; 3], amount: i32, seed: u64) {
+        self.spawn_xp_orbs_in(next_eid, rine_world::DimensionId::Overworld, pos, amount, seed);
+    }
+
+    pub fn spawn_xp_orbs_in(&mut self, next_eid: &mut i32, dim: rine_world::DimensionId, pos: [f64; 3], mut amount: i32, mut seed: u64) {
         if amount <= 0 {
             return;
         }
@@ -326,89 +356,10 @@ impl Entities {
             let eid = *next_eid;
             *next_eid += 1;
             let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::XpOrb { value: val, count: 1 }, pos, vel);
+            e.dim = dim;
             e.rot[0] = (r1 * 360.0) as f32;
             self.spawn(e);
         }
-    }
-
-    /// Vanilla `BowItem.releaseUsing` -> `Projectile.shootFromRotation` for player-fired arrows.
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_player_arrow(
-        &mut self,
-        next_eid: &mut i32,
-        owner_eid: i32,
-        eye: [f64; 3],
-        yaw_deg: f32,
-        pitch_deg: f32,
-        owner_vel: [f64; 3],
-        owner_on_ground: bool,
-        power: f32,
-        pickup: u8,
-        crit: bool,
-        seed: u64,
-    ) -> i32 {
-        let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, power * 3.0, 1.0, owner_vel, owner_on_ground, seed);
-        let pos = [eye[0], eye[1] - 0.1, eye[2]];
-        let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
-        let yaw = vel[0].atan2(vel[2]).to_degrees() as f32;
-        let pitch = vel[1].atan2(horiz).to_degrees() as f32;
-        let eid = *next_eid;
-        *next_eid += 1;
-        let mut e = Ent::new(
-            eid,
-            Uuid::new_v4(),
-            super::entity_data::ids().arrow,
-            Kind::Arrow { kind: ArrowKind::Normal, owner_eid, damage: 2.0, in_ground: false, in_ground_time: 0, pickup, crit },
-            pos,
-            vel,
-        );
-        e.rot = [yaw, pitch];
-        e.sent_pos = pos;
-        e.sent_vel = vel;
-        e.spawn_data = owner_eid;
-        self.spawn(e);
-        eid
-    }
-
-    /// Vanilla `SnowballItem`/`EggItem`/`EnderpearlItem.use` -> `Projectile.shootFromRotation`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_throwable(
-        &mut self,
-        next_eid: &mut i32,
-        kind: ThrowableKind,
-        owner_eid: i32,
-        eye: [f64; 3],
-        yaw_deg: f32,
-        pitch_deg: f32,
-        owner_vel: [f64; 3],
-        owner_on_ground: bool,
-        seed: u64,
-    ) -> i32 {
-        let vel = super::projectile::shoot_from_rotation(yaw_deg, pitch_deg, 0.0, 1.5, 1.0, owner_vel, owner_on_ground, seed);
-        let pos = [eye[0], eye[1] - 0.1, eye[2]];
-        let ents = &rine_data::get().entities;
-        let ids = super::entity_data::ids();
-        let ty = match kind {
-            ThrowableKind::Snowball => ids.snowball,
-            ThrowableKind::Egg => ids.egg,
-            ThrowableKind::EnderPearl => ids.ender_pearl,
-            ThrowableKind::ExperienceBottle => ents.id("experience_bottle").map_or(ids.snowball, |v| v as u16),
-            ThrowableKind::SplashPotion { .. } => ents.id("splash_potion").map_or(ids.snowball, |v| v as u16),
-            ThrowableKind::LingeringPotion { .. } => ents.id("lingering_potion").map_or(ids.snowball, |v| v as u16),
-            ThrowableKind::LlamaSpit => ents.id("llama_spit").map_or(ids.snowball, |v| v as u16),
-        };
-        let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
-        let yaw = vel[0].atan2(vel[2]).to_degrees() as f32;
-        let pitch = vel[1].atan2(horiz).to_degrees() as f32;
-        let eid = *next_eid;
-        *next_eid += 1;
-        let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::Throwable { kind, owner_eid }, pos, vel);
-        e.rot = [yaw, pitch];
-        e.sent_pos = pos;
-        e.sent_vel = vel;
-        e.spawn_data = owner_eid;
-        self.spawn(e);
-        eid
     }
 
     /// Discards all in-flight ender pearls belonging to `owner_eid` (`ender_pearls_vanish_on_death`).
@@ -421,79 +372,48 @@ impl Entities {
     }
 }
 
-/// Packs spawn + metadata frames for an entity into a single contiguous `Bytes` buffer.
-pub fn spawn_frame_packed(e: &Ent) -> Bytes {
-    let mut buf = BytesMut::with_capacity(128);
-    let v = (e.vel[0], e.vel[1], e.vel[2]);
-    // `getAddEntityPacket`: falling blocks carry their state in `data`
-    let data = match e.kind {
-        Kind::Falling { state } => state as i32,
-        _ => e.spawn_data,
-    };
-    let (yaw, pitch) = (e.rot[0], e.rot[1]);
-    let head_yaw = match &e.kind {
-        Kind::Mob(m) => m.y_head_rot,
-        _ => yaw,
-    };
-    let add = out::add_entity(e.eid, e.uuid, e.ty as u32, e.pos[0], e.pos[1], e.pos[2], v, pitch, yaw, head_yaw, data);
-    push_framed(&mut buf, &add);
-    match &e.kind {
-        Kind::Item { stack, .. } => push_framed(&mut buf, &out::Meta::new(e.eid).item(8, stack).finish()),
-        Kind::Tnt { fuse } => {
-            let tnt = rine_data::get().blocks.default_state("tnt");
-            push_framed(&mut buf, &out::Meta::new(e.eid).varint(8, *fuse).block_state(9, tnt).finish());
-        }
-        Kind::Mob(m) => {
-            if let Some(raw) = m.spawn_metadata_raw(e.eid) {
-                push_framed(&mut buf, &raw);
-            }
-        }
-        Kind::XpOrb { value, .. } => {
-            push_framed(&mut buf, &out::Meta::new(e.eid).varint(8, *value).finish());
-        }
-        Kind::Arrow { crit: true, .. } => {
-            push_framed(&mut buf, &out::Meta::new(e.eid).byte(8, 1).finish());
-        }
-        Kind::Falling { .. }
-        | Kind::Arrow { .. }
-        | Kind::Throwable { .. }
-        | Kind::HurtingProj { .. }
-        | Kind::SpecialProj { .. }
-        | Kind::Boat(_)
-        | Kind::Minecart(_)
-        | Kind::Utility(_)
-        | Kind::Other { .. } => {}
-    }
-    if let Some(m) = &e.spawn_meta {
-        buf.extend_from_slice(m);
-    }
-    buf.freeze()
-}
+pub use super::entity_data::spawn_frame_packed;
 
-pub fn spawn_item(g: &mut Game, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32) {
+#[inline] pub fn spawn_item(g: &mut Game, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32) { spawn_item_in(g, rine_world::DimensionId::Overworld, pos, vel, stack, pickup_delay); }
+
+pub fn spawn_item_in(g: &mut Game, dim: rine_world::DimensionId, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32) {
     if stack.is_empty() {
         return;
     }
     let eid = g.alloc_eid();
-    g.entities.spawn(Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().item, Kind::Item { stack, pickup_delay }, pos, vel));
+    let mut e = Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().item, Kind::Item { stack, pickup_delay, health: 5 }, pos, vel);
+    e.dim = dim;
+    e.rot[0] = (crate::item_drops::next_f64() * 360.0) as f32;
+    g.entities.spawn(e);
 }
 
-pub fn spawn_tnt(g: &mut Game, pos: [f64; 3], fuse: i32) {
+#[inline] pub fn spawn_tnt(g: &mut Game, pos: [f64; 3], fuse: i32) { spawn_tnt_in(g, rine_world::DimensionId::Overworld, pos, fuse); }
+
+pub fn spawn_tnt_in(g: &mut Game, dim: rine_world::DimensionId, pos: [f64; 3], fuse: i32) {
     let eid = g.alloc_eid();
     let a = rand_f64(eid as u64) * std::f64::consts::TAU;
     let vel = [-a.sin() * 0.02, 0.2, -a.cos() * 0.02];
-    g.entities.spawn(Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().tnt, Kind::Tnt { fuse }, pos, vel));
+    let mut e = Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().tnt, Kind::Tnt { fuse }, pos, vel);
+    e.dim = dim;
+    g.entities.spawn(e);
 }
 
-pub fn spawn_falling(g: &mut Game, pos: [f64; 3], state: u16) {
+#[inline] pub fn spawn_falling(g: &mut Game, pos: [f64; 3], state: u16) { spawn_falling_in(g, rine_world::DimensionId::Overworld, pos, state); }
+
+pub fn spawn_falling_in(g: &mut Game, dim: rine_world::DimensionId, pos: [f64; 3], state: u16) {
     let eid = g.alloc_eid();
-    g.entities.spawn(Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().falling_block, Kind::Falling { state }, pos, [0.0; 3]));
+    let mut e = Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().falling_block, Kind::Falling { state }, pos, [0.0; 3]);
+    e.dim = dim;
+    g.entities.spawn(e);
 }
 
-pub fn spawn_mob(g: &mut Game, ty: u16, pos: [f64; 3]) -> i32 {
+#[inline] pub fn spawn_mob(g: &mut Game, ty: u16, pos: [f64; 3]) -> i32 { spawn_mob_in(g, rine_world::DimensionId::Overworld, ty, pos) }
+
+pub fn spawn_mob_in(g: &mut Game, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3]) -> i32 {
     let eid = g.alloc_eid();
     let kind = super::entity_data::other_kind(ty);
     let mut e = Ent::new(eid, Uuid::new_v4(), ty, kind, pos, [0.0; 3]);
+    e.dim = dim;
     e.sent_pos = pos;
     g.entities.spawn(e);
     g.ent_meta.entry(eid).or_default();
@@ -503,14 +423,7 @@ pub fn spawn_mob(g: &mut Game, ty: u16, pos: [f64; 3]) -> i32 {
 pub fn spawn_arrow(g: &mut Game, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], damage: f32, pickup: u8, crit: bool) -> i32 {
     let eid = g.alloc_eid();
     let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
-    let mut e = Ent::new(
-        eid,
-        Uuid::new_v4(),
-        super::entity_data::ids().arrow,
-        Kind::Arrow { kind: ArrowKind::Normal, owner_eid, damage, in_ground: false, in_ground_time: 0, pickup, crit },
-        pos,
-        vel,
-    );
+    let mut e = Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().arrow, Kind::Arrow { kind: ArrowKind::Normal, owner_eid, damage, in_ground: false, in_ground_time: 0, pickup, crit }, pos, vel);
     e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
     e.spawn_data = owner_eid;
     g.entities.spawn(e);
@@ -524,6 +437,34 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn tick_now(&self) -> u64 { self.tick }
     #[inline] fn difficulty(&self) -> u8 { super::cmd::commands::world::difficulty(self) }
     #[inline] fn rule_bool(&self, name: &str) -> bool { self.rules.bool(name) }
+    #[inline] fn rule_int(&self, name: &str) -> i32 { self.rules.int(name) }
+    #[inline] fn player_info_for_potion(&self, slot: usize) -> Option<(i32, [f64; 3], bool)> {
+        self.players.get(slot)?.as_ref().and_then(|p| (!p.dead && p.gamemode != 3).then_some((p.eid, p.pos, p.fire_ticks > 0)))
+    }
+    #[inline] fn player_uuid(&self, slot: usize) -> Option<Uuid> {
+        self.players.get(slot)?.as_ref().map(|p| p.uuid)
+    }
+    #[inline] fn extinguish_player(&mut self, slot: usize) {
+        let changed = self.player(slot).is_some_and(|p| { let was = p.fire_ticks > 0; p.fire_ticks = 0; was });
+        if changed { super::track::flags_changed(self, slot); }
+    }
+    #[inline] fn heal_player(&mut self, slot: usize, amt: f32) {
+        let Some(eid) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else { return };
+        let max_hp = self.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_MAX_HEALTH) as f32;
+        if let Some(p) = self.player(slot).filter(|p| !p.dead && p.health > 0.0 && p.health < max_hp) {
+            p.health = (p.health + amt).min(max_hp);
+            let (h, f, s) = (p.health, p.food, p.saturation);
+            p.send(out::set_health(h, f, s));
+        }
+    }
+    #[inline] fn feed_player(&mut self, slot: usize, nutrition: i32, sat_mod: f32) {
+        super::survival::eat_block(self, slot, nutrition, sat_mod);
+    }
+    #[inline] fn apply_effect_player(&mut self, slot: usize, effect_id: &'static str, dur: i32, amp: i32, ambient: bool, visible: bool, show_icon: bool) {
+        let Some(eid) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else { return };
+        let eff = super::cmd::commands::effect::Effect::new(effect_id, dur, amp, ambient, visible, show_icon);
+        super::cmd::commands::effect::add_effect(self, eid, eff);
+    }
     #[inline] fn is_invulnerable(&self, eid: i32) -> bool { self.ent_meta.get(&eid).is_some_and(|m| m.invulnerable) }
     #[inline] fn register_meta(&mut self, eid: i32) { self.ent_meta.entry(eid).or_default(); }
     #[inline] fn world_block(&self, x: i32, y: i32, z: i32) -> u16 { self.world.get_block(x, y, z) }
@@ -550,15 +491,29 @@ impl ai::effects::EffectHost for Game {
         if let Some(p) = self.player(slot) { p.teleport(pos[0], pos[1], pos[2], yaw, pitch); }
     }
     #[inline] fn damage_player(&mut self, slot: usize, dmg: f32, cause: &'static str) { super::interact::damage(self, slot, dmg, cause); }
-    #[inline] fn damage_player_from_mob(&mut self, slot: usize, dmg: f32, mob_eid: i32, mob_pos: [f64; 3]) { super::interact::damage_from_mob(self, slot, dmg, mob_eid, mob_pos); }
-    #[inline] fn damage_player_from_proj(&mut self, slot: usize, dmg: f32, owner_eid: i32, pos: [f64; 3]) { super::interact::damage_from_projectile(self, slot, dmg, owner_eid, pos); }
+    #[inline] fn damage_player_from_mob(&mut self, slot: usize, dmg: f32, mob_eid: i32, mob_pos: [f64; 3]) -> bool { super::interact::damage_from_mob(self, slot, dmg, mob_eid, mob_pos) }
+    #[inline] fn damage_player_from_indirect_magic(&mut self, slot: usize, dmg: f32, mob_eid: i32, mob_pos: [f64; 3]) -> bool { super::interact::damage_from_indirect_magic(self, slot, dmg, mob_eid, mob_pos) }
+    #[inline] fn damage_player_from_proj(&mut self, slot: usize, dmg: f32, owner_eid: i32, pos: [f64; 3]) -> bool { super::interact::damage_from_projectile(self, slot, dmg, owner_eid, pos) }
+    #[inline] fn damage_player_from_proj_ex(&mut self, slot: usize, dmg: f32, cause: &'static str, shooter_eid: i32, direct_eid: i32, pos: [f64; 3]) -> bool { super::interact::damage_from_projectile_ex(self, slot, dmg, cause, shooter_eid, direct_eid, pos) }
+    #[inline] fn damage_player_from_sonic_boom(&mut self, slot: usize, dmg: f32, warden_eid: i32, warden_pos: [f64; 3]) -> bool { super::interact::damage_from_sonic_boom(self, slot, dmg, warden_eid, warden_pos) }
+    #[inline] fn on_wind_charge_player_knock(&mut self, slot: usize, impact_pos: [f64; 3]) { super::survival::on_wind_charge_knock(self, slot, impact_pos); }
+    #[inline] fn apply_elder_guardian_effect(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], silent: bool) { super::cmd::commands::effect::apply_elder_guardian_effect(self, dim, pos, silent); }
+    #[inline] fn damage_player_from_thorns(&mut self, slot: usize, dmg: f32, source_eid: i32, source_pos: [f64; 3]) { super::interact::damage_from_thorns(self, slot, dmg, source_eid, source_pos); }
+    #[inline] fn trigger_player_thorns(&mut self, victim_slot: usize, attacker_eid: i32) { super::interact::trigger_player_thorns(self, victim_slot, attacker_eid); }
+    #[inline] fn ignite_player_from_attack(&mut self, slot: usize, fire_aspect_lvl: u8) { super::interact::ignite_player_from_attack(self, slot, fire_aspect_lvl); }
     #[inline] fn spawn_mob_at(&mut self, ty: u16, pos: [f64; 3]) -> i32 { spawn_mob(self, ty, pos) }
     #[inline] fn spawn_item_at(&mut self, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32) { spawn_item(self, pos, vel, stack, pickup_delay); }
     #[inline] fn spawn_xp_at(&mut self, pos: [f64; 3], amount: i32, seed: u64) { self.entities.spawn_xp_orbs(&mut self.next_eid, pos, amount, seed); }
-    #[inline] fn process_blasts(&mut self, blasts: Vec<[f64; 3]>) {
-        self.pending_blasts.extend(blasts);
-        super::explosion::process_pending(self);
+    #[inline] fn hurt_mob_idx(&mut self, midx: usize, dmg: f32, cause: &'static str, owner_eid: i32, from_pos: Option<[f64; 3]>) -> bool {
+        ai::systems::effects::hurt_mob_by_idx(self, midx, dmg, cause, owner_eid, from_pos)
     }
+    #[inline] fn hurt_mob_eid(&mut self, eid: i32, dmg: f32, cause: &'static str, attacker_eid: Option<i32>, from_pos: Option<[f64; 3]>) {
+        ai::systems::effects::hurt_mob_by_eid(self, eid, dmg, cause, attacker_eid, from_pos);
+    }
+    #[inline] fn process_blasts(&mut self, blasts: Vec<[f64; 3]>) { self.pending_blasts.extend(blasts); super::explosion::process_pending(self); }
+    #[inline] fn process_mob_blasts(&mut self, blasts: Vec<[f64; 3]>) { super::explosion::explode_batch_kind(self, rine_world::DimensionId::Overworld, blasts, 4.0, false, super::explosion::ExplosionKind::Mob); }
+    #[inline] fn process_mob_blasts_power(&mut self, blasts: Vec<[f64; 3]>, power: f32, wd: bool) { if wd { super::explosion::explode_batch_wither_dangerous(self, rine_world::DimensionId::Overworld, blasts, power); } else { super::explosion::explode_batch_kind(self, rine_world::DimensionId::Overworld, blasts, power, false, super::explosion::ExplosionKind::Mob); } }
+    #[inline] fn send_level_event_global(&mut self, ev: i32, pos: BlockPos, data: i32) { if self.rules.bool("global_sound_events") { let pkt = out::frame(out::level_event_global(ev, pos, data)); for p in self.players.iter_mut().flatten() { p.out.push(pkt.clone()); } } else { self.send_chunk_viewers(ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::level_event(ev, pos, data))); } }
     #[inline] fn boost_player_elytra(&mut self, slot: usize) {
         if let Some(p) = self.player(slot) {
             if p.fall_flying {
@@ -585,21 +540,7 @@ impl ai::effects::EffectHost for Game {
             }
             return;
         }
-        let (id, dur) = match effect_code {
-            1 => ("minecraft:speed", 3600),
-            2 => ("minecraft:slowness", 1800),
-            5 => ("minecraft:strength", 3600),
-            8 => ("minecraft:jump_boost", 3600),
-            10 => ("minecraft:regeneration", 900),
-            12 => ("minecraft:fire_resistance", 3600),
-            13 => ("minecraft:water_breathing", 3600),
-            14 => ("minecraft:invisibility", 3600),
-            16 => ("minecraft:night_vision", 3600),
-            18 => ("minecraft:weakness", 1800),
-            19 => ("minecraft:poison", 900),
-            28 => ("minecraft:slow_falling", 1800),
-            _ => return,
-        };
+        let Some((id, dur)) = ai::effects::splash_effect_spec(effect_code) else { return };
         let d = ((dur as f32) * mult).round() as i32;
         if d >= 20 {
             super::cmd::commands::effect::add_effect(self, eid, super::cmd::commands::effect::Effect::new(id, d, 0, false, true, true));
@@ -610,16 +551,52 @@ impl ai::effects::EffectHost for Game {
             p.send(out::entity_event(eid, ev));
         }
     }
+    #[inline] fn clear_player_fishing_bobber(&mut self, slot: usize, bobber_eid: i32) {
+        if let Some(p) = self.player(slot) {
+            if p.fishing_bobber == Some(bobber_eid) {
+                p.fishing_bobber = None;
+            }
+        }
+    }
+    #[inline] fn spawn_item_in(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32) {
+        spawn_item_in(self, dim, pos, vel, stack, pickup_delay);
+    }
+    #[inline] fn spawn_xp_in(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], amount: i32, seed: u64) {
+        self.entities.spawn_xp_orbs_in(&mut self.next_eid, dim, pos, amount, seed);
+    }
+    #[inline] fn broadcast_entity_event_trackers(&mut self, eid: i32, ev: i8) { super::track::send_to_trackers(self, eid, &out::frame(out::entity_event(eid, ev))); }
+    #[inline] fn sound_near_dim(&mut self, dim: rine_world::DimensionId, sound: &str, cat: i32, pos: [f64; 3], vol: f32, pitch: f32) { super::track::sound_near_dim(self, dim, sound, cat, pos, vol, pitch, None); }
+    #[inline] fn custom_name_nbt(&self, eid: i32) -> Option<rine_protocol::nbt::Tag> { self.ent_meta.get(&eid).and_then(|m| m.custom_name.as_ref()).map(|t| t.to_nbt()) }
+    #[inline] fn notify_comparators(&mut self, dim: rine_world::DimensionId, pos: BlockPos) { super::redstone::container_changed(self.dim_world_mut(dim), pos); }
+    #[inline] fn day_time(&self) -> i64 { self.day_time }
+    #[inline] fn world_block_in(&self, dim: rine_world::DimensionId, x: i32, y: i32, z: i32) -> u16 { self.dim_world(dim).get_block(x, y, z) }
+    #[inline] fn set_block_in(&mut self, dim: rine_world::DimensionId, pos: BlockPos, st: u16) { if dim == rine_world::DimensionId::Overworld { super::redstone::set_block(self, pos, st); } else { self.dim_world_mut(dim).set_block(pos, st); self.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::block_update(pos, st))); } }
+    #[inline] fn send_level_event_chunk_in(&mut self, dim: rine_world::DimensionId, ev: i32, pos: BlockPos, data: i32) { self.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::level_event(ev, pos, data))); }
+    #[inline] fn locate_structure_2d(&self, dim: rine_world::DimensionId, origin: [f64; 3], query: &str) -> Option<(i32, i32)> { (dim == rine_world::DimensionId::Overworld).then(|| self.world.locate_structure_2d(origin, query)).flatten() }
+    #[inline] fn refresh_merchant_offers(&mut self, eid: i32) { super::containers::refresh_merchant_offers(self, eid); }
+    #[inline] fn apply_lightning_strike_blocks(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], initial_strike: bool, visual_only: bool, fire_sources: Option<usize>, seed: u64) { super::redstone::on_lightning_strike_blocks(self, dim, pos, initial_strike, visual_only, fire_sources, seed); }
+    #[inline] fn ignite_player_lightning(&mut self, slot: usize) { super::interact::ignite_player_lightning(self, slot); }
+    #[inline] fn player_pos_in_dim_if_vulnerable(&self, slot: usize, dim: rine_world::DimensionId) -> Option<[f64; 3]> { self.players.get(slot)?.as_ref().and_then(|p| (p.dim == dim && !p.dead && p.gamemode != 1 && p.gamemode != 3).then_some(p.pos)) }
+    #[inline] fn spawn_lightning_bolt(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], visual_only: bool) -> i32 { super::cmd::commands::world::spawn_lightning_bolt(self, dim, pos, visual_only) }
+    #[inline] fn spawn_mob_in_dim(&mut self, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3]) -> i32 { spawn_mob_in(self, dim, ty, pos) }
+    #[inline] fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, kind: super::projectile::ArrowKind, dmg: f32) { self.check_proj_hurt_mob_advancements(owner_eid, kind, dmg); }
+    #[inline] fn on_projectile_block_hit(&mut self, dim: rine_world::DimensionId, pos: BlockPos, face: u8, hit_pos: [f64; 3], is_arrow: bool) -> bool { super::redstone::on_projectile_block_hit_dim(self, dim, pos, face, hit_pos, is_arrow) }
+    #[inline] fn send_near_dim(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], range: f64, frame: &bytes::Bytes) { super::track::send_near_dim(self, dim, pos, range, None, frame); }
 }
 
-/// Drop an item from a player's view direction (Q key / creative drop).
+/// Drop an item from a player's view direction (`LivingEntity.createItemStackToDrop`, `randomly = false`).
 pub fn drop_from_player(g: &mut Game, slot: usize, stack: Stack, thrown: bool) {
-    let Some(p) = g.player(slot) else { return };
-    let eye = p.eye();
-    let (yaw, pitch) = (p.yaw.to_radians() as f64, p.pitch.to_radians() as f64);
-    let sp = if thrown { 0.3 } else { 0.1 };
-    let vel = [-yaw.sin() * pitch.cos() * sp, -pitch.sin() * sp + 0.1, yaw.cos() * pitch.cos() * sp];
-    spawn_item(g, [eye[0], eye[1] - 0.3, eye[2]], vel, stack, 40);
+    if stack.is_empty() {
+        return;
+    }
+    let (item_id, item_count) = (stack.item, stack.count);
+    let Some((dim, eye, yaw, pitch)) = g.player(slot).map(|p| (p.dim, p.eye(), p.yaw, p.pitch)) else { return };
+    let (at, vel) = crate::item_drops::player_drop_pos_vel(eye, yaw, pitch, false);
+    spawn_item_in(g, dim, at, vel, stack, 40);
+    g.award_stat(slot, crate::stats::StatKey::dropped(item_id), item_count);
+    if thrown {
+        g.award_custom_stat(slot, crate::stats::custom::DROP, 1);
+    }
 }
 
 pub fn rand_f64(seed: u64) -> f64 {
@@ -640,8 +617,8 @@ where
     let x0 = (r[0] - 1e-7).floor() as i32;
     let x1 = (r[3] + 1e-7).floor() as i32;
     // one extra layer below: fences and walls are 1.5 blocks tall
-    let y0 = ((r[1] - 1.0).floor() as i32).max(rine_world::MIN_Y);
-    let y1 = ((r[4] + 1e-7).floor() as i32).min(rine_world::MAX_Y);
+    let y0 = (r[1] - 1.0).floor() as i32;
+    let y1 = (r[4] + 1e-7).floor() as i32;
     let z0 = (r[2] - 1e-7).floor() as i32;
     let z1 = (r[5] + 1e-7).floor() as i32;
     if x0 > x1 || y0 > y1 || z0 > z1 {
@@ -651,18 +628,16 @@ where
     let cx1 = x1 >> 4;
     let cz0 = z0 >> 4;
     let cz1 = z1 >> 4;
-    let sy0 = ((y0 - rine_world::MIN_Y) >> 4) as usize;
-    let sy1 = ((y1 - rine_world::MIN_Y) >> 4) as usize;
     if cx0 == cx1 && cz0 == cz1 {
         if let Some(chunk) = chunk_at(cx0, cz0) {
-            boxes_in_chunk(chunk, b, cx0, cz0, x0, x1, y0, y1, z0, z1, sy0, sy1, out);
+            boxes_in_chunk(chunk, b, cx0, cz0, x0, x1, y0, y1, z0, z1, out);
         }
         return;
     }
     for cx in cx0..=cx1 {
         for cz in cz0..=cz1 {
             let Some(chunk) = chunk_at(cx, cz) else { continue };
-            boxes_in_chunk(chunk, b, cx, cz, x0, x1, y0, y1, z0, z1, sy0, sy1, out);
+            boxes_in_chunk(chunk, b, cx, cz, x0, x1, y0, y1, z0, z1, out);
         }
     }
 }
@@ -680,10 +655,17 @@ fn boxes_in_chunk(
     y1: i32,
     z0: i32,
     z1: i32,
-    sy0: usize,
-    sy1: usize,
     out: &mut Vec<[f64; 6]>,
 ) {
+    let min_y = chunk.dim.min_y();
+    let max_y = chunk.dim.max_y();
+    let y0 = y0.max(min_y);
+    let y1 = y1.min(max_y);
+    if y0 > y1 {
+        return;
+    }
+    let sy0 = ((y0 - min_y) >> 4) as usize;
+    let sy1 = (((y1 - min_y) >> 4) as usize).min(chunk.sections.len().saturating_sub(1));
     let bx_base = cx * 16;
     let lx0 = (x0.max(bx_base) & 15) as usize;
     let lx1 = (x1.min(bx_base + 15) & 15) as usize;
@@ -695,7 +677,7 @@ fn boxes_in_chunk(
         if sec.is_empty() {
             continue;
         }
-        let sec_y = rine_world::MIN_Y + (sy as i32) * 16;
+        let sec_y = min_y + (sy as i32) * 16;
         let ly0 = (y0 - sec_y).max(0) as usize;
         let ly1 = (y1 - sec_y).min(15) as usize;
         match &sec.blocks {
@@ -804,7 +786,8 @@ fn inside(boxes: &[[f64; 6]], bb: &[f64; 6]) -> bool {
 /// block is nudged toward the nearest open neighbor (`moveTowardsClosestSpace`).
 pub(super) fn move_ent(w: &super::world::World, e: &mut Ent) {
     let (width, height) = e.size();
-    let _ = move_box_inner(w, &mut e.pos, &mut e.vel, e.eid, e.age, width, height, &mut e.on_ground, 0.0);
+    let nudge = matches!(e.kind, Kind::Item { .. } | Kind::XpOrb { .. });
+    let _ = move_box_inner(w, &mut e.pos, &mut e.vel, e.eid, e.age, width, height, &mut e.on_ground, 0.0, nudge);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,13 +801,27 @@ pub(crate) fn move_box_cached(
     on_ground: &mut bool,
     step_height: f64,
 ) -> ([f64; 3], bool) {
+    move_box_cached_opt(cache, pos, vel, width, height, on_ground, step_height, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_box_cached_opt(
+    cache: &mut ai::path_type::ChunkBlockCache<'_>,
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    width: f64,
+    height: f64,
+    on_ground: &mut bool,
+    step_height: f64,
+    nudge_out: bool,
+) -> ([f64; 3], bool) {
     thread_local! {
         static BOXES: std::cell::RefCell<Vec<[f64; 6]>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut chunk_at = |cx, cz| cache.chunk_of(cx, cz);
     BOXES.with(|b| match b.try_borrow_mut() {
-        Ok(mut boxes) => move_with(&mut chunk_at, pos, vel, 0, 0, width, height, on_ground, step_height, &mut boxes),
-        Err(_) => move_with(&mut chunk_at, pos, vel, 0, 0, width, height, on_ground, step_height, &mut Vec::new()),
+        Ok(mut boxes) => move_with(&mut chunk_at, pos, vel, 0, 0, width, height, on_ground, step_height, nudge_out, &mut boxes),
+        Err(_) => move_with(&mut chunk_at, pos, vel, 0, 0, width, height, on_ground, step_height, nudge_out, &mut Vec::new()),
     })
 }
 
@@ -839,6 +836,7 @@ fn move_box_inner(
     height: f64,
     on_ground: &mut bool,
     step_height: f64,
+    nudge_out: bool,
 ) -> ([f64; 3], bool) {
     // one collision buffer per worker thread: no allocation per entity
     thread_local! {
@@ -846,8 +844,8 @@ fn move_box_inner(
     }
     let mut chunk_at = |cx, cz| w.chunks.get(&ChunkPos::new(cx, cz)).map(|s| &*s.chunk);
     BOXES.with(|b| match b.try_borrow_mut() {
-        Ok(mut boxes) => move_with(&mut chunk_at, pos, vel, eid, age, width, height, on_ground, step_height, &mut boxes),
-        Err(_) => move_with(&mut chunk_at, pos, vel, eid, age, width, height, on_ground, step_height, &mut Vec::new()),
+        Ok(mut boxes) => move_with(&mut chunk_at, pos, vel, eid, age, width, height, on_ground, step_height, nudge_out, &mut boxes),
+        Err(_) => move_with(&mut chunk_at, pos, vel, eid, age, width, height, on_ground, step_height, nudge_out, &mut Vec::new()),
     })
 }
 
@@ -877,6 +875,7 @@ fn move_with<'a, F>(
     height: f64,
     on_ground: &mut bool,
     step_height: f64,
+    nudge_out: bool,
     boxes: &mut Vec<[f64; 6]>,
 ) -> ([f64; 3], bool)
 where
@@ -896,7 +895,9 @@ where
     ];
     // Single pass covers both `bb`, swept volume, and step-up ceiling.
     boxes_in_with(chunk_at, reach, boxes);
-    if inside(boxes, &bb) {
+    // Vanilla: `moveTowardsClosestSpace` runs ONLY for `ItemEntity`/`ExperienceOrb`, NEVER for `Mob`s
+    // (skipping `clip_axes` for wide mobs like spiders causes them to sink through floors and fly wildly).
+    if nudge_out && inside(boxes, &bb) {
         let (cx, cy, cz) = (pos[0].floor() as i32, ((bb[1] + bb[4]) * 0.5).floor() as i32, pos[2].floor() as i32);
         let mut free = |x: i32, y: i32, z: i32| {
             let st = if (rine_world::MIN_Y..=rine_world::MAX_Y).contains(&y) {
@@ -935,12 +936,15 @@ where
     }
 
     let mut d = clip_axes(boxes, bb, v);
-    let h_collided = d[0] != v[0] || d[2] != v[2];
-    let now_ground = v[1] < 0.0 && d[1] != v[1];
-    if step_up > 0.0 && (*on_ground || now_ground) && h_collided {
-        // Vanilla `Entity.collide` step-up probe
-        let up = clip(boxes, &bb, 1, step_up);
+    let pre_h_collided = (d[0] - v[0]).abs() >= 1e-5 || (d[2] - v[2]).abs() >= 1e-5;
+    let now_ground = v[1] < 0.0 && (d[1] - v[1]).abs() >= 1e-5;
+    if step_up > 0.0 && (*on_ground || now_ground) && pre_h_collided {
+        // Exact vanilla `Entity.collide` step-up probe (start from `collidedYBox` if falling onto ground).
+        let base_y = if now_ground { d[1] } else { 0.0 };
         let mut s_bb = bb;
+        s_bb[1] += base_y;
+        s_bb[4] += base_y;
+        let up = clip(boxes, &s_bb, 1, step_up);
         s_bb[1] += up;
         s_bb[4] += up;
         let s_horiz = if v[0].abs() < v[2].abs() {
@@ -950,7 +954,7 @@ where
             let m0 = clip(boxes, &s_bb, 0, v[0]);
             s_bb[0] += m0;
             s_bb[3] += m0;
-            [m0, up, m2]
+            [m0, base_y + up, m2]
         } else {
             let m0 = clip(boxes, &s_bb, 0, v[0]);
             s_bb[0] += m0;
@@ -958,10 +962,10 @@ where
             let m2 = clip(boxes, &s_bb, 2, v[2]);
             s_bb[2] += m2;
             s_bb[5] += m2;
-            [m0, up, m2]
+            [m0, base_y + up, m2]
         };
-        let drop = clip(boxes, &s_bb, 1, -up + v[1]);
-        let sd = [s_horiz[0], up + drop, s_horiz[2]];
+        let drop = clip(boxes, &s_bb, 1, -up);
+        let sd = [s_horiz[0], s_horiz[1] + drop, s_horiz[2]];
         if sd[0] * sd[0] + sd[2] * sd[2] > d[0] * d[0] + d[2] * d[2] {
             d = sd;
         }
@@ -970,9 +974,11 @@ where
     pos[0] += d[0];
     pos[1] += d[1];
     pos[2] += d[2];
-    *on_ground = v[1] < 0.0 && d[1] != v[1];
+    // Recompute horizontalCollision from final post-step-up delta (`Mth.equal` 1e-5 tolerance).
+    let h_collided = (d[0] - v[0]).abs() >= 1e-5 || (d[2] - v[2]).abs() >= 1e-5;
+    *on_ground = v[1] < 0.0 && (d[1] - v[1]).abs() >= 1e-5;
     for i in 0..3 {
-        if d[i] != v[i] {
+        if (d[i] - v[i]).abs() >= 1e-5 {
             vel[i] = 0.0;
         }
     }
@@ -1006,6 +1012,7 @@ pub(super) fn push_framed(dst: &mut BytesMut, payload: &[u8]) {
     }
 }
 
+/// Vanilla `ServerLevel.tick`: entity simulation + AI + pickups.
 pub fn tick(g: &mut Game) {
     let mut pt = Instant::now();
     let mut pf: Vec<(&'static str, f64)> = Vec::new();
@@ -1013,27 +1020,35 @@ pub fn tick(g: &mut Game) {
     // block it rests on (cell below) or the cell it is in changed.
     let mut wakes = std::mem::take(&mut g.entities.wakes_scratch);
     wakes.clear();
-    for p in g.world.wake.drain(..) {
-        wakes.insert([p.x, p.y, p.z]);
+    for dim in rine_world::DimensionId::ALL {
+        for p in g.dim_world_mut(dim).wake.drain(..) {
+            wakes.insert([p.x, p.y, p.z]);
+        }
     }
     pf.push(("wake", lap_ms(&mut pt)));
 
     // ---- O(P + C) simulation chunk set (used for both pushing and physics)
     let sim_r = g.shared.config.simulation_distance as i32 + 2;
     let mut near_sc = std::mem::take(&mut g.entities.near_scratch);
-    near_sc.player_chunks.clear();
-    near_sc.pc_vec.clear();
-    for p in g.players.iter().flatten() {
-        let pc = p.chunk();
-        if near_sc.player_chunks.insert(pc) {
-            near_sc.pc_vec.push(pc);
-        }
-    }
     let mut sim_chunks = std::mem::take(&mut g.entities.sim_chunks_scratch);
     sim_chunks.clear();
-    collect_chunks_near_players(&g.world, sim_r, &mut near_sc, |cp| {
-        sim_chunks.insert(cp);
-    });
+    for dim in rine_world::DimensionId::ALL {
+        near_sc.player_chunks.clear();
+        near_sc.pc_vec.clear();
+        for p in g.players.iter().flatten() {
+            if p.dim == dim {
+                let pc = p.chunk();
+                if near_sc.player_chunks.insert(pc) {
+                    near_sc.pc_vec.push(pc);
+                }
+            }
+        }
+        if !near_sc.pc_vec.is_empty() {
+            collect_chunks_near_players(g.dim_world(dim), sim_r, &mut near_sc, |cp| {
+                sim_chunks.insert(cp);
+            });
+        }
+    }
 
     // ---- parallel mob-mob pushing and max_entity_cramming
     if g.entities.mob_total > 0 {
@@ -1099,17 +1114,20 @@ pub fn tick(g: &mut Game) {
         g.entities.cart_snaps_scratch = snaps;
     }
 
-    // ---- parallel physics
-    let world = &g.world;
+    // ---- parallel physics across all 3 dimensions
+    let worlds = [&g.world, &g.extra_worlds[0], &g.extra_worlds[1]];
     let player_idx = ai::goals::PlayerIndex::from_players(&g.players);
     let day_time = g.day_time;
     let tick_num = g.tick;
     let difficulty = super::cmd::commands::world::difficulty(g);
+    let tnt_explodes = g.rules.bool_at(super::cmd::rules::IDX_TNT_EXPLODES);
     let mob_rules = ai::MobRules {
-        fall_damage: g.rules.bool("fall_damage"),
-        fire_damage: g.rules.bool("fire_damage"),
-        drowning_damage: g.rules.bool("drowning_damage"),
-        mob_griefing: g.rules.bool("mob_griefing"),
+        fall_damage: g.rules.bool_at(super::cmd::rules::IDX_FALL_DAMAGE),
+        fire_damage: g.rules.bool_at(super::cmd::rules::IDX_FIRE_DAMAGE),
+        drowning_damage: g.rules.bool_at(super::cmd::rules::IDX_DROWNING_DAMAGE),
+        mob_griefing: g.rules.bool_at(super::cmd::rules::IDX_MOB_GRIEFING),
+        in_nether: false,
+        dim: rine_world::DimensionId::Overworld,
     };
     let ent_meta = &g.ent_meta;
     let passengers_ref = &g.entities.passengers;
@@ -1121,37 +1139,52 @@ pub fn tick(g: &mut Game) {
         spatial_grid.rebuild(&[]);
     }
 
-    let fx: ai::effects::EntityFx = g
-        .entities
-        .list
-        .par_iter_mut()
-        .enumerate()
-        .fold(
-            || (ai::effects::EntityFx::default(), ai::path_type::ChunkBlockCache::new(world)),
-            |(mut fx, mut cache), (ent_idx, e)| {
+    let global_raining = g.cs.world.weather.raining;
+    let border_bounds = g.cs.world.border.bounds_at(g.tick);
+    let item_snaps = ai::systems::fishing::collect_bobber_item_snaps(&g.entities.list);
+    let mut item_frames = std::mem::take(&mut g.entities.item_frames);
+    let hanging_snaps = item_frames.fill_snaps(g.entities.list.iter().filter(|e| !e.removed).filter_map(|e| match &e.kind {
+        Kind::Utility(ai::misc_ent::UtilityKind::ItemFrame(f)) => { let (min, max) = f.bounding_box(); Some(ai::misc_ent::HangingSnap { eid: e.eid, dim: e.dim, facing: f.facing(), is_painting: false, min, max }) }
+        Kind::Utility(ai::misc_ent::UtilityKind::Painting(p)) => { let (min, max) = p.bounding_box(); Some(ai::misc_ent::HangingSnap { eid: e.eid, dim: e.dim, facing: p.facing(), is_painting: true, min, max }) }
+        _ => None,
+    }));
+
+    let make_caches = || [ai::path_type::ChunkBlockCache::new(worlds[0]), ai::path_type::ChunkBlockCache::new(worlds[1]), ai::path_type::ChunkBlockCache::new(worlds[2])];
+    let step_ent = |fx: &mut ai::effects::EntityFx, caches: &mut [ai::path_type::ChunkBlockCache<'_>; 3], ent_idx: usize, e: &mut Ent| {
                 if e.removed {
-                    return (fx, cache);
+                    return;
                 }
                 let c = e.chunk();
-                if !sim_chunks.contains(&c) {
-                    return (fx, cache); // frozen outside simulation distance or unloaded chunk
+                if !sim_chunks.contains(&c) || !worlds[e.dim.index()].chunks.contains_key(&c) {
+                    return; // frozen outside simulation distance or unloaded chunk
                 }
+                let cache = &mut caches[e.dim.index()];
                 // ItemEntity.tick: Age -32768 never ages (and never despawns)
                 if !(e.age == -32768 && matches!(e.kind, Kind::Item { .. })) {
                     e.age += 1;
                 }
                 if let Kind::Mob(_) = e.kind {
                     let info = e.info();
-                    let (width, height, eye_height) = (info.width as f64, info.height as f64, info.eye_height);
+                    let (width, height) = e.size();
+                    let eye_height = match &e.kind {
+                        Kind::Mob(m) if m.is_baby => info.eye_height * 0.5,
+                        Kind::Mob(m) if ai::mobs::profile(e.ty).archetype == ai::mobs::MobArchetype::Slime && m.slime_size > 0 => {
+                            0.625 * (height as f32)
+                        }
+                        _ => info.eye_height,
+                    };
                     let (glowing, invuln, silent) = ent_meta.get(&e.eid).map_or((false, false, false), |m| (m.glowing, m.invulnerable, m.silent));
                     let mut pos = e.pos;
                     let mut vel = e.vel;
                     let mut rot = e.rot;
                     let mut on_ground = e.on_ground;
                     let mut removed = e.removed;
+                    let mut rules = mob_rules;
+                    rules.dim = e.dim;
+                    rules.in_nether = e.dim == rine_world::DimensionId::Nether;
                     let Kind::Mob(mob) = &mut e.kind else { unreachable!() };
                     let out = ai::tick_mob(
-                        &mut cache,
+                        cache,
                         ent_idx,
                         e.eid,
                         &mut pos,
@@ -1168,7 +1201,7 @@ pub fn tick(g: &mut Game) {
                         tick_num,
                         day_time,
                         difficulty,
-                        mob_rules,
+                        rules,
                         width,
                         height,
                         eye_height,
@@ -1178,183 +1211,180 @@ pub fn tick(g: &mut Game) {
                     e.rot = rot;
                     e.on_ground = on_ground;
                     e.removed = removed;
-                    if let Some(req) = out.path_req {
-                        fx.path_reqs.push(req);
-                    }
-                    if let Some(atk) = out.attack_player {
-                        fx.mob_attacks_player.push(atk);
-                    }
-                    if let Some(atk) = out.attack_mob {
-                        fx.mob_attacks_mob.push(atk);
-                    }
-                    if let Some(shot) = out.shot {
-                        fx.shots.push((e.eid, shot));
-                    }
-                    if let Some(exp) = out.explode {
-                        fx.explode.push(exp);
-                    }
-                    if let Some((bp, k)) = out.eat_block {
-                        fx.eat_blocks.push((e.eid, bp, k));
-                    }
-                    if let Some(bp) = out.trample_egg {
-                        fx.trample_eggs.push(bp);
-                    }
-                    if out.lay_egg {
-                        fx.lay_eggs.push(pos);
-                    }
-                    if out.summon_golem {
-                        fx.summon_golems.push(pos);
-                    }
-                    if let Some(bp) = out.place_snow {
-                        fx.place_snow.push(bp);
-                    }
-                    if let Some((mask, tgt)) = out.alert_others {
-                        fx.alert_others.push((e.eid, pos, mask, tgt));
-                    }
-                    if let Some(cause) = out.hurt_event {
-                        fx.hurt_events.push((e.eid, cause));
-                    }
-                    if let Some(mf) = out.meta_frame {
-                        fx.meta_frames.push((e.eid, mf));
-                    }
-                    if out.died {
-                        fx.deaths.push((e.eid, e.ty, pos, mob.rng, mob.fire_ticks > 0, false, mob.slime_size));
-                    }
-                    if out.poof { fx.poofs.push(e.eid); }
-                    if !silent { if let Some((s, c, v, p)) = out.sound { fx.sounds.push((s, c, pos, v, p)); } }
-                    return (fx, cache);
+                    fx.push_mob_tick_out(e.eid, e.dim, e.ty, pos, silent, mob, out);
+                    return;
                 }
                 if let Kind::Arrow { kind, owner_eid, damage, in_ground, in_ground_time, crit, .. } = &mut e.kind {
                     use ai::path_type::BlockLookup as _;
-                    let vel_before = e.vel;
-                    let pos_before = e.pos;
+                    let (vel_before, pos_before) = (e.vel, e.pos);
                     let out = super::projectile::step_arrow(
-                        e.eid,
-                        e.age,
-                        e.no_gravity,
-                        &mut e.pos,
-                        &mut e.vel,
-                        &mut e.rot,
-                        &mut e.removed,
-                        *owner_eid,
-                        *kind,
-                        *damage,
-                        in_ground,
-                        in_ground_time,
-                        crit,
-                        tick_num,
+                        e.eid, e.age, e.no_gravity, &mut e.pos, &mut e.vel, &mut e.rot, &mut e.removed,
+                        *owner_eid, *kind, *damage, in_ground, in_ground_time, crit, tick_num,
                         |x, y, z| cache.get_block(x, y, z),
                         |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
                         |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
                         |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
                     );
                     match out {
+                        ArrowStepOut::None if !e.removed && !*in_ground => {
+                            ai::fluid::step_bubble_column(cache, pos_before, e.pos, 0.5, 0.5, ai::fluid::BubbleMode::Projectile, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
+                        }
                         ArrowStepOut::None => {}
-                        ArrowStepOut::HitPlayer { slot, damage, kind } => fx.arrow_hits_player.push((slot, damage, kind, *owner_eid, pos_before)),
-                        ArrowStepOut::HitMob { ent_idx, damage, kind } => fx.arrow_hits_mob.push((ent_idx, damage, kind, *owner_eid, pos_before, vel_before)),
+                        ArrowStepOut::HitPlayer { slot, damage, kind } => fx.arrow_hits_player.push((slot, damage, kind, e.eid, *owner_eid, pos_before)),
+                        ArrowStepOut::HitMob { ent_idx, damage, kind } => fx.arrow_hits_mob.push((ent_idx, damage, kind, e.eid, *owner_eid, pos_before, vel_before)),
                         ArrowStepOut::HitBlock { pos, cleared_crit } => {
-                            if cleared_crit {
-                                fx.meta_frames.push((e.eid, out::frame(out::Meta::new(e.eid).byte(8, 0).finish())));
-                            }
-                            fx.arrow_block_hits.push(pos);
+                            if cleared_crit { fx.meta_frames.push((e.eid, out::frame(out::Meta::new(e.eid).byte(8, 0).finish()))); }
+                            let len = (vel_before[0] * vel_before[0] + vel_before[1] * vel_before[1] + vel_before[2] * vel_before[2]).sqrt().max(1e-6);
+                            let bx = (pos[0] + vel_before[0] / len * 1e-3).floor() as i32;
+                            let by = (pos[1] + vel_before[1] / len * 1e-3).floor() as i32;
+                            let bz = (pos[2] + vel_before[2] / len * 1e-3).floor() as i32;
+                            let ds = [(pos[1] - by as f64).abs(), (pos[1] - (by + 1) as f64).abs(), (pos[2] - bz as f64).abs(), (pos[2] - (bz + 1) as f64).abs(), (pos[0] - bx as f64).abs(), (pos[0] - (bx + 1) as f64).abs()];
+                            let mut face = 1u8;
+                            let mut best = f64::MAX;
+                            for (fi, &d) in ds.iter().enumerate() { if d < best { best = d; face = fi as u8; } }
+                            fx.arrow_block_hits.push((e.dim, BlockPos::new(bx, by, bz), face, pos));
                         }
                     }
-                    return (fx, cache);
+                    return;
                 }
                 if let Kind::Throwable { kind, owner_eid } = e.kind {
                     use ai::path_type::BlockLookup as _;
+                    let pos_before = e.pos;
                     if let Some(hit) = super::projectile::step_throwable(
-                        e.eid,
-                        e.age,
-                        e.no_gravity,
-                        &mut e.pos,
-                        &mut e.vel,
-                        &mut e.removed,
-                        kind,
-                        owner_eid,
-                        tick_num,
+                        e.eid, e.age, e.no_gravity, &mut e.pos, &mut e.vel, &mut e.removed, kind, owner_eid, tick_num,
                         |x, y, z| cache.get_block(x, y, z),
                         |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
                         |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
                         |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
                     ) {
                         fx.throwable_hits.push(hit);
+                    } else if !e.removed {
+                        let mode = if matches!(kind, super::projectile::ThrowableKind::EnderPearl) { ai::fluid::BubbleMode::Standard } else { ai::fluid::BubbleMode::Projectile };
+                        ai::fluid::step_bubble_column(cache, pos_before, e.pos, 0.25, 0.25, mode, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
                     }
-                    return (fx, cache);
+                    return;
                 }
                 if let Kind::HurtingProj { kind, owner_eid } = e.kind {
                     use ai::path_type::BlockLookup as _;
+                    let (pos_before, (w, h)) = (e.pos, e.size());
                     if let Some(hit) = super::projectile::step_hurting_proj(
-                        e.eid,
-                        e.age,
-                        &mut e.pos,
-                        &mut e.vel,
-                        &mut e.removed,
-                        kind,
-                        owner_eid,
+                        e.eid, e.age, &mut e.pos, &mut e.vel, &mut e.removed, kind, owner_eid,
                         |x, y, z| cache.get_block(x, y, z),
                         |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
                         |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
                         |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
                     ) {
                         fx.hurting_hits.push(hit);
+                    } else if !e.removed {
+                        ai::fluid::step_bubble_column(cache, pos_before, e.pos, w, h, ai::fluid::BubbleMode::Projectile, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
                     }
-                    return (fx, cache);
+                    return;
                 }
-                if let Kind::SpecialProj { kind, owner_eid } = &mut e.kind {
-                    use ai::path_type::BlockLookup as _;
-                    let out = super::projectile::step_special_proj(
-                        e.eid,
-                        e.age,
-                        &mut e.pos,
-                        &mut e.vel,
-                        &mut e.removed,
-                        kind,
-                        *owner_eid,
-                        |x, y, z| cache.get_block(x, y, z),
-                        |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
-                        |tp, tm| {
-                            if let Some(ps) = tp {
-                                player_idx.by_slot(ps).map(|p| p.pos)
-                            } else if let Some(meid) = tm {
-                                spatial_grid.by_eid(meid).map(|s| s.pos)
-                            } else {
-                                None
+                if let Kind::SpecialProj { .. } = &e.kind {
+                    let pos_before = e.pos;
+                    let (w, h) = e.size();
+                    if let Kind::SpecialProj { kind, owner_eid } = &mut e.kind {
+                        if let super::projectile::SpecialProjKind::FishingBobber(bob) = kind {
+                            let mut bob_copy = *bob;
+                            let oeid = *owner_eid;
+                            let bob_out = ai::systems::fishing::step_bobber_ent(
+                                e,
+                                oeid,
+                                &mut bob_copy,
+                                cache,
+                                &player_idx,
+                                &spatial_grid,
+                                &item_snaps,
+                                global_raining,
+                                tick_num,
+                                |c, p, v, og| move_box_cached_opt(c, p, v, 0.25, 0.25, og, 0.0, false).1,
+                            );
+                            if let Kind::SpecialProj { kind: super::projectile::SpecialProjKind::FishingBobber(b), .. } = &mut e.kind {
+                                *b = bob_copy;
                             }
-                        },
-                        |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
-                        |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
-                    );
-                    if !matches!(out, super::projectile::SpecialProjOut::None) {
-                        fx.special_outs.push(out);
+                            if !e.removed && bob_copy.state != super::projectile::FishHookState::HookedInEntity {
+                                ai::fluid::step_bubble_column(cache, pos_before, e.pos, 0.25, 0.25, ai::fluid::BubbleMode::Projectile, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
+                            }
+                            if !bob_out.is_empty() {
+                                fx.special_outs.push(super::projectile::SpecialProjOut::FishingTick {
+                                    eid: e.eid,
+                                    owner_eid: oeid,
+                                    out: bob_out,
+                                });
+                            }
+                            return;
+                        }
+                        use ai::path_type::BlockLookup as _;
+                        let apply_bubble = matches!(kind, super::projectile::SpecialProjKind::ShulkerBullet { .. } | super::projectile::SpecialProjKind::FireworkRocket { attached_player: None, .. });
+                        let out = super::projectile::step_special_proj(
+                            e.eid,
+                            e.age,
+                            &mut e.pos,
+                            &mut e.vel,
+                            &mut e.removed,
+                            kind,
+                            *owner_eid,
+                            |x, y, z| cache.get_block(x, y, z),
+                            |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
+                            |tp, tm| {
+                                if let Some(ps) = tp {
+                                    player_idx.by_slot(ps).map(|p| p.pos)
+                                } else if let Some(meid) = tm {
+                                    spatial_grid.by_eid(meid).map(|s| s.pos)
+                                } else {
+                                    None
+                                }
+                            },
+                            |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
+                            |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
+                        );
+                        if !e.removed && apply_bubble {
+                            ai::fluid::step_bubble_column(cache, pos_before, e.pos, w, h, ai::fluid::BubbleMode::Projectile, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
+                        }
+                        if !matches!(out, super::projectile::SpecialProjOut::None) {
+                            fx.special_outs.push(out);
+                        }
                     }
-                    return (fx, cache);
+                    return;
                 }
-                if let Kind::Boat(_) = e.kind {
-                    ai::vehicle::step_boat(&mut cache, &mut e.pos, &mut e.vel, &mut e.rot, &mut e.on_ground, e.no_gravity);
-                    return (fx, cache);
+                if let Kind::Boat(boat) = &mut e.kind {
+                    fx.push_boat_tick_out(e.eid, ai::vehicle::step_boat(cache, &mut e.pos, &mut e.vel, &mut e.rot, &mut e.on_ground, e.no_gravity, boat));
+                    return;
                 }
                 if let Kind::Minecart(mc) = &mut e.kind {
                     let has_p = passengers_ref.get(&e.eid).is_some_and(|v| !v.is_empty());
-                    let vout = ai::vehicle::step_minecart(&mut cache, &mut e.pos, &mut e.vel, &mut e.rot, &mut e.on_ground, e.no_gravity, has_p, mc);
-                    if let Some(exp) = vout.explode {
-                        e.removed = true;
-                        fx.explode.push(exp);
+                    let vout = ai::vehicle::step_minecart(cache, &mut e.pos, &mut e.vel, &mut e.rot, &mut e.on_ground, e.no_gravity, has_p, mc);
+                    if let Some(exp) = vout.explode { e.removed = true; if tnt_explodes { fx.explode.push(exp); } }
+                    if vout.hopper_suck { fx.hopper_carts.push((e.eid, e.pos)); }
+                    if vout.eject_passengers { fx.eject_vehicles.push(e.eid); }
+                    if let Some(bp) = vout.bubble_surface_pos { fx.bubble_surface_particles.push((e.dim, bp)); }
+                    return;
+                }
+                if let Kind::AreaEffectCloud(cloud) = &mut e.kind {
+                    let (pulse, dirty_radius, dirty_wait) = cloud.step(e.eid, e.age, e.pos, &mut e.removed);
+                    if dirty_radius.is_some() || dirty_wait.is_some() {
+                        let mut m = out::Meta::new(e.eid);
+                        if let Some(r) = dirty_radius {
+                            m = m.float(8, r);
+                        }
+                        if let Some(w) = dirty_wait {
+                            m = m.boolean(9, w);
+                        }
+                        fx.meta_frames.push((e.eid, out::frame(m.finish())));
                     }
-                    if vout.hopper_suck {
-                        fx.hopper_carts.push((e.eid, e.pos));
+                    if let Some(pulse) = pulse {
+                        fx.cloud_pulses.push(pulse);
                     }
-                    if vout.eject_passengers {
-                        fx.eject_vehicles.push(e.eid);
-                    }
-                    return (fx, cache);
+                    return;
                 }
                 if let Kind::Utility(uk) = &mut e.kind {
-                    let uout = ai::misc_ent::step_utility(&mut cache, e.age, &mut e.pos, &mut e.vel, &mut e.on_ground, e.no_gravity, &mut e.removed, uk);
-                    if !matches!(uout, ai::misc_ent::UtilityTickOut::None) {
-                        fx.utility_outs.push(uout);
+                    let uout = ai::misc_ent::step_utility(cache, e.eid, e.dim, e.age, &mut e.pos, &mut e.vel, &mut e.on_ground, e.no_gravity, &mut e.removed, border_bounds, &hanging_snaps, uk);
+                    match uout {
+                        ai::misc_ent::UtilityTickOut::None => {}
+                        ai::misc_ent::UtilityTickOut::BubbleSurface { dim, pos } => fx.bubble_surface_particles.push((dim, pos)),
+                        other => fx.utility_outs.push(other),
                     }
-                    return (fx, cache);
+                    return;
                 }
                 if e.asleep && !wakes.is_empty() {
                     let k = cell(e.pos);
@@ -1366,12 +1396,9 @@ pub fn tick(g: &mut Game) {
                     // resting TNT: only the fuse counts down
                     if let Kind::Tnt { fuse } = &mut e.kind {
                         *fuse -= 1;
-                        if *fuse <= 0 {
-                            e.removed = true;
-                            fx.explode.push([e.pos[0], e.pos[1] + 0.06125, e.pos[2]]);
-                        }
+                        if *fuse <= 0 { e.removed = true; if tnt_explodes { fx.explode.push([e.pos[0], e.pos[1] + 0.06125, e.pos[2]]); } }
                     }
-                    return (fx, cache);
+                    return;
                 }
                 if let Kind::Item { pickup_delay, .. } = &mut e.kind {
                     // 32767 means never: it does not count down
@@ -1380,121 +1407,92 @@ pub fn tick(g: &mut Game) {
                     }
                 }
                 if let Kind::XpOrb { .. } = e.kind {
-                    let fluid = ai::fluid::sample_entity_fluids(&mut cache, e.pos, 0.5, 0.5, 0.25, true);
+                    let fluid = ai::fluid::sample_entity_fluids(cache, e.pos, 0.5, 0.5, 0.25, true);
                     fluid.apply_currents(&mut e.vel, false);
-                    fluid.apply_bubble_column(&mut e.vel, None);
-                    if fluid.in_water() {
-                        e.vel[0] *= 0.99;
-                        e.vel[1] = (e.vel[1] + 0.0005).min(0.06);
-                        e.vel[2] *= 0.99;
-                    } else if !e.no_gravity {
-                        e.vel[1] -= 0.03;
-                    }
-                    if let Some((ps, _d2)) = player_idx.nearest_player(e.pos, 8.0, false) {
-                        let ppos = ps.pos;
-                        let dx = ppos[0] - e.pos[0];
-                        let dy = ppos[1] + 0.81 - e.pos[1];
-                        let dz = ppos[2] - e.pos[2];
-                        let d2 = dx * dx + dy * dy + dz * dz;
-                        if d2 > 1e-8 && d2 < 64.0 {
-                            let dist = d2.sqrt();
-                            let power = 1.0 - dist / 8.0;
-                            let scale = power * power * 0.1 / dist;
-                            e.vel[0] += dx * scale;
-                            e.vel[1] += dy * scale;
-                            e.vel[2] += dz * scale;
-                        }
-                    }
-                    let fall_speed = e.vel[1];
-                    let _ = move_box_cached(&mut cache, &mut e.pos, &mut e.vel, e.rot[0], 0.5, 0.5, &mut e.on_ground, 0.0);
-                    let fr = if e.on_ground { 0.6 * 0.98 } else { 0.98 };
-                    e.vel[0] *= fr;
-                    e.vel[1] *= 0.98;
-                    e.vel[2] *= fr;
-                    if e.on_ground && fall_speed < -0.03 {
-                        e.vel[1] = -fall_speed * 0.4;
-                    }
-                    if e.age >= 6000 {
-                        e.removed = true;
-                    }
-                    return (fx, cache);
+                    let near = player_idx.nearest_player(e.pos, 8.0, false).map(|(ps, _)| ps.pos);
+                    crate::item_drops::apply_xp_orb_accel(e.pos, &mut e.vel, fluid.eye_in_water, e.no_gravity, near);
+                    let (prev_pos, fall_speed) = (e.pos, e.vel[1]);
+                    let _ = move_box_cached_opt(cache, &mut e.pos, &mut e.vel, 0.5, 0.5, &mut e.on_ground, 0.0, true);
+                    ai::fluid::step_bubble_column(cache, prev_pos, e.pos, 0.5, 0.5, ai::fluid::BubbleMode::Standard, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
+                    crate::item_drops::apply_xp_orb_drag(&mut e.vel, e.on_ground, fall_speed);
+                    if e.age >= 6000 { e.removed = true; }
+                    return;
                 }
                 if let Kind::Other { living } = e.kind {
                     if living {
-                        super::entity_data::travel_no_ai(world, e);
+                        let (prev_pos, (w, h)) = (e.pos, e.size());
+                        super::entity_data::travel_no_ai(worlds[e.dim.index()], e);
+                        if ai::fluid::step_bubble_column(cache, prev_pos, e.pos, w, h, ai::fluid::BubbleMode::Standard, &mut e.vel, e.dim, &mut fx.bubble_surface_particles) { e.asleep = false; }
                     }
-                    return (fx, cache);
+                    return;
                 }
                 // ItemEntity, PrimedTnt, FallingBlock: vanilla fluid currents + bubble columns + gravity + collision
                 let (w, h) = e.size();
                 if matches!(e.kind, Kind::Item { .. }) {
                     use ai::path_type::BlockLookup as _;
-                    let fluid = ai::fluid::sample_entity_fluids(&mut cache, e.pos, w, h, 0.11, true);
-                    if fluid.in_water() && fluid.water_height > 0.1 {
-                        e.vel[0] *= 0.99;
-                        if e.vel[1] < 0.06 {
-                            e.vel[1] += 0.0005;
-                        }
-                        e.vel[2] *= 0.99;
-                    } else if fluid.in_lava() && fluid.lava_height > 0.1 {
-                        e.vel[0] *= 0.95;
-                        if e.vel[1] < 0.06 {
-                            e.vel[1] += 0.0005;
-                        }
-                        e.vel[2] *= 0.95;
-                    } else if !e.no_gravity {
-                        e.vel[1] -= 0.04;
-                    }
-                    let _ = move_box_cached(&mut cache, &mut e.pos, &mut e.vel, e.rot[0], w, h, &mut e.on_ground, 0.0);
-                    fluid.apply_currents(&mut e.vel, false);
-                    fluid.apply_bubble_column(&mut e.vel, None);
-                    // Vanilla `ItemEntity.tick`: block friction (ice/packed_ice/blue_ice highways!)
-                    let ground_friction = if e.on_ground {
-                        let below = cache.get_block(e.pos[0].floor() as i32, (e.pos[1] - 0.999999).floor() as i32, e.pos[2].floor() as i32);
-                        0.98 * ai::block_friction(rine_data::get().blocks.state(below).block) as f64
-                    } else {
-                        0.98
+                    let (empty_stack, item_id) = match &e.kind {
+                        Kind::Item { stack, .. } => (stack.is_empty(), stack.item),
+                        _ => (true, 0),
                     };
-                    e.vel[0] *= ground_friction;
-                    e.vel[1] *= 0.98;
-                    e.vel[2] *= ground_friction;
-                    if e.on_ground && e.vel[1] < 0.0 {
-                        e.vel[1] *= -0.5;
-                    }
-                    // Cactus / lava destroys non-netherite items
-                    let cur_hz = ai::fluid::fluid_table().hazard(cache.get_block(e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32));
-                    if (cur_hz & ai::fluid::HZ_CACTUS) != 0 || fluid.in_lava() {
+                    if empty_stack || e.pos[1] < e.dim.min_y() as f64 - 64.0 {
                         e.removed = true;
+                        return;
+                    }
+                    let fluid = ai::fluid::sample_entity_fluids(cache, e.pos, w, h, 0.11, true);
+                    crate::item_drops::apply_item_fluid_step(&mut e.vel, fluid.in_water(), fluid.water_height, fluid.in_lava(), fluid.lava_height, e.no_gravity);
+                    let prev_pos = e.pos;
+                    let pre_vy = e.vel[1];
+                    let (delta, _) = move_box_cached_opt(cache, &mut e.pos, &mut e.vel, w, h, &mut e.on_ground, 0.0, true);
+                    ai::fluid::apply_non_living_bounce(cache, e.pos, &mut e.vel, pre_vy, delta[1], e.on_ground);
+                    fluid.apply_currents(&mut e.vel, false);
+                    ai::fluid::step_bubble_column(cache, prev_pos, e.pos, w, h, ai::fluid::BubbleMode::Standard, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
+                    let fr = if e.on_ground {
+                        let below = cache.get_block(e.pos[0].floor() as i32, (e.pos[1] - 0.999999).floor() as i32, e.pos[2].floor() as i32);
+                        ai::block_friction(rine_data::get().blocks.state(below).block) as f64
+                    } else { 1.0 };
+                    crate::item_drops::apply_item_drag(&mut e.vel, e.on_ground, fr);
+                    if !ent_meta.get(&e.eid).is_some_and(|m| m.invulnerable) {
+                        let hz = ai::fluid::fluid_table().hazard(cache.get_block(e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32));
+                        let (dmg, lava_hurt) = crate::item_drops::item_hazard_damage(item_id, fluid.in_lava(), (hz & ai::fluid::HZ_CACTUS) != 0, (hz & ai::fluid::HZ_FIRE) != 0, (hz & ai::fluid::HZ_SOUL_FIRE) != 0);
+                        if dmg > 0 {
+                            if let Kind::Item { stack, health, .. } = &mut e.kind {
+                                *health = health.saturating_sub(dmg);
+                                if lava_hurt && (*health <= 0 || e.age % 10 == 0) {
+                                    fx.sounds.push(("minecraft:entity.generic.burn", 3, e.pos, 0.4, 2.0 + (rand_f64(tick_num ^ (e.eid as u64)) as f32) * 0.4));
+                                }
+                                if *health <= 0 {
+                                    e.removed = true;
+                                    if stack.patch.is_some() {
+                                        fx.destroyed_containers.push((e.pos, stack.clone()));
+                                    }
+                                }
+                            }
+                        }
                     }
                     if e.age >= 6000 {
                         e.removed = true;
                     }
-                    return (fx, cache);
-                }
-                if matches!(e.kind, Kind::Tnt { .. }) {
-                    let fluid = ai::fluid::sample_entity_fluids(&mut cache, e.pos, w, h, 0.15, true);
-                    fluid.apply_currents(&mut e.vel, false);
-                    fluid.apply_bubble_column(&mut e.vel, None);
+                    return;
                 }
                 if !e.no_gravity {
                     e.vel[1] -= 0.04;
                 }
-                let _ = move_box_cached(&mut cache, &mut e.pos, &mut e.vel, e.rot[0], w, h, &mut e.on_ground, 0.0);
+                let (prev_pos, pre_vy) = (e.pos, e.vel[1]);
+                let (delta, _) = move_box_cached(cache, &mut e.pos, &mut e.vel, e.rot[0], w, h, &mut e.on_ground, 0.0);
+                let block_bounced = matches!(e.kind, Kind::Tnt { .. }) && ai::fluid::apply_non_living_bounce(cache, e.pos, &mut e.vel, pre_vy, delta[1], e.on_ground);
+                let in_bubble = ai::fluid::step_bubble_column(cache, prev_pos, e.pos, w, h, ai::fluid::BubbleMode::Standard, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
                 match &mut e.kind {
                     Kind::Tnt { fuse } => {
-                        e.vel[0] *= 0.98;
-                        e.vel[1] *= 0.98;
-                        e.vel[2] *= 0.98;
+                        e.vel = [e.vel[0] * 0.98, e.vel[1] * 0.98, e.vel[2] * 0.98];
                         if e.on_ground {
                             e.vel[0] *= 0.7;
                             e.vel[2] *= 0.7;
-                            e.vel[1] *= -0.5;
+                            if !block_bounced { e.vel[1] *= -0.5; }
                         }
+                        let fluid = ai::fluid::sample_entity_fluids(cache, e.pos, w, h, 0.15, true);
+                        fluid.apply_currents(&mut e.vel, false);
                         *fuse -= 1;
-                        if *fuse <= 0 {
-                            e.removed = true;
-                            fx.explode.push([e.pos[0], e.pos[1] + 0.06125, e.pos[2]]);
-                        }
+                        if *fuse <= 0 { e.removed = true; if tnt_explodes { fx.explode.push([e.pos[0], e.pos[1] + 0.06125, e.pos[2]]); } }
                     }
                     Kind::Falling { state } => {
                         use ai::path_type::BlockLookup as _;
@@ -1502,23 +1500,27 @@ pub fn tick(g: &mut Game) {
                         // concrete powder in water stops in the water cell (`isStuckInWater`)
                         let cell = BlockPos::new(e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32);
                         let stuck = crate::game::blocks::falling::stuck_in_water(*state, cache.get_block(cell.x, cell.y, cell.z));
-                        if e.on_ground || stuck || e.pos[1] < rine_world::MIN_Y as f64 - 64.0 {
+                        if e.on_ground || stuck || e.pos[1] < e.dim.min_y() as f64 - 64.0 {
                             e.removed = true;
                             let y = if stuck { cell.y } else { e.pos[1].round() as i32 };
-                            fx.land.push((BlockPos::new(cell.x, y, cell.z), *state, e.eid));
+                            fx.land.push((BlockPos::new(cell.x, y, cell.z), *state, e.dim));
                         }
                     }
                     _ => {}
                 }
-                // TNT on the ground with no velocity is at rest: sleep it
-                if matches!(e.kind, Kind::Tnt { .. }) && !e.removed && e.on_ground && e.vel == [0.0; 3] {
+                // TNT on the ground with no velocity is at rest: sleep it (unless inside a bubble column)
+                if matches!(e.kind, Kind::Tnt { .. }) && !e.removed && !in_bubble && e.on_ground && e.vel == [0.0; 3] {
                     e.asleep = true;
                 }
-                (fx, cache)
-            },
-        )
-        .map(|(fx, _)| fx)
-        .reduce(ai::effects::EntityFx::default, ai::effects::EntityFx::merge);
+            };
+    let fx: ai::effects::EntityFx = if g.entities.list.len() < 1536 {
+        let mut fx = ai::effects::EntityFx::default();
+        let mut caches = make_caches();
+        for (ent_idx, e) in g.entities.list.iter_mut().enumerate() { step_ent(&mut fx, &mut caches, ent_idx, e); }
+        fx
+    } else {
+        g.entities.list.par_iter_mut().enumerate().fold(|| (ai::effects::EntityFx::default(), make_caches()), |(mut fx, mut caches), (ent_idx, e)| { step_ent(&mut fx, &mut caches, ent_idx, e); (fx, caches) }).map(|(fx, _)| fx).reduce(ai::effects::EntityFx::default, ai::effects::EntityFx::merge)
+    };
 
     g.entities.wakes_scratch = wakes;
     g.entities.near_scratch = near_sc;
@@ -1543,31 +1545,30 @@ pub fn tick(g: &mut Game) {
     // ---- deterministic main-thread side effects (mobs, projectiles, vehicles, utilities, falling, blasts)
     ai::effects::apply_all_fx(g, fx, &spatial_grid);
     g.entities.spatial_grid = spatial_grid;
+    g.entities.item_frames = item_frames;
     pf.push(("effects", lap_ms(&mut pt)));
 
-    // ---- item merging (every 10 ticks) and pickup, both via one item index
+    // ---- item merging (vanilla: every 2 ticks while moving, 40 ticks at rest) and pickup
     let mut item_cells = std::mem::take(&mut g.entities.item_cells);
     fill_item_cells(&mut item_cells, &g.entities.list);
     if !item_cells.is_empty() {
         let idx = ItemIndex { cells: &item_cells };
-        if g.tick % 10 == 0 {
+        if g.tick % 2 == 0 {
+            let full_pass = g.tick % 40 == 0;
             let mut scratch = std::mem::take(&mut g.entities.merge_scratch);
-            merge_items(&mut g.entities, &idx, &mut scratch);
+            merge_items(&mut g.entities, &idx, &mut scratch, full_pass);
             g.entities.merge_scratch = scratch;
         }
         pickup(g, &idx);
     }
     g.entities.item_cells = item_cells;
+    for (puuid, parent_ty, partner_ty, child_ty) in ai::interact_mob::tick_mob_breeding(&mut g.entities, &mut g.next_eid, &mut g.ent_meta) {
+        if let Some(slot) = g.players.iter().position(|o| o.as_ref().is_some_and(|p| p.uuid == puuid)) { g.check_bred_animals_advancements(slot, parent_ty, partner_ty, child_ty); }
+    }
     pf.push(("items", lap_ms(&mut pt)));
 
-    // ---- movement packets: one encode per moved entity (per-worker pooled BytesMut, zero small allocs)
-    let moves: Vec<(i32, Bytes)> = g
-        .entities
-        .list
-        .par_iter_mut()
-        .map_init(
-            || bytes::BytesMut::with_capacity(4096),
-            |scratch, e| {
+    // ---- movement packets: one encode per moved entity (sequential below 512 to avoid rayon stalls)
+    let encode_move = |scratch: &mut bytes::BytesMut, e: &mut Ent| {
                 if e.removed {
                     return None;
                 }
@@ -1587,7 +1588,8 @@ pub fn tick(g: &mut Game) {
                 let info = e.info();
                 let interval = info.update_interval.clamp(1, 1 << 20);
                 let dv = (0..3).map(|i| (e.vel[i] - e.sent_vel[i]).abs()).fold(0.0, f64::max);
-                let impulse = dv > 0.3;
+                let dv_sq: f64 = (0..3).map(|i| { let d = e.vel[i] - e.sent_vel[i]; d * d }).sum();
+                let impulse = dv > 0.3 || (matches!(e.kind, Kind::Item { .. }) && dv_sq > 0.01);
                 if !impulse && (e.age + e.eid) % interval != 0 {
                     return None;
                 }
@@ -1615,7 +1617,12 @@ pub fn tick(g: &mut Game) {
                         push_framed(scratch, &h);
                     }
                 }
-                if vel_changed && info.track_deltas && !matches!(e.kind, Kind::Item { .. }) {
+                let is_item = matches!(e.kind, Kind::Item { .. });
+                let dv_sq = (e.vel[0] - e.sent_vel[0]).powi(2)
+                    + (e.vel[1] - e.sent_vel[1]).powi(2)
+                    + (e.vel[2] - e.sent_vel[2]).powi(2);
+                let send_vel = vel_changed && info.track_deltas && (!is_item || dv_sq > 0.01);
+                if send_vel {
                     let m = out::entity_motion(e.eid, e.vel[0], e.vel[1], e.vel[2]);
                     push_framed(scratch, &m);
                     e.sent_vel = e.vel;
@@ -1626,11 +1633,13 @@ pub fn tick(g: &mut Game) {
                     m.sent_head_rot = m.y_head_rot;
                 }
                 Some((e.eid, scratch.split().freeze()))
-            },
-        )
-        .filter_map(|x| x)
-        .collect();
-    g.entities.moves.extend(moves);
+            };
+    if g.entities.list.len() < 1536 {
+        let mut scratch = bytes::BytesMut::with_capacity(4096);
+        for e in g.entities.list.iter_mut() { if let Some(m) = encode_move(&mut scratch, e) { g.entities.moves.push(m); } }
+    } else {
+        g.entities.moves.extend(g.entities.list.par_iter_mut().map_init(|| bytes::BytesMut::with_capacity(4096), encode_move).filter_map(|x| x).collect::<Vec<_>>());
+    }
     pf.push(("moves", lap_ms(&mut pt)));
     let gone = g.entities.removed.len();
     g.entities.compact();
@@ -1645,26 +1654,12 @@ pub fn tick(g: &mut Game) {
     }
 }
 
-/// Item entities bucketed by 2x2-block cells. Built once per tick; sorted
-/// `(cell, list index)` pairs, so lookups are binary searches and no per-cell
-/// allocation happens. Entries may point at removed entities: callers check.
-struct ItemIndex<'a> {
-    cells: &'a [([i32; 3], usize)],
-}
-
-fn item_cell(p: [f64; 3]) -> [i32; 3] {
-    [(p[0] / 2.0).floor() as i32, (p[1] / 2.0).floor() as i32, (p[2] / 2.0).floor() as i32]
-}
+use crate::item_drops::{item_cell, ItemIndex};
 
 fn fill_item_cells(cells: &mut Vec<([i32; 3], usize)>, list: &[Ent]) {
     cells.clear();
     for (i, e) in list.iter().enumerate() {
-        if !e.removed
-            && matches!(
-                e.kind,
-                Kind::Item { .. } | Kind::XpOrb { .. } | Kind::Arrow { in_ground: true, pickup: 1 | 2, .. }
-            )
-        {
+        if !e.removed && matches!(e.kind, Kind::Item { .. } | Kind::XpOrb { .. } | Kind::Arrow { in_ground: true, pickup: 1 | 2, .. }) {
             cells.push((item_cell(e.pos), i));
         }
     }
@@ -1673,43 +1668,27 @@ fn fill_item_cells(cells: &mut Vec<([i32; 3], usize)>, list: &[Ent]) {
     }
 }
 
-impl<'a> ItemIndex<'a> {
-    /// Calls `f` with the list index of every item in cells `lo..=hi`.
-    fn range(&self, lo: [i32; 3], hi: [i32; 3], mut f: impl FnMut(usize)) {
-        for x in lo[0]..=hi[0] {
-            for y in lo[1]..=hi[1] {
-                for z in lo[2]..=hi[2] {
-                    let key = [x, y, z];
-                    let start = self.cells.partition_point(|(k, _)| *k < key);
-                    for (k, i) in &self.cells[start..] {
-                        if *k != key {
-                            break;
-                        }
-                        f(*i);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// `ItemEntity.isMergable` plus the stack and position of an item entity.
-fn mergeable(e: &Ent) -> Option<(Stack, i32, [f64; 3])> {
+/// `ItemEntity.isMergable` plus the stack, pickup delay, health, and position.
+fn mergeable(e: &Ent) -> Option<(Stack, i32, i16, [f64; 3])> {
     match &e.kind {
-        Kind::Item { stack, pickup_delay } if !e.removed && stack.count < max_stack(stack.item) => Some((stack.clone(), *pickup_delay, e.pos)),
+        Kind::Item { stack, pickup_delay, health }
+            if !e.removed && *pickup_delay != 32767 && e.age != -32768 && e.age < 6000 && stack.count < max_stack(stack.item) =>
+        {
+            Some((stack.clone(), *pickup_delay, *health, e.pos))
+        }
         _ => None,
     }
 }
 
-/// `ItemEntity.mergeWithNeighbours`: items of the same kind (item and wear)
+/// `ItemEntity.mergeWithNeighbours`: items of the same kind (item and components)
 /// within 0.5 blocks horizontally and overlapping vertically merge when the
 /// combined count fits in one stack. The smaller stack is absorbed into the
 /// other one (ties: this entity is absorbed). The receiver takes the larger
 /// pickup delay and the younger age, and its count is sent as metadata.
-fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize>) {
+fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize>, full_pass: bool) {
     for i in 0..ents.list.len() {
         if let Kind::XpOrb { value: vi, .. } = ents.list[i].kind {
-            if ents.list[i].removed {
+            if !full_pass || ents.list[i].removed {
                 continue;
             }
             let pos = ents.list[i].pos;
@@ -1737,15 +1716,22 @@ fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize
             }
             continue;
         }
-        let Some((_, _, pos)) = mergeable(&ents.list[i]) else { continue };
+        let Some((_, _, _, pos)) = mergeable(&ents.list[i]) else { continue };
+        if !full_pass {
+            let e = &ents.list[i];
+            let moving = !e.on_ground || (e.vel[0] * e.vel[0] + e.vel[2] * e.vel[2]) > 1e-6 || e.age < 40;
+            if !moving {
+                continue;
+            }
+        }
         scratch.clear();
         idx.range(item_cell([pos[0] - 0.5, pos[1] - 0.25, pos[2] - 0.5]), item_cell([pos[0] + 0.5, pos[1] + 0.25, pos[2] + 0.5]), |j| scratch.push(j));
         for &j in scratch.iter() {
             if j == i {
                 continue;
             }
-            let Some((si, _, pi)) = mergeable(&ents.list[i]) else { break };
-            let Some((sj, _, pj)) = mergeable(&ents.list[j]) else { continue };
+            let Some((si, _, _, pi)) = mergeable(&ents.list[i]) else { break };
+            let Some((sj, _, _, pj)) = mergeable(&ents.list[j]) else { continue };
             if !si.same_kind(&sj) || (pj[0] - pi[0]).abs() > 0.5 || (pj[2] - pi[2]).abs() > 0.5 || (pj[1] - pi[1]).abs() >= 0.25 {
                 continue;
             }
@@ -1755,11 +1741,12 @@ fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize
             // the smaller stack is absorbed; ties absorb `i` into `j`
             let (donor, recv, sd, sr) = if sj.count < si.count { (j, i, sj, si) } else { (i, j, si, sj) };
             let total = sr.count + sd.count;
-            let (dd, rd) = (donor_delay(&ents.list[donor]), donor_delay(&ents.list[recv]));
+            let dd = match &ents.list[donor].kind { Kind::Item { pickup_delay, .. } => *pickup_delay, _ => 0 };
+            let (rd, rh) = match &ents.list[recv].kind { Kind::Item { pickup_delay, health, .. } => (*pickup_delay, *health), _ => (0, 5) };
             let (da, ra) = (ents.list[donor].age, ents.list[recv].age);
             ents.list[donor].removed = true;
             let r = &mut ents.list[recv];
-            r.kind = Kind::Item { stack: sr.with_count(total), pickup_delay: rd.max(dd) };
+            r.kind = Kind::Item { stack: sr.with_count(total), pickup_delay: rd.max(dd), health: rh };
             r.age = ra.min(da);
             let eid = r.eid;
             ents.extra.push((eid, out::frame(out::Meta::new(eid).item(8, &sr.with_count(total)).finish())));
@@ -1767,13 +1754,6 @@ fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize
                 break;
             }
         }
-    }
-}
-
-fn donor_delay(e: &Ent) -> i32 {
-    match &e.kind {
-        Kind::Item { pickup_delay, .. } => *pickup_delay,
-        _ => 0,
     }
 }
 
@@ -1799,7 +1779,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
                     return;
                 }
                 match &e.kind {
-                    Kind::Item { stack, pickup_delay } => {
+                    Kind::Item { stack, pickup_delay, .. } => {
                         if *pickup_delay > 0 {
                             return;
                         }
@@ -1838,6 +1818,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
         }
         let Some(p) = g.player(slot) else { continue };
         let orig_count = stack.count;
+        let picked_item = stack.item;
         let left = p.inv.add(stack.clone());
         let got = orig_count - left;
         if got <= 0 {
@@ -1847,6 +1828,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
         let collector = p.eid;
         let inv = p.inventory_packet();
         p.send(inv);
+        g.award_stat(slot, crate::stats::StatKey::picked_up(picked_item), got);
         let f = out::frame(out::take_item(eid, collector, got));
         g.entities.extra.push((eid, f.clone()));
         if let Some(p) = g.player(slot) {
@@ -1873,17 +1855,35 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
     if !arrow_picks.is_empty() {
         static ARROW_ITEM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let arrow_item = *ARROW_ITEM.get_or_init(|| rine_data::get().items.by_name("arrow").map_or(0, |i| i.id));
+        static SPECTRAL_ITEM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let spectral_item = *SPECTRAL_ITEM.get_or_init(|| rine_data::get().items.by_name("spectral_arrow").map_or(0, |i| i.id));
         for (slot, arrow_eid, mode) in arrow_picks {
             if !taken.insert(arrow_eid) {
                 continue;
             }
+            let pickup_stack = g.entities.slot_of(arrow_eid).and_then(|idx| {
+                if let Kind::Arrow { kind, .. } = g.entities.list[idx].kind {
+                    match kind {
+                        ArrowKind::Spectral => (spectral_item != 0).then(|| Stack::new(spectral_item, 1)),
+                        ArrowKind::Tipped(pr) => {
+                            let st = Stack::from_potion("tipped_arrow", pr, g.entities.custom_potions.get(&arrow_eid));
+                            (!st.is_empty()).then_some(st)
+                        }
+                        _ => (arrow_item != 0).then(|| Stack::new(arrow_item, 1)),
+                    }
+                } else {
+                    None
+                }
+            });
             let Some(p) = g.player(slot) else { continue };
             let creative = p.gamemode == 1;
             let picked = if mode == 1 {
                 if creative {
                     true
+                } else if let Some(st) = pickup_stack {
+                    p.inv.add(st) == 0
                 } else {
-                    arrow_item != 0 && p.inv.add(Stack::new(arrow_item, 1)) == 0
+                    false
                 }
             } else {
                 creative
@@ -1936,7 +1936,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
                 continue;
             }
         }
-        let (xp_pkt, level_sounds) = super::cmd::commands::experience::award_points_pure(peid, val, g.tick as i64);
+        let (xp_pkt, level_sounds) = super::cmd::commands::experience::award_points_pure(g, peid, val, g.tick as i64);
         let take_f = out::frame(out::take_item(orb_eid, peid, 1));
         g.entities.extra.push((orb_eid, take_f.clone()));
         if let Some(p) = g.player(slot) {
@@ -1951,24 +1951,19 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
             super::track::sound_near(g, "minecraft:entity.player.levelup", 7, ppos, vol * 0.75, 1.0, None);
         }
     }
-}
-
-impl Ent {
-    #[cfg(test)]
-    fn count(&self) -> i32 {
-        match &self.kind {
-            Kind::Item { stack, .. } => stack.count,
-            _ => 0,
-        }
-    }
+    ai::equip::tick_mob_item_pickup(&mut g.entities, &mut g.next_eid, g.rules.bool("mob_griefing"));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    impl Ent {
+        fn count(&self) -> i32 {
+            match &self.kind { Kind::Item { stack, .. } => stack.count, _ => 0 }
+        }
+    }
     fn item(eid: i32, kind_item: u32, count: i32, damage: u16, x: f64) -> Ent {
-        Ent::new(eid, Uuid::nil(), 0, Kind::Item { stack: Stack::damaged(kind_item, count, damage), pickup_delay: 0 }, [x, 0.0, 0.0], [0.0; 3])
+        Ent::new(eid, Uuid::nil(), 0, Kind::Item { stack: Stack::damaged(kind_item, count, damage), pickup_delay: 0, health: 5 }, [x, 0.0, 0.0], [0.0; 3])
     }
 
     #[test]
@@ -1986,7 +1981,7 @@ mod tests {
         fill_item_cells(&mut cells, &ents.list);
         let idx = ItemIndex { cells: &cells };
         let mut scratch = Vec::new();
-        merge_items(&mut ents, &idx, &mut scratch);
+        merge_items(&mut ents, &idx, &mut scratch, true);
         assert_eq!(ents.list[0].count(), 60);
         assert!(ents.list[1].removed);
         assert_eq!(ents.list[2].count(), 30);

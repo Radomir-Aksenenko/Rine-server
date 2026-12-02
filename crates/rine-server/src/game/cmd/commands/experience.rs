@@ -1,18 +1,17 @@
 //! /experience, /xp (`ExperienceCommand`) and player XP state.
 //!
-//! XP is not stored on `Player`, so it lives in a module-level map keyed by
-//! entity id. Entries are dropped by `effect::on_quit`.
+//! Per-game XP state lives in `g.cs.experience` keyed by entity id and is
+//! dropped by `effect::on_quit`.
 
 use crate::game::cmd::{lit, Commands, Ctx};
 use crate::game::track;
 use crate::game::Game;
+use ahash::AHashMap;
 use rine_command::{CmdError, CmdResult};
 use rine_protocol::frame::packet;
 use rine_protocol::ids::play::C_SET_EXPERIENCE;
 use rine_protocol::text::Text;
 use rine_protocol::Writer;
-use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 /// `Player.experienceLevel`, `experienceProgress`, `totalExperience`,
 /// `lastLevelUpTime`.
@@ -30,27 +29,41 @@ impl Default for Xp {
     }
 }
 
-/// XP by entity id of players.
-static XP: Mutex<BTreeMap<i32, Xp>> = Mutex::new(BTreeMap::new());
+/// Per-game XP state keyed by player entity id.
+#[derive(Default)]
+pub struct State {
+    xp: AHashMap<i32, Xp>,
+}
 
-fn with<R>(eid: i32, f: impl FnOnce(&mut Xp) -> R) -> R {
-    let mut map = XP.lock().unwrap_or_else(|e| e.into_inner());
-    f(map.entry(eid).or_default())
+#[inline]
+fn get_xp(g: &Game, eid: i32) -> Xp {
+    g.cs.experience.xp.get(&eid).copied().unwrap_or_default()
+}
+
+#[inline]
+fn with_mut<R>(g: &mut Game, eid: i32, f: impl FnOnce(&mut Xp) -> R) -> R {
+    f(g.cs.experience.xp.entry(eid).or_default())
 }
 
 /// Drop the XP of a player that left.
-pub fn forget(eid: i32) {
-    XP.lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+pub fn forget(g: &mut Game, eid: i32) {
+    g.cs.experience.xp.remove(&eid);
 }
 
 /// Snapshot `(level, progress, total)` for playerdata persistence.
-pub fn snapshot(eid: i32) -> (i32, f32, i32) {
-    with(eid, |xp| (xp.level, xp.progress, xp.total))
+pub fn snapshot(g: &Game, eid: i32) -> (i32, f32, i32) {
+    let xp = get_xp(g, eid);
+    (xp.level, xp.progress, xp.total)
+}
+
+/// Build `C_SET_EXPERIENCE` packet without mutating stored XP.
+pub fn set_packet(level: i32, progress: f32, total: i32) -> bytes::BytesMut {
+    xp_packet(Xp { level: level.max(0), progress: progress.clamp(0.0, 1.0), total: total.max(0), last_up: i64::MIN })
 }
 
 /// Restore saved XP and return the `C_SET_EXPERIENCE` packet to send on join.
-pub fn restore(eid: i32, level: i32, progress: f32, total: i32) -> bytes::BytesMut {
-    let xp = with(eid, |xp| {
+pub fn restore(g: &mut Game, eid: i32, level: i32, progress: f32, total: i32) -> bytes::BytesMut {
+    let xp = with_mut(g, eid, |xp| {
         xp.level = level.max(0);
         xp.progress = progress.clamp(0.0, 1.0);
         xp.total = total.max(0);
@@ -61,8 +74,8 @@ pub fn restore(eid: i32, level: i32, progress: f32, total: i32) -> bytes::BytesM
 
 /// Reset a player's XP to 0 on death and return the `C_SET_EXPERIENCE` packet
 /// plus the vanilla death XP orb reward (`min(level * 7, 100)`).
-pub fn reset_on_death(eid: i32) -> (bytes::BytesMut, i32) {
-    let (xp, drop_xp) = with(eid, |xp| {
+pub fn reset_on_death(g: &mut Game, eid: i32) -> (bytes::BytesMut, i32) {
+    let (xp, drop_xp) = with_mut(g, eid, |xp| {
         let drop_xp = (xp.level.saturating_mul(7)).min(100).max(0);
         xp.level = 0;
         xp.progress = 0.0;
@@ -72,11 +85,11 @@ pub fn reset_on_death(eid: i32) -> (bytes::BytesMut, i32) {
     (xp_packet(xp), drop_xp)
 }
 
-/// Award XP points (e.g. from picking up an `ExperienceOrb`) without requiring
-/// `&mut Game`. Returns `(C_SET_EXPERIENCE packet, levelup_sound_levels)`.
-pub fn award_points_pure(eid: i32, amount: i32, tick: i64) -> (bytes::BytesMut, Vec<i32>) {
+/// Award XP points (e.g. from picking up an `ExperienceOrb`).
+/// Returns `(C_SET_EXPERIENCE packet, levelup_sound_levels)`.
+pub fn award_points_pure(g: &mut Game, eid: i32, amount: i32, tick: i64) -> (bytes::BytesMut, Vec<i32>) {
     let mut sounds = Vec::new();
-    let xp = with(eid, |xp| {
+    let xp = with_mut(g, eid, |xp| {
         xp.give_points(amount, tick, &mut sounds);
         *xp
     });
@@ -191,7 +204,14 @@ pub fn level_of(g: &Game, eid: i32) -> i32 {
     if !g.by_eid.contains_key(&eid) {
         return 0;
     }
-    with(eid, |xp| xp.level)
+    get_xp(g, eid).level
+}
+/// Deduct or add experience levels (`Player.giveExperienceLevels`) and sync `C_SET_EXPERIENCE`.
+pub fn give_levels(g: &mut Game, slot: usize, amount: i32) {
+    modify(g, slot, |xp, sounds, tick| {
+        xp.give_levels(amount, tick, sounds);
+        true
+    });
 }
 
 /// `ClientboundSetExperiencePacket` (progress, level, total) to the player.
@@ -212,7 +232,7 @@ fn modify(g: &mut Game, slot: usize, f: impl FnOnce(&mut Xp, &mut Vec<i32>, i64)
     let (eid, pos) = (p.eid, p.pos);
     let tick = g.tick as i64;
     let mut sounds = Vec::new();
-    let (ok, xp) = with(eid, |xp| {
+    let (ok, xp) = with_mut(g, eid, |xp| {
         let ok = f(xp, &mut sounds, tick);
         (ok, *xp)
     });
@@ -280,10 +300,11 @@ fn set(x: &mut Ctx, kind: Kind) -> CmdResult<i32> {
 fn query(x: &mut Ctx, kind: Kind) -> CmdResult<i32> {
     let slot = x.player("target")?;
     let eid = x.g.players[slot].as_ref().map(|p| p.eid).unwrap_or(0);
-    let result = with(eid, |xp| match kind {
+    let xp = get_xp(x.g, eid);
+    let result = match kind {
         Kind::Points => xp.points_shown(),
         Kind::Levels => xp.level,
-    });
+    };
     let msg = Text::tr(format!("commands.experience.query.{}", kind.name()), vec![x.player_name(slot), lit(result)]);
     x.success(msg, false);
     Ok(result)

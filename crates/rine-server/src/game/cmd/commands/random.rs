@@ -3,8 +3,8 @@
 //!
 //! Named sequences use vanilla's algorithm: Xoroshiro128++ seeded from the
 //! world seed, a salt, and the MD5 of the sequence id (`RandomSupport`).
-//! The sequence table is kept in a thread-local, because `commands::States`
-//! has no random field yet; it is not saved to `data/random_sequences.dat`.
+//! Stored per-`Game` in `commands::States::random` and persisted to
+//! `data/minecraft/random_sequences.dat`.
 
 use crate::game::cmd::{lit, Commands, Ctx};
 use md5::{Digest, Md5};
@@ -12,6 +12,7 @@ use rine_command::args::misc::IntRange;
 use rine_command::args::Arg;
 use rine_command::{CmdError, CmdResult};
 use rine_protocol::text::Text;
+use rine_world::level::RandomSequencesMeta;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -32,22 +33,75 @@ pub fn register(c: &mut Commands) {
 
 thread_local! {
     static STATE: RefCell<u64> = RefCell::new(0x9E37_79B9_7F4A_7C15 ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
-    static SEQS: RefCell<Seqs> = RefCell::new(Seqs::default());
 }
-
 
 /// `RandomSequences` state: sequences plus the defaults used for new ones.
-struct Seqs {
-    /// Sequence id to Xoroshiro state (lo, hi).
-    map: BTreeMap<String, [u64; 2]>,
-    salt: i32,
-    include_world_seed: bool,
-    include_sequence_id: bool,
+pub struct State {
+    /// Sequence id to Xoroshiro128++ state (lo, hi).
+    pub map: BTreeMap<String, [u64; 2]>,
+    pub salt: i32,
+    pub include_world_seed: bool,
+    pub include_sequence_id: bool,
+    pub dirty: bool,
 }
 
-impl Default for Seqs {
+impl Default for State {
     fn default() -> Self {
-        Self { map: BTreeMap::new(), salt: 0, include_world_seed: true, include_sequence_id: true }
+        Self {
+            map: BTreeMap::new(),
+            salt: 0,
+            include_world_seed: true,
+            include_sequence_id: true,
+            dirty: false,
+        }
+    }
+}
+
+impl State {
+    fn create(&self, id: &str, world_seed: i64, salt: i32, inc_world: bool, inc_seq: bool) -> [u64; 2] {
+        let seed = (if inc_world { world_seed } else { 0 }) ^ salt as i64;
+        make_state(seed, if inc_seq { Some(id) } else { None })
+    }
+
+    pub fn should_save(&self) -> bool {
+        self.dirty || !self.map.is_empty() || self.salt != 0 || !self.include_world_seed || !self.include_sequence_id
+    }
+
+    pub fn to_meta(&self) -> RandomSequencesMeta {
+        RandomSequencesMeta {
+            salt: self.salt,
+            include_world_seed: self.include_world_seed,
+            include_sequence_id: self.include_sequence_id,
+            sequences: self
+                .map
+                .iter()
+                .map(|(k, &[lo, hi])| (k.clone(), [lo as i64, hi as i64]))
+                .collect(),
+        }
+    }
+
+    pub fn apply_meta(&mut self, meta: &RandomSequencesMeta) {
+        self.salt = meta.salt;
+        self.include_world_seed = meta.include_world_seed;
+        self.include_sequence_id = meta.include_sequence_id;
+        self.map.clear();
+        for (k, &[lo, hi]) in &meta.sequences {
+            self.map.insert(k.clone(), [lo as u64, hi as u64]);
+        }
+        self.dirty = false;
+    }
+
+    /// Samples one integer in `[0, bound)` from sequence `id`, creating it with current defaults if missing.
+    pub fn sample_bounded(&mut self, id: &str, world_seed: i64, bound: i32) -> i32 {
+        let (salt, inc_w, inc_s) = (self.salt, self.include_world_seed, self.include_sequence_id);
+        let st = if let Some(existing) = self.map.get_mut(id) {
+            existing
+        } else {
+            let init = self.create(id, world_seed, salt, inc_w, inc_s);
+            self.map.entry(id.to_string()).or_insert(init)
+        };
+        self.dirty = true;
+        bounded(|| next_long(st) as i32, bound)
     }
 }
 
@@ -124,28 +178,8 @@ fn bounded(mut next_int: impl FnMut() -> i32, bound: i32) -> i32 {
     (mult >> 32) as i32
 }
 
-impl Seqs {
-    fn create(&self, id: &str, world_seed: i64, salt: i32, inc_world: bool, inc_seq: bool) -> [u64; 2] {
-        let seed = (if inc_world { world_seed } else { 0 }) ^ salt as i64;
-        make_state(seed, if inc_seq { Some(id) } else { None })
-    }
-}
-
-/// Sequence state, created with the current defaults when missing.
-fn with_seq<R>(id: &str, world_seed: i64, f: impl FnOnce(&mut [u64; 2]) -> R) -> R {
-    SEQS.with(|s| {
-        let mut s = s.borrow_mut();
-        if !s.map.contains_key(id) {
-            let st = s.create(id, world_seed, s.salt, s.include_world_seed, s.include_sequence_id);
-            s.map.insert(id.to_string(), st);
-        }
-        let st = s.map.get_mut(id).expect("sequence inserted above");
-        f(st)
-    })
-}
-
 fn world_seed(x: &Ctx) -> i64 {
-    x.g.shared.config.seed
+    x.g.world_seed
 }
 
 fn sample(x: &mut Ctx, announce: bool) -> CmdResult<i32> {
@@ -180,7 +214,7 @@ fn roll(range: IntRange, seq: Option<(String, i64)>, announce: bool, x: &mut Ctx
     }
     let bound = (max - min).wrapping_add(1);
     let r = match &seq {
-        Some((id, ws)) => with_seq(id, *ws, |st| bounded(|| next_long(st) as i32, bound)),
+        Some((id, ws)) => x.g.cs.random.sample_bounded(id, *ws, bound),
         None => bounded(|| next_u32() as i32, bound),
     };
     let value = r.wrapping_add(min);
@@ -199,28 +233,26 @@ fn reset_done(x: &mut Ctx, count: usize) -> CmdResult<i32> {
     Ok(count as i32)
 }
 
-fn clear_with_defaults(seed: Option<(i32, bool, bool)>) -> usize {
-    SEQS.with(|s| {
-        let mut s = s.borrow_mut();
-        if let Some((salt, w, q)) = seed {
-            s.salt = salt;
-            s.include_world_seed = w;
-            s.include_sequence_id = q;
-        }
-        let n = s.map.len();
-        s.map.clear();
-        n
-    })
+fn clear_with_defaults(s: &mut State, seed: Option<(i32, bool, bool)>) -> usize {
+    if let Some((salt, w, q)) = seed {
+        s.salt = salt;
+        s.include_world_seed = w;
+        s.include_sequence_id = q;
+    }
+    let n = s.map.len();
+    s.map.clear();
+    s.dirty = true;
+    n
 }
 
 fn reset_all(x: &mut Ctx) -> CmdResult<i32> {
-    let n = clear_with_defaults(None);
+    let n = clear_with_defaults(&mut x.g.cs.random, None);
     reset_done(x, n)
 }
 
 fn reset_all_with(x: &mut Ctx, inc_world: Option<bool>) -> CmdResult<i32> {
     let salt = x.int("seed");
-    let n = clear_with_defaults(Some((salt, inc_world.unwrap_or(true), true)));
+    let n = clear_with_defaults(&mut x.g.cs.random, Some((salt, inc_world.unwrap_or(true), true)));
     reset_done(x, n)
 }
 
@@ -228,7 +260,7 @@ fn reset_all_full(x: &mut Ctx) -> CmdResult<i32> {
     let salt = x.int("seed");
     let w = x.bool("includeWorldSeed");
     let q = x.bool("includeSequenceId");
-    let n = clear_with_defaults(Some((salt, w, q)));
+    let n = clear_with_defaults(&mut x.g.cs.random, Some((salt, w, q)));
     reset_done(x, n)
 }
 
@@ -240,22 +272,20 @@ fn reset_seq_msg(x: &mut Ctx, id: &str) -> CmdResult<i32> {
 fn reset_seq(x: &mut Ctx) -> CmdResult<i32> {
     let id = x.id("sequence").to_string();
     let seed = world_seed(x);
-    SEQS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = s.create(&id, seed, s.salt, s.include_world_seed, s.include_sequence_id);
-        s.map.insert(id.clone(), st);
-    });
+    let s = &mut x.g.cs.random;
+    let st = s.create(&id, seed, s.salt, s.include_world_seed, s.include_sequence_id);
+    s.map.insert(id.clone(), st);
+    s.dirty = true;
     reset_seq_msg(x, &id)
 }
 
 fn reset_seq_custom(x: &mut Ctx, salt: i32, inc_world: bool, inc_seq: bool) -> CmdResult<i32> {
     let id = x.id("sequence").to_string();
     let seed = world_seed(x);
-    SEQS.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = s.create(&id, seed, salt, inc_world, inc_seq);
-        s.map.insert(id.clone(), st);
-    });
+    let s = &mut x.g.cs.random;
+    let st = s.create(&id, seed, salt, inc_world, inc_seq);
+    s.map.insert(id.clone(), st);
+    s.dirty = true;
     reset_seq_msg(x, &id)
 }
 

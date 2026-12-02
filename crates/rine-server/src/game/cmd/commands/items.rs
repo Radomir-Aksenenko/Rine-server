@@ -152,6 +152,11 @@ enum Filter {
     Pred(ItemPredicate),
 }
 
+#[inline]
+fn strip_mc(id: &str) -> &str {
+    id.strip_prefix("minecraft:").unwrap_or(id)
+}
+
 fn norm_item(id: &str) -> String {
     if id.contains(':') {
         id.to_string()
@@ -160,41 +165,223 @@ fn norm_item(id: &str) -> String {
     }
 }
 
-/// Evaluates an `ItemTest` against `s`'s data components.
+#[inline]
+fn id_eq_mc(a: &str, b: &str) -> bool {
+    strip_mc(a) == strip_mc(b)
+}
+
+#[inline]
+fn tag_as_i32(t: &Tag) -> Option<i32> {
+    match t {
+        Tag::Byte(v) => Some(i32::from(*v)),
+        Tag::Short(v) => Some(i32::from(*v)),
+        Tag::Int(v) => Some(*v),
+        Tag::Long(v) => i32::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+/// Vanilla `MinMaxBounds.Ints.CODEC`: exact integer or `{min?: i32, max?: i32}`.
+fn int_bounds_matches(bound: &Tag, value: i32) -> bool {
+    if let Some(exact) = tag_as_i32(bound) {
+        return value == exact;
+    }
+    let Tag::Compound(_) = bound else { return false };
+    if let Some(min_tag) = bound.get("min") {
+        let Some(min) = tag_as_i32(min_tag) else { return false };
+        if value < min {
+            return false;
+        }
+    }
+    if let Some(max_tag) = bound.get("max") {
+        let Some(max) = tag_as_i32(max_tag) else { return false };
+        if value > max {
+            return false;
+        }
+    }
+    true
+}
+
+/// `DamagePredicate.matches`: checks `damage` and `durability` bounds.
+fn damage_predicate_matches(pred: &Tag, s: &Stack) -> bool {
+    let c = components::ids();
+    let max_damage = s
+        .component_nbt_cow(c.max_damage)
+        .and_then(|t| tag_as_i32(t.as_ref()))
+        .unwrap_or_else(|| rine_data::get().items.get(s.item).map_or(0, |i| i.max_damage as i32));
+    let has_damage = s.damage > 0 || (max_damage > 0 && !s.patch.as_deref().is_some_and(|p| p.is_removed(c.damage)));
+    if !has_damage {
+        return false;
+    }
+    let dmg = i32::from(s.damage);
+    let dur = max_damage - dmg;
+    if let Some(d_bound) = pred.get("damage") {
+        if !int_bounds_matches(d_bound, dmg) {
+            return false;
+        }
+    }
+    if let Some(dur_bound) = pred.get("durability") {
+        if !int_bounds_matches(dur_bound, dur) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `CustomDataPredicate.matches`: matches `minecraft:custom_data` via `NbtUtils.compareNbt`.
+fn custom_data_predicate_matches(pred: &Tag, s: &Stack) -> bool {
+    let c = components::ids();
+    let Some(actual) = s.component_nbt_cow(c.custom_data) else {
+        return false;
+    };
+    match pred {
+        Tag::String(snbt) => {
+            let mut r = rine_command::Reader::new(snbt);
+            let Ok(parsed) = rine_command::args::snbt::parse_tag(&mut r) else {
+                return false;
+            };
+            super::data::compare_nbt(&parsed, actual.as_ref(), true)
+        }
+        other => super::data::compare_nbt(other, actual.as_ref(), true),
+    }
+}
+
+/// `EnchantmentsPredicate.matches`: checks each `{enchantments?, levels?}` entry.
+fn enchantments_predicate_matches(pred: &Tag, s: &Stack, stored: bool) -> bool {
+    let c = components::ids();
+    let ty = if stored { c.stored_enchantments } else { c.enchantments };
+    let Some(actual) = s.component_nbt_cow(ty) else {
+        return false;
+    };
+    let Tag::Compound(map) = actual.as_ref() else {
+        return false;
+    };
+    let Tag::List(entries) = pred else {
+        return false;
+    };
+    for entry in entries {
+        let levels_bound = entry.get("levels");
+        let ench_filter = entry.get("enchantments");
+        let matched = map.iter().any(|(k, v)| {
+            let Some(lvl) = tag_as_i32(v) else { return false };
+            if let Some(lb) = levels_bound {
+                if !int_bounds_matches(lb, lvl) {
+                    return false;
+                }
+            }
+            match ench_filter {
+                None => true,
+                Some(Tag::String(id)) => {
+                    if let Some(tag_name) = id.strip_prefix('#') {
+                        rine_data::get().registries.tag_contains("minecraft:enchantment", tag_name, k)
+                    } else {
+                        id_eq_mc(id, k)
+                    }
+                }
+                Some(Tag::List(list)) => list.iter().any(|x| matches!(x, Tag::String(id) if id_eq_mc(id, k))),
+                _ => false,
+            }
+        });
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+/// `PotionsPredicate.matches`: checks `potion_contents.potion` against id / list / tag.
+fn potions_predicate_matches(pred: &Tag, s: &Stack) -> bool {
+    let c = components::ids();
+    let Some(actual) = s.component_nbt_cow(c.potion_contents) else {
+        return false;
+    };
+    let potion_id = match actual.as_ref() {
+        Tag::String(p) => Some(p.as_str()),
+        Tag::Compound(_) => actual.get("potion").and_then(|t| t.as_str()),
+        _ => None,
+    };
+    let want = match pred {
+        Tag::Compound(_) => pred.get("potions"),
+        other => Some(other),
+    };
+    let Some(want) = want else {
+        return true;
+    };
+    let Some(pid) = potion_id else {
+        return false;
+    };
+    match want {
+        Tag::String(id) => {
+            if let Some(tag_name) = id.strip_prefix('#') {
+                rine_data::get().registries.tag_contains("minecraft:potion", tag_name, pid)
+            } else {
+                id_eq_mc(id, pid)
+            }
+        }
+        Tag::List(list) => list.iter().any(|x| matches!(x, Tag::String(id) if id_eq_mc(id, pid))),
+        _ => false,
+    }
+}
+
+/// Evaluates an `ItemTest` against `s`'s data components and pseudo-components (`ItemPredicateArgument`).
 fn test_passes(t: &ItemTest, s: &Stack) -> bool {
     match t {
         ItemTest::Component { id, value, negated } => {
-            let reg = rine_data::get().registries.reg("minecraft:data_component_type");
-            let c = components::ids();
-            let hit = if let Some(ty) = reg.id_with_default_ns(id) {
-                if ty == c.damage {
-                    let cur = Tag::Int(i32::from(s.damage));
-                    match value {
-                        None => s.damage > 0 || !s.patch.as_deref().is_some_and(|p| p.is_removed(ty)),
-                        Some(want) => &cur == want,
-                    }
-                } else {
-                    match (s.component_nbt(ty), value) {
-                        (Some(_), None) => true,
-                        (Some(cur), Some(want)) => cur == want,
-                        (None, _) => false,
-                    }
+            let hit = if id_eq_mc(id, "count") {
+                match value {
+                    None => true,
+                    Some(want) => int_bounds_matches(want, i32::from(s.count)),
                 }
             } else {
-                false
+                let reg = rine_data::get().registries.reg("minecraft:data_component_type");
+                let c = components::ids();
+                if let Some(ty) = reg.id_with_default_ns(id) {
+                    if ty == c.damage {
+                        let cur = Tag::Int(i32::from(s.damage));
+                        match value {
+                            None => s.damage > 0 || !s.patch.as_deref().is_some_and(|p| p.is_removed(ty)),
+                            Some(want) => &cur == want,
+                        }
+                    } else {
+                        match value {
+                            None => s.has_component(ty),
+                            Some(want) => s.component_nbt_cow(ty).is_some_and(|cur| {
+                                cur.as_ref() == want
+                                    || ((ty == c.custom_name || ty == c.item_name)
+                                        && super::super::select::text_from_tag(cur.as_ref())
+                                            == super::super::select::text_from_tag(want))
+                            }),
+                        }
+                    }
+                } else {
+                    false
+                }
             };
             if *negated { !hit } else { hit }
         }
-        ItemTest::Predicate { negated, .. } => *negated,
+        ItemTest::Predicate { id, value, negated } => {
+            let hit = match strip_mc(id) {
+                "count" => int_bounds_matches(value, i32::from(s.count)),
+                "damage" => damage_predicate_matches(value, s),
+                "custom_data" => custom_data_predicate_matches(value, s),
+                "enchantments" => enchantments_predicate_matches(value, s, false),
+                "stored_enchantments" => enchantments_predicate_matches(value, s, true),
+                "potion_contents" => potions_predicate_matches(value, s),
+                _ => {
+                    // `ItemPredicateArgument.createComponentExistencePredicate`:
+                    // any DataComponentType paired with empty unit `{}` checks presence.
+                    let reg = rine_data::get().registries.reg("minecraft:data_component_type");
+                    reg.id_with_default_ns(id).is_some_and(|ty| s.has_component(ty))
+                }
+            };
+            if *negated { !hit } else { hit }
+        }
         ItemTest::Any(v) => v.iter().any(|x| test_passes(x, s)),
     }
 }
 
-fn matches(f: &Filter, s: &Stack) -> bool {
-    let p = match f {
-        Filter::Any => return true,
-        Filter::Pred(p) => p,
-    };
+/// Evaluates a parsed `ItemPredicate` (`ItemPredicateArgument.Result`) against `s`.
+pub fn matches_item_predicate(p: &ItemPredicate, s: &Stack) -> bool {
     let data = rine_data::get();
     let name = match data.items.get(s.item) {
         Some(i) => i.name.as_str(),
@@ -202,10 +389,65 @@ fn matches(f: &Filter, s: &Stack) -> bool {
     };
     let item_ok = match &p.item {
         ItemMatch::Any => true,
-        ItemMatch::Item(id) => norm_item(id) == name,
+        ItemMatch::Item(id) => id_eq_mc(id, name),
         ItemMatch::Tag(t) => data.registries.tag_contains("minecraft:item", t.trim_start_matches('#'), name),
     };
     item_ok && p.tests.iter().all(|t| test_passes(t, s))
+}
+
+/// Evaluates a codec-form `ItemPredicate` SNBT compound (`items`, `count`, `components`, `predicates`)
+/// used by `FilteredSlotSource`.
+pub fn matches_item_filter_tag(tag: &Tag, s: &Stack) -> bool {
+    let Tag::Compound(_) = tag else { return false };
+    let data = rine_data::get();
+    let Some(name) = data.items.get(s.item).map(|i| i.name.as_str()) else {
+        return false;
+    };
+    if let Some(items) = tag.get("items") {
+        let ok = match items {
+            Tag::String(id) => {
+                if let Some(t) = id.strip_prefix('#') {
+                    data.registries.tag_contains("minecraft:item", t, name)
+                } else {
+                    id_eq_mc(id, name)
+                }
+            }
+            Tag::List(list) => list.iter().any(|x| matches!(x, Tag::String(id) if id_eq_mc(id, name))),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(count_bound) = tag.get("count") {
+        if !int_bounds_matches(count_bound, i32::from(s.count)) {
+            return false;
+        }
+    }
+    if let Some(Tag::Compound(comps)) = tag.get("components") {
+        for (k, v) in comps {
+            let t = ItemTest::Component { id: k.clone(), value: Some(v.clone()), negated: false };
+            if !test_passes(&t, s) {
+                return false;
+            }
+        }
+    }
+    if let Some(Tag::Compound(preds)) = tag.get("predicates") {
+        for (k, v) in preds {
+            let t = ItemTest::Predicate { id: k.clone(), value: v.clone(), negated: false };
+            if !test_passes(&t, s) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn matches(f: &Filter, s: &Stack) -> bool {
+    match f {
+        Filter::Any => true,
+        Filter::Pred(p) => matches_item_predicate(p, s),
+    }
 }
 
 /// `ContainerHelper.clearOrCountMatchingItems` for one stack. `max < 0`
@@ -303,7 +545,107 @@ fn clear_inventory(x: &mut Ctx, slots: &[usize], f: Filter, max: i32) -> CmdResu
     Ok(total)
 }
 
-/// `EnchantCommand.enchant`: applies an enchantment to each target's main hand item.
+/// `(short_name, max_level, supported_items_tag, exclusive_set_tag)` from Vanilla 26.3 `enchantment/*.json`.
+const ENCHANT_RULES: &[(&str, i32, &str, Option<&str>)] = &[
+    ("aqua_affinity", 1, "enchantable/head_armor", None),
+    ("bane_of_arthropods", 5, "enchantable/weapon", Some("exclusive_set/damage")),
+    ("binding_curse", 1, "enchantable/equippable", None),
+    ("blast_protection", 4, "enchantable/armor", Some("exclusive_set/armor")),
+    ("breach", 4, "enchantable/mace", Some("exclusive_set/damage")),
+    ("channeling", 1, "enchantable/trident", None),
+    ("density", 5, "enchantable/mace", Some("exclusive_set/damage")),
+    ("depth_strider", 3, "enchantable/foot_armor", Some("exclusive_set/boots")),
+    ("efficiency", 5, "enchantable/mining", None),
+    ("feather_falling", 4, "enchantable/foot_armor", None),
+    ("fire_aspect", 2, "enchantable/fire_aspect", None),
+    ("fire_protection", 4, "enchantable/armor", Some("exclusive_set/armor")),
+    ("flame", 1, "enchantable/bow", None),
+    ("fortune", 3, "enchantable/mining_loot", Some("exclusive_set/mining")),
+    ("frost_walker", 2, "enchantable/foot_armor", Some("exclusive_set/boots")),
+    ("impaling", 5, "enchantable/trident", Some("exclusive_set/damage")),
+    ("infinity", 1, "enchantable/bow", Some("exclusive_set/bow")),
+    ("knockback", 2, "enchantable/melee_weapon", None),
+    ("looting", 3, "enchantable/melee_weapon", None),
+    ("loyalty", 3, "enchantable/trident", None),
+    ("luck_of_the_sea", 3, "enchantable/fishing", None),
+    ("lunge", 3, "enchantable/lunge", None),
+    ("lure", 3, "enchantable/fishing", None),
+    ("mending", 1, "enchantable/durability", None),
+    ("multishot", 1, "enchantable/crossbow", Some("exclusive_set/crossbow")),
+    ("piercing", 4, "enchantable/crossbow", Some("exclusive_set/crossbow")),
+    ("power", 5, "enchantable/bow", None),
+    ("projectile_protection", 4, "enchantable/armor", Some("exclusive_set/armor")),
+    ("protection", 4, "enchantable/armor", Some("exclusive_set/armor")),
+    ("punch", 2, "enchantable/bow", None),
+    ("quick_charge", 3, "enchantable/crossbow", None),
+    ("respiration", 3, "enchantable/head_armor", None),
+    ("riptide", 3, "enchantable/trident", Some("exclusive_set/riptide")),
+    ("sharpness", 5, "enchantable/sharp_weapon", Some("exclusive_set/damage")),
+    ("silk_touch", 1, "enchantable/mining_loot", Some("exclusive_set/mining")),
+    ("smite", 5, "enchantable/weapon", Some("exclusive_set/damage")),
+    ("soul_speed", 3, "enchantable/foot_armor", None),
+    ("sweeping_edge", 3, "enchantable/sweeping", None),
+    ("swift_sneak", 3, "enchantable/leg_armor", None),
+    ("thorns", 3, "enchantable/armor", None),
+    ("unbreaking", 3, "enchantable/durability", None),
+    ("vanishing_curse", 1, "enchantable/vanishing", None),
+    ("wind_burst", 3, "enchantable/mace", None),
+];
+
+fn enchant_rule(short: &str) -> Option<(i32, &'static str, Option<&'static str>)> {
+    ENCHANT_RULES
+        .iter()
+        .find(|&&(name, _, _, _)| name == short)
+        .map(|&(_, max_lvl, sup_tag, excl)| (max_lvl, sup_tag, excl))
+}
+
+fn enchant_compatible_with_stack(st: &Stack, ench_short: &str, sup_tag: &str, excl_set: Option<&str>) -> bool {
+    let data = rine_data::get();
+    let Some(item_info) = data.items.get(st.item) else { return false };
+    let item_short = item_info.name.strip_prefix("minecraft:").unwrap_or(&item_info.name);
+    // `Enchantment.canEnchant(ItemStack)`: supported_items tag check (books cannot be enchanted via /enchant in vanilla)
+    if !data.registries.tag_contains("minecraft:item", sup_tag, item_short) {
+        return false;
+    }
+    // `EnchantmentHelper.isEnchantmentCompatible`: check existing enchantments on the item
+    let c = components::ids();
+    if let Some(Tag::Compound(existing)) = st.component_nbt(c.enchantments) {
+        for (other_key, _) in existing {
+            let other_short = other_key.strip_prefix("minecraft:").unwrap_or(other_key);
+            if other_short == ench_short {
+                // Vanilla `Enchantment.areCompatible`: same enchantment is incompatible with itself in /enchant!
+                return false;
+            }
+            // Exclusive sets (and riptide vs loyalty/channeling, infinity vs mending)
+            let other_excl = enchant_rule(other_short).and_then(|(_, _, e)| e);
+            if let (Some(a), Some(b)) = (excl_set, other_excl) {
+                if a == b {
+                    return false;
+                }
+            }
+            if (ench_short == "riptide" && matches!(other_short, "loyalty" | "channeling"))
+                || (other_short == "riptide" && matches!(ench_short, "loyalty" | "channeling"))
+                || (ench_short == "infinity" && other_short == "mending")
+                || (other_short == "infinity" && ench_short == "mending")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn item_display_name(st: &Stack) -> Text {
+    let name = rine_data::get()
+        .items
+        .get(st.item)
+        .map(|i| i.name.strip_prefix("minecraft:").unwrap_or(&i.name))
+        .unwrap_or("air");
+    Text::key(format!("item.minecraft.{name}"))
+}
+
+/// `EnchantCommand.enchant`: applies an enchantment to each living target's main hand item,
+/// validating max level, item compatibility, and conflicting enchantments.
 fn enchant(x: &mut Ctx) -> CmdResult<i32> {
     let eids = x.entities("targets")?;
     let ench_raw = x.id("enchantment").to_string();
@@ -312,52 +654,94 @@ fn enchant(x: &mut Ctx) -> CmdResult<i32> {
     if ench_reg.and_then(|r| r.id(&ench_full)).is_none() {
         return Err(CmdError::tr("argument.resource.not_found", vec![lit(&ench_full), lit("minecraft:enchantment")]));
     }
+    let short = ench_full.strip_prefix("minecraft:").unwrap_or(&ench_full);
+    let (max_level, sup_tag, excl_set) = enchant_rule(short).unwrap_or((1, "enchantable/durability", None));
     let level = x.int_or("level", 1);
-    if !(1..=255).contains(&level) {
-        return Err(CmdError::tr("commands.enchant.failed.level", vec![lit(level), lit(255)]));
+    if level > max_level {
+        return Err(CmdError::tr("commands.enchant.failed.level", vec![lit(level), lit(max_level)]));
     }
     let single = eids.len() == 1;
     let c = components::ids();
     let mut enchanted = 0i32;
-    let mut last_slot = 0usize;
+    let mut last_eid = 0i32;
     for &eid in &eids {
-        match x.g.by_eid.get(&eid).copied() {
-            Some(slot) => {
-                let held_idx = match x.g.players.get(slot).and_then(|p| p.as_ref()) {
-                    Some(p) => 36 + p.held as usize,
-                    None => continue,
-                };
-                let is_empty = x.g.players.get(slot).and_then(|p| p.as_ref()).is_none_or(|p| p.inv.slots[held_idx].is_empty());
-                if is_empty {
-                    if single {
-                        return Err(CmdError::tr("commands.enchant.failed.itemless", vec![lit(select::plain_name(x.g, eid))]));
-                    }
-                    continue;
+        if let Some(&slot) = x.g.by_eid.get(&eid) {
+            let held_idx = match x.g.players.get(slot).and_then(|p| p.as_ref()) {
+                Some(p) => 36 + p.held as usize,
+                None => continue,
+            };
+            let stack_clone = match x.g.players.get(slot).and_then(|p| p.as_ref()) {
+                Some(p) => p.inv.slots[held_idx].clone(),
+                None => continue,
+            };
+            if stack_clone.is_empty() {
+                if single {
+                    return Err(CmdError::tr("commands.enchant.failed.itemless", vec![lit(select::plain_name(x.g, eid))]));
                 }
-                if let Some(p) = x.g.player(slot) {
-                    let s = &mut p.inv.slots[held_idx];
+                continue;
+            }
+            if !enchant_compatible_with_stack(&stack_clone, short, sup_tag, excl_set) {
+                if single {
+                    return Err(CmdError::tr("commands.enchant.failed.incompatible", vec![item_display_name(&stack_clone)]));
+                }
+                continue;
+            }
+            if let Some(p) = x.g.player(slot) {
+                let s = &mut p.inv.slots[held_idx];
+                let mut enchs = match s.component_nbt(c.enchantments) {
+                    Some(Tag::Compound(f)) => Tag::Compound(f.clone()),
+                    _ => Tag::compound(),
+                };
+                enchs.put(&ench_full, Tag::Int(level));
+                s.set_component_nbt(c.enchantments, enchs);
+            }
+            sync_inventory(x.g, slot);
+            enchanted += 1;
+            last_eid = eid;
+        } else if let Some(midx) = x.g.entities.slot_of(eid) {
+            let mob_item = match &x.g.entities.list[midx].kind {
+                crate::game::entity::Kind::Mob(m) => Some(m.equip.as_deref().map_or(Stack::EMPTY, |eq| eq.slots[0].clone())),
+                _ => None,
+            };
+            let Some(st) = mob_item else {
+                if single {
+                    return Err(CmdError::tr("commands.enchant.failed.entity", vec![lit(select::plain_name(x.g, eid))]));
+                }
+                continue;
+            };
+            if st.is_empty() {
+                if single {
+                    return Err(CmdError::tr("commands.enchant.failed.itemless", vec![lit(select::plain_name(x.g, eid))]));
+                }
+                continue;
+            }
+            if !enchant_compatible_with_stack(&st, short, sup_tag, excl_set) {
+                if single {
+                    return Err(CmdError::tr("commands.enchant.failed.incompatible", vec![item_display_name(&st)]));
+                }
+                continue;
+            }
+            if let crate::game::entity::Kind::Mob(m) = &mut x.g.entities.list[midx].kind {
+                if let Some(eq) = m.equip.as_deref_mut() {
+                    let s = &mut eq.slots[0];
                     let mut enchs = match s.component_nbt(c.enchantments) {
                         Some(Tag::Compound(f)) => Tag::Compound(f.clone()),
                         _ => Tag::compound(),
                     };
                     enchs.put(&ench_full, Tag::Int(level));
                     s.set_component_nbt(c.enchantments, enchs);
-                }
-                sync_inventory(x.g, slot);
-                enchanted += 1;
-                last_slot = slot;
-            }
-            None => {
-                if single {
-                    return Err(CmdError::tr("commands.enchant.failed.entity", vec![lit(select::plain_name(x.g, eid))]));
+                    eq.dirty_mask |= 1;
                 }
             }
+            enchanted += 1;
+            last_eid = eid;
+        } else if single {
+            return Err(CmdError::tr("commands.enchant.failed.entity", vec![lit(select::plain_name(x.g, eid))]));
         }
     }
     if enchanted == 0 {
         return Err(CmdError::key("commands.enchant.failed"));
     }
-    let short = ench_full.strip_prefix("minecraft:").unwrap_or(&ench_full);
     let ench_name = if level == 1 {
         Text::key(format!("enchantment.minecraft.{short}"))
     } else {
@@ -366,7 +750,7 @@ fn enchant(x: &mut Ctx) -> CmdResult<i32> {
             .push(Text::key(format!("enchantment.level.{level}")))
     };
     let msg = if enchanted == 1 {
-        Text::tr("commands.enchant.success.single", vec![ench_name, x.player_name(last_slot)])
+        Text::tr("commands.enchant.success.single", vec![ench_name, x.name_of(last_eid)])
     } else {
         Text::tr("commands.enchant.success.multiple", vec![ench_name, lit(enchanted)])
     };

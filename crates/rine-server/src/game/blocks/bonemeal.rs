@@ -47,12 +47,22 @@ struct T {
     fern_upper: u16,
     /// `BlockTags.SUPPORTS_VEGETATION` by block id.
     supports_vegetation: Vec<bool>,
+    /// `BlockTags.WALL_CORALS` default states (waterlogged=true) and block-id mask.
+    wall_corals: Vec<u16>,
+    is_wall_coral: Vec<bool>,
+    /// `BlockTags.UNDERWATER_BONEMEALS` default states (waterlogged=true where applicable).
+    underwater_bonemeals: Vec<u16>,
+    /// `BiomeTags.PRODUCES_CORALS_FROM_BONEMEAL` by synced biome id.
+    produces_corals_biome: Vec<bool>,
+    seagrass_state: u16,
+    magma_block: u16,
 }
 
 fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
     T_.get_or_init(|| {
-        let n = rine_data::get().blocks.blocks.len();
+        let reg_data = rine_data::get();
+        let n = reg_data.blocks.blocks.len();
         let mut flower_bed = vec![false; n];
         for name in ["pink_petals", "wildflowers"] {
             let id = block_id(name) as usize;
@@ -67,8 +77,42 @@ fn t() -> &'static T {
                 tall_flower[id] = true;
             }
         }
-        let d = &rine_data::get().blocks;
+        let d = &reg_data.blocks;
         let half = |name: &str, h: &str| d.parse_state(&format!("minecraft:{name}[half={h}]")).unwrap_or_else(|| default_state(name));
+        let is_wall_coral = block_tag("wall_corals");
+        let mut wall_corals = Vec::new();
+        for (bid, &yes) in is_wall_coral.iter().enumerate() {
+            if yes {
+                let mut st = d.blocks[bid].default_state as u16;
+                st = setb(st, Pr::Waterlogged, true);
+                wall_corals.push(st);
+            }
+        }
+        let mut underwater_bonemeals = Vec::new();
+        for (bid, &yes) in block_tag("underwater_bonemeals").iter().enumerate() {
+            if yes {
+                let mut st = d.blocks[bid].default_state as u16;
+                if super::props::has(st, Pr::Waterlogged) {
+                    st = setb(st, Pr::Waterlogged, true);
+                }
+                underwater_bonemeals.push(st);
+            }
+        }
+        let n_biomes = reg_data.registries.synced("minecraft:worldgen/biome").entries.len().max(256);
+        let mut produces_corals_biome = vec![false; n_biomes];
+        if let Some(members) = reg_data.registries.tag("minecraft:worldgen/biome", "produces_corals_from_bonemeal") {
+            for bname in members {
+                if let Some(id) = reg_data.registries.id("minecraft:worldgen/biome", bname) {
+                    if let Some(slot) = produces_corals_biome.get_mut(id as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        } else if let Some(id) = reg_data.registries.id("minecraft:worldgen/biome", "minecraft:warm_ocean") {
+            if let Some(slot) = produces_corals_biome.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
         T {
             flower_bed,
             tall_flower,
@@ -87,6 +131,12 @@ fn t() -> &'static T {
             fern_lower: half("large_fern", "lower"),
             fern_upper: half("large_fern", "upper"),
             supports_vegetation: block_tag("supports_vegetation"),
+            wall_corals,
+            is_wall_coral,
+            underwater_bonemeals,
+            produces_corals_biome,
+            seagrass_state: default_state("seagrass"),
+            magma_block: block_id("magma_block"),
         }
     })
 }
@@ -333,6 +383,73 @@ fn lichen_spread_random<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
             return;
         }
     }
+}
+
+/// Vanilla `BoneMealItem.growWaterPlant`: grows seagrass (and corals in warm oceans)
+/// inside water source blocks around `pos`. Returns `true` if `pos` is a full water block.
+pub fn grow_water_plant<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, clicked_face: Option<u8>, rng: &mut Rng) -> bool {
+    let t = t();
+    let cur = l.get(pos);
+    if block_of(cur) != t.water || geti(cur, Pr::Level) != 0 {
+        return false;
+    }
+    let blocks = &rine_data::get().blocks;
+    const HORIZ: [u8; 4] = [NORTH, SOUTH, WEST, EAST];
+    let can_survive_water = |l: &L, st: u16, p: BlockPos| -> bool {
+        let blk = block_of(st);
+        if t.is_wall_coral.get(blk as usize).copied().unwrap_or(false) {
+            let facing = data::get(st, data::P::Facing);
+            data::sturdy(l.get(rel(p, data::opposite(facing))), facing)
+        } else {
+            let below = l.get(p.offset(0, -1, 0));
+            data::sturdy(below, UP) && block_of(below) != t.magma_block
+        }
+    };
+
+    'outer: for j in 0..128 {
+        let mut test_pos = pos;
+        let mut state_to_grow = t.seagrass_state;
+        for _ in 0..(j / 16) {
+            let dx = rng.next_int(3) - 1;
+            let dy = (rng.next_int(3) - 1) * rng.next_int(3) / 2;
+            let dz = rng.next_int(3) - 1;
+            test_pos = test_pos.offset(dx, dy, dz);
+            if blocks.has(l.get(test_pos), rine_data::blocks::flag::FULL_CUBE) {
+                continue 'outer;
+            }
+        }
+        let bid = l.biome(test_pos) as usize;
+        if t.produces_corals_biome.get(bid).copied().unwrap_or(false) {
+            if j == 0 && clicked_face.is_some_and(|f| f >= NORTH) && !t.wall_corals.is_empty() {
+                let pick = t.wall_corals[rng.next_int(t.wall_corals.len() as i32) as usize];
+                state_to_grow = data::set(pick, data::P::Facing, clicked_face.unwrap_or(NORTH));
+            } else if rng.next_int(4) == 0 && !t.underwater_bonemeals.is_empty() {
+                state_to_grow = t.underwater_bonemeals[rng.next_int(t.underwater_bonemeals.len() as i32) as usize];
+            }
+        }
+        if t.is_wall_coral.get(block_of(state_to_grow) as usize).copied().unwrap_or(false) {
+            for _ in 0..4 {
+                if can_survive_water(l, state_to_grow, test_pos) {
+                    break;
+                }
+                let dir = HORIZ[rng.next_int(4) as usize];
+                state_to_grow = data::set(state_to_grow, data::P::Facing, dir);
+            }
+        }
+        if can_survive_water(l, state_to_grow, test_pos) {
+            let test_st = l.get(test_pos);
+            if block_of(test_st) == t.water && geti(test_st, Pr::Level) == 0 {
+                engine::set_block(rs, l, test_pos, state_to_grow, fl::ALL, UPDATE_LIMIT);
+            } else if block_of(test_st) == t.seagrass
+                && block_of(l.get(test_pos.offset(0, 1, 0))) == t.water
+                && rng.next_int(10) == 0
+            {
+                engine::set_block(rs, l, test_pos, t.tall_lower, fl::CLIENTS, UPDATE_LIMIT);
+                engine::set_block(rs, l, test_pos.offset(0, 1, 0), t.tall_upper, fl::CLIENTS, UPDATE_LIMIT);
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -638,5 +755,40 @@ mod tests {
             }
         }
         assert!(hit, "a water source takes the lichen");
+    }
+
+    #[test]
+    fn grow_water_plant_spawns_seagrass_and_warm_ocean_corals() {
+        rine_data::init();
+        let p = at();
+        let mut rs = Rs::default();
+        let mut w = World::default();
+        let mut rng = Rng::new(7);
+        for x in -3..=3 {
+            for z in -3..=3 {
+                w.put(BlockPos { x, y: 63, z }, default_state("sand"));
+                w.put(BlockPos { x, y: 64, z }, default_state("water"));
+                w.put(BlockPos { x, y: 65, z }, default_state("water"));
+            }
+        }
+        assert!(grow_water_plant(&mut rs, &mut w, p, Some(UP), &mut rng));
+        assert!(
+            w.cells.values().any(|&s| block_of(s) == t().seagrass || block_of(s) == block_of(t().tall_lower)),
+            "underwater bonemeal should grow seagrass"
+        );
+
+        // Warm ocean produces corals too
+        let mut w2 = World::default();
+        w2.biome = rine_data::get().registries.id("minecraft:worldgen/biome", "minecraft:warm_ocean").unwrap() as u8;
+        for x in -3..=3 {
+            for z in -3..=3 {
+                w2.put(BlockPos { x, y: 63, z }, default_state("sand"));
+                w2.put(BlockPos { x, y: 64, z }, default_state("water"));
+            }
+        }
+        let mut rng2 = Rng::new(11);
+        assert!(grow_water_plant(&mut rs, &mut w2, p, Some(UP), &mut rng2));
+        let coral_or_seagrass = w2.cells.values().filter(|&&s| block_of(s) != t().water && block_of(s) != block_id("sand")).count();
+        assert!(coral_or_seagrass > 0, "warm ocean underwater bonemeal should grow plants/corals");
     }
 }

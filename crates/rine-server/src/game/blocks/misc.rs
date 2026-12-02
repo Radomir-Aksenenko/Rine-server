@@ -360,6 +360,18 @@ pub fn turtle_hatch_chance(day_time: i64) -> f32 {
     }
 }
 
+/// Spawns a baby mob in `dim` at `pos` with `is_baby = true, baby_age = -24_000`.
+fn spawn_baby_mob(g: &mut crate::game::Game, dim: rine_world::DimensionId, entity_name: &str, pos: [f64; 3]) {
+    let Some(ty) = rine_data::get().entities.id(entity_name).map(|v| v as u16) else { return };
+    let eid = crate::game::entity::spawn_mob_in(g, dim, ty, pos);
+    if let Some(si) = g.entities.slot_of(eid) {
+        if let crate::game::entity::Kind::Mob(m) = &mut g.entities.list[si].kind {
+            m.is_baby = true;
+            m.baby_age = -24_000;
+        }
+    }
+}
+
 fn turtle_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut Rng) {
     let chance = turtle_hatch_chance(l.day_time());
     // vanilla: `shouldUpdateHatchLevel(level, pos) && onSand(level, pos)`
@@ -371,8 +383,16 @@ fn turtle_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rn
     if hatch < 2 {
         set_clients(rs, l, pos, seti(st, Pr::Hatch, hatch + 1));
     } else {
-        // TODO(entities): one baby turtle per egg (age -24000, home at pos)
+        let eggs = geti(st, Pr::Eggs).max(1);
+        let dim = l.dim();
         engine::remove_block(rs, l, pos, false);
+        for i in 0..eggs {
+            l.level_event(2001, pos, st as i32);
+            let at = [pos.x as f64 + 0.3 + i as f64 * 0.2, pos.y as f64, pos.z as f64 + 0.3];
+            if let Some(g) = l.game() {
+                spawn_baby_mob(g, dim, "turtle", at);
+            }
+        }
     }
 }
 
@@ -403,8 +423,11 @@ fn sniffer_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     if geti(st, Pr::Hatch) != 2 {
         set_clients(rs, l, pos, seti(st, Pr::Hatch, geti(st, Pr::Hatch) + 1));
     } else {
-        // TODO(entities): baby sniffer at the block centre
+        let dim = l.dim();
         engine::destroy_block(rs, l, pos, false, UPDATE_LIMIT);
+        if let Some(g) = l.game() {
+            spawn_baby_mob(g, dim, "sniffer", [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5]);
+        }
     }
 }
 
@@ -422,8 +445,11 @@ fn ghast_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
         if h != 3 {
             set_clients(rs, l, pos, seti(st, Pr::Hydration, h + 1));
         } else {
-            // TODO(entities): happy ghast baby (`spawnGhastling`); the block is removed
+            let dim = l.dim();
             engine::remove_block(rs, l, pos, false);
+            if let Some(g) = l.game() {
+                spawn_baby_mob(g, dim, "happy_ghast", [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]);
+            }
         }
     } else if h > 0 {
         set_clients(rs, l, pos, seti(st, Pr::Hydration, h - 1));
@@ -690,6 +716,25 @@ fn find_root<L: Lvl>(l: &L, pos: BlockPos, st: u16) -> Option<BlockPos> {
     let me = block_of(st);
     let tip = tip_dir(st);
     walk(l, pos, -dy_of(tip), 11, |s| block_of(s) == me && tip_dir(s) == tip, |s| block_of(s) != me)
+}
+
+/// `SpeleothemBlock.getStateForPlacement` (`pointed_dripstone`, `sulfur_spike`).
+pub fn speleothem_placement<L: Lvl>(l: &L, st: u16, pos: BlockPos, ctx: &super::PlaceCtx) -> Option<u16> {
+    let me = block_of(st);
+    // `Direction.getFacingAxis(player, Y).getOpposite()`: looking up (`pitch < 0`) -> DOWN (stalactite), else UP (stalagmite).
+    let default_tip = if ctx.pitch < 0.0 { DOWN } else { UP };
+    let tip = if valid_placement(l, pos, default_tip, me) {
+        default_tip
+    } else if valid_placement(l, pos, data::opposite(default_tip), me) {
+        data::opposite(default_tip)
+    } else {
+        return None;
+    };
+    let t = t();
+    let merge = !ctx.sneaking;
+    let thick = calc_thickness(l, pos, me, tip, merge);
+    let st = setv(st, Pr::VerticalDirection, if tip == UP { t.v_up } else { t.v_down });
+    Some(setv(st, Pr::Thickness, thick))
 }
 
 /// `SpeleothemBlock.isValidSpeleothemPlacement`.
@@ -1032,10 +1077,7 @@ pub fn update_shape<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, dir:
             }
         }
         Beh::Speleothem => speleothem_update_shape(rs, l, st, pos, dir),
-        Beh::DriedGhast => {
-            // TODO(fluid): waterlogged ghast schedules a water fluid tick (not in the engine yet)
-            st
-        }
+        Beh::DriedGhast => st,
         Beh::SporeBlossom => {
             if dir == UP && !spore_can_survive(l, pos) {
                 0

@@ -16,7 +16,7 @@ use rine_command::{CmdError, CmdResult, Context, Reader};
 use rine_protocol::buf::{BlockPos, Writer};
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::{hover_text, Text};
-use rine_world::ChunkPos;
+use rine_world::{ChunkPos, DimensionId};
 
 /// `NbtPath.MAX_DEPTH`.
 const MAX_DEPTH: usize = 512;
@@ -25,7 +25,7 @@ const MAX_DEPTH: usize = 512;
 #[derive(Clone, Debug)]
 pub enum DataTarget {
     Entity(i32),
-    Block([i32; 3]),
+    Block(DimensionId, [i32; 3]),
     Storage(String),
 }
 
@@ -36,8 +36,8 @@ pub fn register(c: &mut Commands) {
     }
 }
 
-fn has_block_entity(g: &Game, pos: [i32; 3]) -> bool {
-    let Some(slot) = g.world.chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4)) else { return false };
+fn has_block_entity_in(g: &Game, dim: DimensionId, pos: [i32; 3]) -> bool {
+    let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4)) else { return false };
     let (lx, lz) = ((pos[0] & 15) as u8, (pos[2] & 15) as u8);
     slot.chunk.block_entities.iter().any(|b| b.x == lx && b.z == lz && b.y as i32 == pos[1])
 }
@@ -48,11 +48,12 @@ pub fn target(x: &mut Ctx, kind: &str, arg: &str) -> CmdResult<DataTarget> {
     match kind {
         "entity" => Ok(DataTarget::Entity(x.entity(arg)?)),
         "block" => {
+            let dim = x.src.dim_id();
             let p = x.block_pos(arg)?;
-            if !has_block_entity(x.g, p) {
+            if !has_block_entity_in(x.g, dim, p) {
                 return Err(CmdError::key("commands.data.block.invalid"));
             }
-            Ok(DataTarget::Block(p))
+            Ok(DataTarget::Block(dim, p))
         }
         _ => Ok(DataTarget::Storage(x.id(arg).to_string())),
     }
@@ -63,8 +64,8 @@ pub fn with_data<R>(g: &Game, t: &DataTarget, f: impl FnOnce(&Tag) -> R) -> R {
     static EMPTY: Tag = Tag::Compound(Vec::new());
     match t {
         DataTarget::Entity(e) => f(&entity_nbt(g, *e)),
-        DataTarget::Block(p) => {
-            let tag = block_entity_nbt(g, *p).unwrap_or_else(Tag::compound);
+        DataTarget::Block(dim, p) => {
+            let tag = block_entity_nbt_in(g, *dim, *p).unwrap_or_else(Tag::compound);
             f(&tag)
         }
         DataTarget::Storage(id) => f(g.cs.storage.get(id).unwrap_or(&EMPTY)),
@@ -75,7 +76,7 @@ pub fn with_data<R>(g: &Game, t: &DataTarget, f: impl FnOnce(&Tag) -> R) -> R {
 pub fn get_data(g: &Game, t: &DataTarget) -> CmdResult<Tag> {
     Ok(match t {
         DataTarget::Entity(e) => entity_nbt(g, *e),
-        DataTarget::Block(p) => block_entity_nbt(g, *p).unwrap_or_else(Tag::compound),
+        DataTarget::Block(dim, p) => block_entity_nbt_in(g, *dim, *p).unwrap_or_else(Tag::compound),
         DataTarget::Storage(id) => g.cs.storage.get(id).cloned().unwrap_or_else(Tag::compound),
     })
 }
@@ -84,8 +85,8 @@ pub fn get_data(g: &Game, t: &DataTarget) -> CmdResult<Tag> {
 pub fn set_data(g: &mut Game, t: &DataTarget, tag: Tag) -> CmdResult<()> {
     match t {
         DataTarget::Entity(e) => set_entity(g, *e, tag),
-        DataTarget::Block(p) => {
-            set_block(g, *p, tag);
+        DataTarget::Block(dim, p) => {
+            set_block_in(g, *dim, *p, tag);
             Ok(())
         }
         DataTarget::Storage(id) => {
@@ -95,10 +96,15 @@ pub fn set_data(g: &mut Game, t: &DataTarget, tag: Tag) -> CmdResult<()> {
     }
 }
 
-/// `BlockEntity.saveWithFullMetadata` of the block entity at `pos`
-/// (`None` when there is no block entity).
+/// `BlockEntity.saveWithFullMetadata` of the block entity at `pos` in the Overworld.
 pub fn block_entity_nbt(g: &Game, pos: [i32; 3]) -> Option<Tag> {
-    let slot = g.world.chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4))?;
+    block_entity_nbt_in(g, DimensionId::Overworld, pos)
+}
+
+/// `BlockEntity.saveWithFullMetadata` of the block entity at `pos` in `dim`
+/// (`None` when there is no block entity).
+pub fn block_entity_nbt_in(g: &Game, dim: DimensionId, pos: [i32; 3]) -> Option<Tag> {
+    let slot = g.dim_world(dim).chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4))?;
     let be = slot.chunk.block_entities.iter().find(|b| b.x as i32 == pos[0] & 15 && b.z as i32 == pos[2] & 15 && b.y as i32 == pos[1])?;
     let mut t = be.nbt.clone().unwrap_or_else(Tag::compound);
     let ty = crate::game::blockent::type_name_str(be.type_id);
@@ -107,14 +113,48 @@ pub fn block_entity_nbt(g: &Game, pos: [i32; 3]) -> Option<Tag> {
         let comps = v.iter().find(|(k, _)| k == "components").map(|(_, c)| c.clone()).unwrap_or_else(Tag::compound);
         v.retain(|(k, _)| !matches!(k.as_str(), "x" | "y" | "z" | "id" | "components"));
         v.insert(0, ("components".into(), comps));
-        if let Some(items) = crate::game::containers::block_items(rine_protocol::buf::BlockPos::new(pos[0], pos[1], pos[2])) {
+        let bp = rine_protocol::buf::BlockPos::new(pos[0], pos[1], pos[2]);
+        if let Some(items) = crate::game::containers::block_items_in(dim, bp) {
             v.retain(|(k, _)| k != "Items");
             v.push(("Items".into(), items_tag(&items)));
+        }
+        if let Some(last) = crate::game::containers::bookshelf_last_slot_in(dim, bp) {
+            v.retain(|(k, _)| k != "last_interacted_slot");
+            v.push(("last_interacted_slot".into(), Tag::Int(last)));
+        }
+        if let Some((disabled, trig, ticks)) = crate::game::containers::crafter_data_in(dim, bp) {
+            v.retain(|(k, _)| !matches!(k.as_str(), "disabled_slots" | "triggered" | "crafting_ticks_remaining"));
+            v.push(("crafting_ticks_remaining".into(), Tag::Int(ticks)));
+            v.push(("disabled_slots".into(), Tag::IntArray(disabled)));
+            v.push(("triggered".into(), Tag::Int(trig)));
+        }
+        if let Some((book_tag, page)) = crate::game::containers::lectern_data_in(dim, bp) {
+            v.retain(|(k, _)| k != "Book" && k != "Page");
+            if let Some(bt) = book_tag {
+                v.push(("Book".into(), bt));
+                v.push(("Page".into(), Tag::Int(page)));
+            }
+        }
+        if let Some((levels, primary, secondary)) = crate::game::containers::beacon_data_in(dim, bp) {
+            v.retain(|(k, _)| !matches!(k.as_str(), "Levels" | "primary_effect" | "secondary_effect"));
+            v.push(("Levels".into(), Tag::Int(levels)));
+            if let Some(p) = primary {
+                v.push(("primary_effect".into(), Tag::String(p.to_string())));
+            }
+            if let Some(s) = secondary {
+                v.push(("secondary_effect".into(), Tag::String(s.to_string())));
+            }
         }
         // fields a fresh block entity of this type saves
         let short = ty.strip_prefix("minecraft:").unwrap_or(&ty);
         let defaults: &[(&str, fn() -> Tag)] = match short {
-            "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper" | "crafter" => &[("Items", || Tag::List(Vec::new()))],
+            "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper" => &[("Items", || Tag::List(Vec::new()))],
+            "crafter" => &[
+                ("crafting_ticks_remaining", || Tag::Int(0)),
+                ("Items", || Tag::List(Vec::new())),
+                ("disabled_slots", || Tag::IntArray(Vec::new())),
+                ("triggered", || Tag::Int(0)),
+            ],
             "hopper" => &[("TransferCooldown", || Tag::Int(-1)), ("Items", || Tag::List(Vec::new()))],
             "furnace" | "smoker" | "blast_furnace" => &[
                 ("lit_total_time", || Tag::Int(0)),
@@ -130,14 +170,19 @@ pub fn block_entity_nbt(g: &Game, pos: [i32; 3]) -> Option<Tag> {
                 ("back_text", crate::game::blocks::signs::fresh_side_tag),
                 ("is_waxed", || Tag::Byte(0)),
             ],
+            "chiseled_bookshelf" => &[
+                ("Items", || Tag::List(Vec::new())),
+                ("last_interacted_slot", || Tag::Int(-1)),
+            ],
             "brewing_stand" => &[
                 ("Fuel", || Tag::Int(0)),
                 ("speed_multiplier", || Tag::Float(1.0)),
                 ("Items", || Tag::List(Vec::new())),
-                ("BrewTime", || Tag::Short(0)),
+                ("BrewTime", || Tag::Int(0)),
                 ("total_brew_time", || Tag::Int(0)),
                 ("total_fuel", || Tag::Int(0)),
             ],
+            "beacon" => &[("Levels", || Tag::Int(0))],
             _ => &[],
         };
         for (k, f) in defaults {
@@ -196,7 +241,7 @@ pub fn entity_nbt(g: &Game, eid: i32) -> Tag {
                 ("walkSpeed".into(), Tag::Float(0.1)),
             ]),
         );
-        put(&mut out, "Dimension", Tag::String("minecraft:overworld".into()));
+        put(&mut out, "Dimension", Tag::String(p.dim.key().into()));
     } else if let Some(e) = g.entities.get(eid) {
         return crate::game::entity_data::save(e, meta);
     }
@@ -251,9 +296,10 @@ pub fn resolve_nbt_component(g: &Game, src: &Source, fields: &[(String, Tag)], e
     // DataSource.getData
     let sources: Vec<Tag> = if let Some(Tag::String(b)) = get("block") {
         let Ok(c) = coords::parse_block_pos(&mut Reader::new(b)) else { return Ok(Text::empty()) };
+        let dim = src.dim_id();
         let pos = c.block_pos(&select::pose(g, src));
-        if g.world.is_loaded(pos[0], pos[2]) {
-            block_entity_nbt(g, pos).into_iter().collect()
+        if g.dim_world(dim).is_loaded(pos[0], pos[2]) {
+            block_entity_nbt_in(g, dim, pos).into_iter().collect()
         } else {
             Vec::new()
         }
@@ -793,7 +839,7 @@ fn merge_compound_changed(dst: &mut Tag, src: &Tag) -> bool {
 fn modified_msg(g: &Game, t: &DataTarget) -> Text {
     match t {
         DataTarget::Entity(e) => Text::tr("commands.data.entity.modified", vec![feedback::display_name(g, *e)]),
-        DataTarget::Block(p) => Text::tr("commands.data.block.modified", vec![lit(p[0]), lit(p[1]), lit(p[2])]),
+        DataTarget::Block(_, p) => Text::tr("commands.data.block.modified", vec![lit(p[0]), lit(p[1]), lit(p[2])]),
         DataTarget::Storage(id) => Text::tr("commands.data.storage.modified", vec![lit(id)]),
     }
 }
@@ -802,7 +848,7 @@ fn query_msg(g: &Game, t: &DataTarget, tag: &Tag) -> Text {
     let pretty = to_pretty_text(tag);
     match t {
         DataTarget::Entity(e) => Text::tr("commands.data.entity.query", vec![feedback::display_name(g, *e), pretty]),
-        DataTarget::Block(p) => Text::tr("commands.data.block.query", vec![lit(p[0]), lit(p[1]), lit(p[2]), pretty]),
+        DataTarget::Block(_, p) => Text::tr("commands.data.block.query", vec![lit(p[0]), lit(p[1]), lit(p[2]), pretty]),
         DataTarget::Storage(id) => Text::tr("commands.data.storage.query", vec![lit(id), pretty]),
     }
 }
@@ -811,7 +857,7 @@ fn get_msg(g: &Game, t: &DataTarget, path: &NbtPath, scale: f64, value: i32) -> 
     let sc = format!("{scale:.2}");
     match t {
         DataTarget::Entity(e) => Text::tr("commands.data.entity.get", vec![lit(&path.original), feedback::display_name(g, *e), lit(sc), lit(value)]),
-        DataTarget::Block(p) => Text::tr("commands.data.block.get", vec![lit(&path.original), lit(p[0]), lit(p[1]), lit(p[2]), lit(sc), lit(value)]),
+        DataTarget::Block(_, p) => Text::tr("commands.data.block.get", vec![lit(&path.original), lit(p[0]), lit(p[1]), lit(p[2]), lit(sc), lit(value)]),
         DataTarget::Storage(id) => Text::tr("commands.data.storage.get", vec![lit(&path.original), lit(id), lit(sc), lit(value)]),
     }
 }
@@ -875,13 +921,28 @@ fn set_entity(g: &mut Game, eid: i32, tag: Tag) -> CmdResult<()> {
     // type synched data that load can change (item stack, TNT fuse); a falling
     // block's state lives only in the spawn packet, as in vanilla
     let typed = match &ent.kind {
-        crate::game::entity::Kind::Item { stack, .. } => Some(crate::out::Meta::new(eid).item(8, stack).finish()),
-        crate::game::entity::Kind::Tnt { fuse } => Some(crate::out::Meta::new(eid).varint(8, *fuse).finish()),
+        crate::game::entity::Kind::Item { stack, .. } => Some(crate::out::frame(crate::out::Meta::new(eid).item(8, stack).finish())),
+        crate::game::entity::Kind::Tnt { fuse } => Some(crate::out::frame(crate::out::Meta::new(eid).varint(8, *fuse).finish())),
+        crate::game::entity::Kind::Utility(crate::game::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => Some(f.sync_meta_frame(eid)),
         _ => None,
+    };
+    let frame_update = if let crate::game::entity::Kind::Utility(crate::game::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) = &ent.kind {
+        let bp = f.block_pos();
+        Some((ent.dim, rine_protocol::BlockPos::new(bp[0], bp[1], bp[2])))
+    } else {
+        None
     };
     crate::game::track::send_to_trackers(g, eid, &sync);
     if let Some(t) = typed {
-        crate::game::track::send_to_trackers(g, eid, &crate::out::frame(t));
+        crate::game::track::send_to_trackers(g, eid, &t);
+    }
+    if let Some((dim, bp)) = frame_update {
+        let bounds = g.entities.get(eid).and_then(|e| if e.removed { None } else { match &e.kind { crate::game::entity::Kind::Utility(crate::game::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => Some((e.dim, f.bounding_box())), _ => None } });
+        match bounds {
+            Some((d, (min, max))) => g.entities.item_frames.register(eid, d, min, max),
+            None => g.entities.item_frames.unregister(eid),
+        }
+        crate::game::redstone::container_changed(g.dim_world_mut(dim), bp);
     }
     let Some(i) = g.entities.slot_of(eid) else { return Ok(()) };
     let ent = &g.entities.list[i];
@@ -898,19 +959,49 @@ fn set_entity(g: &mut Game, eid: i32, tag: Tag) -> CmdResult<()> {
     Ok(())
 }
 
-/// Stores a block entity's NBT (without x/y/z/id) and sends it to every player
+/// Stores a block entity's NBT (without x/y/z/id) in `dim` and sends it to viewers
 /// (`ClientboundBlockEntityDataPacket`). Keeps `components` when the new tag
 /// does not carry them (`get` does not show them).
-fn set_block(g: &mut Game, pos: [i32; 3], tag: Tag) {
+fn set_block_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], tag: Tag) {
     let Tag::Compound(mut fields) = tag else { return };
     fields.retain(|(k, _)| !matches!(k.as_str(), "x" | "y" | "z" | "id"));
     let bp = rine_protocol::buf::BlockPos::new(pos[0], pos[1], pos[2]);
-    if let Some(old) = crate::game::containers::block_items(bp) {
+    let st_blk = g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
+    if crate::game::blocks::bookshelf::is_bookshelf_state(st_blk) {
+        let items = fields
+            .iter()
+            .find(|(k, _)| k == "Items")
+            .map(|(_, v)| items_from_tag(v, crate::game::blocks::bookshelf::SLOTS))
+            .unwrap_or_else(|| vec![Default::default(); crate::game::blocks::bookshelf::SLOTS]);
+        crate::game::containers::set_block_items_in(g, dim, bp, items);
+        let last = fields
+            .iter()
+            .find(|(k, _)| k == "last_interacted_slot")
+            .and_then(|(_, v)| match v {
+                Tag::Byte(n) => Some(i32::from(*n)),
+                Tag::Short(n) => Some(i32::from(*n)),
+                Tag::Int(n) => Some(*n),
+                Tag::Long(n) => Some(*n as i32),
+                _ => None,
+            })
+            .unwrap_or(crate::game::blocks::bookshelf::DEFAULT_LAST_SLOT);
+        crate::game::containers::set_bookshelf_last_slot_in(g, dim, bp, last);
+        fields.retain(|(k, _)| !matches!(k.as_str(), "Items" | "last_interacted_slot"));
+    } else if crate::game::blocks::crafter::is_crafter_state(st_blk) {
+        let tag = Tag::Compound(fields.clone());
+        crate::game::containers::set_crafter_data_in(g, dim, bp, &tag);
+        fields.retain(|(k, _)| !matches!(k.as_str(), "Items" | "disabled_slots" | "triggered" | "crafting_ticks_remaining"));
+    } else if crate::game::blocks::lectern::is_lectern_state(st_blk) {
+        let tag = Tag::Compound(fields.clone());
+        crate::game::containers::set_lectern_data_in(g, dim, bp, &tag);
+        fields.retain(|(k, _)| k != "Book" && k != "Page");
+    } else if let Some(old) = crate::game::containers::block_items_in(dim, bp) {
         let items = fields.iter().find(|(k, _)| k == "Items").map(|(_, v)| items_from_tag(v, old.len())).unwrap_or_else(|| vec![Default::default(); old.len()]);
-        crate::game::containers::set_block_items(g, bp, items);
+        crate::game::containers::set_block_items_in(g, dim, bp, items);
         fields.retain(|(k, _)| k != "Items");
     }
-    let Some(slot) = g.world.chunks.get_mut(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4)) else { return };
+    let cp = ChunkPos::new(pos[0] >> 4, pos[2] >> 4);
+    let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&cp) else { return };
     let (lx, lz) = ((pos[0] & 15) as u8, (pos[2] & 15) as u8);
     let Some(be) = slot.chunk.block_entities.iter_mut().find(|b| b.x == lx && b.z == lz && b.y as i32 == pos[1]) else { return };
     if !fields.iter().any(|(k, _)| k == "components") {
@@ -930,7 +1021,7 @@ fn set_block(g: &mut Game, pos: [i32; 3], tag: Tag) {
         b.w_varint(type_id as i32);
         nbt.write_network(b);
     });
-    g.broadcast.push(frame);
+    g.send_chunk_viewers_dim(dim, cp, &frame);
 }
 
 #[cfg(test)]

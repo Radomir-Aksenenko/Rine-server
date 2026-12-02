@@ -3,10 +3,15 @@
 mod advancements;
 mod combat_data;
 mod components;
+pub(crate) use components::potion;
+pub(crate) use components::stats;
 mod config;
 mod game;
+pub(crate) use game::entity::ai::systems::trading;
+mod item_drops;
 mod item_use;
 mod net;
+pub(crate) use net::usercache;
 mod out;
 mod playerdata;
 mod stack;
@@ -23,7 +28,17 @@ fn main() -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
     rine_data::init();
     game::blocks::prepare_feature_growth();
-    let config = config::Config::load_or_create("rine.toml");
+    let (config, from_properties) = config::Config::load_auto("rine.toml", "server.properties");
+    let eula_path = std::path::Path::new(config::Eula::FILE_NAME);
+    if from_properties || eula_path.is_file() || std::env::var_os("RINE_CHECK_EULA").is_some() {
+        let eula = config::Eula::load_or_create(eula_path);
+        if !eula.has_agreed() {
+            tracing::warn!("You need to agree to the EULA in order to run the server. Go to eula.txt for more info.");
+            return Ok(());
+        }
+    }
+    let _session_lock = rine_world::level::SessionLock::acquire(std::path::Path::new(&config.world_dir))?;
+    usercache::init(std::path::PathBuf::from(usercache::FILE_NAME));
     out::THRESHOLD.store(config.compression_threshold, Ordering::Relaxed);
     tracing::info!("data loaded in {:?}", t0.elapsed());
 
@@ -53,7 +68,7 @@ fn main() -> anyhow::Result<()> {
         .name("game".into())
         .spawn(move || game.run_with_net(console_rx, net_handles))?;
 
-    net_svc.spawn_auxiliary(&rt, &config, shared.wake.clone());
+    net_svc.spawn_auxiliary(&rt, &config, shared.wake.clone(), running.clone());
     rt.spawn(async move {
         if let Err(e) = net::listen(shared, net_svc).await {
             tracing::error!("listener: {e}");
@@ -77,6 +92,7 @@ fn main() -> anyhow::Result<()> {
         }
     });
     let _ = game_thread.join();
+    game::cmd::commands::players::flush_io();
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
     Ok(())
 }

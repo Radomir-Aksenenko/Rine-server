@@ -6,7 +6,7 @@
 
 use crate::game::world::World;
 use rine_data::blocks::flag;
-use rine_world::{Chunk, ChunkPos, MAX_Y, MIN_Y};
+use rine_world::{Chunk, ChunkPos, MIN_Y};
 use std::sync::OnceLock;
 
 /// Navigation evaluator mode matching vanilla `WalkNodeEvaluator`, `SwimNodeEvaluator`,
@@ -260,8 +260,6 @@ fn classify_state(b: &rine_data::blocks::Blocks, st: u16) -> (PathType, u16, f32
         PathType::DamageFire
     } else if is_lava {
         PathType::Lava
-    } else if is_water {
-        PathType::Water
     } else if name.ends_with("_door") && name != "trapdoor" && !name.ends_with("_trapdoor") {
         f |= PT_DOOR;
         if b.get_prop(st, "open") == Some("true") {
@@ -281,12 +279,12 @@ fn classify_state(b: &rine_data::blocks::Blocks, st: u16) -> (PathType, u16, f32
     } else if name.ends_with("_fence_gate") {
         f |= PT_FENCE_OR_WALL;
         if b.get_prop(st, "open") == Some("true") {
-            PathType::Open
+            if is_water { PathType::Water } else { PathType::Open }
         } else {
             PathType::Fence
         }
     } else if (f & PT_NO_COLLISION) != 0 {
-        PathType::Open
+        if is_water { PathType::Water } else { PathType::Open }
     } else {
         PathType::Blocked
     };
@@ -321,6 +319,16 @@ pub trait BlockLookup {
     fn get_block(&mut self, x: i32, y: i32, z: i32) -> u16;
     fn is_chunk_loaded(&self, cx: i32, cz: i32) -> bool;
     fn can_see_sky(&mut self, x: i32, y: i32, z: i32) -> bool;
+
+    /// Vanilla `LevelReader.getRawBrightness(pos, skyDarken)` (0..=15).
+    #[inline]
+    fn raw_brightness(&mut self, x: i32, y: i32, z: i32, sky_darken: u8) -> u8 {
+        if self.can_see_sky(x, y, z) {
+            15u8.saturating_sub(sky_darken)
+        } else {
+            0
+        }
+    }
 
     #[inline]
     fn check_neighbors(&mut self, tb: &PathTypeTable, x: i32, y: i32, z: i32) -> PathType {
@@ -366,6 +374,12 @@ impl<'a> ChunkBlockCache<'a> {
         self.cursor = (self.cursor + 1) & 3;
         ch
     }
+
+    #[inline]
+    pub fn biome_at(&mut self, x: i32, y: i32, z: i32) -> u8 {
+        self.chunk_of(x >> 4, z >> 4)
+            .map_or(0, |c| c.biome_at(x & 15, y, z & 15))
+    }
 }
 
 #[inline]
@@ -383,7 +397,8 @@ fn hazard_for(raw: PathType) -> Option<PathType> {
 impl BlockLookup for ChunkBlockCache<'_> {
     #[inline]
     fn get_block(&mut self, x: i32, y: i32, z: i32) -> u16 {
-        if !(MIN_Y..=MAX_Y).contains(&y) {
+        let dim = self.world.dim();
+        if y < dim.min_y() || y > dim.max_y() {
             return 0;
         }
         match self.chunk_of(x >> 4, z >> 4) {
@@ -405,10 +420,14 @@ impl BlockLookup for ChunkBlockCache<'_> {
 
     #[inline]
     fn can_see_sky(&mut self, x: i32, y: i32, z: i32) -> bool {
-        if y > MAX_Y {
+        let dim = self.world.dim();
+        if !dim.has_skylight() {
+            return false;
+        }
+        if y > dim.max_y() {
             return true;
         }
-        if y < MIN_Y {
+        if y < dim.min_y() {
             return false;
         }
         let Some(c) = self.chunk_of(x >> 4, z >> 4) else {
@@ -418,20 +437,72 @@ impl BlockLookup for ChunkBlockCache<'_> {
         if mb == 0 {
             return true;
         }
-        y >= mb as i32 + MIN_Y
+        y >= mb as i32 + dim.min_y()
+    }
+
+    #[inline]
+    fn raw_brightness(&mut self, x: i32, y: i32, z: i32, sky_darken: u8) -> u8 {
+        let dim = self.world.dim();
+        let has_sky = dim.has_skylight();
+        if y > dim.max_y() {
+            return if has_sky { 15u8.saturating_sub(sky_darken) } else { 0 };
+        }
+        if y < dim.min_y() {
+            return 0;
+        }
+        let Some(c) = self.chunk_of(x >> 4, z >> 4) else {
+            return 0;
+        };
+        let min_y = dim.min_y();
+        let sy = ((y - min_y) >> 4) as usize;
+        if sy >= c.sections.len() {
+            return if has_sky { 15u8.saturating_sub(sky_darken) } else { 0 };
+        }
+        let lx = (x & 15) as usize;
+        let ly = ((y - min_y) & 15) as usize;
+        let lz = (z & 15) as usize;
+        let idx = (ly << 8) | (lz << 4) | lx;
+        let sec = &c.sections[sy];
+        let sky = if !has_sky {
+            0
+        } else {
+            match &sec.sky {
+                Some(arr) => {
+                    let b = arr[idx >> 1];
+                    if (idx & 1) == 0 { b & 0x0F } else { b >> 4 }
+                }
+                None => {
+                    let mb = c.motion_blocking[lx + lz * 16] as i32 + min_y;
+                    if y >= mb { 15 } else { 0 }
+                }
+            }
+        };
+        let blk = match &sec.block_light {
+            Some(arr) => {
+                let b = arr[idx >> 1];
+                if (idx & 1) == 0 { b & 0x0F } else { b >> 4 }
+            }
+            None => 0,
+        };
+        blk.max(sky.saturating_sub(sky_darken))
     }
 
     #[inline]
     fn check_neighbors(&mut self, tb: &PathTypeTable, x: i32, y: i32, z: i32) -> PathType {
+        let dim = self.world.dim();
+        let min_y = dim.min_y();
+        let max_y = dim.max_y();
         let lx = x & 15;
-        let ly = (y - MIN_Y) & 15;
+        let ly = (y - min_y) & 15;
         let lz = z & 15;
-        if y > MIN_Y && y < MAX_Y && (1..=14).contains(&lx) && (1..=14).contains(&ly) && (1..=14).contains(&lz) {
+        if y > min_y && y < max_y && (1..=14).contains(&lx) && (1..=14).contains(&ly) && (1..=14).contains(&lz) {
             let Some(chunk) = self.chunk_of(x >> 4, z >> 4) else {
                 return PathType::Walkable;
             };
-            let sy = ((y - MIN_Y) >> 4) as usize;
-            let sec = &chunk.sections[sy];
+            let sy = ((y - min_y) >> 4) as usize;
+            let Some(sec) = chunk.sections.get(sy) else {
+                return PathType::Walkable;
+            };
             if sec.is_empty() {
                 return PathType::Walkable;
             }

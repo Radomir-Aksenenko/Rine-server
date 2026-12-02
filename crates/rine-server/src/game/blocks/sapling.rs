@@ -40,8 +40,8 @@ const BONEMEAL_SUCCESS: f32 = 0.45;
 const MIN_Y: i32 = -64;
 const WORLD_HEIGHT: i32 = 384;
 /// Live copy around the sapling: sideways radius, and blocks above and below.
-const BOX_RADIUS: i32 = 12;
-const BOX_UP: i32 = 48;
+const BOX_RADIUS: i32 = 16;
+const BOX_UP: i32 = 64;
 /// Mangrove roots reach 15 blocks down (`max_root_length`), so the box goes 20 down.
 const BOX_DOWN: i32 = 20;
 
@@ -460,8 +460,30 @@ pub(super) fn place_and_replay<L: Lvl>(rs: &mut Rs, l: &mut L, gr: &Growth, inde
     let mut blocks = region.into_blocks();
     clear_box(origin, &mut blocks, &log, air);
     give_back(blocks);
+    let dim = l.dim();
+    let mut nests = Vec::new();
     for (x, y, z, pal, write_flags) in log {
-        engine::set_block(rs, l, BlockPos { x, y, z }, live_id(gr, pal), write_flags.unwrap_or(flags), UPDATE_LIMIT);
+        let bp = BlockPos { x, y, z };
+        let st = live_id(gr, pal);
+        engine::set_block(rs, l, bp, st, write_flags.unwrap_or(flags), UPDATE_LIMIT);
+        if super::beehive::is_bee_nest(st) {
+            nests.push((bp, st));
+        }
+    }
+    if !nests.is_empty() {
+        if let Some(g) = l.game() {
+            for (bp, st) in nests {
+                let data = super::beehive::BeehiveData::populate_natural(rng);
+                let mut nbt = rine_protocol::nbt::Tag::compound();
+                data.write_nbt(&mut nbt);
+                let cp = rine_world::ChunkPos::new(bp.x >> 4, bp.z >> 4);
+                let b_id = rine_data::get().blocks.state(st).block as u32;
+                if let (Some(type_id), Some(sc)) = (crate::game::blockent::type_of_block(b_id), g.dim_world_mut(dim).chunks.get_mut(&cp)) {
+                    crate::game::blockent::upsert_be(&mut sc.chunk, bp, type_id, Some(nbt));
+                }
+                g.blocks.beehives.track(dim, bp);
+            }
+        }
     }
     placed
 }

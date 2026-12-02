@@ -7,9 +7,7 @@
 //! Hooks: `placement` is `getStateForPlacement` (read-only; it runs before the
 //! block is set, so `l.get(pos)` is the replaced block, used for waterlogging),
 //! `update_shape` is `BlockState.updateShape`, `tick` is the chorus survival tick.
-//!
-//! Vanilla `updateShape` schedules a water tick for waterlogged blocks. Not done
-//! here: Rine fluids handle water updates.
+//! Waterlogged fluid ticks are scheduled centrally in `blocks::update_shape`.
 //!
 //! Tag membership (`tags.json`) is the class membership: the name suffixes used
 //! by `classify` match the tags exactly for the 26.3 block list.

@@ -1,14 +1,17 @@
 //! Block loot-table evaluation for vanilla 26.3 (`rine_data::raw::BLOCK_LOOT`).
 //!
 //! The JSON is parsed once (see [`loot`]) into compact trees indexed by block
-//! index. Server tools carry no enchantments yet, so fortune and silk touch are
-//! always absent: `table_bonus` uses its level 0 chance, silk-touch checks
-//! fail, and `apply_bonus` leaves counts unchanged.
+//! index. Supports full `Stack` tool evaluation (`minecraft:silk_touch`,
+//! `minecraft:fortune` via `apply_bonus`/`table_bonus`, `minecraft:tool` rules,
+//! `match_tool` enchantment/component predicates, `survives_explosion`,
+//! `explosion_decay`, and `copy_state`) with zero heap allocations on plain tools.
 
+use crate::components::{self, item_behavior::ComponentOverride};
 use crate::stack::Stack;
 use ahash::AHashMap;
 use rine_data::blocks::flag;
 use rine_data::Data;
+use rine_protocol::nbt::Tag;
 use serde_json::{Map, Value};
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -23,15 +26,139 @@ pub fn block_drops(state: u16, tool_item: u32) -> Vec<Stack> {
 
 /// Drops of a block broken in `state` by `tool_item`, reusing `out`.
 pub fn block_drops_into(state: u16, tool_item: u32, out: &mut Vec<Stack>) {
+    let tool = Stack::new(tool_item, 1);
+    block_drops_into_with_stack(state, &tool, out);
+}
+
+/// Drops of a block broken in `state` by full `tool` stack (respects `silk_touch`,
+/// `fortune`, `minecraft:tool`, and `match_tool` enchantment/component predicates).
+pub fn block_drops_with_stack(state: u16, tool: &Stack) -> Vec<Stack> {
+    let mut out = Vec::new();
+    block_drops_into_with_stack(state, tool, &mut out);
+    out
+}
+
+/// Drops of a block broken in `state` by full `tool` stack, reusing `out`.
+pub fn block_drops_into_with_stack(state: u16, tool: &Stack, out: &mut Vec<Stack>) {
     out.clear();
-    loot().drops_into(rine_data::get(), state, tool_item, out);
+    loot().drops_into(rine_data::get(), state, tool, None, out);
+}
+
+/// Drops of a block broken by an explosion of `explosion_radius`, reusing `out`
+/// (`ExplosionCondition` / `ApplyExplosionDecay`).
+pub fn block_drops_explosion_into(state: u16, explosion_radius: f32, out: &mut Vec<Stack>) {
+    out.clear();
+    loot().drops_into(rine_data::get(), state, &Stack::EMPTY, Some(explosion_radius), out);
+}
+
+/// Returns whether `tool` may harvest `state` (checks `minecraft:tool` component override
+/// before falling back to vanilla tier/mineable LUTs).
+pub fn tool_correct_for_stack(state: u16, tool: &Stack) -> bool {
+    let d = rine_data::get();
+    let block = d.blocks.state(state).block as u32;
+    loot().tool_correct_stack(d, block, tool)
+}
+
+/// Vanilla `BlockStateBase.getDestroyProgress` + `Player.getDestroySpeed` with full
+/// `minecraft:tool` component support.
+pub fn destroy_progress_with_tool(state: u16, ctx: &DigContext, tool: &Stack) -> f32 {
+    loot().destroy_progress_with_tool(rine_data::get(), state, ctx, Some(tool))
+}
+
+/// Converts a `Stack` into an `ItemTemplate` for `components::loot_eval`.
+#[inline]
+pub fn stack_to_template(s: &Stack) -> components::ItemTemplate {
+    components::ItemTemplate {
+        item: s.item,
+        count: s.count,
+        damage: s.damage,
+        patch: s.patch.clone(),
+    }
+}
+
+/// Converts an `ItemTemplate` back into a `Stack`.
+#[inline]
+pub fn template_to_stack(t: components::ItemTemplate) -> Stack {
+    if t.item == 0 || t.count <= 0 {
+        Stack::EMPTY
+    } else {
+        Stack { item: t.item, count: t.count, damage: t.damage, patch: t.patch }
+    }
+}
+
+/// Applies a compiled Vanilla 26.3 `LootItemFunction` directly to a live `Stack`.
+/// Returns `false` if the stack was discarded.
+pub fn apply_loot_function_to_stack(
+    func: &components::loot_eval::CompiledFunction,
+    stack: &mut Stack,
+    ctx: &components::loot_eval::LootEvalCtx<'_>,
+    rng: &mut u64,
+) -> bool {
+    let mut tpl = stack_to_template(stack);
+    let keep = func.apply(&mut tpl, ctx, rng);
+    *stack = if keep { template_to_stack(tpl) } else { Stack::EMPTY };
+    keep && !stack.is_empty()
+}
+
+/// Rolls a compiled Vanilla 26.3 `LootTable` (`components::loot_eval::CompiledTable`)
+/// directly into `Vec<Stack>`.
+pub fn roll_compiled_table<'t, F: Fn(&str) -> Option<&'t components::loot_eval::CompiledTable>>(
+    table: &components::loot_eval::CompiledTable,
+    ctx: &components::loot_eval::LootEvalCtx<'_>,
+    rng: &mut u64,
+    table_lookup: &F,
+) -> Vec<Stack> {
+    let mut raw = Vec::new();
+    table.roll(ctx, rng, table_lookup, &mut raw);
+    raw.into_iter().map(template_to_stack).filter(|s| !s.is_empty()).collect()
 }
 
 /// Per-tick break progress of `state` mined by `tool_item`, as vanilla's
 /// `BlockState.getDestroyProgress` (no enchantments or effects; the player is
 /// assumed on the ground and dry). A value >= 1 means instant break.
 pub fn destroy_progress(state: u16, tool_item: u32) -> f32 {
-    loot().destroy_progress(rine_data::get(), state, tool_item)
+    destroy_progress_with(state, &DigContext::basic(tool_item))
+}
+
+/// Full player mining context matching Vanilla `Player.getDestroySpeed`.
+#[derive(Clone, Copy, Debug)]
+pub struct DigContext {
+    pub tool_item: u32,
+    /// `Attributes.MINING_EFFICIENCY` (includes Efficiency `lvl*lvl + 1`).
+    pub mining_efficiency: f32,
+    /// `Attributes.BLOCK_BREAK_SPEED` (default `1.0`).
+    pub block_break_speed: f32,
+    /// Highest amplifier of `Haste` / `Conduit Power` (`None` if absent; `0` = level I).
+    pub dig_speed_amp: Option<i32>,
+    /// Amplifier of `Mining Fatigue` (`None` if absent; `0` = level I).
+    pub mining_fatigue_amp: Option<i32>,
+    /// `Entity.isEyeInFluid(FluidTags.WATER)`.
+    pub eye_in_water: bool,
+    /// `Attributes.SUBMERGED_MINING_SPEED` (default `0.2`; `1.0` with Aqua Affinity).
+    pub submerged_mining_speed: f32,
+    /// `Entity.onGround()`.
+    pub on_ground: bool,
+}
+
+impl DigContext {
+    #[inline]
+    pub const fn basic(tool_item: u32) -> Self {
+        Self {
+            tool_item,
+            mining_efficiency: 0.0,
+            block_break_speed: 1.0,
+            dig_speed_amp: None,
+            mining_fatigue_amp: None,
+            eye_in_water: false,
+            submerged_mining_speed: 0.2,
+            on_ground: true,
+        }
+    }
+}
+
+/// Vanilla `BlockStateBase.getDestroyProgress` + `Player.getDestroySpeed`.
+pub fn destroy_progress_with(state: u16, ctx: &DigContext) -> f32 {
+    loot().destroy_progress_with(rine_data::get(), state, ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -158,20 +285,51 @@ impl Loot {
         }
     }
 
-    fn drops_into(&self, d: &'static Data, state: u16, tool_item: u32, out: &mut Vec<Stack>) {
+    /// Whether `tool` stack may harvest `block` (respects `minecraft:tool` override).
+    fn tool_correct_stack(&self, d: &Data, block: u32, tool: &Stack) -> bool {
+        if !tool.is_empty() && tool.patch.is_some() {
+            match tool.tool_spec() {
+                ComponentOverride::Removed => return false,
+                ComponentOverride::Custom(spec) => {
+                    let bname = d.blocks.blocks.get(block as usize).map_or("", |b| b.name.as_str());
+                    return spec.is_correct_for_drops(bname);
+                }
+                ComponentOverride::Default => {}
+            }
+        }
+        self.tool_correct(block, tool.item)
+    }
+
+    fn drops_into(
+        &self,
+        d: &'static Data,
+        state: u16,
+        tool: &Stack,
+        explosion_radius: Option<f32>,
+        out: &mut Vec<Stack>,
+    ) {
         let block = d.blocks.state(state).block as u32;
         let Some(Some(table)) = self.tables.get(block as usize) else {
             return;
         };
-        if d.blocks.has(state, flag::TOOL_REQUIRED) && !self.tool_correct(block, tool_item) {
+        // Vanilla `BlockBehaviour.onExplosionHit` calls `Block.getDrops` directly without
+        // `Player.hasCorrectToolForDrops`, so explosions drop `TOOL_REQUIRED` blocks (e.g. stone).
+        if explosion_radius.is_none()
+            && d.blocks.has(state, flag::TOOL_REQUIRED)
+            && !self.tool_correct_stack(d, block, tool)
+        {
             return;
         }
-        let ctx = Ctx { d, state, block, tool: tool_item, shears: self.shears };
+        let ctx = Ctx { d, state, block, tool, shears: self.shears, explosion_radius };
         table.run(&ctx, out);
         out.retain(|s| !s.is_empty());
     }
 
-    fn destroy_progress(&self, d: &Data, state: u16, tool_item: u32) -> f32 {
+    fn destroy_progress_with(&self, d: &Data, state: u16, ctx: &DigContext) -> f32 {
+        self.destroy_progress_with_tool(d, state, ctx, None)
+    }
+
+    fn destroy_progress_with_tool(&self, d: &Data, state: u16, ctx: &DigContext, tool_stack: Option<&Stack>) -> f32 {
         let st = d.blocks.state(state);
         let hard = st.hardness;
         if hard < 0.0 {
@@ -181,19 +339,54 @@ impl Loot {
             return 1.0;
         }
         let block = st.block as u32;
+        let tool_item = tool_stack.map_or(ctx.tool_item, |s| s.item);
         let mut speed = 1.0f32;
-        if tool_item == self.shears {
-            speed = self.shears_speed.get(&block).copied().unwrap_or(1.0);
-        } else if let Some(info) = self.tools.get(tool_item as usize) {
-            if let Some(kind) = info.kind {
-                if self.mineable[kind].binary_search(&block).is_ok() {
-                    // wooden, stone, copper, iron, golden, diamond, netherite
-                    const SPEED: [f32; 7] = [2.0, 4.0, 5.0, 6.0, 12.0, 8.0, 9.0];
-                    speed = info.tier.map(|t| SPEED[t]).unwrap_or(1.0);
+        let custom_tool = tool_stack.filter(|s| !s.is_empty() && s.patch.is_some()).map(Stack::tool_spec);
+        match custom_tool {
+            Some(ComponentOverride::Removed) => {
+                speed = 1.0;
+            }
+            Some(ComponentOverride::Custom(ref spec)) => {
+                let bname = d.blocks.blocks.get(block as usize).map_or("", |b| b.name.as_str());
+                speed = spec.mining_speed_for(bname);
+            }
+            _ => {
+                if tool_item == self.shears {
+                    speed = self.shears_speed.get(&block).copied().unwrap_or(1.0);
+                } else if let Some(info) = self.tools.get(tool_item as usize) {
+                    if let Some(kind) = info.kind {
+                        if self.mineable[kind].binary_search(&block).is_ok() {
+                            // wooden, stone, copper, iron, golden, diamond, netherite
+                            const SPEED: [f32; 7] = [2.0, 4.0, 5.0, 6.0, 12.0, 8.0, 9.0];
+                            speed = info.tier.map(|t| SPEED[t]).unwrap_or(1.0);
+                        }
+                    }
                 }
             }
         }
-        let harvest = !d.blocks.has(state, flag::TOOL_REQUIRED) || self.tool_correct(block, tool_item);
+        // Vanilla `Player.getDestroySpeed`
+        if speed > 1.0 {
+            speed += ctx.mining_efficiency;
+        }
+        if let Some(amp) = ctx.dig_speed_amp {
+            speed *= 1.0 + (amp + 1) as f32 * 0.2;
+        }
+        if let Some(amp) = ctx.mining_fatigue_amp {
+            // Vanilla 26.3 `Player.getDestroySpeed`: `(float)Math.pow(0.3, amplifier + 1)`.
+            speed *= 0.3_f64.powi(amp.saturating_add(1)) as f32;
+        }
+        speed *= ctx.block_break_speed;
+        if ctx.eye_in_water {
+            speed *= ctx.submerged_mining_speed;
+        }
+        if !ctx.on_ground {
+            speed /= 5.0;
+        }
+        let harvest = !d.blocks.has(state, flag::TOOL_REQUIRED)
+            || match tool_stack {
+                Some(ts) => self.tool_correct_stack(d, block, ts),
+                None => self.tool_correct(block, tool_item),
+            };
         speed / hard / if harvest { 30.0 } else { 100.0 }
     }
 }
@@ -356,16 +549,25 @@ impl Builder<'_> {
     }
 
     fn cond(&self, v: &Value) -> Cond {
-        // String form refers to a predicate by id.
+        // String form refers to a built-in predicate by id (26.3 `minecraft:tool/*`).
         if let Some(s) = v.as_str() {
-            return if s == "minecraft:tool/can_shear" { Cond::ToolIsShears } else { Cond::Never };
+            return match s {
+                "minecraft:tool/can_shear" => Cond::ToolIsShears,
+                "minecraft:tool/can_silk_touch" => Cond::ToolEnchant {
+                    enchant: "silk_touch".to_string(),
+                    min: 1,
+                    max: None,
+                    stored: false,
+                },
+                _ => Cond::Never,
+            };
         }
         let Some(o) = v.as_object() else {
             return Cond::Never;
         };
         let num = |k: &str| o.get(k).and_then(Value::as_f64);
         match o.get("type").and_then(Value::as_str).unwrap_or("") {
-            "minecraft:survives_explosion" => Cond::Always,
+            "minecraft:survives_explosion" => Cond::SurvivesExplosion,
             "minecraft:inverted" => match o.get("term") {
                 Some(t) => Cond::Not(Box::new(self.cond(t))),
                 None => Cond::Never,
@@ -373,18 +575,36 @@ impl Builder<'_> {
             "minecraft:any_of" => Cond::Any(self.terms(o)),
             "minecraft:all_of" => Cond::All(self.terms(o)),
             "minecraft:random_chance" => Cond::Chance(num("chance").unwrap_or(0.0) as f32),
-            // No enchantment on the tool: use the unenchanted chance.
             "minecraft:random_chance_with_enchanted_bonus" => {
-                Cond::Chance(num("unenchanted_chance").unwrap_or(0.0) as f32)
+                let unenchanted = num("unenchanted_chance").unwrap_or(0.0) as f32;
+                let enchant = o
+                    .get("enchantment")
+                    .and_then(Value::as_str)
+                    .map(|s| s.strip_prefix("minecraft:").unwrap_or(s).to_string())
+                    .unwrap_or_default();
+                let (base, per_level) = match o.get("enchanted_chance") {
+                    Some(Value::Number(n)) => (n.as_f64().unwrap_or(0.0) as f32, 0.0),
+                    Some(Value::Object(ec)) => (
+                        ec.get("base").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                        ec.get("per_level_above_first").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    ),
+                    _ => (unenchanted, 0.0),
+                };
+                Cond::ChanceWithBonus { unenchanted, enchant, base, per_level }
             }
-            // Fortune level 0: first chance only.
-            "minecraft:table_bonus" => Cond::Chance(
-                o.get("chances")
+            "minecraft:table_bonus" => {
+                let enchant = o
+                    .get("enchantment")
+                    .and_then(Value::as_str)
+                    .map(|s| s.strip_prefix("minecraft:").unwrap_or(s).to_string())
+                    .unwrap_or_default();
+                let chances: Vec<f32> = o
+                    .get("chances")
                     .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0) as f32,
-            ),
+                    .map(|a| a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect())
+                    .unwrap_or_default();
+                Cond::TableBonus { enchant, chances }
+            }
             "minecraft:match_block" | "minecraft:block_state_property" => {
                 let blocks = o.get("blocks").or_else(|| o.get("block")).map(|b| self.block_ids(b));
                 let props = o
@@ -401,14 +621,55 @@ impl Builder<'_> {
             }
             "minecraft:match_tool" => {
                 let pred = o.get("predicate").and_then(Value::as_object);
-                // Enchantment or component requirements cannot be met by our tools.
+                let items = pred.and_then(|p| p.get("items")).map(|v| self.item_ids(v));
+                let mut enchants = Vec::new();
+                let mut required_comps = Vec::new();
                 if let Some(p) = pred {
-                    if p.contains_key("predicates") || p.contains_key("components") {
-                        return Cond::Never;
+                    if let Some(preds) = p.get("predicates").and_then(Value::as_object) {
+                        for (pk, pv) in preds {
+                            let stored = pk == "minecraft:stored_enchantments" || pk == "stored_enchantments";
+                            if stored || pk == "minecraft:enchantments" || pk == "enchantments" {
+                                if let Some(arr) = pv.as_array() {
+                                    for e in arr {
+                                        let Some(eo) = e.as_object() else { continue };
+                                        let ench = eo
+                                            .get("enchantments")
+                                            .and_then(Value::as_str)
+                                            .map(|s| s.strip_prefix("minecraft:").unwrap_or(s).to_string())
+                                            .unwrap_or_default();
+                                        let (min, max) = match eo.get("levels") {
+                                            Some(Value::Number(n)) => {
+                                                let v = n.as_i64().unwrap_or(1) as i32;
+                                                (v, Some(v))
+                                            }
+                                            Some(Value::Object(lo)) => (
+                                                lo.get("min").and_then(Value::as_i64).map_or(1, |x| x as i32),
+                                                lo.get("max").and_then(Value::as_i64).map(|x| x as i32),
+                                            ),
+                                            _ => (1, None),
+                                        };
+                                        if !ench.is_empty() {
+                                            enchants.push((ench, min, max, stored));
+                                        }
+                                    }
+                                }
+                            } else {
+                                return Cond::Never;
+                            }
+                        }
+                    }
+                    if let Some(comps) = p.get("components").and_then(Value::as_object) {
+                        let reg = self.d.registries.reg("minecraft:data_component_type");
+                        for ck in comps.keys() {
+                            if let Some(cid) = reg.id_with_default_ns(ck) {
+                                required_comps.push(cid);
+                            } else {
+                                return Cond::Never;
+                            }
+                        }
                     }
                 }
-                let items = pred.and_then(|p| p.get("items")).map(|v| self.item_ids(v));
-                Cond::Tool { items }
+                Cond::Tool { items, enchants, required_comps }
             }
             // "this" is the breaking player; other entities are absent.
             "minecraft:entity_properties" => {
@@ -438,7 +699,48 @@ impl Builder<'_> {
                 };
                 Op::LimitCount { min: bound("min"), max: bound("max") }
             }
-            // apply_bonus (no fortune), explosion_decay, copy_*: no effect here.
+            "minecraft:apply_bonus" => {
+                let enchant = o
+                    .get("enchantment")
+                    .and_then(Value::as_str)
+                    .map(|s| s.strip_prefix("minecraft:").unwrap_or(s).to_string())
+                    .unwrap_or_default();
+                let params = o.get("parameters").and_then(Value::as_object);
+                let formula = match o.get("formula").and_then(Value::as_str).unwrap_or("") {
+                    "minecraft:ore_drops" | "ore_drops" => Some(BonusFormula::OreDrops),
+                    "minecraft:binomial_with_bonus_count" | "binomial_with_bonus_count" => {
+                        let extra = params.and_then(|p| p.get("extra")).and_then(Value::as_i64).unwrap_or(0) as i32;
+                        let probability = params.and_then(|p| p.get("probability")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                        Some(BonusFormula::BinomialWithBonusCount { extra, probability })
+                    }
+                    "minecraft:uniform_bonus_count" | "uniform_bonus_count" => {
+                        let bonus_multiplier = params.and_then(|p| p.get("bonusMultiplier")).and_then(Value::as_i64).unwrap_or(1) as i32;
+                        Some(BonusFormula::UniformBonusCount { bonus_multiplier })
+                    }
+                    _ => None,
+                };
+                match formula {
+                    Some(f) if !enchant.is_empty() => Op::ApplyBonus { enchant, formula: f },
+                    _ => Op::Noop,
+                }
+            }
+            "minecraft:explosion_decay" => Op::ExplosionDecay,
+            "minecraft:copy_state" => {
+                let block = o
+                    .get("block")
+                    .and_then(Value::as_str)
+                    .and_then(|n| self.d.blocks.by_name.get(n).copied());
+                let properties: Vec<String> = o
+                    .get("properties")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                if let Some(block) = block {
+                    Op::CopyState { block, properties }
+                } else {
+                    Op::Noop
+                }
+            }
             _ => Op::Noop,
         };
         Func { conds: self.conds(o), op }
@@ -536,7 +838,7 @@ impl Entry {
     }
 
     /// Emit this entry's stacks. The entry's own conditions were checked by the caller.
-    fn gen(&self, ctx: &Ctx, out: &mut Vec<Stack>) {
+    fn gen(&self, ctx: &Ctx<'_>, out: &mut Vec<Stack>) {
         let start = out.len();
         match &self.kind {
             Kind::Item(id) => out.push(Stack::new(*id, 1)),
@@ -571,7 +873,7 @@ impl Entry {
 }
 
 impl Table {
-    fn run(&self, ctx: &Ctx, out: &mut Vec<Stack>) {
+    fn run(&self, ctx: &Ctx<'_>, out: &mut Vec<Stack>) {
         let start = out.len();
         for p in &self.pools {
             p.run(ctx, out);
@@ -581,7 +883,7 @@ impl Table {
 }
 
 impl Pool {
-    fn run(&self, ctx: &Ctx, out: &mut Vec<Stack>) {
+    fn run(&self, ctx: &Ctx<'_>, out: &mut Vec<Stack>) {
         if !pass(&self.conds, ctx) {
             return;
         }
@@ -640,14 +942,47 @@ struct Func {
     op: Op,
 }
 
+#[derive(Clone, Copy)]
+enum BonusFormula {
+    OreDrops,
+    BinomialWithBonusCount { extra: i32, probability: f32 },
+    UniformBonusCount { bonus_multiplier: i32 },
+}
+
 enum Op {
     SetCount { count: Provider, add: bool },
     LimitCount { min: Option<i32>, max: Option<i32> },
+    ApplyBonus { enchant: String, formula: BonusFormula },
+    ExplosionDecay,
+    CopyState { block: u32, properties: Vec<String> },
     Noop,
 }
 
+/// Zero-allocation enchantment level reader on `Stack` (`minecraft:enchantments` or `stored_enchantments`).
+#[inline]
+fn stack_enchant_level(stack: &Stack, short_name: &str, stored: bool) -> i32 {
+    if stack.is_empty() || stack.patch.is_none() {
+        return 0;
+    }
+    let cid = if stored {
+        components::ids().stored_enchantments
+    } else {
+        components::ids().enchantments
+    };
+    let Some(Tag::Compound(fields)) = stack.component_nbt(cid) else {
+        return 0;
+    };
+    for (k, v) in fields {
+        let ks = k.strip_prefix("minecraft:").unwrap_or(k.as_str());
+        if ks == short_name {
+            return v.as_int().unwrap_or(0).max(0);
+        }
+    }
+    0
+}
+
 impl Func {
-    fn apply(&self, s: &mut Stack, ctx: &Ctx) {
+    fn apply(&self, s: &mut Stack, ctx: &Ctx<'_>) {
         if !pass(&self.conds, ctx) {
             return;
         }
@@ -664,12 +999,68 @@ impl Func {
                     s.count = s.count.min(*m);
                 }
             }
+            Op::ApplyBonus { enchant, formula } => {
+                let lvl = stack_enchant_level(ctx.tool, enchant, false);
+                match *formula {
+                    BonusFormula::OreDrops => {
+                        if lvl > 0 {
+                            let bonus = (rand_below((lvl + 2) as u32) as i32 - 1).max(0);
+                            s.count = s.count.saturating_mul(bonus + 1);
+                        }
+                    }
+                    BonusFormula::BinomialWithBonusCount { extra, probability } => {
+                        let rounds = lvl.saturating_add(extra).max(0);
+                        for _ in 0..rounds {
+                            if rand_f32() < probability {
+                                s.count = s.count.saturating_add(1);
+                            }
+                        }
+                    }
+                    BonusFormula::UniformBonusCount { bonus_multiplier } => {
+                        let bound = bonus_multiplier.saturating_mul(lvl).saturating_add(1).max(1) as u32;
+                        s.count = s.count.saturating_add(rand_below(bound) as i32);
+                    }
+                }
+            }
+            Op::ExplosionDecay => {
+                if let Some(radius) = ctx.explosion_radius {
+                    let prob = if radius > 0.0 { 1.0 / radius } else { 0.0 };
+                    let mut kept = 0i32;
+                    for _ in 0..s.count.max(0) {
+                        if rand_f32() <= prob {
+                            kept += 1;
+                        }
+                    }
+                    s.count = kept;
+                }
+            }
+            Op::CopyState { block, properties } => {
+                if ctx.block == *block && !properties.is_empty() && !s.is_empty() {
+                    let cid = components::ids().block_state;
+                    let mut comp = match s.component_nbt(cid) {
+                        Some(Tag::Compound(existing)) => existing.clone(),
+                        _ => Vec::new(),
+                    };
+                    for prop in properties {
+                        if let Some(val) = ctx.d.blocks.get_prop(ctx.state, prop) {
+                            if let Some((_, slot)) = comp.iter_mut().find(|(k, _)| k == prop) {
+                                *slot = Tag::String(val.to_string());
+                            } else {
+                                comp.push((prop.clone(), Tag::String(val.to_string())));
+                            }
+                        }
+                    }
+                    if !comp.is_empty() {
+                        s.set_component_nbt(cid, Tag::Compound(comp));
+                    }
+                }
+            }
             Op::Noop => {}
         }
     }
 }
 
-fn apply_all(funcs: &[Func], ctx: &Ctx, stacks: &mut [Stack]) {
+fn apply_all(funcs: &[Func], ctx: &Ctx<'_>, stacks: &mut [Stack]) {
     if funcs.is_empty() {
         return;
     }
@@ -683,51 +1074,106 @@ fn apply_all(funcs: &[Func], ctx: &Ctx, stacks: &mut [Stack]) {
 enum Cond {
     Always,
     Never,
+    /// `ExplosionCondition`: survives with probability `1 / explosion_radius` when exploding.
+    SurvivesExplosion,
     /// Tool is `minecraft:shears`.
     ToolIsShears,
+    /// Tool carries enchantment within `[min, max]`.
+    ToolEnchant { enchant: String, min: i32, max: Option<i32>, stored: bool },
     Not(Box<Cond>),
     Any(Vec<Cond>),
     All(Vec<Cond>),
     Chance(f32),
+    ChanceWithBonus { unenchanted: f32, enchant: String, base: f32, per_level: f32 },
+    TableBonus { enchant: String, chances: Vec<f32> },
     /// Broken block is in `blocks` (None = any) and has the given properties.
     Block { blocks: Option<Vec<u32>>, props: Vec<(String, String)> },
-    /// Tool item is in `items` (None = any item, including empty hand).
-    Tool { items: Option<Vec<u32>> },
+    /// Tool item matches items, enchantment predicates, and required components.
+    Tool {
+        items: Option<Vec<u32>>,
+        enchants: Vec<(String, i32, Option<i32>, bool)>,
+        required_comps: Vec<u32>,
+    },
 }
 
 impl Cond {
-    fn test(&self, ctx: &Ctx) -> bool {
+    fn test(&self, ctx: &Ctx<'_>) -> bool {
         match self {
             Cond::Always => true,
             Cond::Never => false,
-            Cond::ToolIsShears => ctx.tool == ctx.shears,
+            Cond::SurvivesExplosion => match ctx.explosion_radius {
+                Some(r) => r > 0.0 && rand_f32() < (1.0 / r),
+                None => true,
+            },
+            Cond::ToolIsShears => ctx.tool.item == ctx.shears,
+            Cond::ToolEnchant { enchant, min, max, stored } => {
+                let lvl = stack_enchant_level(ctx.tool, enchant, *stored);
+                lvl >= *min && max.map_or(true, |hi| lvl <= hi)
+            }
             Cond::Not(c) => !c.test(ctx),
             Cond::Any(cs) => cs.iter().any(|c| c.test(ctx)),
             Cond::All(cs) => cs.iter().all(|c| c.test(ctx)),
             Cond::Chance(p) => rand_f32() < *p,
+            Cond::ChanceWithBonus { unenchanted, enchant, base, per_level } => {
+                let lvl = stack_enchant_level(ctx.tool, enchant, false);
+                let p = if lvl == 0 {
+                    *unenchanted
+                } else {
+                    *base + *per_level * (lvl - 1) as f32
+                };
+                rand_f32() < p
+            }
+            Cond::TableBonus { enchant, chances } => {
+                if chances.is_empty() {
+                    return false;
+                }
+                let lvl = stack_enchant_level(ctx.tool, enchant, false).max(0) as usize;
+                let p = chances[lvl.min(chances.len() - 1)];
+                rand_f32() < p
+            }
             Cond::Block { blocks, props } => {
                 blocks.as_ref().map_or(true, |s| s.binary_search(&ctx.block).is_ok())
                     && props
                         .iter()
                         .all(|(k, v)| ctx.d.blocks.get_prop(ctx.state, k) == Some(v.as_str()))
             }
-            Cond::Tool { items } => items.as_ref().map_or(true, |s| s.binary_search(&ctx.tool).is_ok()),
+            Cond::Tool { items, enchants, required_comps } => {
+                if let Some(list) = items {
+                    if list.binary_search(&ctx.tool.item).is_err() {
+                        return false;
+                    }
+                }
+                for (ench, min, max, stored) in enchants {
+                    let lvl = stack_enchant_level(ctx.tool, ench, *stored);
+                    if lvl < *min || max.is_some_and(|hi| lvl > hi) {
+                        return false;
+                    }
+                }
+                for &cid in required_comps {
+                    if !ctx.tool.has_component(cid) {
+                        return false;
+                    }
+                }
+                true
+            }
         }
     }
 }
 
-fn pass(conds: &[Cond], ctx: &Ctx) -> bool {
+fn pass(conds: &[Cond], ctx: &Ctx<'_>) -> bool {
     conds.iter().all(|c| c.test(ctx))
 }
 
-struct Ctx {
+struct Ctx<'a> {
     d: &'static Data,
     state: u16,
     /// Block index.
     block: u32,
-    /// Tool item id, 0 for empty hand.
-    tool: u32,
+    /// Breaking tool stack (`Stack::EMPTY` for empty hand).
+    tool: &'a Stack,
     shears: u32,
+    /// Optional explosion radius for `survives_explosion` and `explosion_decay`.
+    explosion_radius: Option<f32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -863,5 +1309,160 @@ mod tests {
         init();
         let r = block_drops(state("minecraft:oak_leaves"), item("minecraft:shears"));
         assert_eq!(tuples(&r), vec![(item("minecraft:oak_leaves"), 1)]);
+    }
+
+    #[test]
+    fn loot_silk_touch_drops_original_blocks() {
+        init();
+        let c = components::ids();
+        let mut pick = Stack::new(item("minecraft:diamond_pickaxe"), 1);
+        pick.set_component_nbt(c.enchantments, Tag::compound().with("minecraft:silk_touch", Tag::Int(1)));
+
+        assert_eq!(tuples(&block_drops_with_stack(state("minecraft:stone"), &pick)), vec![(item("minecraft:stone"), 1)]);
+        assert_eq!(
+            tuples(&block_drops_with_stack(state("minecraft:diamond_ore"), &pick)),
+            vec![(item("minecraft:diamond_ore"), 1)]
+        );
+        assert_eq!(tuples(&block_drops_with_stack(state("minecraft:glass"), &pick)), vec![(item("minecraft:glass"), 1)]);
+        assert_eq!(
+            tuples(&block_drops_with_stack(state("minecraft:grass_block"), &pick)),
+            vec![(item("minecraft:grass_block"), 1)]
+        );
+        assert_eq!(
+            tuples(&block_drops_with_stack(state("minecraft:oak_leaves"), &pick)),
+            vec![(item("minecraft:oak_leaves"), 1)]
+        );
+    }
+
+    #[test]
+    fn loot_fortune_applies_ore_drops_table_bonus_binomial_and_uniform() {
+        init();
+        let c = components::ids();
+        let mut pick3 = Stack::new(item("minecraft:diamond_pickaxe"), 1);
+        pick3.set_component_nbt(c.enchantments, Tag::compound().with("minecraft:fortune", Tag::Int(3)));
+
+        // 1. OreDrops: diamond_ore with fortune 3 yields 1..=4 diamonds, average ~2.2
+        let diamond_ore = state("minecraft:diamond_ore");
+        let diamond_id = item("minecraft:diamond");
+        let mut total = 0i32;
+        let mut max_drop = 0i32;
+        for _ in 0..400 {
+            let drops = block_drops_with_stack(diamond_ore, &pick3);
+            assert_eq!(drops.len(), 1);
+            assert_eq!(drops[0].item, diamond_id);
+            assert!((1..=4).contains(&drops[0].count), "unexpected count {}", drops[0].count);
+            total += drops[0].count;
+            max_drop = max_drop.max(drops[0].count);
+        }
+        assert!(max_drop >= 3, "expected fortune 3 ore bonus >= 3, got max {max_drop}");
+        assert!(total > 600, "expected fortune 3 diamond mean > 1.5, got {}", total as f32 / 400.0);
+
+        // 2. TableBonus: gravel with fortune 3 has 100% flint chance (chances = [0.1, 0.1428, 0.25, 1.0])
+        let gravel = state("minecraft:gravel");
+        let flint_id = item("minecraft:flint");
+        for _ in 0..50 {
+            let drops = block_drops_with_stack(gravel, &pick3);
+            assert_eq!(tuples(&drops), vec![(flint_id, 1)]);
+        }
+
+        // 3. UniformBonusCount + LimitCount: melon with fortune 3 yields up to 9 slices
+        let melon = state("minecraft:melon");
+        let mut melon_max = 0i32;
+        for _ in 0..100 {
+            let drops = block_drops_with_stack(melon, &pick3);
+            assert_eq!(drops.len(), 1);
+            assert!(drops[0].count <= 9);
+            melon_max = melon_max.max(drops[0].count);
+        }
+        assert_eq!(melon_max, 9, "fortune 3 melon should reach limit_count 9");
+
+        // 4. BinomialWithBonusCount: mature wheat drops > 1 wheat_seeds on average with fortune 3
+        let wheat = state("minecraft:wheat[age=7]");
+        let seeds_id = item("minecraft:wheat_seeds");
+        let seed_total: i32 = (0..200)
+            .map(|_| {
+                block_drops_with_stack(wheat, &pick3)
+                    .iter()
+                    .filter(|s| s.item == seeds_id)
+                    .map(|s| s.count)
+                    .sum::<i32>()
+            })
+            .sum();
+        assert!(seed_total > 400, "fortune 3 wheat seeds expected > 2/break, got {}", seed_total as f32 / 200.0);
+    }
+
+    #[test]
+    fn loot_custom_tool_component_controls_mining_speed_and_drops() {
+        init();
+        let c = components::ids();
+        let stone = state("minecraft:stone");
+        let diamond_ore = state("minecraft:diamond_ore");
+        let mut stick = Stack::new(item("minecraft:stick"), 1);
+        assert!(block_drops_with_stack(stone, &stick).is_empty());
+        let bare_prog = destroy_progress_with_tool(stone, &DigContext::basic(stick.item), &stick);
+
+        stick.set_component_nbt(
+            c.tool,
+            Tag::compound()
+                .with(
+                    "rules",
+                    Tag::List(vec![Tag::compound()
+                        .with("blocks", Tag::String("#minecraft:mineable/pickaxe".into()))
+                        .with("speed", Tag::Float(10.0))
+                        .with("correct_for_drops", Tag::bool(true))]),
+                )
+                .with("default_mining_speed", Tag::Float(1.0))
+                .with("damage_per_block", Tag::Int(2)),
+        );
+        assert!(tool_correct_for_stack(stone, &stick));
+        assert!(tool_correct_for_stack(diamond_ore, &stick));
+        assert_eq!(
+            tuples(&block_drops_with_stack(stone, &stick)),
+            vec![(item("minecraft:cobblestone"), 1)]
+        );
+        assert_eq!(
+            tuples(&block_drops_with_stack(diamond_ore, &stick)),
+            vec![(item("minecraft:diamond"), 1)]
+        );
+        let fast_prog = destroy_progress_with_tool(stone, &DigContext::basic(stick.item), &stick);
+        assert!(fast_prog > bare_prog * 20.0, "custom tool speed+harvest should boost progress: {bare_prog} -> {fast_prog}");
+
+        // Removing minecraft:tool from a diamond pickaxe prevents harvesting stone
+        let mut broken_pick = Stack::new(item("minecraft:diamond_pickaxe"), 1);
+        broken_pick.remove_component(c.tool);
+        assert!(!tool_correct_for_stack(stone, &broken_pick));
+        assert!(block_drops_with_stack(stone, &broken_pick).is_empty());
+    }
+
+    #[test]
+    fn loot_explosion_survives_and_decay_probabilistic() {
+        init();
+        let stone = state("minecraft:stone");
+        let mut buf = Vec::new();
+        let mut drops = 0;
+        for _ in 0..400 {
+            block_drops_explosion_into(stone, 4.0, &mut buf);
+            if !buf.is_empty() {
+                drops += 1;
+            }
+        }
+        // Expected ~100/400 (25% survival at radius 4.0)
+        assert!(drops > 40 && drops < 180, "expected ~25% explosion survival, got {drops}/400");
+    }
+
+    #[test]
+    fn loot_copy_state_preserves_bee_nest_honey_level() {
+        init();
+        let c = components::ids();
+        let mut pick = Stack::new(item("minecraft:diamond_pickaxe"), 1);
+        pick.set_component_nbt(c.enchantments, Tag::compound().with("minecraft:silk_touch", Tag::Int(1)));
+        let nest = state("minecraft:bee_nest[honey_level=5]");
+        let drops = block_drops_with_stack(nest, &pick);
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].item, item("minecraft:bee_nest"));
+        assert_eq!(
+            drops[0].component_nbt(c.block_state).and_then(|t| t.get_str("honey_level")),
+            Some("5")
+        );
     }
 }

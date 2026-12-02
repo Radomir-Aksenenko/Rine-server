@@ -7,7 +7,7 @@
 //! - `net.minecraft.world.entity.vehicle.boat.AbstractBoat.floatBoat` / `getGroundFriction`
 
 use super::block_friction;
-use super::fluid::sample_entity_fluids;
+use super::fluid::{apply_bubble_column_effects, sample_entity_fluids, BubbleMode};
 use super::path_type::{BlockLookup, ChunkBlockCache};
 use ahash::AHashMap;
 use std::sync::OnceLock;
@@ -27,6 +27,35 @@ pub enum MinecartKind {
 pub struct BoatState {
     pub has_chest: bool,
     pub damage: f32,
+    /// Vanilla `AbstractBoat.DATA_ID_BUBBLE_TIME` (0..=60).
+    pub bubble_time: i32,
+    /// Vanilla `AbstractBoat.isAboveBubbleColumn`.
+    pub above_bubble_column: bool,
+    /// Vanilla `AbstractBoat.bubbleColumnDirectionIsDown`.
+    pub bubble_drag_down: bool,
+}
+
+impl BoatState {
+    pub const fn new(has_chest: bool) -> Self {
+        Self {
+            has_chest,
+            damage: 0.0,
+            bubble_time: 0,
+            above_bubble_column: false,
+            bubble_drag_down: false,
+        }
+    }
+}
+
+/// Output of one boat tick (`AbstractBoat.tickBubbleColumn`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoatTickOut {
+    /// Updated `DATA_ID_BUBBLE_TIME` (synched data index 13) when changed.
+    pub bubble_time_changed: Option<i32>,
+    /// `EntityEvent.BOAT_SINK` (71) or `EntityEvent.BOAT_LAUNCH` (72).
+    pub entity_event: Option<i8>,
+    /// True when a `drag=true` bubble column sinks the boat and ejects passengers.
+    pub eject_passengers: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,10 +91,10 @@ impl MinecartState {
 /// Identifies boat/raft or minecart kind from vanilla entity type name.
 pub fn classify_vehicle(name: &str) -> Option<VehicleClass> {
     if name.ends_with("_chest_boat") || name == "bamboo_chest_raft" {
-        return Some(VehicleClass::Boat(BoatState { has_chest: true, damage: 0.0 }));
+        return Some(VehicleClass::Boat(BoatState::new(true)));
     }
     if name.ends_with("_boat") || name == "bamboo_raft" {
-        return Some(VehicleClass::Boat(BoatState { has_chest: false, damage: 0.0 }));
+        return Some(VehicleClass::Boat(BoatState::new(false)));
     }
     match name {
         "minecart" => Some(VehicleClass::Minecart(MinecartState::new(MinecartKind::Rideable))),
@@ -166,6 +195,7 @@ pub struct VehicleStepOut {
     pub explode: Option<[f64; 3]>,
     pub hopper_suck: bool,
     pub eject_passengers: bool,
+    pub bubble_surface_pos: Option<[i32; 3]>,
 }
 
 /// Advances one tick of a vanilla `AbstractMinecart` (`OldMinecartBehavior` + TNT/Furnace/Hopper).
@@ -209,6 +239,7 @@ pub fn step_minecart(
         }
     }
 
+    let prev_pos = *pos;
     let prev_x = pos[0];
     let prev_z = pos[2];
 
@@ -363,6 +394,10 @@ pub fn step_minecart(
         }
     }
 
+    // Vanilla `AbstractMinecart.tick` -> `applyEffectsFromBlocks` (`AbstractMinecart.java:456`).
+    let bres = apply_bubble_column_effects(cache, prev_pos, *pos, 0.98, 0.7, BubbleMode::Standard, vel, None);
+    out.bubble_surface_pos = bres.above_pos;
+
     // Furnace minecart coal push
     if mc.kind == MinecartKind::Furnace && mc.fuel > 0 {
         mc.fuel -= 1;
@@ -404,7 +439,7 @@ pub fn step_minecart(
     out
 }
 
-/// Vanilla `AbstractBoat.tick` + `floatBoat` + `getGroundFriction` (preserving ice-boat super-speed!).
+/// Vanilla `AbstractBoat.tick` + `floatBoat` + `tickBubbleColumn` + `getGroundFriction`.
 pub fn step_boat(
     cache: &mut ChunkBlockCache<'_>,
     pos: &mut [f64; 3],
@@ -412,19 +447,30 @@ pub fn step_boat(
     rot: &mut [f32; 2],
     on_ground: &mut bool,
     no_gravity: bool,
-) {
+    boat: &mut BoatState,
+) -> BoatTickOut {
+    let mut out = BoatTickOut::default();
+    let prev_pos = *pos;
     let fluid = sample_entity_fluids(cache, *pos, 1.375, 0.5625, 0.5625, true);
     let grav = if no_gravity { 0.0 } else { 0.04 };
 
     if fluid.in_water() {
-        let target_y = pos[1] + fluid.water_height;
-        let buoyancy = ((target_y - pos[1]) / 0.5625).clamp(0.0, 1.5);
-        vel[1] += (buoyancy * 0.06153846 - grav).clamp(-0.04, 0.12);
-        fluid.apply_currents(vel, false);
-        fluid.apply_bubble_column(vel, None);
-        vel[0] *= 0.9;
-        vel[1] *= 0.85;
-        vel[2] *= 0.9;
+        if fluid.water_height >= 0.5625 {
+            // Vanilla `AbstractBoat.floatBoat` (`Status.UNDER_WATER`): gentle sink without strong
+            // surface buoyancy so downward magma bubble columns pull submerged boats under.
+            vel[1] = (vel[1] - 0.007) * 0.75;
+            fluid.apply_currents(vel, false);
+            vel[0] *= 0.45;
+            vel[2] *= 0.45;
+        } else {
+            let target_y = pos[1] + fluid.water_height;
+            let buoyancy = ((target_y - pos[1]) / 0.5625).clamp(0.0, 1.5);
+            vel[1] += (buoyancy * 0.06153846 - grav).clamp(-0.04, 0.12);
+            fluid.apply_currents(vel, false);
+            vel[0] *= 0.9;
+            vel[1] *= 0.85;
+            vel[2] *= 0.9;
+        }
     } else if *on_ground {
         let below = cache.get_block(pos[0].floor() as i32, (pos[1] - 0.1).floor() as i32, pos[2].floor() as i32);
         let fr = block_friction(rine_data::get().blocks.state(below).block) as f64;
@@ -444,6 +490,40 @@ pub fn step_boat(
             *v = 0.0;
         }
     }
+
+    // Vanilla `AbstractBoat.tick` -> `applyEffectsFromBlocks` + `tickBubbleColumn` (`AbstractBoat.java:291-293`).
+    let bres = apply_bubble_column_effects(cache, prev_pos, *pos, 1.375, 0.5625, BubbleMode::Boat, vel, None);
+    let prev_bubble_time = boat.bubble_time;
+    if bres.above_pos.is_some() {
+        boat.above_bubble_column = true;
+        boat.bubble_drag_down = bres.above_drag_down;
+        if boat.bubble_time == 0 {
+            boat.bubble_time = 60;
+        }
+    }
+    if !boat.above_bubble_column {
+        boat.bubble_time = 0;
+    }
+    if boat.bubble_time > 0 {
+        boat.bubble_time -= 1;
+        let diff = 60 - boat.bubble_time - 1;
+        if diff > 0 && boat.bubble_time == 0 {
+            boat.bubble_time = 0;
+            if boat.bubble_drag_down {
+                out.eject_passengers = true;
+                out.entity_event = Some(71); // EntityEvent.BOAT_SINK
+                vel[1] -= 0.7;
+            } else {
+                out.entity_event = Some(72); // EntityEvent.BOAT_LAUNCH
+                vel[1] = 0.6;
+            }
+        }
+        boat.above_bubble_column = false;
+    }
+    if boat.bubble_time != prev_bubble_time {
+        out.bubble_time_changed = Some(boat.bubble_time);
+    }
+    out
 }
 
 /// Snapshot of a minecart for O(N) spatial stacked-minecart collision physics.
@@ -623,8 +703,9 @@ mod tests {
         let mut vel_ice = [0.6, 0.0, 0.0];
         let mut rot = [0.0; 2];
         let mut og = true;
+        let mut boat_ice = BoatState::new(false);
         for _ in 0..40 {
-            step_boat(&mut cache_ice, &mut pos_ice, &mut vel_ice, &mut rot, &mut og, false);
+            step_boat(&mut cache_ice, &mut pos_ice, &mut vel_ice, &mut rot, &mut og, false, &mut boat_ice);
         }
 
         let w_stone = make_flat_world("stone");
@@ -632,9 +713,146 @@ mod tests {
         let mut pos_stone = [1.0, 64.0, 0.5];
         let mut vel_stone = [0.6, 0.0, 0.0];
         let mut og2 = true;
+        let mut boat_stone = BoatState::new(false);
         for _ in 0..40 {
-            step_boat(&mut cache_stone, &mut pos_stone, &mut vel_stone, &mut rot, &mut og2, false);
+            step_boat(&mut cache_stone, &mut pos_stone, &mut vel_stone, &mut rot, &mut og2, false, &mut boat_stone);
         }
         assert!(pos_ice[0] > pos_stone[0] * 5.0, "blue ice boat {pos_ice:?} must far outglide stone {pos_stone:?}");
+    }
+
+    #[test]
+    fn boat_surface_floating_and_submerged_bubble_columns() {
+        rine_data::init();
+        let d = rine_data::get();
+        let bubble = d.blocks.default_state("minecraft:bubble_column");
+        let drag_down = d.blocks.with_prop(bubble, "drag", "true").unwrap();
+        let push_up = d.blocks.with_prop(bubble, "drag", "false").unwrap();
+
+        let mut w = make_flat_world("stone");
+        // Single-block surface bubble columns at y=64 (fluid_height = 8/9 = 0.8889)
+        w.set_block(rine_protocol::BlockPos::new(2, 64, 2), drag_down);
+        w.set_block(rine_protocol::BlockPos::new(6, 64, 2), push_up);
+        // 4-block-tall submerged downward column at (10, 64..=67, 2)
+        for y in 64..=67 {
+            w.set_block(rine_protocol::BlockPos::new(10, y, 2), drag_down);
+        }
+        let mut cache = ChunkBlockCache::new(&w);
+
+        // 1. Floating boat at y=64.92 (> 64.8889 fluid_height) over drag=true -> 60 ticks -> BOAT_SINK (71)
+        let mut pos_d = [2.5, 64.92, 2.5];
+        let mut vel_d = [0.0; 3];
+        let mut rot = [0.0; 2];
+        let mut og = false;
+        let mut boat_d = BoatState::new(false);
+        let mut sink_ev = None;
+        let mut ejected = false;
+        for _ in 0..65 {
+            let out = step_boat(&mut cache, &mut pos_d, &mut vel_d, &mut rot, &mut og, false, &mut boat_d);
+            if out.entity_event.is_some() {
+                sink_ev = out.entity_event;
+                ejected = out.eject_passengers;
+                break;
+            }
+        }
+        assert_eq!(sink_ev, Some(71), "floating boat at y=64.92 over drag=true must trigger BOAT_SINK (71)");
+        assert!(ejected, "BOAT_SINK must eject passengers");
+        assert!(vel_d[1] < -0.5, "BOAT_SINK must apply -0.7 downward impulse, got {}", vel_d[1]);
+
+        // 2. Floating boat at y=64.92 over drag=false -> 60 ticks -> BOAT_LAUNCH (72)
+        let mut pos_u = [6.5, 64.92, 2.5];
+        let mut vel_u = [0.0; 3];
+        let mut og_u = false;
+        let mut boat_u = BoatState::new(false);
+        let mut launch_ev = None;
+        for _ in 0..65 {
+            let out = step_boat(&mut cache, &mut pos_u, &mut vel_u, &mut rot, &mut og_u, false, &mut boat_u);
+            if out.entity_event.is_some() {
+                launch_ev = out.entity_event;
+                break;
+            }
+        }
+        assert_eq!(launch_ev, Some(72), "floating boat at y=64.92 over drag=false must trigger BOAT_LAUNCH (72)");
+        assert!(vel_u[1] > 0.5, "BOAT_LAUNCH must set vel[1] = 0.6, got {}", vel_u[1]);
+
+        // 3. Submerged boat inside 4-block drag=true column must sink (not float up)
+        let mut pos_s = [10.5, 65.5, 2.5];
+        let mut vel_s = [0.0; 3];
+        let mut og_s = false;
+        let mut boat_s = BoatState::new(false);
+        for _ in 0..20 {
+            step_boat(&mut cache, &mut pos_s, &mut vel_s, &mut rot, &mut og_s, false, &mut boat_s);
+        }
+        assert!(pos_s[1] < 64.8, "submerged boat in drag=true column must sink, stayed at y={}", pos_s[1]);
+    }
+
+    #[test]
+    fn boat_bubble_column_shakes_then_sinks_and_launches() {
+        rine_data::init();
+        let d = rine_data::get();
+        let bubble = d.blocks.default_state("minecraft:bubble_column");
+        let drag_down = d.blocks.with_prop(bubble, "drag", "true").unwrap();
+        let push_up = d.blocks.with_prop(bubble, "drag", "false").unwrap();
+
+        let make_col_world = |col_state: u16| {
+            let mut w = World::new(0, &std::env::temp_dir().to_string_lossy(), false);
+            let cp = ChunkPos::new(0, 0);
+            let mut c = Chunk::new(cp);
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 60..=63 {
+                        c.set_raw(x, y, z, col_state);
+                    }
+                }
+            }
+            c.finish_bulk();
+            w.chunks.insert(cp, ChunkSlot {
+                chunk: Box::new(c),
+                frame: None,
+                forget_frame: None,
+                viewers: Vec::new(),
+                idle_since: 0,
+                uid: 1,
+            });
+            w
+        };
+
+        // Drag-down (whirlpool) bubble column: 60 ticks shaking -> BOAT_SINK (71), eject, vel.y -= 0.7.
+        let w_down = make_col_world(drag_down);
+        let mut cache_down = ChunkBlockCache::new(&w_down);
+        let mut pos = [8.5, 63.5, 8.5];
+        let mut vel = [0.0; 3];
+        let mut rot = [0.0; 2];
+        let mut og = false;
+        let mut boat = BoatState::new(false);
+        let mut sink_out = BoatTickOut::default();
+        for t in 0..60 {
+            pos[1] = 63.5; // keep at surface above open bubble column
+            sink_out = step_boat(&mut cache_down, &mut pos, &mut vel, &mut rot, &mut og, false, &mut boat);
+            if t < 59 {
+                assert_eq!(sink_out.entity_event, None);
+                assert!(!sink_out.eject_passengers);
+            }
+        }
+        assert_eq!(sink_out.entity_event, Some(71));
+        assert!(sink_out.eject_passengers);
+        assert!(vel[1] <= -0.5, "whirlpool sink must pull boat down strongly, got vy={}", vel[1]);
+
+        // Push-up (soul sand) bubble column: 60 ticks shaking -> BOAT_LAUNCH (72), no eject, vel.y = 0.6.
+        let w_up = make_col_world(push_up);
+        let mut cache_up = ChunkBlockCache::new(&w_up);
+        let mut pos2 = [8.5, 63.5, 8.5];
+        let mut vel2 = [0.0; 3];
+        let mut boat2 = BoatState::new(false);
+        let mut launch_out = BoatTickOut::default();
+        for t in 0..60 {
+            pos2[1] = 63.5;
+            launch_out = step_boat(&mut cache_up, &mut pos2, &mut vel2, &mut rot, &mut og, false, &mut boat2);
+            if t < 59 {
+                assert_eq!(launch_out.entity_event, None);
+            }
+        }
+        assert_eq!(launch_out.entity_event, Some(72));
+        assert!(!launch_out.eject_passengers);
+        assert!((vel2[1] - 0.6).abs() < 1e-6, "soul sand launch must set vy=0.6, got {}", vel2[1]);
     }
 }
