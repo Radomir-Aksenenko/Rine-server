@@ -342,7 +342,7 @@ pub fn parse(ty: &ArgType, r: &mut Reader, env: &ParseEnv) -> CmdResult<Arg> {
         ArgType::LootModifier => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:item_modifier")?),
         ArgType::FloatProvider => Arg::IdOrInline(misc::parse_provider(r, false)?),
         ArgType::IntProvider => Arg::IdOrInline(misc::parse_provider(r, true)?),
-        ArgType::SlotSource => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:slot_source")?),
+        ArgType::SlotSource => Arg::IdOrInline(misc::parse_slot_source(r)?),
         ArgType::Dialog => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:dialog")?),
         ArgType::Feature => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:worldgen/configured_feature")?),
         ArgType::SwingAnimation => Arg::Enum(misc::parse_swing_animation(r)?),

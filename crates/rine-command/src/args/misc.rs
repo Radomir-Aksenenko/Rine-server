@@ -5,6 +5,7 @@ use crate::error::{lit, CmdError, CmdResult};
 use crate::reader::{parse_java_float, Reader};
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// `MinMaxBounds.Ints`.
@@ -363,14 +364,216 @@ pub fn parse_operation(r: &mut Reader) -> CmdResult<Operation> {
 }
 
 /// `ParticleArgument`: id checked against `minecraft:particle_type`, then
-/// an optional `{...}` options compound.
+/// an optional `{...}` options compound validated against the particle's codec.
 pub fn parse_particle(r: &mut Reader) -> CmdResult<ParticleArg> {
     let id = read_id(r)?;
     if !element_known("minecraft:particle_type", &id) {
         return Err(CmdError::at(Text::tr("particle.notFound", vec![lit(id.as_str())]), r));
     }
     let options = if r.can_read() && r.peek() == '{' { Some(super::snbt::parse_compound(r)?) } else { None };
+    validate_particle_options(&id, options.as_ref())?;
     Ok(ParticleArg { id, options })
+}
+
+fn particle_err(msg: &str) -> CmdError {
+    CmdError::tr("particle.invalidOptions", vec![lit(msg)])
+}
+
+fn opt_field<'a>(fields: &'a [(String, Tag)], key: &str) -> Option<&'a Tag> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn tag_as_f32(t: &Tag) -> Option<f32> {
+    match t {
+        Tag::Byte(v) => Some(*v as f32),
+        Tag::Short(v) => Some(*v as f32),
+        Tag::Int(v) => Some(*v as f32),
+        Tag::Long(v) => Some(*v as f32),
+        Tag::Float(v) => Some(*v),
+        Tag::Double(v) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+fn tag_as_i32(t: &Tag) -> Option<i32> {
+    match t {
+        Tag::Byte(v) => Some(*v as i32),
+        Tag::Short(v) => Some(*v as i32),
+        Tag::Int(v) => Some(*v),
+        Tag::Long(v) => Some(*v as i32),
+        _ => None,
+    }
+}
+
+fn valid_color_vec(t: &Tag, len: usize) -> bool {
+    match t {
+        Tag::Int(_) => true,
+        Tag::List(items) if items.len() == len => items.iter().all(|x| tag_as_f32(x).is_some_and(f32::is_finite)),
+        _ => false,
+    }
+}
+
+fn valid_dust_scale(t: &Tag) -> bool {
+    tag_as_f32(t).is_some_and(|v| v.is_finite() && (0.01..=4.0).contains(&v))
+}
+
+fn valid_block_state_tag(t: &Tag) -> bool {
+    match t {
+        Tag::String(s) => {
+            let norm = if s.contains(':') { s.clone() } else { format!("minecraft:{s}") };
+            element_known("minecraft:block", &norm)
+        }
+        Tag::Compound(c) => opt_field(c, "Name").and_then(|n| match n {
+            Tag::String(s) => {
+                let norm = if s.contains(':') { s.clone() } else { format!("minecraft:{s}") };
+                Some(element_known("minecraft:block", &norm))
+            }
+            _ => None,
+        }).unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn valid_item_tag(t: &Tag) -> bool {
+    let check_id = |s: &str| {
+        let norm = if s.contains(':') { s.to_string() } else { format!("minecraft:{s}") };
+        norm != "minecraft:air" && element_known("minecraft:item", &norm)
+    };
+    match t {
+        Tag::String(s) => check_id(s),
+        Tag::Compound(c) => {
+            let ok_id = opt_field(c, "id").is_some_and(|v| matches!(v, Tag::String(s) if check_id(s)));
+            let ok_count = opt_field(c, "count").is_none_or(|v| tag_as_i32(v).is_some_and(|n| (1..=99).contains(&n)));
+            ok_id && ok_count
+        }
+        _ => false,
+    }
+}
+
+fn valid_vec3_tag(t: &Tag) -> bool {
+    matches!(t, Tag::List(v) if v.len() == 3 && v.iter().all(|x| tag_as_f32(x).is_some_and(f32::is_finite)))
+}
+
+fn valid_vibration_dest(t: &Tag) -> bool {
+    let Tag::Compound(c) = t else { return false };
+    let Some(Tag::String(ty)) = opt_field(c, "type") else { return false };
+    match ty.strip_prefix("minecraft:").unwrap_or(ty.as_str()) {
+        "block" => match opt_field(c, "pos") {
+            Some(Tag::IntArray(a)) => a.len() == 3,
+            Some(Tag::List(v)) => v.len() == 3 && v.iter().all(|x| tag_as_i32(x).is_some()),
+            _ => false,
+        },
+        "entity" => opt_field(c, "source_entity").is_some(),
+        _ => false,
+    }
+}
+
+fn validate_particle_options(id: &str, options: Option<&Tag>) -> CmdResult<()> {
+    let fields: &[(String, Tag)] = match options {
+        Some(Tag::Compound(c)) => c.as_slice(),
+        Some(_) => return Err(particle_err("Not a map")),
+        None => &[],
+    };
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    match short {
+        "dust" => {
+            let color = opt_field(fields, "color").ok_or_else(|| particle_err("No key color in MapLike"))?;
+            if !valid_color_vec(color, 3) {
+                return Err(particle_err("Invalid color"));
+            }
+            let scale = opt_field(fields, "scale").ok_or_else(|| particle_err("No key scale in MapLike"))?;
+            if !valid_dust_scale(scale) {
+                return Err(particle_err("Value outside of range [0.01, 4.0]"));
+            }
+        }
+        "dust_color_transition" => {
+            for k in ["from_color", "to_color"] {
+                let c = opt_field(fields, k).ok_or_else(|| particle_err(&format!("No key {k} in MapLike")))?;
+                if !valid_color_vec(c, 3) {
+                    return Err(particle_err(&format!("Invalid {k}")));
+                }
+            }
+            let scale = opt_field(fields, "scale").ok_or_else(|| particle_err("No key scale in MapLike"))?;
+            if !valid_dust_scale(scale) {
+                return Err(particle_err("Value outside of range [0.01, 4.0]"));
+            }
+        }
+        "block" | "block_marker" | "falling_dust" | "dust_pillar" | "block_crumble" => {
+            let bs = opt_field(fields, "block_state").ok_or_else(|| particle_err("No key block_state in MapLike"))?;
+            if !valid_block_state_tag(bs) {
+                return Err(particle_err("Invalid block_state"));
+            }
+        }
+        "item" => {
+            let item = opt_field(fields, "item").ok_or_else(|| particle_err("No key item in MapLike"))?;
+            if !valid_item_tag(item) {
+                return Err(particle_err("Invalid item"));
+            }
+        }
+        "entity_effect" | "tinted_leaves" | "flash" => {
+            let color = opt_field(fields, "color").ok_or_else(|| particle_err("No key color in MapLike"))?;
+            if !valid_color_vec(color, 4) {
+                return Err(particle_err("Invalid color"));
+            }
+        }
+        "effect" | "instant_effect" => {
+            if let Some(color) = opt_field(fields, "color") {
+                if !valid_color_vec(color, 3) {
+                    return Err(particle_err("Invalid color"));
+                }
+            }
+            if let Some(power) = opt_field(fields, "power") {
+                if tag_as_f32(power).is_none_or(|v| !v.is_finite()) {
+                    return Err(particle_err("Invalid power"));
+                }
+            }
+        }
+        "dragon_breath" => {
+            if let Some(power) = opt_field(fields, "power") {
+                if tag_as_f32(power).is_none_or(|v| !v.is_finite()) {
+                    return Err(particle_err("Invalid power"));
+                }
+            }
+        }
+        "sculk_charge" => {
+            let roll = opt_field(fields, "roll").ok_or_else(|| particle_err("No key roll in MapLike"))?;
+            if tag_as_f32(roll).is_none_or(|v| !v.is_finite()) {
+                return Err(particle_err("Invalid roll"));
+            }
+        }
+        "shriek" => {
+            let delay = opt_field(fields, "delay").ok_or_else(|| particle_err("No key delay in MapLike"))?;
+            if tag_as_i32(delay).is_none() {
+                return Err(particle_err("Invalid delay"));
+            }
+        }
+        "vibration" => {
+            let dest = opt_field(fields, "destination").ok_or_else(|| particle_err("No key destination in MapLike"))?;
+            if !valid_vibration_dest(dest) {
+                return Err(particle_err("Invalid destination"));
+            }
+            let arrival = opt_field(fields, "arrival_in_ticks").ok_or_else(|| particle_err("No key arrival_in_ticks in MapLike"))?;
+            if tag_as_i32(arrival).is_none_or(|v| v < 0) {
+                return Err(particle_err("Invalid arrival_in_ticks"));
+            }
+        }
+        "trail" => {
+            let target = opt_field(fields, "target").ok_or_else(|| particle_err("No key target in MapLike"))?;
+            if !valid_vec3_tag(target) {
+                return Err(particle_err("Invalid target"));
+            }
+            let color = opt_field(fields, "color").ok_or_else(|| particle_err("No key color in MapLike"))?;
+            if !valid_color_vec(color, 3) {
+                return Err(particle_err("Invalid color"));
+            }
+            let dur = opt_field(fields, "duration").ok_or_else(|| particle_err("No key duration in MapLike"))?;
+            if tag_as_i32(dur).is_none_or(|v| v <= 0) {
+                return Err(particle_err("Invalid duration"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `AngleArgument`: optional `~` (relative) then a finite float.
@@ -475,6 +678,14 @@ fn slot_table() -> &'static [(String, Vec<i32>)] {
     TABLE.get_or_init(build_slots)
 }
 
+/// O(1) lookup of a vanilla `SlotRanges` name to its static slot index slice.
+#[inline]
+pub fn slot_range_ids(name: &str) -> Option<&'static [i32]> {
+    static MAP: OnceLock<HashMap<&'static str, &'static [i32]>> = OnceLock::new();
+    let map = MAP.get_or_init(|| slot_table().iter().map(|(n, ids)| (n.as_str(), ids.as_slice())).collect());
+    map.get(name).copied()
+}
+
 /// Reads one word (up to a space) and looks up its slot range.
 /// Errors `slot.unknown` with the cursor after the word.
 fn read_slot_range(r: &mut Reader) -> CmdResult<(String, &'static [i32])> {
@@ -483,10 +694,25 @@ fn read_slot_range(r: &mut Reader) -> CmdResult<(String, &'static [i32])> {
         r.skip();
     }
     let name = r.slice(start, r.cursor).to_string();
-    match slot_table().iter().find(|(n, _)| *n == name) {
-        Some((_, ids)) => Ok((name, ids.as_slice())),
+    match slot_range_ids(&name) {
+        Some(ids) => Ok((name, ids)),
         None => Err(CmdError::at(Text::tr("slot.unknown", vec![lit(name.as_str())]), r)),
     }
+}
+
+/// `SlotSourceArgument.parse`: tries a literal `SlotRange` first (including
+/// wildcards like `hotbar.*`), then falls back to `ResourceOrIdArgument`.
+pub fn parse_slot_source(r: &mut Reader) -> CmdResult<IdOrInline> {
+    let start = r.cursor;
+    while r.can_read() && r.peek() != ' ' {
+        r.skip();
+    }
+    let word = r.slice(start, r.cursor);
+    if slot_range_ids(word).is_some() {
+        return Ok(IdOrInline::Id(word.to_string()));
+    }
+    r.cursor = start;
+    parse_id_or_inline(r, "minecraft:slot_source")
 }
 
 /// `SlotArgument`: a single slot, returns its index.
@@ -1005,6 +1231,19 @@ mod tests {
         assert_eq!(parse_slots(&mut rd("container.*")).unwrap(), (0..54).collect::<Vec<i32>>());
         assert_eq!(parse_slots(&mut rd("armor.*")).unwrap(), vec![103, 102, 101, 100, 105]);
         assert_eq!(parse_slots(&mut rd("weapon")).unwrap(), vec![98]);
+
+        // SlotSourceArgument: literal ranges (including wildcards) + inline SNBT
+        let mut r = rd("hotbar.* diamond");
+        assert_eq!(parse_slot_source(&mut r).unwrap(), IdOrInline::Id("hotbar.*".into()));
+        assert_eq!(r.remaining(), " diamond");
+        let mut r = rd("container.*");
+        assert_eq!(parse_slot_source(&mut r).unwrap(), IdOrInline::Id("container.*".into()));
+        let mut r = rd("contents");
+        assert_eq!(parse_slot_source(&mut r).unwrap(), IdOrInline::Id("contents".into()));
+        let mut r = rd("{type:\"minecraft:empty\"}");
+        assert!(matches!(parse_slot_source(&mut r).unwrap(), IdOrInline::Inline(Tag::Compound(_))));
+        let mut r = rd("[{type:\"minecraft:slot_range\",slots:\"weapon.*\"}]");
+        assert!(matches!(parse_slot_source(&mut r).unwrap(), IdOrInline::Inline(Tag::List(_))));
     }
 
     #[test]
@@ -1230,5 +1469,25 @@ mod tests {
         let e = err_of(parse_particle(&mut r));
         assert_eq!(e.msg, Text::tr("particle.notFound", vec![lit("minecraft:nope")]));
         assert_eq!(e.cursor, 14);
+        // Parameterized particle validation (`ParticleArgument`).
+        assert!(parse_particle(&mut rd("dust{color:[1.0,0.0,0.0],scale:1.0}")).is_ok());
+        assert!(parse_particle(&mut rd("dust{color:16711680,scale:2.5}")).is_ok());
+        assert!(parse_particle(&mut rd("dust{}")).is_err());
+        assert!(parse_particle(&mut rd("dust{bad:1}")).is_err());
+        assert!(parse_particle(&mut rd("dust{color:[1.0,0.0,0.0],scale:5.0}")).is_err());
+        assert!(parse_particle(&mut rd("block{block_state:\"minecraft:stone\"}")).is_ok());
+        assert!(parse_particle(&mut rd("block{block_state:{Name:\"minecraft:stone\"}}")).is_ok());
+        assert!(parse_particle(&mut rd("block{}")).is_err());
+        assert!(parse_particle(&mut rd("item{item:\"minecraft:apple\"}")).is_ok());
+        assert!(parse_particle(&mut rd("item{item:\"minecraft:air\"}")).is_err());
+        assert!(parse_particle(&mut rd("entity_effect{color:[1.0,0.5,0.2,1.0]}")).is_ok());
+        assert!(parse_particle(&mut rd("entity_effect{color:-65536}")).is_ok());
+        assert!(parse_particle(&mut rd("entity_effect{}")).is_err());
+        assert!(parse_particle(&mut rd("effect")).is_ok());
+        assert!(parse_particle(&mut rd("dragon_breath")).is_ok());
+        assert!(parse_particle(&mut rd("sculk_charge{roll:0.5}")).is_ok());
+        assert!(parse_particle(&mut rd("shriek{delay:10}")).is_ok());
+        assert!(parse_particle(&mut rd("trail{target:[1.0,2.0,3.0],color:16711680,duration:20}")).is_ok());
+        assert!(parse_particle(&mut rd("trail{target:[1.0,2.0,3.0],color:16711680,duration:0}")).is_err());
     }
 }

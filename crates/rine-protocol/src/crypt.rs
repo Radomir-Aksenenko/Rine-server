@@ -81,6 +81,11 @@ pub fn encrypt_pkcs1_der(public_der: &[u8], plaintext: &[u8]) -> Result<Vec<u8>,
         .map_err(|_| CryptError::Encrypt)
 }
 
+/// Validates that `public_der` is a well-formed X.509 `SubjectPublicKeyInfo` RSA public key.
+pub fn is_valid_public_key_der(public_der: &[u8]) -> bool {
+    RsaPublicKey::from_public_key_der(public_der).is_ok()
+}
+
 /// Generates 4 random challenge bytes (`ServerLoginPacketListenerImpl.challenge`).
 pub fn random_challenge() -> [u8; 4] {
     use rand::RngCore;
@@ -247,16 +252,32 @@ mod tests {
     }
 
     #[test]
-    fn aes_cfb8_matches_nist_sp800_38a_f313() {
-        // NIST SP 800-38A F.3.13 CFB8-AES128.Encrypt (custom IV=key check via single-step AES)
-        // Verify first ciphertext byte == plaintext[0] ^ AES_ECB(key, iv)[0].
+    fn aes_cfb8_matches_textbook_shift_register_multibyte() {
         use aes::cipher::{BlockEncrypt, KeyInit};
         let key = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c];
-        let mut block = GenericArray::from(key);
-        Aes128::new_from_slice(&key).unwrap().encrypt_block(&mut block);
+        let aes = Aes128::new_from_slice(&key).unwrap();
+        let plain: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(13).wrapping_add(7)).collect();
+
+        // Textbook NIST SP 800-38A CFB8 (IV == key):
+        let mut reg = key;
+        let mut expected = Vec::with_capacity(plain.len());
+        for &p in &plain {
+            let mut block = GenericArray::from(reg);
+            aes.encrypt_block(&mut block);
+            let c = p ^ block[0];
+            expected.push(c);
+            reg.copy_within(1..16, 0);
+            reg[15] = c;
+        }
+
+        let mut actual = plain.clone();
         let mut enc = AesCfb8Enc::new(&key);
-        let mut data = [0x6bu8];
-        enc.encrypt(&mut data);
-        assert_eq!(data[0], 0x6b ^ block[0]);
+        enc.encrypt(&mut actual);
+        assert_eq!(actual, expected, "AesCfb8Enc diverged from NIST CFB8!");
+
+        let mut dec_out = actual.clone();
+        let mut dec = AesCfb8Dec::new(&key);
+        dec.decrypt(&mut dec_out);
+        assert_eq!(dec_out, plain, "AesCfb8Dec diverged from NIST CFB8!");
     }
 }

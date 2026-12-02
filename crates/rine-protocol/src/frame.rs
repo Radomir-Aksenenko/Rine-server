@@ -62,7 +62,13 @@ impl CompressScratch {
 
     fn finish_compressed(&mut self, payload: &[u8]) -> Frame {
         if self.compress(payload).is_err() {
-            return write_uncompressed_with_zero_dl(payload);
+            // Reset compressor state cleanly and retry once; if zlib still fails,
+            // fall back to a valid RFC 1950 stored-block zlib stream so frames at
+            // or above `threshold` never emit an invalid `dl = 0` header.
+            self.enc = Compress::new(Compression::new(1), true);
+            if self.compress(payload).is_err() {
+                write_stored_zlib(payload, &mut self.buf);
+            }
         }
         let dl = payload.len() as i32;
         let frame_len = varint_len(dl) + self.buf.len();
@@ -75,6 +81,50 @@ impl CompressScratch {
         }
         Frame(out.freeze())
     }
+}
+
+/// Writes a valid RFC 1950 zlib stream using uncompressed stored DEFLATE blocks
+/// (RFC 1951 §3.2.4) plus Adler-32 trailer. Used as a guaranteed-infallible
+/// fallback so compressed frames with `payload.len() >= threshold` always have
+/// a valid `dl = payload.len()` header.
+fn write_stored_zlib(payload: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let num_blocks = payload.len().div_ceil(65_535).max(1);
+    out.reserve(2 + payload.len() + num_blocks * 5 + 4);
+    // Zlib header: CMF = 0x78 (deflate, 32K window), FLG = 0x01 (FCHECK makes (CMF*256+FLG) % 31 == 0)
+    out.push(0x78);
+    out.push(0x01);
+    if payload.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let remaining = payload.len() - offset;
+            let chunk_len = remaining.min(65_535);
+            let is_final = offset + chunk_len == payload.len();
+            let len16 = chunk_len as u16;
+            let nlen16 = !len16;
+            out.push(if is_final { 0x01 } else { 0x00 });
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(&nlen16.to_le_bytes());
+            out.extend_from_slice(&payload[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+    }
+    // Adler-32 checksum (RFC 1950 §8.2)
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for chunk in payload.chunks(5552) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
+    }
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
 }
 
 thread_local! {
@@ -121,6 +171,15 @@ fn write_uncompressed_with_zero_dl(payload: &[u8]) -> Frame {
     out.w_u8(0);
     out.w_slice(payload);
     Frame(out.freeze())
+}
+
+/// Checked variant of [`encode_frame`] matching vanilla `CompressionEncoder`:
+/// rejects payloads larger than `MAX_UNCOMPRESSED` (8 MiB) when compression is enabled.
+pub fn try_encode_frame(payload: &[u8], threshold: i32) -> Result<Frame, ProtoError> {
+    if threshold >= 0 && payload.len() > MAX_UNCOMPRESSED {
+        return Err(ProtoError::Invalid("packet exceeds max uncompressed length"));
+    }
+    Ok(encode_frame(payload, threshold))
 }
 
 /// Frame a raw `id+body` payload. `threshold < 0` means compression disabled.
@@ -411,5 +470,48 @@ mod tests {
             bytes / 1024,
             bytes2 / 1024
         );
+    }
+
+    #[test]
+    fn compressed_frame_never_emits_zero_dl_at_or_above_threshold() {
+        let th = 256;
+        for len in [0usize, 1, 255, 256, 257, 4096] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            let f = encode_frame(&payload, th);
+            let mut r = Reader::new(&f.0);
+            let _frame_len = r.varint().unwrap();
+            let dl = r.varint().unwrap();
+            if len < th as usize {
+                assert_eq!(dl, 0, "below threshold len={len} must emit dl=0");
+            } else {
+                assert_eq!(dl, len as i32, "at/above threshold len={len} must emit dl={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn stored_zlib_fallback_roundtrips_through_decoder() {
+        let mut buf = Vec::new();
+        for len in [256usize, 65_535, 70_000] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+            write_stored_zlib(&payload, &mut buf);
+            let dl = payload.len() as i32;
+            let frame_len = varint_len(dl) + buf.len();
+            let mut raw = BytesMut::with_capacity(varint_len(frame_len as i32) + frame_len);
+            raw.w_varint(frame_len as i32);
+            raw.w_varint(dl);
+            raw.w_slice(&buf);
+            let mut d = FrameDecoder { threshold: 256, ..Default::default() };
+            d.feed(&raw);
+            let got = d.next().unwrap().unwrap();
+            assert_eq!(&got[..], &payload[..], "stored zlib roundtrip len={len}");
+        }
+    }
+
+    #[test]
+    fn try_encode_frame_rejects_oversized_payload() {
+        let big = vec![0u8; MAX_UNCOMPRESSED + 1];
+        assert!(try_encode_frame(&big, 256).is_err());
+        assert!(try_encode_frame(&big[..256], 256).is_ok());
     }
 }

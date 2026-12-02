@@ -317,9 +317,13 @@ impl Text {
     pub fn to_json(&self) -> String {
         let mut s = String::from("{");
         match &self.content {
-            Content::Translate { key, with, .. } => {
+            Content::Translate { key, fallback, with } => {
                 s.push_str("\"translate\":");
                 s.push_str(&json_str(key));
+                if let Some(fb) = fallback {
+                    s.push_str(",\"fallback\":");
+                    s.push_str(&json_str(fb));
+                }
                 if !with.is_empty() {
                     s.push_str(",\"with\":[");
                     for (i, w) in with.iter().enumerate() {
@@ -344,11 +348,31 @@ impl Text {
             s.push_str(",\"color\":");
             s.push_str(&json_str(c));
         }
-        if let Some(b) = self.bold {
-            s.push_str(if b { ",\"bold\":true" } else { ",\"bold\":false" });
+        let flags = [
+            ("bold", self.bold),
+            ("italic", self.italic),
+            ("underlined", self.underlined),
+            ("strikethrough", self.strikethrough),
+            ("obfuscated", self.obfuscated),
+        ];
+        for (name, val) in flags {
+            if let Some(b) = val {
+                s.push_str(",\"");
+                s.push_str(name);
+                s.push_str(if b { "\":true" } else { "\":false" });
+            }
         }
-        if let Some(b) = self.italic {
-            s.push_str(if b { ",\"italic\":true" } else { ",\"italic\":false" });
+        if let Some(f) = &self.font {
+            s.push_str(",\"font\":");
+            s.push_str(&json_str(f));
+        }
+        if let Some(i) = &self.insertion {
+            s.push_str(",\"insertion\":");
+            s.push_str(&json_str(i));
+        }
+        if let Some(sc) = self.shadow_color {
+            s.push_str(",\"shadow_color\":");
+            s.push_str(&sc.to_string());
         }
         if !self.extra.is_empty() {
             s.push_str(",\"extra\":[");

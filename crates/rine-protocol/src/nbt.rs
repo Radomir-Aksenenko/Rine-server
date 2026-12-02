@@ -263,6 +263,7 @@ pub struct Accounter {
     quota: u64,
     usage: u64,
     depth: u32,
+    max_depth: u32,
 }
 
 impl Accounter {
@@ -273,7 +274,10 @@ impl Accounter {
     pub const UNCOMPRESSED_QUOTA: u64 = 104_857_600;
 
     pub fn new(quota: u64) -> Self {
-        Self { quota, usage: 0, depth: 0 }
+        Self::with_limits(quota, Self::MAX_DEPTH)
+    }
+    pub fn with_limits(quota: u64, max_depth: u32) -> Self {
+        Self { quota, usage: 0, depth: 0, max_depth }
     }
     pub fn default_quota() -> Self {
         Self::new(Self::DEFAULT_QUOTA)
@@ -294,7 +298,7 @@ impl Accounter {
         }
     }
     fn push(&mut self) -> Result<(), crate::buf::ProtoError> {
-        if self.depth >= Self::MAX_DEPTH {
+        if self.depth >= self.max_depth {
             return Err(crate::buf::ProtoError::Invalid("nbt too deep"));
         }
         self.depth += 1;

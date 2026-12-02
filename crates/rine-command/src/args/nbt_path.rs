@@ -5,11 +5,6 @@
 //! child indices from the root). Elements of primitive arrays are values in
 //! Java (`ByteTag` and friends are immutable), so a match on one is an
 //! (array location, index) pair and writes to it are dropped.
-//!
-//! Deviations from vanilla:
-//! - `set`, `insert`, `remove` and `modify_each` on an empty path do nothing
-//!   (Java indexes `nodes[-1]` and throws).
-//! - `insert` takes any `Tag` as the root, not only a compound.
 
 use super::snbt;
 use crate::error::{lit, CmdError, CmdResult};
@@ -923,7 +918,7 @@ impl NbtPath {
             return Err(CmdError::key("arguments.nbtpath.too_deep"));
         }
         if n == 0 {
-            return Ok(0);
+            return Err(CmdError::tr("arguments.nbtpath.nothing_found", vec![lit(&self.original)]));
         }
         if self.prefix_single_chain(n - 1) {
             return match self.walk_mut_single(root, true, n - 1, &Tag::List(Vec::new())) {
@@ -953,14 +948,14 @@ impl NbtPath {
 
     /// `NbtPath.insert` (`getOrCreate` with a list leaf): inserts `values` at
     /// `index` of every matched list. A negative index counts from the end
-    /// (`size + index + 1`).
+    /// (`size + index + 1`). Requires a compound root as in vanilla.
     pub fn insert(&self, index: i32, root: &mut Tag, values: &[Tag]) -> CmdResult<i32> {
         let n = self.nodes.len();
         if values.iter().any(|v| is_too_deep(v, n)) {
             return Err(CmdError::key("arguments.nbtpath.too_deep"));
         }
-        if n == 0 {
-            return Ok(0);
+        if n == 0 || !matches!(root, Tag::Compound(_)) {
+            return Err(CmdError::tr("arguments.nbtpath.nothing_found", vec![lit(&self.original)]));
         }
         if self.single_chain {
             let target = match self.walk_mut_single(root, true, n, &Tag::List(Vec::new())) {
@@ -1079,6 +1074,9 @@ impl NbtPath {
     ) -> CmdResult<i32> {
         let n = self.nodes.len();
         if n == 0 {
+            if create {
+                return Err(CmdError::tr("arguments.nbtpath.nothing_found", vec![lit(&self.original)]));
+            }
             return Ok(f(root));
         }
         if self.single_chain {
@@ -1373,6 +1371,18 @@ mod tests {
             1
         }).unwrap(), 2);
         assert_eq!(path("b").get(&b).unwrap(), vec![Tag::ByteArray(vec![1, 2])]);
+    }
+
+    #[test]
+    fn empty_path_and_non_compound_insert_match_vanilla() {
+        let mut r = root();
+        let empty = path("");
+        assert!(empty.set(&mut r, &Tag::Int(1)).is_err());
+        assert!(empty.insert(0, &mut r, &[Tag::Int(1)]).is_err());
+        assert!(empty.modify_each_with(&mut r, true, &Tag::compound(), &mut |_| 1).is_err());
+        assert_eq!(empty.modify_each_with(&mut r, false, &Tag::compound(), &mut |_| 1).unwrap(), 1);
+        let mut non_compound = Tag::List(vec![Tag::Int(1)]);
+        assert!(path("[0]").insert(0, &mut non_compound, &[Tag::Int(2)]).is_err());
     }
 
     #[test]
