@@ -37,19 +37,25 @@ impl std::fmt::Display for ChunkError {
     }
 }
 
-/// Parses a full level_chunk_with_light packet body (id already stripped).
+#[cfg(test)]
+/// Parses a full level_chunk_with_light packet body (id already stripped) for Overworld.
 /// Errors carry the chunk coordinates when they are known.
 pub fn parse_level_chunk(body: &[u8]) -> std::result::Result<ChunkSummary, ChunkError> {
+    parse_level_chunk_dim(body, OVERWORLD_SECTIONS, OVERWORLD_MIN_Y)
+}
+
+/// Parses a full level_chunk_with_light packet body for a dimension with `sections` and `min_y`.
+pub fn parse_level_chunk_dim(body: &[u8], sections: usize, min_y: i32) -> std::result::Result<ChunkSummary, ChunkError> {
     let mut r = Reader::new(body);
     let x = r.i32().map_err(|e| ChunkError { offset: 0, source: e.into() })?;
     let z = r.i32().map_err(|e| ChunkError { offset: 4, source: e.into() })?;
-    match parse_inner(&mut r, x, z).with_context(|| format!("chunk ({x},{z})")) {
+    match parse_inner(&mut r, x, z, sections, min_y).with_context(|| format!("chunk ({x},{z})")) {
         Ok(s) => Ok(s),
         Err(source) => Err(ChunkError { offset: r.pos, source }),
     }
 }
 
-fn parse_inner(r: &mut Reader, x: i32, z: i32) -> Result<ChunkSummary> {
+fn parse_inner(r: &mut Reader, x: i32, z: i32, sections: usize, min_y: i32) -> Result<ChunkSummary> {
     // 5.1 heightmaps: VarInt count, then (VarInt type, VarInt n, n x i64)
     let hm_count = r.varint()?;
     ensure!((0..=8).contains(&hm_count), "heightmap count {hm_count}");
@@ -68,17 +74,17 @@ fn parse_inner(r: &mut Reader, x: i32, z: i32) -> Result<ChunkSummary> {
     let mut sr = Reader::new(buf);
     let mut non_air = 0u32;
     let mut column_top = None;
-    for s in 0..OVERWORLD_SECTIONS {
+    for s in 0..sections {
         let sec = parse_section(&mut sr).with_context(|| format!("section {s} (section buffer at body offset {buf_start}, local {})", sr.pos))?;
         non_air += sec.non_air;
         for (ly, &state) in sec.column.iter().enumerate() {
             if state != 0 {
                 // Ascending iteration: the last hit is the topmost block.
-                column_top = Some((OVERWORLD_MIN_Y + s as i32 * 16 + ly as i32, state));
+                column_top = Some((min_y + s as i32 * 16 + ly as i32, state));
             }
         }
     }
-    ensure!(sr.remaining() == 0, "{} bytes left after {OVERWORLD_SECTIONS} sections", sr.remaining());
+    ensure!(sr.remaining() == 0, "{} bytes left after {sections} sections", sr.remaining());
 
     // 5.1 block entities
     let be_count = r.varint()?;
@@ -110,7 +116,7 @@ fn parse_inner(r: &mut Reader, x: i32, z: i32) -> Result<ChunkSummary> {
     Ok(ChunkSummary {
         x,
         z,
-        sections: OVERWORLD_SECTIONS,
+        sections,
         non_air,
         block_entities: be_count as u32,
         column_top,

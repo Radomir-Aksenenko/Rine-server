@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use rine_protocol::Reader;
 
-use crate::chunk::{parse_level_chunk, ChunkSummary};
+use crate::chunk::{parse_level_chunk_dim, ChunkSummary, OVERWORLD_MIN_Y, OVERWORLD_SECTIONS};
 use crate::names::{play_name, PARTICLE_SIMPLE};
 use crate::nbt::skip_nbt;
 
@@ -89,6 +89,34 @@ pub struct Ctx {
     pub warnings: Vec<String>,
     /// Summary of the most recent level_chunk_with_light that parsed.
     pub last_chunk: Option<ChunkSummary>,
+    /// Current dimension section count (0 defaults to Overworld = 24).
+    pub dim_sections: usize,
+    /// Current dimension min_y (used when dim_sections > 0).
+    pub dim_min_y: i32,
+}
+
+impl Ctx {
+    pub fn set_dimension(&mut self, dim: &str) {
+        match dim {
+            "minecraft:the_nether" | "minecraft:the_end" => {
+                self.dim_sections = 16;
+                self.dim_min_y = 0;
+            }
+            _ => {
+                self.dim_sections = OVERWORLD_SECTIONS;
+                self.dim_min_y = OVERWORLD_MIN_Y;
+            }
+        }
+    }
+
+    #[inline]
+    fn chunk_bounds(&self) -> (usize, i32) {
+        if self.dim_sections == 0 {
+            (OVERWORLD_SECTIONS, OVERWORLD_MIN_Y)
+        } else {
+            (self.dim_sections, self.dim_min_y)
+        }
+    }
 }
 
 /// Validates one clientbound play packet body (packet id already stripped).
@@ -291,7 +319,8 @@ fn dispatch(id: i32, p: &mut P, ctx: &mut Ctx) -> R<bool> {
         }
         46 => {
             let rest = p.r.rest();
-            match parse_level_chunk(rest) {
+            let (sections, min_y) = ctx.chunk_bounds();
+            match parse_level_chunk_dim(rest, sections, min_y) {
                 Ok(sum) => ctx.last_chunk = Some(sum),
                 Err(e) => return Err(Fail::Bad(e.offset, format!("{:#}", e.source))),
             }
@@ -338,7 +367,8 @@ fn dispatch(id: i32, p: &mut P, ctx: &mut Ctx) -> R<bool> {
         }
         78 => remove_entities(p, ctx)?,
         84 => {
-            common_spawn_info(p)?;
+            let dim = common_spawn_info(p)?;
+            ctx.set_dimension(&dim);
             p.i8()?; // data to keep
         }
         85 => {
@@ -598,7 +628,17 @@ fn particle(p: &mut P) -> R<()> {
     if PARTICLE_SIMPLE[id as usize] {
         return Ok(());
     }
-    Err(Fail::Unsup(format!("particle payload not supported (particle type id {id})")))
+    match id {
+        15 => {
+            p.f32()?;
+            Ok(())
+        }
+        28 | 46 => {
+            p.i32()?;
+            Ok(())
+        }
+        _ => Err(Fail::Unsup(format!("particle payload not supported (particle type id {id})"))),
+    }
 }
 
 fn light_update(p: &mut P) -> R<()> {
@@ -660,16 +700,18 @@ fn login(p: &mut P, ctx: &mut Ctx) -> R<()> {
     p.bool()?; // reduced debug info
     p.bool()?; // show death screen
     p.bool()?; // limited crafting
-    common_spawn_info(p)?;
+    let dim = common_spawn_info(p)?;
+    ctx.set_dimension(&dim);
     p.bool()?; // online mode
     p.bool()?; // enforces secure chat
     Ok(())
 }
 
 /// CommonPlayerSpawnInfo (spec 1, 4.17).
-fn common_spawn_info(p: &mut P) -> R<()> {
+fn common_spawn_info(p: &mut P) -> R<String> {
     p.varint()?; // dimension type holder (plain registry id)
-    p.string(32767)?; // dimension identifier
+    let o = p.pos();
+    let dim = p.r.string(32767).map_err(|e| Fail::Bad(o, format!("{e:#}")))?.to_owned(); // dimension identifier
     p.i64()?; // hashed seed
     let o = p.pos();
     let gm = p.varint()?;
@@ -690,7 +732,7 @@ fn common_spawn_info(p: &mut P) -> R<()> {
     }
     p.varint()?; // portal cooldown
     p.varint()?; // sea level
-    Ok(())
+    Ok(dim)
 }
 
 /// GlobalPos / RespawnData head: Identifier dimension + i64 BlockPos.
@@ -859,6 +901,7 @@ fn entity_value(p: &mut P, ser: i32, so: usize) -> R<()> {
         12 | 14 | 15 | 19 | 20 => {
             p.varint()?;
         }
+        16 => particle(p)?,
         42 => {
             let o = p.pos();
             let arm = p.varint()?;
