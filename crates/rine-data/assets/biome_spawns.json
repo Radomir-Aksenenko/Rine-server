@@ -1,0 +1,5707 @@
+{
+  "badlands": {
+    "creature_prob": 0.03,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "armadillo",
+          "weight": 6
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "bamboo_jungle": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "parrot",
+          "weight": 40
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "panda",
+          "weight": 80
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "ocelot",
+          "weight": 2
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "basalt_deltas": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "strider",
+          "weight": 60
+        }
+      ],
+      "monster": [
+        {
+          "max": 1,
+          "min": 1,
+          "type": "ghast",
+          "weight": 40
+        },
+        {
+          "max": 5,
+          "min": 2,
+          "type": "magma_cube",
+          "weight": 100
+        }
+      ]
+    }
+  },
+  "beach": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 5,
+          "min": 2,
+          "type": "turtle",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "birch_forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "cherry_grove": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "pig",
+          "weight": 1
+        },
+        {
+          "max": 6,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 2
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "sheep",
+          "weight": 2
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "cold_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 6,
+          "min": 3,
+          "type": "cod",
+          "weight": 15
+        },
+        {
+          "max": 5,
+          "min": 1,
+          "type": "salmon",
+          "weight": 15
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 3
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 2
+        }
+      ]
+    }
+  },
+  "crimson_forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "strider",
+          "weight": 60
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 2,
+          "type": "zombified_piglin",
+          "weight": 1
+        },
+        {
+          "max": 4,
+          "min": 3,
+          "type": "hoglin",
+          "weight": 9
+        },
+        {
+          "max": 4,
+          "min": 3,
+          "type": "piglin",
+          "weight": 5
+        }
+      ]
+    }
+  },
+  "dappled_forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 4
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "fox",
+          "weight": 4
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "dark_forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "deep_cold_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 6,
+          "min": 3,
+          "type": "cod",
+          "weight": 15
+        },
+        {
+          "max": 5,
+          "min": 1,
+          "type": "salmon",
+          "weight": 15
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 3
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 2
+        }
+      ]
+    }
+  },
+  "deep_dark": {
+    "creature_prob": 0.1
+  },
+  "deep_frozen_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "polar_bear",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 5,
+          "min": 1,
+          "type": "salmon",
+          "weight": 15
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 2
+        }
+      ]
+    }
+  },
+  "deep_lukewarm_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 6,
+          "min": 3,
+          "type": "cod",
+          "weight": 8
+        },
+        {
+          "max": 3,
+          "min": 1,
+          "type": "pufferfish",
+          "weight": 5
+        },
+        {
+          "max": 8,
+          "min": 8,
+          "type": "tropical_fish",
+          "weight": 25
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 8
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "dolphin",
+          "weight": 2
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 5
+        }
+      ]
+    }
+  },
+  "deep_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 6,
+          "min": 3,
+          "type": "cod",
+          "weight": 10
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 1
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "dolphin",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 5
+        }
+      ]
+    }
+  },
+  "desert": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 12
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "camel",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 19
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 1
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 50
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "husk",
+          "weight": 80
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "parched",
+          "weight": 50
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "dripstone_caves": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "drowned",
+          "weight": 95
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "end_barrens": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "end_highlands": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "end_midlands": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "eroded_badlands": {
+    "creature_prob": 0.03,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "armadillo",
+          "weight": 6
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "flower_forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 4
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "wolf",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "frozen_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "polar_bear",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 5,
+          "min": 1,
+          "type": "salmon",
+          "weight": 15
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 2
+        }
+      ]
+    }
+  },
+  "frozen_peaks": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 3,
+          "min": 1,
+          "type": "goat",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "frozen_river": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 1
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 5,
+          "min": 1,
+          "type": "salmon",
+          "weight": 5
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 2
+        }
+      ]
+    }
+  },
+  "grove": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 1,
+          "min": 1,
+          "type": "wolf",
+          "weight": 1
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "fox",
+          "weight": 4
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "ice_spikes": {
+    "creature_prob": 0.07,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 10
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "polar_bear",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 20
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "stray",
+          "weight": 80
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "jagged_peaks": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 3,
+          "min": 1,
+          "type": "goat",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "jungle": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "parrot",
+          "weight": 40
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "panda",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 3,
+          "min": 1,
+          "type": "ocelot",
+          "weight": 2
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "lukewarm_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 6,
+          "min": 3,
+          "type": "cod",
+          "weight": 15
+        },
+        {
+          "max": 3,
+          "min": 1,
+          "type": "pufferfish",
+          "weight": 5
+        },
+        {
+          "max": 8,
+          "min": 8,
+          "type": "tropical_fish",
+          "weight": 25
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "squid",
+          "weight": 10
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "dolphin",
+          "weight": 2
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 5
+        }
+      ]
+    }
+  },
+  "lush_caves": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "axolotls": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "axolotl",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "tropical_fish",
+          "weight": 25
+        }
+      ]
+    }
+  },
+  "mangrove_swamp": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 5,
+          "min": 2,
+          "type": "frog",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 70
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "slime",
+          "weight": 1
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "bogged",
+          "weight": 30
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "tropical_fish",
+          "weight": 25
+        }
+      ]
+    }
+  },
+  "meadow": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "donkey",
+          "weight": 1
+        },
+        {
+          "max": 6,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 2
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "sheep",
+          "weight": 2
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "mushroom_fields": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 8,
+          "min": 4,
+          "type": "mooshroom",
+          "weight": 8
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "nether_wastes": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "strider",
+          "weight": 60
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "ghast",
+          "weight": 50
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombified_piglin",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "magma_cube",
+          "weight": 2
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 1
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "piglin",
+          "weight": 15
+        }
+      ]
+    }
+  },
+  "ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 6,
+          "min": 3,
+          "type": "cod",
+          "weight": 10
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 1
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "dolphin",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 5
+        }
+      ]
+    }
+  },
+  "old_growth_birch_forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "old_growth_pine_taiga": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "wolf",
+          "weight": 8
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 4
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "fox",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 100
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 25
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "old_growth_spruce_taiga": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "wolf",
+          "weight": 8
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 4
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "fox",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "pale_garden": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "plains": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 2,
+          "type": "horse",
+          "weight": 5
+        },
+        {
+          "max": 3,
+          "min": 1,
+          "type": "donkey",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 90
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_horse",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "river": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 100
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 5,
+          "min": 1,
+          "type": "salmon",
+          "weight": 5
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 4,
+          "min": 1,
+          "type": "squid",
+          "weight": 2
+        }
+      ]
+    }
+  },
+  "savanna": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 2,
+          "type": "horse",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "donkey",
+          "weight": 1
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "armadillo",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 90
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_horse",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "savanna_plateau": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 2,
+          "type": "horse",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "donkey",
+          "weight": 1
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "armadillo",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "llama",
+          "weight": 8
+        },
+        {
+          "max": 8,
+          "min": 4,
+          "type": "wolf",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 90
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_horse",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "small_end_islands": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "snowy_beach": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "snowy_plains": {
+    "creature_prob": 0.07,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 10
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "polar_bear",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 90
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_horse",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 20
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "stray",
+          "weight": 80
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "snowy_slopes": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 4
+        },
+        {
+          "max": 3,
+          "min": 1,
+          "type": "goat",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "snowy_taiga": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "wolf",
+          "weight": 8
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 4
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "fox",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "soul_sand_valley": {
+    "costs": {
+      "enderman": {
+        "charge": 0.7,
+        "energy_budget": 0.15
+      },
+      "ghast": {
+        "charge": 0.7,
+        "energy_budget": 0.15
+      },
+      "skeleton": {
+        "charge": 0.7,
+        "energy_budget": 0.15
+      },
+      "strider": {
+        "charge": 0.7,
+        "energy_budget": 0.15
+      }
+    },
+    "creature_prob": 0.1,
+    "spawns": {
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "strider",
+          "weight": 60
+        }
+      ],
+      "monster": [
+        {
+          "max": 5,
+          "min": 5,
+          "type": "skeleton",
+          "weight": 20
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "ghast",
+          "weight": 50
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 1
+        }
+      ]
+    }
+  },
+  "sparse_jungle": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "wolf",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "stony_peaks": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "stony_shore": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "sulfur_caves": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 2,
+          "type": "sulfur_cube",
+          "weight": 100
+        },
+        {
+          "max": 2,
+          "min": 2,
+          "type": "creeper",
+          "weight": 50
+        },
+        {
+          "max": 2,
+          "min": 2,
+          "type": "skeleton",
+          "weight": 50
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "slime",
+          "weight": 25
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "cave_spider",
+          "weight": 20
+        },
+        {
+          "max": 2,
+          "min": 2,
+          "type": "zombie",
+          "weight": 50
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        }
+      ]
+    }
+  },
+  "sunflower_plains": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 2,
+          "type": "horse",
+          "weight": 5
+        },
+        {
+          "max": 3,
+          "min": 1,
+          "type": "donkey",
+          "weight": 1
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 90
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_horse",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "swamp": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 5,
+          "min": 2,
+          "type": "frog",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 70
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "slime",
+          "weight": 1
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "bogged",
+          "weight": 30
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "taiga": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "wolf",
+          "weight": 8
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "rabbit",
+          "weight": 4
+        },
+        {
+          "max": 4,
+          "min": 2,
+          "type": "fox",
+          "weight": 8
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "the_end": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "the_void": {
+    "creature_prob": 0.1
+  },
+  "warm_ocean": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 1,
+          "min": 1,
+          "type": "drowned",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ],
+      "water_ambient": [
+        {
+          "max": 3,
+          "min": 1,
+          "type": "pufferfish",
+          "weight": 15
+        },
+        {
+          "max": 8,
+          "min": 8,
+          "type": "tropical_fish",
+          "weight": 25
+        }
+      ],
+      "water_creature": [
+        {
+          "max": 1,
+          "min": 1,
+          "type": "nautilus",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "squid",
+          "weight": 10
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "dolphin",
+          "weight": 2
+        }
+      ]
+    }
+  },
+  "warped_forest": {
+    "costs": {
+      "enderman": {
+        "charge": 1.0,
+        "energy_budget": 0.12
+      }
+    },
+    "creature_prob": 0.1,
+    "spawns": {
+      "creature": [
+        {
+          "max": 2,
+          "min": 1,
+          "type": "strider",
+          "weight": 60
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "enderman",
+          "weight": 1
+        }
+      ]
+    }
+  },
+  "windswept_forest": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 4,
+          "type": "llama",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "windswept_gravelly_hills": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 4,
+          "type": "llama",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "windswept_hills": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 4,
+          "type": "llama",
+          "weight": 5
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "windswept_savanna": {
+    "creature_prob": 0.1,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 6,
+          "min": 2,
+          "type": "horse",
+          "weight": 1
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "donkey",
+          "weight": 1
+        },
+        {
+          "max": 3,
+          "min": 2,
+          "type": "armadillo",
+          "weight": 10
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 90
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_horse",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  },
+  "wooded_badlands": {
+    "creature_prob": 0.04,
+    "spawns": {
+      "ambient": [
+        {
+          "max": 8,
+          "min": 8,
+          "type": "bat",
+          "weight": 10
+        }
+      ],
+      "creature": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "sheep",
+          "weight": 12
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "pig",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "chicken",
+          "weight": 10
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "cow",
+          "weight": 8
+        },
+        {
+          "max": 2,
+          "min": 1,
+          "type": "armadillo",
+          "weight": 6
+        },
+        {
+          "max": 8,
+          "min": 4,
+          "type": "wolf",
+          "weight": 2
+        }
+      ],
+      "monster": [
+        {
+          "max": 4,
+          "min": 4,
+          "type": "spider",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "zombie",
+          "weight": 95
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "zombie_villager",
+          "weight": 5
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "skeleton",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "creeper",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 4,
+          "type": "slime",
+          "weight": 100
+        },
+        {
+          "max": 4,
+          "min": 1,
+          "type": "enderman",
+          "weight": 10
+        },
+        {
+          "max": 1,
+          "min": 1,
+          "type": "witch",
+          "weight": 5
+        }
+      ],
+      "underground_water_creature": [
+        {
+          "max": 6,
+          "min": 4,
+          "type": "glow_squid",
+          "weight": 10
+        }
+      ]
+    }
+  }
+}

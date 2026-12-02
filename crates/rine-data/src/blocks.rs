@@ -69,6 +69,8 @@ pub struct Blocks {
     by_short: AHashMap<String, u32>,
     /// Distinct collision shapes, each a list of AABBs in block-local coords.
     pub shapes: Vec<Vec<[f32; 6]>>,
+    /// Per-state `[rot_cw90, rot_180, rot_ccw90, mirror_lr, mirror_fb]` exact vanilla 26.3 LUT.
+    transforms: Vec<[u16; 5]>,
 }
 
 impl Blocks {
@@ -99,7 +101,14 @@ impl Blocks {
                 states[s as usize].block = b.id as u16;
             }
         }
-        let mut me = Self { blocks, states, by_name, by_short, shapes: vec![Vec::new(), vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]] };
+        let mut me = Self {
+            blocks,
+            states,
+            by_name,
+            by_short,
+            shapes: vec![Vec::new(), vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]],
+            transforms: load_state_transforms(total as usize),
+        };
         me.load_ext(regs);
         me
     }
@@ -233,6 +242,68 @@ impl Blocks {
     pub fn has(&self, state: u16, f: u16) -> bool {
         self.states[state as usize].flags & f != 0
     }
+    /// Exact vanilla `BlockState.rotate(Rotation)`: 0=None, 1=CW90, 2=180, 3=CCW90.
+    #[inline]
+    pub fn rotate_state(&self, state: u16, rot: u8) -> u16 {
+        let r = rot & 3;
+        if r == 0 {
+            return state;
+        }
+        self.transforms.get(state as usize).map_or(state, |t| t[(r - 1) as usize])
+    }
+    /// Exact vanilla `BlockState.mirror(Mirror)`: 0=None, 1=LeftRight, 2=FrontBack.
+    #[inline]
+    pub fn mirror_state(&self, state: u16, mirror: u8) -> u16 {
+        match mirror {
+            1 => self.transforms.get(state as usize).map_or(state, |t| t[3]),
+            2 => self.transforms.get(state as usize).map_or(state, |t| t[4]),
+            _ => state,
+        }
+    }
+    /// Format a state id back into canonical `minecraft:name[k=v,...]`.
+    pub fn format_state(&self, state: u16) -> String {
+        let b = self.block_of(state);
+        if b.props.is_empty() {
+            return b.name.clone();
+        }
+        let local = state as u32 - b.min_state;
+        let mut s = String::with_capacity(b.name.len() + 32);
+        s.push_str(&b.name);
+        s.push('[');
+        for (i, p) in b.props.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let idx = (local / p.stride) % p.values.len() as u32;
+            s.push_str(&p.name);
+            s.push('=');
+            s.push_str(&p.values[idx as usize]);
+        }
+        s.push(']');
+        s
+    }
+}
+
+fn load_state_transforms(expected: usize) -> Vec<[u16; 5]> {
+    use std::io::Read;
+    const RAW: &[u8] = include_bytes!("../assets/state_transforms.bin.z");
+    let mut dec = flate2::read::ZlibDecoder::new(RAW);
+    let mut buf = Vec::with_capacity(12 + expected * 10);
+    dec.read_to_end(&mut buf).expect("decompress state_transforms.bin.z");
+    assert!(buf.len() >= 12 && &buf[0..4] == b"RSTX", "bad RSTX header");
+    let count = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    assert_eq!(count, expected, "state_transforms count mismatch");
+    let mut out = Vec::with_capacity(count);
+    let mut off = 12usize;
+    for _ in 0..count {
+        let mut row = [0u16; 5];
+        for v in &mut row {
+            *v = u16::from_be_bytes([buf[off], buf[off + 1]]);
+            off += 2;
+        }
+        out.push(row);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -249,6 +320,29 @@ mod tests {
         assert!(d.blocks.block("nope").is_none());
         assert!(d.blocks.block("custom:stone").is_none());
         assert!(d.blocks.block("minecraft:nope").is_none());
+    }
+
+    #[test]
+    fn state_transforms_group_laws_and_samples() {
+        let d = crate::init();
+        let b = &d.blocks;
+        // 4x CW90 == identity, 2x 180 == identity, 2x mirror == identity for every block state.
+        for s in 0..b.states.len() as u16 {
+            let r1 = b.rotate_state(s, 1);
+            let r2 = b.rotate_state(r1, 1);
+            let r3 = b.rotate_state(r2, 1);
+            let r4 = b.rotate_state(r3, 1);
+            assert_eq!(r2, b.rotate_state(s, 2), "rot180 mismatch for {}", b.format_state(s));
+            assert_eq!(r3, b.rotate_state(s, 3), "rot270 mismatch for {}", b.format_state(s));
+            assert_eq!(r4, s, "rot360 != id for {}", b.format_state(s));
+            assert_eq!(b.mirror_state(b.mirror_state(s, 1), 1), s, "mirror LR^2 != id for {}", b.format_state(s));
+            assert_eq!(b.mirror_state(b.mirror_state(s, 2), 2), s, "mirror FB^2 != id for {}", b.format_state(s));
+        }
+        let north_stair = b.parse_state("minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]").unwrap();
+        let east_stair = b.parse_state("minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]").unwrap();
+        let south_stair = b.parse_state("minecraft:oak_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]").unwrap();
+        assert_eq!(b.rotate_state(north_stair, 1), east_stair);
+        assert_eq!(b.mirror_state(north_stair, 1), south_stair);
     }
 
     #[test]

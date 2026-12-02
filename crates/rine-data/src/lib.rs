@@ -40,4 +40,6 @@ pub mod raw {
     pub const BLOCK_LOOT: &str = include_str!("../assets/block_loot.json");
     pub const RECIPES: &str = include_str!("../assets/recipes.json");
     pub const ADVANCEMENTS: &str = include_str!("../assets/advancements.json");
+    pub const STRUCTURE_LOOT_Z: &[u8] = include_bytes!("../assets/structure_loot.json.z");
+    pub const BIOME_SPAWNS: &str = include_str!("../assets/biome_spawns.json");
 }

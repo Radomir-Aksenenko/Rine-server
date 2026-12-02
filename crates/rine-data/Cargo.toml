@@ -8,4 +8,5 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ahash.workspace = true
+flate2.workspace = true
 rine-protocol.workspace = true
