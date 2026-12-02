@@ -21,11 +21,11 @@ use std::sync::OnceLock;
 use crate::overworld::aquifer::Aquifer;
 use crate::overworld::blocks::{Blk, AIR};
 use crate::overworld::{top_material, BiomeMap, Overworld, Samplers};
-use crate::random::Legacy;
+use crate::random::{Legacy, Rng};
 
 pub use mask::CarvingMask;
 
-use carvers::{Carver, Env, CANYON, CAVE, CAVE_EXTRA_UNDERGROUND};
+use carvers::{Carver, Env, CANYON, CAVE, CAVE_EXTRA_UNDERGROUND, NETHER_CAVE};
 
 thread_local! {
     static CARVING_MASK_POOL: RefCell<Vec<CarvingMask>> = const { RefCell::new(Vec::new()) };
@@ -65,6 +65,55 @@ pub(crate) fn overworld_carvers() -> &'static [Carver] {
         }
         common.expect("overworld carver table")
     })
+}
+
+/// Nether carver list (`Carvers.NETHER_CAVE`), shared by all 5 vanilla Nether biomes.
+pub fn nether_carvers() -> &'static [Carver] {
+    static LIST: [Carver; 1] = [Carver::Cave(&NETHER_CAVE)];
+    &LIST
+}
+
+/// Runs `Carvers.NETHER_CAVE` (`NoiseBasedChunkGenerator.generateCarvers`) for Nether chunk `(cx, cz)`,
+/// writing carved cells into `mask` (which should span `min_y = 1`, `max_y = 120` for Nether `0..128`).
+pub fn carve_nether_into(seed: i64, cx: i32, cz: i32, mask: &mut CarvingMask) {
+    let env = Env { cx, cz, min_gen_y: 0, gen_depth: 128 };
+    // `random.setLargeFeatureSeed(seed + 0, sourcePos.x(), sourcePos.z())`.
+    let mut seed_rng = Legacy::new(seed);
+    let x_scale = seed_rng.next_long();
+    let z_scale = seed_rng.next_long();
+    let mut rng = Legacy::new(0);
+    let carver = Carver::Cave(&NETHER_CAVE);
+    for dx in -8..=8 {
+        let sx = cx + dx;
+        for dz in -8..=8 {
+            let sz = cz + dz;
+            rng.set_seed(((sx as i64).wrapping_mul(x_scale)) ^ ((sz as i64).wrapping_mul(z_scale)) ^ seed);
+            if carver.is_start_chunk(&mut rng) {
+                carver.carve(&env, &mut rng, (sx, sz), mask);
+            }
+        }
+    }
+}
+
+/// Runs `Carvers.NETHER_CAVE` using a pooled `CarvingMask` and invokes `f` if any blocks were carved.
+pub fn with_nether_carving_mask<F: FnOnce(&CarvingMask)>(seed: i64, cx: i32, cz: i32, f: F) {
+    // Nether: min_gen_y = 0, gen_depth = 128, protectedBlocksOnTop = 7 -> min_y = 1, max_y = 120.
+    let mut mask = CARVING_MASK_POOL
+        .try_with(|p| p.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| CarvingMask::new(1, 120));
+    mask.reset(1, 120);
+    carve_nether_into(seed, cx, cz, &mut mask);
+    if !mask.is_empty() {
+        f(&mask);
+    }
+    let _ = CARVING_MASK_POOL.try_with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < 4 {
+            p.push(mask);
+        }
+    });
 }
 
 fn same_carver(a: &Carver, b: &Carver) -> bool {
@@ -256,4 +305,38 @@ fn apply_mask<'a>(
             world_y -= 1;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nether_cave_carver_carves_tunnels() {
+        assert_eq!(nether_carvers().len(), 1);
+        let mut carved_blocks = 0usize;
+        let mut mask = CarvingMask::new(1, 120);
+        for cx in 0..8 {
+            for cz in 0..8 {
+                mask.reset(1, 120);
+                carve_nether_into(12345, cx, cz, &mut mask);
+                mask.visit(|_x, _z, bottom_y, top_y| {
+                    assert!(bottom_y >= 1 && top_y <= 120);
+                    carved_blocks += (top_y - bottom_y + 1) as usize;
+                });
+            }
+        }
+        assert!(carved_blocks > 1000, "expected nether_cave to carve significant tunnels, got {carved_blocks}");
+
+        // Determinism check.
+        let mut m1 = CarvingMask::new(1, 120);
+        let mut m2 = CarvingMask::new(1, 120);
+        carve_nether_into(987654, 2, -3, &mut m1);
+        carve_nether_into(987654, 2, -3, &mut m2);
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        m1.visit(|x, z, b, t| v1.push((x, z, b, t)));
+        m2.visit(|x, z, b, t| v2.push((x, z, b, t)));
+        assert_eq!(v1, v2);
+    }
 }

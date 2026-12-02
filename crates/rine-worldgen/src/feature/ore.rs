@@ -6,9 +6,19 @@
 use super::region::{Region, Tags};
 use super::rng::WorldgenRng;
 
-/// A `RuleTest` subset: the predicates the ore target lists use.
+/// A `RuleTest` subset: the predicates ore/replacement target lists use.
 #[derive(Clone, Debug)]
 pub enum RuleTest {
+    /// `minecraft:always_true`.
+    AlwaysTrue,
+    /// `minecraft:block_match`: matches any state of the block id.
+    BlockMatch(u16),
+    /// `minecraft:blockstate_match`: matches an exact block state id.
+    BlockStateMatch(u16),
+    /// `minecraft:random_block_match`: matches block id with probability.
+    RandomBlockMatch { block: u16, probability: f32 },
+    /// `minecraft:random_blockstate_match`: matches exact state with probability.
+    RandomBlockStateMatch { state: u16, probability: f32 },
     /// `minecraft:tag_match`: the block belongs to the tag (index into `Tags`).
     TagMatch(u16),
     /// `minecraft:any_of`.
@@ -22,23 +32,41 @@ pub enum RuleTest {
 }
 
 impl RuleTest {
-    /// `RuleTest.test(state, pos, random)`. None of these tests draws random numbers.
-    pub fn test(&self, blk: u16, y: i32, tags: &Tags) -> bool {
+    /// `RuleTest.test(state, pos, random)`.
+    pub fn test(&self, blk: u16, y: i32, rng: &mut WorldgenRng, tags: &Tags) -> bool {
         match self {
+            RuleTest::AlwaysTrue => true,
+            RuleTest::BlockMatch(b) => tags.is_block(blk, *b),
+            RuleTest::BlockStateMatch(s) => blk == *s,
+            RuleTest::RandomBlockMatch { block, probability } => tags.is_block(blk, *block) && rng.next_float() < *probability,
+            RuleTest::RandomBlockStateMatch { state, probability } => blk == *state && rng.next_float() < *probability,
             RuleTest::TagMatch(t) => tags.has(blk, *t),
-            RuleTest::AnyOf(rules) => rules.iter().any(|r| r.test(blk, y, tags)),
-            RuleTest::AllOf(rules) => rules.iter().all(|r| r.test(blk, y, tags)),
-            RuleTest::Not(r) => !r.test(blk, y, tags),
+            RuleTest::AnyOf(rules) => rules.iter().any(|r| r.test(blk, y, rng, tags)),
+            RuleTest::AllOf(rules) => rules.iter().all(|r| r.test(blk, y, rng, tags)),
+            RuleTest::Not(r) => !r.test(blk, y, rng, tags),
             RuleTest::HeightMatch { min, max } => *min <= y && y <= *max,
         }
     }
 
-    fn has_height_match(&self) -> bool {
+    fn test_static(&self, blk: u16, tags: &Tags) -> bool {
         match self {
-            RuleTest::HeightMatch { .. } => true,
-            RuleTest::AnyOf(rules) | RuleTest::AllOf(rules) => rules.iter().any(RuleTest::has_height_match),
-            RuleTest::Not(r) => r.has_height_match(),
-            RuleTest::TagMatch(_) => false,
+            RuleTest::AlwaysTrue => true,
+            RuleTest::BlockMatch(b) => tags.is_block(blk, *b),
+            RuleTest::BlockStateMatch(s) => blk == *s,
+            RuleTest::TagMatch(t) => tags.has(blk, *t),
+            RuleTest::AnyOf(rules) => rules.iter().any(|r| r.test_static(blk, tags)),
+            RuleTest::AllOf(rules) => rules.iter().all(|r| r.test_static(blk, tags)),
+            RuleTest::Not(r) => !r.test_static(blk, tags),
+            RuleTest::HeightMatch { .. } | RuleTest::RandomBlockMatch { .. } | RuleTest::RandomBlockStateMatch { .. } => false,
+        }
+    }
+
+    fn is_dynamic(&self) -> bool {
+        match self {
+            RuleTest::HeightMatch { .. } | RuleTest::RandomBlockMatch { .. } | RuleTest::RandomBlockStateMatch { .. } => true,
+            RuleTest::AnyOf(rules) | RuleTest::AllOf(rules) => rules.iter().any(RuleTest::is_dynamic),
+            RuleTest::Not(r) => r.is_dynamic(),
+            RuleTest::AlwaysTrue | RuleTest::BlockMatch(_) | RuleTest::BlockStateMatch(_) | RuleTest::TagMatch(_) => false,
         }
     }
 }
@@ -70,7 +98,7 @@ fn floor_d(v: f64) -> i32 {
 
 impl OreFeature {
     pub(crate) fn compile_fast_table(&mut self, tags: &Tags, state_count: usize) {
-        if self.targets.is_empty() || self.targets.iter().any(|t| t.test.has_height_match()) {
+        if self.targets.is_empty() || self.targets.iter().any(|t| t.test.is_dynamic()) {
             self.fast_replace = None;
             return;
         }
@@ -79,7 +107,7 @@ impl OreFeature {
         for s in 0..state_count {
             let mut matched = None;
             for target in &self.targets {
-                if target.test.test(s as u16, 0, tags) {
+                if target.test.test_static(s as u16, tags) {
                     if matched.is_none() {
                         matched = Some(target.state);
                     } else if has_air_discard {
@@ -275,7 +303,7 @@ impl OreFeature {
                             }
                             let state = region.get_block(x, y, z);
                             for target in &self.targets {
-                                if target.test.test(state, y, &region.tags)
+                                if target.test.test(state, y, rng, &region.tags)
                                     && (no_air_discard || self.should_skip_air_check(rng) || !region.is_adjacent_to_air(x, y, z))
                                 {
                                     region.set_block_in_section(x, y, z, target.state);
@@ -297,7 +325,7 @@ impl OreFeature {
                                 }
                             } else {
                                 for target in &self.targets {
-                                    if target.test.test(state, y, &region.tags)
+                                    if target.test.test(state, y, rng, &region.tags)
                                         && (no_air_discard || self.should_skip_air_check(rng) || !region.is_adjacent_to_air_at(c, bi, x, y, z))
                                     {
                                         region.set_block_at_slot(c, bi, (x, y, z), target.state);

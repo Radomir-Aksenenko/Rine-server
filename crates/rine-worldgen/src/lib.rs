@@ -12,6 +12,7 @@ pub mod noise;
 pub mod overworld;
 pub mod pipeline;
 pub mod random;
+pub mod structure;
 pub mod volume;
 
 pub use noise::{BlendedNoise, NoiseStack, NormalNoise, PerlinNoise, SimplexNoise, SmearedPerlinNoise};

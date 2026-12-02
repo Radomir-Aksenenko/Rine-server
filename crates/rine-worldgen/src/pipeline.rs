@@ -24,15 +24,16 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::feature::allow::generation;
 use crate::feature::heightmap::WgHeights;
-use crate::feature::region::{ChunkBlockEntities, Pos, WindowBlockEntities};
+use crate::feature::region::{ChunkBlockEntities, GeneratedEntity, Pos, WindowBlockEntities, WindowEntities};
 pub use crate::feature::block_entity::{BlockEntity, BlockEntityData};
 use crate::feature::Decorator;
 use crate::overworld::{ChunkBlocks, Overworld};
+use crate::structure::engine::StructureEngine;
 
 /// Final chunks kept in memory after hand-over (a re-request inside this window is served from here).
-pub const FINAL_CAPACITY: usize = 256;
+pub const FINAL_CAPACITY: usize = 1024;
 /// Partial chunks kept in memory before the oldest unpinned ones spill to the store.
-pub const SLOT_CAPACITY: usize = 1024;
+pub const SLOT_CAPACITY: usize = 4096;
 /// Final markers kept in memory once they are in the store; older ones are read back from the store.
 pub const FINAL_MARKERS: usize = 1 << 16;
 const HEIGHT_VALUES: usize = 256 * crate::feature::heightmap::FINAL.len();
@@ -60,6 +61,8 @@ pub struct FullChunk {
     pub blocks: ChunkBlocks,
     pub block_ticks: Vec<(Pos, u16)>,
     pub block_entities: Vec<BlockEntity>,
+    /// Entities spawned during structure generation: `((x, y, z), binary NBT compound)`.
+    pub entities: Vec<GeneratedEntity>,
 }
 
 /// A partial chunk as written to a `SlotStore`. Block and tick states index `palette`, biomes index
@@ -124,6 +127,7 @@ struct Slot {
     pins: u32,
     ticks: Vec<(Pos, u16)>,
     block_entities: ChunkBlockEntities,
+    entities: Vec<GeneratedEntity>,
     /// Stand-in proto of a handed-over chunk, only read by a neighbour's decoration after a hard stop lost the
     /// frontier. Its writes are dropped (the real chunk is saved), it is never stored.
     ghost: bool,
@@ -153,6 +157,7 @@ pub struct Pipeline {
     seed: i64,
     overworld: Arc<Overworld>,
     decorator: Decorator,
+    structures: Option<Arc<StructureEngine>>,
     state: Mutex<State>,
     changed: Condvar,
     finals: Mutex<(AHashMap<(i32, i32), Arc<FullChunk>>, VecDeque<(i32, i32)>)>,
@@ -174,11 +179,29 @@ impl Pipeline {
         Ok(Self::from_decorator(overworld, decorator))
     }
 
-    /// The full vanilla decoration (`Decorator::vanilla`): unported placed features are no-ops, listed by
-    /// [`Pipeline::skipped`].
+    /// The full vanilla decoration (`Decorator::vanilla_with_extra_states`) including all vanilla structures
+    /// and Beardifier terrain adaptation.
     pub fn vanilla(overworld: Arc<Overworld>) -> Result<Self, String> {
-        let decorator = Decorator::vanilla(&overworld)?;
-        Ok(Self::from_decorator(overworld, decorator))
+        let decorator = Decorator::vanilla_with_extra_states(
+            &overworld,
+            crate::structure::engine::all_structure_global_states(),
+        )?;
+        let structures = Arc::new(StructureEngine::for_overworld(&overworld));
+        let mut p = Self::from_decorator(overworld, decorator);
+        p.structures = Some(structures);
+        Ok(p)
+    }
+
+    /// Vanilla `/locate structure` over this pipeline's structure engine.
+    pub fn locate_structure(
+        &self,
+        wanted: &[String],
+        origin: (i32, i32, i32),
+        max_radius_chunks: i32,
+    ) -> Option<(String, (i32, i32, i32))> {
+        self.structures
+            .as_ref()?
+            .locate_structure(&self.overworld, wanted, origin, max_radius_chunks)
     }
 
     /// Placed features left out of the decoration (`name: error`).
@@ -193,6 +216,7 @@ impl Pipeline {
             seed,
             overworld,
             decorator,
+            structures: None,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             finals: Mutex::new((AHashMap::new(), VecDeque::new())),
@@ -235,9 +259,10 @@ impl Pipeline {
     }
 
     fn proto_raw(&self, cx: i32, cz: i32) -> RawProto {
+        let beard = self.structures.as_ref().map(|e| e.beardifier_for_chunk(&self.overworld, cx, cz));
         let (chunk, biome_mask, wg, heights, max_ocean_floor_wg) = self
             .overworld
-            .generate_carved_with_heights(cx, cz, self.decorator.tags(), false);
+            .generate_carved_with_heights_and_beardifier(cx, cz, self.decorator.tags(), false, beard.as_ref());
         RawProto { chunk, biome_mask, wg, max_ocean_floor_wg, heights }
     }
 
@@ -280,7 +305,14 @@ impl Pipeline {
             let p = self.proto(cx, cz);
             let mut blocks = p.chunk;
             blocks.palette = self.decorator.palette().to_vec();
-            return Arc::new(FullChunk { cx, cz, blocks, block_ticks: Vec::new(), block_entities: Vec::new() });
+            return Arc::new(FullChunk {
+                cx,
+                cz,
+                blocks,
+                block_ticks: Vec::new(),
+                block_entities: Vec::new(),
+                entities: Vec::new(),
+            });
         }
         let mut area = [(0i32, 0i32); 25];
         let mut idx = 0;
@@ -353,9 +385,18 @@ impl Pipeline {
                     continue;
                 }
                 if let Some(saved) = g.spilling.get(&p).cloned() {
+                    if g.loading.contains(&p) {
+                        waiting = true;
+                        continue;
+                    }
+                    g.loading.insert(p);
+                    drop(g);
                     let slot = self.import(&saved);
+                    g = self.lock();
+                    g.loading.remove(&p);
                     g.slots.insert(p, slot);
                     g.order.push_back(p);
+                    self.changed.notify_all();
                     continue;
                 }
                 if g.loading.contains(&p) {
@@ -414,13 +455,14 @@ impl Pipeline {
             pins: 0,
             ticks: Vec::new(),
             block_entities: Default::default(),
+            entities: Vec::new(),
             ghost: false,
         })
     }
 
     /// Decorates the first ready window from `pending`, avoiding head-of-line blocking under parallel contention.
     fn decorate_next_pending(&self, pending: &mut Vec<(i32, i32)>) {
-        let (cx, cz, mut chunks, wg, mut fin, mut block_entities, presence, max_ocean_floor_wg, ghosts) = {
+        let (cx, cz, mut chunks, wg, mut fin, mut block_entities, mut entities, presence, max_ocean_floor_wg, ghosts) = {
             let mut g = self.lock();
             let mut ghosts: Vec<(i32, i32)> = Vec::new();
             loop {
@@ -466,6 +508,7 @@ impl Pipeline {
                     let mut presence = [0u128; 2];
                     let mut max_ocean = i32::MIN;
                     let mut block_entities = WindowBlockEntities::default();
+                    let mut entities = WindowEntities::default();
                     let wg: [Arc<[i32; 512]>; 9] = std::array::from_fn(|j| Arc::clone(&g.slots[&window[j]].wg));
                     let fin: [Box<[i32; 1024]>; 9] = std::array::from_fn(|j| {
                         g.slots.get_mut(&window[j]).expect("pinned").heights.take().expect("free")
@@ -476,6 +519,7 @@ impl Pipeline {
                         presence[1] |= s.biome_mask[1];
                         max_ocean = max_ocean.max(s.max_ocean_floor_wg);
                         block_entities[j] = std::mem::take(&mut s.block_entities);
+                        entities[j] = std::mem::take(&mut s.entities);
                         ChunkBlocks {
                             min_y: self.overworld_min_y(),
                             height: self.overworld_height(),
@@ -489,7 +533,7 @@ impl Pipeline {
                     {
                         *g.decorations.entry((nx, nz)).or_default() += 1;
                     }
-                    break (nx, nz, chunks, wg, Some(fin), block_entities, presence, max_ocean, ghosts);
+                    break (nx, nz, chunks, wg, Some(fin), block_entities, entities, presence, max_ocean, ghosts);
                 }
                 if let Some((nx, nz)) = missing_target {
                     let window: [(i32, i32); 9] = std::array::from_fn(|i| (nx + (i % 3) as i32 - 1, nz + (i / 3) as i32 - 1));
@@ -514,6 +558,7 @@ impl Pipeline {
                                     pins: 0,
                                     ticks: Vec::new(),
                                     block_entities: Default::default(),
+                                    entities: Vec::new(),
                                     ghost: true,
                                 }
                             })
@@ -532,6 +577,11 @@ impl Pipeline {
         };
 
         let window: [(i32, i32); 9] = std::array::from_fn(|i| (cx + (i % 3) as i32 - 1, cz + (i / 3) as i32 - 1));
+        let overlapping = self
+            .structures
+            .as_ref()
+            .map(|e| e.starts_overlapping_chunk(&self.overworld, cx, cz));
+        let placer = overlapping.as_deref().map(crate::structure::engine::StructureStepPlacer);
         let scheduled = self.decorator.decorate_window_packed(
             &self.overworld,
             self.seed,
@@ -541,18 +591,26 @@ impl Pipeline {
             wg,
             &mut fin,
             &mut block_entities,
+            Some(&mut entities),
+            placer.as_ref(),
             Some(presence),
             max_ocean_floor_wg,
         );
         let fin = fin.expect("returned packed heights");
         let mut g = self.lock();
-        for ((p, chunk), (entities, h)) in window.iter().zip(chunks).zip(block_entities.into_iter().zip(fin)) {
+        for (((p, chunk), (bes, ents)), h) in window
+            .iter()
+            .zip(chunks)
+            .zip(block_entities.into_iter().zip(entities))
+            .zip(fin)
+        {
             let s = g.slots.get_mut(p).expect("pinned");
             s.blocks = Some(chunk.blocks);
             s.biomes = chunk.biomes;
             s.heights = Some(h);
             if !s.ghost {
-                s.block_entities = entities;
+                s.block_entities = bes;
+                s.entities = ents;
                 s.touched = true;
                 s.dirty = true;
             }
@@ -606,6 +664,7 @@ impl Pipeline {
             },
             block_ticks: slot.ticks,
             block_entities: slot.block_entities.into_values().collect(),
+            entities: slot.entities,
         }
     }
 
@@ -648,12 +707,10 @@ impl Pipeline {
                 continue;
             }
             let s = g.slots.remove(&p).expect("present");
-            if s.touched {
-                let saved = Arc::new(self.export(&s));
-                if s.dirty {
-                    g.spilling.insert(p, Arc::clone(&saved));
-                    out.push((p, saved));
-                }
+            if s.touched && s.dirty {
+                let saved = Arc::new(self.export_owned(s));
+                g.spilling.insert(p, Arc::clone(&saved));
+                out.push((p, saved));
             }
         }
         // Skipped entries stay in age order ahead of the rest.
@@ -724,6 +781,22 @@ impl Pipeline {
         }
     }
 
+    fn export_owned(&self, s: Slot) -> SavedSlot {
+        let h = s.heights.as_ref().expect("free");
+        SavedSlot {
+            final_chunk: false,
+            decorated: s.decorated,
+            palette: self.decorator.palette().to_vec(),
+            blocks: s.blocks.expect("free"),
+            biome_palette: self.biome_names.clone(),
+            biomes: s.biomes,
+            wg: [s.wg[..256].to_vec(), s.wg[256..512].to_vec()],
+            heights: h[..HEIGHT_VALUES].to_vec(),
+            ticks: s.ticks,
+            block_entities: s.block_entities.into_values().collect(),
+        }
+    }
+
     fn export(&self, s: &Slot) -> SavedSlot {
         let h = s.heights.as_ref().expect("free");
         SavedSlot {
@@ -773,6 +846,7 @@ impl Pipeline {
             pins: 0,
             ticks: saved.ticks.iter().map(|&(p, v)| (p, map(v, &remap))).collect(),
             block_entities: saved.block_entities.iter().map(|entity| (entity.pos, entity.clone())).collect(),
+            entities: Vec::new(),
             ghost: false,
         }
     }

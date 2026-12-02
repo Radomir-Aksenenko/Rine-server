@@ -7,7 +7,8 @@ use std::cell::RefCell;
 use serde_json::Value;
 
 use super::heightmap::Kind;
-use super::predicate::BlockPredicate;
+use super::predicate::{parse_anchor, BlockPredicate};
+pub use super::predicate::Anchor;
 use super::rng::WorldgenRng;
 use super::region::Region;
 use crate::overworld::biome::biome_info_noise;
@@ -49,33 +50,19 @@ impl IntProvider {
     }
 }
 
-/// `VerticalAnchor`.
-#[derive(Clone, Copy, Debug)]
-pub enum Anchor {
-    Absolute(i32),
-    AboveBottom(i32),
-    BelowTop(i32),
-}
-
-impl Anchor {
-    /// `VerticalAnchor.resolveY(WorldGenerationContext)`.
-    fn resolve(self, min_gen_y: i32, gen_depth: i32) -> i32 {
-        match self {
-            Anchor::Absolute(y) => y,
-            Anchor::AboveBottom(o) => min_gen_y + o,
-            Anchor::BelowTop(o) => gen_depth - 1 + min_gen_y - o,
-        }
-    }
-}
-
-/// `HeightProvider`: constant, `UniformHeight`, `TrapezoidHeight`.
-#[derive(Clone, Copy, Debug)]
+/// `HeightProvider`: constant, `UniformHeight`, `BiasedToBottomHeight`, `VeryBiasedToBottomHeight`,
+/// `TrapezoidHeight`, `WeightedListHeight`.
+#[derive(Clone, Debug)]
 pub enum HeightProvider {
     Constant(Anchor),
     Uniform { min: Anchor, max: Anchor },
     Trapezoid { min: Anchor, max: Anchor, plateau: i32 },
+    /// `BiasedToBottomHeight` (`inner` is the minimum offset, 1 by default).
+    BiasedToBottom { min: Anchor, max: Anchor, inner: i32 },
     /// `VeryBiasedToBottomHeight` (`inner` is the minimum gap, 1 by default).
     VeryBiased { min: Anchor, max: Anchor, inner: i32 },
+    /// `WeightedListHeight`: weighted selection over child height providers.
+    WeightedList { entries: Vec<(HeightProvider, i32)>, total: i32 },
 }
 
 /// The placement modifiers that the ore placements use.
@@ -109,6 +96,8 @@ pub enum Modifier {
     NoiseThresholdCount { level: f64, below: i32, above: i32 },
     /// `noise_based_count` (`NoiseBasedCountPlacement`): `ceil((noise + offset) * ratio)` at `(x / factor, z / factor)`.
     NoiseBasedCount { ratio: i32, factor: f64, offset: f64 },
+    /// `fixed_placement` (`FixedPlacement`): emits every listed position in the origin's chunk.
+    FixedPlacement(Vec<(i32, i32, i32)>),
 }
 
 pub fn sample_int(p: &IntProvider, rng: &mut WorldgenRng) -> i32 {
@@ -162,7 +151,7 @@ fn mth_next_int(rng: &mut WorldgenRng, min: i32, max: i32) -> i32 {
 }
 
 pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, gen_depth: i32) -> i32 {
-    match *p {
+    match p {
         HeightProvider::Constant(a) => a.resolve(min_gen_y, gen_depth),
         HeightProvider::Uniform { min, max } => {
             let lo = min.resolve(min_gen_y, gen_depth);
@@ -173,16 +162,27 @@ pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, 
                 rng.next_int_between(lo, hi)
             }
         }
+        HeightProvider::BiasedToBottom { min, max, inner } => {
+            // BiasedToBottomHeight.sample: limit = nextInt(max - min - inner + 1), return nextInt(limit + inner) + min.
+            let lo = min.resolve(min_gen_y, gen_depth);
+            let hi = max.resolve(min_gen_y, gen_depth);
+            let span = hi - lo - *inner + 1;
+            if span <= 0 {
+                return lo;
+            }
+            let limit = rng.next_int_bound(span);
+            rng.next_int_bound(limit + *inner) + lo
+        }
         HeightProvider::VeryBiased { min, max, inner } => {
             // VeryBiasedToBottomHeight.sample; Mth.nextInt(r, a, b) draws nothing when a >= b.
             let lo = min.resolve(min_gen_y, gen_depth);
             let hi = max.resolve(min_gen_y, gen_depth);
-            if hi - lo - inner + 1 <= 0 {
+            if hi - lo - *inner + 1 <= 0 {
                 return lo;
             }
-            let upper = mth_next_int(rng, lo + inner, hi);
+            let upper = mth_next_int(rng, lo + *inner, hi);
             let biased_upper = mth_next_int(rng, lo, upper - 1);
-            mth_next_int(rng, lo, biased_upper - 1 + inner)
+            mth_next_int(rng, lo, biased_upper - 1 + *inner)
         }
         HeightProvider::Trapezoid { min, max, plateau } => {
             let lo = min.resolve(min_gen_y, gen_depth);
@@ -191,12 +191,23 @@ pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, 
                 return lo;
             }
             let range = hi - lo;
-            if plateau >= range {
+            if *plateau >= range {
                 return rng.next_int_between(lo, hi);
             }
-            let plateau_start = (range - plateau) / 2;
+            let plateau_start = (range - *plateau) / 2;
             let plateau_end = range - plateau_start;
             lo + rng.next_int_between(0, plateau_end) + rng.next_int_between(0, plateau_start)
+        }
+        HeightProvider::WeightedList { entries, total } => {
+            // WeightedListHeight.sample: WeightedList.getRandomOrThrow(random).sample(random, context).
+            let mut sel = rng.next_int_bound(*total);
+            for (inner, w) in entries {
+                sel -= *w;
+                if sel < 0 {
+                    return sample_height(inner, rng, min_gen_y, gen_depth);
+                }
+            }
+            sample_height(&entries[entries.len() - 1].0, rng, min_gen_y, gen_depth)
         }
     }
 }
@@ -453,21 +464,17 @@ pub(super) fn modify_with(m: &Modifier, region: &mut Region, rng: &mut WorldgenR
                 out((ox, height, oz));
             }
         }
+        Modifier::FixedPlacement(positions) => {
+            // FixedPlacement.modify: emit every position whose chunk matches origin's chunk.
+            let cx = ox >> 4;
+            let cz = oz >> 4;
+            for &(px, py, pz) in positions {
+                if (px >> 4) == cx && (pz >> 4) == cz {
+                    out((px, py, pz));
+                }
+            }
+        }
     }
-}
-
-fn parse_anchor(v: &Value) -> Result<Anchor, String> {
-    let obj = v.as_object().ok_or_else(|| format!("anchor not an object: {v}"))?;
-    if let Some(y) = obj.get("absolute") {
-        return Ok(Anchor::Absolute(y.as_i64().ok_or("absolute")? as i32));
-    }
-    if let Some(o) = obj.get("above_bottom") {
-        return Ok(Anchor::AboveBottom(o.as_i64().ok_or("above_bottom")? as i32));
-    }
-    if let Some(o) = obj.get("below_top") {
-        return Ok(Anchor::BelowTop(o.as_i64().ok_or("below_top")? as i32));
-    }
-    Err(format!("unknown anchor {v}"))
 }
 
 pub fn parse_int_provider(v: &Value) -> Result<IntProvider, String> {
@@ -524,6 +531,17 @@ pub fn parse_height_provider(v: &Value) -> Result<HeightProvider, String> {
             min: parse_anchor(&v["min_inclusive"])?,
             max: parse_anchor(&v["max_inclusive"])?,
         }),
+        "minecraft:biased_to_bottom" => {
+            let inner = v["inner"].as_i64().unwrap_or(1) as i32;
+            if inner < 1 {
+                return Err("biased_to_bottom inner must be >= 1".into());
+            }
+            Ok(HeightProvider::BiasedToBottom {
+                min: parse_anchor(&v["min_inclusive"])?,
+                max: parse_anchor(&v["max_inclusive"])?,
+                inner,
+            })
+        }
         "minecraft:very_biased_to_bottom" => Ok(HeightProvider::VeryBiased {
             min: parse_anchor(&v["min_inclusive"])?,
             max: parse_anchor(&v["max_inclusive"])?,
@@ -534,6 +552,25 @@ pub fn parse_height_provider(v: &Value) -> Result<HeightProvider, String> {
             max: parse_anchor(&v["max_inclusive"])?,
             plateau: v["plateau"].as_i64().unwrap_or(0) as i32,
         }),
+        "minecraft:weighted_list" => {
+            let mut entries = Vec::new();
+            let mut total = 0i32;
+            for e in v["distribution"].as_array().ok_or("weighted_list distribution")? {
+                let weight = e["weight"].as_i64().ok_or("weight")? as i32;
+                if weight < 0 {
+                    return Err("negative weight in weighted_list height provider".into());
+                }
+                let data = parse_height_provider(&e["data"])?;
+                if weight > 0 {
+                    total = total.checked_add(weight).ok_or("weighted_list total weight overflow")?;
+                    entries.push((data, weight));
+                }
+            }
+            if entries.is_empty() || total <= 0 {
+                return Err("weighted_list height provider must have non-zero weight".into());
+            }
+            Ok(HeightProvider::WeightedList { entries, total })
+        }
         other => Err(format!("unsupported height provider {other}")),
     }
 }
@@ -581,6 +618,92 @@ pub fn parse_modifier(v: &Value) -> Result<Modifier, String> {
             factor: v["noise_factor"].as_f64().ok_or("noise_factor")?,
             offset: v["noise_offset"].as_f64().unwrap_or(0.0),
         }),
+        "minecraft:fixed_placement" => {
+            let arr = v["positions"].as_array().ok_or("fixed_placement positions")?;
+            let mut positions = Vec::with_capacity(arr.len());
+            for item in arr {
+                let pos = item.as_array().filter(|a| a.len() == 3).ok_or("fixed_placement BlockPos")?;
+                let x = pos[0].as_i64().ok_or("pos x")? as i32;
+                let y = pos[1].as_i64().ok_or("pos y")? as i32;
+                let z = pos[2].as_i64().ok_or("pos z")? as i32;
+                positions.push((x, y, z));
+            }
+            Ok(Modifier::FixedPlacement(positions))
+        }
         other => Err(format!("unsupported placement modifier {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use serde_json::json;
+
+    use super::*;
+    use crate::feature::region::{LiveRegion, Pos, Tags};
+    use crate::feature::state::Palette;
+
+    struct DummyLive;
+    impl LiveRegion for DummyLive {
+        fn block(&self, _pos: Pos) -> u16 { 0 }
+        fn set(&mut self, _pos: Pos, _state: u16, _flags: u32) -> bool { true }
+        fn destroy(&mut self, _pos: Pos) {}
+        fn schedule(&mut self, _pos: Pos, _state: u16) {}
+    }
+
+    #[test]
+    fn fixed_placement_filters_to_origin_chunk() {
+        let m = parse_modifier(&json!({
+            "type": "minecraft:fixed_placement",
+            "positions": [[2, 64, 5], [16, 64, 5], [-1, 70, 0], [15, 10, 15]]
+        })).unwrap();
+        let pal = Palette::new(&["minecraft:air".to_string()], HashMap::new());
+        let tags = Tags::new(&pal, &HashMap::new());
+        let mut live = DummyLive;
+        let mut region = Region::live(&tags, -64, 384, &mut live);
+        let mut rng = WorldgenRng::new(7);
+        let mut out = Vec::new();
+        modify(&m, &mut region, &mut rng, (0, 0, 0), None, &mut out);
+        assert_eq!(out, vec![(2, 64, 5), (15, 10, 15)]);
+
+        out.clear();
+        modify(&m, &mut region, &mut rng, (-16, 0, 0), None, &mut out);
+        assert_eq!(out, vec![(-1, 70, 0)]);
+    }
+
+    #[test]
+    fn biased_to_bottom_and_weighted_list_height_providers() {
+        let biased = parse_height_provider(&json!({
+            "type": "minecraft:biased_to_bottom",
+            "min_inclusive": {"above_bottom": 0},
+            "max_inclusive": {"absolute": 32},
+            "inner": 4
+        })).unwrap();
+        let mut r1 = WorldgenRng::new(999);
+        let mut r2 = WorldgenRng::new(999);
+        for _ in 0..32 {
+            let y = sample_height(&biased, &mut r1, -64, 384);
+            // Java BiasedToBottomHeight: limit = nextInt(32 - (-64) - 4 + 1 = 93); nextInt(limit + 4) + (-64).
+            let limit = r2.next_int_bound(93);
+            let expected = r2.next_int_bound(limit + 4) - 64;
+            assert_eq!(y, expected);
+            assert!((-64..=32).contains(&y));
+        }
+
+        let weighted = parse_height_provider(&json!({
+            "type": "minecraft:weighted_list",
+            "distribution": [
+                {"weight": 1, "data": {"type": "minecraft:constant", "value": {"absolute": 10}}},
+                {"weight": 3, "data": {"type": "minecraft:uniform", "min_inclusive": {"absolute": 20}, "max_inclusive": {"absolute": 30}}}
+            ]
+        })).unwrap();
+        let mut rw1 = WorldgenRng::new(1234);
+        let mut rw2 = WorldgenRng::new(1234);
+        for _ in 0..32 {
+            let y = sample_height(&weighted, &mut rw1, -64, 384);
+            let sel = rw2.next_int_bound(4);
+            let expected = if sel < 1 { 10 } else { rw2.next_int_between(20, 30) };
+            assert_eq!(y, expected);
+        }
     }
 }

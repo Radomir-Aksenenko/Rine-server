@@ -11,12 +11,52 @@ use super::region::Region;
 use super::state::{Fluid, Palette};
 use super::vegetation;
 
+/// `VerticalAnchor`.
+#[derive(Clone, Copy, Debug)]
+pub enum Anchor {
+    Absolute(i32),
+    AboveBottom(i32),
+    BelowTop(i32),
+}
+
+impl Anchor {
+    /// `VerticalAnchor.resolveY(WorldGenerationContext)`.
+    #[inline]
+    pub(crate) fn resolve(self, min_gen_y: i32, gen_depth: i32) -> i32 {
+        match self {
+            Anchor::Absolute(y) => y,
+            Anchor::AboveBottom(o) => min_gen_y + o,
+            Anchor::BelowTop(o) => gen_depth - 1 + min_gen_y - o,
+        }
+    }
+}
+
+pub(crate) fn parse_anchor(v: &Value) -> Result<Anchor, String> {
+    let obj = v.as_object().ok_or_else(|| format!("anchor not an object: {v}"))?;
+    if let Some(y) = obj.get("absolute") {
+        return Ok(Anchor::Absolute(y.as_i64().ok_or("absolute")? as i32));
+    }
+    if let Some(o) = obj.get("above_bottom") {
+        return Ok(Anchor::AboveBottom(o.as_i64().ok_or("above_bottom")? as i32));
+    }
+    if let Some(o) = obj.get("below_top") {
+        return Ok(Anchor::BelowTop(o.as_i64().ok_or("below_top")? as i32));
+    }
+    Err(format!("unknown anchor {v}"))
+}
+
 #[derive(Clone, Debug)]
 pub enum BlockPredicate {
     True,
     Solid([i32; 3]),
     Replaceable([i32; 3]),
     InsideBuildHeight(i32),
+    /// `height_range` (`HeightRangePredicate`): `min <= y <= max`.
+    HeightRange { min: Anchor, max: Anchor },
+    /// `matching_biomes` (`MatchingBiomesPredicate`): biome at origin is in `biomes`.
+    MatchingBiomes(Vec<String>),
+    /// `unobstructed` (`UnobstructedPredicate`): `level.isUnobstructed(null, Shapes.block().move(pos))`.
+    Unobstructed([i32; 3]),
     SturdyFace { offset: [i32; 3], face: usize },
     /// `matching_blocks`: single block fast path or list of block indices.
     MatchingBlock { offset: [i32; 3], block: u16 },
@@ -36,6 +76,15 @@ pub enum BlockPredicate {
     /// `would_survive` for a block of `vegetation.rs`: `state.canSurvive(level, origin + offset)` with the
     /// survival class of that block. `state` is a palette id.
     VegetationSurvives { offset: [i32; 3], state: u16 },
+    /// `would_survive` for `minecraft:snow` (`SnowLayerBlock.canSurvive`).
+    SnowSurvives {
+        offset: [i32; 3],
+        cannot_support: Option<u16>,
+        support_override: Option<u16>,
+        full_snow: u16,
+    },
+    /// `would_survive` for blocks requiring a non-air block below (e.g. `*_carpet`).
+    NotAirBelow([i32; 3]),
 }
 
 fn offset_of(v: &Value) -> Result<[i32; 3], String> {
@@ -91,6 +140,15 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<Block
         "minecraft:solid" => Ok(BlockPredicate::Solid(offset_of(v)?)),
         "minecraft:replaceable" => Ok(BlockPredicate::Replaceable(offset_of(v)?)),
         "minecraft:inside_world_bounds" => Ok(BlockPredicate::InsideBuildHeight(offset_of(v)?[1])),
+        "minecraft:height_range" => Ok(BlockPredicate::HeightRange {
+            min: parse_anchor(&v["min_inclusive"])?,
+            max: parse_anchor(&v["max_inclusive"])?,
+        }),
+        "minecraft:matching_biomes" => {
+            let biomes = parse_biome_holder_set(&v["biomes"])?;
+            Ok(BlockPredicate::MatchingBiomes(biomes))
+        }
+        "minecraft:unobstructed" => Ok(BlockPredicate::Unobstructed(offset_of(v)?)),
         "minecraft:has_sturdy_face" => {
             let direction = super::shape::direction_of(v["direction"].as_str().ok_or("direction")?)?;
             let face = super::shape::DIRECTIONS.iter().position(|&d| d == direction).ok_or("invalid face")?;
@@ -144,13 +202,17 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<Block
             Ok(BlockPredicate::Volume { min, max, predicate: Box::new(parse(&v["match"], tag_names, pal)?) })
         }
         "minecraft:would_survive" => {
-            let state = v["state"].as_str().ok_or("would_survive state")?;
-            let (name, props) = split_state(state);
+            let (name_owned, props_owned) = parse_state_name_and_props(&v["state"])?;
+            let name = name_owned.as_str();
+            let props = props_owned.as_deref();
             let tag = |n: &str| -> Result<u16, String> {
                 tag_names
                     .binary_search_by(|t| t.as_str().cmp(n))
                     .map(|i| i as u16)
                     .map_err(|_| format!("tag {n} not bundled"))
+            };
+            let opt_tag = |n: &str| -> Option<u16> {
+                tag_names.binary_search_by(|t| t.as_str().cmp(n)).ok().map(|i| i as u16)
             };
             let offset = offset_of(v)?;
             if name == "minecraft:mangrove_propagule" {
@@ -174,12 +236,93 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<Block
                     }
                 };
                 Ok(BlockPredicate::VegetationSurvives { offset, state })
+            } else if name == "minecraft:snow" {
+                Ok(BlockPredicate::SnowSurvives {
+                    offset,
+                    cannot_support: opt_tag("minecraft:cannot_support_snow_layer"),
+                    support_override: opt_tag("minecraft:support_override_snow_layer"),
+                    full_snow: pal.state_from_parts("minecraft:snow", &[("layers", "8")]),
+                })
+            } else if name == "minecraft:hanging_roots" {
+                // HangingRootsBlock.canSurvive: sturdy face DOWN on block above.
+                Ok(BlockPredicate::SturdyFace {
+                    offset: [offset[0], offset[1] + 1, offset[2]],
+                    face: 0, // Direction::DOWN
+                })
+            } else if name.ends_with("_carpet") && name != "minecraft:moss_carpet" && name != "minecraft:pale_moss_carpet" {
+                Ok(BlockPredicate::NotAirBelow(offset))
+            } else if name == "minecraft:amethyst_cluster" || name.ends_with("_amethyst_bud") {
+                // AmethystClusterBlock.canSurvive: sturdy face on opposite side of `facing`.
+                let facing = props
+                    .and_then(|p| p.split(',').find_map(|kv| kv.strip_prefix("facing=")))
+                    .unwrap_or("up");
+                let (dir_offset, face) = match facing {
+                    "down" => ([0, 1, 0], 0),   // block above has sturdy DOWN
+                    "north" => ([0, 0, 1], 2),  // block south has sturdy NORTH
+                    "south" => ([0, 0, -1], 3), // block north has sturdy SOUTH
+                    "west" => ([1, 0, 0], 4),   // block east has sturdy WEST
+                    "east" => ([-1, 0, 0], 5),  // block west has sturdy EAST
+                    _ => ([0, -1, 0], 1),       // up: block below has sturdy UP
+                };
+                Ok(BlockPredicate::SturdyFace {
+                    offset: [offset[0] + dir_offset[0], offset[1] + dir_offset[1], offset[2] + dir_offset[2]],
+                    face,
+                })
             } else {
-                Err(format!("would_survive for {name} is not ported"))
+                // BlockBehaviour.canSurvive default returns true for general blocks (stone, logs, ores, etc.).
+                Ok(BlockPredicate::True)
             }
         }
         other => Err(format!("unsupported block predicate {other}")),
     }
+}
+
+fn parse_biome_holder_set(v: &Value) -> Result<Vec<String>, String> {
+    match v {
+        Value::String(s) => {
+            if let Some(tag) = s.strip_prefix('#') {
+                if let Some(arr) = super::bundle().get("biomeTags").and_then(|bt| bt.get(tag)).and_then(Value::as_array) {
+                    arr.iter()
+                        .map(|x| x.as_str().map(str::to_string).ok_or_else(|| format!("biome name expected: {x}")))
+                        .collect()
+                } else {
+                    Ok(vec![s.clone()])
+                }
+            } else {
+                Ok(vec![s.clone()])
+            }
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .map(|x| x.as_str().map(str::to_string).ok_or_else(|| format!("biome name expected: {x}")))
+            .collect(),
+        other => Err(format!("invalid biome holder set: {other}")),
+    }
+}
+
+fn parse_state_name_and_props(v: &Value) -> Result<(String, Option<String>), String> {
+    if let Some(s) = v.as_str() {
+        let (name, props) = split_state(s);
+        return Ok((name.to_string(), props.map(str::to_string)));
+    }
+    if let Some(obj) = v.as_object() {
+        let name = obj
+            .get("Name")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .ok_or("would_survive state missing Name/id")?;
+        let props_obj = obj.get("Properties").or_else(|| obj.get("properties")).and_then(Value::as_object);
+        let props = props_obj.map(|m| {
+            let mut pairs: Vec<String> = m
+                .iter()
+                .map(|(k, val)| format!("{k}={}", val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string())))
+                .collect();
+            pairs.sort();
+            pairs.join(",")
+        });
+        return Ok((name.to_string(), props));
+    }
+    Err(format!("would_survive state invalid: {v}"))
 }
 
 impl BlockPredicate {
@@ -206,6 +349,15 @@ impl BlockPredicate {
         match self {
             BlockPredicate::True => true,
             BlockPredicate::InsideBuildHeight(dy) => !region.outside_build_height(y + dy),
+            BlockPredicate::HeightRange { min, max } => {
+                let lo = min.resolve(region.min_y(), region.height());
+                let hi = max.resolve(region.min_y(), region.height());
+                y >= lo && y <= hi
+            }
+            BlockPredicate::MatchingBiomes(biomes) => {
+                region.biome_name_at(x, y, z).is_some_and(|b| biomes.iter().any(|allowed| allowed == b))
+            }
+            BlockPredicate::Unobstructed(_) => region.is_unobstructed(x, y, z),
             BlockPredicate::Solid([dx, dy, dz]) => region.tags.solid(region.get_block(x + dx, y + dy, z + dz)),
             BlockPredicate::Replaceable([dx, dy, dz]) => region.tags.replaceable(region.get_block(x + dx, y + dy, z + dz)),
             BlockPredicate::SturdyFace { offset: [dx, dy, dz], face } => {
@@ -253,6 +405,79 @@ impl BlockPredicate {
             BlockPredicate::VegetationSurvives { offset, state } => {
                 vegetation::can_survive(region, *state, x + offset[0], y + offset[1], z + offset[2])
             }
+            BlockPredicate::SnowSurvives { offset, cannot_support, support_override, full_snow } => {
+                let below = region.get_block(x + offset[0], y + offset[1] - 1, z + offset[2]);
+                if cannot_support.is_some_and(|t| region.tags.has(below, t)) {
+                    return false;
+                }
+                support_override.is_some_and(|t| region.tags.has(below, t))
+                    || region.tags.collision_full_up(below)
+                    || below == *full_snow
+            }
+            BlockPredicate::NotAirBelow(offset) => {
+                !region.is_air(x + offset[0], y + offset[1] - 1, z + offset[2])
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use serde_json::json;
+
+    use super::*;
+    use crate::feature::region::{LiveRegion, Pos, Tags};
+
+    struct TestLive {
+        blocks: HashMap<Pos, u16>,
+        air: u16,
+        biome: &'static str,
+        unobstructed: bool,
+    }
+    impl LiveRegion for TestLive {
+        fn block(&self, pos: Pos) -> u16 { self.blocks.get(&pos).copied().unwrap_or(self.air) }
+        fn set(&mut self, pos: Pos, state: u16, _flags: u32) -> bool { self.blocks.insert(pos, state); true }
+        fn destroy(&mut self, pos: Pos) { self.blocks.insert(pos, self.air); }
+        fn schedule(&mut self, _pos: Pos, _state: u16) {}
+        fn biome_name(&self, _pos: Pos) -> Option<&str> { Some(self.biome) }
+        fn is_unobstructed(&self, _pos: Pos) -> bool { self.unobstructed }
+    }
+
+    #[test]
+    fn missing_predicates_and_general_would_survive() {
+        let mut pal = Palette::new(&["minecraft:air".to_string()], HashMap::new());
+        let stone = pal.default_state("minecraft:stone");
+
+        let hr = parse(&json!({
+            "type": "minecraft:height_range",
+            "min_inclusive": {"absolute": 10},
+            "max_inclusive": {"below_top": 0}
+        }), &[], &mut pal).unwrap();
+        let mb = parse(&json!({
+            "type": "minecraft:matching_biomes",
+            "biomes": ["minecraft:plains", "minecraft:desert"]
+        }), &[], &mut pal).unwrap();
+        let unobs = parse(&json!({"type": "minecraft:unobstructed"}), &[], &mut pal).unwrap();
+        let ws_stone = parse(&json!({"type": "minecraft:would_survive", "state": "minecraft:stone"}), &[], &mut pal).unwrap();
+        let ws_snow = parse(&json!({"type": "minecraft:would_survive", "state": {"Name": "minecraft:snow", "Properties": {"layers": "1"}}}), &[], &mut pal).unwrap();
+
+        let tags = Tags::new(&pal, &HashMap::new());
+        let mut live = TestLive { blocks: HashMap::from([((0, 63, 0), stone)]), air: 0, biome: "minecraft:desert", unobstructed: true };
+        let region = Region::live(&tags, -64, 384, &mut live);
+
+        assert!(hr.test(&region, 0, 10, 0));
+        assert!(hr.test(&region, 0, 319, 0));
+        assert!(!hr.test(&region, 0, 9, 0));
+        assert!(mb.test(&region, 0, 64, 0));
+        assert!(unobs.test(&region, 0, 64, 0));
+        assert!(ws_stone.test(&region, 0, 64, 0));
+        assert!(ws_snow.test(&region, 0, 64, 0));
+        assert!(!ws_snow.test(&region, 0, 65, 0));
+
+        let mut blocked = TestLive { blocks: HashMap::new(), air: 0, biome: "minecraft:taiga", unobstructed: false };
+        let region2 = Region::live(&tags, -64, 384, &mut blocked);
+        assert!(!mb.test(&region2, 0, 64, 0));
+        assert!(!unobs.test(&region2, 0, 64, 0));
     }
 }

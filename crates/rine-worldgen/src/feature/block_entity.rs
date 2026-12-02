@@ -36,4 +36,12 @@ pub enum BlockEntityData {
     SculkShrieker,
     /// `countdown` is an int initialized to -1.
     PotentSulfur,
+    /// `TheEndGatewayBlockEntity`: `exit_portal` int array and optional `ExactTeleport` byte.
+    EndGateway {
+        exit: [i32; 3],
+        exact: bool,
+    },
+    /// Full vanilla NBT payload (binary unnamed compound) for structure block entities
+    /// (Trial Spawners, Vaults, Chests, Banners, Signs, Brushable Blocks, Decorated Pots, etc.).
+    RawNbt(Vec<u8>),
 }

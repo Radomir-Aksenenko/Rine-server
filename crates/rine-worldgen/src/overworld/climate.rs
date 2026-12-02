@@ -576,6 +576,24 @@ impl ParameterList {
         }
     }
 
+    /// Exact vanilla `Climate.RTree.search` with `lastResult` candidate reuse: when another
+    /// leaf ties the candidate's distance, the previous leaf wins (strict `>` comparison).
+    #[inline]
+    pub fn find_vanilla_cached(&self, target: &Target, last_leaf: &mut Option<u32>) -> u16 {
+        let mut best = *last_leaf;
+        let mut best_dist = match best {
+            Some(h) => self.distance(h, target),
+            None => i64::MAX,
+        };
+        self.search_bounded(self.root, target, &mut best, &mut best_dist);
+        let leaf = best.expect("search always finds a leaf");
+        *last_leaf = Some(leaf);
+        match self.nodes[leaf as usize].kind {
+            Kind::Leaf(v) => v,
+            Kind::Sub { .. } => unreachable!("search returns leaves"),
+        }
+    }
+
     /// Column-coherent lookup seeded with the previous leaf in the same column, matching `find` bit-for-bit.
     #[inline]
     pub fn find_with_hint(&self, target: &Target, last_leaf: &mut Option<u32>) -> u16 {

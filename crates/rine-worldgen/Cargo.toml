@@ -9,7 +9,9 @@ path = "src/lib.rs"
 
 [dependencies]
 rine-data = { path = "../rine-data" }
+rine-protocol = { workspace = true }
 ahash = { workspace = true }
+flate2 = { workspace = true }
 md-5 = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }

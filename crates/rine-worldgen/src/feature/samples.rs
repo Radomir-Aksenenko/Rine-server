@@ -275,10 +275,20 @@ fn entity_hash(entities: &[&block_entity::BlockEntity]) -> u64 {
             }
             SculkCatalyst => mix(&mut h, 0),
             PotentSulfur => mix(&mut h, -1),
+            EndGateway { exit, exact } => {
+                for &v in exit { mix(&mut h, v as i64); }
+                mix(&mut h, i64::from(*exact));
+            }
             SculkSensor | SculkShrieker => {
                 for v in [0, 0, -1] { mix(&mut h, v); }
             }
             Empty => { string(&mut h, ""); mix(&mut h, 0); }
+            RawNbt(bytes) => {
+                mix(&mut h, bytes.len() as i64);
+                for &b in bytes {
+                    mix(&mut h, b as i64);
+                }
+            }
         }
     }
     h

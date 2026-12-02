@@ -14,9 +14,9 @@ use serde_json::Value;
 
 use crate::density::assets::FILES;
 use crate::density::spline::Sp;
-use crate::density::tree::{Axis, InterpInfo, Node, Tiling, Tree, UnaryOp};
-use crate::noise::{BlendedParts, Normalization, NormalNoise, NoiseStack};
-use crate::random::{AnyRng, Positional, Xoroshiro};
+use crate::density::tree::{Axis, DistanceMetric, InterpInfo, Node, RoundOp, Tiling, Tree, UnaryOp};
+use crate::noise::{BlendedParts, Normalization, NormalNoise, NoiseStack, SimplexNoise};
+use crate::random::{AnyRng, Legacy, Positional, Rng, Xoroshiro};
 
 pub type BuildResult<T> = Result<T, String>;
 
@@ -63,6 +63,7 @@ fn field<'a>(v: &'a Value, key: &str) -> BuildResult<&'a Value> {
 
 /// Compile-time state for one `RandomState` (overworld, seed-driven).
 pub struct Builder {
+    seed: i64,
     nodes: Vec<Node>,
     noises: Vec<NoiseStack>,
     noise_index: HashMap<String, usize>,
@@ -78,6 +79,7 @@ impl Builder {
         // RandomState: `XOROSHIRO.newInstance(seed).forkPositional()`.
         let random = Xoroshiro::new(seed).fork_positional();
         Self {
+            seed,
             nodes: Vec::new(),
             noises: Vec::new(),
             noise_index: HashMap::new(),
@@ -198,6 +200,10 @@ impl Builder {
             .ok_or("type must be a string")?;
         let ty = strip_ns(ty)?;
         match ty {
+            "constant" => {
+                let val = v.get("value").or_else(|| v.get("argument")).ok_or_else(|| format!("missing constant value in {v}"))?;
+                Ok(self.push(Node::Const(f32_of(val)?)))
+            }
             "abs" => self.unary(v, UnaryOp::Abs),
             "square" => self.unary(v, UnaryOp::Square),
             "cube" => self.unary(v, UnaryOp::Cube),
@@ -207,7 +213,84 @@ impl Builder {
             "reciprocal" => self.unary(v, UnaryOp::Reciprocal),
             "negate" => self.unary(v, UnaryOp::Negate),
             "squeeze" => self.unary(v, UnaryOp::Squeeze),
+            "log" => self.unary(v, UnaryOp::Log),
             "sign" => self.unary(v, UnaryOp::Sign),
+            "floor" => self.round(v, RoundOp::Floor),
+            "round" => self.round(v, RoundOp::Round),
+            "ceil" => self.round(v, RoundOp::Ceil),
+            "truncate" => self.round(v, RoundOp::Truncate),
+            "pow" => {
+                let base = self.df_field(v, "base")?;
+                let exp = self.df_field(v, "exponent")?;
+                if let Some(bv) = self.const_of(base) {
+                    Ok(self.push(Node::PowConstBase(bv as f64, exp)))
+                } else if let Some(ev) = self.const_of(exp) {
+                    let abs_e = ev.abs();
+                    let special = if abs_e == 0.5 {
+                        Some(self.push(Node::Unary(UnaryOp::Sqrt, base)))
+                    } else if abs_e == 1.0 {
+                        Some(base)
+                    } else if abs_e == 2.0 {
+                        Some(self.push(Node::Unary(UnaryOp::Square, base)))
+                    } else if abs_e == 3.0 {
+                        Some(self.push(Node::Unary(UnaryOp::Cube, base)))
+                    } else {
+                        None
+                    };
+                    match special {
+                        Some(node) if ev >= 0.0 => Ok(node),
+                        Some(node) => Ok(self.push(Node::Unary(UnaryOp::Reciprocal, node))),
+                        None => Ok(self.push(Node::PowConstExp(base, ev as f64))),
+                    }
+                } else {
+                    Ok(self.push(Node::Pow(base, exp)))
+                }
+            }
+            "slice" => {
+                let axis = match field(v, "axis")?.as_str().ok_or("axis must be a string")? {
+                    "x" => Axis::X,
+                    "y" => Axis::Y,
+                    "z" => Axis::Z,
+                    other => return Err(format!("unknown axis {other}")),
+                };
+                let coord = i32_of(field(v, "coordinate")?)?;
+                let input = self.df_field(v, "input")?;
+                // SliceFunction.compileSampler: fuse X+Z or Z+X slices into XzSampler.
+                match (&self.nodes[input as usize], axis) {
+                    (&Node::Slice { axis: Axis::Z, coord: z, input: inner }, Axis::X) => {
+                        Ok(self.push(Node::SliceXz { x: coord, z, input: inner }))
+                    }
+                    (&Node::Slice { axis: Axis::X, coord: x, input: inner }, Axis::Z) => {
+                        Ok(self.push(Node::SliceXz { x, z: coord, input: inner }))
+                    }
+                    _ => Ok(self.push(Node::Slice { axis, coord, input })),
+                }
+            }
+            "end_outer_islands" => {
+                // EndIslandFunction.compileSampler + RandomState.createEndIslandRandom:
+                // LegacyRandomSource(seed), consumeCount(17292), SimplexNoise(random, true).
+                let mut rng = Legacy::new(self.seed);
+                rng.consume_count(17292);
+                let noise = SimplexNoise::new_discard_offset(&mut rng);
+                Ok(self.push(Node::EndOuterIslands(Box::new(noise))))
+            }
+            "distance_to_point" => {
+                let pt = field(v, "point")?.as_array().ok_or("point must be an array")?;
+                if pt.len() != 3 {
+                    return Err(format!("point must have 3 elements, got {}", pt.len()));
+                }
+                let x = i32_of(&pt[0])?;
+                let y = i32_of(&pt[1])?;
+                let z = i32_of(&pt[2])?;
+                let metric = match field(v, "metric")?.as_str().ok_or("metric must be a string")? {
+                    "euclidean" => DistanceMetric::Euclidean,
+                    "euclidean_squared" => DistanceMetric::EuclideanSquared,
+                    "manhattan" => DistanceMetric::Manhattan,
+                    "chebyshev" => DistanceMetric::Chebyshev,
+                    other => return Err(format!("unknown distance metric {other}")),
+                };
+                Ok(self.push(Node::DistanceToPoint { x, y, z, metric }))
+            }
             "add" => self.binary(v, "add"),
             "sub" => self.binary(v, "sub"),
             "mul" => self.binary(v, "mul"),
@@ -421,6 +504,21 @@ impl Builder {
         Ok(self.push(Node::Unary(op, input)))
     }
 
+    fn round(&mut self, v: &Value, op: RoundOp) -> BuildResult<u32> {
+        let input = self.df_field(v, "input")?;
+        match v.get("multiple") {
+            None => Ok(self.push(Node::RoundInt(op, input))),
+            Some(m) => {
+                let mult = self.df(m)?;
+                if self.const_of(mult) == Some(1.0) {
+                    Ok(self.push(Node::RoundInt(op, input)))
+                } else {
+                    Ok(self.push(Node::Round(op, input, mult)))
+                }
+            }
+        }
+    }
+
     /// `BinaryFunction.compileSampler` specialisations: constant operands select the Const*
     /// samplers; `div` by a constant becomes multiply by `1/c`.
     fn binary(&mut self, v: &Value, ty: &str) -> BuildResult<u32> {
@@ -562,5 +660,114 @@ impl Builder {
             out.insert(key.clone(), self.reference(name)?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::density::tree::Ctx;
+    use crate::volume::Vol;
+    use serde_json::json;
+
+    #[test]
+    fn density_missing_five_types_compile_and_eval() {
+        let mut b = Builder::new(12345);
+
+        let end_isl = b.df(&json!({"type": "minecraft:end_outer_islands"})).unwrap();
+        let dist_euc = b.df(&json!({
+            "type": "minecraft:distance_to_point",
+            "point": [10, 20, 30],
+            "metric": "euclidean"
+        })).unwrap();
+        let dist_sq = b.df(&json!({
+            "type": "minecraft:distance_to_point",
+            "point": [10, 20, 30],
+            "metric": "euclidean_squared"
+        })).unwrap();
+        let dist_man = b.df(&json!({
+            "type": "minecraft:distance_to_point",
+            "point": [10, 20, 30],
+            "metric": "manhattan"
+        })).unwrap();
+        let dist_cheb = b.df(&json!({
+            "type": "minecraft:distance_to_point",
+            "point": [10, 20, 30],
+            "metric": "chebyshev"
+        })).unwrap();
+
+        let grad_x = json!({
+            "type": "minecraft:gradient",
+            "axis": "x",
+            "from_coordinate": 0,
+            "to_coordinate": 10,
+            "from_value": -2.5,
+            "to_value": 7.5
+        });
+        let pow_sq = b.df(&json!({"type": "minecraft:pow", "base": grad_x, "exponent": 2.0})).unwrap();
+        let pow_inv_sq = b.df(&json!({"type": "minecraft:pow", "base": 2.0, "exponent": 3.0})).unwrap();
+        let pow_gen = b.df(&json!({"type": "minecraft:pow", "base": grad_x, "exponent": 1.5})).unwrap();
+        let slice_x = b.df(&json!({"type": "minecraft:slice", "axis": "x", "coordinate": 4, "input": grad_x})).unwrap();
+        let slice_xz = b.df(&json!({
+            "type": "minecraft:slice", "axis": "x", "coordinate": 10,
+            "input": {"type": "minecraft:slice", "axis": "z", "coordinate": 30, "input": {
+                "type": "minecraft:distance_to_point", "point": [10, 20, 30], "metric": "manhattan"
+            }}
+        })).unwrap();
+        let round_int = b.df(&json!({"type": "minecraft:round", "input": grad_x})).unwrap();
+        let floor_mult = b.df(&json!({"type": "minecraft:floor", "input": grad_x, "multiple": 2.0})).unwrap();
+        let ceil_int = b.df(&json!({"type": "minecraft:ceil", "input": grad_x})).unwrap();
+        let trunc_int = b.df(&json!({"type": "minecraft:truncate", "input": grad_x})).unwrap();
+
+        let tree = b.into_tree();
+        let mut ctx = Ctx::uncached();
+
+        // end_outer_islands: inside 64 chunks radius (4096) returns (-100 - 8) / 128 = -0.84375.
+        assert_eq!(tree.value(end_isl, &mut ctx, 0, 64, 0), -0.84375);
+        // Outside 64 chunks, stays within EndIslandFunction.range() = [-0.84375, 0.5625].
+        let v_far = tree.value(end_isl, &mut ctx, 2000, 64, 2000);
+        assert!((-0.84375..=0.5625).contains(&v_far));
+
+        // distance_to_point from (10,20,30) to (13,24,30) -> dx=-3, dy=-4, dz=0.
+        assert!((tree.value(dist_euc, &mut ctx, 13, 24, 30) - 5.0).abs() < 1e-6);
+        assert_eq!(tree.value(dist_sq, &mut ctx, 13, 24, 30), 25.0);
+        assert_eq!(tree.value(dist_man, &mut ctx, 13, 24, 30), 7.0);
+        assert_eq!(tree.value(dist_cheb, &mut ctx, 13, 24, 30), 4.0);
+
+        // pow: at x=6, grad_x = 3.5.
+        assert_eq!(tree.value(pow_sq, &mut ctx, 6, 0, 0), 12.25);
+        assert_eq!(tree.value(pow_inv_sq, &mut ctx, 0, 0, 0), 8.0);
+        assert!((tree.value(pow_gen, &mut ctx, 4, 0, 0) - (1.5f64.powf(1.5) as f32)).abs() < 1e-6);
+
+        // slice: x=4 -> grad_x(4) = 1.5 regardless of queried x.
+        assert_eq!(tree.value(slice_x, &mut ctx, 99, 0, 0), 1.5);
+        // fused X+Z slice at (10, y, 30) -> manhattan distance to (10, 20, 30) = |20 - y|.
+        assert_eq!(tree.value(slice_xz, &mut ctx, -50, 25, 123), 5.0);
+
+        // round: at x=2, grad_x = -0.5; Java Math.round(-0.5f) == 0.0!
+        assert_eq!(tree.value(round_int, &mut ctx, 2, 0, 0), 0.0);
+        // at x=1, grad_x = -1.5; floor(-1.5 / 2.0) * 2.0 = -2.0; ceil(-1.5) = -1.0; trunc(-1.5) = -1.0.
+        assert_eq!(tree.value(floor_mult, &mut ctx, 1, 0, 0), -2.0);
+        assert_eq!(tree.value(ceil_int, &mut ctx, 1, 0, 0), -1.0);
+        assert_eq!(tree.value(trunc_int, &mut ctx, 1, 0, 0), -1.0);
+
+        // Verify volume() matches value() for every node.
+        let vol = Vol::new(3, 3, 3, 0, 19, 29);
+        let mut buf = vec![0.0f32; vol.size()];
+        for node_id in [end_isl, dist_euc, dist_man, pow_sq, pow_gen, slice_x, slice_xz, round_int, floor_mult] {
+            tree.volume(node_id, &mut ctx, &vol, &mut buf);
+            for z in 0..vol.sz {
+                for x in 0..vol.sx {
+                    for y in 0..vol.sy {
+                        let expected = tree.value(node_id, &mut ctx, vol.block_x(x), vol.block_y(y), vol.block_z(z));
+                        let actual = buf[vol.index(x, y, z)];
+                        assert!(
+                            (expected.is_nan() && actual.is_nan()) || expected.to_bits() == actual.to_bits(),
+                            "volume mismatch for node {node_id} at ({x},{y},{z}): expected {expected}, got {actual}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

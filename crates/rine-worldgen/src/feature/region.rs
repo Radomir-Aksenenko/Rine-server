@@ -34,6 +34,10 @@ pub struct Tags {
     /// `Heightmap.Types` predicates as bit masks (see `heightmap::Kind::bit`).
     opaque: Vec<u8>,
     shapes: Vec<[u8; 4]>,
+    /// Palette state id -> `rine_data` global block state id (`u16::MAX` if unknown).
+    pal_to_global: Vec<u16>,
+    /// `rine_data` global block state id -> palette state id.
+    global_to_pal: HashMap<u16, u16>,
     /// Vegetation survival tables (`vegetation::VegTable`), installed after the palette is final.
     pub(crate) veg: super::vegetation::VegTable,
 }
@@ -70,7 +74,16 @@ impl Tags {
         let fluid_nonempty: Vec<bool> = fluid_of.iter().map(|&f| f != Fluid::Empty).collect();
         let opaque = heightmap::opaque_masks(&air, &fluid_nonempty, &motion, &no_leaves);
         let shapes = super::shape::palette_shapes(palette);
-        Tags { names, words, bits, air, block_of, fluid_of, opaque, shapes, veg: Default::default() }
+        let blocks = &rine_data::init().blocks;
+        let mut pal_to_global = vec![u16::MAX; n];
+        let mut global_to_pal = HashMap::with_capacity(n);
+        for (i, state_str) in palette.states().iter().enumerate() {
+            if let Some(gid) = blocks.parse_state(state_str) {
+                pal_to_global[i] = gid;
+                global_to_pal.entry(gid).or_insert(i as u16);
+            }
+        }
+        Tags { names, words, bits, air, block_of, fluid_of, opaque, shapes, pal_to_global, global_to_pal, veg: Default::default() }
     }
 
     /// Tag id for a tag name, if the bundle has it.
@@ -117,6 +130,35 @@ impl Tags {
     #[inline]
     pub fn fluid(&self, blk: u16) -> Fluid {
         self.fluid_of[blk as usize]
+    }
+
+    /// `BlockState.withPropertiesOf(existing)` (`CopyPropertiesProvider.getState`).
+    /// Copies every shared property value from `existing` onto `src` without heap allocations.
+    #[inline]
+    pub fn with_properties_of(&self, src: u16, existing: u16) -> u16 {
+        let src_g = self.pal_to_global[src as usize];
+        let ext_g = self.pal_to_global[existing as usize];
+        if src_g == u16::MAX || ext_g == u16::MAX {
+            return src;
+        }
+        let blocks = &rine_data::init().blocks;
+        let ext_block = blocks.block_of(ext_g);
+        let mut cur = src_g;
+        for prop in &ext_block.props {
+            if let Some(val) = blocks.get_prop(ext_g, &prop.name) {
+                if let Some(next) = blocks.with_prop(cur, &prop.name, val) {
+                    cur = next;
+                }
+            }
+        }
+        self.global_to_pal.get(&cur).copied().unwrap_or(src)
+    }
+
+    /// Global `rine_data` block state id of a palette state, if known.
+    #[inline]
+    pub fn global_state(&self, blk: u16) -> Option<u16> {
+        let g = self.pal_to_global[blk as usize];
+        if g == u16::MAX { None } else { Some(g) }
     }
 
     #[inline]
@@ -183,6 +225,8 @@ pub type Pos = (i32, i32, i32);
 pub type BlockWrite = (i32, i32, i32, u16, Option<u32>);
 pub(crate) type ChunkBlockEntities = std::collections::BTreeMap<Pos, super::block_entity::BlockEntity>;
 pub(crate) type WindowBlockEntities = [ChunkBlockEntities; 9];
+pub type GeneratedEntity = ((f64, f64, f64), Vec<u8>);
+pub(crate) type WindowEntities = [Vec<GeneratedEntity>; 9];
 
 /// Deferred effects emitted by a FEATURES pass, in emission order within each list.
 #[derive(Default)]
@@ -203,6 +247,19 @@ pub trait LiveRegion {
     fn raw_brightness(&self, _pos: Pos) -> u8 {
         15
     }
+    fn set_block_entity(&mut self, _pos: Pos, _type_id: &str, _data: &super::block_entity::BlockEntityData) {}
+    fn height_of(&self, _kind: Kind, _x: i32, _z: i32) -> Option<i32> {
+        None
+    }
+    fn biome_name(&self, _pos: Pos) -> Option<&str> {
+        None
+    }
+    fn is_unobstructed(&self, _pos: Pos) -> bool {
+        true
+    }
+    fn world_seed(&self) -> i64 {
+        0
+    }
 }
 
 struct DecorationBiomes<'a> {
@@ -222,6 +279,7 @@ pub struct Region<'a> {
     level_random: Option<super::rng::WorldgenRng>,
     effects: DecorationEffects,
     pub(crate) block_entities: WindowBlockEntities,
+    entities: WindowEntities,
     /// `placed_in_biome[biome][placed]`: `Biome.hasFeature` over the biome's full feature lists.
     placed_in_biome: &'a [Vec<bool>],
     placed_biome_mask: &'a [[u128; 2]],
@@ -247,7 +305,7 @@ pub struct Region<'a> {
 impl<'a> Region<'a> {
     pub fn live(tags: &'a Tags, min_y: i32, height: i32, live: &'a mut dyn LiveRegion) -> Self {
         Self {
-            tags, live: Some(live), level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(), min_y, height, cx: 0, cz: 0,
+            tags, live: Some(live), level_random: None, effects: DecorationEffects::default(), block_entities: Default::default(), entities: Default::default(), min_y, height, cx: 0, cz: 0,
             placed_in_biome: &[], placed_biome_mask: &[], present_biomes: [0; 2], present_biomes_complete: false, uniform_biome: None, biomes: None, blocks: std::array::from_fn(|_| Vec::new()),
             heights: None, max_ocean_floor_wg: i32::MAX, log: None, run_stack: Vec::new(), run_out: Vec::new(),
         }
@@ -303,7 +361,10 @@ impl<'a> Region<'a> {
         }
     }
 
-    pub(super) fn world_seed(&self) -> i64 {
+    pub(crate) fn world_seed(&self) -> i64 {
+        if let Some(live) = self.live.as_ref() {
+            return live.world_seed();
+        }
         self.biomes.as_ref().map_or(0, |b| b.overworld.seed())
     }
 
@@ -328,6 +389,10 @@ impl<'a> Region<'a> {
     }
 
     pub(crate) fn record_block_entity(&mut self, pos: Pos, type_id: &str, data: super::block_entity::BlockEntityData) {
+        if let Some(live) = self.live.as_mut() {
+            live.set_block_entity(pos, type_id, &data);
+            return;
+        }
         if let Some((chunk, _)) = self.slot(pos.0, pos.1, pos.2) {
             self.block_entities[chunk].insert(pos, super::block_entity::BlockEntity {
                 pos, type_id: type_id.into(), data,
@@ -351,6 +416,7 @@ impl<'a> Region<'a> {
             level_random: None,
             effects: DecorationEffects::default(),
             block_entities: Default::default(),
+            entities: Default::default(),
             placed_in_biome: &[],
             placed_biome_mask: &[],
             present_biomes: [0; 2],
@@ -413,7 +479,7 @@ impl<'a> Region<'a> {
                 arr
             }))
         };
-        Self::new_packed(tags, placed_in_biome, &[], [0; 2], false, i32::MAX, overworld, min_y, height, cx, cz, chunks, wg_packed, fin_packed)
+        Self::new_packed(tags, placed_in_biome, &[], [0; 2], false, i32::MAX, overworld, min_y, height, cx, cz, chunks, wg_packed, fin_packed, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,6 +498,7 @@ impl<'a> Region<'a> {
         chunks: &'a mut [ChunkBlocks],
         wg: [Arc<[i32; 512]>; 9],
         fin: Option<[Box<[i32; 1024]>; 9]>,
+        entities: Option<&mut WindowEntities>,
     ) -> Self {
         assert_eq!(chunks.len(), 9, "region needs the 3x3 chunks");
         let blocks: [Vec<u16>; 9] = std::array::from_fn(|i| std::mem::take(&mut chunks[i].blocks));
@@ -462,6 +529,7 @@ impl<'a> Region<'a> {
             level_random: None,
             effects: DecorationEffects::default(),
             block_entities: Default::default(),
+            entities: entities.map(std::mem::take).unwrap_or_default(),
             placed_in_biome,
             placed_biome_mask,
             present_biomes,
@@ -500,6 +568,21 @@ impl<'a> Region<'a> {
         self.blocks.into_iter().collect()
     }
 
+    pub(crate) fn finish_window(
+        mut self,
+        block_entities: &mut WindowBlockEntities,
+        entities: Option<&mut WindowEntities>,
+        final_heights: &mut Option<[Box<[i32; 1024]>; 9]>,
+    ) -> (DecorationEffects, [Vec<u16>; 9]) {
+        let effects = self.take_effects();
+        *block_entities = std::mem::take(&mut self.block_entities);
+        if let Some(ents) = entities {
+            *ents = std::mem::take(&mut self.entities);
+        }
+        *final_heights = self.take_final_heights_packed();
+        (effects, self.into_blocks_array())
+    }
+
     pub(crate) fn into_blocks_array(mut self) -> [Vec<u16>; 9] {
         if self.run_stack.capacity() > 0 || self.run_out.capacity() > 0 {
             let mut rs = std::mem::take(&mut self.run_stack);
@@ -524,6 +607,11 @@ impl<'a> Region<'a> {
     #[inline]
     pub fn height(&self) -> i32 {
         self.height
+    }
+
+    #[inline]
+    pub fn max_y(&self) -> i32 {
+        self.min_y + self.height - 1
     }
 
     #[inline]
@@ -756,6 +844,10 @@ impl<'a> Region<'a> {
     /// update (`BulkSectionAccess` in `OreFeature`).
     #[inline]
     pub fn set_block_in_section(&mut self, x: i32, y: i32, z: i32, blk: u16) {
+        if self.live.is_some() {
+            self.write((x, y, z), blk, 2);
+            return;
+        }
         let (c, i) = self.slot(x, y, z).expect("write outside the 3x3 region or build height");
         self.remove_replaced_entity(c, (x, y, z), self.blocks[c][i], blk);
         self.blocks[c][i] = blk;
@@ -767,6 +859,18 @@ impl<'a> Region<'a> {
     /// `WorldGenRegion.getHeight(kind, x, z)`: the first-available height of the column (top + 1).
     #[inline]
     pub fn height_of(&self, kind: Kind, x: i32, z: i32) -> i32 {
+        if let Some(live) = self.live.as_ref() {
+            if let Some(h) = live.height_of(kind, x, z) {
+                return h;
+            }
+            let bit = kind.bit();
+            for y in (self.min_y..self.min_y + self.height).rev() {
+                if (self.tags.opaque_mask(live.block((x, y, z))) & bit) != 0 {
+                    return y + 1;
+                }
+            }
+            return self.min_y;
+        }
         let c = self.chunk_index(x, z).expect("height outside the 3x3 region");
         let col = ((z & 15) * 16 + (x & 15)) as usize;
         let h = self.heights.as_ref().expect("chunk heights");
@@ -865,5 +969,31 @@ impl<'a> Region<'a> {
         let state = self.get_block(x, y, z);
         !self.outside_build_height(y) && self.tags.is_block(state, water) && self.tags.fluid(state) == Fluid::Water
             && self.biome_at(x, y, z).is_some_and(|(o, biome)| o.biome_temperature(biome, x, y, z) < 0.15)
+    }
+
+    pub(crate) fn record_entity(&mut self, pos: (f64, f64, f64), nbt_bytes: Vec<u8>) {
+        if let Some(c) = self.chunk_index(pos.0.floor() as i32, pos.2.floor() as i32) {
+            self.entities[c].push((pos, nbt_bytes));
+        }
+    }
+
+    pub(crate) fn overworld(&self) -> Option<&Overworld> {
+        self.biomes.as_ref().map(|b| b.overworld)
+    }
+
+    /// Biome resource name (e.g. `"minecraft:plains"`) at `(x, y, z)`, if known.
+    #[inline]
+    pub fn biome_name_at(&self, x: i32, y: i32, z: i32) -> Option<&str> {
+        if let Some(live) = self.live.as_ref() {
+            return live.biome_name((x, y, z));
+        }
+        self.biome_at(x, y, z)
+            .map(|(ow, idx)| ow.biome_names()[idx as usize].as_str())
+    }
+
+    /// `CollisionGetter.isUnobstructed(null, Shapes.block().move(pos))`.
+    #[inline]
+    pub fn is_unobstructed(&self, x: i32, y: i32, z: i32) -> bool {
+        self.live.as_ref().map_or(true, |live| live.is_unobstructed((x, y, z)))
     }
 }

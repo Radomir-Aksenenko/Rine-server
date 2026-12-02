@@ -16,6 +16,8 @@ use crate::random::{AnyRng, Legacy};
 pub enum StateProvider {
     /// `SimpleStateProvider`.
     Simple(u16),
+    /// `RotatedBlockProvider`: picks `axis` uniformly from `[x, y, z]` (`Direction.Axis.getRandom`).
+    Rotated([u16; 3]),
     /// `WeightedStateProvider`: `WeightedList.getRandomOrThrow` (one `nextInt(totalWeight)`).
     Weighted { entries: Vec<(u16, i32)>, total: i32 },
     /// `RandomizedIntStateProvider`: `source.setValue(property, values.sample())`.
@@ -27,6 +29,10 @@ pub enum StateProvider {
     Noise { noise: NoiseStack, scale: f32, states: Vec<u16>, slow: Option<SlowNoise> },
     NoiseThreshold { noise: NoiseStack, scale: f32, threshold: f32, high_chance: f32,
         default: u16, low: Vec<u16>, high: Vec<u16> },
+    /// `CopyPropertiesProvider`: evaluates `source` and copies matching properties from the block at `pos`.
+    CopyProperties(Box<StateProvider>),
+    /// `RandomBlockProvider`: uniformly picks a default block state from a `HolderSet<Block>`.
+    RandomBlock(Vec<u16>),
 }
 
 #[derive(Clone, Debug)]
@@ -128,7 +134,13 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<State
             };
             Ok(StateProvider::Noise { noise, scale, states: state_list(&v["states"], pal)?, slow })
         }
-        "minecraft:weighted" => {
+        "minecraft:simple_state_provider" => Ok(StateProvider::Simple(state_of(&v["state"], pal)?)),
+        "minecraft:rotated_block" | "minecraft:rotated_block_provider" => {
+            let base = state_of(&v["state"], pal)?;
+            let axes = ["x", "y", "z"].map(|ax| pal.with_property(base, "axis", ax).unwrap_or(base));
+            Ok(StateProvider::Rotated(axes))
+        }
+        "minecraft:weighted" | "minecraft:weighted_state_provider" => {
             let mut entries = Vec::new();
             for e in v["entries"].as_array().ok_or("entries")? {
                 let weight = e["weight"].as_i64().ok_or("weight")? as i32;
@@ -152,6 +164,7 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<State
                 StateProvider::NoiseThreshold { default, low, high, .. } => {
                     std::iter::once(*default).chain(low.iter().chain(high).copied()).collect()
                 }
+                StateProvider::RandomBlock(states) => states.clone(),
                 _ => return Err("unsupported source for randomized_int".into()),
             };
             let property = v["property"].as_str().ok_or("property")?;
@@ -179,7 +192,100 @@ pub fn parse(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<State
             };
             Ok(StateProvider::RuleBased { rules, fallback })
         }
+        "minecraft:copy_properties" => {
+            let source = parse(&v["source"], tag_names, pal)?;
+            // Pre-intern all block states of candidate source blocks so `with_properties_of` hits `Tags`.
+            intern_source_variants(&source, pal);
+            Ok(StateProvider::CopyProperties(Box::new(source)))
+        }
+        "minecraft:random_block" => {
+            let states = parse_holder_set_blocks(&v["blocks"], pal)?;
+            Ok(StateProvider::RandomBlock(states))
+        }
         other => Err(format!("unsupported block state provider {other}")),
+    }
+}
+
+fn intern_source_variants(source: &StateProvider, pal: &mut Palette) {
+    let mut states = Vec::new();
+    collect_candidate_states(source, &mut states);
+    let blocks = &rine_data::init().blocks;
+    let mut seen_blocks = Vec::new();
+    for st in states {
+        let b = pal.block_of()[st as usize];
+        if seen_blocks.contains(&b) {
+            continue;
+        }
+        seen_blocks.push(b);
+        let name = pal.block_name(b).to_string();
+        if let Some(info) = blocks.block(&name) {
+            for gid in info.min_state..(info.min_state + info.state_count) {
+                let formatted = blocks.format_state(gid as u16);
+                pal.intern(&formatted);
+            }
+        }
+    }
+}
+
+fn collect_candidate_states(source: &StateProvider, out: &mut Vec<u16>) {
+    match source {
+        StateProvider::Simple(s) => out.push(*s),
+        StateProvider::Rotated(axes) => out.extend_from_slice(axes),
+        StateProvider::Weighted { entries, .. } => out.extend(entries.iter().map(|&(s, _)| s)),
+        StateProvider::RandomizedInt { source, tables, .. } => {
+            collect_candidate_states(source, out);
+            for (_, table) in tables {
+                out.extend_from_slice(table);
+            }
+        }
+        StateProvider::RuleBased { rules, fallback } => {
+            for (_, then) in rules {
+                collect_candidate_states(then, out);
+            }
+            if let Some(f) = fallback {
+                collect_candidate_states(f, out);
+            }
+        }
+        StateProvider::Noise { states, .. } | StateProvider::RandomBlock(states) => {
+            out.extend_from_slice(states);
+        }
+        StateProvider::NoiseThreshold { default, low, high, .. } => {
+            out.push(*default);
+            out.extend_from_slice(low);
+            out.extend_from_slice(high);
+        }
+        StateProvider::CopyProperties(inner) => collect_candidate_states(inner, out),
+    }
+}
+
+/// Resolves a `HolderSet<Block>` JSON value (`"#minecraft:tag"`, `"minecraft:block"`, or `["minecraft:a", ...]`)
+/// into default block state palette ids.
+fn parse_holder_set_blocks(v: &Value, pal: &mut Palette) -> Result<Vec<u16>, String> {
+    match v {
+        Value::String(s) => {
+            if let Some(tag) = s.strip_prefix('#') {
+                let arr = super::bundle()["blockTags"][tag]
+                    .as_array()
+                    .ok_or_else(|| format!("unknown block tag #{tag}"))?;
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let b = item.as_str().ok_or("tag block name")?;
+                    out.push(pal.default_state(b));
+                }
+                Ok(out)
+            } else {
+                Ok(vec![pal.default_state(s)])
+            }
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let b = item.as_str().ok_or("block name in random_block")?;
+                out.push(pal.default_state(b));
+            }
+            Ok(out)
+        }
+        other => Err(format!("invalid blocks holder set: {other}")),
     }
 }
 
@@ -216,6 +322,7 @@ impl StateProvider {
                 Some(states[rng.next_int_bound(states.len() as i32) as usize])
             }
             StateProvider::Simple(s) => Some(*s),
+            StateProvider::Rotated(axes) => Some(axes[rng.next_int_bound(3) as usize]),
             StateProvider::Weighted { entries, total } => {
                 let mut sel = rng.next_int_bound(*total);
                 for &(s, w) in entries {
@@ -245,6 +352,18 @@ impl StateProvider {
                     None => None,
                 }
             }
+            StateProvider::CopyProperties(source) => {
+                let base = source.get(region, rng, x, y, z);
+                let existing = region.get_block(x, y, z);
+                Some(region.tags.with_properties_of(base, existing))
+            }
+            StateProvider::RandomBlock(states) => {
+                if states.is_empty() {
+                    None
+                } else {
+                    Some(states[rng.next_int_bound(states.len() as i32) as usize])
+                }
+            }
         }
     }
 
@@ -254,5 +373,77 @@ impl StateProvider {
             Some(s) => s,
             None => region.get_block(x, y, z),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use serde_json::json;
+
+    use super::*;
+    use crate::feature::region::{LiveRegion, Pos, Tags};
+
+    struct SimpleLive {
+        blocks: HashMap<Pos, u16>,
+        air: u16,
+    }
+    impl LiveRegion for SimpleLive {
+        fn block(&self, pos: Pos) -> u16 {
+            self.blocks.get(&pos).copied().unwrap_or(self.air)
+        }
+        fn set(&mut self, pos: Pos, state: u16, _flags: u32) -> bool {
+            self.blocks.insert(pos, state);
+            true
+        }
+        fn destroy(&mut self, pos: Pos) {
+            self.blocks.insert(pos, self.air);
+        }
+        fn schedule(&mut self, _pos: Pos, _state: u16) {}
+    }
+
+    #[test]
+    fn copy_properties_and_random_block_providers() {
+        let mut pal = Palette::new(&["minecraft:air".to_string()], HashMap::new());
+        let oak_x = pal.state_from_parts("minecraft:oak_log", &[("axis", "x")]);
+        let stripped_x = pal.state_from_parts("minecraft:stripped_oak_log", &[("axis", "x")]);
+        let copy_p = parse(
+            &json!({"type": "minecraft:copy_properties", "source": "minecraft:stripped_oak_log"}),
+            &[],
+            &mut pal,
+        ).unwrap();
+        let rand_list = parse(
+            &json!({"type": "minecraft:random_block", "blocks": ["minecraft:stone", "minecraft:andesite", "minecraft:diorite"]}),
+            &[],
+            &mut pal,
+        ).unwrap();
+        let rand_tag = parse(
+            &json!({"type": "minecraft:random_block", "blocks": "#minecraft:corals"}),
+            &[],
+            &mut pal,
+        ).unwrap();
+
+        let tags = Tags::new(&pal, &HashMap::new());
+        let mut live = SimpleLive { blocks: HashMap::from([((1, 2, 3), oak_x)]), air: 0 };
+        let region = Region::live(&tags, -64, 384, &mut live);
+        let mut rng = WorldgenRng::new(42);
+
+        // CopyPropertiesProvider copies axis=x from oak_log onto stripped_oak_log.
+        assert_eq!(copy_p.get(&region, &mut rng, 1, 2, 3), stripped_x);
+
+        // RandomBlockProvider samples from the candidate list and tag.
+        let stone = pal.default_state("minecraft:stone");
+        let andesite = pal.default_state("minecraft:andesite");
+        let diorite = pal.default_state("minecraft:diorite");
+        let mut seen = [false; 3];
+        for _ in 0..32 {
+            let s = rand_list.get_optional(&region, &mut rng, 0, 0, 0).unwrap();
+            if s == stone { seen[0] = true; }
+            else if s == andesite { seen[1] = true; }
+            else if s == diorite { seen[2] = true; }
+            else { panic!("unexpected state {s}"); }
+        }
+        assert!(seen.iter().all(|&x| x));
+        assert!(rand_tag.get_optional(&region, &mut rng, 0, 0, 0).is_some());
     }
 }

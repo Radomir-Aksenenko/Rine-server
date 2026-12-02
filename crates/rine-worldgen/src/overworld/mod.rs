@@ -190,6 +190,27 @@ pub(crate) struct BiomeMap<'a> {
     pub(crate) climates: [Arc<ChunkClimate>; 9],
 }
 
+/// Zero-cost trait for terrain density adjusters (such as structure `Beardifier`).
+/// Kept in `overworld` so `structure` depends on `overworld` without a cycle.
+pub trait DensityAdjuster {
+    fn affected_box(&self) -> Option<(i32, i32, i32, i32, i32, i32)>;
+    fn sample(&self, x: i32, y: i32, z: i32) -> f32;
+}
+
+/// No-op density adjuster used when generating terrain without structures.
+pub struct NoAdjuster;
+
+impl DensityAdjuster for NoAdjuster {
+    #[inline]
+    fn affected_box(&self) -> Option<(i32, i32, i32, i32, i32, i32)> {
+        None
+    }
+    #[inline]
+    fn sample(&self, _x: i32, _y: i32, _z: i32) -> f32 {
+        0.0
+    }
+}
+
 impl Overworld {
     #[inline]
     fn chunk_climate_with<R>(&self, gx: i32, gz: i32, f: impl FnOnce(&Arc<ChunkClimate>) -> R) -> R {
@@ -741,6 +762,129 @@ impl Overworld {
         s.value(self.router.preliminary_surface, x, 0, z).floor() as i32
     }
 
+    /// Direct uncached noise-biome index at quart `(qx, qy, qz)` (`BiomeSource.getNoiseBiome`).
+    /// Fast single-point query for structure placement & Stronghold concentric rings.
+    pub fn noise_biome_id(&self, qx: i32, qy: i32, qz: i32) -> u16 {
+        let bx = qx << 2;
+        let by = qy << 2;
+        let bz = qz << 2;
+        let mut s = Samplers { tree: &self.tree, ctx: Ctx::uncached() };
+        let t = s.value(self.router.temperature, bx, by, bz);
+        let h = s.value(self.router.vegetation, bx, by, bz);
+        let c = s.value(self.router.continents, bx, by, bz);
+        let e = s.value(self.router.erosion, bx, by, bz);
+        let d = s.value(self.router.depth, bx, by, bz);
+        let w = s.value(self.router.ridges, bx, by, bz);
+        let target: climate::Target = [
+            climate::quantize(t),
+            climate::quantize(h),
+            climate::quantize(c),
+            climate::quantize(e),
+            climate::quantize(d),
+            climate::quantize(w),
+            0,
+        ];
+        self.biomes.list.find(&target)
+    }
+
+    /// Direct uncached noise-biome name at quart `(qx, qy, qz)`.
+    pub fn noise_biome_name(&self, qx: i32, qy: i32, qz: i32) -> &str {
+        &self.biomes.names[self.noise_biome_id(qx, qy, qz) as usize]
+    }
+
+    /// Batched 2D noise-biome grid at fixed quart `qy` over `qx in qx0..qx0+sx`, `qz in qz0..qz0+sz`.
+    /// Indexed as `x + z * sx`. Uses `Samplers::volume` (cached/vectorized) — ~20x faster than scalar sampling.
+    pub fn noise_biomes_2d_grid(&self, qx0: i32, qy: i32, qz0: i32, sx: i32, sz: i32) -> Vec<u16> {
+        let vol = Vol::with_step(sx, 1, sz, qx0 << 2, qy << 2, qz0 << 2, 4, 4, 4);
+        let n = vol.size();
+        let mut s = self.take_samplers();
+        let mut t = vec![0.0f32; n];
+        let mut h = vec![0.0f32; n];
+        let mut c = vec![0.0f32; n];
+        let mut e = vec![0.0f32; n];
+        let mut d = vec![0.0f32; n];
+        let mut w = vec![0.0f32; n];
+        s.volume(self.router.temperature, &vol, &mut t);
+        s.volume(self.router.vegetation, &vol, &mut h);
+        s.volume(self.router.continents, &vol, &mut c);
+        s.volume(self.router.erosion, &vol, &mut e);
+        s.volume(self.router.depth, &vol, &mut d);
+        s.volume(self.router.ridges, &vol, &mut w);
+        self.put_samplers(s);
+        let mut out = vec![0u16; n];
+        let mut last_leaf = None;
+        for i in 0..n {
+            let target: climate::Target = [
+                climate::quantize(t[i]),
+                climate::quantize(h[i]),
+                climate::quantize(c[i]),
+                climate::quantize(e[i]),
+                climate::quantize(d[i]),
+                climate::quantize(w[i]),
+                0,
+            ];
+            out[i] = self.biomes.list.find_vanilla_cached(&target, &mut last_leaf);
+        }
+        out
+    }
+
+    /// Exact vanilla `NoiseBasedChunkGenerator.getBaseHeight` / `iterateNoiseColumn` for a single `(x, z)` column.
+    /// Returns the Y of the first free block above the highest solid (or liquid, for non-ocean-floor heightmaps) block.
+    pub fn base_height(&self, x: i32, z: i32, kind: crate::feature::heightmap::Kind) -> i32 {
+        use crate::feature::heightmap::Kind;
+        let include_fluid = !matches!(kind, Kind::OceanFloorWg | Kind::OceanFloor);
+        // Vanilla cell dimensions in overworld: cellWidth = 4, cellHeight = 8
+        const CW: i32 = 4;
+        const CH: i32 = 8;
+        let cell_x = x.div_euclid(CW);
+        let cell_z = z.div_euclid(CW);
+        let fx = (x - cell_x * CW) as f32 / CW as f32;
+        let fz = (z - cell_z * CW) as f32 / CW as f32;
+        let bx0 = cell_x * CW;
+        let bz0 = cell_z * CW;
+        let min_cy = self.min_y.div_euclid(CH);
+        let cell_count_y = self.height / CH;
+        let mut s = Samplers { tree: &self.tree, ctx: Ctx::uncached() };
+        let corners = |s: &mut Samplers<'_>, by: i32| -> [f32; 4] {
+            [
+                s.value(self.router.final_density, bx0, by, bz0),
+                s.value(self.router.final_density, bx0, by, bz0 + CW),
+                s.value(self.router.final_density, bx0 + CW, by, bz0),
+                s.value(self.router.final_density, bx0 + CW, by, bz0 + CW),
+            ]
+        };
+        let mut top = corners(&mut s, (min_cy + cell_count_y) * CH);
+        for cy in (0..cell_count_y).rev() {
+            let bot = corners(&mut s, (min_cy + cy) * CH);
+            for dy in (0..CH).rev() {
+                let fy = dy as f32 / CH as f32;
+                let y = (min_cy + cy) * CH + dy;
+                // Trilinear interpolation matching vanilla NoiseChunk.lerp3
+                let lerp = |a: f32, b: f32, t: f32| a + t * (b - a);
+                let c00 = lerp(bot[0], top[0], fy);
+                let c01 = lerp(bot[1], top[1], fy);
+                let c10 = lerp(bot[2], top[2], fy);
+                let c11 = lerp(bot[3], top[3], fy);
+                let d = lerp(lerp(c00, c10, fx), lerp(c01, c11, fx), fz);
+                if d > 0.0 || (include_fluid && y < self.sea_level) {
+                    return y + 1;
+                }
+            }
+            top = bot;
+        }
+        self.min_y
+    }
+
+    #[inline]
+    pub fn first_free_height(&self, x: i32, z: i32, kind: crate::feature::heightmap::Kind) -> i32 {
+        self.base_height(x, z, kind)
+    }
+
+    #[inline]
+    pub fn first_occupied_height(&self, x: i32, z: i32, kind: crate::feature::heightmap::Kind) -> i32 {
+        self.base_height(x, z, kind) - 1
+    }
+
     pub(crate) fn tree(&self) -> &Tree {
         &self.tree
     }
@@ -812,6 +956,80 @@ impl Overworld {
         &self.carver_seeds
     }
 
+    /// Evaluates Vanilla 26.3 `NoiseSpawnFinder.getSpawnPositionAndFitness` at `(block_x, block_z)`
+    /// against `OverworldBiomeBuilder.spawnTarget()` (`overworld.json` `spawn_target`).
+    pub fn spawn_fitness_at(&self, block_x: i32, block_z: i32) -> i64 {
+        let mut samplers = self.take_samplers();
+        let fitness = self.eval_spawn_fitness(&mut samplers, block_x, block_z);
+        self.put_samplers(samplers);
+        fitness
+    }
+
+    /// Vanilla 26.3 `NoiseSpawnFinder.findSpawnPosition`: two-pass spiral search around `(0, 0)`
+    /// (`radialSearch(2048, 512)` then `radialSearch(512, 32)`).
+    pub fn find_spawn_position(&self) -> (i32, i32) {
+        let mut samplers = self.take_samplers();
+        let mut best_loc = (0i32, 0i32);
+        let mut best_fit = self.eval_spawn_fitness(&mut samplers, 0, 0);
+
+        for (max_radius, radius_inc) in [(2048.0f32, 512.0f32), (512.0f32, 32.0f32)] {
+            let mut angle = 0.0f32;
+            let mut radius = radius_inc;
+            let (ox, oz) = best_loc;
+            while radius <= max_radius {
+                let x = ox + ((angle as f64).sin() * (radius as f64)) as i32;
+                let z = oz + ((angle as f64).cos() * (radius as f64)) as i32;
+                let fit = self.eval_spawn_fitness(&mut samplers, x, z);
+                if fit < best_fit {
+                    best_fit = fit;
+                    best_loc = (x, z);
+                }
+                angle += radius_inc / radius;
+                if (angle as f64) > std::f64::consts::TAU {
+                    angle = 0.0f32;
+                    radius += radius_inc;
+                }
+            }
+        }
+
+        self.put_samplers(samplers);
+        best_loc
+    }
+
+    #[inline]
+    fn eval_spawn_fitness(&self, samplers: &mut Samplers<'_>, block_x: i32, block_z: i32) -> i64 {
+        #[inline(always)]
+        fn span_dist(min: i64, max: i64, v: i64) -> i64 {
+            let above = v - max;
+            if above > 0 { above } else { (min - v).max(0) }
+        }
+        #[inline(always)]
+        fn sq(v: i64) -> i64 {
+            v.saturating_mul(v)
+        }
+        // `QuartPos.toBlock(QuartPos.fromBlock(coord))`
+        let qx = (block_x >> 2) << 2;
+        let qz = (block_z >> 2) << 2;
+        let t = climate::quantize(samplers.value(self.router.temperature, qx, 0, qz));
+        let h = climate::quantize(samplers.value(self.router.vegetation, qx, 0, qz));
+        let c = climate::quantize(samplers.value(self.router.continents, qx, 0, qz));
+        let e = climate::quantize(samplers.value(self.router.erosion, qx, 0, qz));
+        let w = climate::quantize(samplers.value(self.router.ridges, qx, 0, qz));
+
+        // `overworld.json` `spawn_target` (`OverworldBiomeBuilder.spawnTarget()`):
+        // full=[-1.0, 1.0], inland=[-0.11, 1.0], weirdness=[-1.0, -0.16] or [0.16, 1.0].
+        let base = sq(span_dist(-10_000, 10_000, t))
+            .saturating_add(sq(span_dist(-10_000, 10_000, h)))
+            .saturating_add(sq(span_dist(-1_100, 10_000, c)))
+            .saturating_add(sq(span_dist(-10_000, 10_000, e)));
+        let w1 = sq(span_dist(-10_000, -1_600, w));
+        let w2 = sq(span_dist(1_600, 10_000, w));
+        let min_fitness = base.saturating_add(w1.min(w2));
+
+        let dist_bias = sq(i64::from(block_x)).saturating_add(sq(i64::from(block_z)));
+        min_fitness.saturating_mul(2048i64 * 2048i64).saturating_add(dist_bias)
+    }
+
     /// Generates chunk `(cx, cz)`.
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkBlocks {
         self.generate_stages(cx, cz, false, false, true).0
@@ -830,7 +1048,19 @@ impl Overworld {
         tags: &crate::feature::region::Tags,
         include_palettes: bool,
     ) -> (ChunkBlocks, [u128; 2], Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
-        let (chunk, _, biome_mask, primed) = self.generate_stages_inner(cx, cz, true, false, include_palettes, Some(tags));
+        self.generate_carved_with_heights_and_beardifier::<NoAdjuster>(cx, cz, tags, include_palettes, None)
+    }
+
+    pub(crate) fn generate_carved_with_heights_and_beardifier<A: DensityAdjuster>(
+        &self,
+        cx: i32,
+        cz: i32,
+        tags: &crate::feature::region::Tags,
+        include_palettes: bool,
+        beardifier: Option<&A>,
+    ) -> (ChunkBlocks, [u128; 2], Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
+        let (chunk, _, biome_mask, primed) =
+            self.generate_stages_inner(cx, cz, true, false, include_palettes, Some(tags), beardifier);
         let (wg, finals, max_ocean) = primed.expect("primed heights");
         (chunk, biome_mask, wg, finals, max_ocean)
     }
@@ -843,12 +1073,13 @@ impl Overworld {
         keep_mask: bool,
         include_palettes: bool,
     ) -> (ChunkBlocks, Option<CarvingMask>, [u128; 2], Option<(Arc<[i32; 512]>, Box<[i32; 1024]>, i32)>) {
-        self.generate_stages_inner(cx, cz, carve, keep_mask, include_palettes, None)
+        self.generate_stages_inner::<NoAdjuster>(cx, cz, carve, keep_mask, include_palettes, None, None)
     }
 
     /// Shared body of `generate` and `generate_carved`. With `carve`, the carver step runs after the
     /// surface step, on the same blocks and heights (`ChunkGenerator.applyCarvers`).
-    fn generate_stages_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn generate_stages_inner<A: DensityAdjuster>(
         &self,
         cx: i32,
         cz: i32,
@@ -856,6 +1087,7 @@ impl Overworld {
         keep_mask: bool,
         include_palettes: bool,
         height_tags: Option<&crate::feature::region::Tags>,
+        beardifier: Option<&A>,
     ) -> (ChunkBlocks, Option<CarvingMask>, [u128; 2], Option<(Arc<[i32; 512]>, Box<[i32; 1024]>, i32)>) {
         let mut samplers = self.take_samplers();
         let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
@@ -868,6 +1100,31 @@ impl Overworld {
         // doFill: final density over the whole chunk, then the aquifer picks each block.
         let mut density = samplers.ctx.take_buf(full.size());
         samplers.volume(self.router.final_density, &full, &mut density);
+        if let Some(b) = beardifier {
+            if let Some((min_x, min_y, min_z, max_x, max_y, max_z)) = b.affected_box() {
+                let bx0 = (min_x - cx * 16).max(0);
+                let bx1 = (max_x - cx * 16).min(15);
+                let bz0 = (min_z - cz * 16).max(0);
+                let bz1 = (max_z - cz * 16).min(15);
+                let by0 = min_y.max(self.min_y);
+                let by1 = max_y.min(self.min_y + self.height - 1);
+                if bx0 <= bx1 && bz0 <= bz1 && by0 <= by1 {
+                    for z in bz0..=bz1 {
+                        let wz = cz * 16 + z;
+                        for x in bx0..=bx1 {
+                            let wx = cx * 16 + x;
+                            let col_base = full.index(x, 0, z);
+                            for y in by0..=by1 {
+                                let d = b.sample(wx, y, wz);
+                                if d != 0.0 {
+                                    density[col_base + (y - self.min_y) as usize] += d;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut col_blocks = COL_BLOCKS_POOL
             .try_with(|p| p.borrow_mut().pop())
             .ok()

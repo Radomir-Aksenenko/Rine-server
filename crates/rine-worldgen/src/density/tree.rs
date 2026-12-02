@@ -8,7 +8,7 @@
 use crate::density::spline::{self, Sp};
 use crate::volume::Vol;
 use crate::mth::{clamp_f32, java_max, java_min, java_signum, lerp, lerp3};
-use crate::noise::NoiseStack;
+use crate::noise::{NoiseStack, SimplexNoise};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
@@ -21,7 +21,94 @@ pub enum UnaryOp {
     Reciprocal,
     Negate,
     Squeeze,
+    Log,
     Sign,
+}
+
+/// `DistanceMetric` (`levelgen/densityfunction/DistanceMetric.java`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistanceMetric {
+    Euclidean,
+    EuclideanSquared,
+    Manhattan,
+    Chebyshev,
+}
+
+impl DistanceMetric {
+    #[inline]
+    pub fn compute(self, dx: f32, dy: f32, dz: f32) -> f32 {
+        match self {
+            DistanceMetric::Euclidean => (dx * dx + dy * dy + dz * dz).sqrt(),
+            DistanceMetric::EuclideanSquared => dx * dx + dy * dy + dz * dz,
+            DistanceMetric::Manhattan => dx.abs() + dy.abs() + dz.abs(),
+            DistanceMetric::Chebyshev => dx.abs().max(dy.abs()).max(dz.abs()),
+        }
+    }
+}
+
+/// `RoundFunction.Type` (`levelgen/densityfunction/op/RoundFunction.java`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundOp {
+    Floor,
+    Round,
+    Ceil,
+    Truncate,
+}
+
+impl RoundOp {
+    #[inline]
+    pub fn apply(self, v: f32) -> f32 {
+        match self {
+            RoundOp::Floor => v.floor(),
+            // Java Math.round(float): floor(v + 0.5) clamped to i32, NaN -> 0.
+            RoundOp::Round => {
+                if v.is_nan() {
+                    0.0
+                } else if v >= i32::MAX as f32 {
+                    i32::MAX as f32
+                } else if v <= i32::MIN as f32 {
+                    i32::MIN as f32
+                } else {
+                    (v as f64 + 0.5).floor() as i32 as f32
+                }
+            }
+            RoundOp::Ceil => v.ceil(),
+            RoundOp::Truncate => {
+                if v > 0.0 {
+                    v.floor()
+                } else {
+                    v.ceil()
+                }
+            }
+        }
+    }
+}
+
+/// `EndIslandFunction.getHeightValue` (`levelgen/densityfunction/generator/EndIslandFunction.java`).
+#[inline]
+fn end_island_height(noise: &SimplexNoise, section_x: i32, section_z: i32) -> f32 {
+    let chunk_x = section_x / 2;
+    let chunk_z = section_z / 2;
+    let sub_x = section_x % 2;
+    let sub_z = section_z % 2;
+    let mut doffs = -100.0_f32;
+    for xo in -12..=12 {
+        for zo in -12..=12 {
+            let total_x = (chunk_x + xo) as i64;
+            let total_z = (chunk_z + zo) as i64;
+            if total_x * total_x + total_z * total_z > 4096
+                && noise.get_value_2d(total_x as f64, total_z as f64) < -0.9
+            {
+                let island_size =
+                    ((total_x as f32).abs() * 3439.0 + (total_z as f32).abs() * 147.0) % 13.0 + 9.0;
+                let xd = (sub_x - xo * 2) as f32;
+                let zd = (sub_z - zo * 2) as f32;
+                let new_doffs = clamp_f32(100.0 - (xd * xd + zd * zd).sqrt() * island_size, -100.0, 80.0);
+                doffs = java_max(doffs, new_doffs);
+            }
+        }
+    }
+    doffs
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +234,37 @@ pub enum Node {
         id: usize,
         input: u32,
     },
+    /// `EndIslandFunction` (`minecraft:end_outer_islands`).
+    EndOuterIslands(Box<SimplexNoise>),
+    /// `DistanceToPointFunction` (`minecraft:distance_to_point`).
+    DistanceToPoint {
+        x: i32,
+        y: i32,
+        z: i32,
+        metric: DistanceMetric,
+    },
+    /// `PowFunction.Sampler` (`minecraft:pow`).
+    Pow(u32, u32),
+    /// `PowFunction.ConstBaseSampler`.
+    PowConstBase(f64, u32),
+    /// `PowFunction.ConstExponentSampler`.
+    PowConstExp(u32, f64),
+    /// `SliceFunction.{X,Y,Z}Sampler` (`minecraft:slice`).
+    Slice {
+        axis: Axis,
+        coord: i32,
+        input: u32,
+    },
+    /// `SliceFunction.XzSampler`: fused X+Z slice.
+    SliceXz {
+        x: i32,
+        z: i32,
+        input: u32,
+    },
+    /// `RoundFunction.IntegerMultipleSampler` (`floor`/`round`/`ceil`/`truncate` with multiple=1).
+    RoundInt(RoundOp, u32),
+    /// `RoundFunction.Sampler`.
+    Round(RoundOp, u32, u32),
 }
 
 /// `SamplerContext` cache cell (`CacheCell`).
@@ -267,6 +385,7 @@ impl UnaryOp {
                 let c = clamp_f32(v, -1.0, 1.0);
                 c / 2.0 - (c * c * c) / 24.0
             }
+            UnaryOp::Log => (v as f64).ln() as f32,
             UnaryOp::Sign => java_signum(v),
         }
     }
@@ -521,6 +640,7 @@ impl Tree {
                         }
                     }
                     UnaryOp::Sign => (-1.0, 1.0),
+                    UnaryOp::Log => UNBOUNDED,
                     UnaryOp::Negate => (-a_hi, -a_lo),
                     UnaryOp::Reciprocal => UNBOUNDED,
                 }
@@ -585,7 +705,18 @@ impl Tree {
                     finite_pair(v0, v1)
                 }
             },
-            Node::Spline { .. } | Node::FindTopSurface { .. } => UNBOUNDED,
+            Node::EndOuterIslands(_) => (-0.84375, 0.5625),
+            Node::Slice { input, .. } | Node::SliceXz { input, .. } => {
+                Self::compute_bounds(nodes, noises, *input, memo)
+            }
+            Node::DistanceToPoint { .. }
+            | Node::Pow(_, _)
+            | Node::PowConstBase(_, _)
+            | Node::PowConstExp(_, _)
+            | Node::RoundInt(_, _)
+            | Node::Round(_, _, _)
+            | Node::Spline { .. }
+            | Node::FindTopSurface { .. } => UNBOUNDED,
         };
         memo[id as usize] = Some(b);
         b
@@ -632,6 +763,14 @@ impl Tree {
             Node::ShiftedXyz { .. } | Node::Interpolated(_) | Node::FindTopSurface { .. } => false,
             Node::Gradient { axis, .. } => *axis != Axis::Y,
             Node::Cache { input, .. } => all(&[*input], memo),
+            Node::EndOuterIslands(_) => true,
+            Node::DistanceToPoint { .. } => false,
+            Node::Pow(a, b) | Node::Round(_, a, b) => all(&[*a, *b], memo),
+            Node::PowConstBase(_, a) | Node::PowConstExp(a, _) | Node::RoundInt(_, a) => {
+                all(&[*a], memo)
+            }
+            Node::Slice { axis: Axis::Y, .. } => true,
+            Node::Slice { input, .. } | Node::SliceXz { input, .. } => all(&[*input], memo),
         };
         memo[id as usize] = Some(v);
         v
@@ -707,6 +846,17 @@ impl Tree {
                 (Self::compute_cost(nodes, noises, y_free, info.input, memo) / 16).max(4)
             }
             Node::FindTopSurface { .. } => 64,
+            Node::EndOuterIslands(_) => 64,
+            Node::DistanceToPoint { .. } => 2,
+            Node::Pow(a, b) | Node::Round(_, a, b) => Self::compute_cost(nodes, noises, y_free, *a, memo)
+                .saturating_add(Self::compute_cost(nodes, noises, y_free, *b, memo))
+                .saturating_add(4),
+            Node::PowConstBase(_, a) | Node::PowConstExp(a, _) | Node::RoundInt(_, a) => {
+                Self::compute_cost(nodes, noises, y_free, *a, memo).saturating_add(2)
+            }
+            Node::Slice { input, .. } | Node::SliceXz { input, .. } => {
+                Self::compute_cost(nodes, noises, y_free, *input, memo).saturating_add(1)
+            }
         };
         memo[id as usize] = Some(c);
         c
@@ -756,7 +906,16 @@ impl Tree {
             | Node::ShiftedXyz { .. }
             | Node::ShiftB { .. }
             | Node::Interpolated(_)
-            | Node::FindTopSurface { .. } => false,
+            | Node::FindTopSurface { .. }
+            | Node::EndOuterIslands(_)
+            | Node::DistanceToPoint { .. }
+            | Node::Pow(_, _)
+            | Node::PowConstBase(_, _)
+            | Node::PowConstExp(_, _)
+            | Node::Slice { .. }
+            | Node::SliceXz { .. }
+            | Node::RoundInt(_, _)
+            | Node::Round(_, _, _) => false,
         };
         memo[id as usize] = Some(v);
         v
@@ -1031,6 +1190,41 @@ impl Tree {
             }
             Node::Cache { id: cache_id, input } => {
                 self.cache_value(*cache_id, *input, ctx, x, y, z)
+            }
+            Node::EndOuterIslands(noise) => {
+                (end_island_height(noise, x / 8, z / 8) - 8.0) / 128.0
+            }
+            Node::DistanceToPoint { x: px, y: py, z: pz, metric } => {
+                metric.compute((px - x) as f32, (py - y) as f32, (pz - z) as f32)
+            }
+            Node::Pow(base, exp) => {
+                let b = self.value(*base, ctx, x, y, z) as f64;
+                let e = self.value(*exp, ctx, x, y, z) as f64;
+                b.powf(e) as f32
+            }
+            Node::PowConstBase(base, exp) => {
+                let e = self.value(*exp, ctx, x, y, z) as f64;
+                base.powf(e) as f32
+            }
+            Node::PowConstExp(base, exp) => {
+                let b = self.value(*base, ctx, x, y, z) as f64;
+                b.powf(*exp) as f32
+            }
+            Node::Slice { axis, coord, input } => match axis {
+                Axis::X => self.value(*input, ctx, *coord, y, z),
+                Axis::Y => self.value(*input, ctx, x, *coord, z),
+                Axis::Z => self.value(*input, ctx, x, y, *coord),
+            },
+            Node::SliceXz { x: sx, z: sz, input } => self.value(*input, ctx, *sx, y, *sz),
+            Node::RoundInt(op, input) => op.apply(self.value(*input, ctx, x, y, z)),
+            Node::Round(op, input, multiple) => {
+                let v = self.value(*input, ctx, x, y, z);
+                let m = self.value(*multiple, ctx, x, y, z);
+                if m == 0.0 {
+                    v
+                } else {
+                    op.apply(v / m) * m
+                }
             }
         }
     }
@@ -2184,6 +2378,138 @@ impl Tree {
             }
             Node::Cache { id: cache_id, input } => {
                 self.cache_volume(*cache_id, *input, ctx, vol, out)
+            }
+            Node::EndOuterIslands(noise) => {
+                for z in 0..vol.sz {
+                    let bz = vol.block_z(z);
+                    for x in 0..vol.sx {
+                        let bx = vol.block_x(x);
+                        let v = (end_island_height(noise, bx / 8, bz / 8) - 8.0) / 128.0;
+                        let start = vol.index(x, 0, z);
+                        out[start..start + vol.sy as usize].fill(v);
+                    }
+                }
+            }
+            Node::DistanceToPoint { x: px, y: py, z: pz, metric } => {
+                let mut index = 0usize;
+                for z in 0..vol.sz {
+                    let dz = (pz - vol.block_z(z)) as f32;
+                    for x in 0..vol.sx {
+                        let dx = (px - vol.block_x(x)) as f32;
+                        for y in 0..vol.sy {
+                            let dy = (py - vol.block_y(y)) as f32;
+                            out[index] = metric.compute(dx, dy, dz);
+                            index += 1;
+                        }
+                    }
+                }
+            }
+            Node::Pow(base, exp) => {
+                self.volume(*base, ctx, vol, out);
+                let mut eb = ctx.take_buf(vol.size());
+                self.volume(*exp, ctx, vol, &mut eb);
+                for (o, &e) in out.iter_mut().zip(eb.iter()) {
+                    *o = (*o as f64).powf(e as f64) as f32;
+                }
+                ctx.put_buf(eb);
+            }
+            Node::PowConstBase(base, exp) => {
+                self.volume(*exp, ctx, vol, out);
+                for o in out.iter_mut() {
+                    *o = base.powf(*o as f64) as f32;
+                }
+            }
+            Node::PowConstExp(base, exp) => {
+                self.volume(*base, ctx, vol, out);
+                for o in out.iter_mut() {
+                    *o = (*o as f64).powf(*exp) as f32;
+                }
+            }
+            Node::Slice { axis, coord, input } => match axis {
+                Axis::X => {
+                    if vol.sx == 1 && vol.mx == *coord {
+                        self.volume(*input, ctx, vol, out);
+                    } else {
+                        let iv = Vol::with_step(1, vol.sy, vol.sz, *coord, vol.my, vol.mz, vol.stx, vol.sty, vol.stz);
+                        let mut ib = ctx.take_buf(iv.size());
+                        self.volume(*input, ctx, &iv, &mut ib);
+                        let sy = vol.sy as usize;
+                        for z in 0..vol.sz {
+                            let src = iv.index(0, 0, z);
+                            for x in 0..vol.sx {
+                                let dst = vol.index(x, 0, z);
+                                out[dst..dst + sy].copy_from_slice(&ib[src..src + sy]);
+                            }
+                        }
+                        ctx.put_buf(ib);
+                    }
+                }
+                Axis::Y => {
+                    if vol.sy == 1 && vol.my == *coord {
+                        self.volume(*input, ctx, vol, out);
+                    } else {
+                        let iv = Vol::with_step(vol.sx, 1, vol.sz, vol.mx, *coord, vol.mz, vol.stx, vol.sty, vol.stz);
+                        let mut ib = ctx.take_buf(iv.size());
+                        self.volume(*input, ctx, &iv, &mut ib);
+                        let sy = vol.sy as usize;
+                        for z in 0..vol.sz {
+                            for x in 0..vol.sx {
+                                let v = ib[iv.index(x, 0, z)];
+                                let dst = vol.index(x, 0, z);
+                                out[dst..dst + sy].fill(v);
+                            }
+                        }
+                        ctx.put_buf(ib);
+                    }
+                }
+                Axis::Z => {
+                    if vol.sz == 1 && vol.mz == *coord {
+                        self.volume(*input, ctx, vol, out);
+                    } else {
+                        let iv = Vol::with_step(vol.sx, vol.sy, 1, vol.mx, vol.my, *coord, vol.stx, vol.sty, vol.stz);
+                        let mut ib = ctx.take_buf(iv.size());
+                        self.volume(*input, ctx, &iv, &mut ib);
+                        let plane = (vol.sx * vol.sy) as usize;
+                        for z in 0..vol.sz {
+                            let dst = (z as usize) * plane;
+                            out[dst..dst + plane].copy_from_slice(&ib[..plane]);
+                        }
+                        ctx.put_buf(ib);
+                    }
+                }
+            },
+            Node::SliceXz { x: sx, z: sz, input } => {
+                if vol.sx == 1 && vol.sz == 1 && vol.mx == *sx && vol.mz == *sz {
+                    self.volume(*input, ctx, vol, out);
+                } else {
+                    let iv = Vol::with_step(1, vol.sy, 1, *sx, vol.my, *sz, vol.stx, vol.sty, vol.stz);
+                    let mut ib = ctx.take_buf(iv.size());
+                    self.volume(*input, ctx, &iv, &mut ib);
+                    let sy = vol.sy as usize;
+                    let cols = (vol.sx * vol.sz) as usize;
+                    for col in 0..cols {
+                        let dst = col * sy;
+                        out[dst..dst + sy].copy_from_slice(&ib[..sy]);
+                    }
+                    ctx.put_buf(ib);
+                }
+            }
+            Node::RoundInt(op, input) => {
+                self.volume(*input, ctx, vol, out);
+                for o in out.iter_mut() {
+                    *o = op.apply(*o);
+                }
+            }
+            Node::Round(op, input, multiple) => {
+                self.volume(*input, ctx, vol, out);
+                let mut mb = ctx.take_buf(vol.size());
+                self.volume(*multiple, ctx, vol, &mut mb);
+                for (o, &m) in out.iter_mut().zip(mb.iter()) {
+                    if m != 0.0 {
+                        *o = op.apply(*o / m) * m;
+                    }
+                }
+                ctx.put_buf(mb);
             }
         }
     }

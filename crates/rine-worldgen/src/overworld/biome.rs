@@ -4,7 +4,7 @@
 use crate::noise::SimplexNoise;
 use crate::overworld::climate::{quantize, ParameterList, Space, Target};
 use crate::overworld::sha256;
-use crate::random::Legacy;
+use crate::random::{Legacy, Rng};
 
 const BUNDLE: &str = include_str!("../../assets/worldgen/overworld_biomes.txt");
 
@@ -337,6 +337,185 @@ pub fn obfuscate_seed(seed: i64) -> i64 {
     ])
 }
 
+/// `FixedBiomeSource` (`net.minecraft.world.level.biome.FixedBiomeSource`): returns a single
+/// biome at every quart coordinate (used by `single_biome_surface` and `flat` presets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedBiomeSource {
+    biome: u16,
+}
+
+impl FixedBiomeSource {
+    pub const fn new(biome: u16) -> Self {
+        Self { biome }
+    }
+
+    #[inline]
+    pub const fn biome(&self) -> u16 {
+        self.biome
+    }
+
+    /// `FixedBiomeSource.getNoiseBiome(quartX, quartY, quartZ)`.
+    #[inline]
+    pub const fn get_noise_biome(&self, _quart_x: i32, _quart_y: i32, _quart_z: i32) -> u16 {
+        self.biome
+    }
+
+    /// `FixedBiomeSource.collectPossibleBiomes`.
+    #[inline]
+    pub fn possible_biomes(&self) -> &[u16] {
+        std::slice::from_ref(&self.biome)
+    }
+
+    /// `FixedBiomeSource.findBiomeHorizontal`.
+    pub fn find_biome_horizontal<F, R>(
+        &self,
+        origin_x: i32,
+        origin_y: i32,
+        origin_z: i32,
+        radius: i32,
+        allowed: F,
+        rng: &mut R,
+        find_closest: bool,
+    ) -> Option<((i32, i32, i32), u16)>
+    where
+        F: Fn(u16) -> bool,
+        R: Rng,
+    {
+        if !allowed(self.biome) {
+            return None;
+        }
+        if find_closest {
+            Some(((origin_x, origin_y, origin_z), self.biome))
+        } else {
+            let span = radius * 2 + 1;
+            let x = origin_x - radius + rng.next_int_bound(span);
+            let z = origin_z - radius + rng.next_int_bound(span);
+            Some(((x, origin_y, z), self.biome))
+        }
+    }
+
+    /// `FixedBiomeSource.findClosestBiome3d`.
+    pub fn find_closest_biome_3d<F>(
+        &self,
+        origin: (i32, i32, i32),
+        min_y: i32,
+        max_y: i32,
+        allowed: F,
+    ) -> Option<((i32, i32, i32), u16)>
+    where
+        F: Fn(u16) -> bool,
+    {
+        if allowed(self.biome) {
+            Some(((origin.0, origin.1.clamp(min_y + 1, max_y + 1), origin.2), self.biome))
+        } else {
+            None
+        }
+    }
+}
+
+/// `CheckerboardColumnBiomeSource` (`net.minecraft.world.level.biome.CheckerboardColumnBiomeSource`):
+/// tiles columns in a 2D checkerboard pattern indexed by `floorMod((quartX >> (scale + 2)) + (quartZ >> (scale + 2)), biomes.len())`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckerboardColumnBiomeSource {
+    biomes: Vec<u16>,
+    size: i32,
+    bit_shift: u32,
+}
+
+impl CheckerboardColumnBiomeSource {
+    /// Constructs a checkerboard biome source (`scale` in `0..=62`, matching vanilla `Codec.intRange(0, 62)`).
+    pub fn new(biomes: Vec<u16>, scale: i32) -> Result<Self, String> {
+        if biomes.is_empty() {
+            return Err("checkerboard biome source requires at least one biome".into());
+        }
+        if !(0..=62).contains(&scale) {
+            return Err(format!("checkerboard scale {scale} outside 0..=62"));
+        }
+        Ok(Self {
+            biomes,
+            size: scale,
+            bit_shift: (scale + 2) as u32,
+        })
+    }
+
+    #[inline]
+    pub fn scale(&self) -> i32 {
+        self.size
+    }
+
+    /// `CheckerboardColumnBiomeSource.collectPossibleBiomes`.
+    #[inline]
+    pub fn possible_biomes(&self) -> &[u16] {
+        &self.biomes
+    }
+
+    /// `CheckerboardColumnBiomeSource.getNoiseBiome(quartX, quartY, quartZ)`.
+    #[inline]
+    pub fn get_noise_biome(&self, quart_x: i32, _quart_y: i32, quart_z: i32) -> u16 {
+        // Java `int >> bitShift` masks the shift count by 31, matching `wrapping_shr`.
+        let cell = quart_x.wrapping_shr(self.bit_shift).wrapping_add(quart_z.wrapping_shr(self.bit_shift));
+        let idx = cell.rem_euclid(self.biomes.len() as i32) as usize;
+        self.biomes[idx]
+    }
+}
+
+/// Configured non-climate biome sources parsed from world preset / dimension JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SimpleBiomeSource {
+    Fixed(FixedBiomeSource),
+    Checkerboard(CheckerboardColumnBiomeSource),
+}
+
+impl SimpleBiomeSource {
+    /// Parses `"minecraft:fixed"` or `"minecraft:checkerboard"` JSON biome source definitions.
+    pub fn parse(v: &serde_json::Value, mut resolve: impl FnMut(&str) -> Option<u16>) -> Result<Self, String> {
+        let ty = v["type"].as_str().ok_or("biome source missing type")?;
+        match ty {
+            "minecraft:fixed" => {
+                let name = v["biome"].as_str().ok_or("fixed biome source missing biome")?;
+                let id = resolve(name).ok_or_else(|| format!("unknown biome {name}"))?;
+                Ok(SimpleBiomeSource::Fixed(FixedBiomeSource::new(id)))
+            }
+            "minecraft:checkerboard" => {
+                let scale = v.get("scale").and_then(|s| s.as_i64()).unwrap_or(2) as i32;
+                let mut biomes = Vec::new();
+                match &v["biomes"] {
+                    serde_json::Value::String(s) => {
+                        let id = resolve(s).ok_or_else(|| format!("unknown biome {s}"))?;
+                        biomes.push(id);
+                    }
+                    serde_json::Value::Array(arr) => {
+                        for item in arr {
+                            let name = item.as_str().ok_or("checkerboard biome entry must be string")?;
+                            let id = resolve(name).ok_or_else(|| format!("unknown biome {name}"))?;
+                            biomes.push(id);
+                        }
+                    }
+                    other => return Err(format!("invalid checkerboard biomes: {other}")),
+                }
+                Ok(SimpleBiomeSource::Checkerboard(CheckerboardColumnBiomeSource::new(biomes, scale)?))
+            }
+            other => Err(format!("unsupported simple biome source {other}")),
+        }
+    }
+
+    #[inline]
+    pub fn get_noise_biome(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> u16 {
+        match self {
+            SimpleBiomeSource::Fixed(f) => f.get_noise_biome(quart_x, quart_y, quart_z),
+            SimpleBiomeSource::Checkerboard(c) => c.get_noise_biome(quart_x, quart_y, quart_z),
+        }
+    }
+
+    #[inline]
+    pub fn possible_biomes(&self) -> &[u16] {
+        match self {
+            SimpleBiomeSource::Fixed(f) => f.possible_biomes(),
+            SimpleBiomeSource::Checkerboard(c) => c.possible_biomes(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::obfuscate_seed;
@@ -345,5 +524,39 @@ mod tests {
     fn zoom_seed_matches_guava() {
         // Value computed with node:crypto (sha256 over the little-endian long, first 8 bytes LE).
         assert_eq!(obfuscate_seed(1592598566), -4372399098431425435);
+    }
+
+    #[test]
+    fn fixed_and_checkerboard_biome_sources() {
+        use super::{CheckerboardColumnBiomeSource, FixedBiomeSource, SimpleBiomeSource};
+        use crate::random::Legacy;
+
+        let fixed = FixedBiomeSource::new(7);
+        assert_eq!(fixed.get_noise_biome(0, 0, 0), 7);
+        assert_eq!(fixed.get_noise_biome(-100, 64, 250), 7);
+        assert_eq!(fixed.possible_biomes(), &[7]);
+        let mut rng = Legacy::new(1);
+        assert_eq!(fixed.find_biome_horizontal(10, 64, 20, 32, |b| b == 7, &mut rng, true), Some(((10, 64, 20), 7)));
+        assert_eq!(fixed.find_biome_horizontal(10, 64, 20, 32, |b| b == 8, &mut rng, true), None);
+        assert_eq!(fixed.find_closest_biome_3d((5, -100, 5), -64, 319, |b| b == 7), Some(((5, -63, 5), 7)));
+
+        // scale = 0 -> bit_shift = 2 (each cell is 4 quarts = 16 blocks = 1 chunk).
+        let cb = CheckerboardColumnBiomeSource::new(vec![10, 20, 30], 0).unwrap();
+        assert_eq!(cb.get_noise_biome(0, 0, 0), 10);
+        assert_eq!(cb.get_noise_biome(4, 0, 0), 20);
+        assert_eq!(cb.get_noise_biome(4, 0, 4), 30);
+        // Negative floorMod: (-1 >> 2) + (0 >> 2) = -1 -> floorMod(-1, 3) = 2 -> 30.
+        assert_eq!(cb.get_noise_biome(-1, 0, 0), 30);
+
+        let parsed = SimpleBiomeSource::parse(
+            &serde_json::json!({"type": "minecraft:checkerboard", "biomes": ["minecraft:plains", "minecraft:desert"], "scale": 1}),
+            |n| match n {
+                "minecraft:plains" => Some(1),
+                "minecraft:desert" => Some(2),
+                _ => None,
+            },
+        ).unwrap();
+        assert_eq!(parsed.get_noise_biome(0, 0, 0), 1);
+        assert_eq!(parsed.get_noise_biome(8, 0, 0), 2);
     }
 }

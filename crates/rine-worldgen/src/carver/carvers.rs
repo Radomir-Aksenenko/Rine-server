@@ -25,13 +25,16 @@ pub enum Anchor {
     Absolute(i32),
     /// `VerticalAnchor.aboveBottom(offset)`: `getMinGenY() + offset`.
     AboveBottom(i32),
+    /// `VerticalAnchor.belowTop(offset)`: `getGenDepth() - 1 + getMinGenY() - offset`.
+    BelowTop(i32),
 }
 
 impl Anchor {
-    fn resolve(self, min_gen_y: i32) -> i32 {
+    fn resolve(self, min_gen_y: i32, gen_depth: i32) -> i32 {
         match self {
             Anchor::Absolute(y) => y,
             Anchor::AboveBottom(o) => min_gen_y + o,
+            Anchor::BelowTop(o) => gen_depth - 1 + min_gen_y - o,
         }
     }
 }
@@ -44,9 +47,9 @@ pub struct UniformHeight {
 }
 
 impl UniformHeight {
-    fn sample(&self, r: &mut Legacy, min_gen_y: i32) -> i32 {
-        let min = self.min.resolve(min_gen_y);
-        let max = self.max.resolve(min_gen_y);
+    fn sample(&self, r: &mut Legacy, min_gen_y: i32, gen_depth: i32) -> i32 {
+        let min = self.min.resolve(min_gen_y, gen_depth);
+        let max = self.max.resolve(min_gen_y, gen_depth);
         if min > max {
             return min;
         }
@@ -64,6 +67,23 @@ pub struct Uniform {
 impl Uniform {
     fn sample(&self, r: &mut Legacy) -> f32 {
         r.next_float() * (self.max - self.min) + self.min
+    }
+}
+
+/// `FloatProvider` subset used by `CaveWorldCarver`: `ConstantFloat` (0 RNG draws) or `UniformFloat` (1 draw).
+#[derive(Clone, Copy, Debug)]
+pub enum FloatProv {
+    Constant(f32),
+    Uniform { min: f32, max: f32 },
+}
+
+impl FloatProv {
+    #[inline]
+    fn sample(&self, r: &mut Legacy) -> f32 {
+        match *self {
+            FloatProv::Constant(v) => v,
+            FloatProv::Uniform { min, max } => r.next_float() * (max - min) + min,
+        }
     }
 }
 
@@ -91,16 +111,16 @@ impl Trapezoid {
 pub struct CaveCfg {
     pub probability: f32,
     pub y: UniformHeight,
-    /// `VeryBiasedToBottomInt(0, 14)` count.
+    /// `VeryBiasedToBottomInt(0, count_max_inclusive)` count.
     pub count_max_inclusive: i32,
     pub thickness: Trapezoid,
     pub weird_thickness_bias: bool,
-    pub room_vertical_radius_multiplier: Uniform,
-    pub horizontal_radius_multiplier: Uniform,
-    pub vertical_radius_multiplier: Uniform,
+    pub room_vertical_radius_multiplier: FloatProv,
+    pub horizontal_radius_multiplier: FloatProv,
+    pub vertical_radius_multiplier: FloatProv,
     /// `ConstantFloat`: the start multiplier, no draw.
     pub start_vertical_radius_multiplier: f32,
-    pub floor_level: Uniform,
+    pub floor_level: FloatProv,
 }
 
 /// `CanyonWorldCarver` record and its `Shape`.
@@ -125,17 +145,31 @@ pub const CAVE: CaveCfg = CaveCfg {
     count_max_inclusive: 14,
     thickness: Trapezoid { min: 0.0, max: 3.0, plateau: 1.0 },
     weird_thickness_bias: true,
-    room_vertical_radius_multiplier: Uniform { min: 0.1, max: 0.9 },
-    horizontal_radius_multiplier: Uniform { min: 0.7, max: 1.4 },
-    vertical_radius_multiplier: Uniform { min: 0.8, max: 1.3 },
+    room_vertical_radius_multiplier: FloatProv::Uniform { min: 0.1, max: 0.9 },
+    horizontal_radius_multiplier: FloatProv::Uniform { min: 0.7, max: 1.4 },
+    vertical_radius_multiplier: FloatProv::Uniform { min: 0.8, max: 1.3 },
     start_vertical_radius_multiplier: 1.0,
-    floor_level: Uniform { min: -1.0, max: -0.4 },
+    floor_level: FloatProv::Uniform { min: -1.0, max: -0.4 },
 };
 
 pub const CAVE_EXTRA_UNDERGROUND: CaveCfg = CaveCfg {
     probability: 0.07,
     y: UniformHeight { min: Anchor::AboveBottom(8), max: Anchor::Absolute(47) },
     ..CAVE
+};
+
+/// `Carvers.NETHER_CAVE` (`data/worldgen/Carvers.java:68-82`).
+pub const NETHER_CAVE: CaveCfg = CaveCfg {
+    probability: 0.2,
+    y: UniformHeight { min: Anchor::Absolute(0), max: Anchor::BelowTop(1) },
+    count_max_inclusive: 9,
+    thickness: Trapezoid { min: 0.0, max: 6.0, plateau: 2.0 },
+    weird_thickness_bias: false,
+    room_vertical_radius_multiplier: FloatProv::Constant(0.5),
+    horizontal_radius_multiplier: FloatProv::Constant(1.0),
+    vertical_radius_multiplier: FloatProv::Constant(1.0),
+    start_vertical_radius_multiplier: 5.0,
+    floor_level: FloatProv::Constant(-0.7),
 };
 
 pub const CANYON: CanyonCfg = CanyonCfg {
@@ -353,7 +387,7 @@ impl CaveCfg {
         for _ in 0..cave_count {
             let rx = r.next_int_bound(16);
             let x = (sx * 16 + rx) as f64;
-            let y = self.y.sample(r, env.min_gen_y) as f64;
+            let y = self.y.sample(r, env.min_gen_y, env.gen_depth) as f64;
             let rz = r.next_int_bound(16);
             let z = (sz * 16 + rz) as f64;
             let horizontal_radius_multiplier = self.horizontal_radius_multiplier.sample(r) as f64;
@@ -545,7 +579,7 @@ impl CanyonCfg {
         let (sx, sz) = src;
         let rx = r.next_int_bound(16);
         let x = (sx * 16 + rx) as f64;
-        let y = self.y.sample(r, env.min_gen_y);
+        let y = self.y.sample(r, env.min_gen_y, env.gen_depth);
         let rz = r.next_int_bound(16);
         let z = (sz * 16 + rz) as f64;
         let a = r.next_float();

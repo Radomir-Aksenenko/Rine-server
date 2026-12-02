@@ -18,6 +18,7 @@
 pub mod allow;
 pub mod column;
 pub mod disk;
+mod extra;
 pub mod block_entity;
 mod monster_room;
 mod root_system;
@@ -94,6 +95,23 @@ enum Configured {
     SculkPatch(Box<sculk_patch::SculkPatch>),
     Unported,
     Ore(OreFeature),
+    ScatteredOre(extra::ScatteredOre),
+    ReplaceBlock(extra::ReplaceBlock),
+    ReplaceBlobs(extra::ReplaceBlobs),
+    Delta(extra::Delta),
+    BlockPile(extra::BlockPile),
+    FillLayer(extra::FillLayer),
+    VoidStartPlatform(extra::VoidStartPlatform),
+    EndIsland(extra::EndIsland),
+    EndPlatform(extra::EndPlatform),
+    EndPodium(extra::EndPodium),
+    EndGateway(extra::EndGateway),
+    EndSpike(extra::EndSpike),
+    ChorusPlant(extra::ChorusPlant),
+    BonusChest(extra::BonusChest),
+    ProjectedRandomPatchySquare(extra::ProjectedRandomPatchySquare),
+    SingleBlockPillar(extra::SingleBlockPillar),
+    SteppedColumnCluster(Box<extra::SteppedColumnCluster>),
     Disk(Disk),
     Lake(Box<lake::Lake>),
     Spike(spike::Spike),
@@ -171,6 +189,10 @@ pub struct Decorator {
     level_random: Option<crate::random::Positional>,
     /// Top-level placed features `Decorator::vanilla` could not compile (`name: error`), kept as no-ops.
     skipped: Vec<String>,
+    /// O(1) mapping `global rine_data u16 -> decorator palette u16` (`u16::MAX` if absent).
+    global_to_pal: Vec<u16>,
+    /// O(1) mapping `decorator palette u16 -> global rine_data u16`.
+    pal_to_global: Vec<u16>,
 }
 
 fn bundle() -> &'static Value {
@@ -178,9 +200,28 @@ fn bundle() -> &'static Value {
     BUNDLE.get_or_init(|| serde_json::from_str(FEATURES_JSON).expect("bundled features.json"))
 }
 
-fn parse_predicate(v: &Value, tag_names: &[String]) -> Result<RuleTest, String> {
+fn parse_predicate(v: &Value, tag_names: &[String], pal: &mut Palette) -> Result<RuleTest, String> {
     let ty = v["predicate_type"].as_str().ok_or_else(|| format!("predicate without type: {v}"))?;
     match ty {
+        "minecraft:always_true" => Ok(RuleTest::AlwaysTrue),
+        "minecraft:block_match" => {
+            let name = v["block"].as_str().ok_or("block_match without block")?;
+            Ok(RuleTest::BlockMatch(pal.block(name)))
+        }
+        "minecraft:blockstate_match" => {
+            let state = state_provider::state_of(&v["block_state"], pal)?;
+            Ok(RuleTest::BlockStateMatch(state))
+        }
+        "minecraft:random_block_match" => {
+            let name = v["block"].as_str().ok_or("random_block_match without block")?;
+            let probability = v["probability"].as_f64().ok_or("random_block_match probability")? as f32;
+            Ok(RuleTest::RandomBlockMatch { block: pal.block(name), probability })
+        }
+        "minecraft:random_blockstate_match" => {
+            let state = state_provider::state_of(&v["block_state"], pal)?;
+            let probability = v["probability"].as_f64().ok_or("random_blockstate_match probability")? as f32;
+            Ok(RuleTest::RandomBlockStateMatch { state, probability })
+        }
         "minecraft:tag_match" => {
             let name = v["tag"].as_str().ok_or("tag_match without tag")?;
             let id = tag_names.binary_search_by(|n| n.as_str().cmp(name)).map_err(|_| format!("tag {name} not bundled"))?;
@@ -191,11 +232,11 @@ fn parse_predicate(v: &Value, tag_names: &[String]) -> Result<RuleTest, String> 
                 .as_array()
                 .ok_or("rules")?
                 .iter()
-                .map(|r| parse_predicate(r, tag_names))
+                .map(|r| parse_predicate(r, tag_names, pal))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(if ty == "minecraft:any_of" { RuleTest::AnyOf(rules) } else { RuleTest::AllOf(rules) })
         }
-        "minecraft:not" => Ok(RuleTest::Not(Box::new(parse_predicate(&v["rule"], tag_names)?))),
+        "minecraft:not" => Ok(RuleTest::Not(Box::new(parse_predicate(&v["rule"], tag_names, pal)?))),
         "minecraft:height_match" => Ok(RuleTest::HeightMatch {
             min: v["min_inclusive"].as_i64().ok_or("min_inclusive")? as i32,
             max: v["max_inclusive"].as_i64().ok_or("max_inclusive")? as i32,
@@ -343,6 +384,82 @@ impl<'a> Compiler<'a> {
         let tn = &self.tag_names;
         match ty {
             "minecraft:ore" => Ok(Configured::Ore(self.ore(cfg)?)),
+            "minecraft:scattered_ore" => {
+                let ore = self.ore(cfg)?;
+                Ok(Configured::ScatteredOre(extra::ScatteredOre {
+                    targets: ore.targets,
+                    size: ore.size,
+                    discard_chance_on_air_exposure: ore.discard_chance_on_air_exposure,
+                }))
+            }
+            "minecraft:replace_single_block" => {
+                let mut targets = Vec::new();
+                for t in cfg["targets"].as_array().ok_or("replace_single_block targets")? {
+                    let test = parse_predicate(&t["target"], &self.tag_names, &mut self.pal)?;
+                    let state = state_provider::state_of(&t["state"], &mut self.pal)?;
+                    targets.push(Target { test, state });
+                }
+                Ok(Configured::ReplaceBlock(extra::ReplaceBlock { targets }))
+            }
+            "minecraft:netherrack_replace_blobs" => Ok(Configured::ReplaceBlobs(extra::ReplaceBlobs::compile(cfg, &mut self.pal)?)),
+            "minecraft:delta_feature" => Ok(Configured::Delta(extra::Delta::compile(cfg, &mut self.pal)?)),
+            "minecraft:block_pile" => {
+                let p = provider_value(bundle, &cfg["state_provider"]);
+                Ok(Configured::BlockPile(extra::BlockPile::compile(p, tn, &mut self.pal)?))
+            }
+            "minecraft:fill_layer" => Ok(Configured::FillLayer(extra::FillLayer::compile(cfg, &mut self.pal)?)),
+            "minecraft:void_start_platform" => Ok(Configured::VoidStartPlatform(extra::VoidStartPlatform::compile(&mut self.pal))),
+            "minecraft:end_island" => Ok(Configured::EndIsland(extra::EndIsland::compile(&mut self.pal))),
+            "minecraft:end_platform" => Ok(Configured::EndPlatform(extra::EndPlatform::compile(&mut self.pal))),
+            "minecraft:end_podium" => Ok(Configured::EndPodium(extra::EndPodium::compile(cfg, &mut self.pal))),
+            "minecraft:end_gateway" => Ok(Configured::EndGateway(extra::EndGateway::compile(cfg, &mut self.pal))),
+            "minecraft:end_spike" => Ok(Configured::EndSpike(extra::EndSpike::compile(cfg, &mut self.pal)?)),
+            "minecraft:chorus_plant" => Ok(Configured::ChorusPlant(extra::ChorusPlant::compile(&mut self.pal))),
+            "minecraft:bonus_chest" => Ok(Configured::BonusChest(extra::BonusChest::compile(&mut self.pal))),
+            "minecraft:projected_random_patchy_square" => {
+                let block_v = provider_value(bundle, &cfg["block"]);
+                Ok(Configured::ProjectedRandomPatchySquare(extra::ProjectedRandomPatchySquare::compile(
+                    cfg, block_v, tn, &mut self.pal,
+                )?))
+            }
+            "minecraft:single_block_pillar" => {
+                let block_v = provider_value(bundle, &cfg["block"]);
+                let block = state_provider::parse(block_v, tn, &mut self.pal)?;
+                let can_replace = match cfg.get("can_replace") {
+                    Some(v) => predicate::parse(v, tn, &mut self.pal)?,
+                    None => predicate::BlockPredicate::True,
+                };
+                let dy = match cfg["direction"].as_str() {
+                    Some("up") => 1,
+                    Some("down") => -1,
+                    _ => return Err("single_block_pillar direction must be up or down".into()),
+                };
+                let chance_to_continue = cfg.get("chance_to_continue").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let cap_feature = match cfg.get("cap_feature") {
+                    Some(v) if !v.is_null() => Some(self.placed_ref(v)?),
+                    _ => None,
+                };
+                Ok(Configured::SingleBlockPillar(extra::SingleBlockPillar {
+                    block,
+                    can_replace,
+                    dy,
+                    chance_to_continue,
+                    cap_feature,
+                }))
+            }
+            "minecraft:stepped_column_cluster" => {
+                let block_v = provider_value(bundle, &cfg["block"]);
+                Ok(Configured::SteppedColumnCluster(Box::new(extra::SteppedColumnCluster {
+                    block: state_provider::parse(block_v, tn, &mut self.pal)?,
+                    continue_through: predicate::parse(&cfg["continue_through"], tn, &mut self.pal)?,
+                    can_replace: predicate::parse(&cfg["can_replace"], tn, &mut self.pal)?,
+                    cannot_place_on: block_set(&cfg["cannot_place_on"], tn, &mut self.pal)?,
+                    cluster_reach: parse_int_provider(&cfg["cluster_reach"])?,
+                    column_count: parse_int_provider(&cfg["column_count"])?,
+                    column_reach: parse_int_provider(&cfg["column_reach"])?,
+                    height: parse_int_provider(&cfg["height"])?,
+                })))
+            }
             "minecraft:bamboo" => Ok(Configured::Bamboo(bamboo::Bamboo::compile(
                 cfg["probability"].as_f64().filter(|p| (0.0..=1.0).contains(p)).ok_or("bamboo probability")? as f32,
                 tn, &mut self.pal,
@@ -596,7 +713,7 @@ impl<'a> Compiler<'a> {
     fn ore(&mut self, cfg: &Value) -> Result<OreFeature, String> {
         let mut targets = Vec::new();
         for t in cfg["targets"].as_array().ok_or("targets")? {
-            let test = parse_predicate(&t["target"], &self.tag_names)?;
+            let test = parse_predicate(&t["target"], &self.tag_names, &mut self.pal)?;
             let state = state_provider::state_of(&t["state"], &mut self.pal)?;
             targets.push(Target { test, state });
         }
@@ -622,6 +739,44 @@ fn block_set(value: &Value, tags: &[String], pal: &mut Palette) -> Result<predic
     predicate::parse(&v, tags, pal)
 }
 
+/// Zero-cost hook executed before biome features in each decoration step (used by structures).
+pub(crate) trait StepPlacer {
+    #[allow(clippy::too_many_arguments)]
+    fn place_step(
+        &self,
+        step: usize,
+        cx: i32,
+        cz: i32,
+        min_y: i32,
+        max_y: i32,
+        decoration_seed: i64,
+        sea_level: i32,
+        region: &mut Region<'_>,
+        global_to_pal: &[u16],
+        pal_to_global: &[u16],
+    );
+}
+
+pub(crate) struct NoStepPlacer;
+
+impl StepPlacer for NoStepPlacer {
+    #[inline]
+    fn place_step(
+        &self,
+        _step: usize,
+        _cx: i32,
+        _cz: i32,
+        _min_y: i32,
+        _max_y: i32,
+        _decoration_seed: i64,
+        _sea_level: i32,
+        _region: &mut Region<'_>,
+        _global_to_pal: &[u16],
+        _pal_to_global: &[u16],
+    ) {
+    }
+}
+
 impl Decorator {
     /// Compiles the decoration of `o` for the top-level placed features `allow` accepts.
     pub fn new(o: &Overworld, allow: &dyn Fn(&str) -> bool) -> Result<Self, String> {
@@ -638,14 +793,7 @@ impl Decorator {
         Self::compile_decoration(bundle(), o, allow, true, false)
     }
 
-    /// The full vanilla decoration: every placed feature of the biome lists. A feature that does not compile
-    /// (an unported type) becomes a no-op in its sorted slot and is listed by [`Decorator::skipped`]; the
-    /// other features keep their vanilla order and seeds.
-    pub(crate) fn vanilla(o: &Overworld) -> Result<Self, String> {
-        Self::compile_decoration(bundle(), o, &|_| true, true, true)
-    }
-
-    /// Placed features [`Decorator::vanilla`] left out, as `name: error`.
+    /// Placed features [`Decorator::vanilla_with_extra_states`] left out, as `name: error`.
     pub fn skipped(&self) -> &[String] {
         &self.skipped
     }
@@ -746,6 +894,115 @@ impl Decorator {
         Ok(dec)
     }
 
+    /// Full vanilla decoration plus pre-interned extra global block states (e.g. structure states).
+    pub(crate) fn vanilla_with_extra_states(o: &Overworld, extra_global_states: &[u16]) -> Result<Self, String> {
+        let bundle = bundle();
+        let biome_names: Vec<String> = o.biome_names().to_vec();
+        let block_tags: HashMap<String, Vec<String>> = bundle["blockTags"]
+            .as_object()
+            .ok_or("blockTags")?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect()))
+            .collect();
+
+        let mut c = Compiler {
+            bundle,
+            pal: Palette::new(o.interner().names(), o.interner().defaults().clone()),
+            tag_names: region::tag_names(&block_tags),
+            sea_level: o.sea_level(),
+            placed: Vec::new(),
+            named: HashMap::new(),
+            inline: HashMap::new(),
+            tree_states: None,
+            pale_moss_patch: None,
+        };
+
+        let mut excluded = HashMap::new();
+        let mut failed: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+        let mut biome_lists: Vec<Vec<Vec<usize>>> = Vec::with_capacity(biome_names.len());
+        for name in &biome_names {
+            let steps = bundle["biomes"][name].as_array().ok_or_else(|| format!("biome {name} not bundled"))?;
+            let mut lists = Vec::with_capacity(steps.len());
+            for step in steps {
+                let mut ids = Vec::new();
+                for f in step.as_array().unwrap() {
+                    let f = f.as_str().unwrap();
+                    let compiled = if failed.contains_key(f) {
+                        None
+                    } else {
+                        match c.placed_named(f) {
+                            Ok(id) => Some(id),
+                            Err(e) => {
+                                failed.insert(f, e);
+                                None
+                            }
+                        }
+                    };
+                    if let Some(id) = compiled {
+                        ids.push(id);
+                    } else {
+                        let index = *excluded.entry(f).or_insert_with(|| {
+                            let index = c.placed.len();
+                            c.placed.push(PlacedFeature {
+                                modifiers: Vec::new(),
+                                feature: Configured::Unported,
+                                single_output: true,
+                                count_then_single: false,
+                            });
+                            index
+                        });
+                        ids.push(index);
+                    }
+                }
+                lists.push(ids);
+            }
+            biome_lists.push(lists);
+        }
+
+        // Pre-intern all extra global states at the tail of `c.pal` (existing feature palette IDs stay unchanged).
+        let b = &rine_data::init().blocks;
+        for &gst in extra_global_states {
+            let formatted = b.format_state(gst);
+            c.pal.intern(&formatted);
+        }
+
+        let steps = sorter::build_features_per_step(&biome_lists)?;
+        let placed_count = c.placed.len();
+        let num_steps = DECORATION_STEPS.max(steps.len());
+        assert!(biome_names.len() <= 256, "biome count {} exceeds 256-bit step mask", biome_names.len());
+        let mut placed_in_biome = vec![vec![false; placed_count]; biome_names.len()];
+        let mut step_biome_mask = vec![vec![[0u128; 2]; placed_count]; num_steps];
+        for (b_idx, lists) in biome_lists.iter().enumerate() {
+            let word = b_idx >> 7;
+            let bit = 1u128 << (b_idx & 127);
+            for (s, ids) in lists.iter().enumerate() {
+                for &p in ids {
+                    placed_in_biome[b_idx][p] = true;
+                    step_biome_mask[s][p][word] |= bit;
+                }
+            }
+        }
+
+        let mut dec = finish(c, &block_tags, o.min_y(), o.height(), steps, placed_in_biome, step_biome_mask, HashMap::new())?;
+        let mut global_to_pal = vec![u16::MAX; b.states.len()];
+        let mut pal_to_global = vec![0u16; dec.palette.len()];
+        for (pi, name) in dec.palette.iter().enumerate() {
+            let gst = b.parse_state(name).unwrap_or_else(|| {
+                let base = name.split('[').next().unwrap_or(name);
+                b.default_state(base)
+            });
+            pal_to_global[pi] = gst;
+            if (gst as usize) < global_to_pal.len() && global_to_pal[gst as usize] == u16::MAX {
+                global_to_pal[gst as usize] = pi as u16;
+            }
+        }
+        dec.global_to_pal = global_to_pal;
+        dec.pal_to_global = pal_to_global;
+        dec.level_random = Some(o.root_random().from_hash_of("minecraft:worldgen_region_random").fork_positional());
+        dec.skipped = failed.into_iter().map(|(name, e)| format!("{name}: {e}")).collect();
+        Ok(dec)
+    }
+
     /// Compiles only the named configured features (`minecraft:oak`, ...) for single-feature placement on
     /// the live world. The palette is `palette_names` in the given order (the live state ids, so a live
     /// state id is a palette index), `defaults` maps block names to their default state strings.
@@ -756,6 +1013,74 @@ impl Decorator {
 
     pub fn new_bone_meal(palette_names: &[String], defaults: HashMap<String, String>, growers: &[&str], biome_names: &[String]) -> Result<Self, String> {
         Self::new_live_features(palette_names, defaults, growers, Some(biome_names))
+    }
+
+    /// Compiles every bundled configured feature plus standard non-overworld/utility features
+    /// for live `/place feature <id> [pos]` execution.
+    pub fn new_all_configured(palette_names: &[String], defaults: HashMap<String, String>) -> Result<Self, String> {
+        let bundle = bundle();
+        let block_tags: HashMap<String, Vec<String>> = bundle["blockTags"]
+            .as_object()
+            .ok_or("blockTags")?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect()))
+            .collect();
+        let mut c = Compiler {
+            bundle,
+            pal: Palette::new(palette_names, defaults),
+            tag_names: region::tag_names(&block_tags),
+            sea_level: 63,
+            placed: Vec::new(),
+            named: HashMap::new(),
+            inline: HashMap::new(),
+            tree_states: None,
+            pale_moss_patch: None,
+        };
+        let mut grower_ids = HashMap::new();
+        if let Some(map) = bundle["configured"].as_object() {
+            for name in map.keys() {
+                if let Ok(idx) = c.configured_named(name) {
+                    grower_ids.insert(name.clone(), idx);
+                }
+            }
+        }
+        // Standard vanilla configured features not present in overworld biome lists.
+        for (name, spec) in BUILTIN_EXTRA_CONFIGURED {
+            if !grower_ids.contains_key(*name) {
+                if let Ok(val) = serde_json::from_str::<Value>(spec) {
+                    if let Ok(idx) = c.placed_from_parts(&val, &Value::Array(Vec::new()), name) {
+                        grower_ids.insert((*name).to_string(), idx);
+                    }
+                }
+            }
+        }
+        finish(c, &block_tags, OVERWORLD_MIN_Y, OVERWORLD_HEIGHT, Vec::new(), Vec::new(), Vec::new(), grower_ids)
+    }
+
+    /// Compiles a single inline configured feature JSON object for `/place feature {type:...} [pos]`.
+    pub fn new_inline(palette_names: &[String], defaults: HashMap<String, String>, cfg: &Value) -> Result<Self, String> {
+        let bundle = bundle();
+        let block_tags: HashMap<String, Vec<String>> = bundle["blockTags"]
+            .as_object()
+            .ok_or("blockTags")?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect()))
+            .collect();
+        let mut c = Compiler {
+            bundle,
+            pal: Palette::new(palette_names, defaults),
+            tag_names: region::tag_names(&block_tags),
+            sea_level: 63,
+            placed: Vec::new(),
+            named: HashMap::new(),
+            inline: HashMap::new(),
+            tree_states: None,
+            pale_moss_patch: None,
+        };
+        let idx = c.placed_from_parts(cfg, &Value::Array(Vec::new()), "inline")?;
+        let mut grower_ids = HashMap::new();
+        grower_ids.insert("inline".to_string(), idx);
+        finish(c, &block_tags, OVERWORLD_MIN_Y, OVERWORLD_HEIGHT, Vec::new(), Vec::new(), Vec::new(), grower_ids)
     }
 
     fn new_live_features(
@@ -909,7 +1234,7 @@ impl Decorator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn decorate_window_packed(
+    pub(crate) fn decorate_window_packed<P: StepPlacer>(
         &self,
         o: &Overworld,
         seed: i64,
@@ -919,10 +1244,15 @@ impl Decorator {
         wg: [Arc<[i32; 512]>; 9],
         final_heights: &mut Option<[Box<[i32; 1024]>; 9]>,
         block_entities: &mut region::WindowBlockEntities,
+        entities: Option<&mut region::WindowEntities>,
+        placer: Option<&P>,
         presence: Option<[u128; 2]>,
         max_ocean_floor_wg: i32,
     ) -> Vec<(region::Pos, u16)> {
-        self.decorate_window_with_effects_packed(o, seed, cx, cz, chunks, wg, final_heights, block_entities, presence, max_ocean_floor_wg).block_ticks
+        self.decorate_window_with_effects_packed(
+            o, seed, cx, cz, chunks, wg, final_heights, block_entities, entities, placer, presence, max_ocean_floor_wg,
+        )
+        .block_ticks
     }
 
     fn decorate_window_with_effects(
@@ -952,7 +1282,7 @@ impl Decorator {
                 arr
             }))
         };
-        let effects = self.decorate_window_with_effects_packed(
+        let effects = self.decorate_window_with_effects_packed::<NoStepPlacer>(
             o,
             seed,
             cx,
@@ -961,6 +1291,8 @@ impl Decorator {
             wg_packed,
             &mut fin_packed,
             block_entities,
+            None,
+            None,
             None,
             i32::MAX,
         );
@@ -981,7 +1313,7 @@ impl Decorator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decorate_window_with_effects_packed(
+    fn decorate_window_with_effects_packed<P: StepPlacer>(
         &self,
         o: &Overworld,
         seed: i64,
@@ -991,6 +1323,8 @@ impl Decorator {
         wg: [Arc<[i32; 512]>; 9],
         final_heights: &mut Option<[Box<[i32; 1024]>; 9]>,
         block_entities: &mut region::WindowBlockEntities,
+        mut entities: Option<&mut region::WindowEntities>,
+        placer: Option<&P>,
         presence: Option<[u128; 2]>,
         max_ocean_floor_wg: i32,
     ) -> region::DecorationEffects {
@@ -1010,6 +1344,7 @@ impl Decorator {
             chunks,
             wg,
             final_heights.take(),
+            entities.as_deref_mut(),
         );
         region.block_entities = std::mem::take(block_entities);
         if let Some(crate::random::AnyRng::Xoro(rng)) = self.level_random.as_ref().map(|factory| factory.at(cx * 16, 0, cz * 16)) {
@@ -1021,8 +1356,25 @@ impl Decorator {
         let origin_z = cz * 16;
         let decoration_seed = rng.set_decoration_seed(seed, origin_x, origin_z);
         let origin_y = self.min_y;
+        let max_y = self.min_y + self.height - 1;
 
         for (step, list) in self.step_entries.iter().enumerate() {
+            if let Some(p) = placer {
+                if !self.global_to_pal.is_empty() {
+                    p.place_step(
+                        step,
+                        cx,
+                        cz,
+                        self.min_y,
+                        max_y,
+                        decoration_seed,
+                        o.sea_level(),
+                        &mut region,
+                        &self.global_to_pal,
+                        &self.pal_to_global,
+                    );
+                }
+            }
             for &(index, p, mask) in list {
                 if ((presence[0] & mask[0]) | (presence[1] & mask[1])) == 0 {
                     continue;
@@ -1034,10 +1386,7 @@ impl Decorator {
 
         // Only the block ids change here. The palette of the output is `palette()` (the overworld palette
         // plus the feature states); callers read the chunks with that palette, so it is not cloned per call.
-        let effects = region.take_effects();
-        *block_entities = std::mem::take(&mut region.block_entities);
-        *final_heights = region.take_final_heights_packed();
-        let out = region.into_blocks_array();
+        let (effects, out) = region.finish_window(block_entities, entities, final_heights);
         for (dst, src) in chunks.iter_mut().zip(out) {
             dst.blocks = src;
         }
@@ -1126,6 +1475,25 @@ impl Decorator {
         match &self.placed[p].feature {
             Configured::Unported => false,
             Configured::Ore(f) => f.place(region, rng, pos),
+            Configured::ScatteredOre(f) => f.place(region, rng, pos),
+            Configured::ReplaceBlock(f) => f.place(region, rng, pos),
+            Configured::ReplaceBlobs(f) => f.place(region, rng, pos),
+            Configured::Delta(f) => f.place(region, rng, pos),
+            Configured::BlockPile(f) => f.place(region, rng, pos),
+            Configured::FillLayer(f) => f.place(region, pos),
+            Configured::VoidStartPlatform(f) => f.place(region, pos),
+            Configured::EndIsland(f) => f.place(region, rng, pos),
+            Configured::EndPlatform(f) => f.place(region, pos),
+            Configured::EndPodium(f) => f.place(region, pos),
+            Configured::EndGateway(f) => f.place(region, pos),
+            Configured::EndSpike(f) => f.place(region, rng, pos),
+            Configured::ChorusPlant(f) => f.place(region, rng, pos),
+            Configured::BonusChest(f) => f.place(region, rng, pos),
+            Configured::ProjectedRandomPatchySquare(f) => f.place(region, rng, pos),
+            Configured::SingleBlockPillar(f) => {
+                f.place(region, rng, pos, |cap, r, rng, q| self.run_placed(cap, r, rng, q, None))
+            }
+            Configured::SteppedColumnCluster(f) => f.place(region, rng, pos),
             Configured::Disk(f) => f.place(region, rng, pos),
             Configured::Lake(f) => f.place(region, rng, pos),
             Configured::Spike(f) => f.place(region, rng, pos),
@@ -1228,6 +1596,25 @@ impl Decorator {
 const OVERWORLD_MIN_Y: i32 = -64;
 const OVERWORLD_HEIGHT: i32 = 384;
 
+/// Built-in vanilla configured features outside the overworld biome feature bundle.
+const BUILTIN_EXTRA_CONFIGURED: &[(&str, &str)] = &[
+    ("minecraft:bonus_chest", r#"{"type":"minecraft:bonus_chest"}"#),
+    ("minecraft:chorus_plant", r#"{"type":"minecraft:chorus_plant"}"#),
+    ("minecraft:end_island", r#"{"type":"minecraft:end_island"}"#),
+    ("minecraft:end_platform", r#"{"type":"minecraft:end_platform"}"#),
+    ("minecraft:end_gateway_delayed", r#"{"type":"minecraft:end_gateway","exact":false}"#),
+    ("minecraft:end_gateway_return", r#"{"type":"minecraft:end_gateway","exact":true,"exit":[100,50,0]}"#),
+    ("minecraft:void_start_platform", r#"{"type":"minecraft:void_start_platform"}"#),
+    ("minecraft:delta", r#"{"type":"minecraft:delta_feature","contents":"minecraft:lava","rim":"minecraft:magma_block","rim_size":{"type":"minecraft:uniform","min_inclusive":0,"max_inclusive":2},"size":{"type":"minecraft:uniform","min_inclusive":3,"max_inclusive":7}}"#),
+    ("minecraft:basalt_blobs", r#"{"type":"minecraft:netherrack_replace_blobs","radius":{"type":"minecraft:uniform","min_inclusive":3,"max_inclusive":7},"state":"minecraft:basalt","target":"minecraft:netherrack"}"#),
+    ("minecraft:blackstone_blobs", r#"{"type":"minecraft:netherrack_replace_blobs","radius":{"type":"minecraft:uniform","min_inclusive":3,"max_inclusive":7},"state":"minecraft:blackstone","target":"minecraft:netherrack"}"#),
+    ("minecraft:pile_hay", r#"{"type":"minecraft:block_pile","state_provider":{"type":"minecraft:rotated_block","state":"minecraft:hay_block"}}"#),
+    ("minecraft:pile_ice", r#"{"type":"minecraft:block_pile","state_provider":{"type":"minecraft:weighted","entries":[{"data":"minecraft:blue_ice","weight":1},{"data":"minecraft:packed_ice","weight":5}]}}"#),
+    ("minecraft:pile_melon", r#"{"type":"minecraft:block_pile","state_provider":"minecraft:melon"}"#),
+    ("minecraft:pile_pumpkin", r#"{"type":"minecraft:block_pile","state_provider":"minecraft:pumpkin"}"#),
+    ("minecraft:pile_snow", r#"{"type":"minecraft:block_pile","state_provider":"minecraft:snow_block"}"#),
+];
+
 /// Second half of the compile: tree tables, tags and fluid tables over the final palette.
 #[allow(clippy::too_many_arguments)]
 fn finish(
@@ -1313,6 +1700,8 @@ fn finish(
         waterlogged,
         level_random: None,
         skipped: Vec::new(),
+        global_to_pal: Vec::new(),
+        pal_to_global: Vec::new(),
     })
 }
 
