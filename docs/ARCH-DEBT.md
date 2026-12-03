@@ -88,6 +88,7 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 - **`field-leak` `PathScratch::nodes`** (`rine_server::game::entity::ai::pathfind`) и **`Region::effects`** (`rine_worldgen::feature::region`): инкапсулированы узкими методами владельцев.
 - **`wide-directory` `crates/rine-server/src/game/cmd/commands/`**: 27 плоских файлов разнесены в ациклический DAG из 9 подмодулей (`core/`, `entity_ops/`, `flow/`, `item_ops/`, `misc/`, `players/`, `scoreboard/`).
 - **`long-file` `cmd/commands/scoreboard.rs`**: разделён на `scoreboard/{mod.rs,persist.rs,handlers.rs}` (`<= 1415` строк каждый).
+- **Дополнительные чистки (`rine-server`)**: устранён `shallow-module` в `components::stats` (`PlayerStats::reset` скрыт), из цикла `rine_server::game` выведены `ai::fluid`, `projectile` и `handle`.
 
 ### Волна 2: локальные циклы без затрагивания `Game`-оркестратора
 
@@ -124,9 +125,9 @@ deslop-please --lang rust --update-allow .deslop-please.allow
   - `redstone/engine.rs` (2338 строк)
   - `containers.rs` (2182 строки)
 
-### Осознанные кандидаты на пересмотр (`shallow-module` и data-таблицы)
+### Осознанные исключения (пересмотрены и утверждены, `shallow-module` и data-таблицы)
 
-Часть записей в `.deslop-please.allow` — это чисто табличные крейты и низкоуровневые кодеки, где широкий набор полей/конструкторов обусловлен спецификацией протокола или сгенерированных реестров Minecraft 26.3:
-- `rine_data` (`Blocks`, `Items`, `EntityTypes`, `Registries`, `Registry`, `shallow-module` `rine_data` и `rine_data::blocks`): статические таблицы из `vanilla-data` с прямым O(1)-доступом. Перед инкапсуляцией проверяем, что `#[inline]`-методы дают идентичный машинный код без замедления горячих циклов.
-- `rine_protocol` (`shallow-module` `rine_protocol` и `rine_protocol::nbt`) и `rine_command::error` (`shallow-module`): библиотека примитивов протокола / ошибок Brigadier с большим числом публичных конструкторов по спецификации 26.3.
-- `rine_server::game::redstone::data` (`shallow-module`): таблица свойств редстоун-блоков.
+По итогам ревью (приоритет законов из [PHILOSOPHY.md](PHILOSOPHY.md): ванильный паритет 26.3 и нулевые накладные расходы в горячем пути выше формальных метрик линтера) следующие записи в `.deslop-please.allow` **формально утверждены как постоянные осознанные исключения**:
+- `rine_data` (`Blocks`, `Items`, `EntityTypes`, `Registries`, `Registry`, `shallow-module` `rine_data` и `rine_data::blocks`): статические таблицы из `vanilla-data` с прямым O(1)-доступом без обёрточных накладных расходов.
+- `rine_protocol` (`shallow-module` `rine_protocol` и `rine_protocol::nbt`) и `rine_command::error` (`shallow-module`): библиотека примитивов протокола 777 и ошибок Brigadier с большим числом публичных конструкторов по спецификации 26.3.
+- `rine_server::game::redstone::data` (`shallow-module`): статическая таблица свойств редстоун-блоков для горячего пути тика.
