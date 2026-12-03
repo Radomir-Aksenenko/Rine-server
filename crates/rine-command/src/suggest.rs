@@ -27,6 +27,16 @@ pub struct SuggestEnv<'a> {
     pub item_modifiers: &'a [&'a str],
     pub dialogs: &'a [&'a str],
     pub test_instances: &'a [&'a str],
+    pub time_markers: &'a [&'a str],
+    pub scheduled_timers: &'a [&'a str],
+    pub random_sequences: &'a [&'a str],
+    pub structure_templates: &'a [&'a str],
+    pub banned_players: &'a [&'a str],
+    pub banned_ips: &'a [&'a str],
+    pub ops: &'a [&'a str],
+    pub whitelisted: &'a [&'a str],
+    pub advancement_criteria: &'a [&'a str],
+    pub attr_modifiers: &'a [&'a str],
     pub target_block: Option<[i32; 3]>,
     pub pos: [f64; 3],
     pub level: u8,
@@ -54,6 +64,16 @@ impl Default for SuggestEnv<'_> {
             item_modifiers: &[],
             dialogs: &[],
             test_instances: &[],
+            time_markers: &[],
+            scheduled_timers: &[],
+            random_sequences: &[],
+            structure_templates: &[],
+            banned_players: &[],
+            banned_ips: &[],
+            ops: &[],
+            whitelisted: &[],
+            advancement_criteria: &[],
+            attr_modifiers: &[],
             target_block: None,
             pos: [0.0, 64.0, 0.0],
             level: 0,
@@ -75,6 +95,12 @@ pub struct SuggestOut {
 const SELECTORS: &[&str] = &["@a", "@e", "@n", "@p", "@r", "@s"];
 const PLAYER_SELECTORS: &[&str] = &["@a", "@p", "@r", "@s"];
 const GAMEMODES: &[&str] = &["adventure", "creative", "spectator", "survival"];
+/// Vanilla 26.3 `Timelines.OVERWORLD_DAY` command-visible `ClockTimeMarkers` (`showInCommands = true`).
+pub const OVERWORLD_TIME_MARKERS: &[&str] = &["minecraft:day", "minecraft:noon", "minecraft:night", "minecraft:midnight"];
+/// Vanilla 26.3 `TickCommand` suggestions.
+const TICK_RATE_SUGGEST: &[&str] = &["20"];
+const TICK_STEP_SUGGEST: &[&str] = &["1t", "1s"];
+const TICK_SPRINT_SUGGEST: &[&str] = &["60s", "1d", "3d"];
 /// Vanilla 26.3 `ChatFormatting` colors for `ColorArgument` / `TeamColor` (16 colors, no `reset`).
 const TEAM_COLORS: &[&str] = &[
     "aqua",
@@ -589,9 +615,32 @@ fn suggest_arg(
             }
         }
         ArgType::GameProfile => {
-            push_matching(env.players.iter().copied(), prefix_lc, out, 64);
-            if can_select && (prefix_lc.is_empty() || prefix_lc.starts_with('@')) {
-                push_matching(PLAYER_SELECTORS.iter().copied(), prefix_lc, out, 8);
+            match path {
+                "pardon targets" => push_matching(env.banned_players.iter().copied(), prefix_lc, out, 64),
+                "deop targets" => push_matching(env.ops.iter().copied(), prefix_lc, out, 64),
+                "whitelist remove targets" => push_matching(env.whitelisted.iter().copied(), prefix_lc, out, 64),
+                "op targets" => {
+                    push_matching(
+                        env.players.iter().copied().filter(|pl| !env.ops.iter().any(|o| o.eq_ignore_ascii_case(pl))),
+                        prefix_lc,
+                        out,
+                        64,
+                    );
+                }
+                "whitelist add targets" => {
+                    push_matching(
+                        env.players.iter().copied().filter(|pl| !env.whitelisted.iter().any(|w| w.eq_ignore_ascii_case(pl))),
+                        prefix_lc,
+                        out,
+                        64,
+                    );
+                }
+                _ => {
+                    push_matching(env.players.iter().copied(), prefix_lc, out, 64);
+                    if can_select && (prefix_lc.is_empty() || prefix_lc.starts_with('@')) {
+                        push_matching(PLAYER_SELECTORS.iter().copied(), prefix_lc, out, 8);
+                    }
+                }
             }
         }
         ArgType::ScoreHolder { .. } => {
@@ -604,7 +653,18 @@ fn suggest_arg(
         ArgType::Objective => push_matching(env.objectives.iter().copied(), prefix_lc, out, 64),
         ArgType::Function => push_matching(env.functions.iter().copied(), prefix_lc, out, 64),
         ArgType::ResourceLocation => {
-            if path.contains("bossbar") {
+            if name == "timemarker" {
+                let markers = if env.time_markers.is_empty() { OVERWORLD_TIME_MARKERS } else { env.time_markers };
+                push_matching(markers.iter().copied(), prefix_lc, out, 32);
+            } else if path.starts_with("schedule clear") {
+                push_matching(env.scheduled_timers.iter().copied(), prefix_lc, out, 64);
+            } else if path.starts_with("attribute ") && name == "id" {
+                push_matching(env.attr_modifiers.iter().copied(), prefix_lc, out, 64);
+            } else if path.starts_with("place template") {
+                push_matching(env.structure_templates.iter().copied(), prefix_lc, out, 64);
+            } else if path.starts_with("random ") && name == "sequence" {
+                push_matching(env.random_sequences.iter().copied(), prefix_lc, out, 64);
+            } else if path.contains("bossbar") {
                 push_matching(env.bossbars.iter().copied(), prefix_lc, out, 64);
             } else if path.contains("function") {
                 push_matching(env.functions.iter().copied(), prefix_lc, out, 64);
@@ -622,13 +682,31 @@ fn suggest_arg(
                 push_matching(env.loot_tables.iter().copied(), prefix_lc, out, 64);
             } else if path.contains("sound") || suggest_id == Some("minecraft:available_sounds") {
                 push_registry_entries("minecraft:sound_event", prefix_lc, env, out, 64);
+            } else if suggest_id == Some("minecraft:post_effects") {
+                push_registry_entries("minecraft:post_effect", prefix_lc, env, out, 64);
             }
         }
         ArgType::String(_) => {
             if path.starts_with("tag ") && name == "name" {
                 push_matching(env.tags.iter().copied(), prefix_lc, out, 64);
-            } else if path.starts_with("datapack ") && name == "name" {
+            } else if path.starts_with("datapack ") && (name == "name" || name == "existing") {
                 push_matching(env.datapacks.iter().copied(), prefix_lc, out, 64);
+            } else if path == "pardon-ip target" {
+                push_matching(env.banned_ips.iter().copied(), prefix_lc, out, 64);
+            } else if path.starts_with("advancement ") && name == "criterion" {
+                push_matching(env.advancement_criteria.iter().copied(), prefix_lc, out, 64);
+            }
+        }
+        ArgType::Float { .. } => {
+            if path == "tick rate rate" {
+                push_matching(TICK_RATE_SUGGEST.iter().copied(), prefix_lc, out, 4);
+            }
+        }
+        ArgType::Time { .. } => {
+            if path == "tick step time" {
+                push_matching(TICK_STEP_SUGGEST.iter().copied(), prefix_lc, out, 4);
+            } else if path == "tick sprint time" {
+                push_matching(TICK_SPRINT_SUGGEST.iter().copied(), prefix_lc, out, 4);
             }
         }
         ArgType::GameMode => push_matching(GAMEMODES.iter().copied(), prefix_lc, out, 8),
@@ -737,6 +815,16 @@ mod tests {
             item_modifiers: &["demo:boost"],
             dialogs: &["demo:welcome"],
             test_instances: &["minecraft:always_pass"],
+            time_markers: OVERWORLD_TIME_MARKERS,
+            scheduled_timers: &["demo:loop_fn"],
+            random_sequences: &["demo:loot_roll"],
+            structure_templates: &["minecraft:village/plains/houses/plains_small_house_1"],
+            banned_players: &["Griefer"],
+            banned_ips: &["10.0.0.9"],
+            ops: &["Alice"],
+            whitelisted: &["Alice", "Bob"],
+            advancement_criteria: &["crafting_table"],
+            attr_modifiers: &["demo:speed_boost"],
             target_block: Some([12, 65, -4]),
             pos: [0.0, 64.0, 0.0],
             level: 4,
@@ -771,8 +859,30 @@ mod tests {
 
         // 5. Datapacks, storages, recipes, advancements, stopwatches, target_block coords
         assert!(complete(&tree, "/datapack enable ", &env).matches.contains(&"file/my_pack.zip".to_string()));
+        assert!(complete(&tree, "/datapack enable file/my_pack.zip after ", &env).matches.contains(&"vanilla".to_string()));
         assert!(complete(&tree, "/data get storage ", &env).matches.contains(&"demo:state".to_string()));
         assert!(complete(&tree, "/recipe give @s ", &env).matches.contains(&"minecraft:oak_planks".to_string()));
+
+        // 6. Vanilla 26.3 `/time set` timemarkers, `/tick`, `/schedule clear`, `/place template`, `/random`, admin & criteria/modifiers
+        let tm_all = complete(&tree, "/time set ", &env);
+        assert_eq!(tm_all.matches, vec!["minecraft:day", "minecraft:midnight", "minecraft:night", "minecraft:noon"]);
+        let tm_day = complete(&tree, "/time set d", &env);
+        assert_eq!(tm_day.matches, vec!["minecraft:day"]);
+        assert_eq!(complete(&tree, "/time of minecraft:overworld set n", &env).matches, vec!["minecraft:night", "minecraft:noon"]);
+        assert_eq!(complete(&tree, "/tick rate ", &env).matches, vec!["20"]);
+        assert!(complete(&tree, "/tick step ", &env).matches.contains(&"1t".to_string()));
+        assert!(complete(&tree, "/tick sprint ", &env).matches.contains(&"60s".to_string()));
+        assert_eq!(complete(&tree, "/schedule clear ", &env).matches, vec!["demo:loop_fn"]);
+        assert_eq!(complete(&tree, "/place template ", &env).matches, vec!["minecraft:village/plains/houses/plains_small_house_1"]);
+        assert_eq!(complete(&tree, "/random value 1..5 ", &env).matches, vec!["demo:loot_roll"]);
+        assert_eq!(complete(&tree, "/pardon ", &env).matches, vec!["Griefer"]);
+        assert_eq!(complete(&tree, "/pardon-ip ", &env).matches, vec!["10.0.0.9"]);
+        assert_eq!(complete(&tree, "/deop ", &env).matches, vec!["Alice"]);
+        assert_eq!(complete(&tree, "/op ", &env).matches, vec!["Alex", "Bob"]);
+        assert_eq!(complete(&tree, "/whitelist add ", &env).matches, vec!["Alex"]);
+        assert_eq!(complete(&tree, "/whitelist remove ", &env).matches, vec!["Alice", "Bob"]);
+        assert_eq!(complete(&tree, "/advancement grant Alice only minecraft:story/root ", &env).matches, vec!["crafting_table"]);
+        assert_eq!(complete(&tree, "/attribute Alice minecraft:max_health modifier remove ", &env).matches, vec!["demo:speed_boost"]);
         assert!(complete(&tree, "/advancement grant @s only ", &env).matches.contains(&"minecraft:story/root".to_string()));
         assert!(complete(&tree, "/stopwatch query ", &env).matches.contains(&"demo:lap".to_string()));
         assert!(complete(&tree, "/setblock ", &env).matches.contains(&"12 65 -4".to_string()));

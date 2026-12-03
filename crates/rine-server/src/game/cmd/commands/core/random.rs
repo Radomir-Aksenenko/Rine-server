@@ -61,6 +61,11 @@ impl Default for State {
 }
 
 impl State {
+    /// Lists all active random sequence IDs (used for `/random` tab-completion).
+    pub fn sequence_ids(&self) -> Vec<String> {
+        self.map.keys().cloned().collect()
+    }
+
     /// Per-world RNG next u32 (`ServerLevel.getRandom()` equivalent for selector shuffling).
     pub fn next_world_u32(&self, world_seed: i64, tick: u64) -> u32 {
         use std::sync::atomic::Ordering;

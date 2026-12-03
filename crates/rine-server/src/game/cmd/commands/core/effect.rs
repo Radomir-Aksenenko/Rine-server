@@ -345,6 +345,19 @@ impl State {
         Some(self.attr_value(eid, idx))
     }
 
+    /// Active modifier IDs on `attr_name` for `eid` (used for `/attribute ... modifier remove|value get` tab-completion).
+    pub fn attr_modifier_ids(&self, eid: i32, attr_name: &str) -> Vec<String> {
+        let short = attr_name.strip_prefix("minecraft:").unwrap_or(attr_name);
+        let Some(idx) = SPECS.iter().position(|s| s.name == short) else {
+            return Vec::new();
+        };
+        self.attrs
+            .get(&eid)
+            .and_then(|v| v.get(idx))
+            .map(|inst| inst.mods.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// Active effects slice for persistence (`playerdata`).
     #[inline]
     pub fn active_effects(&self, eid: i32) -> &[Effect] {
