@@ -309,6 +309,36 @@ pub fn sign_writable_book(stack: &Stack, title: &str, author: &str, pages: &[Str
     Some(next)
 }
 
+/// `WritableBookItem.use`, `WrittenBookItem.use`, and `ServerPlayer.openItemGui`.
+pub fn use_book_item(g: &mut crate::game::Game, slot: usize, hand: i32) -> bool {
+    let off_hand = hand == 1;
+    let (inv_slot, stack) = match g.player(slot) {
+        Some(p) if !p.dead && p.gamemode != 3 => {
+            let s = if off_hand { 45 } else { 36 + p.held as usize };
+            (s, p.inv.slots[s].clone())
+        }
+        _ => return false,
+    };
+    if !is_writable_book(stack.item) && !is_written_book(stack.item) {
+        return false;
+    }
+    let mut book = stack;
+    if has_written_book_content(&book) {
+        if resolve_written_book(&mut book) {
+            if let Some(p) = g.player(slot) {
+                p.inv.slots[inv_slot] = book.clone();
+                let sid = p.inv.state_id;
+                p.send(crate::out::container_slot(0, sid, inv_slot as i16, &book));
+            }
+        }
+        if let Some(p) = g.player(slot) {
+            p.send(crate::out::open_book(if off_hand { 1 } else { 0 }));
+        }
+    }
+    g.award_stat(slot, crate::stats::StatKey::used(book.item), 1);
+    true
+}
+
 /// Vanilla `Mth.clamp(int value, int min, int max)` (`Math.min(Math.max(value, min), max)`).
 #[inline]
 fn mth_clamp(value: i32, min: i32, max: i32) -> i32 {

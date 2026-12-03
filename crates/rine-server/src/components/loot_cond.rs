@@ -72,6 +72,7 @@ pub fn json_to_tag(v: &Value) -> Tag {
     }
 }
 
+#[allow(unused_imports)]
 pub use json_to_tag as json_to_nbt;
 
 pub(super) fn tpl_set_nbt(t: &mut ItemTemplate, ty: u32, tag: Tag) {

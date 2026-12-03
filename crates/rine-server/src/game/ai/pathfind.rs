@@ -31,6 +31,8 @@ pub struct MobPathParams {
     pub can_float: bool,
     pub can_walk_over_fences: bool,
     pub allow_breaching: bool,
+    pub can_stand_on_lava: bool,
+    pub start_on_rail: bool,
     pub nav_mode: NavMode,
     pub malus: [f32; PATH_TYPE_COUNT],
 }
@@ -55,8 +57,65 @@ impl MobPathParams {
             can_float: true,
             can_walk_over_fences: false,
             allow_breaching: false,
+            can_stand_on_lava: false,
+            start_on_rail: false,
             nav_mode: NavMode::Ground,
             malus: DEFAULT_MALUS,
+        }
+    }
+
+    /// Applies exact Vanilla 26.3 per-mob `PathType` malus, door-opening, breaching, and lava-walking rules.
+    pub fn apply_profile_malus(&mut self, prof: &super::mobs::MobProfile) {
+        use super::mobs::{
+            MALUS_BLAZE, MALUS_COPPER_GOLEM, MALUS_ENDERMAN, MALUS_FOX, MALUS_GOAT, MALUS_NETHER_FIRE,
+            MALUS_SNOW_GOLEM, MALUS_STRIDER,
+        };
+        self.can_float = prof.can_float;
+        self.nav_mode = prof.nav_mode;
+        self.can_open_doors = prof.can_open_doors;
+        self.allow_breaching = prof.allow_breaching;
+        if self.nav_mode == NavMode::Amphibious {
+            self.malus[PathType::Water as usize] = 0.0;
+            self.malus[PathType::Walkable as usize] = 6.0;
+            self.malus[PathType::WaterBorder as usize] = 4.0;
+        } else if self.nav_mode == NavMode::Swim {
+            self.malus[PathType::Water as usize] = 0.0;
+        }
+        match prof.path_malus_kind {
+            MALUS_STRIDER => {
+                self.malus[PathType::Water as usize] = -1.0;
+                self.malus[PathType::Lava as usize] = 0.0;
+                self.malus[PathType::DangerFire as usize] = 0.0;
+                self.malus[PathType::DamageFire as usize] = 0.0;
+                self.can_stand_on_lava = true;
+            }
+            MALUS_ENDERMAN | MALUS_SNOW_GOLEM => {
+                self.malus[PathType::Water as usize] = -1.0;
+            }
+            MALUS_BLAZE => {
+                self.malus[PathType::Water as usize] = -1.0;
+                self.malus[PathType::Lava as usize] = 8.0;
+                self.malus[PathType::DangerFire as usize] = 0.0;
+                self.malus[PathType::DamageFire as usize] = 0.0;
+            }
+            MALUS_COPPER_GOLEM => {
+                self.malus[PathType::DangerFire as usize] = 16.0;
+                self.malus[PathType::DangerOther as usize] = 16.0;
+                self.malus[PathType::DamageFire as usize] = -1.0;
+            }
+            MALUS_GOAT => {
+                self.malus[PathType::PowderSnow as usize] = -1.0;
+                self.malus[PathType::DangerPowderSnow as usize] = -1.0;
+            }
+            MALUS_FOX => {
+                self.malus[PathType::DangerOther as usize] = 0.0;
+                self.malus[PathType::DamageOther as usize] = 0.0;
+            }
+            MALUS_NETHER_FIRE => {
+                self.malus[PathType::Lava as usize] = 8.0;
+                self.malus[PathType::DangerFire as usize] = 0.0;
+            }
+            _ => {}
         }
     }
 
@@ -542,7 +601,18 @@ fn path_types_within_bb<L: BlockLookup>(
     for dx in 0..params.bb_w {
         for dy in 0..params.bb_h {
             for dz in 0..params.bb_w {
-                let mut pt = scratch.cached_static_type(lookup, tb, x + dx, y + dy, z + dz);
+                let mut pt = if params.nav_mode == NavMode::Amphibious {
+                    super::path_type::get_path_type_amphibious(lookup, x + dx, y + dy, z + dz)
+                } else {
+                    scratch.cached_static_type(lookup, tb, x + dx, y + dy, z + dz)
+                };
+                if params.can_stand_on_lava
+                    && dy == 0
+                    && pt == PathType::Open
+                    && tb.raw(lookup.get_block(x + dx, y - 1, z + dz)) == PathType::Lava
+                {
+                    pt = PathType::Walkable;
+                }
                 pt = adjust_mob_type(params, pt);
                 mask |= pt.bit();
             }
@@ -562,8 +632,8 @@ fn adjust_mob_type(params: &MobPathParams, pt: PathType) -> PathType {
     if pt == PathType::Fence && params.can_walk_over_fences {
         return PathType::Open;
     }
-    if pt == PathType::Rail {
-        return PathType::Rail;
+    if pt == PathType::Rail && !params.start_on_rail {
+        return PathType::UnpassableRail;
     }
     pt
 }
@@ -699,11 +769,14 @@ fn find_accepted_node<L: BlockLookup>(
     }
     let mut ty = get_path_type_of_mob(scratch, lookup, tb, params, x, y, z);
     let mut fy = floor_level(lookup, x, y, z);
+    if params.can_stand_on_lava && tb.raw(lookup.get_block(x, y - 1, z)) == PathType::Lava {
+        fy = y as f64;
+    }
     let step_limit = params.step_height.max(1.0) as f64 + 1e-3;
 
     // 1. Direct horizontal walk or climb onto a partial block within step height
     if params.malus(ty) >= 0.0 && fy - node_floor <= step_limit && ty != PathType::Open {
-        if ty == PathType::Water && !params.can_float {
+        if matches!(ty, PathType::Water | PathType::WaterBorder) && !params.can_float {
             return Some(scratch.get_or_insert_node(x, y, z, ty, params.malus(ty)));
         }
         if ty != PathType::Walkable || can_reach_without_collision(lookup, tb, params, x, y, z) {
@@ -818,7 +891,7 @@ fn get_neighbors_ground<L: BlockLookup>(
     if params.nav_mode == NavMode::Amphibious {
         if cy + 1 <= MAX_Y {
             if let Some(up) = find_accepted_node(scratch, lookup, tb, params, cx, cy + 1, cz, (vertical_delta_limit - 1).max(0), node_floor, 0, 0) {
-                if scratch.is_open_passable(up) && scratch.node(up).ty == PathType::Water {
+                if scratch.is_open_passable(up) && matches!(scratch.node(up).ty, PathType::Water | PathType::WaterBorder) {
                     out[count] = up;
                     count += 1;
                 }
@@ -826,7 +899,7 @@ fn get_neighbors_ground<L: BlockLookup>(
         }
         if cy - 1 >= MIN_Y && cur_pt != PathType::Trapdoor {
             if let Some(dn) = find_accepted_node(scratch, lookup, tb, params, cx, cy - 1, cz, vertical_delta_limit, node_floor, 0, 0) {
-                if scratch.is_open_passable(dn) && scratch.node(dn).ty == PathType::Water {
+                if scratch.is_open_passable(dn) && matches!(scratch.node(dn).ty, PathType::Water | PathType::WaterBorder) {
                     out[count] = dn;
                     count += 1;
                 }
@@ -1041,26 +1114,27 @@ fn solve_path_with_batch<L: BlockLookup>(
 ) -> Option<PathResult> {
     scratch.reset_for(batch_id);
     let tb = table();
-    let mode = req.params.nav_mode;
+    let mut params = req.params;
+    let mode = params.nav_mode;
+    let rsx = floor_i(req.start[0]);
+    let rsy = floor_i(req.start[1] + 0.5);
+    let rsz = floor_i(req.start[2]);
+    params.start_on_rail =
+        tb.raw(lookup.get_block(rsx, rsy, rsz)) == PathType::Rail
+            || tb.raw(lookup.get_block(rsx, rsy - 1, rsz)) == PathType::Rail;
     let target = match mode {
         NavMode::Ground => find_surface_position(lookup, tb, req.target),
         NavMode::Swim | NavMode::Fly | NavMode::Amphibious => req.target,
     };
     let start_idx = match mode {
         NavMode::Swim => {
-            let sx = floor_i(req.start[0]);
-            let sy = floor_i(req.start[1] + 0.5);
-            let sz = floor_i(req.start[2]);
-            scratch.get_or_insert_node(sx, sy, sz, PathType::Water, 0.0)
+            scratch.get_or_insert_node(rsx, rsy, rsz, PathType::Water, 0.0)
         }
         NavMode::Fly => {
-            let sx = floor_i(req.start[0]);
-            let sy = floor_i(req.start[1] + 0.5);
-            let sz = floor_i(req.start[2]);
-            let ty = get_path_type_of_mob(scratch, lookup, tb, &req.params, sx, sy, sz);
-            scratch.get_or_insert_node(sx, sy, sz, ty, req.params.malus(ty).max(0.0))
+            let ty = get_path_type_of_mob(scratch, lookup, tb, &params, rsx, rsy, rsz);
+            scratch.get_or_insert_node(rsx, rsy, rsz, ty, params.malus(ty).max(0.0))
         }
-        NavMode::Ground | NavMode::Amphibious => find_start(scratch, lookup, tb, req.start, &req.params)?,
+        NavMode::Ground | NavMode::Amphibious => find_start(scratch, lookup, tb, req.start, &params)?,
     };
 
     let s_node = scratch.node(start_idx);
@@ -1098,9 +1172,9 @@ fn solve_path_with_batch<L: BlockLookup>(
         }
 
         let n_count = match mode {
-            NavMode::Ground | NavMode::Amphibious => get_neighbors_ground(scratch, lookup, tb, &req.params, cur_idx, &mut neighbors),
-            NavMode::Swim => get_neighbors_swim(scratch, lookup, tb, &req.params, cur_idx, &mut neighbors),
-            NavMode::Fly => get_neighbors_fly(scratch, lookup, tb, &req.params, cur_idx, &mut neighbors),
+            NavMode::Ground | NavMode::Amphibious => get_neighbors_ground(scratch, lookup, tb, &params, cur_idx, &mut neighbors),
+            NavMode::Swim => get_neighbors_swim(scratch, lookup, tb, &params, cur_idx, &mut neighbors),
+            NavMode::Fly => get_neighbors_fly(scratch, lookup, tb, &params, cur_idx, &mut neighbors),
         };
         for &n_idx in &neighbors[..n_count] {
             if let Some(h) = scratch.relax_neighbor(cur_idx, cur, n_idx, target) {
@@ -1494,5 +1568,155 @@ mod tests {
             res.nodes.iter().all(|n| !(n.x == 3 && (63..=65).contains(&n.y))),
             "swim path must never pass through waterlogged stairs"
         );
+    }
+
+    #[test]
+    fn door_navigation_strider_lava_drowned_amphibious_and_per_mob_malus() {
+        use super::super::control::PathNavigation;
+        use super::super::mobs::profile;
+        use super::super::path_type::tests::TestGrid;
+        rine_data::init();
+        let ents = &rine_data::get().entities;
+        let blocks = &rine_data::get().blocks;
+        let prof_of = |name: &str| profile(ents.by_name(name).expect(name).id as u16);
+
+        // 1. Villager / CopperGolem paths through closed wooden door and opens + closes it in world
+        let mut gd = TestGrid::new();
+        gd.floor(0, -1, 6, 1, 63, "stone");
+        for z in -1..=1 {
+            for y in 64..=66 {
+                gd.set(3, y, z, "stone");
+            }
+        }
+        gd.set(3, 64, 0, "oak_door[facing=east,half=lower,hinge=left,open=false,powered=false]");
+        gd.set(3, 65, 0, "oak_door[facing=east,half=upper,hinge=left,open=false,powered=false]");
+        let mut vparams = MobPathParams::for_dims(0.6, 1.95, 3, 0.6);
+        vparams.apply_profile_malus(prof_of("villager"));
+        assert!(vparams.can_open_doors);
+        let mut scratch = PathScratch::new();
+        let door_path = solve_path_with(
+            &mut scratch,
+            &mut gd,
+            &PathRequest {
+                ent_idx: 0,
+                start: [1.5, 64.0, 0.5],
+                target: [5, 64, 0],
+                reach_range: 0,
+                max_visited: 400,
+                max_range: 16.0,
+                avoid_sun: false,
+                params: vparams,
+            },
+        )
+        .expect("villager door path");
+        assert!(door_path.reached);
+        assert!(door_path.nodes.iter().any(|n| n.x == 3 && n.z == 0 && n.ty == PathType::WalkableDoor));
+        let mut nav = PathNavigation::default();
+        nav.apply_path(Some(door_path), [1.5, 64.0, 0.5]);
+        nav.node_idx = nav.path.as_ref().unwrap().nodes.iter().position(|n| n.x == 3 && n.z == 0).unwrap();
+        let (dp, open_st) = nav.step_doors(&mut gd, [2.5, 64.0, 0.5], true).expect("must open closed oak_door");
+        assert_eq!(dp, [3, 64, 0]);
+        assert_eq!(blocks.get_prop(open_st, "open"), Some("true"));
+        gd.blocks.insert((dp[0], dp[1], dp[2]), open_st);
+        let (dp2, close_st) = nav.step_doors(&mut gd, [5.5, 64.0, 0.5], true).expect("must close oak_door after passing");
+        assert_eq!(dp2, [3, 64, 0]);
+        assert_eq!(blocks.get_prop(close_st, "open"), Some("false"));
+
+        // 2. Strider walks across lava lake surface (`can_stand_on_lava`, `Lava=0.0`, `Water=-1.0`)
+        let mut gl = TestGrid::new();
+        gl.floor(0, -1, 1, 1, 63, "netherrack");
+        gl.floor(2, -1, 4, 1, 63, "lava[level=0]");
+        gl.floor(5, -1, 6, 1, 63, "netherrack");
+        let mut sparams = MobPathParams::for_dims(0.9, 1.7, 3, 0.6);
+        sparams.apply_profile_malus(prof_of("strider"));
+        assert!(sparams.can_stand_on_lava);
+        assert_eq!(sparams.malus(PathType::Lava), 0.0);
+        assert_eq!(sparams.malus(PathType::Water), -1.0);
+        let strider_path = solve_path_with(
+            &mut scratch,
+            &mut gl,
+            &PathRequest {
+                ent_idx: 0,
+                start: [0.5, 64.0, 0.5],
+                target: [6, 64, 0],
+                reach_range: 0,
+                max_visited: 400,
+                max_range: 16.0,
+                avoid_sun: false,
+                params: sparams,
+            },
+        )
+        .expect("strider lava path");
+        assert!(strider_path.reached, "strider must walk across lava surface");
+
+        // 3. Per-mob maluses for Enderman, CopperGolem, Goat, and Fox
+        let mut eparams = MobPathParams::default();
+        eparams.apply_profile_malus(prof_of("enderman"));
+        assert_eq!(eparams.malus(PathType::Water), -1.0);
+        let mut cparams = MobPathParams::default();
+        cparams.apply_profile_malus(prof_of("copper_golem"));
+        assert_eq!(cparams.malus(PathType::DangerFire), 16.0);
+        assert_eq!(cparams.malus(PathType::DamageFire), -1.0);
+        assert!(cparams.can_open_doors);
+        let mut gparams = MobPathParams::default();
+        gparams.apply_profile_malus(prof_of("goat"));
+        assert_eq!(gparams.malus(PathType::PowderSnow), -1.0);
+        assert_eq!(gparams.malus(PathType::DangerPowderSnow), -1.0);
+
+        // 4. Amphibious Drowned transitions from water (WaterBorder) onto dry shore
+        let mut ga = TestGrid::new();
+        ga.floor(0, -1, 3, 1, 62, "stone");
+        ga.floor(0, -1, 3, 1, 63, "water[level=0]");
+        ga.floor(4, -1, 6, 1, 63, "stone");
+        let mut dparams = MobPathParams::for_dims(0.6, 1.95, 3, 0.6);
+        dparams.apply_profile_malus(prof_of("drowned"));
+        assert_eq!(dparams.nav_mode, NavMode::Amphibious);
+        assert_eq!(
+            super::super::path_type::get_path_type_amphibious(&mut ga, 3, 63, 0),
+            PathType::WaterBorder
+        );
+        let drowned_path = solve_path_with(
+            &mut scratch,
+            &mut ga,
+            &PathRequest {
+                ent_idx: 0,
+                start: [1.5, 63.0, 0.5],
+                target: [5, 64, 0],
+                reach_range: 0,
+                max_visited: 400,
+                max_range: 16.0,
+                avoid_sun: false,
+                params: dparams,
+            },
+        )
+        .expect("drowned shore path");
+        assert!(drowned_path.reached, "amphibious drowned must walk from water onto shore");
+
+        // 5. UnpassableRail blocks walking onto rails from stone, while Dolphin allows Breach
+        let mut gr = TestGrid::new();
+        gr.floor(0, -1, 4, 1, 63, "stone");
+        for z in -1..=1 {
+            gr.set(2, 64, z, "rail");
+        }
+        let rparams = MobPathParams::default();
+        let rail_path = solve_path_with(
+            &mut scratch,
+            &mut gr,
+            &PathRequest {
+                ent_idx: 0,
+                start: [0.5, 64.0, 0.5],
+                target: [4, 64, 0],
+                reach_range: 0,
+                max_visited: 200,
+                max_range: 16.0,
+                avoid_sun: false,
+                params: rparams,
+            },
+        )
+        .expect("rail path result");
+        assert!(!rail_path.reached, "mob starting off rail must treat rail wall as UnpassableRail");
+        let mut dol_params = MobPathParams::for_dims(0.9, 0.6, 3, 0.6);
+        dol_params.apply_profile_malus(prof_of("dolphin"));
+        assert!(dol_params.allow_breaching);
     }
 }

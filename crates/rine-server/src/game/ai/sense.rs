@@ -68,6 +68,37 @@ pub fn is_powder_snow_state(st: u16) -> bool {
     (rine_data::get().blocks.block_of(st).id as u16) == id
 }
 
+/// O(1) lookup for toggling wooden doors (`OpenDoorGoal` / `PathNavigation::step_doors`).
+/// Returns `Some(target_state)` when `st` is a wooden door whose `open` property differs from `open`.
+#[inline]
+pub fn door_toggle_state(st: u16, open: bool) -> Option<u16> {
+    static LUT: OnceLock<Vec<(u16, u16)>> = OnceLock::new();
+    let tbl = LUT.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        (0..b.states.len())
+            .map(|s| {
+                let s16 = s as u16;
+                let name = b.block_of(s16).name.as_str();
+                let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                if short.ends_with("_door") && short != "iron_door" && !short.contains("copper_door") {
+                    let is_open = b.get_prop(s16, "open") == Some("true");
+                    let flipped = b.with_prop(s16, "open", if is_open { "false" } else { "true" }).unwrap_or(0);
+                    if is_open {
+                        (flipped, 0)
+                    } else {
+                        (0, flipped)
+                    }
+                } else {
+                    (0, 0)
+                }
+            })
+            .collect()
+    });
+    let (to_close, to_open) = tbl.get(st as usize).copied().unwrap_or((0, 0));
+    let next = if open { to_open } else { to_close };
+    (next != 0).then_some(next)
+}
+
 pub fn edible_grass_lut(st: u16) -> u8 {
     // 1 = short_grass/fern (destroy), 2 = grass_block (turn into dirt)
     static LUT: OnceLock<Vec<u8>> = OnceLock::new();

@@ -1088,6 +1088,36 @@ mod tests {
         assert!(b.lock().slots.get(&(0, 0)).is_none_or(|s| s.ghost && !s.touched));
     }
 
+    /// Every 16 `mark_stored` calls, dirty unpinned frontier slots flush incrementally to the store
+    /// without calling `persist()`, so adjacent fringe chunks match a continuous run after a hard drop (`DEBT-002`).
+    #[test]
+    fn incremental_frontier_flush_survives_hard_stop_without_persist() {
+        let grid: Vec<(i32, i32)> = (0..4).flat_map(|x| (0..4).map(move |z| (x, z))).collect();
+        let ref_pipe = pipe(11);
+        for &(x, z) in &grid {
+            let _ = ref_pipe.full_chunk(x, z);
+        }
+        let expected_fringe = ref_pipe.full_chunk(4, 1);
+
+        let store = MemStore::default();
+        let a = pipe(11).with_store(Box::new(store.clone()));
+        for &(x, z) in &grid {
+            let _ = a.full_chunk(x, z);
+            a.mark_stored(x, z);
+        }
+        let flushed_frontier = store.0.lock().values().filter(|s| !s.final_chunk).count();
+        assert!(flushed_frontier > 0, "16th mark_stored must flush dirty frontier slots without persist()");
+        drop(a);
+
+        let b = pipe(11).with_store(Box::new(store.clone()));
+        let recovered_fringe = b.full_chunk(4, 1);
+        assert!(
+            expected_fringe.blocks.blocks == recovered_fringe.blocks.blocks,
+            "fringe chunk (4,1) must match continuous run after hard drop"
+        );
+        assert_eq!(expected_fringe.block_ticks, recovered_fringe.block_ticks);
+    }
+
     /// Spilling under a tiny capacity changes nothing in the result.
     #[test]
     fn spill_is_transparent() {

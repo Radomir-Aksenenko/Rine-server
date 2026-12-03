@@ -5,10 +5,12 @@
 pub mod dragon;
 pub mod modern_mobs;
 
+#[allow(unused_imports)]
 pub use dragon::{
     wither_destroy_block_positions, wither_hover_y_offset, wither_is_immune_to_projectile, DragonPartBox,
     DragonPartKind, DragonPhase, DragonTickOut, EnderDragonState,
 };
+#[allow(unused_imports)]
 pub use modern_mobs::{
     hero_of_the_village_gift, should_convert_killed_villager, villager_can_summon_golem, villager_food_points,
     wandering_trader_wants_invisible, BreezePose, BreezeState, CopperGolemAnimState, CopperGolemState,

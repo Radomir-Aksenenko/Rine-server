@@ -10,8 +10,126 @@ use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use rine_world::ChunkPos;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 const NO_TEAM: u32 = u32::MAX;
+
+/// O(1) lookup for Vanilla 26.3 `#minecraft:climbable` blocks (`LivingEntity.onClimbable`):
+/// mobs/players on climbable blocks are exempt from entity cramming and pushing.
+#[inline]
+pub fn is_climbable_block(block_id: u16) -> bool {
+    static LUT: OnceLock<Vec<bool>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let blocks = &rine_data::get().blocks;
+        let mut v = vec![false; blocks.blocks.len()];
+        for name in [
+            "ladder",
+            "vine",
+            "scaffolding",
+            "weeping_vines",
+            "weeping_vines_plant",
+            "twisting_vines",
+            "twisting_vines_plant",
+            "cave_vines",
+            "cave_vines_plant",
+        ] {
+            if let Some(b) = blocks.block(name) {
+                if let Some(slot) = v.get_mut(b.id as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        v
+    });
+    table.get(block_id as usize).copied().unwrap_or(false)
+}
+
+/// Returns `true` when two entities share a vehicle or one is the vehicle of the other
+/// (`Entity.isPassengerOfSameVehicle`).
+#[inline]
+pub const fn same_vehicle_pair(a_eid: i32, a_veh: i32, b_eid: i32, b_veh: i32) -> bool {
+    (a_veh != 0 && (a_veh == b_eid || a_veh == b_veh)) || (b_veh != 0 && b_veh == a_eid)
+}
+
+/// Vanilla 26.3 `Entity.canBeCollidedWith`: boats, living shulkers, and living adult happy ghasts
+/// provide a solid top AABB that players and mobs can stand on.
+#[inline]
+pub fn can_be_collided_with(e: &Ent) -> bool {
+    if e.removed {
+        return false;
+    }
+    match &e.kind {
+        Kind::Boat(_) => true,
+        Kind::Mob(m) if !m.dead => {
+            static SOLID_TYS: OnceLock<(u16, u16)> = OnceLock::new();
+            let &(shulker_ty, happy_ghast_ty) = SOLID_TYS.get_or_init(|| {
+                let ents = &rine_data::get().entities;
+                (
+                    ents.id("shulker").map_or(u16::MAX, |i| i as u16),
+                    ents.id("happy_ghast").map_or(u16::MAX, |i| i as u16),
+                )
+            });
+            e.ty == shulker_ty || (e.ty == happy_ghast_ty && !m.is_baby)
+        }
+        _ => false,
+    }
+}
+
+/// Returns the solid world-space bounding box `(min, max)` of an entity if `can_be_collided_with(e)`.
+#[inline]
+pub fn solid_entity_top_aabb(e: &Ent) -> Option<([f64; 3], [f64; 3])> {
+    if !can_be_collided_with(e) {
+        return None;
+    }
+    let (w, h) = e.size();
+    let hw = w * 0.5;
+    Some((
+        [e.pos[0] - hw, e.pos[1], e.pos[2] - hw],
+        [e.pos[0] + hw, e.pos[1] + h, e.pos[2] + hw],
+    ))
+}
+
+/// Resolves landing / standing on top of solid-top entities (`boat`, `shulker`, adult `happy_ghast`).
+/// Returns `true` if `pos` was supported by a solid entity top surface.
+pub fn resolve_solid_entity_standing(
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    on_ground: &mut bool,
+    half_w: f64,
+    prev_y: f64,
+    self_eid: i32,
+    entities: &[Ent],
+) -> bool {
+    if vel[1] > 0.0 {
+        return false;
+    }
+    let mut best_y: Option<f64> = None;
+    for e in entities {
+        if e.eid == self_eid {
+            continue;
+        }
+        let Some((emin, emax)) = solid_entity_top_aabb(e) else { continue };
+        if pos[0] + half_w <= emin[0]
+            || pos[0] - half_w >= emax[0]
+            || pos[2] + half_w <= emin[2]
+            || pos[2] - half_w >= emax[2]
+        {
+            continue;
+        }
+        let top_y = emax[1];
+        if prev_y >= top_y - 0.15 && pos[1] <= top_y + 1.0e-4 && pos[1] >= emin[1] {
+            best_y = Some(best_y.map_or(top_y, |cur| cur.max(top_y)));
+        }
+    }
+    if let Some(top) = best_y {
+        pos[1] = top;
+        vel[1] = 0.0;
+        *on_ground = true;
+        true
+    } else {
+        false
+    }
+}
 
 /// Thread-local cache of non-empty team memberships for zero-alloc collision checks on the game thread.
 #[derive(Default)]
@@ -69,6 +187,8 @@ pub fn can_push_pair(a_tid: u32, a_rule: u8, b_tid: u32, b_rule: u8) -> bool {
 #[derive(Clone, Copy)]
 pub struct PushSnap {
     pub ent_idx: usize,
+    pub eid: i32,
+    pub vehicle_eid: i32,
     pub x: f64,
     pub y: f64,
     pub z: f64,
@@ -109,6 +229,8 @@ fn cell_of(v: f64) -> i32 {
 fn insert_mob_snap(
     scratch: &mut PushScratch,
     ent_idx: usize,
+    eid: i32,
+    vehicle_eid: i32,
     x: f64,
     y: f64,
     z: f64,
@@ -147,6 +269,8 @@ fn insert_mob_snap(
     let cell_len = (scratch.snap_cids.len() as u32 - cell_start) as u16;
     scratch.snaps.push(PushSnap {
         ent_idx,
+        eid,
+        vehicle_eid,
         x,
         y,
         z,
@@ -165,8 +289,10 @@ fn insert_mob_snap(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn insert_player_snap_if_occupied(
+fn insert_pusher_snap_if_occupied(
     scratch: &mut PushScratch,
+    eid: i32,
+    vehicle_eid: i32,
     x: f64,
     y: f64,
     z: f64,
@@ -186,8 +312,8 @@ fn insert_player_snap_if_occupied(
     for cx in cx0..=cx1 {
         for cy in cy0..=cy1 {
             for cz in cz0..=cz1 {
-                // Only populate cells that already hold at least one mob (players never push players,
-                // and any mob-player pair's minimum shared cell is present in cell_map from pass 1a).
+                // Only populate cells that already hold at least one mob (any mob-pusher pair's
+                // minimum shared cell is present in cell_map from pass 1a).
                 if let Some(&cid) = scratch.cell_map.get(&[cx, cy, cz]) {
                     scratch.cell_counts[cid as usize] += 1;
                     scratch.cell_entries.push((cid, s_idx));
@@ -199,6 +325,8 @@ fn insert_player_snap_if_occupied(
     if inserted {
         scratch.snaps.push(PushSnap {
             ent_idx: usize::MAX,
+            eid,
+            vehicle_eid,
             x,
             y,
             z,
@@ -226,19 +354,43 @@ pub fn run_push_and_cramming<'a>(
     scratch: &'a mut PushScratch,
     max_cramming: i32,
 ) -> &'a [(usize, f32)] {
+    run_push_and_cramming_full(list, players, sim_chunks, scratch, max_cramming, |_, _| false)
+}
+
+/// Full vanilla `LivingEntity.pushEntities` pass with climbable-block immunity (`!this.onClimbable()`),
+/// boats/minecarts as cramming pushers, passenger/same-vehicle exclusion, and `Team.collisionRule`.
+pub fn run_push_and_cramming_full<'a, C>(
+    list: &mut [Ent],
+    players: &[Option<Player>],
+    sim_chunks: Option<&AHashSet<ChunkPos>>,
+    scratch: &'a mut PushScratch,
+    max_cramming: i32,
+    is_mob_climbable: C,
+) -> &'a [(usize, f32)]
+where
+    C: Fn(rine_world::DimensionId, [f64; 3]) -> bool,
+{
     TEAM_COLL_CACHE.with(|c| {
         let cache = c.borrow();
         let active = !cache.by_name.is_empty() || !cache.by_uuid.is_empty();
-        run_push_and_cramming_with_teams(list, players, sim_chunks, scratch, max_cramming, |name, uuid| {
-            if !active {
-                return None;
-            }
-            if let Some(u) = uuid {
-                cache.by_uuid.get(&u).copied()
-            } else {
-                cache.by_name.get(name).copied()
-            }
-        })
+        run_push_and_cramming_with_teams_and_climbable(
+            list,
+            players,
+            sim_chunks,
+            scratch,
+            max_cramming,
+            |name, uuid| {
+                if !active {
+                    return None;
+                }
+                if let Some(u) = uuid {
+                    cache.by_uuid.get(&u).copied()
+                } else {
+                    cache.by_name.get(name).copied()
+                }
+            },
+            is_mob_climbable,
+        )
     })
 }
 
@@ -254,6 +406,23 @@ pub fn run_push_and_cramming_with_teams<'a, F>(
 where
     F: Fn(&str, Option<uuid::Uuid>) -> Option<(u32, u8)>,
 {
+    run_push_and_cramming_with_teams_and_climbable(list, players, sim_chunks, scratch, max_cramming, team_of, |_, _| false)
+}
+
+/// Core parallel push & cramming pass with explicit team and climbable-block callbacks.
+pub fn run_push_and_cramming_with_teams_and_climbable<'a, F, C>(
+    list: &mut [Ent],
+    players: &[Option<Player>],
+    sim_chunks: Option<&AHashSet<ChunkPos>>,
+    scratch: &'a mut PushScratch,
+    max_cramming: i32,
+    team_of: F,
+    is_mob_climbable: C,
+) -> &'a [(usize, f32)]
+where
+    F: Fn(&str, Option<uuid::Uuid>) -> Option<(u32, u8)>,
+    C: Fn(rine_world::DimensionId, [f64; 3]) -> bool,
+{
     scratch.snaps.clear();
     scratch.cell_map.clear();
     scratch.cell_coords.clear();
@@ -263,7 +432,7 @@ where
     scratch.hurt_cram.clear();
 
     for (idx, e) in list.iter().enumerate() {
-        if e.removed {
+        if e.removed || e.vehicle_eid != 0 {
             continue;
         }
         if let Some(sc) = sim_chunks {
@@ -272,12 +441,12 @@ where
             }
         }
         let Kind::Mob(m) = &e.kind else { continue };
-        if m.dead {
+        if m.dead || is_mob_climbable(e.dim, e.pos) {
             continue;
         }
         let (w, h) = e.size();
         let (tid, rule) = team_of("", Some(e.uuid)).unwrap_or((NO_TEAM, 0));
-        insert_mob_snap(scratch, idx, e.pos[0], e.pos[1], e.pos[2], w * 0.5, h, tid, rule);
+        insert_mob_snap(scratch, idx, e.eid, e.vehicle_eid, e.pos[0], e.pos[1], e.pos[2], w * 0.5, h, tid, rule);
     }
 
     let mob_snaps_len = scratch.snaps.len();
@@ -285,12 +454,31 @@ where
         return &scratch.hurt_cram;
     }
 
+    // Vanilla `LivingEntity.pushEntities`: boats and minecarts are `isPushable()` entities
+    // that push mobs and count toward `max_entity_cramming`.
+    for e in list.iter() {
+        if e.removed || e.vehicle_eid != 0 {
+            continue;
+        }
+        if !matches!(e.kind, Kind::Boat(_) | Kind::Minecart(_)) {
+            continue;
+        }
+        if let Some(sc) = sim_chunks {
+            if !sc.contains(&e.chunk()) {
+                continue;
+            }
+        }
+        let (w, h) = e.size();
+        let (tid, rule) = team_of("", Some(e.uuid)).unwrap_or((NO_TEAM, 0));
+        insert_pusher_snap_if_occupied(scratch, e.eid, e.vehicle_eid, e.pos[0], e.pos[1], e.pos[2], w * 0.5, h, tid, rule);
+    }
+
     for p in players.iter().flatten() {
         if p.dead || p.gamemode == 3 {
             continue;
         }
         let (tid, rule) = team_of(&p.name, None).unwrap_or((NO_TEAM, 0));
-        insert_player_snap_if_occupied(scratch, p.pos[0], p.pos[1], p.pos[2], 0.3, 1.8, tid, rule);
+        insert_pusher_snap_if_occupied(scratch, p.eid, 0, p.pos[0], p.pos[1], p.pos[2], 0.3, 1.8, tid, rule);
     }
 
     if scratch.snaps.len() <= 1 {
@@ -364,6 +552,9 @@ where
                     || az0 >= b.z + b.hw
                     || az1 <= b.z - b.hw
                 {
+                    continue;
+                }
+                if same_vehicle_pair(a.eid, a.vehicle_eid, b.eid, b.vehicle_eid) {
                     continue;
                 }
                 if !can_push_pair(a.team_id, a.coll_rule, b.team_id, b.coll_rule) {
@@ -799,5 +990,89 @@ mod tests {
         assert!(can_push_pair(1, 3, 2, 0)); // pushOwnTeam allows other team
         assert!(can_push_pair(1, 2, 1, 2)); // pushOtherTeams allows same team
         assert!(!can_push_pair(1, 2, 2, 0)); // pushOtherTeams blocks other team
+    }
+
+    #[test]
+    fn cramming_edge_cases_vehicles_climbable_passengers_and_solid_top_entities() {
+        rine_data::init();
+        let d = rine_data::get();
+        let zombie_ty = d.entities.id("zombie").unwrap() as u16;
+        let boat_ty = d.entities.id("oak_boat").unwrap() as u16;
+        let cart_ty = d.entities.id("minecart").unwrap() as u16;
+        let shulker_ty = d.entities.id("shulker").unwrap() as u16;
+        let ghast_ty = d.entities.id("happy_ghast").unwrap() as u16;
+
+        // 1. Boats & minecarts count as pushing/cramming entities for mobs
+        let mut ents = vec![
+            Ent::new(1, Uuid::nil(), zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [0.0, 64.0, 0.0], [0.0; 3]),
+            Ent::new(2, Uuid::nil(), boat_ty, Kind::Boat(super::super::vehicle::BoatState::new(false)), [0.1, 64.0, 0.0], [0.0; 3]),
+            Ent::new(3, Uuid::nil(), cart_ty, Kind::Minecart(super::super::vehicle::MinecartState::new(super::super::vehicle::MinecartKind::Rideable)), [0.15, 64.0, 0.0], [0.0; 3]),
+        ];
+        let mut scratch = PushScratch::default();
+        let mut crammed_by_vehicles = false;
+        for _ in 0..32 {
+            let hits = run_push_and_cramming(&mut ents, &[], None, &mut scratch, 2);
+            if !hits.is_empty() {
+                crammed_by_vehicles = true;
+                break;
+            }
+        }
+        assert!(crammed_by_vehicles, "boats + minecarts must push and contribute to mob cramming");
+        assert!(ents[0].vel[0] < 0.0, "overlapping boat/minecart must push mob");
+
+        // 2. Climbable blocks (`#minecraft:climbable`) grant cramming immunity
+        for blk in ["ladder", "vine", "scaffolding", "weeping_vines", "twisting_vines", "cave_vines"] {
+            let bid = d.blocks.block(blk).unwrap().id as u16;
+            assert!(is_climbable_block(bid), "{blk} must be in #minecraft:climbable");
+        }
+        assert!(!is_climbable_block(d.blocks.block("stone").unwrap().id as u16));
+
+        let mut on_ladder = vec![
+            Ent::new(10, Uuid::nil(), zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [0.0, 64.0, 0.0], [0.0; 3]),
+            Ent::new(11, Uuid::nil(), zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [0.05, 64.0, 0.0], [0.0; 3]),
+            Ent::new(12, Uuid::nil(), zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [0.1, 64.0, 0.0], [0.0; 3]),
+        ];
+        for _ in 0..16 {
+            let hits = run_push_and_cramming_full(&mut on_ladder, &[], None, &mut scratch, 1, |_, _| true);
+            assert!(hits.is_empty(), "mobs on climbable blocks must be immune to cramming");
+        }
+        assert_eq!(on_ladder[0].vel[0], 0.0);
+
+        // 3. Same-vehicle passengers excluded from pushing & cramming
+        let mut riding = vec![
+            Ent::new(20, Uuid::nil(), zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [0.0, 64.0, 0.0], [0.0; 3]),
+            Ent::new(21, Uuid::nil(), zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [0.05, 64.0, 0.0], [0.0; 3]),
+        ];
+        riding[0].vehicle_eid = 99;
+        riding[1].vehicle_eid = 99;
+        assert!(same_vehicle_pair(20, 99, 21, 99));
+        assert!(same_vehicle_pair(20, 99, 99, 0));
+        assert!(!same_vehicle_pair(20, 0, 21, 0));
+        for _ in 0..16 {
+            let hits = run_push_and_cramming(&mut riding, &[], None, &mut scratch, 1);
+            assert!(hits.is_empty(), "riding passengers must not cram each other");
+        }
+        assert_eq!(riding[0].vel[0], 0.0);
+
+        // 4. Solid top collision (`Entity.canBeCollidedWith`) on boat, shulker, adult happy_ghast (NOT baby/zombie)
+        let boat = Ent::new(30, Uuid::nil(), boat_ty, Kind::Boat(super::super::vehicle::BoatState::new(false)), [5.0, 64.0, 5.0], [0.0; 3]);
+        let shulker = Ent::new(31, Uuid::nil(), shulker_ty, Kind::Mob(Box::new(super::super::MobState::new(shulker_ty))), [8.0, 64.0, 5.0], [0.0; 3]);
+        let adult_hg = Ent::new(32, Uuid::nil(), ghast_ty, Kind::Mob(Box::new(super::super::MobState::new(ghast_ty))), [12.0, 64.0, 5.0], [0.0; 3]);
+        let mut baby_m = super::super::MobState::new(ghast_ty);
+        baby_m.is_baby = true;
+        let baby_hg = Ent::new(33, Uuid::nil(), ghast_ty, Kind::Mob(Box::new(baby_m)), [16.0, 64.0, 5.0], [0.0; 3]);
+        let zombie = Ent::new(34, Uuid::nil(), zombie_ty, Kind::Mob(Box::new(super::super::MobState::new(zombie_ty))), [20.0, 64.0, 5.0], [0.0; 3]);
+        assert!(can_be_collided_with(&boat));
+        assert!(can_be_collided_with(&shulker));
+        assert!(can_be_collided_with(&adult_hg));
+        assert!(!can_be_collided_with(&baby_hg));
+        assert!(!can_be_collided_with(&zombie));
+
+        let top_y = solid_entity_top_aabb(&shulker).unwrap().1[1];
+        let mut ppos = [8.0, top_y - 0.05, 5.0];
+        let mut pvel = [0.0, -0.08, 0.0];
+        let mut on_g = false;
+        let landed = resolve_solid_entity_standing(&mut ppos, &mut pvel, &mut on_g, 0.3, top_y + 0.02, 999, &[shulker]);
+        assert!(landed && on_g && (ppos[1] - top_y).abs() < 1e-9 && pvel[1] == 0.0);
     }
 }

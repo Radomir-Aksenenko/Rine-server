@@ -85,6 +85,17 @@ pub const FOOD_TROPICAL_FISH_BUCKET: u32 = 1 << 18;
 pub const FOOD_SNOWBALL: u32 = 1 << 19;
 pub const FOOD_WOLF_BEG: u32 = 1 << 20;
 
+/// Per-mob pathfinding malus profile selector (`Mob.setPathfindingMalus`).
+pub const MALUS_DEFAULT: u8 = 0;
+pub const MALUS_STRIDER: u8 = 1;
+pub const MALUS_ENDERMAN: u8 = 2;
+pub const MALUS_BLAZE: u8 = 3;
+pub const MALUS_SNOW_GOLEM: u8 = 4;
+pub const MALUS_COPPER_GOLEM: u8 = 5;
+pub const MALUS_GOAT: u8 = 6;
+pub const MALUS_FOX: u8 = 7;
+pub const MALUS_NETHER_FIRE: u8 = 8;
+
 /// Vanilla `net.minecraft.world.entity.MobCategory`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MobCategory {
@@ -239,6 +250,9 @@ pub struct MobProfile {
     pub tempt_food_mask: u32,
     pub nav_mode: NavMode,
     pub role_mask: u64,
+    pub path_malus_kind: u8,
+    pub can_open_doors: bool,
+    pub allow_breaching: bool,
 }
 
 impl MobProfile {
@@ -274,6 +288,9 @@ impl MobProfile {
         tempt_food_mask: 0,
         nav_mode: NavMode::Ground,
         role_mask: 0,
+        path_malus_kind: MALUS_DEFAULT,
+        can_open_doors: false,
+        allow_breaching: false,
     };
 }
 
@@ -331,6 +348,9 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
         tempt_food_mask: 0,
         nav_mode: NavMode::Ground,
         role_mask,
+        path_malus_kind: MALUS_DEFAULT,
+        can_open_doors: false,
+        allow_breaching: false,
     };
 
     // Vanilla 26.3 baby capability (`AgeableMob.canBeABaby`, `Zombie`, `Piglin`, `Zoglin`).
@@ -1020,6 +1040,25 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
         }
         _ => {}
     }
+
+    // Per-mob pathfinding malus & door/breach flags (`CopperGolem.java`, `Strider.java`, `EnderMan.java`, `Goat.java`, `Fox.java`, `Dolphin.java`)
+    p.path_malus_kind = match name {
+        "strider" => MALUS_STRIDER,
+        "enderman" => MALUS_ENDERMAN,
+        "blaze" => MALUS_BLAZE,
+        "snow_golem" => MALUS_SNOW_GOLEM,
+        "copper_golem" => MALUS_COPPER_GOLEM,
+        "goat" => MALUS_GOAT,
+        "fox" => MALUS_FOX,
+        "zombified_piglin" | "wither_skeleton" | "magma_cube" | "piglin" | "piglin_brute" | "hoglin" => MALUS_NETHER_FIRE,
+        _ => MALUS_DEFAULT,
+    };
+    p.can_open_doors = matches!(
+        name,
+        "villager" | "wandering_trader" | "vindicator" | "pillager" | "evoker" | "illusioner"
+            | "piglin" | "piglin_brute" | "copper_golem"
+    );
+    p.allow_breaching = name == "dolphin";
 
     p
 }

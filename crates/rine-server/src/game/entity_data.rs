@@ -175,30 +175,37 @@ fn friction_of(block: u16) -> f32 {
     t.get(block as usize).copied().unwrap_or(0.6)
 }
 
-/// `LivingEntity.aiStep` + `travelInAir` with no input, as for a mob whose AI
-/// does not run: tiny speeds snap to zero, move, then gravity and drag.
-/// Fluids, effects and attribute modifiers are not applied yet.
+/// `LivingEntity.aiStep` + `travelInAir`/`travelInFluid` for non-AI entities:
+/// applies fluid currents/buoyancy, tiny speed snap, collision move, gravity, and drag.
 pub fn travel_no_ai(w: &super::world::World, e: &mut Ent) {
     for v in &mut e.vel {
-        if v.abs() < 0.003 {
-            *v = 0.0;
-        }
+        if v.abs() < 0.003 { *v = 0.0; }
     }
     let gravity = !e.no_gravity && defaults_table().get(e.ty as usize).and_then(|d| d.as_ref()).is_some_and(|d| d.gravity);
-    let block_friction = if e.on_ground {
-        // getBlockPosBelowThatAffectsMyMovement: 0.500001 below the feet
+    let (ew, eh) = e.size();
+    let mut cache = super::entity::ai::path_type::ChunkBlockCache::new(w);
+    let fluid = super::entity::ai::fluid::sample_entity_fluids(&mut cache, e.pos, ew, eh, eh * 0.85, gravity);
+    let in_fluid = fluid.in_water() || fluid.in_lava();
+    if in_fluid {
+        fluid.apply_currents(&mut e.vel, false);
+    }
+    let block_friction = if e.on_ground && !in_fluid {
         let st = w.get_block(e.pos[0].floor() as i32, (e.pos[1] - 0.500001).floor() as i32, e.pos[2].floor() as i32);
         friction_of(rine_data::get().blocks.state(st).block)
     } else {
         1.0
     };
     super::entity::move_ent(w, e);
-    let f = (block_friction * 0.91) as f64;
-    let vy = if gravity { e.vel[1] - 0.08 } else { e.vel[1] };
-    e.vel = [e.vel[0] * f, vy * 0.98f32 as f64, e.vel[2] * f];
-    // At rest on the ground every further tick repeats the same state
-    // (vy settles at -0.0784): sleep until the block below changes.
-    if e.on_ground && e.vel[0] == 0.0 && e.vel[2] == 0.0 {
+    if fluid.in_water() {
+        e.vel = [e.vel[0] * 0.8, (if gravity { e.vel[1] - 0.02 } else { e.vel[1] }) * 0.8, e.vel[2] * 0.8];
+    } else if fluid.in_lava() {
+        e.vel = [e.vel[0] * 0.5, (if gravity { e.vel[1] - 0.02 } else { e.vel[1] }) * 0.5, e.vel[2] * 0.5];
+    } else {
+        let f = (block_friction * 0.91) as f64;
+        let vy = if gravity { e.vel[1] - 0.08 } else { e.vel[1] };
+        e.vel = [e.vel[0] * f, vy * 0.98f32 as f64, e.vel[2] * f];
+    }
+    if !in_fluid && e.on_ground && e.vel[0] == 0.0 && e.vel[2] == 0.0 {
         e.asleep = true;
     }
 }
@@ -401,7 +408,16 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             match ename {
                 "wolf" | "cat" => put(&mut c, "CollarColor", Tag::Byte(mob.collar_color as i8)),
                 "snow_golem" => put(&mut c, "Pumpkin", Tag::bool(mob.snow_pumpkin)),
-                "pufferfish" => put(&mut c, "PuffState", Tag::Int(i32::from(mob.puff_state))),
+                "pufferfish" => {
+                    put(&mut c, "PuffState", Tag::Int(i32::from(mob.puff_state)));
+                    if mob.behavior.is_from_bucket() { put(&mut c, "FromBucket", Tag::bool(true)); }
+                }
+                "axolotl" | "cod" | "salmon" | "tropical_fish" | "tadpole" => {
+                    if mob.behavior.is_from_bucket() { put(&mut c, "FromBucket", Tag::bool(true)); }
+                }
+                "endermite" => put(&mut c, "Lifetime", Tag::Int(mob.no_action_time)),
+                "bee" => put(&mut c, "HasNectar", Tag::bool((mob.bee_flags & super::entity::ai::behaviors::passive::BEE_FLAG_HAS_NECTAR) != 0)),
+                "turtle" => put(&mut c, "HasEgg", Tag::bool(mob.behavior.turtle_has_egg())),
                 "villager" => {
                     if let Some(m) = mob.merchant.as_deref() {
                         put(
@@ -493,12 +509,46 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
         Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
             put(&mut c, "dangerous", Tag::bool(*dangerous));
         }
-        Kind::Throwable { .. }
-        | Kind::HurtingProj { .. }
+        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::LargeFireball { power }, .. } => {
+            put(&mut c, "ExplosionPower", Tag::Byte(*power as i8));
+        }
+        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::FireworkRocket { lifetime, shot_at_angle, .. }, .. } => {
+            put(&mut c, "Life", Tag::Int(e.age));
+            put(&mut c, "LifeTime", Tag::Int(i32::from(*lifetime)));
+            put(&mut c, "ShotAtAngle", Tag::bool(*shot_at_angle));
+        }
+        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::EvokerFangs { warmup, .. }, .. } => {
+            put(&mut c, "Warmup", Tag::Int(i32::from(*warmup)));
+        }
+        Kind::Throwable { kind, .. } => {
+            if !m.extra.as_ref().is_some_and(|x| x.get("Item").is_some()) {
+                let item_name = match kind {
+                    super::projectile::ThrowableKind::Snowball => Some("snowball"),
+                    super::projectile::ThrowableKind::Egg => Some("egg"),
+                    super::projectile::ThrowableKind::EnderPearl => Some("ender_pearl"),
+                    super::projectile::ThrowableKind::ExperienceBottle => Some("experience_bottle"),
+                    super::projectile::ThrowableKind::SplashPotion(_) => Some("splash_potion"),
+                    super::projectile::ThrowableKind::LingeringPotion(_) => Some("lingering_potion"),
+                    super::projectile::ThrowableKind::LlamaSpit => None,
+                };
+                if let Some(name) = item_name.and_then(|n| rine_data::get().items.id(n)) {
+                    put(&mut c, "Item", Stack::of(name as u16, 1).to_nbt());
+                }
+            }
+        }
+        Kind::HurtingProj { .. }
         | Kind::SpecialProj { .. }
         | Kind::Boat(_)
         | Kind::Utility(_)
         | Kind::Other { .. } => {}
+    }
+    if matches!(e.kind, Kind::Arrow { .. } | Kind::Throwable { .. } | Kind::HurtingProj { .. } | Kind::SpecialProj { .. }) {
+        if !m.extra.as_ref().is_some_and(|x| x.get("HasBeenShot").is_some()) {
+            put(&mut c, "HasBeenShot", Tag::bool(e.age > 0));
+        }
+        if e.age > 2 && !m.extra.as_ref().is_some_and(|x| x.get("LeftOwner").is_some()) {
+            put(&mut c, "LeftOwner", Tag::bool(true));
+        }
     }
     let mut out = Tag::Compound(c);
     for (k, v) in m.extra.iter().flat_map(Tag::entries) {
@@ -594,46 +644,18 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
         }
         Kind::Mob(mob) => {
             own = &[
-                "Health",
-                "HurtTime",
-                "DeathTime",
-                "NoAI",
-                "PersistenceRequired",
-                "LeftHanded",
-                "Age",
-                "IsBaby",
-                "powered",
-                "Fuse",
-                "ExplosionRadius",
-                "ignited",
-                "Size",
-                "Sheared",
-                "Color",
-                "CollarColor",
-                "Sitting",
-                "Owner",
-                "Pumpkin",
-                "PuffState",
-                "RabbitType",
-                "Variant",
-                "CanPickUpLoot",
-                "equipment",
-                "drop_chances",
-                "VillagerData",
-                "VillagerDataFinalized",
-                "Xp",
-                "FoodLevel",
-                "LastRestock",
-                "LastGossipDecay",
-                "RestocksToday",
-                "Gossips",
-                "Offers",
-                "DespawnDelay",
+                "Health", "HurtTime", "DeathTime", "TicksFrozen", "NoAI", "PersistenceRequired", "LeftHanded",
+                "Age", "IsBaby", "powered", "Fuse", "ExplosionRadius", "ignited", "Size", "Sheared", "Color",
+                "CollarColor", "Sitting", "Owner", "Pumpkin", "PuffState", "FromBucket", "Lifetime", "HasNectar",
+                "HasEgg", "HomePos", "RabbitType", "Variant", "CanPickUpLoot", "equipment", "drop_chances",
+                "VillagerData", "VillagerDataFinalized", "Xp", "FoodLevel", "LastRestock", "LastGossipDecay",
+                "RestocksToday", "Gossips", "Offers", "DespawnDelay",
             ];
             let prof = super::entity::ai::mobs::profile(ty_id);
             mob.health = t.get("Health").and_then(Tag::as_float).unwrap_or(prof.max_health);
             mob.hurt_time = t.get_short_or("HurtTime", 0) as i32;
             mob.death_time = t.get_short_or("DeathTime", 0) as i32;
+            mob.ticks_frozen = t.get_int_or("TicksFrozen", 0).max(0);
             mob.dead = mob.health <= 0.0;
             mob.no_ai = t.get_bool_or("NoAI", false);
             mob.persistence_required = t.get_bool_or("PersistenceRequired", false);
@@ -684,7 +706,25 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                     mob.collar_color = (t.get("CollarColor").and_then(Tag::as_byte).unwrap_or(14) as u8).min(15);
                 }
                 "snow_golem" => mob.snow_pumpkin = t.get_bool_or("Pumpkin", true),
-                "pufferfish" => mob.puff_state = t.get_int_or("PuffState", 0).clamp(0, 2) as u8,
+                "pufferfish" => {
+                    mob.puff_state = t.get_int_or("PuffState", 0).clamp(0, 2) as u8;
+                    if t.get_bool_or("FromBucket", false) { mob.behavior.set_from_bucket(true); }
+                }
+                "axolotl" | "cod" | "salmon" | "tropical_fish" | "tadpole" => {
+                    if t.get_bool_or("FromBucket", false) { mob.behavior.set_from_bucket(true); }
+                }
+                "endermite" => mob.no_action_time = t.get_int_or("Lifetime", 0).max(0),
+                "bee" => {
+                    if t.get_bool_or("HasNectar", false) {
+                        mob.bee_flags |= super::entity::ai::behaviors::passive::BEE_FLAG_HAS_NECTAR;
+                    }
+                }
+                "turtle" => {
+                    mob.behavior.set_turtle_has_egg(t.get_bool_or("HasEgg", false));
+                    if let Some(Tag::IntArray(a)) = t.get("HomePos") {
+                        if a.len() >= 3 { mob.behavior.set_turtle_home_pos([a[0], a[1], a[2]]); }
+                    }
+                }
                 "villager" => {
                     if let Some(m) = mob.merchant.as_deref_mut() {
                         if let Some(vd) = t.get("VillagerData") {
@@ -756,26 +796,12 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             mc.load_nbt(t);
         }
         Kind::AreaEffectCloud(cloud) => {
-            own = &[
-                "Age",
-                "Duration",
-                "WaitTime",
-                "ReapplicationDelay",
-                "DurationOnUse",
-                "RadiusOnUse",
-                "RadiusPerTick",
-                "Radius",
-                "Owner",
-                "custom_particle",
-                "potion_contents",
-                "potion_duration_scale",
-            ];
+            own = &["Age", "Duration", "WaitTime", "ReapplicationDelay", "DurationOnUse", "RadiusOnUse", "RadiusPerTick", "Radius", "Owner", "custom_particle", "potion_contents", "potion_duration_scale"];
             cloud.load_nbt(t, &mut e.age);
         }
         Kind::Throwable { kind, .. } => {
-            if matches!(kind, super::projectile::ThrowableKind::SplashPotion(_) | super::projectile::ThrowableKind::LingeringPotion(_)) {
-                own = &["Item"];
-                if let Some(st) = t.get("Item").and_then(Stack::from_nbt) {
+            if let Some(st) = t.get("Item").and_then(Stack::from_nbt) {
+                if matches!(kind, super::projectile::ThrowableKind::SplashPotion(_) | super::projectile::ThrowableKind::LingeringPotion(_)) {
                     let (contents, scale) = st.potion_contents();
                     let (pr, _custom) = crate::potion::PotionRef::from_contents(&contents, scale);
                     match kind {
@@ -783,8 +809,8 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                         super::projectile::ThrowableKind::LingeringPotion(r) => *r = pr,
                         _ => {}
                     }
-                    e.spawn_meta = Some(crate::out::frame(crate::out::Meta::new(e.eid).item(8, &st).finish()));
                 }
+                e.spawn_meta = Some(crate::out::frame(crate::out::Meta::new(e.eid).item(8, &st).finish()));
             }
         }
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => {
@@ -819,6 +845,20 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
         Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
             own = &["dangerous"];
             *dangerous = t.get_bool_or("dangerous", false);
+        }
+        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::LargeFireball { power }, .. } => {
+            own = &["ExplosionPower"];
+            *power = t.get("ExplosionPower").and_then(Tag::as_byte).unwrap_or(1).clamp(0, 127) as u8;
+        }
+        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::FireworkRocket { lifetime, shot_at_angle, .. }, .. } => {
+            own = &["Life", "LifeTime", "ShotAtAngle"];
+            e.age = t.get_int_or("Life", 0).max(0);
+            *lifetime = t.get_int_or("LifeTime", 20).clamp(1, i16::MAX as i32) as i16;
+            *shot_at_angle = t.get_bool_or("ShotAtAngle", false);
+        }
+        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::EvokerFangs { warmup, .. }, .. } => {
+            own = &["Warmup"];
+            *warmup = t.get_int_or("Warmup", 0).clamp(0, i16::MAX as i32) as i16;
         }
         Kind::HurtingProj { .. }
         | Kind::SpecialProj { .. }

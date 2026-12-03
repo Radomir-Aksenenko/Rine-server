@@ -17,11 +17,13 @@ use std::sync::OnceLock;
 
 pub mod decoration;
 pub mod display;
+#[allow(unused_imports)]
 pub use decoration::{
     aabb_intersects, dir_2d, dir_step, has_block_collision, is_diode_block, painting_variant_id_by_name,
-    painting_variant_info, painting_variant_name, ArmorStandHurtOut, ArmorStandPose, ArmorStandState, HangingSnap,
-    PaintingState, AS_FLAG_MARKER, AS_FLAG_NO_BASEPLATE, AS_FLAG_SHOW_ARMS, AS_FLAG_SMALL, AS_SLOT_CHEST,
-    AS_SLOT_FEET, AS_SLOT_HEAD, AS_SLOT_LEGS, AS_SLOT_MAINHAND, AS_SLOT_OFFHAND,
+    painting_variant_info, painting_variant_name, ArmorStandDamageOut, ArmorStandHurtOut, ArmorStandPistonReaction,
+    ArmorStandPose, ArmorStandState, HangingSnap, PaintingState, AS_FLAG_MARKER, AS_FLAG_NO_BASEPLATE,
+    AS_FLAG_SHOW_ARMS, AS_FLAG_SMALL, AS_SLOT_CHEST, AS_SLOT_FEET, AS_SLOT_HEAD, AS_SLOT_LEGS, AS_SLOT_MAINHAND,
+    AS_SLOT_OFFHAND,
 };
 #[allow(unused_imports)]
 pub use display::{

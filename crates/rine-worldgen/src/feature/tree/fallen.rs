@@ -21,7 +21,7 @@ pub struct FallenTree {
 impl FallenTree {
     pub fn compile(cfg: &Value, c: &mut TreeCompile) -> Result<FallenTree, String> {
         let trunk_provider = c.provider(&cfg["trunk_provider"])?;
-        let mut decs = |k: &str, c: &mut TreeCompile| -> Result<Vec<TreeDecorator>, String> {
+        let decs = |k: &str, c: &mut TreeCompile| -> Result<Vec<TreeDecorator>, String> {
             cfg[k].as_array().ok_or_else(|| format!("fallen {k}"))?.iter().map(|d| TreeDecorator::parse(d, c)).collect()
         };
         Ok(FallenTree {

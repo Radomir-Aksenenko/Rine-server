@@ -9,6 +9,7 @@ pub mod control;
 pub mod behaviors;
 pub mod fluid;
 pub mod goals;
+#[allow(unused_imports)]
 pub use goals::types as goal_types;
 pub mod misc_ent;
 pub mod mobs;
@@ -28,7 +29,7 @@ use self::goals::{
     register_default_goals, tick_selector, GoalMob, GoalSelector, MobTarget, PlayerIndex, ProjectileShot,
 };
 use self::mobs::{next_f32, next_int, profile, MobArchetype, ROLE_IRON_GOLEM, ROLE_VILLAGER};
-use self::path_type::{table, BlockLookup, ChunkBlockCache, PT_CLIMBABLE, PT_COBWEB};
+use self::path_type::{table, BlockLookup, ChunkBlockCache, PT_CLIMBABLE};
 use self::pathfind::{PathRequest, PathResult};
 use self::spatial::MobSpatialGrid;
 use crate::out;
@@ -371,7 +372,7 @@ impl MobState {
                 ^ ((m.data.level as u64) << 24)
                 ^ ((m.data_finalized as u64) << 31);
         }
-        h ^= self.behavior.meta_hash().rotate_left(17);
+        h ^= self.behavior.meta_hash().rotate_left(17) ^ ((self.ticks_frozen as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
         h
     }
 
@@ -384,6 +385,10 @@ impl MobState {
             .get(self.ty as usize)
             .map_or("", |e| e.name.as_str());
         let mut wrote = false;
+        if !only_non_default || self.ticks_frozen > 0 {
+            b = b.varint(7, self.ticks_frozen);
+            wrote = true;
+        }
         let emit_tv = |b: out::Meta, w: &mut bool, idx: u8, ser: i32, val: i32| -> out::Meta {
             if !only_non_default || val != 0 { *w = true; b.typed_varint(idx, ser, val) } else { b }
         };
@@ -1087,47 +1092,50 @@ pub fn tick_mob(
     }
 
     // 4. Special archetype timers (Creeper, Chicken egg, Wither regen/invuln, Witch heal, Villager Iron Golem farm)
-    if prof.archetype == MobArchetype::Creeper {
-        mob.old_swell = mob.swell;
-        if mob.ignited {
-            mob.swell_dir = 1;
+    if prof.archetype == MobArchetype::WitherBoss && difficulty == 0 {
+        *removed = true;
+        return out;
+    }
+    if !mob.no_ai {
+        if prof.archetype == MobArchetype::Creeper {
+            mob.old_swell = mob.swell;
+            if mob.ignited { mob.swell_dir = 1; }
+            mob.swell = (mob.swell + mob.swell_dir as i32).max(0);
+            if mob.swell >= mob.max_swell {
+                mob.swell = mob.max_swell;
+                *removed = true;
+                out.explode = Some(*pos);
+                return out;
+            }
+        } else if prof.archetype == MobArchetype::Chicken && !mob.is_baby {
+            mob.egg_time -= 1;
+            if mob.egg_time <= 0 {
+                out.lay_egg = true;
+                mob.egg_time = 6000 + next_int(&mut mob.rng, 6000);
+            }
+        } else if prof.archetype == MobArchetype::WitherBoss {
+            if let Some(w) = mob.wither.as_deref_mut() {
+                let wout = wither::tick_wither_step(cache, w, eid, *pos, vel, rot, mob.y_body_rot, eye_height as f64, &mut mob.health, mob.max_health, mob.target, &mut mob.rng, players, mobs_grid, tick, difficulty, rules.mob_griefing);
+                out.wither_spawn_explode = wout.spawn_explode;
+                out.wither_spawn_sound = wout.spawn_sound;
+                out.wither_break_blocks = wout.break_blocks;
+                out.wither_side_shots = wout.side_shots;
+            }
+        } else if prof.archetype == MobArchetype::Witch && tick % 60 == 0 && mob.health < mob.max_health {
+            mob.health = (mob.health + 4.0).min(mob.max_health);
+        } else if prof.archetype == MobArchetype::Villager && mob.golem_cooldown == 0 {
+            let needed = if mob.panic_ticks > 0 && tick % 20 == 0 { 3 } else if tick % 200 == 0 { 5 } else { 0 };
+            if needed > 0 {
+                let mut nearby = 1usize;
+                mobs_grid.for_each_in_radius(*pos, 10.0, ROLE_VILLAGER, eid, |_, _| nearby += 1);
+                if nearby >= needed && mobs_grid.nearest_matching(*pos, 16.0, ROLE_IRON_GOLEM, 0, eid, None).is_none() {
+                    out.summon_golem = true;
+                    mob.golem_cooldown = 600;
+                }
+            }
+        } else if mob_name == "elder_guardian" && ((tick as i64 + eid as i64) % 1200) == 0 {
+            out.elder_effect = true;
         }
-        mob.swell += mob.swell_dir as i32;
-        if mob.swell < 0 {
-            mob.swell = 0;
-        }
-        if mob.swell >= mob.max_swell {
-            mob.swell = mob.max_swell;
-            *removed = true;
-            out.explode = Some(*pos);
-            return out;
-        }
-    } else if prof.archetype == MobArchetype::Chicken && !mob.is_baby {
-        mob.egg_time -= 1;
-        if mob.egg_time <= 0 {
-            out.lay_egg = true;
-            mob.egg_time = 6000 + next_int(&mut mob.rng, 6000);
-        }
-    } else if prof.archetype == MobArchetype::WitherBoss {
-        if difficulty == 0 { *removed = true; return out; }
-        if let Some(w) = mob.wither.as_deref_mut() {
-            let wout = wither::tick_wither_step(cache, w, eid, *pos, vel, rot, mob.y_body_rot, eye_height as f64, &mut mob.health, mob.max_health, mob.target, &mut mob.rng, players, mobs_grid, tick, difficulty, rules.mob_griefing);
-            out.wither_spawn_explode = wout.spawn_explode;
-            out.wither_spawn_sound = wout.spawn_sound;
-            out.wither_break_blocks = wout.break_blocks;
-            out.wither_side_shots = wout.side_shots;
-        }
-    } else if prof.archetype == MobArchetype::Witch && tick % 60 == 0 && mob.health < mob.max_health {
-        mob.health = (mob.health + 4.0).min(mob.max_health);
-    } else if prof.archetype == MobArchetype::Villager && mob.panic_ticks > 0 && mob.golem_cooldown == 0 && tick % 20 == 0 {
-        let mut nearby_villagers = 1usize;
-        mobs_grid.for_each_in_radius(*pos, 10.0, ROLE_VILLAGER, eid, |_, _| nearby_villagers += 1);
-        if nearby_villagers >= 3 && mobs_grid.nearest_matching(*pos, 16.0, ROLE_IRON_GOLEM, 0, eid, None).is_none() {
-            out.summon_golem = true;
-            mob.golem_cooldown = 600;
-        }
-    } else if mob_name == "elder_guardian" && ((tick as i64 + eid as i64) % 1200) == 0 {
-        out.elder_effect = true;
     }
 
     let tb = table();
@@ -1267,12 +1275,17 @@ pub fn tick_mob(
     }
 
     // Vanilla `Entity.isInWall` (suffocation) + `LivingEntity.aiStep` (powder snow freezing)
-    if !invulnerable && !mob.dead && fluid::mob_is_suffocating(cache, *pos, width, eye_height) {
+    if !invulnerable
+        && !mob.dead
+        && !systems::equip::is_suffocation_exempt(mob.ty)
+        && systems::equip::is_in_wall_box(|x, y, z| cache.get_block(x, y, z), *pos, width, eye_height)
+    {
         let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "in_wall", None, None, tick);
         if hr.took_full && out.hurt_event.is_none() { out.hurt_event = Some("in_wall"); }
         if hr.died { out.died = true; return out; }
     }
-    let freeze_dmg = fluid::mob_tick_freezing(cache, *pos, feet_st, eye_height, mob_name, mob.equip.as_deref(), &mut mob.ticks_frozen, mob.fire_ticks > 0, tick, rules.freeze_damage);
+    let leather_worn = systems::equip::mob_has_freeze_immune_wearable(mob.equip.as_deref());
+    let freeze_dmg = fluid::mob_tick_freezing(cache, *pos, feet_st, eye_height, mob_name, leather_worn, &mut mob.ticks_frozen, mob.fire_ticks > 0, tick, rules.freeze_damage);
     if freeze_dmg > 0.0 && !invulnerable {
         let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, freeze_dmg, "freeze", None, None, tick);
         if hr.took_full && out.hurt_event.is_none() { out.hurt_event = Some("freeze"); }
@@ -1543,6 +1556,9 @@ pub fn tick_mob(
         if prof.archetype != MobArchetype::Shulker && prof.archetype != MobArchetype::AquaticSquid {
             let eff_speed = mob.active_effects.as_deref().map_or(1.0, |fx| fx.speed_multiplier());
             mob.nav.tick(*pos, width as f32, prof.movement_speed * eff_speed, &mut mob.move_ctrl);
+            if let Some(sb) = mob.nav.take_pending_block_change().or_else(|| mob.nav.step_doors(cache, *pos, prof.can_open_doors)) {
+                if out.set_block.is_none() { out.set_block = Some(sb); }
+            }
             out.path_req = mob.nav.build_request(ent_idx, *pos, width as f32, height as f32, prof);
 
             let baby_speed = if mob.is_baby { prof.baby_speed_mult } else { 1.0 };
@@ -1554,7 +1570,9 @@ pub fn tick_mob(
             } else {
                 1.0
             };
-            let move_speed = prof.movement_speed * baby_speed * land_mult * cold_mult * slow_mult * eff_speed * bout.speed_mult.unwrap_or(1.0);
+            let move_speed = (prof.movement_speed * baby_speed * land_mult * cold_mult * slow_mult * eff_speed * bout.speed_mult.unwrap_or(1.0)
+                + systems::equip::freeze_speed_penalty(mob.ticks_frozen))
+                .max(0.0);
             if prof.archetype == MobArchetype::Guardian {
                 tick_guardian_move_control(mob, eid, tick, *pos, vel, &mut rot[0], move_speed);
             } else {

@@ -256,7 +256,7 @@ pub fn anvil_should_wear(fall_distance: f64, rand_0_to_1: f32) -> bool {
 /// Vanilla `FallingBlockEntity.tick` fast-motion concrete-powder water clip:
 /// when a concrete powder moves fast (`vel_sq > 1.0`), sample along `prev -> next` for water
 /// so it solidifies at the water cell instead of tunneling through thin water.
-pub fn water_clip_step(st: u16, prev: [f64; 3], next: [f64; 3], get: impl Fn(BlockPos) -> u16) -> Option<BlockPos> {
+pub fn water_clip_step(st: u16, prev: [f64; 3], next: [f64; 3], mut get: impl FnMut(BlockPos) -> u16) -> Option<BlockPos> {
     if super::beh(st) != Beh::ConcretePowder {
         return None;
     }

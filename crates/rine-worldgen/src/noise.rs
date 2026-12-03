@@ -110,6 +110,7 @@ impl GradientBase {
         self.perms[(x & 0xFF) as usize] as i32
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn grad(&self, x: i32) -> (f32, f32, f32) {
         GRADIENT_F32[(self.perms[(x & 0xFF) as usize] & 15) as usize]

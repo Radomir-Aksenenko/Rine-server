@@ -282,6 +282,10 @@ pub fn change_dimension(
     if old_dim == DimensionId::End && target_dim != DimensionId::End {
         g.dragon_fight.remove_player(g.players[slot].as_mut());
     }
+    // Vanilla `Entity.removeAfterChangingDimensions` / `Leashable`: detach entities leashed to this player in `old_dim`.
+    if let Some(player_uuid) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.uuid) {
+        release_leashes_held_by_player(g, player_uuid, old_dim);
+    }
 
     // 2. Ensure target destination chunk exists so the player lands safely on solid ground.
     let target_cp = ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32);
@@ -392,7 +396,117 @@ pub fn change_dimension(
     }
 }
 
-/// Moves a non-player entity (and recursively any passengers) cleanly into `target_dim` at `(pos, vel, rot)`.
+/// Vanilla 26.3 `Entity.getDimensionChangingDelay()` (`Entity.java:3705`, `Player.java:414`,
+/// `VehicleEntity.java:139`, `Projectile.java:548`).
+pub(crate) fn dimension_changing_delay(g: &Game, e: &super::entity::Ent) -> i32 {
+    use super::entity::Kind;
+    match &e.kind {
+        Kind::Boat(_) | Kind::Minecart(_) => 10,
+        Kind::Arrow { .. } | Kind::Throwable { .. } | Kind::HurtingProj { .. } | Kind::SpecialProj { .. } => 2,
+        _ => {
+            let first_is_player = g
+                .entities
+                .passengers
+                .get(&e.eid)
+                .and_then(|ps| ps.first().copied())
+                .is_some_and(|peid| g.players.iter().flatten().any(|p| p.eid == peid));
+            if first_is_player { 10 } else { 300 }
+        }
+    }
+}
+
+/// Vanilla 26.3 `Entity.canTeleport(from, to)` (`Entity.java:4450-4461`): blocks vehicles
+/// carrying an uncredited `ServerPlayer` passenger from leaving The End via End Portal.
+pub(crate) fn can_teleport_tree(g: &Game, root_eid: i32, from_dim: DimensionId, to_dim: DimensionId) -> bool {
+    if from_dim != DimensionId::End || to_dim != DimensionId::Overworld {
+        return true;
+    }
+    let mut stack = vec![root_eid];
+    let mut i = 0;
+    while i < stack.len() && stack.len() < 32 {
+        let cur = stack[i];
+        i += 1;
+        if let Some(plist) = g.entities.passengers.get(&cur) {
+            for &peid in plist {
+                if g.players.iter().flatten().any(|p| p.eid == peid && !p.seen_credits) {
+                    return false;
+                }
+                if !stack.contains(&peid) {
+                    stack.push(peid);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn spawn_lead_drop(g: &mut Game, dim: DimensionId, pos: [f64; 3]) {
+    if !g.rules.bool("entity_drops") {
+        return;
+    }
+    static LEAD_ITEM: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static ITEM_TY: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let lead_id = *LEAD_ITEM.get_or_init(|| rine_data::get().items.by_name("lead").map_or(0, |i| i.id));
+    let item_ty = *ITEM_TY.get_or_init(|| rine_data::get().entities.id("item").unwrap_or(0) as u16);
+    if lead_id == 0 {
+        return;
+    }
+    let eid = g.alloc_eid();
+    let mut item = super::entity::Ent::new(
+        eid,
+        uuid::Uuid::new_v4(),
+        item_ty,
+        super::entity::Kind::Item { stack: crate::stack::Stack::new(lead_id, 1), pickup_delay: 10, health: 5 },
+        [pos[0], pos[1] + 0.25, pos[2]],
+        [0.0, 0.1, 0.0],
+    );
+    item.dim = dim;
+    g.entities.spawn(item);
+}
+
+/// Detaches any Vanilla 26.3 `"leash"` / legacy `"Leash"` NBT on `eid`, emitting
+/// `C_SET_ENTITY_LINK(eid, 0)` and dropping a `minecraft:lead` item in `old_dim`.
+fn drop_entity_leash(g: &mut Game, eid: i32, old_dim: DimensionId, old_pos: [f64; 3]) {
+    let mut was_leashed = false;
+    if let Some(meta) = g.ent_meta.get_mut(&eid) {
+        if let Some(rine_protocol::nbt::Tag::Compound(entries)) = meta.extra.as_mut() {
+            let before = entries.len();
+            entries.retain(|(k, _)| k != "leash" && k != "Leash");
+            was_leashed = entries.len() != before;
+        }
+    }
+    if was_leashed {
+        let unlink = super::entity::ai::systems::riding::entity_link_frame(eid, 0);
+        g.entities.extra.push((eid, unlink));
+        spawn_lead_drop(g, old_dim, old_pos);
+    }
+}
+
+/// Detaches all entities in `old_dim` whose `"leash"` NBT targets `holder_uuid`.
+fn release_leashes_held_by_player(g: &mut Game, holder_uuid: uuid::Uuid, old_dim: DimensionId) {
+    if g.ent_meta.is_empty() {
+        return;
+    }
+    let mut to_drop: Vec<(i32, [f64; 3])> = Vec::new();
+    for e in &g.entities.list {
+        if e.removed || e.dim != old_dim {
+            continue;
+        }
+        let Some(extra) = g.ent_meta.get(&e.eid).and_then(|m| m.extra.as_ref()) else { continue };
+        let Some(tag) = extra.get("leash").or_else(|| extra.get("Leash")) else { continue };
+        if super::entity::ai::systems::riding::LeashManager::parse_leash_nbt(tag) == Some(Ok(holder_uuid)) {
+            to_drop.push((e.eid, e.pos));
+        }
+    }
+    for (eid, pos) in to_drop {
+        drop_entity_leash(g, eid, old_dim, pos);
+    }
+}
+
+/// Moves a non-player entity (and recursively its full passenger tree — both mobs and players —
+/// preserving relative offsets/rotations per Vanilla `Entity.teleportCrossDimension` /
+/// `calculatePassengerTransition`, dropping leashes across dimensions, and applying Vanilla
+/// `getDimensionChangingDelay`) cleanly into `target_dim` at `(pos, vel, rot)`.
 pub fn teleport_entity_dimension(
     g: &mut Game,
     eid: i32,
@@ -402,7 +516,10 @@ pub fn teleport_entity_dimension(
     rot: [f32; 2],
 ) {
     let Some(idx) = g.entities.slot_of(eid) else { return };
-    let old_dim = g.entities.list[idx].dim;
+    let (old_dim, root_old_pos, root_old_rot) = {
+        let root = &g.entities.list[idx];
+        (root.dim, root.pos, root.rot)
+    };
     let mut moved: Vec<i32> = vec![eid];
     let mut cursor = 0usize;
     while cursor < moved.len() && moved.len() < 32 {
@@ -416,42 +533,97 @@ pub fn teleport_entity_dimension(
             }
         }
     }
+
+    // Snapshot relative offsets, rotation deltas, per-entity cooldown delays, and player slots.
+    struct NodeMove {
+        eid: i32,
+        player_slot: Option<usize>,
+        old_pos: [f64; 3],
+        off: [f64; 3],
+        drot: [f32; 2],
+        delay: i32,
+    }
+    let mut nodes: Vec<NodeMove> = Vec::with_capacity(moved.len());
+    for &meid in &moved {
+        if let Some((slot, p)) = g
+            .players
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| o.as_ref().filter(|p| p.eid == meid).map(|p| (i, p)))
+        {
+            let off = [p.pos[0] - root_old_pos[0], p.pos[1] - root_old_pos[1], p.pos[2] - root_old_pos[2]];
+            let drot = [p.yaw - root_old_rot[0], p.pitch - root_old_rot[1]];
+            nodes.push(NodeMove { eid: meid, player_slot: Some(slot), old_pos: p.pos, off, drot, delay: 10 });
+        } else if let Some(mi) = g.entities.slot_of(meid) {
+            let e = &g.entities.list[mi];
+            let off = [e.pos[0] - root_old_pos[0], e.pos[1] - root_old_pos[1], e.pos[2] - root_old_pos[2]];
+            let drot = [e.rot[0] - root_old_rot[0], e.rot[1] - root_old_rot[1]];
+            let delay = dimension_changing_delay(g, e);
+            nodes.push(NodeMove { eid: meid, player_slot: None, old_pos: e.pos, off, drot, delay });
+        }
+    }
+
     if old_dim != target_dim {
-        let rm_frame = out::frame(out::remove_entities(&moved));
-        for p in g.players.iter_mut().flatten() {
-            let mut removed_any = false;
-            for &meid in &moved {
-                if p.tracked.remove(&meid) {
-                    removed_any = true;
+        let non_player_eids: Vec<i32> = nodes.iter().filter(|n| n.player_slot.is_none()).map(|n| n.eid).collect();
+        if !non_player_eids.is_empty() {
+            let rm_frame = out::frame(out::remove_entities(&non_player_eids));
+            for p in g.players.iter_mut().flatten() {
+                let mut removed_any = false;
+                for &meid in &non_player_eids {
+                    if p.tracked.remove(&meid) {
+                        removed_any = true;
+                    }
+                }
+                if removed_any {
+                    p.out.push(rm_frame.clone());
                 }
             }
-            if removed_any {
-                p.out.push(rm_frame.clone());
+        }
+        for n in &nodes {
+            if n.player_slot.is_none() {
+                drop_entity_leash(g, n.eid, old_dim, n.old_pos);
             }
         }
     }
+
     let cp = ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32);
     let tick = g.tick;
     g.dim_world_mut(target_dim).ensure_chunk(cp, tick);
-    for &meid in &moved {
-        if let Some(mi) = g.entities.slot_of(meid) {
+
+    for n in &nodes {
+        let dst = [pos[0] + n.off[0], pos[1] + n.off[1], pos[2] + n.off[2]];
+        let dst_rot = [rot[0] + n.drot[0], rot[1] + n.drot[1]];
+        if let Some(slot) = n.player_slot {
+            if old_dim != target_dim {
+                if let Some(p) = g.player(slot) {
+                    p.portal_cooldown = 10;
+                }
+                change_dimension(g, slot, target_dim, dst, dst_rot[0], dst_rot[1], KEEP_ALL_DATA, true, false);
+                if let Some(p) = g.player(slot) {
+                    p.vel = vel;
+                    p.portal_cooldown = 10;
+                }
+            } else if let Some(p) = g.player(slot) {
+                p.fall_distance = 0.0;
+                p.vel = vel;
+                p.portal_cooldown = 10;
+                p.teleport(dst[0], dst[1], dst[2], dst_rot[0], dst_rot[1]);
+            }
+        } else if let Some(mi) = g.entities.slot_of(n.eid) {
             let e = &mut g.entities.list[mi];
-            if e.eid == meid && !e.removed {
+            if e.eid == n.eid && !e.removed {
                 e.dim = target_dim;
-                e.pos = pos;
-                e.sent_pos = pos;
+                e.pos = dst;
+                e.sent_pos = dst;
                 e.vel = vel;
                 e.sent_vel = vel;
-                e.rot = rot;
-                e.portal_cooldown = 300;
-                g.entities.fresh.push(meid);
+                e.rot = dst_rot;
+                e.portal_cooldown = n.delay;
+                g.entities.fresh.push(n.eid);
             }
         }
-        if old_dim != target_dim {
-            let unlink = super::entity::ai::systems::riding::entity_link_frame(meid, 0);
-            g.entities.extra.push((meid, unlink));
-        }
     }
+
     for &meid in &moved {
         if let Some(plist) = g.entities.passengers.get(&meid) {
             if !plist.is_empty() {

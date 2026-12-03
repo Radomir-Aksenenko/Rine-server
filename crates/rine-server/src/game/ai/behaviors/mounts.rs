@@ -123,7 +123,7 @@ impl CamelBehavior {
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
-        let out = BehaviorTickOut::default();
+        let mut out = BehaviorTickOut::default();
         if self.dash_cooldown > 0 {
             self.dash_cooldown -= 1;
             if self.dash_cooldown == 0 {
@@ -345,7 +345,7 @@ impl EquineBehavior {
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
-        let out = BehaviorTickOut::default();
+        let mut out = BehaviorTickOut::default();
         if self.mouth_counter > 0 {
             self.mouth_counter += 1;
             if self.mouth_counter > 30 {
@@ -521,7 +521,7 @@ impl LlamaBehavior {
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
-        let out = BehaviorTickOut::default();
+        let mut out = BehaviorTickOut::default();
         if ctx.no_ai {
             return out;
         }

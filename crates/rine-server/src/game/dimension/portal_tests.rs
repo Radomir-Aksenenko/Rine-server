@@ -375,3 +375,199 @@ fn stale_request_cancelled_and_anchor_tickets_use_anchor_radius() {
     assert!(!w.chunks.contains_key(&far), "cancelled chunk must not be generated or loaded");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave1_falling_anvil_mob_suffocation_freezing_passengers_and_nametag() {
+    rine_data::init();
+    let d = rine_data::get();
+
+    // 1. Default explosion_tick_budget is false (strict vanilla same-tick blasts)
+    assert!(!crate::config::Config::default().explosion_tick_budget);
+
+    // 2. Mob suffocation (`in_wall`) & freezing (`powder_snow`, stray immunity, blaze 5.0 dmg)
+    let (mut g, _, _, dir) = test_game("wave1");
+    g.world.ensure_chunk(ChunkPos::new(0, 0), 0);
+    let stone = d.blocks.default_state("minecraft:stone");
+    let powder = d.blocks.default_state("minecraft:powder_snow");
+    g.world.set_block(BlockPos::new(4, 65, 4), stone);
+    g.world.set_block(BlockPos::new(8, 64, 8), powder);
+    {
+        let mut cache = crate::game::entity::ai::path_type::ChunkBlockCache::new(&g.world);
+        assert!(crate::game::entity::ai::fluid::mob_is_suffocating(&mut cache, [4.5, 64.0, 4.5], 0.6, 1.62));
+        assert!(!crate::game::entity::ai::fluid::mob_is_suffocating(&mut cache, [8.5, 64.0, 8.5], 0.6, 1.62));
+
+        let mut tf = 139;
+        let dmg_z = crate::game::entity::ai::fluid::mob_tick_freezing(&mut cache, [8.5, 64.0, 8.5], powder, 1.62, "zombie", false, &mut tf, false, 40, true);
+        assert_eq!(tf, 140);
+        assert!((dmg_z - 1.0).abs() < 1e-6);
+
+        let mut tf_stray = 0;
+        let dmg_s = crate::game::entity::ai::fluid::mob_tick_freezing(&mut cache, [8.5, 64.0, 8.5], powder, 1.62, "stray", false, &mut tf_stray, false, 40, true);
+        assert_eq!(tf_stray, 0);
+        assert_eq!(dmg_s, 0.0);
+
+        let mut tf_blaze = 139;
+        let dmg_b = crate::game::entity::ai::fluid::mob_tick_freezing(&mut cache, [8.5, 64.0, 8.5], powder, 1.62, "blaze", false, &mut tf_blaze, false, 40, true);
+        assert!((dmg_b - 5.0).abs() < 1e-6);
+    }
+
+    // 3. Recursive Passengers NBT round-trip + Vehicle & Passenger portal travel
+    let boat_ty = d.entities.id("oak_boat").unwrap() as u16;
+    let zom_ty = d.entities.id("zombie").unwrap() as u16;
+    let boat_eid = g.alloc_eid();
+    let zom_eid = g.alloc_eid();
+    g.entities.spawn(crate::game::entity::Ent::new(boat_eid, uuid::Uuid::new_v4(), boat_ty, crate::game::entity_data::other_kind(boat_ty), [2.5, 64.0, 2.5], [0.0; 3]));
+    let mut zom = crate::game::entity::Ent::new(zom_eid, uuid::Uuid::new_v4(), zom_ty, crate::game::entity_data::other_kind(zom_ty), [2.5, 64.0, 2.5], [0.0; 3]);
+    zom.vehicle_eid = boat_eid;
+    g.entities.spawn(zom);
+    g.entities.passengers.entry(boat_eid).or_default().push(zom_eid);
+
+    let snap = crate::game::entity_data::snapshot_chunk_entities_in(&g.entities, &g.ent_meta, DimensionId::Overworld, [ChunkPos::new(0, 0)]);
+    let (_, tags) = snap.into_iter().next().unwrap();
+    assert_eq!(tags.len(), 1, "passenger must be nested under vehicle, not duplicated at top level");
+    assert_eq!(tags[0].get_list("Passengers").len(), 1, "vehicle NBT must embed Passengers list");
+
+    // Reload into fresh Entities and verify passenger link restored
+    let mut ents2 = crate::game::entity::Entities::default();
+    let mut meta2 = ahash::AHashMap::new();
+    let mut next_id = 100;
+    crate::game::entity_data::spawn_loaded_entities_in(&mut ents2, &mut next_id, &mut meta2, DimensionId::Overworld, vec![(ChunkPos::new(0, 0), tags)]);
+    assert_eq!(ents2.list.len(), 2, "boat + zombie passenger must both respawn");
+    let loaded_boat = ents2.list.iter().find(|e| e.ty == boat_ty).unwrap().eid;
+    let loaded_zom = ents2.list.iter().find(|e| e.ty == zom_ty).unwrap();
+    assert_eq!(loaded_zom.vehicle_eid, loaded_boat);
+    assert_eq!(ents2.passengers.get(&loaded_boat).map(|v| v.as_slice()), Some(&[loaded_zom.eid][..]));
+
+    // Cross-dimension portal teleport moves boat + passenger together
+    super::teleport_entity_dimension(&mut g, boat_eid, DimensionId::Nether, [10.5, 64.0, 10.5], [0.0; 3], [0.0; 2]);
+    assert_eq!(g.entities.get(boat_eid).unwrap().dim, DimensionId::Nether);
+    assert_eq!(g.entities.get(zom_eid).unwrap().dim, DimensionId::Nether);
+    assert_eq!(g.entities.get(zom_eid).unwrap().portal_cooldown, 300);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn portal_teleports_vehicle_with_mob_and_player_passengers_unleashes_and_respects_delays() {
+    use crate::game::entity::{ai::vehicle::{BoatState, MinecartKind, MinecartState}, ArrowKind, Ent, Kind};
+
+    let (mut g, slot, _rx, dir) = test_game("portal_passengers_leash");
+    let b = &rine_data::get().blocks;
+    let obs = b.default_state("minecraft:obsidian");
+
+    // Build an X-axis Overworld Nether portal at (80, 70, 0).
+    let ow_cp = ChunkPos::of_block(80, 0);
+    g.dim_world_mut(DimensionId::Overworld).ensure_chunk(ow_cp, 0);
+    {
+        let w = g.dim_world_mut(DimensionId::Overworld);
+        for x in 80..=83 {
+            for y in 70..=74 {
+                w.set_block(BlockPos::new(x, y, 0), 0);
+            }
+        }
+        for x in 80..=83 {
+            w.set_block(BlockPos::new(x, 70, 0), obs);
+            w.set_block(BlockPos::new(x, 74, 0), obs);
+        }
+        for y in 71..=73 {
+            w.set_block(BlockPos::new(80, y, 0), obs);
+            w.set_block(BlockPos::new(83, y, 0), obs);
+        }
+        assert!(portal::try_light_nether_portal(w, BlockPos::new(81, 71, 0)));
+    }
+
+    // 1. Minecart carrying a Zombie enters the portal -> both teleport to Nether, stay mounted,
+    //    and Minecart gets Vanilla `VehicleEntity.getDimensionChangingDelay() == 10`.
+    let cart_ty = rine_data::get().entities.id("minecart").unwrap() as u16;
+    let zombie_ty = rine_data::get().entities.id("zombie").unwrap() as u16;
+    let cart_eid = g.alloc_eid();
+    let zombie_eid = g.alloc_eid();
+    let mut cart = Ent::new(cart_eid, uuid::Uuid::new_v4(), cart_ty, Kind::Minecart(MinecartState::new(MinecartKind::Rideable)), [81.5, 71.1, 0.5], [0.0; 3]);
+    cart.dim = DimensionId::Overworld;
+    let mut zombie = Ent::new(zombie_eid, uuid::Uuid::new_v4(), zombie_ty, Kind::Other { living: true }, [81.5, 71.4, 0.5], [0.0; 3]);
+    zombie.dim = DimensionId::Overworld;
+    zombie.vehicle_eid = cart_eid;
+    g.entities.spawn(cart);
+    g.entities.spawn(zombie);
+    g.entities.passengers.insert(cart_eid, vec![zombie_eid]);
+
+    // 2. Leashed mob enters the portal -> leash NBT cleared & minecraft:lead dropped in Overworld.
+    let sheep_ty = rine_data::get().entities.id("sheep").unwrap() as u16;
+    let sheep_eid = g.alloc_eid();
+    let mut sheep = Ent::new(sheep_eid, uuid::Uuid::new_v4(), sheep_ty, Kind::Other { living: true }, [82.2, 71.1, 0.5], [0.0; 3]);
+    sheep.dim = DimensionId::Overworld;
+    g.entities.spawn(sheep);
+    let mut meta = crate::game::cmd::EntMeta::default();
+    meta.extra = Some(rine_protocol::nbt::Tag::compound().with("leash", rine_protocol::nbt::Tag::IntArray(vec![80, 72, 2])));
+    g.ent_meta.insert(sheep_eid, meta);
+
+    portal::tick(&mut g);
+
+    let cart_after = g.entities.get(cart_eid).expect("minecart still exists");
+    let zombie_after = g.entities.get(zombie_eid).expect("zombie passenger still exists");
+    assert_eq!(cart_after.dim, DimensionId::Nether, "minecart must teleport to Nether");
+    assert_eq!(zombie_after.dim, DimensionId::Nether, "mob passenger must teleport with minecart");
+    assert_eq!(g.entities.passengers.get(&cart_eid), Some(&vec![zombie_eid]), "passenger tree must stay mounted");
+    assert_eq!(cart_after.portal_cooldown, 10, "VehicleEntity.getDimensionChangingDelay() == 10");
+
+    let sheep_after = g.entities.get(sheep_eid).expect("leashed sheep still exists");
+    assert_eq!(sheep_after.dim, DimensionId::Nether);
+    assert_eq!(sheep_after.portal_cooldown, 300, "Entity.getDimensionChangingDelay() == 300");
+    assert!(g.ent_meta.get(&sheep_eid).and_then(|m| m.extra.as_ref()).and_then(|t| t.get("leash")).is_none(), "cross-dim portal must clear leash NBT");
+    let lead_id = rine_data::get().items.by_name("lead").unwrap().id;
+    assert!(
+        g.entities.list.iter().any(|e| !e.removed && e.dim == DimensionId::Overworld && matches!(&e.kind, Kind::Item { stack, .. } if stack.item == lead_id)),
+        "unleashed mob crossing dimension must drop a lead in Overworld"
+    );
+
+    // 3. Boat carrying a live Player enters the portal -> player is NOT split off independently
+    //    (`canUsePortal(false)`), both teleport to Nether together & remain mounted.
+    let boat_ty = rine_data::get().entities.id("oak_boat").unwrap() as u16;
+    let boat_eid = g.alloc_eid();
+    let peid = g.players[slot].as_ref().unwrap().eid;
+    {
+        let p = g.players[slot].as_mut().unwrap();
+        p.dim = DimensionId::Overworld;
+        p.pos = [81.5, 71.5, 0.5];
+        p.portal_cooldown = 0;
+        p.seen_credits = false;
+    }
+    let mut boat = Ent::new(boat_eid, uuid::Uuid::new_v4(), boat_ty, Kind::Boat(BoatState::new(false)), [81.5, 71.1, 0.5], [0.0; 3]);
+    boat.dim = DimensionId::Overworld;
+    g.entities.spawn(boat);
+    g.entities.passengers.insert(boat_eid, vec![peid]);
+
+    portal::tick(&mut g);
+
+    assert_eq!(g.entities.get(boat_eid).unwrap().dim, DimensionId::Nether, "boat must teleport to Nether");
+    assert_eq!(g.players[slot].as_ref().unwrap().dim, DimensionId::Nether, "player passenger must teleport with boat");
+    assert_eq!(g.entities.passengers.get(&boat_eid), Some(&vec![peid]), "player must remain mounted on boat");
+    assert_eq!(g.players[slot].as_ref().unwrap().portal_cooldown, 10, "Player.getDimensionChangingDelay() == 10");
+
+    // 4. Projectile delay == 2 (`Projectile.java:548`) & End->Overworld `can_teleport_tree` blocks uncredited player passenger.
+    let arrow_ty = rine_data::get().entities.id("arrow").unwrap() as u16;
+    let arrow = Ent::new(g.alloc_eid(), uuid::Uuid::new_v4(), arrow_ty, Kind::Arrow { kind: ArrowKind::Normal, owner_eid: 0, damage: 2.0, in_ground: false, in_ground_time: 0, pickup: 0, crit: false }, [0.0; 3], [0.0; 3]);
+    assert_eq!(super::dimension_changing_delay(&g, &arrow), 2);
+    assert!(!super::can_teleport_tree(&g, boat_eid, DimensionId::End, DimensionId::Overworld));
+    g.players[slot].as_mut().unwrap().seen_credits = true;
+    assert!(super::can_teleport_tree(&g, boat_eid, DimensionId::End, DimensionId::Overworld));
+
+    // 5. Projectile NBT roundtrip (`Owner`, `LeftOwner`, `HasBeenShot`, `Item`).
+    let sb_ty = rine_data::get().entities.id("snowball").unwrap() as u16;
+    let owner_uuid = uuid::Uuid::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00);
+    let mut sb = Ent::new(g.alloc_eid(), uuid::Uuid::new_v4(), sb_ty, Kind::Throwable { kind: crate::game::projectile::ThrowableKind::Snowball, owner_eid: 0 }, [1.0, 65.0, 1.0], [0.5, 0.1, 0.0]);
+    sb.age = 5;
+    let mut sb_meta = crate::game::cmd::EntMeta::default();
+    let in_tag = rine_protocol::nbt::Tag::compound()
+        .with("Owner", rine_protocol::nbt::uuid_tag(owner_uuid))
+        .with("LeftOwner", rine_protocol::nbt::Tag::bool(true))
+        .with("HasBeenShot", rine_protocol::nbt::Tag::bool(true))
+        .with("Item", crate::stack::Stack::of(rine_data::get().items.id("snowball").unwrap() as u16, 1).to_nbt());
+    crate::game::entity_data::apply_nbt(&mut sb, &mut sb_meta, &in_tag);
+    let saved_sb = crate::game::entity_data::save(&sb, Some(&sb_meta));
+    assert_eq!(saved_sb.get("Owner").and_then(rine_protocol::nbt::uuid_from_tag), Some(owner_uuid));
+    assert_eq!(saved_sb.get_bool_or("LeftOwner", false), true);
+    assert_eq!(saved_sb.get_bool_or("HasBeenShot", false), true);
+    assert!(saved_sb.get("Item").is_some(), "ThrowableItemProjectile must preserve Item NBT");
+    let _ = std::fs::remove_dir_all(&dir);
+}

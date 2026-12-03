@@ -385,9 +385,8 @@ impl<'a> ChunkBlockCache<'a> {
 #[inline]
 fn hazard_for(raw: PathType) -> Option<PathType> {
     match raw {
-        PathType::DamageFire => Some(PathType::DangerFire),
+        PathType::DamageFire | PathType::Lava => Some(PathType::DangerFire),
         PathType::DamageOther => Some(PathType::DangerOther),
-        PathType::Lava => Some(PathType::Lava),
         PathType::Water => Some(PathType::WaterBorder),
         PathType::DamageCautious => Some(PathType::DamageCautious),
         _ => None,
@@ -589,6 +588,25 @@ pub fn get_path_type_static<L: BlockLookup + ?Sized>(lookup: &mut L, x: i32, y: 
         pt = lookup.check_neighbors(tb, x, y, z);
     }
     pt
+}
+
+/// Vanilla `AmphibiousNodeEvaluator.getPathType`: classifies water cells touching a solid block as `WaterBorder`.
+#[inline]
+pub fn get_path_type_amphibious<L: BlockLookup + ?Sized>(lookup: &mut L, x: i32, y: i32, z: i32) -> PathType {
+    let tb = table();
+    let raw = tb.raw(lookup.get_block(x, y, z));
+    if raw == PathType::Water {
+        const DIRS: [(i32, i32, i32); 6] = [
+            (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+        ];
+        for (dx, dy, dz) in DIRS {
+            if tb.raw(lookup.get_block(x + dx, y + dy, z + dz)) == PathType::Blocked {
+                return PathType::WaterBorder;
+            }
+        }
+        return PathType::Water;
+    }
+    get_path_type_static(lookup, x, y, z)
 }
 
 /// Vanilla `WalkNodeEvaluator.getFloorLevel(BlockPos)`.

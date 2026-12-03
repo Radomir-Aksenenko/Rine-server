@@ -338,11 +338,11 @@ struct Hit {
     damage: f32,
 }
 
-/// Tick length the server aims for. Explosions get what the tick has left
-/// after the work already done (see `Game::tick_started`), minus the reserve
-/// for the work that still follows (tracking, streaming, flush). A giant chain
-/// that does not fit continues on later ticks: the blast front advances over
-/// a few ticks, and the world keeps ticking at 20 TPS.
+/// Optional non-vanilla blast budgeting (`Config::explosion_tick_budget`, default `false`).
+/// By default (`false`), `process_pending` resolves every pending explosion in the same tick
+/// to match vanilla 26.3 `ServerExplosion` timing. When opted in (`true`), blasts use only the
+/// remaining tick budget (`TICK_GOAL - elapsed - TAIL_RESERVE`, floor `MIN_BUDGET`) and defer
+/// overflow to later ticks so huge TNT chains keep the server near 20 TPS.
 const TICK_GOAL: std::time::Duration = std::time::Duration::from_millis(40);
 const TAIL_RESERVE: std::time::Duration = std::time::Duration::from_millis(8);
 const MIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
@@ -1364,6 +1364,67 @@ mod tests {
         assert_eq!(b.get_prop(g.world.get_block(door_lo.x, door_lo.y, door_lo.z), "open"), Some("true"));
         assert_eq!(b.get_prop(g.world.get_block(bulb_pos.x, bulb_pos.y, bulb_pos.z), "lit"), Some("true"));
         assert_eq!(b.get_prop(g.world.get_block(btn_pos.x, btn_pos.y, btn_pos.z), "powered"), Some("true"));
+    }
+
+    #[test]
+    fn process_pending_defaults_to_same_tick_and_respects_opt_in_budget() {
+        rine_data::init();
+        // 1. Default config (`explosion_tick_budget = false`) matches vanilla 26.3:
+        //    all queued blasts finish in the same tick even if the tick already exceeded TICK_GOAL.
+        assert!(!crate::config::Config::default().explosion_tick_budget);
+        let mut g = crate::game::redstone::game_tests::setup("expl_default_same_tick");
+        let o = crate::game::redstone::game_tests::origin(&g);
+        for _ in 0..300 {
+            g.pending_blasts.push_back([o.x as f64 + 0.5, 220.5, o.z as f64 + 0.5]);
+        }
+        g.tick_started = std::time::Instant::now() - std::time::Duration::from_millis(100);
+        process_pending(&mut g);
+        assert!(g.pending_blasts.is_empty(), "default vanilla mode must resolve all explosions in the same tick");
+
+        // 2. Opt-in `explosion_tick_budget = true` defers overflow past MIN_BUDGET/TICK_GOAL.
+        let dir = std::env::temp_dir().join(format!("rine-expl-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let config = crate::config::Config {
+            world_dir: dir.to_string_lossy().into_owned(),
+            plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            explosion_tick_budget: true,
+            ..crate::config::Config::default()
+        };
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let shared = std::sync::Arc::new(crate::net::Shared {
+            config,
+            online: std::sync::atomic::AtomicUsize::new(0),
+            new_players: new_tx,
+            wake: wake_tx,
+            config_frames: Vec::new(),
+        });
+        let mut gb = Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let cp = ChunkPos::new(0, 0);
+        let mut ch = rine_world::Chunk::new(cp);
+        let stone = rine_data::get().blocks.default_state("stone");
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 60..66 {
+                    ch.set_raw(x, y, z, stone);
+                }
+            }
+        }
+        ch.finish_bulk();
+        gb.world.chunks.insert(cp, ChunkSlot { chunk: Box::new(ch), frame: None, forget_frame: None, viewers: Vec::new(), idle_since: 0, uid: 1 });
+        gb.blast_ms = 50.0; // force batch size = 1 per iteration
+        for _ in 0..500 {
+            gb.pending_blasts.push_back([8.5, 65.5, 8.5]);
+        }
+        gb.tick_started = std::time::Instant::now() - std::time::Duration::from_millis(100);
+        process_pending(&mut gb);
+        assert!(
+            !gb.pending_blasts.is_empty() && gb.pending_blasts.len() < 500,
+            "opt-in explosion_tick_budget must make progress and defer overflow (remaining={})",
+            gb.pending_blasts.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

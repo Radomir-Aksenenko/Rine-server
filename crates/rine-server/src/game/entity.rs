@@ -1042,7 +1042,18 @@ pub fn tick(g: &mut Game) {
     if g.entities.mob_total > 0 {
         let max_cramming = g.rules.int("max_entity_cramming");
         let mut push_scratch = std::mem::take(&mut g.entities.push_scratch);
-        let cram_hits = ai::push::run_push_and_cramming(&mut g.entities.list, &g.players, Some(&sim_chunks), &mut push_scratch, max_cramming);
+        let (w_ow, w_ex) = (&g.world, &g.extra_worlds);
+        let cram_hits = ai::push::run_push_and_cramming_full(
+            &mut g.entities.list,
+            &g.players,
+            Some(&sim_chunks),
+            &mut push_scratch,
+            max_cramming,
+            |dim, pos| {
+                let w = match dim { rine_world::DimensionId::Overworld => w_ow, rine_world::DimensionId::Nether => &w_ex[0], rine_world::DimensionId::End => &w_ex[1] };
+                ai::push::is_climbable_block(rine_data::get().blocks.state(w.get_block(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32)).block)
+            },
+        );
         for &(ent_idx, dmg) in cram_hits {
             let tick_now = g.tick;
             let (eid, died) = {
@@ -1519,11 +1530,13 @@ pub fn tick(g: &mut Game) {
                         if prev_pos[1] > e.pos[1] { e.fall_dist += (prev_pos[1] - e.pos[1]) as f32; }
                         e.vel[1] *= 0.98;
                         let cell = BlockPos::new(e.pos[0].floor() as i32, e.pos[1].floor() as i32, e.pos[2].floor() as i32);
-                        let stuck = crate::game::blocks::falling::stuck_in_water(*state, cache.get_block(cell.x, cell.y, cell.z));
+                        let clipped = crate::game::blocks::falling::water_clip_step(*state, prev_pos, e.pos, |bp| worlds[e.dim.index()].get_block(bp.x, bp.y, bp.z));
+                        let stuck = clipped.is_some() || crate::game::blocks::falling::stuck_in_water(*state, cache.get_block(cell.x, cell.y, cell.z));
                         if ai::misc_ent::FallingBlockConfig::should_despawn_age(e.age) { e.removed = true; }
                         else if e.on_ground || stuck || e.pos[1] < e.dim.min_y() as f64 - 64.0 {
                             e.removed = true;
-                            fx.land.push((e.eid, BlockPos::new(cell.x, if stuck { cell.y } else { e.pos[1].round() as i32 }, cell.z), *state, e.dim, e.fall_dist));
+                            let land_bp = clipped.unwrap_or_else(|| BlockPos::new(cell.x, if stuck { cell.y } else { e.pos[1].round() as i32 }, cell.z));
+                            fx.land.push((e.eid, land_bp, *state, e.dim, e.fall_dist));
                         }
                     }
                     _ => {}

@@ -45,6 +45,7 @@ const SF_POWDER_SNOW: u32 = 1 << 20;
 const SF_NETHER_WART: u32 = 1 << 21;
 const SF_NETHER_BRICKS: u32 = 1 << 22;
 
+#[allow(unused_imports)]
 pub use super::systems::world_events::spawners::{
     collect_chunk_structure_boxes, moon_brightness, MobSpawnCost, PotentialCalculator, StructureBox,
     StructureOverrideKind, MOON_BRIGHTNESS_PER_PHASE,

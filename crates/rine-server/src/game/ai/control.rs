@@ -281,6 +281,10 @@ pub struct PathNavigation {
     pub avoid_sun: bool,
     /// Vanilla `WallClimberNavigation.pathToPosition` fallback for spiders.
     pub wall_target: Option<[i32; 3]>,
+    /// Currently opened wooden door tracked by `OpenDoorGoal` / `step_doors` so it closes once passed.
+    pub opened_door: Option<[i32; 3]>,
+    /// Pending door open/close or break block mutation emitted by navigation/door goals.
+    pub pending_block_change: Option<([i32; 3], u16)>,
 }
 
 impl Default for PathNavigation {
@@ -300,6 +304,8 @@ impl Default for PathNavigation {
             pending_req: None,
             avoid_sun: false,
             wall_target: None,
+            opened_door: None,
+            pending_block_change: None,
         }
     }
 }
@@ -312,6 +318,50 @@ impl PathNavigation {
                 None => true,
                 Some(p) => self.node_idx >= p.nodes.len(),
             }
+    }
+
+    #[inline]
+    pub fn take_pending_block_change(&mut self) -> Option<([i32; 3], u16)> {
+        self.pending_block_change.take()
+    }
+
+    /// Opens closed wooden doors along the active path when `can_open_doors`, and closes the
+    /// previously opened door once the mob moves past it (`DoorInteractGoal` / `OpenDoorGoal`).
+    pub fn step_doors<L: BlockLookup>(
+        &mut self,
+        lookup: &mut L,
+        pos: [f64; 3],
+        can_open_doors: bool,
+    ) -> Option<([i32; 3], u16)> {
+        if let Some(dp) = self.opened_door {
+            let dx = pos[0] - (dp[0] as f64 + 0.5);
+            let dz = pos[2] - (dp[2] as f64 + 0.5);
+            if dx * dx + dz * dz > 2.25 {
+                self.opened_door = None;
+                let st = lookup.get_block(dp[0], dp[1], dp[2]);
+                if let Some(closed) = super::sense::door_toggle_state(st, false) {
+                    return Some((dp, closed));
+                }
+            }
+        }
+        if !can_open_doors {
+            return None;
+        }
+        let path = self.path.as_ref()?;
+        let end = (self.node_idx + 2).min(path.nodes.len());
+        for i in self.node_idx..end {
+            let n = path.nodes[i];
+            let dx = pos[0] - (n.x as f64 + 0.5);
+            let dz = pos[2] - (n.z as f64 + 0.5);
+            if dx * dx + dz * dz <= 4.0 {
+                let st = lookup.get_block(n.x, n.y, n.z);
+                if let Some(open_st) = super::sense::door_toggle_state(st, true) {
+                    self.opened_door = Some([n.x, n.y, n.z]);
+                    return Some(([n.x, n.y, n.z], open_st));
+                }
+            }
+        }
+        None
     }
 
     pub fn stop(&mut self) {
@@ -351,15 +401,7 @@ impl PathNavigation {
     ) -> Option<PathRequest> {
         let (target, reach_range, _, avoid_sun) = self.pending_req.take()?;
         let mut params = MobPathParams::for_dims(width, height, prof.max_fall_dist, prof.step_height);
-        params.can_float = prof.can_float;
-        params.nav_mode = prof.nav_mode;
-        if params.nav_mode == super::path_type::NavMode::Amphibious {
-            params.malus[super::path_type::PathType::Water as usize] = 0.0;
-            params.malus[super::path_type::PathType::Walkable as usize] = 6.0;
-            params.malus[super::path_type::PathType::WaterBorder as usize] = 4.0;
-        } else if params.nav_mode == super::path_type::NavMode::Swim {
-            params.malus[super::path_type::PathType::Water as usize] = 0.0;
-        }
+        params.apply_profile_malus(prof);
         let follow = prof.follow_range.max(16.0);
         Some(PathRequest {
             ent_idx,

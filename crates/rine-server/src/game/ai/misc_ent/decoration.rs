@@ -604,10 +604,34 @@ impl Default for ArmorStandPose {
     }
 }
 
+/// Vanilla `PushReaction` for `ArmorStand.getPistonPushReaction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmorStandPistonReaction {
+    /// Normal armor stands can be pushed by pistons (`PushReaction.NORMAL`).
+    Normal,
+    /// Marker armor stands ignore piston pushes (`PushReaction.IGNORE`).
+    Ignore,
+}
+
 #[derive(Clone, Debug)]
 pub enum ArmorStandHurtOut {
     Ignored,
     Wobble,
+    Broken {
+        stand_drop: Option<Stack>,
+        equip_drops: Vec<Stack>,
+        show_particles: bool,
+    },
+}
+
+/// Full outcome of `ArmorStand.hurtServer` across all damage sources (including non-lethal fire/burn).
+#[derive(Clone, Debug)]
+pub enum ArmorStandDamageOut {
+    Ignored,
+    Wobble,
+    Damaged {
+        ignite_ticks: i32,
+    },
     Broken {
         stand_drop: Option<Stack>,
         equip_drops: Vec<Stack>,
@@ -870,12 +894,135 @@ impl ArmorStandState {
         ArmorStandHurtOut::Broken { stand_drop, equip_drops, show_particles: true }
     }
 
+    /// `ArmorStand.getPistonPushReaction`: `isMarker() ? IGNORE : NORMAL`.
+    #[inline]
+    pub fn piston_push_reaction(&self) -> ArmorStandPistonReaction {
+        if self.is_marker() {
+            ArmorStandPistonReaction::Ignore
+        } else {
+            ArmorStandPistonReaction::Normal
+        }
+    }
+
+    /// Returns `true` if a piston can push this armor stand (`!isMarker()`).
+    #[inline]
+    pub fn can_be_pushed_by_piston(&self) -> bool {
+        !self.is_marker()
+    }
+
+    /// `ArmorStand.isIgnoringBlockTriggers`: `this.isMarker()`.
+    #[inline]
+    pub fn is_ignoring_block_triggers(&self) -> bool {
+        self.is_marker()
+    }
+
+    /// `ArmorStand.ignoreExplosion`: `!explosion.shouldAffectBlocklikeEntities() || this.isInvisible()`.
+    #[inline]
+    pub fn ignores_explosion(&self, affects_blocklike_entities: bool) -> bool {
+        !affects_blocklike_entities || self.is_invisible()
+    }
+
     /// `ArmorStand.hurtServer` for explosions (`IS_EXPLOSION` -> `brokenByAnything`).
     pub fn hurt_by_explosion(&mut self, invulnerable: bool, entity_drops: bool) -> Option<Vec<Stack>> {
-        if self.is_marker() || self.is_invisible() || invulnerable {
+        self.hurt_by_explosion_with_kind(invulnerable, entity_drops, true)
+    }
+
+    /// `ArmorStand.hurtServer` + `ignoreExplosion` for typed explosions (e.g. wind charges pass `affects_blocklike_entities = false`).
+    pub fn hurt_by_explosion_with_kind(
+        &mut self,
+        invulnerable: bool,
+        entity_drops: bool,
+        affects_blocklike_entities: bool,
+    ) -> Option<Vec<Stack>> {
+        if self.is_marker() || self.ignores_explosion(affects_blocklike_entities) || invulnerable {
             return None;
         }
         Some(self.drain_equipment_drops(entity_drops))
+    }
+
+    /// Full Vanilla 26.3 `ArmorStand.hurtServer` covering `BYPASSES_INVULNERABILITY`, `MOB_GRIEFING`,
+    /// `IS_EXPLOSION`, `IGNITES_ARMOR_STANDS`, `BURNS_ARMOR_STANDS`, `ALWAYS_KILLS_ARMOR_STANDS`,
+    /// and `CAN_BREAK_ARMOR_STAND`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hurt_by_damage_source(
+        &mut self,
+        cause: &str,
+        tick: u64,
+        invulnerable: bool,
+        mob_griefing: bool,
+        attacker_is_mob: bool,
+        creative: bool,
+        may_build: bool,
+        entity_drops: bool,
+        fire_ticks: &mut i32,
+        custom_name: Option<&Tag>,
+    ) -> ArmorStandDamageOut {
+        if !mob_griefing && attacker_is_mob {
+            return ArmorStandDamageOut::Ignored;
+        }
+        // `DamageTypeTags.BYPASSES_INVULNERABILITY` kills unconditionally (even marker/invisible/invulnerable).
+        if matches!(cause, "out_of_world" | "generic_kill") {
+            self.slots = [Stack::EMPTY, Stack::EMPTY, Stack::EMPTY, Stack::EMPTY, Stack::EMPTY, Stack::EMPTY];
+            return ArmorStandDamageOut::Broken { stand_drop: None, equip_drops: Vec::new(), show_particles: false };
+        }
+        if invulnerable || self.is_invisible() || self.is_marker() {
+            return ArmorStandDamageOut::Ignored;
+        }
+        // `DamageTypeTags.IS_EXPLOSION` (`explosion`, `player_explosion`, `fireworks`, `bad_respawn_point`)
+        if matches!(cause, "explosion" | "player_explosion" | "fireworks" | "bad_respawn_point") {
+            let equip_drops = self.drain_equipment_drops(entity_drops);
+            return ArmorStandDamageOut::Broken { stand_drop: None, equip_drops, show_particles: false };
+        }
+        // `DamageTypeTags.IGNITES_ARMOR_STANDS` (`in_fire`, `campfire`)
+        if matches!(cause, "in_fire" | "campfire") {
+            if *fire_ticks > 0 {
+                return self.cause_damage(0.15, entity_drops);
+            }
+            *fire_ticks = 100;
+            return ArmorStandDamageOut::Damaged { ignite_ticks: 100 };
+        }
+        // `DamageTypeTags.BURNS_ARMOR_STANDS` (`on_fire`)
+        if cause == "on_fire" && self.health > 0.5 {
+            return self.cause_damage(4.0, entity_drops);
+        }
+        // `DamageTypeTags.CAN_BREAK_ARMOR_STAND` & `ALWAYS_KILLS_ARMOR_STANDS`
+        let allow_incremental = matches!(cause, "player_attack" | "mace_smash" | "spear" | "player_explosion");
+        let should_kill = matches!(cause, "arrow" | "trident" | "fireball" | "wither_skull" | "wind_charge");
+        if !allow_incremental && !should_kill {
+            return ArmorStandDamageOut::Ignored;
+        }
+        if !may_build {
+            return ArmorStandDamageOut::Ignored;
+        }
+        if creative {
+            self.slots = [Stack::EMPTY, Stack::EMPTY, Stack::EMPTY, Stack::EMPTY, Stack::EMPTY, Stack::EMPTY];
+            return ArmorStandDamageOut::Broken { stand_drop: None, equip_drops: Vec::new(), show_particles: true };
+        }
+        if tick.saturating_sub(self.last_hit) > 5 && !should_kill {
+            self.last_hit = tick;
+            return ArmorStandDamageOut::Wobble;
+        }
+        let stand_drop = if entity_drops {
+            let mut s = Stack::new(armor_stand_item_id(), 1);
+            if let Some(cn) = custom_name {
+                s.set_component_nbt(components::ids().custom_name, cn.clone());
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let equip_drops = self.drain_equipment_drops(entity_drops);
+        ArmorStandDamageOut::Broken { stand_drop, equip_drops, show_particles: true }
+    }
+
+    fn cause_damage(&mut self, dmg: f32, entity_drops: bool) -> ArmorStandDamageOut {
+        self.health -= dmg;
+        if self.health <= 0.5 {
+            let equip_drops = self.drain_equipment_drops(entity_drops);
+            ArmorStandDamageOut::Broken { stand_drop: None, equip_drops, show_particles: false }
+        } else {
+            ArmorStandDamageOut::Damaged { ignite_ticks: 0 }
+        }
     }
 
     fn drain_equipment_drops(&mut self, entity_drops: bool) -> Vec<Stack> {
@@ -1205,6 +1352,49 @@ mod tests {
         assert_eq!(loaded.slots[AS_SLOT_HEAD].item, helm_id);
         assert!(loaded.encode_spawn_meta(20).is_some());
         assert!(loaded.encode_spawn_equipment_raw(20).is_some());
+
+        // 7. Piston push reaction, wind_charge vs TNT explosion, fire/burn, arrow instant-kill, mob_griefing, void
+        let mut normal_stand = ArmorStandState::new();
+        assert_eq!(normal_stand.piston_push_reaction(), ArmorStandPistonReaction::Normal);
+        assert!(normal_stand.can_be_pushed_by_piston() && !normal_stand.is_ignoring_block_triggers());
+        assert!(normal_stand.ignores_explosion(false), "wind_charge (blocklike=false) must be ignored");
+        assert!(normal_stand.hurt_by_explosion_with_kind(false, true, false).is_none());
+
+        let mut marker_stand = ArmorStandState::new();
+        marker_stand.set_flag(AS_FLAG_MARKER, true);
+        assert_eq!(marker_stand.piston_push_reaction(), ArmorStandPistonReaction::Ignore);
+        assert!(!marker_stand.can_be_pushed_by_piston() && marker_stand.is_ignoring_block_triggers());
+
+        // `BYPASSES_INVULNERABILITY` breaks even marker/invulnerable stands
+        let mut ft = 0;
+        assert!(matches!(
+            marker_stand.hurt_by_damage_source("out_of_world", 10, true, true, false, false, false, true, &mut ft, None),
+            ArmorStandDamageOut::Broken { stand_drop: None, .. }
+        ));
+
+        // `IGNITES_ARMOR_STANDS` + `BURNS_ARMOR_STANDS`
+        let mut burn_stand = ArmorStandState::new();
+        burn_stand.health = 4.2;
+        assert!(matches!(
+            burn_stand.hurt_by_damage_source("in_fire", 10, false, true, false, false, true, true, &mut ft, None),
+            ArmorStandDamageOut::Damaged { ignite_ticks: 100 }
+        ));
+        assert_eq!(ft, 100);
+        assert!(matches!(
+            burn_stand.hurt_by_damage_source("on_fire", 11, false, true, false, false, true, true, &mut ft, None),
+            ArmorStandDamageOut::Broken { stand_drop: None, .. }
+        ));
+
+        // `ALWAYS_KILLS_ARMOR_STANDS` (arrow breaks in 1 hit without wobble); `mob_griefing=false` blocks mob attacker
+        let mut arrow_stand = ArmorStandState::new();
+        assert!(matches!(
+            arrow_stand.hurt_by_damage_source("arrow", 50, false, false, true, false, true, true, &mut ft, None),
+            ArmorStandDamageOut::Ignored
+        ));
+        assert!(matches!(
+            arrow_stand.hurt_by_damage_source("arrow", 50, false, true, false, false, true, true, &mut ft, None),
+            ArmorStandDamageOut::Broken { stand_drop: Some(_), .. }
+        ));
     }
 
     #[test]

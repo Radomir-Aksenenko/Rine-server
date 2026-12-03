@@ -1080,13 +1080,14 @@ pub fn mob_is_suffocating<L: BlockLookup>(cache: &mut L, pos: [f64; 3], width: f
 
 /// Vanilla `LivingEntity.aiStep` powder-snow freeze tick for mobs. Returns freeze damage if due.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn mob_tick_freezing<L: BlockLookup>(
     cache: &mut L,
     pos: [f64; 3],
     feet_st: u16,
     eye_height: f32,
     mob_name: &str,
-    equip: Option<&super::systems::equip::MobEquip>,
+    leather_worn: bool,
     ticks_frozen: &mut i32,
     on_fire: bool,
     tick: u64,
@@ -1102,12 +1103,6 @@ pub fn mob_tick_freezing<L: BlockLookup>(
     let in_powder = blocks.block_of(feet_st).id == ps_blk
         || blocks.block_of(cache.get_block(bx, (pos[1] + eye_height as f64).floor() as i32, bz)).id == ps_blk;
     let immune_type = matches!(mob_name, "stray" | "polar_bear" | "snow_golem" | "wither");
-    let leather_worn = equip.is_some_and(|eq| {
-        eq.slots[2..6].iter().any(|s| {
-            !s.is_empty()
-                && rine_data::get().items.get(s.item).is_some_and(|i| i.name.starts_with("minecraft:leather_"))
-        })
-    });
     crate::game::survival::freeze_tick(ticks_frozen, in_powder, !immune_type && !leather_worn, on_fire);
     if *ticks_frozen >= 140 && (tick % 40) == 0 && freeze_damage_rule {
         if matches!(mob_name, "blaze" | "magma_cube" | "strider") { 5.0 } else { 1.0 }

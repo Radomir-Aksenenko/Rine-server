@@ -25,9 +25,10 @@
     `create()`. `builtin::*` = стандартные ошибки Brigadier.
     `lit(v)` делает аргумент перевода из числа/строки (`translatableEscape`).
     `java_double(f64)`, `java_float(f32)` печатают числа как Java.
-  - `args/mod.rs`: `ArgType` (62 парсера) и `Arg` (значения). Значения не
+  - `args/mod.rs`: `ArgType` (62 парсера), `ParseEnv` (права и динамические реестры датапаков) и `Arg` (значения). Значения не
     зависят от источника: селекторы и координаты разрешаются при исполнении.
-  - `args/*.rs`: парсеры. Каждая функция-заглушка описана doc-комментарием.
+  - `args/*.rs`: парсеры с валидацией кодеков (компоненты предметов, текстовые компоненты, частицы, inline `ResourceOrId`).
+  - `suggest.rs`: серверный автодополнитель (селекторы, свойства блоков, компоненты предметов, NBT-пути, теги, провайдеры).
   - `lang.rs`: английские строки (`lang::plain(&Text)` = `getString()`).
 - `crates/rine-protocol/src/text.rs`: `Text` (как ванильный `Component`):
   `Text::plain(s)`, `Text::key("k")`, `Text::tr("k", vec![args])`,
@@ -35,20 +36,23 @@
   `.on_click(click_suggest(..))`, `.on_hover(hover_text(&t))`, `.insertion()`.
   Сообщения игроку всегда `Text::tr` с ванильным ключом, не готовая строка.
 - `crates/rine-server/src/game/cmd/`:
-  - `mod.rs`: `Commands` (реестр исполнителей), `Ctx` (контекст исполнителя),
+  - `mod.rs`: `Commands` (реестр исполнителей, 10-корзинный кэш разбора по `(level, selectors_allowed)`, opt-in integrated/dev/plugin команды), `Ctx` (контекст исполнителя),
     `perform(g, src, line)`, `report_parse_error`, `EntMeta`.
   - `exec.rs`: очередь исполнения (порт `ExecutionContext`), `Callback`,
-    `Frame`, `Mods`, `Function`, `queue_command`, `queue_function`.
+    `Frame`, `Mods`, `Function`, `TraceCallbacks`, `queue_command`, `queue_function`.
   - `source.rs`: `Source` (= `CommandSourceStack`), `Output`.
   - `feedback.rs`: `send_success`, `send_failure`, `send_system`,
     `display_name(g, eid)`, `player_display_name(g, slot)`,
     `entity_type_id(g, eid)`, `item_description_id(item)`.
-  - `select.rs`: селекторы и разрешение текста: `find_entities`,
+  - `select.rs`: селекторы (включая `advancements=`, `predicate=`, per-world RNG) и разрешение текста: `find_entities`,
     `find_players`, `entity_pos`, `entity_rot`, `scoreboard_name`,
     `plain_name`, `text_from_tag`, `resolve_text`, `join_names`.
+  - `packs.rs` и `datapack_store.rs`: фоновая загрузка папок и `.zip`-датапаков, валидация `pack.mcmeta` (`min_format`/`max_format`/`overlays`/`filter`/`features`), 8 `RELOADABLE_REGISTRIES`, 51 `WORLD_REGISTRIES` + `dimension`, 34 реестра тегов и `C_UPDATE_TAGS` в Play.
+  - `cmdblock.rs`: командные блоки и `command_block_minecart`.
+  - `suggest_bridge.rs`: сбор живого `SuggestEnv` для `S_COMMAND_SUGGESTION`.
   - `rules.rs`: игровые правила, `g.rules.bool("send_command_feedback")`,
     `g.rules.int("max_block_modifications")`.
-  - `commands/<имя>.rs`: исполнители, один модуль на ванильный класс.
+  - `commands/`: исполнители сгруппированы по доменам (`core/`, `entity_ops/`, `flow/`, `item_ops/`, `misc/`, `players/`, `scoreboard/`, `world.rs`, `mod.rs`).
 
 ## Как пишется исполнитель
 
@@ -104,14 +108,12 @@ fn other_fn(x: &mut Ctx) -> CmdResult<i32> {
   `g.find_player(name)`, `g.by_eid: eid → слот`. В `Player`: `name`, `uuid`,
   `eid`, `pos`, `yaw`, `pitch`, `gamemode`, `health`, `food`, `inv`,
   `p.msg(&text)`, `p.send(packet)`, `p.teleport(x, y, z, yaw, pitch)`.
-- Сущности: `g.entities.get(eid)`, `g.entities.list` (`Ent`: `eid`, `uuid`,
-  `kind` = Item/Tnt/Falling, `pos`, `vel`, `removed`). Спавн:
-  `entity::spawn_item`, `spawn_tnt`, `spawn_falling`. Удалить: `removed = true`.
-  Мобов пока нет.
+- Сущности: `g.entities.get(eid)`, `g.entities.list` (`Ent`: `eid`, `uuid`, `dim`,
+  `kind` = `Mob`/`Item`/`Tnt`/`Falling`/`Projectile`/`Boat`/`Minecart`/`Other`, `pos`, `vel`, `removed`). Спавн:
+  `entity::spawn_*` / `commands::entity_ops::summon`. Урон/смерть мобов маршрутизируются через `entity::ai::systems::effects::hurt_mob_by_idx` (а не прямое выставление `removed = true`).
 - Метаданные для команд (теги, имя, ...): `g.ent_meta: HashMap<eid, EntMeta>`.
-- Мир: `g.world.get_block(x, y, z) -> u16`,
-  `g.world.set_block(BlockPos::new(x, y, z), state) -> old` (изменения уходят
-  клиентам пачкой по секциям сами), `g.world.is_loaded(x, z)`.
+- Мир (мульти-измерения): используйте `g.dim_world(x.src.dim_id())` / `g.dim_world_mut(x.src.dim_id())` (вместо прямого `g.world`, который относится только к Overworld):
+  `w.get_block(x, y, z) -> u16`, `w.set_block(BlockPos::new(x, y, z), state) -> old` (изменения уходят клиентам пачкой по секциям), `w.is_loaded(x, z)`.
   Блоки: `rine_data::get().blocks` (`parse_state`, `default_state`,
   `block_of(state).name`, `get_prop`, `with_prop`).
 - Время: `g.day_time`, `g.tick`. Спавн: `g.spawn`.
@@ -126,9 +128,9 @@ fn other_fn(x: &mut Ctx) -> CmdResult<i32> {
 
 - Состояние подсистемы: структура `State` в своём модуле, лежит в
   `g.cs.<модуль>` (`g.cs.scoreboard`, `g.cs.world`, `g.cs.effect`,
-  `g.cs.bossbar`, `g.cs.stopwatch`, `g.cs.storage`). Поля в `State` добавляйте
-  сами, `game/mod.rs` и `commands/mod.rs` не трогайте: модули и `register`
-  уже подключены.
+  `g.cs.bossbar`, `g.cs.stopwatch`, `g.cs.storage`, `g.cs.datapack`,
+  `g.cs.gametest`, `g.cs.profiling`, `g.cs.recipes`, `g.cs.dialog`, `g.cs.dev`).
+  Не храните состояние команд в глобальных `static Mutex` или `thread_local!`.
 - Узлы дерева с одинаковым содержимым общие (так их шлёт ванильный пакет):
   у такого узла один путь в `tree.json`, и исполнитель вешается на этот
   путь. Какая ветка была выбрана, узнавайте по литералам стадии `x.lit(i)`.
@@ -136,32 +138,21 @@ fn other_fn(x: &mut Ctx) -> CmdResult<i32> {
   `python -c "import json;[print(n['path']) for n in json.load(open('crates/rine-command/assets/tree.json')) if n['exec'] and n['path'].split()[0]=='ИМЯ']"`.
 - После редиректа (`execute ... run`) у стадии нет литерала `execute`, но
   у обычных команд `x.lit(0)` всегда имя команды.
-- Покрытие: `cargo test -p rine-server registry_paths_valid -- --nocapture`
-  печатает, сколько путей без исполнителя (по командам). Ваши команды
-  должны пропасть из списка `missing`.
-- Сущности кроме игроков: только предметы, TNT и падающие блоки. Мобов нет.
-  Где ванильная команда работает с мобами (атрибуты, эффекты, урон), делайте
-  для игроков и тех сущностей, что есть; для остальных ведите себя как
-  ваниль с сущностью без этой возможности (обычно ошибка
-  `...failed.entity`/пропуск цели).
-- Пакеты клиенту: ищите готовые в `crates/rine-server/src/out.rs`; нового нет,
-  добавьте функцию в свой модуль (не в `out.rs`), id из
-  `rine_protocol::ids::play`.
+- Покрытие: `cargo test -p rine-server --bin rine registry_paths_valid -- --nocapture`
+  проверяет, что все пути `tree.json` имеют исполнители.
+- Живые сущности и мобы: команды атрибутов, эффектов, урона, зачарований, экипировки, `/ride` и `execute on` поддерживают как игроков, так и живых мобов (`Kind::Mob`); для неживых сущностей возвращайте ванильную ошибку (`...failed.entity` / пропуск цели).
+- Пакеты клиенту: используйте готовые конструкторы в `crates/rine-server/src/out.rs`, id из `rine_protocol::ids::play`.
 
 ## Правила
 
 1. Портировать с исходников, не по памяти. Ключи переводов, порядок
    аргументов перевода, коды возврата и условия ошибок как в Java.
 2. Сообщение `sendSuccess(..., true)` идёт админам через `x.success(t, true)`.
-3. Не паниковать в исполнителях (сервер собран с `panic = "abort"`).
-4. Горячие пути без лишних аллокаций и строковых сравнений в циклах; массовые
-   изменения блоков через `g.world.set_block` (они пакуются по секциям).
-5. Трогать только назначенные файлы. Новое общее состояние: в своём модуле,
-   поле в `Game` добавить можно (одна строка в `game/mod.rs`), но сообщите.
-6. Комментарии в коде на английском, коротко, без длинных тире.
-7. Проверка: `cargo test -p rine-command` и `cargo check -p rine-server`
-   (из корня). Порт 25565 занят, тестовый сервер только на других портах.
-8. В конце: закоммитить в свою ветку (`git add <свои файлы>`, сообщение
-   `feat(commands): ...` по-английски с
-   `Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>`), коротко
-   отчитаться: что сделано, что не удалось, что не проверено.
+3. Не паниковать в исполнителях (сервер собран с `panic = "abort"`): возвращайте `CmdError`.
+4. Горячие пути без синхронного I/O, лишних аллокаций и строковых сравнений в циклах; массовые
+   изменения блоков через `w.set_block` (они пакуются по секциям).
+5. Комментарии в коде на английском, коротко. Документы и тексты для игроков на русском.
+6. Проверка: `cargo test -p rine-command -p rine-plugin -p rine-server`,
+   `deslop-please --lang rust --allow .deslop-please.allow`.
+   Порт 25565 занят, тестовый сервер только на других портах.
+7. Коммит: `feat(commands): ...` по-английски с `Co-Authored-By`, только свои файлы.

@@ -6,7 +6,7 @@
 //! - `EndPortalBlock` (`EndPlatformFeature` at `(100, 48, 0)` + return to respawn / End credits)
 //! - `EndGatewayBlock` (main island <-> outer islands teleportation + 40t cooldown)
 
-use super::{change_dimension, teleport_entity_dimension, KEEP_ALL_DATA};
+use super::{can_teleport_tree, change_dimension, dimension_changing_delay, teleport_entity_dimension, KEEP_ALL_DATA};
 use crate::game::world::World;
 use crate::game::Game;
 use crate::out;
@@ -20,6 +20,7 @@ pub const PORTAL_GATEWAY: u8 = 3;
 
 /// `ServerLevel.END_SPAWN_POINT` = `(100, 50, 0)` (platform floor at `y = 48`, player feet at `y = 49.0`).
 pub const END_PLATFORM_ORIGIN: BlockPos = BlockPos { x: 100, y: 49, z: 0 };
+const PLAYER_PORTAL_COOLDOWN_TICKS: i32 = 10;
 const PORTAL_COOLDOWN_TICKS: i32 = 300;
 const LEVEL_EVENT_END_PORTAL_SPAWN: i32 = 1038;
 const NETHER_SEARCH_RADIUS: i32 = 16;
@@ -1016,12 +1017,17 @@ pub fn tick(g: &mut Game) {
     }
     let mut actions = Vec::new();
     for slot in 0..g.players.len() {
-        let Some((dim, pos, dead, won_game, gamemode, seen_credits)) = g.player(slot).map(|p| {
-            (p.dim, p.pos, p.dead, p.won_game, p.gamemode, p.seen_credits)
+        let Some((peid, dim, pos, dead, won_game, gamemode, seen_credits)) = g.player(slot).map(|p| {
+            (p.eid, p.dim, p.pos, p.dead, p.won_game, p.gamemode, p.seen_credits)
         }) else {
             continue;
         };
         if dead || won_game {
+            continue;
+        }
+        // Vanilla `Entity.canUsePortal(false)`: passengers do not trigger independent portal travel;
+        // their root vehicle teleports the entire passenger tree together.
+        if !g.entities.passengers.is_empty() && g.entities.passengers.values().any(|ps| ps.contains(&peid)) {
             continue;
         }
         let found = {
@@ -1034,8 +1040,8 @@ pub fn tick(g: &mut Game) {
             Some((kind, entry)) => {
                 p.in_portal_this_tick = true;
                 if p.portal_cooldown > 0 {
-                    // Vanilla: stepping inside portal while on cooldown resets cooldown to 300.
-                    p.portal_cooldown = PORTAL_COOLDOWN_TICKS;
+                    // Vanilla: stepping inside portal while on cooldown resets cooldown (`Player`: 10t).
+                    p.portal_cooldown = PLAYER_PORTAL_COOLDOWN_TICKS;
                     continue;
                 }
                 match kind {
@@ -1046,12 +1052,12 @@ pub fn tick(g: &mut Game) {
                         p.portal_ticks += 1;
                         if cur >= delay {
                             p.portal_ticks = 0;
-                            p.portal_cooldown = PORTAL_COOLDOWN_TICKS;
+                            p.portal_cooldown = PLAYER_PORTAL_COOLDOWN_TICKS;
                             actions.push(PlayerPortalAction::Nether(slot, entry));
                         }
                     }
                     PORTAL_END => {
-                        p.portal_cooldown = PORTAL_COOLDOWN_TICKS;
+                        p.portal_cooldown = PLAYER_PORTAL_COOLDOWN_TICKS;
                         if dim == DimensionId::End {
                             if !seen_credits {
                                 actions.push(PlayerPortalAction::EndExitCredits(slot));
@@ -1149,20 +1155,25 @@ pub fn tick(g: &mut Game) {
         }
     }
 
-    // 2. Non-player entity portal travel (instant transition with 300t cooldown, skipping ender_dragon).
+    // 2. Non-player entity portal travel (root vehicles carry their passenger trees; Vanilla `getDimensionChangingDelay`).
     let mut ent_moves: Vec<(i32, u8, DimensionId, [f64; 3], [f64; 3], [f32; 2], f64, f64, BlockPos)> = Vec::new();
     let dragon_ty = {
         static ID: OnceLock<u16> = OnceLock::new();
         *ID.get_or_init(|| rine_data::get().entities.by_name("ender_dragon").map_or(u16::MAX, |e| e.id as u16))
     };
     for i in 0..g.entities.list.len() {
-        let e = &mut g.entities.list[i];
-        if e.removed || e.ty == dragon_ty || e.vehicle_eid != 0 {
+        let (skip, eid, dim, pos, vel, rot, w_size, h_size, delay) = {
+            let e = &g.entities.list[i];
+            if e.removed || e.ty == dragon_ty || e.vehicle_eid != 0 {
+                (true, 0, DimensionId::Overworld, [0.0; 3], [0.0; 3], [0.0; 2], 0.0, 0.0, PORTAL_COOLDOWN_TICKS)
+            } else {
+                let (w_size, h_size) = e.size();
+                (false, e.eid, e.dim, e.pos, e.vel, e.rot, w_size, h_size, dimension_changing_delay(g, e))
+            }
+        };
+        if skip {
             continue;
         }
-        let dim = e.dim;
-        let pos = e.pos;
-        let (w_size, h_size) = e.size();
         let found = {
             let w = match dim {
                 DimensionId::Overworld => &g.world,
@@ -1172,13 +1183,14 @@ pub fn tick(g: &mut Game) {
             detect_portal(w, pos, w_size * 0.5, h_size.max(0.25))
                 .filter(|&(kind, entry)| kind != PORTAL_GATEWAY || !w.is_end_gateway_cooling_down(entry))
         };
+        let e = &mut g.entities.list[i];
         match found {
             Some((kind, entry)) => {
                 if e.portal_cooldown > 0 {
-                    e.portal_cooldown = PORTAL_COOLDOWN_TICKS;
+                    e.portal_cooldown = delay;
                 } else {
-                    e.portal_cooldown = PORTAL_COOLDOWN_TICKS;
-                    ent_moves.push((e.eid, kind, dim, pos, e.vel, e.rot, w_size, h_size.max(0.25), entry));
+                    e.portal_cooldown = delay;
+                    ent_moves.push((eid, kind, dim, pos, vel, rot, w_size, h_size.max(0.25), entry));
                 }
             }
             None => {
@@ -1203,6 +1215,9 @@ pub fn tick(g: &mut Game) {
             }
             PORTAL_END => {
                 if from_dim == DimensionId::End {
+                    if !can_teleport_tree(g, eid, from_dim, DimensionId::Overworld) {
+                        continue;
+                    }
                     teleport_entity_dimension(g, eid, DimensionId::Overworld, g.spawn, vel, rot);
                 } else {
                     let tick = g.tick;

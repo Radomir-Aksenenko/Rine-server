@@ -9,36 +9,6 @@ use std::time::Instant;
 
 const MAX_PACKETS_PER_TICK: usize = 400;
 
-/// `WritableBookItem.use`, `WrittenBookItem.use`, and `ServerPlayer.openItemGui`.
-pub fn use_book_item(g: &mut Game, slot: usize, hand: i32) -> bool {
-    let off_hand = hand == 1;
-    let (inv_slot, stack) = match g.player(slot) {
-        Some(p) if !p.dead && p.gamemode != 3 => {
-            let s = if off_hand { 45 } else { 36 + p.held as usize };
-            (s, p.inv.slots[s].clone())
-        }
-        _ => return false,
-    };
-    if !super::blocks::lectern::is_writable_book(stack.item) && !super::blocks::lectern::is_written_book(stack.item) {
-        return false;
-    }
-    let mut book = stack;
-    if super::blocks::lectern::has_written_book_content(&book) {
-        if super::blocks::lectern::resolve_written_book(&mut book) {
-            if let Some(p) = g.player(slot) {
-                p.inv.slots[inv_slot] = book.clone();
-                let sid = p.inv.state_id;
-                p.send(out::container_slot(0, sid, inv_slot as i16, &book));
-            }
-        }
-        if let Some(p) = g.player(slot) {
-            p.send(out::open_book(if off_hand { 1 } else { 0 }));
-        }
-    }
-    g.award_stat(slot, crate::stats::StatKey::used(book.item), 1);
-    true
-}
-
 /// `ServerGamePacketListenerImpl.handleEditBook` (`updateBookContents` / `signBook`).
 pub fn handle_edit_book(g: &mut Game, slot: usize, inv_index: i32, pages: &[String], title: Option<&str>) {
     let inv_slot = if (0..9).contains(&inv_index) {

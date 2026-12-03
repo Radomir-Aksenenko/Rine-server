@@ -778,3 +778,192 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
         entities.spawn(e);
     }
 }
+
+// ============================================================================
+// Vanilla 26.3 Mob Suffocation (`Entity.isInWall`) & Freezing (`TicksFrozen`)
+// ============================================================================
+
+/// Bitflag for `#minecraft:freeze_immune_entity_types`.
+pub const FREEZE_FLAG_IMMUNE: u8 = 1 << 0;
+/// Bitflag for `#minecraft:freeze_hurts_extra_types` (5.0 HP instead of 1.0 HP).
+pub const FREEZE_FLAG_EXTRA_DAMAGE: u8 = 1 << 1;
+
+/// O(1) lookup for Vanilla 26.3 `#minecraft:freeze_immune_entity_types` (`stray`, `polar_bear`,
+/// `snow_golem`, `wither`) and `#minecraft:freeze_hurts_extra_types` (`strider`, `blaze`, `magma_cube`).
+#[inline]
+pub fn freeze_entity_flags(ty: u16) -> u8 {
+    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        rine_data::get()
+            .entities
+            .list
+            .iter()
+            .map(|e| match e.name.as_str() {
+                "stray" | "polar_bear" | "snow_golem" | "wither" => FREEZE_FLAG_IMMUNE,
+                "strider" | "blaze" | "magma_cube" => FREEZE_FLAG_EXTRA_DAMAGE,
+                _ => 0,
+            })
+            .collect()
+    });
+    table.get(ty as usize).copied().unwrap_or(0)
+}
+
+/// O(1) lookup for Vanilla 26.3 `#minecraft:freeze_immune_wearables`
+/// (`leather_boots`, `leather_leggings`, `leather_chestplate`, `leather_helmet`, `leather_horse_armor`).
+#[inline]
+pub fn is_freeze_immune_wearable(item_id: u32) -> bool {
+    static LUT: OnceLock<Vec<bool>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let items = &rine_data::get().items;
+        let mut v = vec![false; items.items.len()];
+        for name in [
+            "leather_boots",
+            "leather_leggings",
+            "leather_chestplate",
+            "leather_helmet",
+            "leather_horse_armor",
+        ] {
+            if let Some(info) = items.by_name(name) {
+                if let Some(slot) = v.get_mut(info.id as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        v
+    });
+    table.get(item_id as usize).copied().unwrap_or(false)
+}
+
+/// Returns `true` if `eq` wears any `#minecraft:freeze_immune_wearables` armor piece.
+#[inline]
+pub fn mob_has_freeze_immune_wearable(eq: Option<&MobEquip>) -> bool {
+    eq.is_some_and(|e| {
+        e.slots[SLOT_FEET..=SLOT_HEAD]
+            .iter()
+            .any(|s| !s.is_empty() && is_freeze_immune_wearable(s.item))
+    })
+}
+
+/// Exact Vanilla 26.3 `LivingEntity.tryAddFrost` movement speed additive penalty (`-0.05 * percentFrozen`).
+#[inline]
+pub fn freeze_speed_penalty(ticks_frozen: i32) -> f32 {
+    if ticks_frozen <= 0 {
+        return 0.0;
+    }
+    let pct = (ticks_frozen.min(140) as f32) / 140.0;
+    -0.05 * pct
+}
+
+/// O(1) lookup for `noPhysics` mob types exempt from `Entity.isInWall` suffocation (`vex`, `ender_dragon`).
+#[inline]
+pub fn is_suffocation_exempt(ty: u16) -> bool {
+    static LUT: OnceLock<Vec<bool>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        rine_data::get()
+            .entities
+            .list
+            .iter()
+            .map(|e| matches!(e.name.as_str(), "vex" | "ender_dragon"))
+            .collect()
+    });
+    table.get(ty as usize).copied().unwrap_or(false)
+}
+
+/// Exact Vanilla 26.3 `Entity.isInWall`: tests whether the eye-level AABB
+/// `AABB.ofSize(eyePos, width * 0.8, 1.0e-6, width * 0.8)` intersects a suffocating block's collision shape.
+#[inline]
+pub fn is_in_wall_box(
+    mut get_block: impl FnMut(i32, i32, i32) -> u16,
+    pos: [f64; 3],
+    width: f64,
+    eye_height: f32,
+) -> bool {
+    let eye_y_f = pos[1] + eye_height as f64;
+    let hw = width * 0.4;
+    let x0 = (pos[0] - hw).floor() as i32;
+    let x1 = (pos[0] + hw).floor() as i32;
+    let y0 = (eye_y_f - 5.0e-7).floor() as i32;
+    let y1 = (eye_y_f + 5.0e-7).floor() as i32;
+    let z0 = (pos[2] - hw).floor() as i32;
+    let z1 = (pos[2] + hw).floor() as i32;
+    let blocks = &rine_data::get().blocks;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let st = get_block(x, y, z);
+                if !crate::game::survival::is_suffocating(st) {
+                    continue;
+                }
+                let si = blocks.state(st);
+                for bb in &blocks.shapes[si.shape as usize] {
+                    if (x as f64 + bb[0] as f64) < pos[0] + hw
+                        && (x as f64 + bb[3] as f64) > pos[0] - hw
+                        && (y as f64 + bb[1] as f64) < eye_y_f + 5.0e-7
+                        && (y as f64 + bb[4] as f64) > eye_y_f - 5.0e-7
+                        && (z as f64 + bb[2] as f64) < pos[2] + hw
+                        && (z as f64 + bb[5] as f64) > pos[2] - hw
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn suffocation_and_freezing_vanilla_parity() {
+        rine_data::init();
+        let d = rine_data::get();
+        let stone = d.blocks.default_state("stone");
+        let slab_bottom = d.blocks.parse_state("stone_slab[type=bottom]").unwrap();
+
+        // 1. `Entity.isInWall`: eye inside solid stone suffocates; eye above bottom slab does not; vex/dragon exempt
+        assert!(is_in_wall_box(|_, y, _| if y == 65 { stone } else { 0 }, [0.5, 64.0, 0.5], 0.6, 1.62));
+        assert!(!is_in_wall_box(|_, y, _| if y == 65 { slab_bottom } else { 0 }, [0.5, 64.0, 0.5], 0.6, 1.62));
+        let vex_ty = d.entities.id("vex").unwrap() as u16;
+        let dragon_ty = d.entities.id("ender_dragon").unwrap() as u16;
+        let zombie_ty = d.entities.id("zombie").unwrap() as u16;
+        assert!(is_suffocation_exempt(vex_ty));
+        assert!(is_suffocation_exempt(dragon_ty));
+        assert!(!is_suffocation_exempt(zombie_ty));
+
+        // 2. `#minecraft:freeze_immune_entity_types` & `#minecraft:freeze_hurts_extra_types`
+        for name in ["stray", "polar_bear", "snow_golem", "wither"] {
+            let ty = d.entities.id(name).unwrap() as u16;
+            assert_eq!(freeze_entity_flags(ty) & FREEZE_FLAG_IMMUNE, FREEZE_FLAG_IMMUNE, "{name} must be freeze-immune");
+        }
+        for name in ["strider", "blaze", "magma_cube"] {
+            let ty = d.entities.id(name).unwrap() as u16;
+            assert_eq!(
+                freeze_entity_flags(ty) & FREEZE_FLAG_EXTRA_DAMAGE,
+                FREEZE_FLAG_EXTRA_DAMAGE,
+                "{name} must take extra freeze damage (5.0 HP)"
+            );
+        }
+        assert_eq!(freeze_entity_flags(zombie_ty), 0);
+
+        // 3. `#minecraft:freeze_immune_wearables` + `MobEquip` check + exact `-0.05` frost speed penalty
+        for name in ["leather_boots", "leather_leggings", "leather_chestplate", "leather_helmet", "leather_horse_armor"] {
+            let id = d.items.by_name(name).unwrap().id;
+            assert!(is_freeze_immune_wearable(id), "{name} must grant freeze immunity");
+        }
+        let iron_boots = d.items.by_name("iron_boots").unwrap().id;
+        assert!(!is_freeze_immune_wearable(iron_boots));
+
+        let mut eq = MobEquip::default();
+        assert!(!mob_has_freeze_immune_wearable(Some(&eq)));
+        eq.set_slot(SLOT_FEET, Stack::new(d.items.by_name("leather_boots").unwrap().id, 1));
+        assert!(mob_has_freeze_immune_wearable(Some(&eq)));
+
+        assert_eq!(freeze_speed_penalty(0), 0.0);
+        assert!((freeze_speed_penalty(70) + 0.025).abs() < 1e-6);
+        assert!((freeze_speed_penalty(140) + 0.05).abs() < 1e-6);
+        assert!((freeze_speed_penalty(300) + 0.05).abs() < 1e-6);
+    }
+}

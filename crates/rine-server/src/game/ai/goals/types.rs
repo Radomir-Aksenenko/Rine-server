@@ -18,6 +18,15 @@ pub const FLAG_LOOK: u8 = 1 << 1;
 pub const FLAG_JUMP: u8 = 1 << 2;
 pub const FLAG_TARGET: u8 = 1 << 3;
 
+/// Vanilla `RangedCrossbowAttackGoal.CrossbowState`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CrossbowState {
+    Uncharged,
+    Charging,
+    Charged,
+    ReadyToAttack,
+}
+
 #[derive(Clone, Debug)]
 pub enum GoalKind {
     Float,
@@ -176,6 +185,72 @@ pub enum GoalKind {
         must_see: bool,
         unseen_ticks: i32,
     },
+    /// Vanilla `BreakDoorGoal`: breaks closed wooden doors blocking the path (Hard for zombies, Normal/Hard for vindicators).
+    BreakDoor {
+        break_time: i32,
+        max_break_time: i32,
+        door_pos: Option<[i32; 3]>,
+        min_difficulty: u8,
+    },
+    /// Vanilla `OpenDoorGoal`: opens wooden doors along path and optionally closes them after `forget_time` ticks.
+    OpenDoor {
+        close_door: bool,
+        forget_time: i32,
+        door_pos: Option<[i32; 3]>,
+    },
+    /// Vanilla `RestrictSunGoal`: enables `nav.avoid_sun` during daylight when mob is vulnerable to sunlight.
+    RestrictSun,
+    /// Vanilla `SitWhenOrderedToGoal`: keeps tamed pets seated until ordered up or immersed.
+    SitWhenOrderedTo,
+    /// Vanilla `CatLieOnBedGoal`: tamed non-sitting cat seeks and lies on nearby bed.
+    CatLieOnBed {
+        speed_mod: f64,
+        bed_pos: Option<[i32; 3]>,
+        cooldown: i32,
+    },
+    /// Vanilla `CatSitOnBlockGoal`: tamed non-sitting cat seeks and sits on chest/lit furnace/bed.
+    CatSitOnBlock {
+        speed_mod: f64,
+        target_pos: Option<[i32; 3]>,
+        cooldown: i32,
+    },
+    /// Vanilla `BegGoal`: wolf tilts head and looks at nearby player holding bone or meat.
+    Beg {
+        look_dist: f32,
+        look_time: i32,
+        target_slot: Option<usize>,
+    },
+    /// Vanilla `OfferFlowerGoal`: iron golem offers poppy to nearby villager during daytime (400 ticks).
+    OfferFlower {
+        tick: i32,
+        target_eid: Option<i32>,
+    },
+    /// Vanilla `LlamaFollowCaravanGoal`: forms up to an 8-llama caravan behind a leading llama.
+    FollowCaravan {
+        speed_mod: f64,
+        caravan_head: Option<i32>,
+        dist_check_counter: i32,
+    },
+    /// Vanilla `RangedCrossbowAttackGoal`: charges crossbow (`25t`), holds delay (`20..40t`), then fires.
+    RangedCrossbowAttack {
+        speed_mod: f64,
+        attack_radius_sq: f64,
+        state: CrossbowState,
+        charge_ticks: i32,
+        attack_delay: i32,
+        see_time: i32,
+    },
+    /// Vanilla 26.3 `SpearUseGoal`: kinetic-weapon charge, strike, reposition (6..7 blk), and cooldown flee (9..11 blk).
+    SpearUse {
+        charge_speed: f64,
+        reposition_speed: f64,
+        approach_dist_sq: f32,
+        in_range_radius_sq: f32,
+        engage_time: i32,
+        fleeing_time: i32,
+        away_pos: Option<[i32; 3]>,
+        done: bool,
+    },
 }
 
 impl GoalKind {
@@ -189,14 +264,20 @@ impl GoalKind {
             | GoalKind::FleeSun { .. }
             | GoalKind::FollowParent { .. }
             | GoalKind::FollowFlockLeader { .. }
+            | GoalKind::FollowCaravan { .. }
             | GoalKind::BreathAir
             | GoalKind::TrampleTurtleEgg { .. }
+            | GoalKind::CatLieOnBed { .. }
+            | GoalKind::CatSitOnBlock { .. }
             | GoalKind::WaterAvoidingRandomStroll { .. }
             | GoalKind::SwimRandom { .. }
             | GoalKind::FlyRandom { .. } => FLAG_MOVE,
             GoalKind::EatBlock { .. } => FLAG_MOVE | FLAG_LOOK | FLAG_JUMP,
+            GoalKind::SitWhenOrderedTo => FLAG_MOVE | FLAG_JUMP,
             GoalKind::MeleeAttack { .. }
             | GoalKind::RangedBowAttack { .. }
+            | GoalKind::RangedCrossbowAttack { .. }
+            | GoalKind::SpearUse { .. }
             | GoalKind::RangedSpecialAttack { .. }
             | GoalKind::SlimeHop { .. }
             | GoalKind::Breed { .. }
@@ -205,16 +286,21 @@ impl GoalKind {
             | GoalKind::RaidGarden { .. }
             | GoalKind::DolphinSwimWithPlayer { .. }
             | GoalKind::WaterStroll { .. }
+            | GoalKind::OfferFlower { .. }
             | GoalKind::RandomLookAround { .. } => FLAG_MOVE | FLAG_LOOK,
             GoalKind::LeapAtTarget { .. } => FLAG_JUMP | FLAG_MOVE,
-            GoalKind::LookAtPlayer { .. } => FLAG_LOOK,
+            GoalKind::LookAtPlayer { .. } | GoalKind::Beg { .. } => FLAG_LOOK,
             GoalKind::OwnerHurtByTarget { .. }
             | GoalKind::OwnerHurtTarget { .. }
             | GoalKind::HurtByTarget { .. }
             | GoalKind::NearestAttackablePlayer { .. }
             | GoalKind::NearestAttackableMob { .. } => FLAG_TARGET,
-            // Vanilla `SquidRandomMovementGoal` and `SquidFleeGoal` have no flags (run concurrently).
-            GoalKind::SquidRandom | GoalKind::SquidFlee { .. } => 0,
+            // Vanilla concurrent goals without movement/look locks: Squid, BreakDoor, OpenDoor, RestrictSun.
+            GoalKind::SquidRandom
+            | GoalKind::SquidFlee { .. }
+            | GoalKind::BreakDoor { .. }
+            | GoalKind::OpenDoor { .. }
+            | GoalKind::RestrictSun => 0,
         }
     }
 
@@ -227,11 +313,16 @@ impl GoalKind {
                 | GoalKind::EatBlock { .. }
                 | GoalKind::MeleeAttack { .. }
                 | GoalKind::RangedBowAttack { .. }
+                | GoalKind::RangedCrossbowAttack { .. }
+                | GoalKind::SpearUse { .. }
                 | GoalKind::RangedSpecialAttack { .. }
                 | GoalKind::SlimeHop { .. }
                 | GoalKind::SwimRandom { .. }
                 | GoalKind::SquidFlee { .. }
                 | GoalKind::FlyRandom { .. }
+                | GoalKind::BreakDoor { .. }
+                | GoalKind::OpenDoor { .. }
+                | GoalKind::OfferFlower { .. }
         )
     }
 }
@@ -457,6 +548,9 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
                     };
                     g.add(4, follow_parent(fspd));
                 }
+                if p.archetype == MobArchetype::CopperGolem {
+                    g.add(1, GoalKind::OpenDoor { close_door: true, forget_time: 0, door_pos: None });
+                }
                 g.add(6, stroll(p.stroll_speed_mod as f64));
                 g.add(7, look_p(6.0));
                 g.add(8, look_r());
@@ -479,6 +573,7 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
                 g.add(1, avoid(ROLE_ZOMBIE_GROUP | ROLE_RAIDER, false, false, 12.0, 0.5, 0.5));
                 g.add(1, avoid(ROLE_ZOGLIN, false, false, 10.0, 0.5, 0.5));
             } else {
+                g.add(1, GoalKind::OpenDoor { close_door: true, forget_time: 0, door_pos: None });
                 g.add(1, avoid(ROLE_ZOMBIE_GROUP | ROLE_ILLAGER, false, false, 8.0, 0.5, 0.7));
             }
             g.add(2, GoalKind::Panic { speed_mod: 0.5, pos: [0; 3], active: false });
@@ -488,6 +583,7 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::IronGolem => {
             g.add(1, melee(1.0, true));
+            g.add(5, GoalKind::OfferFlower { tick: 0, target_eid: None });
             g.add(6, stroll(0.6));
             g.add(7, look_p(6.0));
             g.add(8, look_r());
@@ -503,14 +599,15 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::Wolf => {
             g.add(1, GoalKind::Float);
+            g.add(2, GoalKind::SitWhenOrderedTo);
             g.add(3, avoid(ROLE_LLAMA, false, false, 24.0, 1.5, 1.5));
             g.add(4, GoalKind::LeapAtTarget { yd: 0.4 });
             g.add(5, melee(1.0, true));
             g.add(6, follow_owner(1.0, 10.0, 2.0));
             g.add(7, breed(1.0));
             g.add(8, stroll(1.0));
-            g.add(9, look_p(8.0));
-            g.add(9, look_r());
+            g.add(9, GoalKind::Beg { look_dist: 8.0, look_time: 0, target_slot: None });
+            g.add(10, look_p(8.0));
             t.add(1, GoalKind::OwnerHurtByTarget { timestamp: 0 });
             t.add(2, GoalKind::OwnerHurtTarget { timestamp: 0 });
             t.add(3, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_WOLF });
@@ -519,18 +616,23 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::CatOcelot => {
             g.add(1, GoalKind::Float);
-            g.add(2, avoid(0, true, mob_name == "cat", 16.0, 0.8, 1.33));
+            if mob_name == "cat" {
+                g.add(2, GoalKind::SitWhenOrderedTo);
+            }
+            g.add(3, avoid(0, true, mob_name == "cat", 16.0, 0.8, 1.33));
             if p.tempt_food_mask != 0 {
-                g.add(3, GoalKind::Tempt { speed_mod: 0.6, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
+                g.add(4, GoalKind::Tempt { speed_mod: 0.6, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
             }
             if mob_name == "cat" {
+                g.add(5, GoalKind::CatLieOnBed { speed_mod: 1.1, bed_pos: None, cooldown: 0 });
                 g.add(6, follow_owner(1.0, 10.0, 5.0));
+                g.add(7, GoalKind::CatSitOnBlock { speed_mod: 0.8, target_pos: None, cooldown: 0 });
+            } else {
+                g.add(7, GoalKind::LeapAtTarget { yd: 0.3 });
             }
-            g.add(7, GoalKind::LeapAtTarget { yd: 0.3 });
             g.add(8, melee(1.0, true));
             g.add(9, breed(0.8));
             g.add(10, stroll(0.8));
-            g.add(11, look_p(10.0));
             if mob_name == "cat" {
                 t.add(1, nearest_m_untamed(ROLE_RABBIT, 0, false));
             } else {
@@ -562,7 +664,8 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::Llama => {
             g.add(0, GoalKind::Float);
-            g.add(2, special(SpecialRangedKind::Llama));
+            g.add(2, GoalKind::FollowCaravan { speed_mod: 2.1, caravan_head: None, dist_check_counter: 0 });
+            g.add(3, special(SpecialRangedKind::Llama));
             g.add(3, GoalKind::Panic { speed_mod: 1.2, pos: [0; 3], active: false });
             g.add(4, breed(1.0));
             if p.tempt_food_mask != 0 {
@@ -591,7 +694,18 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
             t.add(1, nearest_m(ROLE_SMALL_SLIME, 0, true));
         }
         MobArchetype::Zombie => {
-            g.add(2, melee(1.0, false));
+            g.add(1, GoalKind::BreakDoor { break_time: 0, max_break_time: 240, door_pos: None, min_difficulty: 3 });
+            g.add(2, GoalKind::SpearUse {
+                charge_speed: 1.0,
+                reposition_speed: 1.0,
+                approach_dist_sq: 100.0,
+                in_range_radius_sq: 4.0,
+                engage_time: -1,
+                fleeing_time: -1,
+                away_pos: None,
+                done: false,
+            });
+            g.add(3, melee(1.0, false));
             g.add(4, GoalKind::TrampleTurtleEgg { cooldown: 0, target: None, trample_ticks: 0 });
             g.add(7, stroll(1.0));
             g.add(8, look_p(8.0));
@@ -610,7 +724,16 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::Piglin => {
             g.add(0, GoalKind::Float);
+            g.add(1, GoalKind::OpenDoor { close_door: false, forget_time: 0, door_pos: None });
             g.add(1, avoid(ROLE_ZOMBIFIED_PIGLIN, false, false, 6.0, 1.0, 1.2));
+            g.add(2, GoalKind::RangedCrossbowAttack {
+                speed_mod: 1.0,
+                attack_radius_sq: 64.0,
+                state: CrossbowState::Uncharged,
+                charge_ticks: 0,
+                attack_delay: 0,
+                see_time: 0,
+            });
             g.add(3, melee(1.0, false));
             g.add(6, stroll(0.6));
             g.add(7, look_p(8.0));
@@ -620,6 +743,7 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::PiglinBrute => {
             g.add(0, GoalKind::Float);
+            g.add(1, GoalKind::OpenDoor { close_door: false, forget_time: 0, door_pos: None });
             g.add(2, melee(1.0, false));
             g.add(6, stroll(0.6));
             g.add(7, look_p(8.0));
@@ -629,6 +753,10 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::Vindicator | MobArchetype::Ravager => {
             g.add(0, GoalKind::Float);
+            if p.archetype == MobArchetype::Vindicator {
+                g.add(1, GoalKind::BreakDoor { break_time: 0, max_break_time: 240, door_pos: None, min_difficulty: 2 });
+                g.add(1, GoalKind::OpenDoor { close_door: false, forget_time: 0, door_pos: None });
+            }
             g.add(2, melee(1.0, false));
             g.add(6, stroll(0.6));
             g.add(7, look_p(8.0));
@@ -655,10 +783,11 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
             t.add(2, nearest_m(ROLE_LIVING_ANY, ROLE_CREEPER | ROLE_ZOGLIN, true));
         }
         MobArchetype::Skeleton => {
-            g.add(2, avoid(ROLE_WOLF, false, false, 6.0, 1.0, 1.2));
             if mob_name != "parched" {
+                g.add(2, GoalKind::RestrictSun);
                 g.add(3, GoalKind::FleeSun { speed_mod: 1.0, pos: [0; 3] });
             }
+            g.add(3, avoid(ROLE_WOLF, false, false, 6.0, 1.0, 1.2));
             g.add(4, GoalKind::RangedBowAttack {
                 speed_mod: 1.0,
                 attack_radius_sq: 225.0,
@@ -736,16 +865,28 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
         }
         MobArchetype::Pillager | MobArchetype::Illusioner => {
             g.add(0, GoalKind::Float);
-            g.add(3, GoalKind::RangedBowAttack {
-                speed_mod: 1.0,
-                attack_radius_sq: 225.0,
-                attack_time: -1,
-                see_time: 0,
-                strafing_cw: false,
-                strafing_back: false,
-                strafing_time: -1,
-                pull_ticks: -1,
-            });
+            g.add(1, GoalKind::OpenDoor { close_door: false, forget_time: 0, door_pos: None });
+            if p.archetype == MobArchetype::Pillager {
+                g.add(3, GoalKind::RangedCrossbowAttack {
+                    speed_mod: 1.0,
+                    attack_radius_sq: 64.0,
+                    state: CrossbowState::Uncharged,
+                    charge_ticks: 0,
+                    attack_delay: 0,
+                    see_time: 0,
+                });
+            } else {
+                g.add(3, GoalKind::RangedBowAttack {
+                    speed_mod: 1.0,
+                    attack_radius_sq: 225.0,
+                    attack_time: -1,
+                    see_time: 0,
+                    strafing_cw: false,
+                    strafing_back: false,
+                    strafing_time: -1,
+                    pull_ticks: -1,
+                });
+            }
             g.add(6, stroll(0.6));
             g.add(7, look_p(8.0));
             t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_ILLAGER });
@@ -864,6 +1005,7 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
                 g.add(5, follow_parent(1.25));
                 t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_BEE });
             } else if mob_name == "parrot" {
+                g.add(1, GoalKind::SitWhenOrderedTo);
                 g.add(2, follow_owner(1.0, 5.0, 1.0));
                 g.add(3, look_p(8.0));
             }

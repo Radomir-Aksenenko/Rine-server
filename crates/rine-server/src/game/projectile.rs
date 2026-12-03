@@ -1212,18 +1212,6 @@ pub fn clip_projectile_to_border(from: [f64; 3], to: [f64; 3], border: (f64, f64
     rine_world::border::BorderBounds::from_tuple(border).clip_projectile_segment(from, to)
 }
 
-/// Vanilla `ShulkerBullet` axial-step wrapper delegating to `systems::riding::proj_ext::ShulkerBulletFlight`.
-#[inline]
-pub fn step_shulker_bullet_axial(
-    flight: &mut crate::game::entity::ai::systems::riding::proj_ext::ShulkerBulletFlight,
-    pos: [f64; 3],
-    vel: &mut [f64; 3],
-    target: Option<([f64; 3], f64)>,
-    is_air: impl FnMut(i32, i32, i32) -> bool,
-) {
-    flight.step_velocity(pos, vel, target, is_air);
-}
-
 /// Advances one special projectile (`ShulkerBullet`, `EvokerFangs`, `FireworkRocket`, `EyeOfEnder`, `FishingBobber`).
 #[allow(clippy::too_many_arguments)]
 pub fn step_special_proj(

@@ -32,6 +32,7 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Базовый срез | 2026-11-29 | 105 | 9 | 7 | 74 | 6 | 4 | 5 |
 | Волна 1 (ядро) | 2026-11-29 | **76** (-29) | **5** (-4) | **4** (-3) | **52** (-22) | 6 | 4 | 5 |
+| Волна 1.5 (26.3 паритет) | 2026-12-03 | **71** (-5) | 5 | **3** (-1) | **50** (-2) | 6 | **3** (-1) | **4** (-1) |
 
 ### Волна 1 (2026-11-29): базовые слои и чистые границы (-29 диагностик)
 
@@ -79,9 +80,16 @@ deslop-please --lang rust --update-allow .deslop-please.allow
    - `rine-protocol` (**0 `field-leak`**): `CompressScratch::finish_compressed`, `FrameDecoder::set_compression`.
    - `rine-server`: `Loot::{drops_into, destroy_progress}`, `TimerQueue::pop_due`, `PlayerIndex::{nearest_tempting, raycast_player}`, `Game::run_with_console`.
 
-## Оставшийся baseline (76 записей в `.deslop-please.allow`) и план следующих волн
+## Оставшийся baseline (71 запись в `.deslop-please.allow`) и план следующих волн
 
-### Волна 2: локальные циклы и утечки без затрагивания `Game`-оркестратора
+### Закрыто в волне 1.5 (2026-12-03, -5 диагностик)
+
+- **`tangle` в `rine_command::args::component`**: 9 взаимно рекурсивных функций сведены в единый структурный валидатор без цикла.
+- **`field-leak` `PathScratch::nodes`** (`rine_server::game::entity::ai::pathfind`) и **`Region::effects`** (`rine_worldgen::feature::region`): инкапсулированы узкими методами владельцев.
+- **`wide-directory` `crates/rine-server/src/game/cmd/commands/`**: 27 плоских файлов разнесены в ациклический DAG из 9 подмодулей (`core/`, `entity_ops/`, `flow/`, `item_ops/`, `misc/`, `players/`, `scoreboard/`).
+- **`long-file` `cmd/commands/scoreboard.rs`**: разделён на `scoreboard/{mod.rs,persist.rs,handlers.rs}` (`<= 1415` строк каждый).
+
+### Волна 2: локальные циклы без затрагивания `Game`-оркестратора
 
 - **`module-cycle` в `rine_server::game::redstone` (`engine, piston, rails`)**:
   - `engine` одновременно определяет базовый контекст (`Lvl`, `Rs`, флаги обновлений) и диспетчеризует в `piston`/`rails`.
@@ -89,11 +97,6 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 - **`module-cycle` в `rine_server::game::cmd` (`cmdblock, commands, exec, feedback, select, source`)**:
   - `source` и `cmdblock` зависят от `exec::Callback`, а `exec` от `feedback`.
   - План: вынести `Callback` и `Source` на базовый уровень `cmd`, оставить `exec` и `commands` верхним слоем.
-- **`tangle` в `rine_command::args::component` (9 функций взаимной рекурсии валидатора)**:
-  - Валидатор JSON/SNBT текстовых компонентов рекурсивно проверяет вложенные `extra`/`hoverEvent`/`translate`.
-  - План: объединить рекурсивный обход в одном типе-валидаторе (или стек без взаимной россыпи 9 свободных функций), сохранив точные ванильные ошибки Brigadier.
-- **`field-leak` в `rine_server::game::entity::ai::pathfind::PathScratch::nodes`** (14 мест в 1 модуле):
-  - Перенести операции над открытым списком / узлами внутрь `impl PathScratch`.
 
 ### Волна 3: `rine-worldgen` (циклы, tangle и утечки `Region`/`VegTable`)
 
@@ -117,9 +120,7 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 - **`wide-directory`**:
   - `crates/rine-server/src/game/` (29 файлов)
   - `crates/rine-server/src/game/blocks/` (29 файлов)
-  - `crates/rine-server/src/game/cmd/commands/` (27 файлов)
 - **`long-file`**:
-  - `cmd/commands/scoreboard.rs` (2764 строки)
   - `redstone/engine.rs` (2338 строк)
   - `containers.rs` (2182 строки)
 

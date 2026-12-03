@@ -256,7 +256,7 @@ pub fn start_brush(g: &mut Game, slot: usize, off_hand: bool, inv_slot: usize, i
 pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
     use crate::item_use::ItemUseKind as Uk;
     let now = g.tick;
-    if super::fluids::use_bucket(g, slot, hand) || g.spawn_egg_use_air(slot, hand) || super::handle::use_book_item(g, slot, hand) {
+    if super::fluids::use_bucket(g, slot, hand) || g.spawn_egg_use_air(slot, hand) || super::blocks::lectern::use_book_item(g, slot, hand) {
         if let Some(p) = g.player(slot) { p.ack(seq); }
         return;
     }
@@ -1864,69 +1864,44 @@ fn land(g: &mut Game, slot: usize, dim: rine_world::DimensionId, fall: f64, pos:
     };
     let kind = survival_lut().land.get(state as usize).copied().unwrap_or(LandKind::Normal);
     match kind {
-        LandKind::Hay => {
-            cause_fall(g, slot, fall, 0.2);
-        }
-        // Vanilla 26.3 `SlimeBlock.fallOn` (`SlimeBlock.java:15-19`):
-        // `if (!entity.isSuppressingBounce()) { entity.causeFallDamage(fallDistance, 0.0F, fall()); }`
-        // (No `super.fallOn` fallback in 26.3.)
-        LandKind::Slime => {
-            if !sneaking {
-                cause_fall(g, slot, fall, 0.0);
-                if fall > 0.0 {
-                    let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, Some(state));
-                    super::blocks::sculk::emit_game_event(g, dim, super::blocks::sculk::GameEvent::Bounce, pos, ev_ctx);
-                }
+        LandKind::Hay => { cause_fall(g, slot, fall, 0.2); }
+        // Vanilla 26.3 `SlimeBlock.fallOn` (`SlimeBlock.java:15-19`): no fallback when sneaking.
+        LandKind::Slime if !sneaking => {
+            cause_fall(g, slot, fall, 0.0);
+            if fall > 0.0 {
+                let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, Some(state));
+                super::blocks::sculk::emit_game_event(g, dim, super::blocks::sculk::GameEvent::Bounce, pos, ev_ctx);
             }
         }
+        LandKind::Slime => {}
         LandKind::Honey => {
             super::track::sound_near(g, HONEY_SLIDE, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
             if let Some(eid) = g.player(slot).map(|p| p.eid) {
-                let pkt = super::out::entity_event(eid, 54); // EntityEvent.HONEY_JUMP
+                let pkt = super::out::entity_event(eid, 54);
                 let f = super::out::frame(pkt.clone());
-                if let Some(p) = g.player(slot) {
-                    p.send(pkt);
-                }
+                if let Some(p) = g.player(slot) { p.send(pkt); }
                 super::track::send_to_trackers(g, eid, &f);
             }
             cause_fall(g, slot, fall, 0.2);
         }
-        // PowderSnowBlock.fallOn: sounds only, the snow takes no damage
-        LandKind::PowderSnow => {
-            if fall >= 4.0 {
-                let sound = if fall < 7.0 { SMALL_FALL } else { BIG_FALL };
-                super::track::sound_near(g, sound, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
-            }
+        LandKind::PowderSnow if fall >= 4.0 => {
+            let sound = if fall < 7.0 { SMALL_FALL } else { BIG_FALL };
+            super::track::sound_near(g, sound, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
         }
-        // Block.fallOn: beds halve the distance (fallDistanceReduction 0.5), modifier 1
-        LandKind::HalfFall => {
-            cause_fall(g, slot, fall * 0.5, 1.0);
-        }
-        // PointedDripstoneBlock.fallOn: stalagmite tip deals 2x damage with +2.5 fall distance
-        LandKind::Stalagmite => {
-            cause_fall_with(g, slot, fall + 2.5, 2.0, "stalagmite");
-        }
-        // FarmlandBlock.fallOn: normal fall damage + random trample to dirt when fall > 0.5
+        LandKind::PowderSnow => {}
+        LandKind::HalfFall => { cause_fall(g, slot, fall * 0.5, 1.0); }
+        LandKind::Stalagmite => { cause_fall_with(g, slot, fall + 2.5, 2.0, "stalagmite"); }
         LandKind::Farmland => {
             cause_fall(g, slot, fall, 1.0);
-            let is_spectator = g.player(slot).is_none_or(|p| p.gamemode == 3);
-            if !is_spectator {
-                let bx = pos[0].floor() as i32;
-                let bz = pos[2].floor() as i32;
-                let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    ^ ((bx as u64) << 32)
-                    ^ ((bz as u64) & 0xFFFF_FFFF)
-                    ^ (slot as u64);
+            if !g.player(slot).is_none_or(|p| p.gamemode == 3) {
+                let (bx, bz) = (pos[0].floor() as i32, pos[2].floor() as i32);
+                let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((bx as u64) << 32) ^ ((bz as u64) & 0xFFFF_FFFF) ^ (slot as u64);
                 let rf = super::entity::rand_f64(seed) as f32;
                 if super::entity::ai::fluid::should_trample_farmland(fall, 0.6, 1.8, rf, true) {
                     static DIRT_ST: OnceLock<u16> = OnceLock::new();
                     let dirt = *DIRT_ST.get_or_init(|| rine_data::get().blocks.default_state("dirt"));
                     let bp = rine_protocol::BlockPos::new(bx, y, bz);
-                    if dim == rine_world::DimensionId::Overworld {
-                        super::redstone::set_block(g, bp, dirt);
-                    } else {
-                        g.dim_world_mut(dim).set_block(bp, dirt);
-                    }
+                    if dim == rine_world::DimensionId::Overworld { super::redstone::set_block(g, bp, dirt); } else { g.dim_world_mut(dim).set_block(bp, dirt); }
                 }
             }
         }
@@ -1944,53 +1919,33 @@ fn cause_fall(g: &mut Game, slot: usize, distance: f64, modifier: f32) -> bool {
 }
 
 fn cause_fall_with(g: &mut Game, slot: usize, distance: f64, modifier: f32, cause: &'static str) -> bool {
-    let Some((eid, dim, pos)) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| (p.eid, p.dim, p.pos)) else {
-        return false;
-    };
-    if distance > 0.0 {
-        g.check_fall_from_height_advancements(slot, dim.index() as u8, [pos[0], pos[1] + distance, pos[2]], pos);
-    }
-    if g.cs.effect.summary(eid).slow_falling() {
-        return false;
-    }
-    // Vanilla `LivingEntity.causeFallDamage`: `currentImpulseImpactPos` suppresses fall damage
-    // when landing at or above the impulse impact Y (wind charge / wind burst / mace smash).
+    let Some((eid, dim, pos)) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| (p.eid, p.dim, p.pos)) else { return false };
+    if distance > 0.0 { g.check_fall_from_height_advancements(slot, dim.index() as u8, [pos[0], pos[1] + distance, pos[2]], pos); }
+    if g.cs.effect.summary(eid).slow_falling() { return false; }
     let (effective_distance, exp_imp) = {
         let mut st = take_state(slot, eid);
         let exp_imp = st.current_impulse_from_explosion.then_some(st.current_impulse_impact_pos).flatten();
         let eff = if let Some(impact) = st.current_impulse_impact_pos {
             let eff_dist = distance.min(impact[1] - pos[1]);
-            if eff_dist <= 0.0 {
+            if eff_dist <= 0.0 || st.current_impulse_grace == 0 {
                 st.current_impulse_impact_pos = None;
                 st.current_impulse_grace = 0;
                 st.current_impulse_from_explosion = false;
-            } else if st.current_impulse_grace == 0 {
-                st.current_impulse_impact_pos = None;
-                st.current_impulse_from_explosion = false;
             }
             eff_dist
-        } else {
-            distance
-        };
+        } else { distance };
         put_state(slot, st);
         (eff, exp_imp)
     };
-    if let Some(imp) = exp_imp {
-        g.check_fall_after_explosion_advancements(slot, dim.index() as u8, imp, pos, None);
-    }
-    if effective_distance <= 0.0 {
-        return false;
-    }
+    if let Some(imp) = exp_imp { g.check_fall_after_explosion_advancements(slot, dim.index() as u8, imp, pos, None); }
+    if effective_distance <= 0.0 { return false; }
     let safe_dist = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_SAFE_FALL_DISTANCE);
     let attr_mult = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_FALL_DAMAGE_MULT) as f32;
     let dmg = ((effective_distance + 1e-6 - safe_dist) * (modifier * attr_mult) as f64).floor() as i32;
-    if dmg <= 0 || !interact::damage(g, slot, dmg as f32, cause) {
-        return false;
-    }
+    if dmg <= 0 || !interact::damage(g, slot, dmg as f32, cause) { return false; }
     reset_current_impulse_context(slot, eid);
     let Some(at) = g.player(slot).map(|p| p.pos) else { return true };
-    let sound = if dmg > 4 { BIG_FALL } else { SMALL_FALL };
-    super::track::sound_near(g, sound, SOUND_NEUTRAL, at, 1.0, 1.0, None);
+    super::track::sound_near(g, if dmg > 4 { BIG_FALL } else { SMALL_FALL }, SOUND_NEUTRAL, at, 1.0, 1.0, None);
     true
 }
 

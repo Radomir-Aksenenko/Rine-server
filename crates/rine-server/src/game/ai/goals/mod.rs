@@ -1,8 +1,10 @@
 //! Zero-allocation vanilla 26.3 `GoalSelector` execution for all farm, combat, and boss goals.
 
+mod extra;
 pub mod types;
 
-pub use self::types::{register_default_goals, GoalKind, GoalMob, GoalSelector, GoalSlot, FLAG_JUMP, FLAG_LOOK, FLAG_MOVE, FLAG_TARGET};
+#[allow(unused_imports)]
+pub use self::types::{register_default_goals, CrossbowState, GoalKind, GoalMob, GoalSelector, GoalSlot, FLAG_JUMP, FLAG_LOOK, FLAG_MOVE, FLAG_TARGET};
 use super::mobs::{
     next_f32, next_f64, next_int, profile, MobArchetype, ROLE_ADULT, ROLE_BREEDING, ROLE_CREEPER,
     ROLE_PANICKING, ROLE_SCHOOLING_FISH, ROLE_SITTING, ROLE_TAMED,
@@ -249,7 +251,7 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
                 }
             }
             if let Some(s) = sel.slots[i].as_mut() {
-                start_goal(&mut s.kind, mob, players, mobs);
+                start_goal(&mut s.kind, mob, lookup, players, mobs);
                 s.running = true;
             }
         }
@@ -328,6 +330,9 @@ fn can_use<L: BlockLookup>(
             }
         }
         GoalKind::Swell => {
+            if mob.difficulty == 0 {
+                return false;
+            }
             if *mob.swell_dir > 0 {
                 return true;
             }
@@ -701,6 +706,7 @@ fn can_use<L: BlockLookup>(
             *mob.target = Some(MobTarget::Mob(s.eid));
             true
         }
+        other => extra::can_use(other, mob, lookup, players, mobs, is_day),
     }
 }
 
@@ -711,12 +717,12 @@ fn can_continue<L: BlockLookup>(
     players: &PlayerIndex,
     mobs: &MobSpatialGrid,
     _tick: u64,
-    _is_day: bool,
+    is_day: bool,
 ) -> bool {
     match kind {
         GoalKind::Float => mob.in_water || mob.in_lava,
         GoalKind::Panic { active, .. } | GoalKind::AvoidEntity { active, .. } => *active && !mob.nav.is_done(),
-        GoalKind::Swell => *mob.swell_dir > 0,
+        GoalKind::Swell => mob.difficulty > 0 && *mob.swell_dir > 0,
         GoalKind::FleeSun { .. } | GoalKind::WaterAvoidingRandomStroll { .. } | GoalKind::WaterStroll { .. } => !mob.nav.is_done(),
         GoalKind::EatBlock { eat_ticks } => *eat_ticks > 0,
         GoalKind::TrampleTurtleEgg { target, .. } => {
@@ -881,10 +887,17 @@ fn can_continue<L: BlockLookup>(
             }
             true
         }
+        other => extra::can_continue(other, mob, lookup, players, mobs, is_day),
     }
 }
 
-fn start_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>, players: &PlayerIndex, mobs: &MobSpatialGrid) {
+fn start_goal<L: BlockLookup>(
+    kind: &mut GoalKind,
+    mob: &mut GoalMob<'_>,
+    lookup: &mut L,
+    players: &PlayerIndex,
+    mobs: &MobSpatialGrid,
+) {
     match kind {
         GoalKind::Float
         | GoalKind::Tempt { .. }
@@ -1007,6 +1020,7 @@ fn start_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>, players: &PlayerIndex,
         GoalKind::NearestAttackablePlayer { unseen_ticks, .. } | GoalKind::NearestAttackableMob { unseen_ticks, .. } => {
             *unseen_ticks = 0;
         }
+        other => extra::start(other, mob, lookup),
     }
 }
 
@@ -1079,7 +1093,7 @@ fn stop_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>) {
             *unseen_ticks = 0;
             *mob.target = None;
         }
-        _ => {}
+        other => extra::stop(other, mob),
     }
 }
 
@@ -1117,6 +1131,10 @@ fn tick_goal<L: BlockLookup>(
             mob.nav.speed_modifier = speed;
         }
         GoalKind::Swell => {
+            if mob.difficulty == 0 {
+                *mob.swell_dir = -1;
+                return;
+            }
             let Some(t) = mob.resolve_target(players, mobs) else {
                 *mob.swell_dir = -1;
                 return;
@@ -1825,7 +1843,7 @@ fn tick_goal<L: BlockLookup>(
             *look_time -= 2;
             mob.look_ctrl.set_look_at(mob.pos[0] + *rel_x, mob.eye_y, mob.pos[2] + *rel_z, 10.0, 40.0);
         }
-        _ => {}
+        other => extra::tick(other, mob, lookup, players, mobs),
     }
 }
 
