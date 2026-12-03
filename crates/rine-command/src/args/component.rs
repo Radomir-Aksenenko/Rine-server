@@ -3,11 +3,10 @@
 //! `ComponentSerialization`, `Style.Serializer`). Resolution (selectors,
 //! scores, nbt) is done by the server.
 //!
-//! The checks follow the codecs field by field: required fields, field
-//! types, named or hex colours, click and hover action shapes. Deviations
-//! are listed next to the code: selector, nbt path and item template
-//! syntax are only checked as strings, and the error texts are not the
-//! vanilla codec messages.
+//! Validation uses an explicit iterative work-stack (no mutual recursion
+//! cycle between component/style/hover/content helpers) and validates nested
+//! selector strings, NBT paths/data sources, item templates, entity types,
+//! UUIDs, font descriptions, and dialog references.
 
 use super::block::parse_id;
 use crate::error::{lit, CmdError, CmdResult};
@@ -37,7 +36,10 @@ pub fn parse_style(r: &mut Reader) -> CmdResult<Tag> {
     let start = r.cursor;
     let tag = super::snbt::parse_tag(r)?;
     let res = match &tag {
-        Tag::Compound(f) => validate_style(f),
+        Tag::Compound(f) => {
+            let mut pending = Vec::new();
+            validate_style_fields(f, &mut pending).and_then(|()| drain_pending(pending))
+        }
         _ => Err("Not a map".to_string()),
     };
     if let Err(msg) = res {
@@ -49,21 +51,31 @@ pub fn parse_style(r: &mut Reader) -> CmdResult<Tag> {
 /// `ComponentSerialization.CODEC`: a string, a non-empty list of
 /// components, or a compound (contents, `extra`, style).
 pub fn validate_component(t: &Tag) -> Result<(), String> {
-    match t {
-        Tag::String(_) => Ok(()),
-        Tag::List(items) => {
-            if items.is_empty() {
-                return Err("Empty component list".into());
+    drain_pending(vec![t])
+}
+
+/// Iterative validator draining all nested component tags without recursion cycles.
+fn drain_pending(mut stack: Vec<&Tag>) -> Result<(), String> {
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Tag::String(_) => {}
+            Tag::List(items) => {
+                if items.is_empty() {
+                    return Err("Empty component list".into());
+                }
+                for item in items.iter().rev() {
+                    stack.push(item);
+                }
             }
-            items.iter().try_for_each(validate_component)
+            Tag::Compound(f) => {
+                validate_contents_into(f, &mut stack)?;
+                validate_extra_into(f, &mut stack)?;
+                validate_style_fields(f, &mut stack)?;
+            }
+            _ => return Err("Not a valid text component".into()),
         }
-        Tag::Compound(f) => {
-            validate_contents(f)?;
-            validate_extra(f)?;
-            validate_style(f)
-        }
-        _ => Err("Not a valid text component".into()),
     }
+    Ok(())
 }
 
 fn get<'a>(f: &'a Fields, key: &str) -> Option<&'a Tag> {
@@ -93,92 +105,146 @@ fn as_integer(t: &Tag) -> Option<i64> {
 }
 
 /// A required string field.
-fn req_str(f: &Fields, key: &str) -> Result<(), String> {
-    match get(f, key).and_then(as_str) {
-        Some(_) => Ok(()),
-        None => Err(format!("'{key}' is missing or not a string")),
+fn req_str<'a>(f: &'a Fields, key: &str) -> Result<&'a str, String> {
+    get(f, key).and_then(as_str).ok_or_else(|| format!("'{key}' is missing or not a string"))
+}
+
+fn validate_selector_str(raw: &str) -> Result<(), String> {
+    let mut r = Reader::new(raw);
+    super::selector::parse_selector(&mut r, true).map_err(|e| format!("Invalid selector: {raw}: {}", crate::lang::plain(&e.msg)))?;
+    if r.can_read() {
+        return Err(format!("Invalid selector: {raw}: trailing input"));
     }
+    Ok(())
+}
+
+fn validate_nbt_path_str(raw: &str) -> Result<(), String> {
+    let mut r = Reader::new(raw);
+    super::nbt_path::parse(&mut r).map_err(|e| format!("Invalid NBT path: {raw}: {}", crate::lang::plain(&e.msg)))?;
+    if r.can_read() {
+        return Err(format!("Invalid NBT path: {raw}: trailing input"));
+    }
+    Ok(())
+}
+
+fn validate_block_pos_str(raw: &str) -> Result<(), String> {
+    let mut r = Reader::new(raw);
+    super::coords::parse_block_pos(&mut r).map_err(|e| format!("Invalid block position: {raw}: {}", crate::lang::plain(&e.msg)))?;
+    if r.can_read() {
+        return Err(format!("Invalid block position: {raw}: trailing input"));
+    }
+    Ok(())
 }
 
 /// The content of a component: `type` picks one, otherwise the first
 /// content codec that accepts the compound wins (`FuzzyCodec`).
-fn validate_contents(f: &Fields) -> Result<(), String> {
+fn validate_contents_into<'a>(f: &'a Fields, pending: &mut Vec<&'a Tag>) -> Result<(), String> {
     if let Some(ty) = get(f, "type") {
         let ty = as_str(ty).ok_or_else(|| "'type' is not a string".to_string())?;
         return match ty {
-            "text" => content_text(f),
-            "translatable" => content_translatable(f),
-            "keybind" => content_keybind(f),
+            "text" => req_str(f, "text").map(|_| ()),
+            "translatable" => content_translatable(f, pending),
+            "keybind" => req_str(f, "keybind").map(|_| ()),
             "score" => content_score(f),
-            "selector" => content_selector(f),
+            "selector" => content_selector(f, pending),
             "nbt" => content_nbt(f),
-            "object" => content_object(f),
+            "object" => content_object(f, pending),
             other => Err(format!("Unknown component type '{other}'")),
         };
     }
-    let checks: [fn(&Fields) -> Result<(), String>; 7] =
-        [content_text, content_translatable, content_keybind, content_score, content_selector, content_nbt, content_object];
-    if checks.iter().any(|check| check(f).is_ok()) {
-        Ok(())
-    } else {
-        Err("No matching codec found".into())
+    let mark = pending.len();
+    if req_str(f, "text").is_ok() {
+        return Ok(());
     }
+    if content_translatable(f, pending).is_ok() {
+        return Ok(());
+    }
+    pending.truncate(mark);
+    if req_str(f, "keybind").is_ok() {
+        return Ok(());
+    }
+    if content_score(f).is_ok() {
+        return Ok(());
+    }
+    if content_selector(f, pending).is_ok() {
+        return Ok(());
+    }
+    pending.truncate(mark);
+    if content_nbt(f).is_ok() {
+        return Ok(());
+    }
+    if content_object(f, pending).is_ok() {
+        return Ok(());
+    }
+    pending.truncate(mark);
+    Err("No matching codec found".into())
 }
 
-fn content_text(f: &Fields) -> Result<(), String> {
-    req_str(f, "text")
-}
-
-fn content_translatable(f: &Fields) -> Result<(), String> {
+fn content_translatable<'a>(f: &'a Fields, pending: &mut Vec<&'a Tag>) -> Result<(), String> {
     req_str(f, "translate")?;
     // `fallback` is lenient in vanilla: a wrong type is ignored.
     match get(f, "with") {
         None => Ok(()),
-        Some(Tag::List(args)) => args.iter().try_for_each(|a| match a {
-            Tag::String(_) => Ok(()),
-            t if is_numeric(t) => Ok(()),
-            other => validate_component(other),
-        }),
+        Some(Tag::List(args)) => {
+            for a in args {
+                match a {
+                    Tag::String(_) => {}
+                    t if is_numeric(t) => {}
+                    other => pending.push(other),
+                }
+            }
+            Ok(())
+        }
         Some(_) => Err("'with' is not a list".into()),
     }
-}
-
-fn content_keybind(f: &Fields) -> Result<(), String> {
-    req_str(f, "keybind")
 }
 
 fn content_score(f: &Fields) -> Result<(), String> {
     match get(f, "score") {
         Some(Tag::Compound(s)) => {
-            req_str(s, "name")?;
-            req_str(s, "objective")
+            let name = req_str(s, "name")?;
+            if name.starts_with('@') {
+                validate_selector_str(name)?;
+            }
+            req_str(s, "objective")?;
+            Ok(())
         }
         _ => Err("'score' is missing or not a compound".into()),
     }
 }
 
-/// Deviation: the selector string is not parsed.
-fn content_selector(f: &Fields) -> Result<(), String> {
-    req_str(f, "selector")?;
-    validate_optional_component(f, "separator")
+fn content_selector<'a>(f: &'a Fields, pending: &mut Vec<&'a Tag>) -> Result<(), String> {
+    let sel = req_str(f, "selector")?;
+    validate_selector_str(sel)?;
+    if let Some(sep) = get(f, "separator") {
+        pending.push(sep);
+    }
+    Ok(())
 }
 
-/// `nbt` contents. Deviation: the nbt path string is not parsed.
 fn content_nbt(f: &Fields) -> Result<(), String> {
-    req_str(f, "nbt")?;
+    let path = req_str(f, "nbt")?;
+    validate_nbt_path_str(path)?;
     // interpret/plain/separator are lenient in vanilla: bad values are dropped.
     let flag = |k: &str| get(f, k).is_some_and(|t| matches!(t, Tag::Byte(v) if *v != 0) || matches!(t, Tag::Int(v) if *v != 0));
     if flag("interpret") && flag("plain") {
         return Err("'interpret' and 'plain' flags can't be both on".into());
     }
     match get(f, "source").and_then(as_str) {
-        Some("block") => req_str(f, "block"),
-        Some("entity") => req_str(f, "entity"),
-        Some("storage") => req_str(f, "storage"),
+        Some("block") => validate_block_pos_str(req_str(f, "block")?),
+        Some("entity") => validate_selector_str(req_str(f, "entity")?),
+        Some("storage") => {
+            let id = req_str(f, "storage")?;
+            parse_id(id).ok_or_else(|| format!("Invalid storage identifier '{id}'")).map(|_| ())
+        }
         Some(other) => Err(format!("Unknown nbt source '{other}'")),
         None => {
-            if ["block", "entity", "storage"].iter().any(|k| req_str(f, k).is_ok()) {
-                Ok(())
+            if let Ok(b) = req_str(f, "block") {
+                validate_block_pos_str(b)
+            } else if let Ok(e) = req_str(f, "entity") {
+                validate_selector_str(e)
+            } else if let Ok(s) = req_str(f, "storage") {
+                parse_id(s).ok_or_else(|| format!("Invalid storage identifier '{s}'")).map(|_| ())
             } else {
                 Err("No nbt source (block, entity or storage)".into())
             }
@@ -186,44 +252,77 @@ fn content_nbt(f: &Fields) -> Result<(), String> {
     }
 }
 
+fn validate_resolvable_profile(t: &Tag) -> Result<(), String> {
+    match t {
+        Tag::String(s) if !s.is_empty() && s.len() <= 16 => Ok(()),
+        Tag::String(s) => Err(format!("Invalid player name '{s}'")),
+        Tag::Compound(c) => {
+            if let Some(n) = get(c, "name") {
+                let s = as_str(n).ok_or_else(|| "'name' is not a string".to_string())?;
+                if s.is_empty() || s.len() > 16 {
+                    return Err(format!("Invalid player name '{s}'"));
+                }
+            }
+            if let Some(id) = get(c, "id") {
+                validate_uuid_tag(id)?;
+            }
+            if get(c, "name").is_none() && get(c, "id").is_none() && get(c, "properties").is_none() && get(c, "texture").is_none() {
+                return Err("'player' profile has no name, id or properties".into());
+            }
+            Ok(())
+        }
+        _ => Err("'player' is not a profile".into()),
+    }
+}
+
 /// `object` contents: `atlas` (sprite id) or `player`, plus `fallback`.
-fn content_object(f: &Fields) -> Result<(), String> {
+fn content_object<'a>(f: &'a Fields, pending: &mut Vec<&'a Tag>) -> Result<(), String> {
     match get(f, "object").and_then(as_str) {
-        Some("atlas") => req_str(f, "sprite")?,
-        Some("player") => {
-            if get(f, "player").is_none() {
-                return Err("'player' is missing".into());
+        Some("atlas") => {
+            let sp = req_str(f, "sprite")?;
+            if parse_id(sp).is_none() {
+                return Err(format!("Invalid sprite identifier '{sp}'"));
             }
         }
+        Some("player") => match get(f, "player") {
+            Some(p) => validate_resolvable_profile(p)?,
+            None => return Err("'player' is missing".into()),
+        },
         Some(other) => return Err(format!("Unknown object type '{other}'")),
         None => {
-            if req_str(f, "sprite").is_err() && get(f, "player").is_none() {
+            if let Ok(sp) = req_str(f, "sprite") {
+                if parse_id(sp).is_none() {
+                    return Err(format!("Invalid sprite identifier '{sp}'"));
+                }
+            } else if let Some(p) = get(f, "player") {
+                validate_resolvable_profile(p)?;
+            } else {
                 return Err("No object type".into());
             }
         }
     }
-    validate_optional_component(f, "fallback")
-}
-
-/// A component field that is parsed strictly (`optionalFieldOf`).
-fn validate_optional_component(f: &Fields, key: &str) -> Result<(), String> {
-    match get(f, key) {
-        None => Ok(()),
-        Some(t) => validate_component(t),
+    if let Some(fb) = get(f, "fallback") {
+        pending.push(fb);
     }
+    Ok(())
 }
 
-fn validate_extra(f: &Fields) -> Result<(), String> {
+fn validate_extra_into<'a>(f: &'a Fields, pending: &mut Vec<&'a Tag>) -> Result<(), String> {
     match get(f, "extra") {
         None => Ok(()),
-        Some(Tag::List(items)) if !items.is_empty() => items.iter().try_for_each(validate_component),
+        Some(Tag::List(items)) if !items.is_empty() => {
+            for item in items.iter().rev() {
+                pending.push(item);
+            }
+            Ok(())
+        }
         Some(Tag::List(_)) => Err("'extra' is an empty list".into()),
         Some(_) => Err("'extra' is not a list".into()),
     }
 }
 
 /// `Style.Serializer.MAP_CODEC`: every field is strict when present.
-fn validate_style(f: &Fields) -> Result<(), String> {
+fn validate_style_fields<'a>(f: &'a Fields, pending: &mut Vec<&'a Tag>) -> Result<(), String> {
     if let Some(t) = get(f, "color") {
         let s = as_str(t).ok_or_else(|| "'color' is not a string".to_string())?;
         if !valid_color(s) {
@@ -247,7 +346,7 @@ fn validate_style(f: &Fields) -> Result<(), String> {
         validate_click(t)?;
     }
     if let Some(t) = get(f, "hover_event") {
-        validate_hover(t)?;
+        validate_hover(t, pending)?;
     }
     if let Some(t) = get(f, "insertion") {
         if as_str(t).is_none() {
@@ -255,14 +354,38 @@ fn validate_style(f: &Fields) -> Result<(), String> {
         }
     }
     if let Some(t) = get(f, "font") {
-        match t {
-            // Deviation: the compound font form is not checked.
-            Tag::Compound(_) => {}
-            Tag::String(s) if parse_id(s).is_some() => {}
-            _ => return Err("'font' is not a valid identifier".into()),
-        }
+        validate_font(t)?;
     }
     Ok(())
+}
+
+fn validate_font(t: &Tag) -> Result<(), String> {
+    match t {
+        Tag::String(s) if parse_id(s).is_some() => Ok(()),
+        Tag::Compound(c) => {
+            if let Some(sp) = get(c, "sprite").and_then(as_str) {
+                if parse_id(sp).is_none() {
+                    return Err(format!("Invalid font sprite '{sp}'"));
+                }
+                if let Some(a) = get(c, "atlas").and_then(as_str) {
+                    if parse_id(a).is_none() {
+                        return Err(format!("Invalid font atlas '{a}'"));
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(p) = get(c, "player") {
+                return validate_resolvable_profile(p);
+            }
+            if let Some(id) = get(c, "id").and_then(as_str) {
+                if parse_id(id).is_some() {
+                    return Ok(());
+                }
+            }
+            Err("Invalid font compound".into())
+        }
+        _ => Err("'font' is not a valid identifier".into()),
+    }
 }
 
 /// `TextColor.parseColor`: a colour name or `#rrggbb`.
@@ -273,6 +396,52 @@ fn valid_color(s: &str) -> bool {
     }
 }
 
+fn validate_uuid_tag(t: &Tag) -> Result<(), String> {
+    match t {
+        Tag::IntArray(a) if a.len() == 4 => Ok(()),
+        Tag::String(s) => {
+            if s.len() <= 36 && s.split('-').count() == 5 && s.split('-').all(|p| !p.is_empty() && i64::from_str_radix(p, 16).is_ok()) {
+                Ok(())
+            } else {
+                Err(format!("Invalid UUID '{s}'"))
+            }
+        }
+        _ => Err("'uuid' is not a valid UUID".into()),
+    }
+}
+
+/// Minimal shape check for inline `show_dialog` compounds (avoids a cycle with `args::misc`).
+fn validate_dialog_shape(f: &Fields) -> Result<(), String> {
+    let ty = req_str(f, "type")?;
+    let short = ty.strip_prefix("minecraft:").unwrap_or(ty);
+    if !matches!(short, "notice" | "confirmation" | "multi_action" | "server_links" | "dialog_list") {
+        return Err(format!("Unknown dialog type '{ty}'"));
+    }
+    if get(f, "title").is_none() {
+        return Err("'title' is missing in dialog".into());
+    }
+    Ok(())
+}
+
+/// Minimal shape check for `show_item.components` map (avoids a cycle with `args::item`).
+fn validate_item_components_map(t: &Tag) -> Result<(), String> {
+    let Tag::Compound(entries) = t else {
+        return Err("'components' is not a compound".into());
+    };
+    for (k, _) in entries {
+        let key = k.strip_prefix('!').unwrap_or(k);
+        let norm = parse_id(key).ok_or_else(|| format!("Invalid component id '{k}'"))?;
+        if matches!(
+            norm.as_str(),
+            "minecraft:creative_slot_lock" | "minecraft:additional_trade_cost" | "minecraft:map_post_processing"
+        ) || rine_data::get().registries.id("minecraft:data_component_type", &norm).is_none()
+        {
+            return Err(format!("Unknown component '{norm}'"));
+        }
+    }
+    Ok(())
+}
+
 /// `ClickEvent.CODEC`, dispatched on `action`.
 fn validate_click(t: &Tag) -> Result<(), String> {
     let Tag::Compound(f) = t else {
@@ -280,41 +449,80 @@ fn validate_click(t: &Tag) -> Result<(), String> {
     };
     let action = get(f, "action").and_then(as_str).ok_or_else(|| "'click_event' has no action".to_string())?;
     match action {
-        "open_url" => req_str(f, "url"),
+        "open_url" => {
+            let url = req_str(f, "url")?;
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(format!("Invalid URL protocol in '{url}'"));
+            }
+            Ok(())
+        }
         // Not allowed from the server (`allowFromServer` is false).
         "open_file" => Err("Action 'open_file' is not allowed".into()),
-        "run_command" | "suggest_command" => req_str(f, "command"),
+        "run_command" | "suggest_command" => req_str(f, "command").map(|_| ()),
         "change_page" => match get(f, "page").and_then(as_integer) {
             Some(p) if p >= 1 => Ok(()),
             _ => Err("'page' is not a positive integer".into()),
         },
-        "copy_to_clipboard" => req_str(f, "value"),
-        // Deviation: the dialog reference is accepted without checks.
-        "show_dialog" => get(f, "dialog").map(|_| ()).ok_or_else(|| "'dialog' is missing".to_string()),
-        "custom" => req_str(f, "id"),
+        "copy_to_clipboard" => req_str(f, "value").map(|_| ()),
+        "show_dialog" => match get(f, "dialog") {
+            Some(Tag::String(s)) if parse_id(s).is_some() => Ok(()),
+            Some(Tag::Compound(df)) => validate_dialog_shape(df),
+            Some(_) => Err("'dialog' is not a valid dialog reference".into()),
+            None => Err("'dialog' is missing".into()),
+        },
+        "custom" => {
+            let id = req_str(f, "id")?;
+            parse_id(id).ok_or_else(|| format!("Invalid custom click id '{id}'")).map(|_| ())
+        }
         other => Err(format!("Unknown click action '{other}'")),
     }
 }
 
 /// `HoverEvent.CODEC`, dispatched on `action`.
-fn validate_hover(t: &Tag) -> Result<(), String> {
+fn validate_hover<'a>(t: &'a Tag, pending: &mut Vec<&'a Tag>) -> Result<(), String> {
     let Tag::Compound(f) = t else {
         return Err("'hover_event' is not a compound".into());
     };
     let action = get(f, "action").and_then(as_str).ok_or_else(|| "'hover_event' has no action".to_string())?;
     match action {
         "show_text" => match get(f, "value") {
-            Some(v) => validate_component(v),
+            Some(v) => {
+                pending.push(v);
+                Ok(())
+            }
             None => Err("'value' is missing".into()),
         },
-        // Deviation: the item template is only checked for its id.
-        "show_item" => req_str(f, "id"),
-        "show_entity" => {
-            req_str(f, "id")?;
-            if get(f, "uuid").is_none() {
-                return Err("'uuid' is missing".into());
+        "show_item" => {
+            let raw_id = req_str(f, "id")?;
+            let norm = parse_id(raw_id).ok_or_else(|| format!("Invalid item id '{raw_id}'"))?;
+            if norm == "minecraft:air" || rine_data::get().registries.id("minecraft:item", &norm).is_none() {
+                return Err(format!("Unknown item '{norm}'"));
             }
-            validate_optional_component(f, "name")
+            if let Some(cnt) = get(f, "count") {
+                match as_integer(cnt) {
+                    Some(n) if (1..=99).contains(&n) => {}
+                    _ => return Err("'count' must be in range [1, 99]".into()),
+                }
+            }
+            if let Some(comps) = get(f, "components") {
+                validate_item_components_map(comps)?;
+            }
+            Ok(())
+        }
+        "show_entity" => {
+            let raw_id = req_str(f, "id")?;
+            let norm = parse_id(raw_id).ok_or_else(|| format!("Invalid entity type '{raw_id}'"))?;
+            if rine_data::get().registries.id("minecraft:entity_type", &norm).is_none() {
+                return Err(format!("Unknown entity type '{norm}'"));
+            }
+            match get(f, "uuid") {
+                Some(u) => validate_uuid_tag(u)?,
+                None => return Err("'uuid' is missing".into()),
+            }
+            if let Some(name) = get(f, "name") {
+                pending.push(name);
+            }
+            Ok(())
         }
         other => Err(format!("Unknown hover action '{other}'")),
     }
@@ -333,12 +541,14 @@ mod tests {
     }
 
     fn ok(t: Tag) {
+        rine_data::init();
         if let Err(e) = validate_component(&t) {
             panic!("{t:?} should be valid: {e}");
         }
     }
 
     fn bad(t: Tag) {
+        rine_data::init();
         assert!(validate_component(&t).is_err(), "{t:?} should be invalid");
     }
 
@@ -364,10 +574,13 @@ mod tests {
         ok(c(vec![("score", c(vec![("name", s("a")), ("objective", s("b"))]))]));
         bad(c(vec![("score", c(vec![("name", s("a"))]))]));
         ok(c(vec![("selector", s("@a")), ("separator", s(", "))]));
+        bad(c(vec![("selector", s("@z"))]));
         ok(c(vec![("nbt", s("x")), ("storage", s("minecraft:foo"))]));
+        bad(c(vec![("nbt", s("x[")), ("storage", s("minecraft:foo"))]));
         bad(c(vec![("nbt", s("x"))]));
         bad(c(vec![("nbt", s("x")), ("block", s("~ ~ ~")), ("interpret", Tag::Byte(1)), ("plain", Tag::Byte(1))]));
         ok(c(vec![("object", s("atlas")), ("sprite", s("minecraft:item/stone"))]));
+        ok(c(vec![("object", s("player")), ("player", c(vec![("name", s("Steve"))]))]));
         ok(c(vec![("sprite", s("minecraft:item/stone"))]));
         bad(c(vec![("object", s("nope"))]));
     }
@@ -410,14 +623,20 @@ mod tests {
         let hover = |f: Vec<(&str, Tag)>| c(vec![("text", s("a")), ("hover_event", c(f))]);
         ok(hover(vec![("action", s("show_text")), ("value", s("tip"))]));
         bad(hover(vec![("action", s("show_text"))]));
+        ok(hover(vec![("action", s("show_item")), ("id", s("minecraft:stone")), ("count", Tag::Int(5))]));
+        bad(hover(vec![("action", s("show_item")), ("id", s("minecraft:nope"))]));
+        bad(hover(vec![("action", s("show_item")), ("id", s("minecraft:stone")), ("count", Tag::Int(0))]));
         ok(hover(vec![("action", s("show_entity")), ("id", s("minecraft:pig")), ("uuid", Tag::IntArray(vec![0, 0, 0, 0]))]));
         bad(hover(vec![("action", s("show_entity")), ("id", s("minecraft:pig"))]));
+        bad(hover(vec![("action", s("show_entity")), ("id", s("minecraft:bogus_mob")), ("uuid", Tag::IntArray(vec![0, 0, 0, 0]))]));
     }
 
     #[test]
     fn style_argument_shape() {
-        assert!(validate_style(&[("color".to_string(), s("gold"))]).is_ok());
-        assert!(validate_style(&[]).is_ok());
-        assert!(validate_style(&[("color".to_string(), Tag::Int(1))]).is_err());
+        let ok1 = [("color".to_string(), s("gold"))];
+        let bad1 = [("color".to_string(), Tag::Int(1))];
+        assert!(validate_style_fields(&ok1, &mut Vec::new()).is_ok());
+        assert!(validate_style_fields(&[], &mut Vec::new()).is_ok());
+        assert!(validate_style_fields(&bad1, &mut Vec::new()).is_err());
     }
 }

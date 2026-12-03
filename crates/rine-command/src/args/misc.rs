@@ -157,8 +157,24 @@ fn try_read_id_non_empty(r: &mut Reader) -> Option<String> {
 // Registry helpers
 // ---------------------------------------------------------------------------
 
-/// Whether `entry` is in `registry`. Unknown registries (not in `rine_data`)
-/// accept everything.
+/// Whether `entry` is in `registry` (checks dynamic datapack overlay first,
+/// then static `rine_data`). Unknown non-authoritative registries accept everything.
+fn element_known_env(env: &super::ParseEnv, registry: &str, entry: &str) -> bool {
+    if let Some(dyn_regs) = &env.dynamic {
+        if let Some(found) = dyn_regs.has_entry(registry, entry) {
+            if found {
+                return true;
+            }
+            // If authoritative in dynamic registries, also allow static built-in entries if present.
+            return rine_data::get().registries.find(registry).is_some_and(|r| r.id(entry).is_some());
+        }
+    }
+    match rine_data::get().registries.find(registry) {
+        Some(reg) => reg.id(entry).is_some(),
+        None => true,
+    }
+}
+
 fn element_known(registry: &str, entry: &str) -> bool {
     match rine_data::get().registries.find(registry) {
         Some(reg) => reg.id(entry).is_some(),
@@ -166,9 +182,13 @@ fn element_known(registry: &str, entry: &str) -> bool {
     }
 }
 
-/// Whether `#tag` exists in `registry`. Unknown registries, and registries
-/// without any tag data, accept everything.
-fn tag_known(registry: &str, tag: &str) -> bool {
+/// Whether `#tag` exists in `registry` (checks dynamic datapack tags + static `rine_data`).
+fn tag_known_env(env: &super::ParseEnv, registry: &str, tag: &str) -> bool {
+    if let Some(dyn_regs) = &env.dynamic {
+        if dyn_regs.has_tag(registry, tag) == Some(true) {
+            return true;
+        }
+    }
     let regs = &rine_data::get().registries;
     if regs.find(registry).is_none() || !regs.tags.contains_key(registry) {
         return true;
@@ -703,6 +723,10 @@ fn read_slot_range(r: &mut Reader) -> CmdResult<(String, &'static [i32])> {
 /// `SlotSourceArgument.parse`: tries a literal `SlotRange` first (including
 /// wildcards like `hotbar.*`), then falls back to `ResourceOrIdArgument`.
 pub fn parse_slot_source(r: &mut Reader) -> CmdResult<IdOrInline> {
+    parse_slot_source_env(r, &super::ParseEnv::new(2))
+}
+
+pub fn parse_slot_source_env(r: &mut Reader, env: &super::ParseEnv) -> CmdResult<IdOrInline> {
     let start = r.cursor;
     while r.can_read() && r.peek() != ' ' {
         r.skip();
@@ -712,7 +736,7 @@ pub fn parse_slot_source(r: &mut Reader) -> CmdResult<IdOrInline> {
         return Ok(IdOrInline::Id(word.to_string()));
     }
     r.cursor = start;
-    parse_id_or_inline(r, "minecraft:slot_source")
+    parse_id_or_inline_env(r, "minecraft:slot_source", env)
 }
 
 /// `SlotArgument`: a single slot, returns its index.
@@ -901,30 +925,360 @@ pub fn parse_swing_animation(r: &mut Reader) -> CmdResult<u8> {
 // Resources
 // ---------------------------------------------------------------------------
 
+fn validate_inline_resource(registry: &str, tag: &Tag) -> Result<(), String> {
+    match registry {
+        "minecraft:dialog" => validate_inline_dialog(tag),
+        "minecraft:loot_table" => validate_inline_loot_table(tag),
+        "minecraft:predicate" => validate_inline_predicate(tag),
+        "minecraft:item_modifier" => validate_inline_modifier(tag),
+        "minecraft:context_float_provider" => validate_inline_provider(tag, false),
+        "minecraft:context_int_provider" => validate_inline_provider(tag, true),
+        "minecraft:slot_source" => validate_inline_slot_source(tag),
+        "minecraft:worldgen/configured_feature" => validate_inline_feature(tag),
+        _ => Ok(()),
+    }
+}
+
+fn valid_id_str(s: &str) -> bool {
+    split_id(s, ':').is_some()
+}
+
+fn validate_inline_dialog(tag: &Tag) -> Result<(), String> {
+    let Tag::Compound(fields) = tag else {
+        return Err("Dialog must be a compound".into());
+    };
+    let ty = opt_field(fields, "type")
+        .and_then(|v| match v {
+            Tag::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "No key type in MapLike".to_string())?;
+    let short = ty.strip_prefix("minecraft:").unwrap_or(ty);
+    if !matches!(short, "notice" | "confirmation" | "multi_action" | "server_links" | "dialog_list") {
+        return Err(format!("Unknown dialog type '{ty}'"));
+    }
+    let title = opt_field(fields, "title").ok_or_else(|| "No key title in MapLike".to_string())?;
+    let title_ok = match title {
+        Tag::String(_) | Tag::Compound(_) => true,
+        Tag::List(l) => !l.is_empty(),
+        _ => false,
+    };
+    if !title_ok {
+        return Err("Invalid dialog 'title' component".into());
+    }
+    if short == "confirmation" {
+        if opt_field(fields, "yes").is_none() || opt_field(fields, "no").is_none() {
+            return Err("Confirmation dialog requires 'yes' and 'no' buttons".into());
+        }
+    }
+    if short == "multi_action" {
+        match opt_field(fields, "actions") {
+            Some(Tag::List(a)) if !a.is_empty() => {}
+            _ => return Err("Multi-action dialog requires non-empty 'actions' list".into()),
+        }
+    }
+    Ok(())
+}
+
+fn validate_inline_loot_table(tag: &Tag) -> Result<(), String> {
+    let Tag::Compound(fields) = tag else {
+        return Err("Loot table must be a compound".into());
+    };
+    if let Some(pools) = opt_field(fields, "pools") {
+        let Tag::List(list) = pools else {
+            return Err("'pools' must be a list".into());
+        };
+        for pool in list {
+            let Tag::Compound(pf) = pool else {
+                return Err("Loot pool must be a compound".into());
+            };
+            if opt_field(pf, "rolls").is_none() {
+                return Err("Loot pool missing 'rolls'".into());
+            }
+            if !matches!(opt_field(pf, "entries"), Some(Tag::List(_))) {
+                return Err("Loot pool missing 'entries' list".into());
+            }
+        }
+    }
+    if let Some(funcs) = opt_field(fields, "functions") {
+        if !matches!(funcs, Tag::List(_)) {
+            return Err("'functions' must be a list".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_inline_predicate(tag: &Tag) -> Result<(), String> {
+    match tag {
+        Tag::List(items) => {
+            for item in items {
+                validate_single_predicate(item)?;
+            }
+            Ok(())
+        }
+        other => validate_single_predicate(other),
+    }
+}
+
+fn validate_single_predicate(tag: &Tag) -> Result<(), String> {
+    let Tag::Compound(fields) = tag else {
+        return Err("Predicate must be a compound".into());
+    };
+    let cond = opt_field(fields, "condition")
+        .and_then(|v| match v {
+            Tag::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "No key condition in MapLike".to_string())?;
+    let short = cond.strip_prefix("minecraft:").unwrap_or(cond);
+    const KNOWN: &[&str] = &[
+        "all_of",
+        "any_of",
+        "inverted",
+        "entity_properties",
+        "entity_scores",
+        "location_check",
+        "block_state_property",
+        "match_tool",
+        "random_chance",
+        "random_chance_with_enchanted_bonus",
+        "damage_source_properties",
+        "killed_by_player",
+        "weather_check",
+        "time_check",
+        "value_check",
+        "reference",
+        "survives_explosion",
+        "table_bonus",
+        "enchantment_active_check",
+        "environment_attribute_check",
+    ];
+    if !KNOWN.contains(&short) {
+        return Err(format!("Unknown loot condition '{cond}'"));
+    }
+    Ok(())
+}
+
+fn validate_inline_modifier(tag: &Tag) -> Result<(), String> {
+    match tag {
+        Tag::List(items) => {
+            for item in items {
+                validate_single_modifier(item)?;
+            }
+            Ok(())
+        }
+        other => validate_single_modifier(other),
+    }
+}
+
+fn validate_single_modifier(tag: &Tag) -> Result<(), String> {
+    let Tag::Compound(fields) = tag else {
+        return Err("Item modifier must be a compound".into());
+    };
+    let func = opt_field(fields, "function")
+        .and_then(|v| match v {
+            Tag::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "No key function in MapLike".to_string())?;
+    let short = func.strip_prefix("minecraft:").unwrap_or(func);
+    const KNOWN: &[&str] = &[
+        "set_count",
+        "set_item",
+        "set_damage",
+        "limit_count",
+        "discard",
+        "sequence",
+        "set_components",
+        "set_custom_data",
+        "set_custom_model_data",
+        "set_name",
+        "set_lore",
+        "set_enchantments",
+        "enchant_randomly",
+        "enchant_with_levels",
+        "copy_components",
+        "copy_custom_data",
+        "copy_name",
+        "copy_state",
+        "set_potion",
+        "set_stew_effect",
+        "set_attributes",
+        "set_book_cover",
+        "set_written_book_pages",
+        "set_writable_book_pages",
+        "toggle_tooltips",
+        "set_ominous_bottle_amplifier",
+        "set_fireworks",
+        "set_firework_explosion",
+        "set_banner_pattern",
+        "set_instrument",
+        "set_loot_table",
+        "set_contents",
+        "modify_contents",
+        "filtered",
+        "reference",
+        "exploration_map",
+        "furnace_smelt",
+        "enchanted_count_increase",
+        "explosion_decay",
+        "fill_player_head",
+        "apply_bonus",
+        "set_nbt",
+    ];
+    if !KNOWN.contains(&short) {
+        return Err(format!("Unknown loot function '{func}'"));
+    }
+    Ok(())
+}
+
+fn validate_inline_provider(tag: &Tag, int: bool) -> Result<(), String> {
+    if tag_as_f32(tag).is_some() {
+        if int && !matches!(tag, Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_)) {
+            return Err("Expected integer constant for int provider".into());
+        }
+        return Ok(());
+    }
+    let Tag::Compound(fields) = tag else {
+        return Err("Number provider must be a number or compound".into());
+    };
+    let ty = opt_field(fields, "type")
+        .and_then(|v| match v {
+            Tag::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "No key type in MapLike".to_string())?;
+    let short = ty.strip_prefix("minecraft:").unwrap_or(ty);
+    match short {
+        "constant" => {
+            if opt_field(fields, "value").and_then(tag_as_f32).is_none() {
+                return Err("Constant provider requires numeric 'value'".into());
+            }
+        }
+        "uniform" => {
+            let has_bounds = opt_field(fields, "min").is_some() && opt_field(fields, "max").is_some();
+            let has_inclusive = opt_field(fields, "min_inclusive").is_some() && opt_field(fields, "max_inclusive").is_some();
+            if !has_bounds && !has_inclusive {
+                return Err("Uniform provider requires 'min' and 'max'".into());
+            }
+        }
+        "binomial" => {
+            if opt_field(fields, "n").is_none() || opt_field(fields, "p").is_none() {
+                return Err("Binomial provider requires 'n' and 'p'".into());
+            }
+        }
+        "score" => {
+            if opt_field(fields, "target").is_none() || opt_field(fields, "score").is_none() {
+                return Err("Score provider requires 'target' and 'score'".into());
+            }
+        }
+        "storage" => {
+            if opt_field(fields, "storage").is_none() || opt_field(fields, "path").is_none() {
+                return Err("Storage provider requires 'storage' and 'path'".into());
+            }
+        }
+        "enchantment_level" => {
+            if opt_field(fields, "amount").is_none() {
+                return Err("Enchantment level provider requires 'amount'".into());
+            }
+        }
+        "sum" => {
+            if !matches!(opt_field(fields, "summands"), Some(Tag::List(_))) {
+                return Err("Sum provider requires 'summands' list".into());
+            }
+        }
+        "clamped" | "clamped_normal" | "trapezoid" | "biased_to_bottom" | "weighted_list" => {}
+        _ => return Err(format!("Unknown number provider type '{ty}'")),
+    }
+    Ok(())
+}
+
+fn validate_inline_slot_source(tag: &Tag) -> Result<(), String> {
+    match tag {
+        Tag::List(items) => {
+            for item in items {
+                validate_inline_slot_source(item)?;
+            }
+            Ok(())
+        }
+        Tag::Compound(fields) => {
+            let ty = opt_field(fields, "type")
+                .and_then(|v| match v {
+                    Tag::String(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .ok_or_else(|| "No key type in MapLike".to_string())?;
+            let short = ty.strip_prefix("minecraft:").unwrap_or(ty);
+            if !matches!(short, "empty" | "contents" | "slot_range" | "group" | "limit_slots" | "filtered") {
+                return Err(format!("Unknown slot_source type '{ty}'"));
+            }
+            Ok(())
+        }
+        _ => Err("Slot source must be a compound or list".into()),
+    }
+}
+
+fn validate_inline_feature(tag: &Tag) -> Result<(), String> {
+    let Tag::Compound(fields) = tag else {
+        return Err("Feature must be a compound".into());
+    };
+    let ty = opt_field(fields, "type")
+        .and_then(|v| match v {
+            Tag::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| "No key type in MapLike".to_string())?;
+    if !valid_id_str(ty) {
+        return Err(format!("Invalid feature type '{ty}'"));
+    }
+    if !matches!(opt_field(fields, "config"), Some(Tag::Compound(_))) {
+        return Err("Feature requires 'config' compound".into());
+    }
+    Ok(())
+}
+
 /// `ResourceOrIdArgument`. Tries an id first (as the packrat alternative
-/// does), then an SNBT value. An id in a known registry must exist.
+/// does), then an SNBT value validated against the registry codec.
 pub fn parse_id_or_inline(r: &mut Reader, registry: &str) -> CmdResult<IdOrInline> {
+    parse_id_or_inline_env(r, registry, &super::ParseEnv::new(2))
+}
+
+pub fn parse_id_or_inline_env(r: &mut Reader, registry: &str, env: &super::ParseEnv) -> CmdResult<IdOrInline> {
     let start = r.cursor;
     r.skip_whitespace();
     if let Some(id) = try_read_id_non_empty(r) {
-        if !element_known(registry, &id) {
-            return Err(CmdError::at(Text::tr("argument.resource_or_id.no_such_element", vec![lit(id.as_str()), lit(registry)]), r));
+        if !r.can_read() || r.peek() == ' ' {
+            if !element_known_env(env, registry, &id) {
+                return Err(CmdError::at(Text::tr("argument.resource_or_id.no_such_element", vec![lit(id.as_str()), lit(registry)]), r));
+            }
+            return Ok(IdOrInline::Id(id));
         }
-        return Ok(IdOrInline::Id(id));
     }
     // Vanilla resets to the mark taken before the whitespace.
     r.cursor = start;
-    Ok(IdOrInline::Inline(super::snbt::parse_tag(r)?))
+    let tag = super::snbt::parse_tag(r)?;
+    if let Err(msg) = validate_inline_resource(registry, &tag) {
+        return Err(CmdError::at(Text::tr("argument.resource_or_id.failed_to_parse", vec![lit(&msg)]), r));
+    }
+    Ok(IdOrInline::Inline(tag))
 }
 
 /// `ContextIntProvider` / `ContextFloatProvider` via `ResourceOrIdArgument`.
 pub fn parse_provider(r: &mut Reader, int: bool) -> CmdResult<IdOrInline> {
+    parse_provider_env(r, int, &super::ParseEnv::new(2))
+}
+
+pub fn parse_provider_env(r: &mut Reader, int: bool, env: &super::ParseEnv) -> CmdResult<IdOrInline> {
     let registry = if int { "minecraft:context_int_provider" } else { "minecraft:context_float_provider" };
-    parse_id_or_inline(r, registry)
+    parse_id_or_inline_env(r, registry, env)
 }
 
 /// `ResourceOrTagArgument`: `#tag` or element. Both must exist in a known registry.
 pub fn parse_resource_or_tag(r: &mut Reader, registry: &str) -> CmdResult<ResourceOrTag> {
+    parse_resource_or_tag_env(r, registry, &super::ParseEnv::new(2))
+}
+
+pub fn parse_resource_or_tag_env(r: &mut Reader, registry: &str, env: &super::ParseEnv) -> CmdResult<ResourceOrTag> {
     let start = r.cursor;
     if r.can_read() && r.peek() == '#' {
         r.skip();
@@ -935,7 +1289,7 @@ pub fn parse_resource_or_tag(r: &mut Reader, registry: &str) -> CmdResult<Resour
                 return Err(e);
             }
         };
-        if !tag_known(registry, &id) {
+        if !tag_known_env(env, registry, &id) {
             // The error keeps the cursor after the id; the reader goes back to '#'.
             let err = CmdError::at(Text::tr("argument.resource_tag.not_found", vec![lit(id.as_str()), lit(registry)]), r);
             r.cursor = start;
@@ -944,7 +1298,7 @@ pub fn parse_resource_or_tag(r: &mut Reader, registry: &str) -> CmdResult<Resour
         Ok(ResourceOrTag { tag: true, id })
     } else {
         let id = read_id(r)?;
-        if !element_known(registry, &id) {
+        if !element_known_env(env, registry, &id) {
             return Err(CmdError::at(Text::tr("argument.resource.not_found", vec![lit(id.as_str()), lit(registry)]), r));
         }
         Ok(ResourceOrTag { tag: false, id })
@@ -970,8 +1324,12 @@ pub fn parse_resource_or_tag_key(r: &mut Reader, _registry: &str) -> CmdResult<R
 
 /// `ResourceArgument`: an element id that must exist in a known registry.
 pub fn parse_resource(r: &mut Reader, registry: &str) -> CmdResult<String> {
+    parse_resource_env(r, registry, &super::ParseEnv::new(2))
+}
+
+pub fn parse_resource_env(r: &mut Reader, registry: &str, env: &super::ParseEnv) -> CmdResult<String> {
     let id = read_id(r)?;
-    if !element_known(registry, &id) {
+    if !element_known_env(env, registry, &id) {
         return Err(CmdError::at(Text::tr("argument.resource.not_found", vec![lit(id.as_str()), lit(registry)]), r));
     }
     Ok(id)
@@ -990,15 +1348,22 @@ fn is_pattern_char(c: char) -> bool {
 /// when it has no colon. Must match at least one entry of a known registry.
 /// Returns the namespaced pattern.
 pub fn parse_resource_selector(r: &mut Reader, registry: &str) -> CmdResult<String> {
+    parse_resource_selector_env(r, registry, &super::ParseEnv::new(2))
+}
+
+pub fn parse_resource_selector_env(r: &mut Reader, registry: &str, env: &super::ParseEnv) -> CmdResult<String> {
     let start = r.cursor;
     while r.can_read() && is_pattern_char(r.peek()) {
         r.skip();
     }
     let raw = r.slice(start, r.cursor).to_string();
     let pattern = if raw.contains(':') { raw } else { format!("minecraft:{raw}") };
-    if let Some(reg) = rine_data::get().registries.find(registry) {
-        if !reg.entries.iter().any(|e| wildcard_match(e, &pattern)) {
-            return Err(CmdError::at(Text::tr("argument.resource_selector.not_found", vec![lit(pattern.as_str()), lit(registry)]), r));
+    let dyn_hit = env.dynamic.as_deref().is_some_and(|d| d.any_entry_matching(registry, |e| wildcard_match(e, &pattern)));
+    if !dyn_hit {
+        if let Some(reg) = rine_data::get().registries.find(registry) {
+            if !reg.entries.iter().any(|e| wildcard_match(e, &pattern)) {
+                return Err(CmdError::at(Text::tr("argument.resource_selector.not_found", vec![lit(pattern.as_str()), lit(registry)]), r));
+            }
         }
     }
     Ok(pattern)
@@ -1489,5 +1854,33 @@ mod tests {
         assert!(parse_particle(&mut rd("shriek{delay:10}")).is_ok());
         assert!(parse_particle(&mut rd("trail{target:[1.0,2.0,3.0],color:16711680,duration:20}")).is_ok());
         assert!(parse_particle(&mut rd("trail{target:[1.0,2.0,3.0],color:16711680,duration:0}")).is_err());
+    }
+
+    #[test]
+    fn inline_resource_or_id_and_dynamic_registries() {
+        // Inline dialog codec validation
+        assert!(parse_id_or_inline(&mut rd("{type:\"minecraft:notice\",title:\"Hello\"}"), "minecraft:dialog").is_ok());
+        let e = err_of(parse_id_or_inline(&mut rd("{invalid:1}"), "minecraft:dialog"));
+        assert!(matches!(&e.msg.content, rine_protocol::text::Content::Translate { key, .. } if key == "argument.resource_or_id.failed_to_parse"));
+        // Inline predicate & modifier & provider validation
+        assert!(parse_id_or_inline(&mut rd("{condition:\"minecraft:weather_check\",raining:true}"), "minecraft:predicate").is_ok());
+        assert!(parse_id_or_inline(&mut rd("{condition:\"minecraft:bogus\"}"), "minecraft:predicate").is_err());
+        assert!(parse_id_or_inline(&mut rd("{function:\"minecraft:set_count\",count:3}"), "minecraft:item_modifier").is_ok());
+        assert!(parse_id_or_inline(&mut rd("{function:\"minecraft:bogus\"}"), "minecraft:item_modifier").is_err());
+        assert!(parse_provider(&mut rd("{type:\"uniform\",min:1,max:5}"), false).is_ok());
+        assert!(parse_provider(&mut rd("{type:\"bogus\"}"), false).is_err());
+        assert!(parse_provider(&mut rd("1.5F"), true).is_err());
+        assert!(parse_provider(&mut rd("1.5F"), false).is_ok());
+        // Dynamic datapack registry & tag overlay
+        let mut dyn_regs = super::super::DynamicRegistries::default();
+        dyn_regs.entries.entry("minecraft:enchantment".into()).or_default().insert("custom:super_sharp".into());
+        dyn_regs.tags.entry("minecraft:block".into()).or_default().insert("custom:my_blocks".into());
+        dyn_regs.authoritative.insert("minecraft:predicate".into());
+        dyn_regs.entries.entry("minecraft:predicate".into()).or_default().insert("custom:ok_pred".into());
+        let env = super::super::ParseEnv::new(2).with_dynamic(std::sync::Arc::new(dyn_regs));
+        assert_eq!(parse_resource_env(&mut rd("custom:super_sharp"), "minecraft:enchantment", &env).unwrap(), "custom:super_sharp");
+        assert!(parse_resource_or_tag_env(&mut rd("#custom:my_blocks"), "minecraft:block", &env).is_ok());
+        assert!(parse_id_or_inline_env(&mut rd("custom:ok_pred"), "minecraft:predicate", &env).is_ok());
+        assert!(parse_id_or_inline_env(&mut rd("custom:missing_pred"), "minecraft:predicate", &env).is_err());
     }
 }

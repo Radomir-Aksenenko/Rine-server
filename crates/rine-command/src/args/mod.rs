@@ -14,24 +14,78 @@ pub mod misc;
 use crate::error::{builtin, CmdResult};
 use crate::reader::Reader;
 use rine_protocol::nbt::Tag;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub use coords::Coords;
 pub use selector::EntitySelector;
 
-/// Parse-time environment (vanilla passes the source to `parse`).
-#[derive(Debug, Clone, Copy)]
+/// Dynamic datapack registry & tag overlay built at startup and refreshed on `/reload`.
+#[derive(Debug, Default, Clone)]
+pub struct DynamicRegistries {
+    /// Additional element IDs per canonical registry name (e.g. `"minecraft:predicate"`).
+    pub entries: HashMap<String, HashSet<String>>,
+    /// Additional tag IDs per canonical registry name (e.g. `"minecraft:block"`).
+    pub tags: HashMap<String, HashSet<String>>,
+    /// Registries whose full authoritative entry list is tracked here (e.g. reloadable registries).
+    pub authoritative: HashSet<String>,
+}
+
+impl DynamicRegistries {
+    pub fn has_entry(&self, registry: &str, id: &str) -> Option<bool> {
+        if let Some(set) = self.entries.get(registry) {
+            if set.contains(id) {
+                return Some(true);
+            }
+            if self.authoritative.contains(registry) {
+                return Some(false);
+            }
+        } else if self.authoritative.contains(registry) {
+            return Some(false);
+        }
+        None
+    }
+
+    pub fn has_tag(&self, registry: &str, tag: &str) -> Option<bool> {
+        let short = tag.strip_prefix("minecraft:").unwrap_or(tag);
+        if let Some(set) = self.tags.get(registry) {
+            if set.contains(tag) || set.contains(short) {
+                return Some(true);
+            }
+        }
+        None
+    }
+
+    pub fn any_entry_matching(&self, registry: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
+        self.entries.get(registry).is_some_and(|set| set.iter().any(|e| pred(e)))
+    }
+}
+
+/// Parse-time environment (vanilla passes the source + registry lookup to `parse`).
+#[derive(Debug, Clone)]
 pub struct ParseEnv {
     /// Op permission level of the source (0..=4).
     pub level: u8,
+    /// Granular `Permissions.COMMANDS_ENTITY_SELECTORS` (defaults to `level >= 2`).
+    pub selectors: bool,
+    /// Optional dynamic datapack registries & tags overlay.
+    pub dynamic: Option<Arc<DynamicRegistries>>,
 }
 
 impl ParseEnv {
     pub fn new(level: u8) -> Self {
-        Self { level }
+        Self { level, selectors: level >= 2, dynamic: None }
     }
-    /// `Permissions.COMMANDS_ENTITY_SELECTORS` (op level 2).
+    pub fn with_permissions(level: u8, selectors: bool) -> Self {
+        Self { level, selectors, dynamic: None }
+    }
+    pub fn with_dynamic(mut self, dynamic: Arc<DynamicRegistries>) -> Self {
+        self.dynamic = Some(dynamic);
+        self
+    }
+    /// `Permissions.COMMANDS_ENTITY_SELECTORS`.
     pub fn selectors_allowed(&self) -> bool {
-        self.level >= 2
+        self.selectors
     }
 }
 
@@ -329,22 +383,22 @@ pub fn parse(ty: &ArgType, r: &mut Reader, env: &ParseEnv) -> CmdResult<Arg> {
         ArgType::Dimension => Arg::Id(misc::read_id(r)?),
         ArgType::GameMode => Arg::Enum(misc::parse_gamemode(r)?),
         ArgType::Time { min } => Arg::Int(misc::parse_time(r, *min)?),
-        ArgType::ResourceOrTag { registry } => Arg::ResourceOrTag(misc::parse_resource_or_tag(r, registry)?),
+        ArgType::ResourceOrTag { registry } => Arg::ResourceOrTag(misc::parse_resource_or_tag_env(r, registry, env)?),
         ArgType::ResourceOrTagKey { registry } => Arg::ResourceOrTag(misc::parse_resource_or_tag_key(r, registry)?),
-        ArgType::Resource { registry } => Arg::Id(misc::parse_resource(r, registry)?),
+        ArgType::Resource { registry } => Arg::Id(misc::parse_resource_env(r, registry, env)?),
         ArgType::ResourceKey { registry } => Arg::Id(misc::parse_resource_key(r, registry)?),
-        ArgType::ResourceSelector { registry } => Arg::Str(misc::parse_resource_selector(r, registry)?),
+        ArgType::ResourceSelector { registry } => Arg::Str(misc::parse_resource_selector_env(r, registry, env)?),
         ArgType::TemplateMirror => Arg::Enum(misc::parse_template_mirror(r)?),
         ArgType::TemplateRotation => Arg::Enum(misc::parse_template_rotation(r)?),
         ArgType::Heightmap => Arg::Enum(misc::parse_heightmap(r)?),
-        ArgType::LootTable => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:loot_table")?),
-        ArgType::LootPredicate => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:predicate")?),
-        ArgType::LootModifier => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:item_modifier")?),
-        ArgType::FloatProvider => Arg::IdOrInline(misc::parse_provider(r, false)?),
-        ArgType::IntProvider => Arg::IdOrInline(misc::parse_provider(r, true)?),
-        ArgType::SlotSource => Arg::IdOrInline(misc::parse_slot_source(r)?),
-        ArgType::Dialog => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:dialog")?),
-        ArgType::Feature => Arg::IdOrInline(misc::parse_id_or_inline(r, "minecraft:worldgen/configured_feature")?),
+        ArgType::LootTable => Arg::IdOrInline(misc::parse_id_or_inline_env(r, "minecraft:loot_table", env)?),
+        ArgType::LootPredicate => Arg::IdOrInline(misc::parse_id_or_inline_env(r, "minecraft:predicate", env)?),
+        ArgType::LootModifier => Arg::IdOrInline(misc::parse_id_or_inline_env(r, "minecraft:item_modifier", env)?),
+        ArgType::FloatProvider => Arg::IdOrInline(misc::parse_provider_env(r, false, env)?),
+        ArgType::IntProvider => Arg::IdOrInline(misc::parse_provider_env(r, true, env)?),
+        ArgType::SlotSource => Arg::IdOrInline(misc::parse_slot_source_env(r, env)?),
+        ArgType::Dialog => Arg::IdOrInline(misc::parse_id_or_inline_env(r, "minecraft:dialog", env)?),
+        ArgType::Feature => Arg::IdOrInline(misc::parse_id_or_inline_env(r, "minecraft:worldgen/configured_feature", env)?),
         ArgType::SwingAnimation => Arg::Enum(misc::parse_swing_animation(r)?),
         ArgType::Uuid => Arg::Uuid(misc::parse_uuid(r)?),
     })

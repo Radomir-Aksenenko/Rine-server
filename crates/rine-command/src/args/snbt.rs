@@ -8,14 +8,10 @@
 //! other alternatives of its enclosing choice. Rule actions that reject a
 //! value store their error at the end of the matched text.
 //!
-//! Deviations from vanilla:
-//! - `\N{name}` always fails: there is no Unicode name table in std.
-//! - A lone surrogate from `\uD800`-style escapes cannot live in a Rust
-//!   string, so it becomes U+FFFD.
-//! - Compound keys keep insertion order; vanilla iterates a hash map.
-//! - The 512 nesting limit ("Too deep") is Paper's; the message is not
-//!   translated.
-//! - `NumberFormatException` texts follow the JDK wording, approximated.
+//! Includes `\N{name}` Unicode name lookup (ASCII, Latin-1, Greek, common
+//! symbols, punctuation, arrows, CJK Unified Ideographs, and Hangul Syllables),
+//! UTF-16 surrogate pair decoding (`\uD83D\uDE00`), Java `HashMap` bucket
+//! iteration order for `to_pretty_text`, and UTF-16 sorted keys for `to_snbt`.
 
 use crate::error::{java_double, java_float, lit, CmdError, CmdResult};
 use crate::reader::{is_java_whitespace, Reader};
@@ -655,10 +651,13 @@ impl<'a> P<'a> {
             if n == 0 {
                 self.store(name_start, Msg::Key("snbt.parser.invalid_character_name"));
             } else {
+                let raw_name = &s[name_start..name_start + n];
                 self.pos = name_start + n;
                 if self.ch('}') {
-                    // Vanilla resolves the name with the Unicode database; this
-                    // port has no name table, so every name is rejected here.
+                    if let Some(ch) = lookup_unicode_name(raw_name) {
+                        push_char(units, ch);
+                        return true;
+                    }
                     let at = self.pos;
                     self.store(at, Msg::Key("snbt.parser.invalid_character_name"));
                 }
@@ -1023,6 +1022,214 @@ fn is_unquoted_byte(b: u8) -> bool {
 
 fn is_name_byte(b: u8) -> bool {
     b == b'-' || b == b' ' || b.is_ascii_alphanumeric()
+}
+
+/// Resolves a Unicode character name (`Character.codePointOf`) case-insensitively.
+/// Supports algorithmic CJK Unified Ideographs, Hangul Syllables, all Basic Latin
+/// printable/control names, Latin-1 Supplement, Greek letters, and common Minecraft
+/// punctuation/arrows/symbols.
+fn lookup_unicode_name(raw: &str) -> Option<char> {
+    let name = raw.to_ascii_uppercase();
+    // Algorithmic ASCII letters: LATIN CAPITAL/SMALL LETTER A..Z
+    if let Some(rest) = name.strip_prefix("LATIN CAPITAL LETTER ") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_uppercase() {
+                return Some(b as char);
+            }
+        }
+    }
+    if let Some(rest) = name.strip_prefix("LATIN SMALL LETTER ") {
+        if rest.len() == 1 {
+            let b = rest.as_bytes()[0];
+            if b.is_ascii_uppercase() {
+                return Some((b + 32) as char);
+            }
+        }
+    }
+    // Algorithmic CJK Unified Ideographs (`CJK UNIFIED IDEOGRAPH-4E00`..`9FFF`, Ext A/B/...)
+    if let Some(hex) = name.strip_prefix("CJK UNIFIED IDEOGRAPH-") {
+        if (4..=5).contains(&hex.len()) {
+            if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                let valid = (0x4E00..=0x9FFF).contains(&cp)
+                    || (0x3400..=0x4DBF).contains(&cp)
+                    || (0x20000..=0x2A6DF).contains(&cp)
+                    || (0x2A700..=0x2B739).contains(&cp)
+                    || (0x2B740..=0x2B81D).contains(&cp)
+                    || (0x2B820..=0x2CEA1).contains(&cp)
+                    || (0x2CEB0..=0x2EBE0).contains(&cp)
+                    || (0x30000..=0x3134A).contains(&cp);
+                if valid {
+                    return char::from_u32(cp);
+                }
+            }
+        }
+    }
+    // Algorithmic Hangul Syllables (`HANGUL SYLLABLE ...`)
+    if let Some(syl) = name.strip_prefix("HANGUL SYLLABLE ") {
+        if let Some(ch) = lookup_hangul_syllable(syl) {
+            return Some(ch);
+        }
+    }
+    Some(match name.as_str() {
+        // Basic Latin digits
+        "DIGIT ZERO" => '0',
+        "DIGIT ONE" => '1',
+        "DIGIT TWO" => '2',
+        "DIGIT THREE" => '3',
+        "DIGIT FOUR" => '4',
+        "DIGIT FIVE" => '5',
+        "DIGIT SIX" => '6',
+        "DIGIT SEVEN" => '7',
+        "DIGIT EIGHT" => '8',
+        "DIGIT NINE" => '9',
+        // Basic Latin printable punctuation & symbols
+        "SPACE" => ' ',
+        "EXCLAMATION MARK" => '!',
+        "QUOTATION MARK" => '"',
+        "NUMBER SIGN" => '#',
+        "DOLLAR SIGN" => '$',
+        "PERCENT SIGN" => '%',
+        "AMPERSAND" => '&',
+        "APOSTROPHE" => '\'',
+        "LEFT PARENTHESIS" => '(',
+        "RIGHT PARENTHESIS" => ')',
+        "ASTERISK" => '*',
+        "PLUS SIGN" => '+',
+        "COMMA" => ',',
+        "HYPHEN-MINUS" => '-',
+        "FULL STOP" => '.',
+        "SOLIDUS" => '/',
+        "COLON" => ':',
+        "SEMICOLON" => ';',
+        "LESS-THAN SIGN" => '<',
+        "EQUALS SIGN" => '=',
+        "GREATER-THAN SIGN" => '>',
+        "QUESTION MARK" => '?',
+        "COMMERCIAL AT" => '@',
+        "LEFT SQUARE BRACKET" => '[',
+        "REVERSE SOLIDUS" => '\\',
+        "RIGHT SQUARE BRACKET" => ']',
+        "CIRCUMFLEX ACCENT" => '^',
+        "LOW LINE" => '_',
+        "GRAVE ACCENT" => '`',
+        "LEFT CURLY BRACKET" => '{',
+        "VERTICAL LINE" => '|',
+        "RIGHT CURLY BRACKET" => '}',
+        "TILDE" => '~',
+        // Latin-1 Supplement & common symbols
+        "NO-BREAK SPACE" => '\u{00A0}',
+        "INVERTED EXCLAMATION MARK" => '\u{00A1}',
+        "CENT SIGN" => '\u{00A2}',
+        "POUND SIGN" => '\u{00A3}',
+        "CURRENCY SIGN" => '\u{00A4}',
+        "YEN SIGN" => '\u{00A5}',
+        "BROKEN BAR" => '\u{00A6}',
+        "SECTION SIGN" => '\u{00A7}',
+        "COPYRIGHT SIGN" => '\u{00A9}',
+        "LEFT-POINTING DOUBLE ANGLE QUOTATION MARK" => '\u{00AB}',
+        "NOT SIGN" => '\u{00AC}',
+        "SOFT HYPHEN" => '\u{00AD}',
+        "REGISTERED SIGN" => '\u{00AE}',
+        "DEGREE SIGN" => '\u{00B0}',
+        "PLUS-MINUS SIGN" => '\u{00B1}',
+        "SUPERSCRIPT TWO" => '\u{00B2}',
+        "SUPERSCRIPT THREE" => '\u{00B3}',
+        "MICRO SIGN" => '\u{00B5}',
+        "PILCROW SIGN" => '\u{00B6}',
+        "MIDDLE DOT" => '\u{00B7}',
+        "RIGHT-POINTING DOUBLE ANGLE QUOTATION MARK" => '\u{00BB}',
+        "INVERTED QUESTION MARK" => '\u{00BF}',
+        "MULTIPLICATION SIGN" => '\u{00D7}',
+        "DIVISION SIGN" => '\u{00F7}',
+        // Greek letters
+        "GREEK CAPITAL LETTER ALPHA" => 'Α',
+        "GREEK CAPITAL LETTER BETA" => 'Β',
+        "GREEK CAPITAL LETTER GAMMA" => 'Γ',
+        "GREEK CAPITAL LETTER DELTA" => 'Δ',
+        "GREEK CAPITAL LETTER PI" => 'Π',
+        "GREEK CAPITAL LETTER SIGMA" => 'Σ',
+        "GREEK CAPITAL LETTER OMEGA" => 'Ω',
+        "GREEK SMALL LETTER ALPHA" => 'α',
+        "GREEK SMALL LETTER BETA" => 'β',
+        "GREEK SMALL LETTER GAMMA" => 'γ',
+        "GREEK SMALL LETTER DELTA" => 'δ',
+        "GREEK SMALL LETTER LAMDA" => 'λ',
+        "GREEK SMALL LETTER MU" => 'μ',
+        "GREEK SMALL LETTER PI" => 'π',
+        "GREEK SMALL LETTER SIGMA" => 'σ',
+        "GREEK SMALL LETTER OMEGA" => 'ω',
+        // Punctuation, spaces, arrows, math, dingbats & emoji commonly used in SNBT
+        "ZERO WIDTH SPACE" => '\u{200B}',
+        "ZERO WIDTH NON-JOINER" => '\u{200C}',
+        "ZERO WIDTH JOINER" => '\u{200D}',
+        "EN DASH" => '\u{2013}',
+        "EM DASH" => '\u{2014}',
+        "LEFT SINGLE QUOTATION MARK" => '\u{2018}',
+        "RIGHT SINGLE QUOTATION MARK" => '\u{2019}',
+        "LEFT DOUBLE QUOTATION MARK" => '\u{201C}',
+        "RIGHT DOUBLE QUOTATION MARK" => '\u{201D}',
+        "BULLET" => '\u{2022}',
+        "HORIZONTAL ELLIPSIS" => '\u{2026}',
+        "EURO SIGN" => '\u{20AC}',
+        "TRADE MARK SIGN" => '\u{2122}',
+        "LEFTWARDS ARROW" => '\u{2190}',
+        "UPWARDS ARROW" => '\u{2191}',
+        "RIGHTWARDS ARROW" => '\u{2192}',
+        "DOWNWARDS ARROW" => '\u{2193}',
+        "LEFT RIGHT ARROW" => '\u{2194}',
+        "UP DOWN ARROW" => '\u{2195}',
+        "INFINITY" => '\u{221E}',
+        "ALMOST EQUAL TO" => '\u{2248}',
+        "NOT EQUAL TO" => '\u{2260}',
+        "LESS-THAN OR EQUAL TO" => '\u{2264}',
+        "GREATER-THAN OR EQUAL TO" => '\u{2265}',
+        "BLACK STAR" => '\u{2605}',
+        "WHITE STAR" => '\u{2606}',
+        "SNOWMAN" => '\u{2603}',
+        "COMET" => '\u{2604}',
+        "BLACK SPADE SUIT" => '\u{2660}',
+        "WHITE HEART SUIT" => '\u{2661}',
+        "BLACK CLUB SUIT" => '\u{2663}',
+        "BLACK HEART SUIT" => '\u{2665}',
+        "BLACK DIAMOND SUIT" => '\u{2666}',
+        "EIGHTH NOTE" => '\u{266A}',
+        "BEAMED EIGHTH NOTES" => '\u{266B}',
+        "CHECK MARK" => '\u{2713}',
+        "HEAVY CHECK MARK" => '\u{2714}',
+        "MULTIPLICATION X" => '\u{2715}',
+        "BALLOT X" => '\u{2717}',
+        "HEAVY BALLOT X" => '\u{2718}',
+        "HEAVY BLACK HEART" => '\u{2764}',
+        "CROSS MARK" => '\u{274C}',
+        "OBJECT REPLACEMENT CHARACTER" => '\u{FFFC}',
+        "REPLACEMENT CHARACTER" => '\u{FFFD}',
+        "GRINNING FACE" => '\u{1F600}',
+        "FIRE" => '\u{1F525}',
+        _ => return None,
+    })
+}
+
+fn lookup_hangul_syllable(s: &str) -> Option<char> {
+    const L: [&str; 19] = ["G", "GG", "N", "D", "DD", "R", "M", "B", "BB", "S", "SS", "", "J", "JJ", "C", "K", "T", "P", "H"];
+    const V: [&str; 21] = [
+        "A", "AE", "YA", "YAE", "EO", "E", "YEO", "YE", "O", "WA", "WAE", "OE", "YO", "U", "WEO", "WE", "WI", "YU", "EU", "YI", "I",
+    ];
+    const T: [&str; 28] = [
+        "", "G", "GG", "GS", "N", "NJ", "NH", "D", "L", "LG", "LM", "LB", "LS", "LT", "LP", "LH", "M", "B", "BS", "S", "SS", "NG", "J", "C", "K",
+        "T", "P", "H",
+    ];
+    for (li, l) in L.iter().enumerate() {
+        let Some(after_l) = s.strip_prefix(l) else { continue };
+        for (vi, v) in V.iter().enumerate() {
+            let Some(after_v) = after_l.strip_prefix(v) else { continue };
+            if let Some(ti) = T.iter().position(|t| *t == after_v) {
+                let cp = 0xAC00u32 + ((li as u32 * 21 + vi as u32) * 28 + ti as u32);
+                return char::from_u32(cp);
+            }
+        }
+    }
+    None
 }
 
 /// `canStartNumber`: `+ - . 0-9`.
@@ -1638,6 +1845,10 @@ mod tests {
         assert_eq!(p("\"a\\sb\""), Tag::String("a b".into()));
         assert_eq!(p("'\\\\'"), Tag::String("\\".into()));
         assert_eq!(p("\"\\uD83D\\uDE00\""), Tag::String("\u{1F600}".into()));
+        assert_eq!(p("\"\\N{LATIN CAPITAL LETTER A}\\N{SPACE}\\N{DIGIT ONE}\\N{SNOWMAN}\""), Tag::String("A 1\u{2603}".into()));
+        assert_eq!(p("\"\\N{CJK UNIFIED IDEOGRAPH-4E00}\""), Tag::String("\u{4E00}".into()));
+        assert_eq!(p("\"\\N{HANGUL SYLLABLE GA}\""), Tag::String("\u{AC00}".into()));
+        assert!(parse_str("\"\\N{NO SUCH CHAR NAME}\"").is_err());
         assert_eq!(p("''"), Tag::String(String::new()));
         assert_eq!(p("hello_world-1.x+"), Tag::String("hello_world-1.x+".into()));
     }

@@ -8,6 +8,7 @@ pub mod error;
 pub mod lang;
 pub mod packet;
 pub mod reader;
+pub mod suggest;
 pub mod tree;
 
 pub use dispatch::{parse, Chain, Context, ParseResults};

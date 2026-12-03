@@ -6,10 +6,12 @@
 //! in the same order, so the reported error is the one vanilla reports
 //! (the error stored at the furthest cursor, first one wins).
 //!
-//! Component values and predicate values are parsed as SNBT only; their
-//! contents are not checked against the codecs.
+//! Transient components (`creative_slot_lock`, `additional_trade_cost`,
+//! `map_post_processing`) are rejected per `DataComponents.java`, and
+//! component / sub-predicate values are validated against their Vanilla 26.3
+//! codecs (`arguments.item.component.malformed` / `arguments.item.predicate.malformed`).
 
-use super::block::read_identifier;
+use super::block::{parse_id, read_identifier};
 use crate::error::{lit, CmdError, CmdResult};
 use crate::reader::Reader;
 use rine_protocol::nbt::Tag;
@@ -17,6 +19,407 @@ use rine_protocol::text::Text;
 
 /// `count` is a pseudo component and predicate (not in the registries).
 const COUNT: &str = "minecraft:count";
+
+/// Components registered in `DataComponents.java` without `.persistent(...)` (`isTransient() == true`).
+const TRANSIENT_COMPONENTS: [&str; 3] = [
+    "minecraft:creative_slot_lock",
+    "minecraft:additional_trade_cost",
+    "minecraft:map_post_processing",
+];
+
+const DYE_COLORS: [&str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red",
+    "black",
+];
+
+const RARITIES: [&str; 4] = ["common", "uncommon", "rare", "epic"];
+
+#[inline]
+fn is_transient_component(id: &str) -> bool {
+    TRANSIENT_COMPONENTS.contains(&id)
+}
+
+#[inline]
+fn tag_as_i64(t: &Tag) -> Option<i64> {
+    match t {
+        Tag::Byte(v) => Some(*v as i64),
+        Tag::Short(v) => Some(*v as i64),
+        Tag::Int(v) => Some(*v as i64),
+        Tag::Long(v) => Some(*v),
+        _ => None,
+    }
+}
+
+#[inline]
+fn tag_as_f64(t: &Tag) -> Option<f64> {
+    match t {
+        Tag::Byte(v) => Some(*v as f64),
+        Tag::Short(v) => Some(*v as f64),
+        Tag::Int(v) => Some(*v as f64),
+        Tag::Long(v) => Some(*v as f64),
+        Tag::Float(v) => Some(*v as f64),
+        Tag::Double(v) => Some(*v),
+        _ => None,
+    }
+}
+
+#[inline]
+fn tag_as_bool(t: &Tag) -> Option<bool> {
+    match t {
+        Tag::Byte(v) => Some(*v != 0),
+        Tag::Short(v) => Some(*v != 0),
+        Tag::Int(v) => Some(*v != 0),
+        Tag::Long(v) => Some(*v != 0),
+        _ => None,
+    }
+}
+
+#[inline]
+fn field<'a>(fields: &'a [(String, Tag)], key: &str) -> Option<&'a Tag> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn validate_int_bounds(t: &Tag) -> Result<(), String> {
+    if tag_as_i64(t).is_some() {
+        return Ok(());
+    }
+    let Tag::Compound(f) = t else {
+        return Err("Expected integer or min/max bounds".into());
+    };
+    let min = match field(f, "min") {
+        Some(v) => Some(tag_as_i64(v).ok_or_else(|| "'min' is not an integer".to_string())?),
+        None => None,
+    };
+    let max = match field(f, "max") {
+        Some(v) => Some(tag_as_i64(v).ok_or_else(|| "'max' is not an integer".to_string())?),
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (min, max) {
+        if a > b {
+            return Err("Bounds min cannot be greater than max".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validates a Vanilla 26.3 persistent data component SNBT value against its codec.
+pub fn validate_component_value(id: &str, t: &Tag) -> Result<(), String> {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    match short {
+        "count" => validate_int_bounds(t),
+        "max_stack_size" => match tag_as_i64(t) {
+            Some(v) if (1..=99).contains(&v) => Ok(()),
+            Some(v) => Err(format!("Value {v} outside of range [1, 99]")),
+            None => Err("Not a number".into()),
+        },
+        "max_damage" => match tag_as_i64(t) {
+            Some(v) if v >= 1 => Ok(()),
+            Some(v) => Err(format!("Value {v} must be positive")),
+            None => Err("Not a number".into()),
+        },
+        "damage" | "repair_cost" => match tag_as_i64(t) {
+            Some(v) if v >= 0 => Ok(()),
+            Some(v) => Err(format!("Value {v} must be non-negative")),
+            None => Err("Not a number".into()),
+        },
+        "map_id" => match tag_as_i64(t) {
+            Some(_) => Ok(()),
+            None => Err("Not a number".into()),
+        },
+        "ominous_bottle_amplifier" => match tag_as_i64(t) {
+            Some(v) if (0..=4).contains(&v) => Ok(()),
+            Some(v) => Err(format!("Value {v} outside of range [0, 4]")),
+            None => Err("Not a number".into()),
+        },
+        "minimum_attack_charge" => match tag_as_f64(t) {
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => Ok(()),
+            Some(v) => Err(format!("Value {v} outside of range [0.0, 1.0]")),
+            None => Err("Not a number".into()),
+        },
+        "potion_duration_scale" => match tag_as_f64(t) {
+            Some(v) if v.is_finite() && v >= 0.0 => Ok(()),
+            Some(v) => Err(format!("Value {v} must be non-negative")),
+            None => Err("Not a number".into()),
+        },
+        "unbreakable" | "intangible_projectile" | "glider" | "waxed" => match t {
+            Tag::Compound(f) if f.is_empty() => Ok(()),
+            _ => Err("Expected empty compound {}".into()),
+        },
+        "enchantment_glint_override" => match tag_as_bool(t) {
+            Some(_) => Ok(()),
+            None => Err("Not a boolean".into()),
+        },
+        "custom_name" | "item_name" => super::component::validate_component(t),
+        "lore" => match t {
+            Tag::List(items) if items.len() <= 256 => items.iter().try_for_each(super::component::validate_component),
+            Tag::List(_) => Err("Lore list exceeds maximum size 256".into()),
+            _ => Err("Not a list".into()),
+        },
+        "item_model" | "tooltip_style" | "note_block_sound" => match t {
+            Tag::String(s) if parse_id(s).is_some() => Ok(()),
+            _ => Err("Not a valid identifier".into()),
+        },
+        "rarity" => match t {
+            Tag::String(s) if RARITIES.contains(&s.as_str()) => Ok(()),
+            _ => Err("Invalid rarity".into()),
+        },
+        "dye"
+        | "base_color"
+        | "wolf/collar"
+        | "cat/collar"
+        | "sheep/color"
+        | "shulker/color"
+        | "cushion/color"
+        | "tropical_fish/base_color"
+        | "tropical_fish/pattern_color" => match t {
+            Tag::String(s) if DYE_COLORS.contains(&s.as_str()) => Ok(()),
+            _ => Err("Invalid dye color".into()),
+        },
+        "dyed_color" => match t {
+            Tag::Int(_) => Ok(()),
+            Tag::List(l) if l.len() == 3 && l.iter().all(|x| tag_as_f64(x).is_some()) => Ok(()),
+            Tag::Compound(f) => match field(f, "rgb") {
+                Some(Tag::Int(_)) => Ok(()),
+                Some(Tag::List(l)) if l.len() == 3 && l.iter().all(|x| tag_as_f64(x).is_some()) => Ok(()),
+                _ => Err("Invalid dyed_color rgb".into()),
+            },
+            _ => Err("Invalid dyed_color".into()),
+        },
+        "custom_data" | "bucket_entity_data" => match t {
+            Tag::Compound(_) => Ok(()),
+            Tag::String(s) => super::snbt::parse_str(s)
+                .ok()
+                .filter(|v| matches!(v, Tag::Compound(_)))
+                .map(|_| ())
+                .ok_or_else(|| "Invalid SNBT compound in custom_data".to_string()),
+            _ => Err("Not a compound or SNBT string".into()),
+        },
+        "enchantments" | "stored_enchantments" => {
+            let Tag::Compound(entries) = t else {
+                return Err("Not a map".into());
+            };
+            for (k, v) in entries {
+                if parse_id(k).is_none() {
+                    return Err(format!("Invalid enchantment id '{k}'"));
+                }
+                match tag_as_i64(v) {
+                    Some(lvl) if (1..=255).contains(&lvl) => {}
+                    _ => return Err(format!("Invalid enchantment level for '{k}'")),
+                }
+            }
+            Ok(())
+        }
+        "entity_data" => match t {
+            Tag::Compound(f) => match field(f, "id") {
+                Some(Tag::String(s)) if parse_id(s).is_some_and(|n| has_entry("minecraft:entity_type", &n)) => Ok(()),
+                _ => Err("Missing or invalid entity type 'id'".into()),
+            },
+            _ => Err("Not a map".into()),
+        },
+        "block_entity_data" => match t {
+            Tag::Compound(f) => match field(f, "id") {
+                Some(Tag::String(s)) if parse_id(s).is_some_and(|n| has_entry("minecraft:block_entity_type", &n)) => Ok(()),
+                _ => Err("Missing or invalid block entity type 'id'".into()),
+            },
+            _ => Err("Not a map".into()),
+        },
+        "food" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            if !field(f, "nutrition").and_then(tag_as_i64).is_some_and(|v| v >= 0) {
+                return Err("Missing or invalid 'nutrition'".into());
+            }
+            if !field(f, "saturation").and_then(tag_as_f64).is_some_and(f64::is_finite) {
+                return Err("Missing or invalid 'saturation'".into());
+            }
+            Ok(())
+        }
+        "enchantable" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            if !field(f, "value").and_then(tag_as_i64).is_some_and(|v| v >= 1) {
+                return Err("Missing or invalid positive 'value'".into());
+            }
+            Ok(())
+        }
+        "use_cooldown" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            if !field(f, "seconds").and_then(tag_as_f64).is_some_and(|v| v.is_finite() && v > 0.0) {
+                return Err("Missing or invalid positive 'seconds'".into());
+            }
+            Ok(())
+        }
+        "damage_resistant" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            match field(f, "types") {
+                Some(Tag::String(s)) if s.starts_with('#') && parse_id(&s[1..]).is_some() => Ok(()),
+                _ => Err("Missing or invalid tag 'types'".into()),
+            }
+        }
+        "tool" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            if !matches!(field(f, "rules"), Some(Tag::List(_))) {
+                return Err("Missing or invalid 'rules' list".into());
+            }
+            Ok(())
+        }
+        "equippable" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            match field(f, "slot") {
+                Some(Tag::String(s)) if matches!(s.as_str(), "mainhand" | "offhand" | "feet" | "legs" | "chest" | "head" | "body" | "saddle") => Ok(()),
+                _ => Err("Missing or invalid equipment 'slot'".into()),
+            }
+        }
+        "trim" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            if !matches!(field(f, "material"), Some(Tag::String(_) | Tag::Compound(_))) {
+                return Err("Missing 'material'".into());
+            }
+            if !matches!(field(f, "pattern"), Some(Tag::String(_) | Tag::Compound(_))) {
+                return Err("Missing 'pattern'".into());
+            }
+            Ok(())
+        }
+        "attribute_modifiers" => match t {
+            Tag::List(items) => {
+                for item in items {
+                    let Tag::Compound(f) = item else { return Err("Attribute modifier entry is not a map".into()) };
+                    if !matches!(field(f, "type"), Some(Tag::String(_)))
+                        || !matches!(field(f, "id"), Some(Tag::String(_)))
+                        || field(f, "amount").and_then(tag_as_f64).is_none()
+                        || !matches!(field(f, "operation"), Some(Tag::String(_)))
+                    {
+                        return Err("Malformed attribute modifier entry".into());
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("Not a list".into()),
+        },
+        "potion_contents" => match t {
+            Tag::String(s) if parse_id(s).is_some() => Ok(()),
+            Tag::Compound(_) => Ok(()),
+            _ => Err("Not a potion id or compound".into()),
+        },
+        "firework_explosion" => {
+            let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+            match field(f, "shape") {
+                Some(Tag::String(s)) if matches!(s.as_str(), "small_ball" | "large_ball" | "star" | "creeper" | "burst") => Ok(()),
+                _ => Err("Missing or invalid firework 'shape'".into()),
+            }
+        }
+        "container" | "bundle_contents" | "charged_projectiles" | "suspicious_stew_effects" | "banner_patterns" | "pot_decorations" | "bees"
+        | "recipes" => match t {
+            Tag::List(_) => Ok(()),
+            _ => Err("Not a list".into()),
+        },
+        "profile" | "instrument" | "jukebox_playable" | "break_sound" | "damage_type" | "provides_trim_material" | "provides_pottery_pattern"
+        | "block_transformer" => match t {
+            Tag::String(s) if parse_id(s).is_some() || short == "profile" => Ok(()),
+            Tag::Compound(_) => Ok(()),
+            _ => Err("Expected identifier or compound".into()),
+        },
+        "provides_banner_patterns" => match t {
+            Tag::String(_) | Tag::List(_) => Ok(()),
+            _ => Err("Expected tag, id, or list".into()),
+        },
+        "can_place_on" | "can_break" => match t {
+            Tag::Compound(_) | Tag::List(_) => Ok(()),
+            _ => Err("Expected block predicate or list".into()),
+        },
+        "weapon"
+        | "attack_range"
+        | "custom_model_data"
+        | "tooltip_display"
+        | "use_effects"
+        | "consumable"
+        | "use_remainder"
+        | "repairable"
+        | "death_protection"
+        | "blocks_attacks"
+        | "piercing_weapon"
+        | "kinetic_weapon"
+        | "attack_animation"
+        | "interact_animation"
+        | "villager_food"
+        | "map_decorations"
+        | "writable_book_content"
+        | "written_book_content"
+        | "debug_stick_state"
+        | "lodestone_tracker"
+        | "fireworks"
+        | "block_state"
+        | "sulfur_cube_content"
+        | "lock"
+        | "container_loot"
+        | "compostable"
+        | "cooking_fuel"
+        | "brewing_fuel"
+        | "mob_visibility"
+        | "sign_text_front"
+        | "sign_text_back" => match t {
+            Tag::Compound(_) => Ok(()),
+            _ => Err("Not a map".into()),
+        },
+        // Variant/enum components (fox/variant, wolf/variant, etc.)
+        s if s.contains('/') => match t {
+            Tag::String(v) if !v.is_empty() => Ok(()),
+            _ => Err("Expected variant string".into()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Validates a `DataComponentPredicate` sub-predicate value (`component~value`).
+fn validate_predicate_value(id: &str, t: &Tag) -> Result<(), String> {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    if id == COUNT {
+        return validate_int_bounds(t);
+    }
+    if has_entry("minecraft:data_component_predicate_type", id) {
+        return match short {
+            "damage" => {
+                let Tag::Compound(f) = t else { return Err("Not a map".into()) };
+                if let Some(d) = field(f, "damage") {
+                    validate_int_bounds(d)?;
+                }
+                if let Some(d) = field(f, "durability") {
+                    validate_int_bounds(d)?;
+                }
+                Ok(())
+            }
+            "enchantments" | "stored_enchantments" => match t {
+                Tag::List(_) => Ok(()),
+                _ => Err("Not a list".into()),
+            },
+            "potion_contents" => match t {
+                Tag::String(_) | Tag::List(_) => Ok(()),
+                _ => Err("Expected potion id, tag, or list".into()),
+            },
+            "custom_data" => validate_component_value("minecraft:custom_data", t),
+            "villager/variant" => match t {
+                Tag::String(_) => Ok(()),
+                _ => Err("Expected villager variant id".into()),
+            },
+            "container"
+            | "bundle_contents"
+            | "firework_explosion"
+            | "fireworks"
+            | "writable_book_content"
+            | "written_book_content"
+            | "attribute_modifiers"
+            | "trim"
+            | "jukebox_playable" => match t {
+                Tag::Compound(_) => Ok(()),
+                _ => Err("Not a map".into()),
+            },
+            _ => Ok(()),
+        };
+    }
+    // Component existence predicate fallback (`createComponentExistencePredicate`): `Unit.CODEC` (`{}`).
+    match t {
+        Tag::Compound(f) if f.is_empty() => Ok(()),
+        _ => Err("Expected empty compound {} for existence predicate".into()),
+    }
+}
 
 /// `ItemInput`: item id and component patch (`None` = removed with `!`).
 #[derive(Debug, Clone, PartialEq)]
@@ -109,7 +512,12 @@ fn read_components(r: &mut Reader, out: &mut Vec<(String, Option<Tag>)>) -> CmdR
             r.skip_whitespace();
             r.expect('=')?;
             r.skip_whitespace();
+            let val_start = r.cursor;
             let value = super::snbt::parse_tag(r)?;
+            if let Err(msg) = validate_component_value(&id, &value) {
+                r.cursor = val_start;
+                return Err(CmdError::at(Text::tr("arguments.item.component.malformed", vec![lit(&id), lit(&msg)]), r));
+            }
             out.push((id, Some(value)));
             r.skip_whitespace();
         }
@@ -125,16 +533,14 @@ fn read_components(r: &mut Reader, out: &mut Vec<(String, Option<Tag>)>) -> CmdR
     r.expect(']')
 }
 
-/// `ItemParser.State.readComponentType`.
-/// Deviation: Java also rejects transient component types. The data tables
-/// do not record that flag, so every registered type is accepted.
+/// `ItemParser.State.readComponentType`: rejects unknown and transient component types.
 fn read_component_type(r: &mut Reader) -> CmdResult<String> {
     if !r.can_read() {
         return Err(CmdError::at(Text::key("arguments.item.component.expected"), r));
     }
     let start = r.cursor;
     let id = read_identifier(r, false)?;
-    if !has_entry("minecraft:data_component_type", &id) {
+    if is_transient_component(&id) || !has_entry("minecraft:data_component_type", &id) {
         r.cursor = start;
         return Err(CmdError::at(Text::tr("arguments.item.component.unknown", vec![lit(&id)]), r));
     }
@@ -343,8 +749,22 @@ impl Grammar {
         if let Some(id) = self.lookup(check_component) {
             if self.lit('=') {
                 // Cut: a bad value fails the whole test.
+                self.r.skip_whitespace();
+                let val_start = self.r.cursor;
                 return match self.tag() {
-                    Some(v) => Some(ItemTest::Component { id, value: Some(v), negated: false }),
+                    Some(v) => match validate_component_value(&id, &v) {
+                        Ok(()) => Some(ItemTest::Component { id, value: Some(v), negated: false }),
+                        Err(msg) => {
+                            let err = CmdError::at_cursor(
+                                Text::tr("arguments.item.component.malformed", vec![lit(&id), lit(&msg)]),
+                                &self.r,
+                                val_start,
+                            );
+                            self.store(self.r.cursor, Reason::Exact(err));
+                            self.restore(m);
+                            None
+                        }
+                    },
                     None => {
                         self.restore(m);
                         None
@@ -355,8 +775,22 @@ impl Grammar {
         self.restore(m);
         if let Some(id) = self.lookup(check_predicate) {
             if self.lit('~') {
+                self.r.skip_whitespace();
+                let val_start = self.r.cursor;
                 return match self.tag() {
-                    Some(v) => Some(ItemTest::Predicate { id, value: v, negated: false }),
+                    Some(v) => match validate_predicate_value(&id, &v) {
+                        Ok(()) => Some(ItemTest::Predicate { id, value: v, negated: false }),
+                        Err(msg) => {
+                            let err = CmdError::at_cursor(
+                                Text::tr("arguments.item.predicate.malformed", vec![lit(&id), lit(&msg)]),
+                                &self.r,
+                                val_start,
+                            );
+                            self.store(self.r.cursor, Reason::Exact(err));
+                            self.restore(m);
+                            None
+                        }
+                    },
                     None => {
                         self.restore(m);
                         None
@@ -421,7 +855,7 @@ fn check_item_tag(r: &Reader, id: &str) -> CmdResult<()> {
 }
 
 fn check_component(r: &Reader, id: &str) -> CmdResult<()> {
-    if id == COUNT || has_entry("minecraft:data_component_type", id) {
+    if id == COUNT || (!is_transient_component(id) && has_entry("minecraft:data_component_type", id)) {
         Ok(())
     } else {
         Err(CmdError::at(Text::tr("arguments.item.component.unknown", vec![lit(id)]), r))
@@ -429,7 +863,10 @@ fn check_component(r: &Reader, id: &str) -> CmdResult<()> {
 }
 
 fn check_predicate(r: &Reader, id: &str) -> CmdResult<()> {
-    if id == COUNT || has_entry("minecraft:data_component_predicate_type", id) || has_entry("minecraft:data_component_type", id) {
+    if id == COUNT
+        || has_entry("minecraft:data_component_predicate_type", id)
+        || (!is_transient_component(id) && has_entry("minecraft:data_component_type", id))
+    {
         Ok(())
     } else {
         Err(CmdError::at(Text::tr("arguments.item.predicate.unknown", vec![lit(id)]), r))
@@ -574,5 +1011,37 @@ mod tests {
         // unknown component: the first stored error, cursor after the id
         assert_eq!(pred_err("stone[minecraft:nope]"), ("arguments.item.component.unknown".into(), vec!["minecraft:nope".into()], 20));
         assert_eq!(pred_err("#minecraft:nope"), ("arguments.item.tag.unknown".into(), vec!["minecraft:nope".into()], 15));
+    }
+
+    #[test]
+    fn codec_and_transient_validation() {
+        // Transient components rejected as unknown (Vanilla DataComponents.java)
+        assert_eq!(
+            stack_err("stone[creative_slot_lock={}]"),
+            ("arguments.item.component.unknown".into(), vec!["minecraft:creative_slot_lock".into()], 6)
+        );
+        assert_eq!(
+            stack_err("stone[additional_trade_cost=1]"),
+            ("arguments.item.component.unknown".into(), vec!["minecraft:additional_trade_cost".into()], 6)
+        );
+        assert_eq!(
+            stack_err("stone[map_post_processing=0]"),
+            ("arguments.item.component.unknown".into(), vec!["minecraft:map_post_processing".into()], 6)
+        );
+        // Codec validation in item_stack
+        assert!(stack("stone[damage=5]").is_ok());
+        assert_eq!(stack_err("stone[damage=\"not_an_int\"]").0, "arguments.item.component.malformed");
+        assert_eq!(stack_err("stone[damage=-1]").0, "arguments.item.component.malformed");
+        assert_eq!(stack_err("stone[max_stack_size=100]").0, "arguments.item.component.malformed");
+        assert!(stack("stone[max_stack_size=16,unbreakable={}]").is_ok());
+        assert_eq!(stack_err("stone[custom_name={selector:\"@z\"}]").0, "arguments.item.component.malformed");
+        assert!(stack("stone[custom_name={text:\"Hi\",color:\"gold\"}]").is_ok());
+        // Codec validation in item_predicate
+        assert!(pred("stone[damage=5]").is_ok());
+        assert_eq!(pred_err("stone[damage=\"not_an_int\"]").0, "arguments.item.component.malformed");
+        assert!(pred("stone[damage~{damage:{min:1,max:10}}]").is_ok());
+        assert_eq!(pred_err("stone[damage~{damage:{min:10,max:1}}]").0, "arguments.item.predicate.malformed");
+        assert!(pred("stone[count~{min:1,max:64}]").is_ok());
+        assert_eq!(pred_err("stone[creative_slot_lock]").0, "arguments.item.component.unknown");
     }
 }

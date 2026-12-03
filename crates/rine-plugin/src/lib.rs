@@ -4,15 +4,22 @@
 //! its tick path:
 //!
 //! * [`PluginHost::post`] queues events. [`PluginHost::tick`] hands the queue to the plugin
-//!   thread without waiting and returns whatever actions the plugins produced earlier.
+//!   thread without waiting, advances [`PluginScheduler`], and returns actions to apply.
 //! * [`PluginHost::sync_cancel`] is the only blocking call. The game uses it only when
 //!   [`PluginHost::wants_sync`] says a plugin listens to that kind, and it gives up after 50 ms.
-//!
-//! The plugin API (`rine.api`, `org.bukkit` compatibility, and the `rine.host.Host` JNI entry
-//! points) is compiled from `plugin-api/src` by `plugin-api/build.ps1` and embedded here.
-//! Run that script before building this crate.
-//!
-//! Only one [`PluginHost`] can exist per process, because a process can create only one JVM.
+//! * [`PluginHost::reload`] dynamically reloads plugin jars on the existing JVM thread without
+//!   restarting the JVM (`Host.shutdown` -> `Host.init`).
+//! * Structured JSON framing ([`api`]) preserves full Adventure / Vanilla JSON `Text` components,
+//!   while staying backwards-compatible with legacy `U+0001` frames from existing jars.
+
+pub mod api;
+
+pub use api::{
+    decode_action_wire, decode_event_json, encode_action_json, encode_event_for_jvm,
+    encode_event_json, Action, CommandSender, EntitySnapshot, Event, PermissionDefault,
+    PermissionStore, PluginCommandSpec, PluginConfig, PluginScheduler, Query, QueryResult,
+    SyncKind,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,6 +27,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ahash::AHashMap;
 use anyhow::{anyhow, Context};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use jni::objects::{JClass, JObject, JObjectArray, JString};
@@ -28,9 +36,6 @@ use parking_lot::{Mutex, RwLock};
 
 /// rine-api.jar produced by `plugin-api/build.ps1`.
 static API_JAR: &[u8] = include_bytes!("../../../plugin-api/rine-api.jar");
-
-/// Field separator in the packed string format shared with `rine.api.Wire` (U+0001).
-const SEP: char = '\u{1}';
 
 /// How long the game waits for a synchronous plugin check.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(50);
@@ -48,64 +53,26 @@ const LIBJVM_REL: &str = "lib/server/libjvm.dylib";
 #[cfg(all(not(windows), not(target_os = "macos")))]
 const LIBJVM_REL: &str = "lib/server/libjvm.so";
 
-/// Game -> plugins. Queued by [`PluginHost::post`] and delivered in one batch per tick.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Event {
-    Join { name: String, uuid: String },
-    Quit { name: String },
-    /// Asynchronous notification, sent after the broadcast.
-    Chat { name: String, message: String },
-    /// A command the server did not handle itself.
-    Command { name: String, line: String },
-    BlockBreak { name: String, x: i32, y: i32, z: i32, block: String },
-    BlockPlace { name: String, x: i32, y: i32, z: i32, block: String },
-}
-
-/// Plugins -> game. Applied by the game at the start of the next tick.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    Broadcast(String),
-    Message { player: String, text: String },
-    SetBlock { x: i32, y: i32, z: i32, block: String },
-    Teleport { player: String, x: f64, y: f64, z: f64 },
-    Give { player: String, item: String, count: i32 },
-    Kick { player: String, reason: String },
-    RunCommand { player: String, line: String },
-}
-
-/// Event kinds that the game may check synchronously.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncKind {
-    Chat,
-    BlockBreak,
-    BlockPlace,
-    Command,
-}
-
-impl SyncKind {
-    /// Bit in the mask published by the plugin thread. Must match `rine.host.Host.MASK_*`.
-    fn bit(self) -> u32 {
-        match self {
-            SyncKind::Chat => 1,
-            SyncKind::BlockBreak => 2,
-            SyncKind::BlockPlace => 4,
-            SyncKind::Command => 8,
-        }
-    }
-}
+type TabCompleterFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
 enum Msg {
     Batch(Vec<String>),
     Sync(String, Sender<bool>),
+    Reload(Vec<PathBuf>, Sender<Result<(), String>>),
     Shutdown,
 }
 
 pub struct PluginHost {
+    dir: PathBuf,
     tx: Sender<Msg>,
     pending: Mutex<Vec<String>>,
     actions: Receiver<Action>,
     mask: Arc<AtomicU32>,
     commands: Arc<RwLock<Vec<String>>>,
+    command_specs: RwLock<AHashMap<String, PluginCommandSpec>>,
+    tab_completers: RwLock<AHashMap<String, TabCompleterFn>>,
+    permissions: RwLock<PermissionStore>,
+    scheduler: Mutex<PluginScheduler>,
     thread: Option<JoinHandle<()>>,
     done: Receiver<()>,
 }
@@ -151,11 +118,16 @@ impl PluginHost {
 
         match ready_rx.recv() {
             Ok(Ok(true)) => Ok(Some(PluginHost {
+                dir: dir.to_path_buf(),
                 tx,
                 pending: Mutex::new(Vec::new()),
                 actions: action_rx,
                 mask,
                 commands,
+                command_specs: RwLock::new(AHashMap::new()),
+                tab_completers: RwLock::new(AHashMap::new()),
+                permissions: RwLock::new(PermissionStore::default()),
+                scheduler: Mutex::new(PluginScheduler::default()),
                 thread: Some(thread),
                 done: done_rx,
             })),
@@ -170,17 +142,26 @@ impl PluginHost {
 
     /// Queues an event. Never blocks on Java.
     pub fn post(&self, e: Event) {
-        self.pending.lock().push(encode_event(&e));
+        self.pending.lock().push(encode_event_for_jvm(&e));
     }
 
-    /// Called once per game tick. Sends the queued events to the plugin thread without waiting
-    /// for them, and returns the actions produced since the previous call.
+    /// Called once per game tick. Sends queued events without waiting and returns
+    /// actions produced by plugins and due scheduled tasks.
     pub fn tick(&self) -> Vec<Action> {
+        self.tick_at(0)
+    }
+
+    /// Tick-aware variant that also drains [`PluginScheduler`] tasks due at `current_tick`.
+    pub fn tick_at(&self, current_tick: u64) -> Vec<Action> {
         let batch = std::mem::take(&mut *self.pending.lock());
         if !batch.is_empty() {
             let _ = self.tx.send(Msg::Batch(batch));
         }
-        self.actions.try_iter().collect()
+        let mut out: Vec<Action> = self.actions.try_iter().collect();
+        if current_tick > 0 {
+            out.extend(self.scheduler.lock().tick(current_tick));
+        }
+        out
     }
 
     /// True if at least one plugin listens to this kind, so [`sync_cancel`](Self::sync_cancel)
@@ -190,12 +171,9 @@ impl PluginHost {
     }
 
     /// Delivers `e` to plugins synchronously. Returns true if a plugin cancelled it.
-    ///
-    /// Delivery happens here, so do not also `post` the same event. Returns false after 50 ms
-    /// if the plugins are too slow.
     pub fn sync_cancel(&self, e: &Event) -> bool {
         let (reply_tx, reply_rx) = bounded::<bool>(1);
-        if self.tx.send(Msg::Sync(encode_event(e), reply_tx)).is_err() {
+        if self.tx.send(Msg::Sync(encode_event_for_jvm(e), reply_tx)).is_err() {
             return false;
         }
         match reply_rx.recv_timeout(SYNC_TIMEOUT) {
@@ -209,7 +187,121 @@ impl PluginHost {
 
     /// Command words registered by plugins. Refreshed after startup and after each batch.
     pub fn commands(&self) -> Vec<String> {
-        self.commands.read().clone()
+        let mut out = self.commands.read().clone();
+        for name in self.command_specs.read().keys() {
+            if !out.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    /// Registers rich metadata (subcommands, aliases, permission node, op level) for a plugin command.
+    pub fn register_command_spec(&self, spec: PluginCommandSpec) {
+        self.command_specs.write().insert(spec.name.to_ascii_lowercase(), spec);
+    }
+
+    /// Looks up rich command metadata (falling back to a default spec if registered via JVM only).
+    pub fn command_spec(&self, name: &str) -> Option<PluginCommandSpec> {
+        let key = name.to_ascii_lowercase();
+        if let Some(s) = self.command_specs.read().get(&key) {
+            return Some(s.clone());
+        }
+        if self.commands.read().iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            return Some(PluginCommandSpec::simple(key));
+        }
+        None
+    }
+
+    /// Registers a server-side `TabCompleter` callback for a plugin command.
+    pub fn register_tab_completer<F>(&self, cmd: impl Into<String>, f: F)
+    where
+        F: Fn(&str) -> Vec<String> + Send + Sync + 'static,
+    {
+        self.tab_completers.write().insert(cmd.into().to_ascii_lowercase(), Arc::new(f));
+    }
+
+    /// Invokes any registered `TabCompleter` for `cmd` on `full_line`.
+    pub fn tab_complete(&self, cmd: &str, full_line: &str) -> Vec<String> {
+        let key = cmd.to_ascii_lowercase();
+        let cb = self.tab_completers.read().get(&key).cloned();
+        if let Some(f) = cb {
+            return f(full_line);
+        }
+        if let Some(spec) = self.command_specs.read().get(&key) {
+            return spec.subcommands.clone();
+        }
+        Vec::new()
+    }
+
+    /// Dynamically reloads all plugin jars from the plugin directory on the existing JVM
+    /// (`onDisable` -> `onEnable`), without restarting the process or JVM.
+    pub fn reload(&self) -> anyhow::Result<()> {
+        let jars = list_jars(&self.dir)?;
+        let (reply_tx, reply_rx) = bounded::<Result<(), String>>(1);
+        self.tx
+            .send(Msg::Reload(jars, reply_tx))
+            .map_err(|_| anyhow!("plugin thread stopped"))?;
+        match reply_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(anyhow!("plugin reload failed: {e}")),
+            Err(_) => Err(anyhow!("plugin reload timed out after 10s")),
+        }
+    }
+
+    /// Loads `plugins/<plugin_name>/config.yml` as a [`PluginConfig`].
+    pub fn load_config(&self, plugin_name: &str) -> std::io::Result<PluginConfig> {
+        PluginConfig::load(&self.dir.join(plugin_name).join("config.yml"))
+    }
+
+    /// Evaluates whether `subject` holds `permission` under `PermissionStore`.
+    pub fn has_permission(&self, subject: &str, is_op: bool, permission: &str) -> bool {
+        self.permissions.read().has_permission(subject, is_op, permission)
+    }
+
+    pub fn register_permission_default(&self, node: impl Into<String>, def: PermissionDefault) {
+        self.permissions.write().register_default(node, def);
+    }
+
+    pub fn set_permission(&self, subject: impl Into<String>, node: impl Into<String>, value: bool) {
+        self.permissions.write().set_permission(subject, node, value);
+    }
+
+    pub fn set_group_permission(&self, group: impl Into<String>, node: impl Into<String>, value: bool) {
+        self.permissions.write().set_group_permission(group, node, value);
+    }
+
+    pub fn add_to_group(&self, subject: impl Into<String>, group: impl Into<String>) {
+        self.permissions.write().add_to_group(subject, group);
+    }
+
+    pub fn schedule_task_later(
+        &self,
+        plugin: impl Into<String>,
+        current_tick: u64,
+        delay_ticks: u64,
+        actions: Vec<Action>,
+    ) -> u64 {
+        self.scheduler
+            .lock()
+            .run_task_later(plugin, current_tick, delay_ticks, actions)
+    }
+
+    pub fn schedule_task_timer(
+        &self,
+        plugin: impl Into<String>,
+        current_tick: u64,
+        delay_ticks: u64,
+        period_ticks: u64,
+        actions: Vec<Action>,
+    ) -> u64 {
+        self.scheduler
+            .lock()
+            .run_task_timer(plugin, current_tick, delay_ticks, period_ticks, actions)
+    }
+
+    pub fn cancel_task(&self, task_id: u64) -> bool {
+        self.scheduler.lock().cancel(task_id)
     }
 
     /// Calls `onDisable` and waits up to two seconds for the plugin thread to finish.
@@ -218,75 +310,6 @@ impl PluginHost {
         let _ = self.done.recv_timeout(Duration::from_secs(2));
         self.thread.take();
     }
-}
-
-// ---- wire encoding ----
-
-fn pack(fields: &[&str]) -> String {
-    let mut out = String::new();
-    for (i, f) in fields.iter().enumerate() {
-        if i > 0 {
-            out.push(SEP);
-        }
-        out.push_str(&f.replace(SEP, " "));
-    }
-    out
-}
-
-fn encode_event(e: &Event) -> String {
-    match e {
-        Event::Join { name, uuid } => pack(&["join", name, uuid]),
-        Event::Quit { name } => pack(&["quit", name]),
-        Event::Chat { name, message } => pack(&["chat", name, message]),
-        Event::Command { name, line } => pack(&["command", name, line]),
-        Event::BlockBreak { name, x, y, z, block } => {
-            pack(&["break", name, &x.to_string(), &y.to_string(), &z.to_string(), block])
-        }
-        Event::BlockPlace { name, x, y, z, block } => {
-            pack(&["place", name, &x.to_string(), &y.to_string(), &z.to_string(), block])
-        }
-    }
-}
-
-fn decode_action(s: &str) -> Option<Action> {
-    let f: Vec<&str> = s.split(SEP).collect();
-    let action = match f.as_slice() {
-        ["broadcast", text] => Action::Broadcast((*text).to_owned()),
-        ["message", player, text] => Action::Message {
-            player: (*player).to_owned(),
-            text: (*text).to_owned(),
-        },
-        ["setblock", x, y, z, block] => Action::SetBlock {
-            x: x.parse().ok()?,
-            y: y.parse().ok()?,
-            z: z.parse().ok()?,
-            block: (*block).to_owned(),
-        },
-        ["teleport", player, x, y, z] => Action::Teleport {
-            player: (*player).to_owned(),
-            x: x.parse().ok()?,
-            y: y.parse().ok()?,
-            z: z.parse().ok()?,
-        },
-        ["give", player, item, count] => Action::Give {
-            player: (*player).to_owned(),
-            item: (*item).to_owned(),
-            count: count.parse().ok()?,
-        },
-        ["kick", player, reason] => Action::Kick {
-            player: (*player).to_owned(),
-            reason: (*reason).to_owned(),
-        },
-        ["runcommand", player, line] => Action::RunCommand {
-            player: (*player).to_owned(),
-            line: (*line).to_owned(),
-        },
-        _ => {
-            tracing::warn!("ignoring malformed plugin action");
-            return None;
-        }
-    };
-    Some(action)
 }
 
 // ---- startup helpers ----
@@ -303,8 +326,6 @@ fn list_jars(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"));
         if is_jar {
-            // absolute() rather than canonicalize(): canonicalize adds a \\?\ prefix that
-            // breaks Java URLs on Windows.
             jars.push(std::path::absolute(&path)?);
         }
     }
@@ -388,6 +409,20 @@ fn run(s: Startup) {
     }
 }
 
+fn call_host_init(env: &mut Env, host: &JClass, jars: &[PathBuf]) -> jni::errors::Result<()> {
+    let jar_paths: Vec<String> = jars.iter().map(|p| p.display().to_string()).collect();
+    env.with_local_frame(jar_paths.len() + 16, |env| -> jni::errors::Result<()> {
+        let arr = string_array(env, &jar_paths)?;
+        env.call_static_method(
+            host,
+            jni_str!("init"),
+            jni_sig!("([Ljava/lang/String;)V"),
+            &[JValue::Object(&arr)],
+        )?
+        .v()
+    })
+}
+
 /// Body of the plugin thread, run while the thread is attached to the JVM.
 fn session(
     env: &mut Env,
@@ -400,21 +435,7 @@ fn session(
 ) -> jni::errors::Result<()> {
     let host = env.find_class(jni_str!("rine/host/Host"))?;
 
-    let jar_paths: Vec<String> = jars.iter().map(|p| p.display().to_string()).collect();
-    let init_result = env.with_local_frame(jar_paths.len() + 16, |env| -> jni::errors::Result<()> {
-        let arr = string_array(env, &jar_paths)?;
-        env.call_static_method(
-            &host,
-            jni_str!("init"),
-            jni_sig!("([Ljava/lang/String;)V"),
-            &[JValue::Object(&arr)],
-        )?
-        .v()
-    });
-    if let Err(e) = init_result {
-        // An error here is a JVM-level failure, not a plugin failure: Host.init catches those.
-        return Err(e);
-    }
+    call_host_init(env, &host, jars)?;
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok(true));
     }
@@ -457,6 +478,25 @@ fn session(
                 };
                 let _ = reply.send(cancelled);
                 after_call(env, &host, actions, mask, commands);
+            }
+            Msg::Reload(new_jars, reply) => {
+                let sd = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                    env.call_static_method(&host, jni_str!("shutdown"), jni_sig!("()V"), &[])?.v()
+                });
+                log_call_error("reload/shutdown", env, sd);
+                let res = call_host_init(env, &host, &new_jars);
+                match res {
+                    Ok(()) => {
+                        refresh(env, &host, mask, commands);
+                        after_call(env, &host, actions, mask, commands);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        log_call_error("reload/init", env, Err::<(), _>(e));
+                        let _ = reply.send(Err(msg));
+                    }
+                }
             }
             Msg::Shutdown => break,
         }
@@ -506,8 +546,10 @@ fn after_call(
             .call_static_method(host, jni_str!("drainActions"), jni_sig!("()[Ljava/lang/String;"), &[])?
             .l()?;
         for line in read_string_array(env, raw)? {
-            if let Some(action) = decode_action(&line) {
+            if let Some(action) = decode_action_wire(&line) {
                 let _ = actions.send(action);
+            } else {
+                tracing::warn!("ignoring malformed plugin action");
             }
         }
         Ok(())
