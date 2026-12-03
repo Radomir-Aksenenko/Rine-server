@@ -166,6 +166,8 @@ pub struct Pipeline {
     /// Decorator palette name -> index, for importing store records.
     palette_index: OnceLock<AHashMap<String, u16>>,
     biome_names: Vec<String>,
+    /// Counter of stored finals since the last incremental frontier flush (`DEBT-002`).
+    since_frontier_flush: std::sync::atomic::AtomicU32,
 }
 
 impl Pipeline {
@@ -224,6 +226,7 @@ impl Pipeline {
             capacity: SLOT_CAPACITY,
             palette_index: OnceLock::new(),
             biome_names,
+            since_frontier_flush: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -370,12 +373,28 @@ impl Pipeline {
 
     /// The caller saved final chunk `(cx, cz)`: its final marker goes to the store now, so markers never lag
     /// behind saved chunks (a hard stop between saves would otherwise decorate it a second time).
+    /// Every 16 stored chunks, also flushes dirty unpinned frontier slots incrementally off-tick (`DEBT-002`).
     pub fn mark_stored(&self, cx: i32, cz: i32) {
         let Some(store) = self.store.as_ref() else { return };
         store.save(cx, cz, &final_marker());
         let mut g = self.lock();
         if let Some(stored) = g.finals.get_mut(&(cx, cz)) {
             *stored = true;
+        }
+        let n = self.since_frontier_flush.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if (n & 15) != 0 {
+            return;
+        }
+        let mut batch = Vec::new();
+        for (&p, s) in g.slots.iter_mut() {
+            if s.touched && s.dirty && s.pins == 0 && s.blocks.is_some() {
+                s.dirty = false;
+                batch.push((p, self.export(s)));
+            }
+        }
+        drop(g);
+        for (p, saved) in &batch {
+            store.save(p.0, p.1, saved);
         }
     }
 

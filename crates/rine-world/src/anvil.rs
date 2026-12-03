@@ -1540,7 +1540,7 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
         .with("fluid_ticks", encode_saved_ticks(&chunk.fluid_ticks))
         .with("Heightmaps", heightmaps)
         .with("structures", encode_structures(&chunk.structures));
-    if is_light_on {
+    if chunk.light_complete && is_light_on {
         root = root.with("isLightOn", Tag::Byte(1));
     }
     if let Some(bd) = &chunk.blending_data {
