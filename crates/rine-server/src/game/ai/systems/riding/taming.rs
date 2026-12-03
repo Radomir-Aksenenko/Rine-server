@@ -434,76 +434,27 @@ pub fn resolve_breed_pair(name_a: &str, name_b: &str) -> Option<SpecialBreedOutc
     }
 }
 
-/// Exact Vanilla 26.3 `gameplay/piglin_bartering` loot table (18 entries, total weight = 459).
+/// Rolls `minecraft:gameplay/piglin_bartering` from the embedded Vanilla 26.3 JSON loot table
+/// (preserving real Soul Speed books/boots, Fire Resistance potions, water bottles, counts, and weights).
+pub fn roll_piglin_barter_stacks(rng: &mut u64) -> Vec<Stack> {
+    let ctx = crate::components::loot_cond::LootEvalCtx::default();
+    let tpls = crate::components::loot_catalog::catalog()
+        .roll_templates("minecraft:gameplay/piglin_bartering", &ctx, rng);
+    tpls.into_iter()
+        .filter_map(|t| {
+            (t.item != 0 && t.count > 0).then_some(Stack {
+                item: t.item,
+                count: t.count,
+                damage: t.damage,
+                patch: t.patch,
+            })
+        })
+        .collect()
+}
+
+/// Exact Vanilla 26.3 `gameplay/piglin_bartering` loot table roll returning the primary item stack.
 pub fn roll_piglin_barter(rng: &mut u64) -> Stack {
-    // (item_name, weight, min_count, max_count, special_kind)
-    // special_kind: 0=plain, 1=soul_speed_book, 2=soul_speed_boots, 3=fire_res_potion, 4=water_bottle
-    const TABLE: [(&str, i32, i32, i32, u8); 18] = [
-        ("enchanted_book", 5, 1, 1, 1),
-        ("iron_boots", 8, 1, 1, 2),
-        ("splash_potion", 8, 1, 1, 3),
-        ("potion", 8, 1, 1, 3),
-        ("potion", 10, 1, 1, 4),
-        ("iron_nugget", 10, 10, 36, 0),
-        ("ender_pearl", 10, 2, 4, 0),
-        ("string", 20, 3, 9, 0),
-        ("quartz", 20, 5, 12, 0),
-        ("obsidian", 40, 1, 1, 0),
-        ("crying_obsidian", 40, 1, 3, 0),
-        ("fire_charge", 40, 1, 1, 0),
-        ("leather", 40, 2, 4, 0),
-        ("soul_sand", 40, 2, 8, 0),
-        ("nether_brick", 40, 2, 8, 0),
-        ("spectral_arrow", 40, 6, 12, 0),
-        ("gravel", 40, 8, 16, 0),
-        ("blackstone", 40, 8, 16, 0),
-    ];
-    let mut pick = next_int(rng, 459);
-    let mut chosen = TABLE[TABLE.len() - 1];
-    for entry in TABLE {
-        pick -= entry.1;
-        if pick < 0 {
-            chosen = entry;
-            break;
-        }
-    }
-    let items = &rine_data::get().items;
-    let Some(info) = items.by_name(chosen.0) else {
-        return Stack::EMPTY;
-    };
-    let count = if chosen.3 > chosen.2 {
-        chosen.2 + next_int(rng, chosen.3 - chosen.2 + 1)
-    } else {
-        chosen.2
-    };
-    let mut st = Stack::new(info.id, count);
-    let c = components::ids();
-    match chosen.4 {
-        1 => {
-            let lvl = 1 + next_int(rng, 3);
-            let mut ench = Tag::compound();
-            ench.put("minecraft:soul_speed", Tag::Int(lvl));
-            st.set_component_nbt(c.stored_enchantments, ench);
-        }
-        2 => {
-            let lvl = 1 + next_int(rng, 3);
-            let mut ench = Tag::compound();
-            ench.put("minecraft:soul_speed", Tag::Int(lvl));
-            st.set_component_nbt(c.enchantments, ench);
-        }
-        3 => {
-            let mut p = Tag::compound();
-            p.put("potion", Tag::String("minecraft:fire_resistance".to_string()));
-            st.set_component_nbt(c.potion_contents, p);
-        }
-        4 => {
-            let mut p = Tag::compound();
-            p.put("potion", Tag::String("minecraft:water".to_string()));
-            st.set_component_nbt(c.potion_contents, p);
-        }
-        _ => {}
-    }
-    st
+    roll_piglin_barter_stacks(rng).into_iter().next().unwrap_or(Stack::EMPTY)
 }
 
 const DYE_COLORS: [&str; 16] = [

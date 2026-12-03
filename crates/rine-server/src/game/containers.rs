@@ -7607,7 +7607,7 @@ mod bundle_tests {
             g.player(slot)
                 .unwrap()
                 .stats
-                .get(crate::stats::StatKey::new(crate::stats::TYPE_CUSTOM, crate::stats::custom::INTERACT_WITH_ANVIL)),
+                .get(crate::stats::StatKey::custom(crate::stats::custom::INTERACT_WITH_ANVIL)),
             1
         );
         g.do_tick();

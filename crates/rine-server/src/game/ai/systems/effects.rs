@@ -5,7 +5,7 @@
 //! depends on `Game` or sibling gameplay modules, preserving a strict DAG.
 
 use super::super::misc_ent::{UtilityKind, UtilityTickOut};
-use super::super::mobs::{next_int, profile, MobArchetype, ROLE_SHULKER};
+use super::super::mobs::{next_int, profile, MobArchetype};
 use super::super::sense::{dist_sq, MobTarget, ProjectileShot};
 use super::super::spatial::MobSpatialGrid;
 use super::super::vehicle::MinecartKind;
@@ -22,12 +22,14 @@ pub use super::EffectHost;
 /// Collected side effects from parallel entity ticking, drained deterministically on main thread.
 #[derive(Default)]
 pub struct EntityFx {
-    pub explode: Vec<[f64; 3]>, pub mob_explode: Vec<[f64; 3]>, pub land: Vec<(i32, BlockPos, u16, rine_world::DimensionId, f32)>,
+    pub explode: Vec<(rine_world::DimensionId, [f64; 3], f32)>, pub mob_explode: Vec<(rine_world::DimensionId, [f64; 3], f32)>,
+    pub land: Vec<(i32, BlockPos, u16, rine_world::DimensionId, f32)>,
     pub path_reqs: Vec<super::super::pathfind::PathRequest>, pub mob_attacks_player: Vec<(usize, f32, i32, [f64; 3])>,
     pub mob_attacks_mob: Vec<(i32, f32, f32, i32, [f64; 3])>, pub shots: Vec<(i32, ProjectileShot)>,
-    pub eat_blocks: Vec<(i32, [i32; 3], u8)>, pub trample_eggs: Vec<[i32; 3]>, pub trample_farmland: Vec<[i32; 3]>,
-    pub melt_powder_snow: Vec<[i32; 3]>, pub lay_eggs: Vec<[f64; 3]>, pub summon_golems: Vec<[f64; 3]>,
-    pub place_snow: Vec<[i32; 3]>, pub alert_others: Vec<(i32, [f64; 3], u64, MobTarget)>,
+    pub eat_blocks: Vec<(i32, rine_world::DimensionId, [i32; 3], u8)>, pub trample_eggs: Vec<(rine_world::DimensionId, [i32; 3])>,
+    pub trample_farmland: Vec<(rine_world::DimensionId, [i32; 3])>, pub melt_powder_snow: Vec<(rine_world::DimensionId, [i32; 3])>,
+    pub lay_eggs: Vec<(rine_world::DimensionId, [f64; 3])>, pub summon_golems: Vec<(rine_world::DimensionId, [f64; 3])>,
+    pub place_snow: Vec<(rine_world::DimensionId, [i32; 3])>, pub alert_others: Vec<(i32, [f64; 3], u64, MobTarget)>,
     pub arrow_hits_player: Vec<(usize, f32, ArrowKind, i32, i32, [f64; 3])>,
     pub arrow_hits_mob: Vec<(usize, f32, ArrowKind, i32, i32, [f64; 3], [f64; 3])>,
     pub arrow_block_hits: Vec<(rine_world::DimensionId, BlockPos, u8, [f64; 3])>,
@@ -38,15 +40,19 @@ pub struct EntityFx {
     pub deaths: Vec<(i32, u16, [f64; 3], u64, bool, bool, u8)>, pub poofs: Vec<i32>,
     pub hurt_events: Vec<(i32, &'static str)>, pub meta_frames: Vec<(i32, bytes::Bytes)>,
     pub sounds: Vec<(&'static str, i32, [f64; 3], f32, f32)>,
-    pub destroyed_containers: Vec<([f64; 3], Stack)>, pub conversions: Vec<(i32, &'static str, &'static str)>,
+    pub destroyed_containers: Vec<(rine_world::DimensionId, [f64; 3], Stack)>, pub conversions: Vec<(i32, &'static str, &'static str)>,
     pub elder_effects: Vec<(i32, [f64; 3], bool)>, pub discards: Vec<i32>,
     pub villager_works: Vec<(i32, [f64; 3])>, pub skeleton_traps: Vec<i32>,
-    pub wither_spawn_explodes: Vec<([f64; 3], bool)>, pub wither_break_blocks: Vec<[f64; 3]>,
+    pub wither_spawn_explodes: Vec<(rine_world::DimensionId, [f64; 3], bool)>, pub wither_break_blocks: Vec<(rine_world::DimensionId, [f64; 3])>,
     pub bubble_surface_particles: Vec<(rine_world::DimensionId, [i32; 3])>,
     pub mob_drop_items: Vec<(rine_world::DimensionId, [f64; 3], &'static str, u8)>,
     pub mob_set_blocks: Vec<(rine_world::DimensionId, [i32; 3], u16)>,
     pub mob_player_effects: Vec<(usize, u8, i32, u8)>,
     pub mob_level_events: Vec<(rine_world::DimensionId, i32, [i32; 3], i32)>,
+    pub enter_hives: Vec<(i32, rine_world::DimensionId, [i32; 3])>, pub piglin_barters: Vec<(i32, rine_world::DimensionId, [f64; 3])>,
+    pub dragon_breath_clouds: Vec<(i32, rine_world::DimensionId, [f64; 3])>, pub warden_darkness: Vec<(rine_world::DimensionId, [f64; 3])>,
+    pub warden_sonic_booms: Vec<(i32, rine_world::DimensionId, [f64; 3], Uuid)>, pub cmdblock_carts: Vec<i32>,
+    pub spawner_carts: Vec<(rine_world::DimensionId, [f64; 3], u64)>,
 }
 
 impl EntityFx {
@@ -67,6 +73,10 @@ impl EntityFx {
         self.wither_break_blocks.extend(b.wither_break_blocks); self.bubble_surface_particles.extend(b.bubble_surface_particles);
         self.mob_drop_items.extend(b.mob_drop_items); self.mob_set_blocks.extend(b.mob_set_blocks);
         self.mob_player_effects.extend(b.mob_player_effects); self.mob_level_events.extend(b.mob_level_events);
+        self.enter_hives.extend(b.enter_hives); self.piglin_barters.extend(b.piglin_barters);
+        self.dragon_breath_clouds.extend(b.dragon_breath_clouds); self.warden_darkness.extend(b.warden_darkness);
+        self.warden_sonic_booms.extend(b.warden_sonic_booms); self.cmdblock_carts.extend(b.cmdblock_carts);
+        self.spawner_carts.extend(b.spawner_carts);
         self
     }
 
@@ -76,14 +86,15 @@ impl EntityFx {
         if let Some(atk) = out.attack_player { self.mob_attacks_player.push(atk); }
         if let Some(atk) = out.attack_mob { self.mob_attacks_mob.push(atk); }
         if let Some(shot) = out.shot { self.shots.push((eid, shot)); }
-        if let Some(exp) = out.explode { self.mob_explode.push(exp); }
-        if let Some((bp, k)) = out.eat_block { self.eat_blocks.push((eid, bp, k)); }
-        if let Some(bp) = out.trample_egg { self.trample_eggs.push(bp); }
-        if let Some(bp) = out.trample_farmland { self.trample_farmland.push(bp); }
-        if let Some(bp) = out.melt_powder_snow { self.melt_powder_snow.push(bp); }
-        if out.lay_egg { self.lay_eggs.push(pos); }
-        if out.summon_golem { self.summon_golems.push(pos); }
-        if let Some(bp) = out.place_snow { self.place_snow.push(bp); }
+        if let Some(exp) = out.explode { self.mob_explode.push((dim, exp, 3.0)); }
+        if let Some(pow) = out.explode_power { self.mob_explode.push((dim, pos, pow)); }
+        if let Some((bp, k)) = out.eat_block { self.eat_blocks.push((eid, dim, bp, k)); }
+        if let Some(bp) = out.trample_egg { self.trample_eggs.push((dim, bp)); }
+        if let Some(bp) = out.trample_farmland { self.trample_farmland.push((dim, bp)); }
+        if let Some(bp) = out.melt_powder_snow { self.melt_powder_snow.push((dim, bp)); }
+        if out.lay_egg { self.lay_eggs.push((dim, pos)); }
+        if out.summon_golem { self.summon_golems.push((dim, pos)); }
+        if let Some(bp) = out.place_snow { self.place_snow.push((dim, bp)); }
         if let Some((mask, tgt)) = out.alert_others { self.alert_others.push((eid, pos, mask, tgt)); }
         if let Some(cause) = out.hurt_event { self.hurt_events.push((eid, cause)); }
         if let Some(mf) = out.meta_frame { self.meta_frames.push((eid, mf)); }
@@ -98,10 +109,10 @@ impl EntityFx {
         if out.villager_work { self.villager_works.push((eid, pos)); }
         if out.trigger_skeleton_trap { self.skeleton_traps.push(eid); }
         if let Some(ep) = out.wither_spawn_explode {
-            self.wither_spawn_explodes.push((ep, out.wither_spawn_sound && !silent));
+            self.wither_spawn_explodes.push((dim, ep, out.wither_spawn_sound && !silent));
         }
         if out.wither_break_blocks {
-            self.wither_break_blocks.push(pos);
+            self.wither_break_blocks.push((dim, pos));
         }
         for side in out.wither_side_shots.into_iter().flatten() {
             self.shots.push((eid, ProjectileShot::WitherSkull { start: side.0, vel: side.1, dangerous: side.2 }));
@@ -116,6 +127,11 @@ impl EntityFx {
         if let Some((bp, st)) = out.set_block { self.mob_set_blocks.push((dim, bp, st)); }
         if let Some(eff) = out.grant_player_effect { self.mob_player_effects.push(eff); }
         if let Some((ev, bp, data)) = out.level_event { self.mob_level_events.push((dim, ev, bp, data)); }
+        if let Some(hp) = out.enter_hive { self.enter_hives.push((eid, dim, hp)); }
+        if out.barter_complete { self.piglin_barters.push((eid, dim, pos)); }
+        if let Some(bc) = out.dragon_breath_cloud { self.dragon_breath_clouds.push((eid, dim, bc)); }
+        if out.warden_darkness { self.warden_darkness.push((dim, pos)); }
+        if let Some(tu) = out.warden_sonic_boom { self.warden_sonic_booms.push((eid, dim, pos, tu)); }
     }
     pub fn push_boat_tick_out(&mut self, eid: i32, bout: super::super::vehicle::BoatTickOut) {
         if let Some(bt) = bout.bubble_time_changed {
@@ -144,6 +160,7 @@ pub fn splash_effect_spec(effect_code: u8) -> Option<(&'static str, i32)> {
 }
 
 fn spawn_arrow_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], damage: f32, pickup: u8, crit: bool, kind: ArrowKind) {
+    let dim = h.entities().get(owner_eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
     let eid = h.alloc_eid();
     let ents = &rine_data::get().entities;
     let name = match kind {
@@ -154,12 +171,14 @@ fn spawn_arrow_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], vel:
     let ty = ents.id(name).map_or(0, |v| v as u16);
     let horiz = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
     let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::Arrow { kind, owner_eid, damage, in_ground: false, in_ground_time: 0, pickup, crit }, pos, vel);
+    e.dim = dim;
     e.rot = [vel[0].atan2(vel[2]).to_degrees() as f32, vel[1].atan2(horiz).to_degrees() as f32];
     e.spawn_data = owner_eid;
     h.entities_mut().spawn(e);
 }
 
 fn spawn_throwable_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], kind: ThrowableKind) {
+    let dim = h.entities().get(owner_eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
     let eid = h.alloc_eid();
     let name = match kind {
         ThrowableKind::Snowball => "snowball",
@@ -172,6 +191,7 @@ fn spawn_throwable_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], 
     };
     let ty = rine_data::get().entities.id(name).map_or(0, |v| v as u16);
     let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::Throwable { kind, owner_eid }, pos, vel);
+    e.dim = dim;
     e.spawn_data = owner_eid;
     if let ThrowableKind::SplashPotion(pr) | ThrowableKind::LingeringPotion(pr) = kind {
         let item_name = if matches!(kind, ThrowableKind::LingeringPotion(_)) { "lingering_potion" } else { "splash_potion" };
@@ -184,6 +204,7 @@ fn spawn_throwable_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], 
 }
 
 fn spawn_hurting_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], kind: HurtingProjKind) {
+    let dim = h.entities().get(owner_eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
     let eid = h.alloc_eid();
     let name = match kind {
         HurtingProjKind::SmallFireball => "small_fireball",
@@ -195,6 +216,7 @@ fn spawn_hurting_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], ve
     };
     let ty = rine_data::get().entities.id(name).map_or(0, |v| v as u16);
     let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::HurtingProj { kind, owner_eid }, pos, vel);
+    e.dim = dim;
     e.spawn_data = owner_eid;
     if matches!(kind, HurtingProjKind::WitherSkull { dangerous: true }) {
         e.spawn_meta = Some(out::frame(out::Meta::new(eid).boolean(8, true).finish()));
@@ -203,6 +225,7 @@ fn spawn_hurting_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], ve
 }
 
 fn spawn_special_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], kind: SpecialProjKind) {
+    let dim = h.entities().get(owner_eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
     let eid = h.alloc_eid();
     let name = match kind {
         SpecialProjKind::ShulkerBullet { .. } => "shulker_bullet",
@@ -213,6 +236,7 @@ fn spawn_special_ent<H: EffectHost>(h: &mut H, owner_eid: i32, pos: [f64; 3], ve
     };
     let ty = rine_data::get().entities.id(name).map_or(0, |v| v as u16);
     let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::SpecialProj { kind, owner_eid }, pos, vel);
+    e.dim = dim;
     e.spawn_data = owner_eid;
     h.entities_mut().spawn(e);
 }
@@ -226,7 +250,7 @@ fn spawn_utility_ent<H: EffectHost>(h: &mut H, name: &str, pos: [f64; 3], kind: 
 }
 
 /// Spawns slime/magma_cube/sulfur_cube children on death if `slime_size > 1`.
-fn handle_slime_split<H: EffectHost>(h: &mut H, ty: u16, pos: [f64; 3], slime_size: u8, rng: &mut u64) {
+fn handle_slime_split<H: EffectHost>(h: &mut H, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3], slime_size: u8, rng: &mut u64) {
     if slime_size <= 1 || profile(ty).archetype != MobArchetype::Slime {
         return;
     }
@@ -235,7 +259,7 @@ fn handle_slime_split<H: EffectHost>(h: &mut H, ty: u16, pos: [f64; 3], slime_si
     for i in 0..count {
         let ox = (((i % 2) as f64) - 0.5) * (slime_size as f64) * 0.25;
         let oz = (((i / 2) as f64) - 0.5) * (slime_size as f64) * 0.25;
-        let cid = h.spawn_mob_at(ty, [pos[0] + ox, pos[1] + 0.5, pos[2] + oz]);
+        let cid = h.spawn_mob_in_dim(dim, ty, [pos[0] + ox, pos[1] + 0.5, pos[2] + oz]);
         if let Some(si) = h.entities().slot_of(cid) {
             if let Kind::Mob(cm) = &mut h.entities_mut().list[si].kind {
                 cm.set_slime_size(child_size);
@@ -272,6 +296,7 @@ pub fn handle_mob_death_with_looting<H: EffectHost>(
     slime_size: u8,
     looting_lvl: i32,
 ) {
+    let death_dim = h.entities().get(eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
     h.entities_mut().extra.push((eid, out::frame(out::entity_event(eid, 3))));
     if h.rule_bool("mob_drops") {
         let mut drops = super::super::mob_drops_ctx_with_looting(ty, seed, on_fire, killed_by_player, slime_size, looting_lvl);
@@ -312,7 +337,8 @@ pub fn handle_mob_death_with_looting<H: EffectHost>(
             }
         }
         for st in drops {
-            h.spawn_item_at(
+            h.spawn_item_in(
+                death_dim,
                 [pos[0], pos[1] + 0.5, pos[2]],
                 [(rand_f64(*seed) - 0.5) * 0.2, 0.2, (rand_f64(*seed ^ 1) - 0.5) * 0.2],
                 st,
@@ -322,11 +348,11 @@ pub fn handle_mob_death_with_looting<H: EffectHost>(
         if killed_by_player {
             let xp = crate::combat_data::mob_xp_drop(ty, *seed);
             if xp > 0 {
-                h.spawn_xp_at(pos, xp, *seed);
+                h.spawn_xp_in(death_dim, pos, xp, *seed);
             }
         }
     }
-    handle_slime_split(h, ty, pos, slime_size, seed);
+    handle_slime_split(h, death_dim, ty, pos, slime_size, seed);
     super::potion_fx::apply_mob_death_effects(h, eid, pos, seed);
 }
 
@@ -394,7 +420,7 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     }
                 }
             }
-            "pufferfish" => h.apply_splash_effect_player(pslot, 19, 0.13), // Poison 6s
+            // Pufferfish poison is applied once in `aquatic.rs::PufferfishBehavior::tick` (`mob_player_effects`).
             _ => {}
         }
     }
@@ -449,6 +475,9 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 if up_launch > 0.0 {
                     let kb_scale = (1.0 - profile(ty).knockback_resistance as f64).max(0.0);
                     v[1] += (up_launch as f64) * kb_scale;
+                }
+                if attacker_ty.is_some_and(|at| rine_data::get().entities.list.get(at as usize).is_some_and(|et| et.name == "pufferfish")) {
+                    mob.add_effect(19, 60 * 2, 0);
                 }
             }
             e.vel = v;
@@ -548,7 +577,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             }
             ProjectileShot::SummonVex { pos } => {
                 if let Some(vex_ty) = ents.id("vex") {
-                    let veid = h.spawn_mob_at(vex_ty as u16, pos);
+                    let sdim = h.entities().get(shooter_eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
+                    let veid = h.spawn_mob_in_dim(sdim, vex_ty as u16, pos);
                     let diff = super::finalize::DifficultyInstance::new(h.difficulty(), 0, 0);
                     if let Some(si) = h.entities().slot_of(veid) {
                         if let Kind::Mob(vm) = &mut h.entities_mut().list[si].kind {
@@ -582,13 +612,12 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     if h.rule_bool("mob_griefing") {
         static DIRT_ST: OnceLock<u16> = OnceLock::new();
         let dirt = *DIRT_ST.get_or_init(|| rine_data::get().blocks.default_state("dirt"));
-        for (_eid, bp, kind) in fx.eat_blocks {
-            let pos = BlockPos::new(bp[0], bp[1], bp[2]);
-            h.set_block(pos, if kind == 1 { 0 } else { dirt });
+        for (_eid, dim, bp, kind) in fx.eat_blocks {
+            h.set_block_in(dim, BlockPos::new(bp[0], bp[1], bp[2]), if kind == 1 { 0 } else { dirt });
         }
-        for bp in fx.trample_eggs {
+        for (dim, bp) in fx.trample_eggs {
             let pos = BlockPos::new(bp[0], bp[1], bp[2]);
-            let st = h.world_block(pos.x, pos.y, pos.z);
+            let st = h.world_block_in(dim, pos.x, pos.y, pos.z);
             let b = &rine_data::get().blocks;
             let eggs: u8 = b.get_prop(st, "eggs").and_then(|s| s.parse().ok()).unwrap_or(1);
             let next_st = match eggs {
@@ -597,32 +626,26 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 2 => b.with_prop(st, "eggs", "1").unwrap_or(0),
                 _ => 0,
             };
-            h.set_block(pos, next_st);
+            h.set_block_in(dim, pos, next_st);
         }
         static SNOW_ST: OnceLock<u16> = OnceLock::new();
         let snow = *SNOW_ST.get_or_init(|| rine_data::get().blocks.default_state("snow"));
-        for bp in fx.place_snow {
+        for (dim, bp) in fx.place_snow {
             let pos = BlockPos::new(bp[0], bp[1], bp[2]);
-            if h.world_block(pos.x, pos.y, pos.z) == 0 {
-                h.set_block(pos, snow);
-            }
+            if h.world_block_in(dim, pos.x, pos.y, pos.z) == 0 { h.set_block_in(dim, pos, snow); }
         }
         static FARMLAND_BLK: OnceLock<u16> = OnceLock::new();
         let farmland_blk = *FARMLAND_BLK.get_or_init(|| rine_data::get().blocks.block("farmland").map_or(u16::MAX, |i| i.id as u16));
-        for bp in fx.trample_farmland {
+        for (dim, bp) in fx.trample_farmland {
             let pos = BlockPos::new(bp[0], bp[1], bp[2]);
-            let st = h.world_block(pos.x, pos.y, pos.z);
-            if rine_data::get().blocks.state(st).block == farmland_blk {
-                h.set_block(pos, dirt);
-            }
+            let st = h.world_block_in(dim, pos.x, pos.y, pos.z);
+            if rine_data::get().blocks.state(st).block == farmland_blk { h.set_block_in(dim, pos, dirt); }
         }
         static POWDER_SNOW_ST: OnceLock<u16> = OnceLock::new();
         let powder_snow = *POWDER_SNOW_ST.get_or_init(|| rine_data::get().blocks.default_state("powder_snow"));
-        for bp in fx.melt_powder_snow {
+        for (dim, bp) in fx.melt_powder_snow {
             let pos = BlockPos::new(bp[0], bp[1], bp[2]);
-            if h.world_block(pos.x, pos.y, pos.z) == powder_snow {
-                h.set_block(pos, 0);
-            }
+            if h.world_block_in(dim, pos.x, pos.y, pos.z) == powder_snow { h.set_block_in(dim, pos, 0); }
         }
     }
 
@@ -631,9 +654,9 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
         static EGG_ITEM: OnceLock<u32> = OnceLock::new();
         let egg_id = *EGG_ITEM.get_or_init(|| rine_data::get().items.by_name("egg").map_or(0, |i| i.id));
         if egg_id != 0 {
-            for pos in fx.lay_eggs {
-                h.spawn_item_at([pos[0], pos[1] + 0.2, pos[2]], [0.0, 0.1, 0.0], Stack::new(egg_id, 1), 10);
-                h.sound_near("minecraft:entity.chicken.egg", 7, pos, 1.0, 1.0);
+            for (dim, pos) in fx.lay_eggs {
+                h.spawn_item_in(dim, [pos[0], pos[1] + 0.2, pos[2]], [0.0, 0.1, 0.0], Stack::new(egg_id, 1), 10);
+                h.sound_near_dim(dim, "minecraft:entity.chicken.egg", 7, pos, 1.0, 1.0);
             }
         }
     }
@@ -642,19 +665,19 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     if !fx.summon_golems.is_empty() {
         if let Some(ig_ty) = ents.id("iron_golem") {
             let mut rng = h.tick_now().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-            for origin in fx.summon_golems {
+            for (dim, origin) in fx.summon_golems {
                 let (ox, oy, oz) = (origin[0].floor() as i32, origin[1].floor() as i32, origin[2].floor() as i32);
                 'attempt: for _ in 0..10 {
                     let sx = ox + next_int(&mut rng, 17) - 8;
                     let sz = oz + next_int(&mut rng, 17) - 8;
                     for dy in (-6..=6).rev() {
                         let sy = oy + dy;
-                        if h.world_block(sx, sy - 1, sz) != 0
-                            && h.world_block(sx, sy, sz) == 0
-                            && h.world_block(sx, sy + 1, sz) == 0
-                            && h.world_block(sx, sy + 2, sz) == 0
+                        if h.world_block_in(dim, sx, sy - 1, sz) != 0
+                            && h.world_block_in(dim, sx, sy, sz) == 0
+                            && h.world_block_in(dim, sx, sy + 1, sz) == 0
+                            && h.world_block_in(dim, sx, sy + 2, sz) == 0
                         {
-                            h.spawn_mob_at(ig_ty as u16, [sx as f64 + 0.5, sy as f64, sz as f64 + 0.5]);
+                            h.spawn_mob_in_dim(dim, ig_ty as u16, [sx as f64 + 0.5, sy as f64, sz as f64 + 0.5]);
                             break 'attempt;
                         }
                     }
@@ -684,19 +707,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
         super::potion_fx::apply_arrow_effects_player(h, pslot, kind, arrow_eid, owner_eid, pos);
         h.sound_near(if kind == ArrowKind::Trident { "minecraft:item.trident.hit" } else { "minecraft:entity.arrow.hit_player" }, 0, pos, 1.0, 1.2);
     }
-    for (midx, dmg, kind, arrow_eid, owner_eid, pos, _vel) in fx.arrow_hits_mob {
-        let deflected = h.entities().list.get(midx).is_some_and(|e| {
-            if let Kind::Mob(mob) = &e.kind {
-                let arch = profile(e.ty).archetype;
-                (arch == MobArchetype::WitherBoss && mob.health <= mob.max_health * 0.5)
-                    || arch == MobArchetype::Breeze
-                    || arch == MobArchetype::Enderman
-                    || (arch == MobArchetype::Shulker && mob.shulker_peek == 0)
-            } else {
-                false
-            }
-        });
-        if !deflected {
+    for (midx, dmg, kind, arrow_eid, owner_eid, pos, vel) in fx.arrow_hits_mob {
+        if !super::effects_extra::handle_arrow_deflect_or_dodge(h, midx, arrow_eid, kind, pos, vel) {
             let veid = h.entities().list.get(midx).map_or(0, |e| e.eid);
             if hurt_mob_by_idx(h, midx, dmg, crate::game::projectile::arrow_damage_cause(kind), owner_eid, Some(pos)) {
                 if owner_eid != 0 {
@@ -707,8 +719,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 }
                 super::potion_fx::apply_arrow_effects_mob(h, midx, kind, arrow_eid, owner_eid, pos);
             }
+            h.sound_near(if kind == ArrowKind::Trident { "minecraft:item.trident.hit" } else { "minecraft:entity.arrow.hit" }, 0, pos, 1.0, 1.2);
         }
-        h.sound_near(if kind == ArrowKind::Trident { "minecraft:item.trident.hit" } else { "minecraft:entity.arrow.hit" }, 0, pos, 1.0, 1.2);
     }
     for (dim, bpos, face, pos) in fx.arrow_block_hits {
         h.on_projectile_block_hit(dim, bpos, face, pos, true);
@@ -728,8 +740,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     let chicken_ty = ents.id("chicken").map_or(0, |v| v as u16);
     let endermite_ty = ents.id("endermite").map_or(0, |v| v as u16);
     for hit in fx.throwable_hits {
+        let dim = h.entities().get(hit.eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
         if let Some((bp, face)) = hit.hit_block {
-            let dim = h.entities().get(hit.eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
             h.on_projectile_block_hit(dim, BlockPos::new(bp[0], bp[1], bp[2]), face, hit.hit_pos, false);
         }
         match hit.kind {
@@ -745,7 +757,7 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 if (hit.seed % 8) == 0 && chicken_ty != 0 {
                     let count = if ((hit.seed >> 3) % 32) == 0 { 4 } else { 1 };
                     for _ in 0..count {
-                        let cid = h.spawn_mob_at(chicken_ty, hit.hit_pos);
+                        let cid = h.spawn_mob_in_dim(dim, chicken_ty, hit.hit_pos);
                         if let Some(si) = h.entities().slot_of(cid) {
                             if let Kind::Mob(m) = &mut h.entities_mut().list[si].kind {
                                 m.is_baby = true;
@@ -759,21 +771,20 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             ThrowableKind::EnderPearl => {
                 let Some(owner_slot) = h.player_slot_of(hit.owner_eid) else { continue };
                 let Some((pre_pos, yaw, pitch)) = h.player_pose_if_alive(owner_slot) else { continue };
-                let dim = h.entities().get(hit.eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
                 let dst = crate::game::projectile::clip_projectile_to_border(pre_pos, hit.old_pos, h.border_bounds(dim)).unwrap_or(hit.old_pos);
                 h.teleport_player(owner_slot, dst, yaw, pitch);
-                h.sound_near("minecraft:entity.player.teleport", 7, dst, 1.0, 1.0);
+                h.sound_near_dim(dim, "minecraft:entity.player.teleport", 7, dst, 1.0, 1.0);
                 if rand_f64(hit.seed) < 0.05 && h.rule_bool("spawn_mobs") && h.difficulty() > 0 && endermite_ty != 0 {
-                    h.spawn_mob_at(endermite_ty, pre_pos);
+                    h.spawn_mob_in_dim(dim, endermite_ty, pre_pos);
                 }
                 h.damage_player(owner_slot, 5.0, "ender_pearl");
             }
             ThrowableKind::ExperienceBottle => {
                 let xp = 3 + ((hit.seed % 5) as i32) + (((hit.seed >> 4) % 5) as i32);
-                h.spawn_xp_at(hit.hit_pos, xp, hit.seed);
+                h.spawn_xp_in(dim, hit.hit_pos, xp, hit.seed);
                 let bp = BlockPos::new(hit.hit_pos[0].floor() as i32, hit.hit_pos[1].floor() as i32, hit.hit_pos[2].floor() as i32);
-                h.send_level_event_chunk(2002, bp, 0x385DC6);
-                h.sound_near("minecraft:entity.splash_potion.break", 7, hit.hit_pos, 1.0, 1.0);
+                h.send_level_event_chunk_in(dim, 2002, bp, 0x385DC6);
+                h.sound_near_dim(dim, "minecraft:entity.splash_potion.break", 7, hit.hit_pos, 1.0, 1.0);
             }
             ThrowableKind::SplashPotion(pref) => {
                 super::potion_fx::apply_thrown_potion(h, &hit, pref, false, spatial_grid);
@@ -795,11 +806,10 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     // Hurting projectiles
     let pending_blasts = fx.explode;
     let mut mob_blasts = fx.mob_explode;
-    let mut skull_blasts: Vec<[f64; 3]> = Vec::new();
-    let mut skull_dangerous_blasts: Vec<[f64; 3]> = Vec::new();
+    let mut skull_blasts: Vec<(rine_world::DimensionId, [f64; 3], bool)> = Vec::new();
     for hit in fx.hurting_hits {
+        let dim = h.entities().get(hit.eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
         if let Some(bp) = hit.hit_block {
-            let dim = h.entities().get(hit.eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
             let ds = [(hit.hit_pos[1] - bp[1] as f64).abs(), (hit.hit_pos[1] - (bp[1] + 1) as f64).abs(), (hit.hit_pos[2] - bp[2] as f64).abs(), (hit.hit_pos[2] - (bp[2] + 1) as f64).abs(), (hit.hit_pos[0] - bp[0] as f64).abs(), (hit.hit_pos[0] - (bp[0] + 1) as f64).abs()];
             let face = ds.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).map_or(1, |(i, _)| i as u8);
             h.on_projectile_block_hit(dim, BlockPos::new(bp[0], bp[1], bp[2]), face, hit.hit_pos, false);
@@ -811,49 +821,40 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 }
                 if let Some(midx) = hit.hit_mob {
                     if let Some(e) = h.entities_mut().list.get_mut(midx) {
-                        if let Kind::Mob(m) = &mut e.kind {
-                            m.fire_ticks = m.fire_ticks.max(100);
-                        }
+                        if let Kind::Mob(m) = &mut e.kind { m.fire_ticks = m.fire_ticks.max(100); }
                     }
                     hurt_mob_by_idx(h, midx, 5.0, "fireball", hit.owner_eid, Some(hit.hit_pos));
                 }
                 if let Some(bp) = hit.hit_block {
                     let hit_bp = BlockPos::new(bp[0], bp[1], bp[2]);
-                    let hit_st = h.world_block(hit_bp.x, hit_bp.y, hit_bp.z);
-                    // `CampfireBlock.onProjectileHit`: burning projectile lights unlit non-waterlogged campfire.
+                    let hit_st = h.world_block_in(dim, hit_bp.x, hit_bp.y, hit_bp.z);
                     if crate::game::blocks::campfire::can_light(hit_st) {
-                        h.set_block(hit_bp, crate::game::blocks::campfire::state_with_lit(hit_st, true));
+                        h.set_block_in(dim, hit_bp, crate::game::blocks::campfire::state_with_lit(hit_st, true));
                     } else if h.rule_bool("mob_griefing") {
                         static FIRE_ST: OnceLock<u16> = OnceLock::new();
                         let fire = *FIRE_ST.get_or_init(|| rine_data::get().blocks.default_state("fire"));
                         let above = BlockPos::new(bp[0], bp[1] + 1, bp[2]);
-                        if fire != 0 && h.world_block(above.x, above.y, above.z) == 0 {
-                            h.set_block(above, fire);
+                        if fire != 0 && h.world_block_in(dim, above.x, above.y, above.z) == 0 {
+                            h.set_block_in(dim, above, fire);
                         }
                     }
                 }
             }
-            HurtingProjKind::LargeFireball { .. } => {
-                if let Some(pslot) = hit.hit_player {
-                    h.damage_player_from_proj(pslot, 6.0, hit.owner_eid, hit.hit_pos);
-                }
-                if let Some(midx) = hit.hit_mob {
-                    hurt_mob_by_idx(h, midx, 6.0, "fireball", hit.owner_eid, Some(hit.hit_pos));
-                }
-                mob_blasts.push(hit.hit_pos);
+            HurtingProjKind::LargeFireball { power } => {
+                if let Some(pslot) = hit.hit_player { h.damage_player_from_proj(pslot, 6.0, hit.owner_eid, hit.hit_pos); }
+                if let Some(midx) = hit.hit_mob { hurt_mob_by_idx(h, midx, 6.0, "fireball", hit.owner_eid, Some(hit.hit_pos)); }
+                mob_blasts.push((dim, hit.hit_pos, f32::from(power.max(1))));
             }
             HurtingProjKind::DragonFireball => {
                 let owner_uuid = h.player_slot_of(hit.owner_eid).and_then(|s| h.player_uuid(s));
                 let bp = BlockPos::new(hit.hit_pos[0].floor() as i32, hit.hit_pos[1].floor() as i32, hit.hit_pos[2].floor() as i32);
-                h.send_level_event_chunk(2006, bp, 1);
-                super::potion_fx::spawn_area_effect_cloud(
-                    h,
-                    hit.hit_pos,
+                h.send_level_event_chunk_in(dim, 2006, bp, 1);
+                super::potion_fx::spawn_area_effect_cloud_in(
+                    h, dim, hit.hit_pos,
                     crate::potion::AreaEffectCloudState::dragon_breath(hit.owner_eid, owner_uuid),
                 );
             }
             HurtingProjKind::WitherSkull { dangerous } => {
-                // Vanilla `WitherSkull.onHitEntity` + `WitherSkull.onHit`
                 let has_living_owner = hit.owner_eid != 0
                     && (h.player_slot_of(hit.owner_eid).is_some()
                         || h.entities().get(hit.owner_eid).is_some_and(|e| matches!(e.kind, Kind::Mob(_))));
@@ -866,16 +867,14 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     if was_hurt {
                         if h.player_pose_if_alive(pslot).is_none() {
                             heal_wither_skull_owner(h, hit.owner_eid);
-                            if owner_is_wither {
-                                create_wither_rose(h, hit.hit_pos);
-                            }
+                            if owner_is_wither { create_wither_rose(h, dim, hit.hit_pos); }
                         } else if wither_dur > 0 {
                             h.apply_effect_player(pslot, "minecraft:wither", wither_dur, 1, false, true, true);
                         }
                     }
                 }
                 if let Some(midx) = hit.hit_mob {
-                    let vpos = h.entities().list.get(midx).map_or(hit.hit_pos, |e| e.pos);
+                    let (vdim, vpos) = h.entities().list.get(midx).map_or((dim, hit.hit_pos), |e| (e.dim, e.pos));
                     let was_hurt = hurt_mob_by_idx(h, midx, dmg, cause, hit.owner_eid, Some(hit.hit_pos));
                     if was_hurt {
                         let victim_alive = h.entities().list.get(midx).is_some_and(|e| {
@@ -883,23 +882,15 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                         });
                         if !victim_alive {
                             heal_wither_skull_owner(h, hit.owner_eid);
-                            if owner_is_wither {
-                                create_wither_rose(h, vpos);
-                            }
+                            if owner_is_wither { create_wither_rose(h, vdim, vpos); }
                         } else if wither_dur > 0 {
                             if let Some(e) = h.entities_mut().list.get_mut(midx) {
-                                if let Kind::Mob(m) = &mut e.kind {
-                                    m.add_effect(crate::potion::EFF_WITHER, wither_dur, 1);
-                                }
+                                if let Kind::Mob(m) = &mut e.kind { m.add_effect(crate::potion::EFF_WITHER, wither_dur, 1); }
                             }
                         }
                     }
                 }
-                if dangerous {
-                    skull_dangerous_blasts.push(hit.hit_pos);
-                } else {
-                    skull_blasts.push(hit.hit_pos);
-                }
+                skull_blasts.push((dim, hit.hit_pos, dangerous));
             }
             HurtingProjKind::WindCharge | HurtingProjKind::BreezeWindCharge => {
                 if let Some(pslot) = hit.hit_player {
@@ -964,18 +955,14 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     let dup_info = h.entities().list.get(midx).and_then(|e| {
                         if let Kind::Mob(m) = &e.kind {
                             if profile(e.ty).archetype == MobArchetype::Shulker && m.shulker_peek > 0 {
-                                return Some((e.ty, e.pos, m.rng));
+                                return Some((e.dim, e.ty, e.pos, m.rng));
                             }
                         }
                         None
                     });
                     hurt_mob_by_idx(h, midx, 4.0, "mob_projectile", owner_eid, Some(hit_pos));
-                    if let Some((sty, spos, mut rng)) = dup_info {
-                        let mut count = 0usize;
-                        spatial_grid.for_each_in_radius(spos, 8.0, ROLE_SHULKER, 0, |_, _| count += 1);
-                        if super::super::mobs::next_f32(&mut rng) >= (count.saturating_sub(1)) as f32 / 5.0 {
-                            h.spawn_mob_at(sty, [spos[0] + 1.0, spos[1], spos[2]]);
-                        }
+                    if let Some((sdim, sty, spos, rng)) = dup_info {
+                        super::effects_extra::duplicate_shulker_in_dim(h, sdim, sty, spos, rng, spatial_grid);
                     }
                 }
             }
@@ -1000,6 +987,7 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 h.boost_player_elytra(slot);
             }
             SpecialProjOut::FireworkExplode { eid, pos, owner_eid, attached_player, explosions } => {
+                let fw_dim = h.entities().get(eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
                 h.entities_mut().extra.push((eid, out::frame(out::entity_event(eid, 17))));
                 if let Some(slot) = attached_player {
                     h.send_entity_event_to_player(slot, eid, 17);
@@ -1011,9 +999,9 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     }
                     for pslot in 0..h.player_count() {
                         if attached_player == Some(pslot) { continue; }
-                        if let Some(ppos) = h.player_pos_if_vulnerable(pslot) {
+                        if let Some(ppos) = h.player_pos_in_dim_if_vulnerable(pslot, fw_dim) {
                             let d2 = dist_sq(ppos, pos);
-                            if d2 <= 25.0 && super::riding::proj_ext::firework_has_line_of_sight(pos, ppos, 1.8, |x, y, z| !rine_data::get().blocks.is_air(h.world_block(x, y, z))) {
+                            if d2 <= 25.0 && super::riding::proj_ext::firework_has_line_of_sight(pos, ppos, 1.8, |x, y, z| !rine_data::get().blocks.is_air(h.world_block_in(fw_dim, x, y, z))) {
                                 let dmg = base_dmg * ((5.0 - d2.sqrt()) / 5.0).max(0.0).sqrt() as f32;
                                 if dmg > 0.0 { h.damage_player(pslot, dmg, "fireworks"); }
                             }
@@ -1023,7 +1011,7 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     spatial_grid.for_each_in_radius(pos, 5.0, u64::MAX, 0, |s, _| victims.push((s.eid, s.pos)));
                     for (veid, mpos) in victims {
                         let d2 = dist_sq(mpos, pos);
-                        if d2 <= 25.0 && super::riding::proj_ext::firework_has_line_of_sight(pos, mpos, 1.5, |x, y, z| !rine_data::get().blocks.is_air(h.world_block(x, y, z))) {
+                        if d2 <= 25.0 && super::riding::proj_ext::firework_has_line_of_sight(pos, mpos, 1.5, |x, y, z| !rine_data::get().blocks.is_air(h.world_block_in(fw_dim, x, y, z))) {
                             let dmg = base_dmg * ((5.0 - d2.sqrt()) / 5.0).max(0.0).sqrt() as f32;
                             if dmg > 0.0 { hurt_mob_by_eid(h, veid, dmg, "fireworks", Some(owner_eid), Some(pos)); }
                         }
@@ -1162,6 +1150,7 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                                             if m.variant > 0 {
                                                 m.variant -= 1;
                                                 let v = m.variant;
+                                                m.behavior.copper_golem_set_weather_state(v.clamp(0, 3) as u8);
                                                 h.entities_mut().extra.push((eid, out::frame(out::Meta::new(eid).typed_varint(16, 38, v).finish())));
                                             }
                                         }
@@ -1355,13 +1344,13 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     }
 
     // Destroyed container / bundle item entities (`BlockItem.onDestroyed` / `BundleItem.onDestroyed` -> `ItemUtils.onContainerDestroyed`)
-    for (pos, stack) in fx.destroyed_containers {
+    for (dim, pos, stack) in fx.destroyed_containers {
         crate::item_drops::for_each_destroyed_container_item(pos, &stack, |at, vel, inner| {
-            h.spawn_item_at(at, vel, inner, 0);
+            h.spawn_item_in(dim, at, vel, inner, 0);
         });
     }
 
-    // Mob conversions (Piglin->ZombifiedPiglin, Hoglin->Zoglin, Zombie->Drowned, Husk->Zombie, Tadpole->Frog)
+    // Mob conversions (Piglin->ZombifiedPiglin, Hoglin->Zoglin, Zombie->Drowned, Husk->Zombie, Tadpole->Frog, ZombieVillager->Villager)
     for (old_eid, target_name, snd) in fx.conversions {
         let Some(new_ty) = ents.id(target_name) else { continue };
         let Some(old_slot) = h.entities().slot_of(old_eid) else { continue };
@@ -1370,32 +1359,40 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             if e.removed {
                 None
             } else {
-                let (pos, rot, is_baby, equip) = match &mut e.kind {
-                    Kind::Mob(m) => (e.pos, e.rot, m.is_baby, m.equip.take()),
-                    _ => (e.pos, e.rot, false, None),
+                let (dim, old_ty, pos, rot, is_baby, equip, cure_starter) = match &mut e.kind {
+                    Kind::Mob(m) => (e.dim, e.ty, e.pos, e.rot, m.is_baby, m.equip.take(), m.behavior.zombie_villager_starter()),
+                    _ => (e.dim, e.ty, e.pos, e.rot, false, None, None),
                 };
                 e.removed = true;
-                Some((pos, rot, is_baby, equip))
+                Some((dim, old_ty, pos, rot, is_baby, equip, cure_starter))
             }
         };
-        if let Some((pos, rot, is_baby, equip)) = info {
-            let ne = h.spawn_mob_at(new_ty as u16, pos);
-            let inh = h.chunk_inhabited_time(rine_world::DimensionId::Overworld, pos[0].floor() as i32, pos[2].floor() as i32);
+        if let Some((dim, old_ty, pos, rot, is_baby, equip, cure_starter)) = info {
+            let ne = h.spawn_mob_in_dim(dim, new_ty as u16, pos);
+            let inh = h.chunk_inhabited_time(dim, pos[0].floor() as i32, pos[2].floor() as i32);
             let diff = super::finalize::DifficultyInstance::new(h.difficulty(), h.day_time(), inh);
+            let frog_var = if target_name == "frog" {
+                let bname = h.biome_name_in(dim, pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+                Some(super::super::behaviors::aquatic::TadpoleBehavior::frog_variant_for_biome(bname))
+            } else {
+                None
+            };
             if let Some(ni) = h.entities().slot_of(ne) {
                 h.entities_mut().list[ni].rot = rot;
                 if let Kind::Mob(nm) = &mut h.entities_mut().list[ni].kind {
                     let _ = super::finalize::finalize_mob_spawn(nm, 0, diff, false, 0);
+                    if let Some(fv) = frog_var { nm.variant = fv; }
                     if is_baby && profile(new_ty as u16).baby_meta_idx != 0 {
                         nm.is_baby = true;
                         nm.sent_is_baby = true;
                     }
-                    if let Some(eq) = equip {
-                        nm.equip = Some(eq);
-                    }
+                    if let Some(eq) = equip { nm.equip = Some(eq); }
                 }
             }
-            h.sound_near(snd, 7, pos, 1.0, 1.0);
+            if target_name == "villager" && ents.list.get(old_ty as usize).is_some_and(|e| e.name == "zombie_villager") {
+                h.on_cured_zombie_villager(cure_starter, old_ty, new_ty as u16);
+            }
+            h.sound_near_dim(dim, snd, 7, pos, 1.0, 1.0);
         }
     }
 
@@ -1422,6 +1419,13 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
         if let Some((eid_str, _)) = splash_effect_spec(code) { h.apply_effect_player(pslot, eid_str, dur, i32::from(amp), false, true, true); }
     }
     for (dim, ev, bp, data) in fx.mob_level_events { h.send_level_event_chunk_in(dim, ev, BlockPos::new(bp[0], bp[1], bp[2]), data); }
+    for (eid, dim, hp) in fx.enter_hives { super::effects_extra::enter_beehive_for_bee(h, eid, dim, hp); }
+    for (eid, dim, pos) in fx.piglin_barters { super::effects_extra::complete_piglin_barter(h, eid, dim, pos); }
+    for (eid, dim, pos) in fx.dragon_breath_clouds { super::potion_fx::spawn_area_effect_cloud_in(h, dim, pos, crate::potion::AreaEffectCloudState::dragon_breath(eid, None)); }
+    for (dim, pos) in fx.warden_darkness { super::effects_extra::apply_warden_darkness(h, dim, pos); }
+    for (eid, dim, pos, tu) in fx.warden_sonic_booms { super::effects_extra::apply_warden_sonic_boom(h, eid, dim, pos, tu); }
+    for eid in fx.cmdblock_carts { h.activate_command_block_minecart(eid); }
+    for (dim, pos, seed) in fx.spawner_carts { super::effects_extra::spawn_spawner_cart_mob(h, dim, pos, seed); }
 
     for horse_eid in fx.skeleton_traps {
         trigger_skeleton_trap(h, horse_eid);
@@ -1440,35 +1444,30 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 .find_map(|d| h.player_pos_in_dim_if_vulnerable(slot, d).map(|p| (p, d)));
             *dst = (alive, vuln);
         }
-        super::brain::anger::apply_live_neutral_gamerules(
+        super::super::behaviors::brain::anger::apply_live_neutral_gamerules(
             h.entities_mut(), forgive_dead, universal_anger,
             |s| pinfo.get(s).is_some_and(|x| x.0),
             |mpos, dim| (0..n).filter_map(|s| pinfo[s].1.filter(|&(_, d)| d == dim).map(|(p, _)| (s, dist_sq(mpos, p)))).filter(|&(_, d2)| d2 <= 256.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(s, _)| s),
         );
     }
 
-    h.process_blasts(pending_blasts);
-    if !mob_blasts.is_empty() {
-        h.process_mob_blasts(mob_blasts);
+    for (dim, pos, radius) in pending_blasts {
+        h.process_tnt_blasts_in(dim, vec![(pos, radius)]);
     }
-    if !skull_blasts.is_empty() {
-        h.process_mob_blasts_power(skull_blasts, 1.0, false);
+    for (dim, pos, power) in mob_blasts {
+        h.process_mob_blasts_in(dim, vec![pos], power, false);
     }
-    if !skull_dangerous_blasts.is_empty() {
-        h.process_mob_blasts_power(skull_dangerous_blasts, 1.0, true);
+    for (dim, pos, dangerous) in skull_blasts {
+        h.process_mob_blasts_in(dim, vec![pos], 1.0, dangerous);
     }
-    if !fx.wither_spawn_explodes.is_empty() {
-        let mut centers = Vec::with_capacity(fx.wither_spawn_explodes.len());
-        for (ep, play_sound) in fx.wither_spawn_explodes {
-            centers.push(ep);
-            if play_sound {
-                let bp = BlockPos::new(ep[0].floor() as i32, ep[1].floor() as i32, ep[2].floor() as i32);
-                h.send_level_event_global(super::super::wither::LEVEL_EVENT_BOSS_SPAWN, bp, 0);
-            }
+    for (dim, ep, play_sound) in fx.wither_spawn_explodes {
+        if play_sound {
+            let bp = BlockPos::new(ep[0].floor() as i32, ep[1].floor() as i32, ep[2].floor() as i32);
+            h.send_level_event_global(super::super::wither::LEVEL_EVENT_BOSS_SPAWN, bp, 0);
         }
-        h.process_mob_blasts_power(centers, 7.0, false);
+        h.process_mob_blasts_in(dim, vec![ep], 7.0, false);
     }
-    for wpos in fx.wither_break_blocks {
+    for (dim, wpos) in fx.wither_break_blocks {
         let bx = wpos[0].floor() as i32;
         let by = wpos[1].floor() as i32;
         let bz = wpos[2].floor() as i32;
@@ -1478,16 +1477,16 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
         for y in by..=(by + 3) {
             for z in (bz - 1)..=(bz + 1) {
                 for x in (bx - 1)..=(bx + 1) {
-                    let st = h.world_block(x, y, z);
+                    let st = h.world_block_in(dim, x, y, z);
                     if super::super::wither::can_destroy_state(st) {
                         let bp = BlockPos::new(x, y, z);
-                        h.set_block(bp, 0);
-                        h.send_level_event_chunk(2001, bp, st as i32);
+                        h.set_block_in(dim, bp, 0);
+                        h.send_level_event_chunk_in(dim, 2001, bp, st as i32);
                         if drop_blocks {
                             crate::game::loot::block_drops_into(st, 0, &mut drops);
                             for s in drops.drain(..) {
                                 let (at, vel) = crate::item_drops::pop_resource_pos_vel(bp);
-                                h.spawn_item_at(at, vel, s, 10);
+                                h.spawn_item_in(dim, at, vel, s, 10);
                             }
                         }
                         destroyed = true;
@@ -1496,7 +1495,7 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             }
         }
         if destroyed {
-            h.send_level_event_chunk(super::super::wither::LEVEL_EVENT_BLOCK_BREAK, BlockPos::new(bx, by, bz), 0);
+            h.send_level_event_chunk_in(dim, super::super::wither::LEVEL_EVENT_BLOCK_BREAK, BlockPos::new(bx, by, bz), 0);
         }
     }
 }
@@ -1730,32 +1729,43 @@ fn heal_wither_skull_owner<H: EffectHost>(h: &mut H, owner_eid: i32) {
 
 /// Vanilla `LivingEntity.createWitherRose`: plants `wither_rose` if air & valid ground & `mob_griefing`,
 /// otherwise drops 1 `wither_rose` item entity.
-fn create_wither_rose<H: EffectHost>(h: &mut H, pos: [f64; 3]) {
+fn create_wither_rose<H: EffectHost>(h: &mut H, dim: rine_world::DimensionId, pos: [f64; 3]) {
     let bx = pos[0].floor() as i32;
     let by = pos[1].floor() as i32;
     let bz = pos[2].floor() as i32;
     let mut planted = false;
     if h.rule_bool("mob_griefing") {
-        let at_st = h.world_block(bx, by, bz);
-        let below_st = h.world_block(bx, by - 1, bz);
+        let at_st = h.world_block_in(dim, bx, by, bz);
+        let below_st = h.world_block_in(dim, bx, by - 1, bz);
         let d = rine_data::get();
         if d.blocks.is_air(at_st) && super::super::wither::wither_rose_can_survive_on(below_st) {
             let rose_st = d.blocks.default_state("minecraft:wither_rose");
             if rose_st != 0 {
-                h.set_block(BlockPos::new(bx, by, bz), rose_st);
+                h.set_block_in(dim, BlockPos::new(bx, by, bz), rose_st);
                 planted = true;
             }
         }
     }
     if !planted {
         if let Some(it) = rine_data::get().items.by_name("wither_rose") {
-            h.spawn_item_at(pos, [0.0, 0.2, 0.0], Stack::new(it.id, 1), 10);
+            h.spawn_item_in(dim, pos, [0.0, 0.2, 0.0], Stack::new(it.id, 1), 10);
         }
     }
 }
 
 pub fn hurt_mob_by_idx<H: EffectHost>(h: &mut H, midx: usize, dmg: f32, cause: &'static str, owner_eid: i32, from_pos: Option<[f64; 3]>) -> bool {
     let shooter_slot = if owner_eid != 0 { h.player_slot_of(owner_eid) } else { None };
+    // Vanilla `Creaking.hurtServer`: forward hits on a heart-bound Creaking to its CreakingHeart (spreads resin, blocks damage).
+    if !crate::combat_data::bypasses_invulnerability(cause) {
+        if let Some((cdim, cpos, ceid)) = h.entities().list.get(midx).and_then(|e| {
+            (profile(e.ty).archetype == MobArchetype::Creaking && !e.removed).then_some((e.dim, e.pos, e.eid))
+        }) {
+            if h.on_creaking_hurt_in(cdim, cpos, ceid) {
+                h.sound_near_dim(cdim, "minecraft:entity.creaking.sway", 5, cpos, 1.0, 1.0);
+                return false;
+            }
+        }
+    }
     // Vanilla `WitherBoss.hurtServer`: immune to damage from another WitherBoss or `#minecraft:wither_friends`.
     if owner_eid != 0
         && h.entities().list.get(midx).is_some_and(|e| profile(e.ty).archetype == MobArchetype::WitherBoss)
@@ -1844,34 +1854,23 @@ pub fn trigger_mob_thorns<H: EffectHost>(h: &mut H, victim_eid: i32, attacker_ei
 
 /// Vanilla `Guardian.hurtServer`: reflects 2.0 thorns damage when spikes are extended (`!isMoving`).
 pub fn trigger_guardian_thorns<H: EffectHost>(h: &mut H, victim_eid: i32, attacker_eid: i32) {
-    if victim_eid == 0 || attacker_eid == 0 || victim_eid == attacker_eid {
-        return;
-    }
+    if victim_eid == 0 || attacker_eid == 0 || victim_eid == attacker_eid { return; }
     let Some(v_idx) = h.entities().slot_of(victim_eid) else { return };
     let Some(vpos) = h.entities_mut().list.get_mut(v_idx).and_then(|e| {
-        if e.removed {
-            return None;
-        }
+        if e.removed { return None; }
         let Kind::Mob(mob) = &mut e.kind else { return None };
         mob.on_guardian_hurt().then_some(e.pos)
-    }) else {
-        return;
-    };
-    if let Some(pslot) = h.player_slot_of(attacker_eid) {
-        h.damage_player_from_thorns(pslot, 2.0, victim_eid, vpos);
-    } else if let Some(a_idx) = h.entities().slot_of(attacker_eid) {
-        hurt_mob_by_idx(h, a_idx, 2.0, "thorns", victim_eid, Some(vpos));
-    }
+    }) else { return };
+    if let Some(pslot) = h.player_slot_of(attacker_eid) { h.damage_player_from_thorns(pslot, 2.0, victim_eid, vpos); }
+    else if let Some(a_idx) = h.entities().slot_of(attacker_eid) { hurt_mob_by_idx(h, a_idx, 2.0, "thorns", victim_eid, Some(vpos)); }
 }
 
 fn emit_squid_ink_fx<H: EffectHost>(h: &mut H, eid: i32, ty: u16, pos: [f64; 3]) {
     let is_glow = rine_data::get().entities.list.get(ty as usize).is_some_and(|e| e.name == "glow_squid");
-    let snd = if is_glow { "minecraft:entity.glow_squid.squirt" } else { "minecraft:entity.squid.squirt" };
-    h.sound_near(snd, 6, pos, 0.4, 1.0);
+    h.sound_near(if is_glow { "minecraft:entity.glow_squid.squirt" } else { "minecraft:entity.squid.squirt" }, 6, pos, 0.4, 1.0);
     let pname = if is_glow { "minecraft:glow_squid_ink" } else { "minecraft:squid_ink" };
     if let Some(pid) = rine_data::get().registries.id("minecraft:particle_type", pname) {
-        let pkt = out::frame(out::level_particles(pid, false, [pos[0], pos[1] + 0.5, pos[2]], [0.35, 0.35, 0.35], 0.1, 30));
-        h.entities_mut().extra.push((eid, pkt));
+        h.entities_mut().extra.push((eid, out::frame(out::level_particles(pid, false, [pos[0], pos[1] + 0.5, pos[2]], [0.35, 0.35, 0.35], 0.1, 30))));
     }
 }
 
@@ -1968,6 +1967,7 @@ fn sync_vehicle_passengers<H: EffectHost>(h: &mut H, spatial_grid: &MobSpatialGr
             continue;
         };
         let Some(ps) = h.entities().passengers.get(&veid).cloned() else { continue };
+        super::effects_extra::apply_nautilus_rider_breath(h, vty, &ps);
         let total = ps.len();
         for (idx, pid) in ps.iter().copied().enumerate() {
             if let Some(si) = h.entities().slot_of(pid) {

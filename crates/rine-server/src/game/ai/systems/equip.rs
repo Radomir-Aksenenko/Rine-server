@@ -670,6 +670,8 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
     let mut item_slots: [usize; 64] = [0; 64];
     let mut n_items = 0usize;
     let mut any_mob = false;
+    let ents_list = &rine_data::get().entities.list;
+    let gold_ingot_id = rine_data::get().items.by_name("gold_ingot").map_or(0, |i| i.id);
     for (i, e) in entities.list.iter().enumerate() {
         if e.removed {
             continue;
@@ -681,8 +683,13 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
                     n_items += 1;
                 }
             }
-            crate::game::entity::Kind::Mob(m) if !m.dead && !m.no_ai && m.equip.as_deref().is_some_and(|eq| eq.can_pick_up_loot) => {
-                any_mob = true;
+            crate::game::entity::Kind::Mob(m) if !m.dead && !m.no_ai => {
+                let mname = ents_list.get(m.ty as usize).map_or("", |et| et.name.as_str());
+                if m.equip.as_deref().is_some_and(|eq| eq.can_pick_up_loot)
+                    || matches!(mname, "piglin" | "allay" | "sulfur_cube")
+                {
+                    any_mob = true;
+                }
             }
             _ => {}
         }
@@ -694,17 +701,23 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
     let mut dropped_old: Vec<(rine_world::DimensionId, [f64; 3], Stack)> = Vec::new();
     let len = entities.list.len();
     for mi in 0..len {
-        let (meid, mpos, mdim, mw, mh) = {
+        let (meid, mpos, mdim, mw, mh, mname) = {
             let e = &entities.list[mi];
             if e.removed {
                 continue;
             }
             let crate::game::entity::Kind::Mob(m) = &e.kind else { continue };
-            if m.dead || m.no_ai || !m.equip.as_deref().is_some_and(|eq| eq.can_pick_up_loot) {
+            if m.dead || m.no_ai {
+                continue;
+            }
+            let mname = ents_list.get(m.ty as usize).map_or("", |et| et.name.as_str());
+            if !m.equip.as_deref().is_some_and(|eq| eq.can_pick_up_loot)
+                && !matches!(mname, "piglin" | "allay" | "sulfur_cube")
+            {
                 continue;
             }
             let (w, h) = e.size();
-            (e.eid, e.pos, e.dim, w, h)
+            (e.eid, e.pos, e.dim, w, h, mname)
         };
         let hw = mw * 0.5 + 1.0;
         for &ii in &item_slots[..n_items] {
@@ -722,6 +735,62 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
                 }
                 (ie.eid, ie.pos, stack.clone())
             };
+            // Adult Piglin picks up dropped `gold_ingot` to start Vanilla 120t bartering cycle.
+            if mname == "piglin" && gold_ingot_id != 0 && stack.item == gold_ingot_id {
+                let started = {
+                    let crate::game::entity::Kind::Mob(m) = &mut entities.list[mi].kind else { break };
+                    if !m.is_baby && m.behavior.piglin_start_admiring_gold() {
+                        let eq = m.equip.get_or_insert_with(|| Box::new(MobEquip::default()));
+                        eq.set_slot(SLOT_OFFHAND, Stack::new(gold_ingot_id, 1));
+                        Some(take_dirty_equipment_packet(meid, eq))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pkt_opt) = started {
+                    entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, 1))));
+                    if let Some(pkt) = pkt_opt {
+                        entities.extra.push((meid, out::frame(pkt)));
+                    }
+                    let ie = &mut entities.list[ii];
+                    if let crate::game::entity::Kind::Item { stack: s, .. } = &mut ie.kind {
+                        if s.count > 1 { *s = s.with_count(s.count - 1); } else { ie.removed = true; }
+                    }
+                    break;
+                }
+            }
+            // Sulfur Cube swallows dropped TNT / gunpowder / sponge / etc. (`SulfurCubeState::swallow_item`).
+            if mname == "sulfur_cube" {
+                let swallowed = {
+                    let crate::game::entity::Kind::Mob(m) = &mut entities.list[mi].kind else { break };
+                    m.behavior.sulfur_cube_swallow_item(&stack)
+                };
+                if swallowed {
+                    entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, 1))));
+                    let ie = &mut entities.list[ii];
+                    if let crate::game::entity::Kind::Item { stack: s, .. } = &mut ie.kind {
+                        if s.count > 1 { *s = s.with_count(s.count - 1); } else { ie.removed = true; }
+                    }
+                    break;
+                }
+                continue;
+            }
+            // Allay picks up ground items matching its held item (`Allay.pickUpItem`).
+            if mname == "allay" {
+                let taken = {
+                    let crate::game::entity::Kind::Mob(m) = &mut entities.list[mi].kind else { break };
+                    m.behavior.allay_try_pickup_item(stack.item, stack.count.clamp(0, 64) as u8)
+                };
+                if taken > 0 {
+                    entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, i32::from(taken)))));
+                    let ie = &mut entities.list[ii];
+                    if let crate::game::entity::Kind::Item { stack: s, .. } = &mut ie.kind {
+                        if s.count > i32::from(taken) { *s = s.with_count(s.count - i32::from(taken)); } else { ie.removed = true; }
+                    }
+                    break;
+                }
+                continue;
+            }
             let equipped = {
                 let crate::game::entity::Kind::Mob(m) = &mut entities.list[mi].kind else { break };
                 let mob_ty = m.ty;

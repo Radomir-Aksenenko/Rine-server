@@ -293,9 +293,10 @@ impl LevelLightEngine {
         };
 
         // 1. Remove direct sky-15 sources below `lowest_source_y` (`SkyLightEngine.removeSourcesBelow`).
-        if lowest_source_y > min_y {
+        let void_min_y = min_y - 16;
+        if lowest_source_y > void_min_y {
             let start_y = (lowest_source_y - 1).min(max_y);
-            for cy in (min_y..=start_y).rev() {
+            for cy in (void_min_y..=start_y).rev() {
                 if get_sky_light(world, x, cy, z) != 15 {
                     break;
                 }
@@ -307,7 +308,11 @@ impl LevelLightEngine {
         }
 
         // 2. Add direct sky-15 sources at and above `lowest_source_y` (`SkyLightEngine.addSourcesAbove`).
-        let start_add = lowest_source_y.max(min_y);
+        let start_add = if lowest_source_y == ChunkSkyLightSources::NEGATIVE_INFINITY {
+            void_min_y
+        } else {
+            lowest_source_y.max(min_y)
+        };
         for cy in start_add..=max_y {
             if get_sky_light(world, x, cy, z) == 15 {
                 break;
@@ -343,7 +348,7 @@ impl LevelLightEngine {
                     continue;
                 }
                 let (nx, ny, nz) = (n.x + dx, n.y + dy, n.z + dz);
-                if ny < min_y || ny > max_y {
+                if ny < min_y - 16 || ny > max_y + 16 {
                     continue;
                 }
                 let to_level = get_sky_light(world, nx, ny, nz);
@@ -397,12 +402,19 @@ impl LevelLightEngine {
                     continue;
                 }
                 let (nx, ny, nz) = (n.x + dx, n.y + dy, n.z + dz);
-                if ny < min_y || ny > max_y {
+                if ny < min_y - 16 || ny > max_y + 16 {
                     continue;
                 }
                 let to_level = get_sky_light(world, nx, ny, nz);
-                let Some(to_state) = get_block(world, nx, ny, nz) else { continue };
-                let to_props = state_light_props(to_state);
+                let to_props = if ny >= min_y && ny <= max_y {
+                    let Some(to_state) = get_block(world, nx, ny, nz) else { continue };
+                    state_light_props(to_state)
+                } else {
+                    if world.chunk(ChunkPos::of_block(nx, nz)).is_none() {
+                        continue;
+                    }
+                    0
+                };
                 let to_occ = (to_props >> 8) as u8;
                 if (to_occ & to_bit) != 0 {
                     continue;
@@ -483,16 +495,22 @@ pub fn get_sky_light_from_chunk(c: &Chunk, x: i32, y: i32, z: i32) -> u8 {
     }
     let min_y = c.min_y();
     let max_y = c.max_y();
+    let i = idx((x & 15) as usize, (y & 15) as usize, (z & 15) as usize);
     if y > max_y {
-        return 15;
+        if y > max_y + 16 {
+            return 15;
+        }
+        return c.sky_light_above.as_deref().map_or(15, |a| (a[i >> 1] >> ((i & 1) * 4)) & 15);
     }
     if y < min_y {
-        return 0;
+        if y < min_y - 16 {
+            return 0;
+        }
+        return c.sky_light_below.as_deref().map_or(0, |a| (a[i >> 1] >> ((i & 1) * 4)) & 15);
     }
     let si = ((y - min_y) >> 4) as usize;
     let Some(sec) = c.sections.get(si) else { return 0 };
     let Some(arr) = sec.sky.as_deref() else { return 0 };
-    let i = idx((x & 15) as usize, (y & 15) as usize, (z & 15) as usize);
     (arr[i >> 1] >> ((i & 1) * 4)) & 15
 }
 
@@ -547,13 +565,21 @@ fn set_block_light<W: LightChunkAccess>(world: &mut W, x: i32, y: i32, z: i32, v
 fn set_sky_light<W: LightChunkAccess>(world: &mut W, x: i32, y: i32, z: i32, val: u8) {
     let Some(c) = world.chunk_mut(ChunkPos::of_block(x, z)) else { return };
     let min_y = c.min_y();
-    if y < min_y || y > c.max_y() {
-        return;
-    }
-    let si = ((y - min_y) >> 4) as usize;
+    let max_y = c.max_y();
     let i = idx((x & 15) as usize, (y & 15) as usize, (z & 15) as usize);
-    if let Some(sec) = c.sections.get_mut(si) {
-        write_nibble(&mut sec.sky, i, val, false);
+    if y < min_y {
+        if y >= min_y - 16 {
+            write_nibble(&mut c.sky_light_below, i, val, false);
+        }
+    } else if y > max_y {
+        if y <= max_y + 16 {
+            write_nibble(&mut c.sky_light_above, i, val, true);
+        }
+    } else {
+        let si = ((y - min_y) >> 4) as usize;
+        if let Some(sec) = c.sections.get_mut(si) {
+            write_nibble(&mut sec.sky, i, val, false);
+        }
     }
 }
 
@@ -635,5 +661,36 @@ mod tests {
         engine.run_light_updates(&mut map, MIN_Y, MAX_Y, true);
         assert_eq!(get_sky_light(&map, 8, 64, 8), 15);
         assert_eq!(get_sky_light(&map, 8, 61, 8), 15);
+    }
+
+    #[test]
+    fn void_sky_light_sections_populate_and_update_below_min_y() {
+        rine_data::init();
+        let stone = rine_data::get().blocks.default_state("minecraft:stone");
+        let mut map: AHashMap<ChunkPos, Chunk> = AHashMap::new();
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        // Leave column (8, 8) open to the void while covering the rest of Y=-64 with stone.
+        for z in 0..16 {
+            for x in 0..16 {
+                if x != 8 || z != 8 {
+                    c.set(x, MIN_Y, z, stone);
+                }
+            }
+        }
+        crate::light::light_chunk(&mut c);
+        assert!(c.sky_light_above.is_some());
+        assert!(c.sky_light_below.is_some());
+        assert_eq!(get_sky_light_from_chunk(&c, 8, MIN_Y - 1, 8), 15);
+        assert_eq!(get_sky_light_from_chunk(&c, 8, MIN_Y - 16, 8), 15);
+        assert_eq!(get_sky_light_from_chunk(&c, 9, MIN_Y - 1, 8), 14);
+        map.insert(c.pos, c);
+
+        // Plugging the hole at (8, MIN_Y, 8) removes direct sky 15 from the void section below.
+        let mut engine = LevelLightEngine::new();
+        map.get_mut(&ChunkPos::new(0, 0)).unwrap().set(8, MIN_Y, 8, stone);
+        engine.check_block(8, MIN_Y, 8);
+        engine.run_light_updates(&mut map, MIN_Y, MAX_Y, true);
+        assert_eq!(get_sky_light(&map, 8, MIN_Y - 1, 8), 0);
+        assert_eq!(get_sky_light(&map, 8, MIN_Y - 16, 8), 0);
     }
 }

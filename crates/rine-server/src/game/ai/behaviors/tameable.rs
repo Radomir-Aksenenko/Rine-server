@@ -396,8 +396,19 @@ impl GoatBehavior {
     }
 
     #[inline]
+    pub(super) fn set_screaming(&mut self, v: bool) {
+        self.screaming = v;
+    }
+
+    #[inline]
     pub(super) fn horns(&self) -> (bool, bool) {
         (self.has_left_horn, self.has_right_horn)
+    }
+
+    #[inline]
+    pub(super) fn set_horns(&mut self, left: bool, right: bool) {
+        self.has_left_horn = left;
+        self.has_right_horn = right;
     }
 
     pub(super) fn drop_horn(&mut self, rng: &mut u64) -> bool {

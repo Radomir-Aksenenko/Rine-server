@@ -215,6 +215,32 @@ pub fn arrow_pierce_level(eid: i32) -> u8 {
     })
 }
 
+/// Clones the sideband `ArrowMeta` for Anvil NBT persistence (`entity_data::save`).
+#[inline]
+pub fn arrow_meta_snapshot(eid: i32) -> Option<ArrowMeta> {
+    with_sideband(|s| {
+        if s.arrow_meta_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        s.arrow_meta.read().ok().and_then(|m| m.get(&eid).cloned())
+    })
+}
+
+/// Resets `dealt_damage` when a trident is deflected so it can still bounce/land cleanly.
+#[inline]
+pub fn reset_trident_dealt(eid: i32) {
+    with_sideband(|s| {
+        if s.arrow_meta_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Ok(mut m) = s.arrow_meta.write() {
+            if let Some(a) = m.get_mut(&eid) {
+                a.dealt_damage = false;
+            }
+        }
+    });
+}
+
 /// Registers enchantment/trident metadata for a freshly spawned arrow/trident entity.
 pub fn register_arrow_meta(eid: i32, meta: ArrowMeta) {
     with_sideband(|s| {

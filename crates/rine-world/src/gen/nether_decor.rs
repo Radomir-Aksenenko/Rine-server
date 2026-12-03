@@ -668,6 +668,15 @@ fn place_springs(
         }
         if rock == want_rock && hole == want_hole {
             chunk.set_raw(ox, oy, oz, ids.lava);
+            // Vanilla `SpringFeature.place`: schedule liquid tick so open Nether lava springs flow.
+            chunk.fluid_ticks.push(crate::chunk::SavedTick {
+                id: "minecraft:lava".to_string(),
+                x: chunk.pos.x * 16 + ox,
+                y: oy,
+                z: chunk.pos.z * 16 + oz,
+                delay: 0,
+                priority: 0,
+            });
         }
     }
 }

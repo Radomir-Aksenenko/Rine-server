@@ -20,23 +20,17 @@ fn dim_idx(dim: DimensionId) -> usize {
     }
 }
 
-/// Tick all active Mob Spawners, Trial Spawners, and Vaults in loaded chunks near online players across all dimensions.
-/// O(players * nearby_chunks) scan of sparse `chunk.block_entities` — zero heap allocations on empty chunks.
+/// Tick all active Mob Spawners, Trial Spawners, and Vaults in loaded chunks across all dimensions.
+/// O(loaded_chunks) scan of sparse `chunk.block_entities` — zero heap allocations on empty chunks.
 pub fn tick_spawners(g: &mut Game) {
-    // `BaseSpawner.serverTick` (`ServerLevel.isSpawnerBlockEnabled`) & `TrialSpawner.canSpawnInLevel`.
-    if !g.rules.bool_at(crate::game::cmd::rules::IDX_SPAWNER_BLOCKS_WORK) {
-        return;
-    }
+    // `BaseSpawner.serverTick` (`ServerLevel.isSpawnerBlockEnabled`) & `TrialSpawner.canSpawnInLevel`;
+    // `VaultBlockEntity` does not check `spawner_blocks_work`.
+    let spawners_enabled = g.rules.bool_at(crate::game::cmd::rules::IDX_SPAWNER_BLOCKS_WORK);
     let mut player_positions: [Vec<[f64; 3]>; 3] = Default::default();
-    let mut any_player = false;
     for p in g.players.iter().flatten() {
         if p.gamemode != 3 {
             player_positions[dim_idx(p.dim)].push(p.pos);
-            any_player = true;
         }
-    }
-    if !any_player {
-        return;
     }
     let d = rine_data::get();
     let Some(be_reg) = d.registries.find("minecraft:block_entity_type") else { return };
@@ -46,23 +40,21 @@ pub fn tick_spawners(g: &mut Game) {
 
     let mut jobs: Vec<(DimensionId, BlockPos, u8)> = Vec::new();
     for dim in DimensionId::ALL {
-        let ppos = &player_positions[dim_idx(dim)];
-        if ppos.is_empty() {
-            continue;
-        }
-        for (cp, slot) in &g.dim_world(dim).chunks {
+        let has_players = !player_positions[dim_idx(dim)].is_empty();
+        for slot in g.dim_world(dim).chunks.values() {
             if slot.chunk.block_entities.is_empty() {
-                continue;
-            }
-            let cx_mid = (cp.x * 16 + 8) as f64;
-            let cz_mid = (cp.z * 16 + 8) as f64;
-            if !ppos.iter().any(|p| (p[0] - cx_mid).abs() <= 40.0 && (p[2] - cz_mid).abs() <= 40.0) {
                 continue;
             }
             for be in &slot.chunk.block_entities {
                 let kind = if be.type_id == spawner_tid {
+                    if !spawners_enabled || !has_players {
+                        continue;
+                    }
                     0
                 } else if be.type_id == trial_tid {
+                    if !spawners_enabled {
+                        continue;
+                    }
                     1
                 } else if be.type_id == vault_tid {
                     2

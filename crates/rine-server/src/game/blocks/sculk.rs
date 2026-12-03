@@ -845,53 +845,97 @@ impl DimSculk {
     }
 }
 
+/// Fixed ring-buffer capacity for recent world vibrations consumed by Warden/Allay AI.
+pub const VIBRATION_RING_CAP: usize = 64;
+
+/// Lightweight copyable vibration record emitted by `emit_game_event` (zero heap allocation).
+#[derive(Clone, Copy, Debug)]
+pub struct RecentVibration {
+    pub tick: u64,
+    pub dim: DimensionId,
+    pub event: GameEvent,
+    pub pos: [f64; 3],
+    pub source_uuid: Option<Uuid>,
+    pub source_player_slot: Option<usize>,
+    pub projectile_owner_uuid: Option<Uuid>,
+    pub stepping_carefully: bool,
+    pub dampens_vibrations: bool,
+}
+
+/// Callback hook invoked synchronously on `emit_game_event` for AI listeners (Warden/Allay).
+pub type VibrationHook = fn(&mut Game, &RecentVibration);
+
 /// Per-`Game` Sculk & Vibration state (stored inside `blocks::State`, zero global statics).
-#[derive(Default)]
 pub struct SculkState {
     dims: [DimSculk; 3],
-    /// Shrieker positions whose 90-tick `SHRIEKING` schedule just ended or that were removed while shrieking.
     pending_shrieker_responds: Vec<(DimensionId, BlockPos, i32)>,
-    /// Reusable scratch buffer for listener positions during `emit_game_event` / `tick`.
     scratch_pos: Vec<BlockPos>,
-    /// Reusable scratch buffer for delivered vibrations during `tick`.
     scratch_deliver: Vec<(BlockPos, ListenerKind, VibrationInfo, f32)>,
-    /// Reusable scratch buffer for particle packets during `tick`.
     scratch_particles: Vec<(BlockPos, [f64; 3], i32)>,
+    vib_ring: [Option<RecentVibration>; VIBRATION_RING_CAP],
+    vib_ring_head: usize,
+    vib_ring_len: usize,
+    vib_hooks: Vec<VibrationHook>,
+}
+
+impl Default for SculkState {
+    fn default() -> Self {
+        Self {
+            dims: Default::default(),
+            pending_shrieker_responds: Vec::new(),
+            scratch_pos: Vec::new(),
+            scratch_deliver: Vec::new(),
+            scratch_particles: Vec::new(),
+            vib_ring: [None; VIBRATION_RING_CAP],
+            vib_ring_head: 0,
+            vib_ring_len: 0,
+            vib_hooks: Vec::new(),
+        }
+    }
 }
 
 #[inline]
 fn dim_idx(dim: DimensionId) -> usize {
-    match dim {
-        DimensionId::Overworld => 0,
-        DimensionId::Nether => 1,
-        DimensionId::End => 2,
-    }
+    match dim { DimensionId::Overworld => 0, DimensionId::Nether => 1, DimensionId::End => 2 }
 }
 
 impl SculkState {
     #[inline]
-    pub fn is_empty(&self, dim: DimensionId) -> bool {
-        self.dims[dim_idx(dim)].entries.is_empty()
-    }
+    pub fn is_empty(&self, dim: DimensionId) -> bool { self.dims[dim_idx(dim)].entries.is_empty() }
 
     /// `SculkSensorBlockEntity.getLastVibrationFrequency`.
     #[inline]
     pub fn last_vibration_frequency(&self, dim: DimensionId, pos: BlockPos) -> u8 {
-        self.dims[dim_idx(dim)]
-            .entries
-            .get(&pos)
-            .map_or(0, |e| e.last_vibration_frequency)
+        self.dims[dim_idx(dim)].entries.get(&pos).map_or(0, |e| e.last_vibration_frequency)
     }
 
     /// Queue a `SculkShriekerBlockEntity.tryRespond` from redstone `tick_block` or `after_removal`.
     #[inline]
     pub fn queue_shrieker_respond(&mut self, dim: DimensionId, pos: BlockPos) {
-        let wl = self.dims[dim_idx(dim)]
-            .entries
-            .get(&pos)
-            .map_or(0, |e| e.warning_level);
-        if wl > 0 {
-            self.pending_shrieker_responds.push((dim, pos, wl));
+        let wl = self.dims[dim_idx(dim)].entries.get(&pos).map_or(0, |e| e.warning_level);
+        if wl > 0 { self.pending_shrieker_responds.push((dim, pos, wl)); }
+    }
+
+    #[inline]
+    pub fn record_vibration(&mut self, vib: RecentVibration) {
+        self.vib_ring[self.vib_ring_head] = Some(vib);
+        self.vib_ring_head = (self.vib_ring_head + 1) % VIBRATION_RING_CAP;
+        if self.vib_ring_len < VIBRATION_RING_CAP { self.vib_ring_len += 1; }
+    }
+
+    pub fn register_vibration_hook(&mut self, hook: VibrationHook) {
+        if !self.vib_hooks.iter().any(|&h| (h as usize) == (hook as usize)) {
+            self.vib_hooks.push(hook);
+        }
+    }
+
+    /// Iterates recorded vibrations in `dim` at or after `min_tick` in chronological order (zero alloc).
+    pub fn for_each_vibration_since(&self, dim: DimensionId, min_tick: u64, mut f: impl FnMut(&RecentVibration)) {
+        let start = (self.vib_ring_head + VIBRATION_RING_CAP - self.vib_ring_len) % VIBRATION_RING_CAP;
+        for i in 0..self.vib_ring_len {
+            if let Some(v) = &self.vib_ring[(start + i) % VIBRATION_RING_CAP] {
+                if v.dim == dim && v.tick >= min_tick { f(v); }
+            }
         }
     }
 }
@@ -1092,8 +1136,24 @@ fn dist_vec3(a: [f64; 3], b: [f64; 3]) -> f32 {
 }
 
 /// Vanilla `ServerLevel.gameEvent` -> `GameEventDispatcher.post`.
-/// Zero-cost O(1) bailout when `dim` has no registered sculk listeners.
+/// Records vibrations for AI hooks (Warden/Allay) and delivers to sculk listeners.
 pub fn emit_game_event(g: &mut Game, dim: DimensionId, event: GameEvent, pos: [f64; 3], ctx: EventContext) {
+    if event_has_tag(event, EV_TAG_VIBRATIONS) && !ctx.is_spectator && !ctx.affected_state.is_some_and(is_dampening_state) {
+        let rv = RecentVibration {
+            tick: g.tick, dim, event, pos,
+            source_uuid: ctx.source_uuid,
+            source_player_slot: ctx.source_player_slot,
+            projectile_owner_uuid: ctx.projectile_owner_uuid,
+            stepping_carefully: ctx.stepping_carefully,
+            dampens_vibrations: ctx.dampens_vibrations,
+        };
+        g.blocks.sculk.record_vibration(rv);
+        let n_hooks = g.blocks.sculk.vib_hooks.len();
+        for i in 0..n_hooks {
+            let hook = g.blocks.sculk.vib_hooks[i];
+            hook(g, &rv);
+        }
+    }
     sync_changes(g, dim);
     if g.blocks.sculk.is_empty(dim) {
         return;
@@ -1131,30 +1191,25 @@ pub fn emit_game_event(g: &mut Game, dim: DimensionId, event: GameEvent, pos: [f
     }
 
     let game_time = g.tick as i64;
+    let mut triggered_avoid = false;
     for &lpos in &candidates {
-        let Some(kind) = g.blocks.sculk.dims[dim_idx(dim)].entries.get(&lpos).map(|e| e.kind) else {
-            continue;
-        };
-        let has_current = g.blocks.sculk.dims[dim_idx(dim)]
-            .entries
-            .get(&lpos)
-            .is_some_and(|e| e.data.current_vibration.is_some());
-        if has_current {
-            continue;
-        }
+        let Some(kind) = g.blocks.sculk.dims[dim_idx(dim)].entries.get(&lpos).map(|e| e.kind) else { continue };
+        if g.blocks.sculk.dims[dim_idx(dim)].entries.get(&lpos).is_some_and(|e| e.data.current_vibration.is_some()) { continue; }
         // `VibrationSystem.User.isValidVibration`
-        if !event_has_tag(event, kind.listenable_tag()) {
-            continue;
-        }
-        if ctx.is_spectator || ctx.dampens_vibrations {
-            continue;
-        }
+        if !event_has_tag(event, kind.listenable_tag()) || ctx.is_spectator { continue; }
         if ctx.stepping_carefully && event_has_tag(event, EV_TAG_IGNORE_SNEAKING) {
+            if !triggered_avoid && matches!(kind, ListenerKind::Sensor | ListenerKind::CalibratedSensor) {
+                triggered_avoid = true;
+                if let Some(pslot) = resolve_player_slot(g, dim, ctx.source_uuid, ctx.projectile_owner_uuid, ctx.source_player_slot) {
+                    let done = g.players.get_mut(pslot).and_then(|o| o.as_mut()).map(|p| p.advancements.on_avoid_vibration());
+                    if let Some(done) = done {
+                        if !done.is_empty() { g.finish_advancements(pslot, done, true); }
+                    }
+                }
+            }
             continue;
         }
-        if ctx.affected_state.is_some_and(is_dampening_state) {
-            continue;
-        }
+        if ctx.dampens_vibrations || ctx.affected_state.is_some_and(is_dampening_state) { continue; }
 
         let lstate = g.dim_world(dim).get_block(lpos.x, lpos.y, lpos.z);
         // Listener-specific `canReceiveVibration`
@@ -1739,209 +1794,101 @@ mod tests {
     #[test]
     fn selector_prefers_closer_then_higher_frequency_same_tick() {
         let mut sel = VibrationSelector::default();
-        let far = VibrationInfo {
-            event: GameEvent::Explode,
-            distance: 5.0,
-            pos: [5.0, 0.0, 0.0],
-            source_uuid: None,
-            projectile_owner_uuid: None,
-        };
-        let near_low = VibrationInfo {
-            event: GameEvent::Step,
-            distance: 2.0,
-            pos: [2.0, 0.0, 0.0],
-            source_uuid: None,
-            projectile_owner_uuid: None,
-        };
-        let near_high = VibrationInfo {
-            event: GameEvent::BlockPlace,
-            distance: 2.0,
-            pos: [2.0, 0.0, 0.0],
-            source_uuid: None,
-            projectile_owner_uuid: None,
-        };
-        sel.add_candidate(far, 10);
-        sel.add_candidate(near_low, 10);
+        let mk = |event, distance, x| VibrationInfo { event, distance, pos: [x, 0.0, 0.0], source_uuid: None, projectile_owner_uuid: None };
+        sel.add_candidate(mk(GameEvent::Explode, 5.0, 5.0), 10);
+        sel.add_candidate(mk(GameEvent::Step, 2.0, 2.0), 10);
         assert_eq!(sel.chosen_candidate(10), None);
         assert_eq!(sel.chosen_candidate(11).map(|v| v.event), Some(GameEvent::Step));
-        sel.add_candidate(near_high, 10);
+        sel.add_candidate(mk(GameEvent::BlockPlace, 2.0, 2.0), 10);
         assert_eq!(sel.chosen_candidate(11).map(|v| v.event), Some(GameEvent::BlockPlace));
-        // Later tick does not replace earlier tick's pending candidate.
-        let later = VibrationInfo {
-            event: GameEvent::Explode,
-            distance: 0.5,
-            pos: [0.5, 0.0, 0.0],
-            source_uuid: None,
-            projectile_owner_uuid: None,
-        };
-        sel.add_candidate(later, 11);
+        sel.add_candidate(mk(GameEvent::Explode, 0.5, 0.5), 11);
         assert_eq!(sel.chosen_candidate(12).map(|v| v.event), Some(GameEvent::BlockPlace));
     }
 
     #[test]
     fn wool_occlusion_raycast_matches_vanilla_six_nudge_rule() {
-        let origin = [0.5, 10.5, 0.5];
-        let dest = [4.5, 10.5, 0.5];
-        // Wool directly between origin and dest blocks all 6 nudged rays.
+        let (origin, dest, diag) = ([0.5, 10.5, 0.5], [4.5, 10.5, 0.5], [2.5, 10.5, 2.5]);
         assert!(is_occluded_with(origin, dest, |p| p == BlockPos::new(2, 10, 0)));
-        // Wool off the line does not occlude.
         assert!(!is_occluded_with(origin, dest, |p| p == BlockPos::new(2, 11, 0)));
-        // Diagonal 45-degree line with wool on only one side of the corner is NOT occluded
-        // because at least one of the 6 nudged rays passes through the open side.
-        let diag_dest = [2.5, 10.5, 2.5];
-        assert!(!is_occluded_with(origin, diag_dest, |p| p == BlockPos::new(1, 10, 0)));
-        // Wool on BOTH sides of the diagonal blocks all 6 nudged rays.
-        assert!(is_occluded_with(origin, diag_dest, |p| {
-            p == BlockPos::new(1, 10, 0) || p == BlockPos::new(0, 10, 1) || p == BlockPos::new(1, 10, 1)
-        }));
+        assert!(!is_occluded_with(origin, diag, |p| p == BlockPos::new(1, 10, 0)));
+        assert!(is_occluded_with(origin, diag, |p| p == BlockPos::new(1, 10, 0) || p == BlockPos::new(0, 10, 1) || p == BlockPos::new(1, 10, 1)));
     }
 
     #[test]
     fn warden_spawn_tracker_ticks_and_decays_vanilla() {
         let mut t = WardenSpawnTracker::default();
         t.increase_warning_level();
-        assert_eq!(t.warning_level, 1);
-        assert_eq!(t.cooldown_ticks, 200);
-        // On cooldown: cannot increase.
+        assert_eq!((t.warning_level, t.cooldown_ticks), (1, 200));
         t.increase_warning_level();
         assert_eq!(t.warning_level, 1);
-        for _ in 0..200 {
-            t.tick();
-        }
+        for _ in 0..200 { t.tick(); }
         assert!(!t.on_cooldown());
         t.increase_warning_level();
         assert_eq!(t.warning_level, 2);
-        for _ in 0..12001 {
-            t.tick();
-        }
+        for _ in 0..12001 { t.tick(); }
         assert_eq!(t.warning_level, 1);
     }
 
-    fn st(s: &str) -> u16 {
-        rine_data::get().blocks.parse_state(s).unwrap_or_else(|| panic!("state {s}"))
-    }
+    fn st(s: &str) -> u16 { rine_data::get().blocks.parse_state(s).unwrap_or_else(|| panic!("state {s}")) }
 
     #[test]
     fn sculk_sensor_vibrations_redstone_comparator_and_cooldown() {
         let mut g = crate::game::redstone::game_tests::setup("sculk-sensor");
         let o = BlockPos::new(g.spawn[0] as i32, 200, g.spawn[2] as i32);
-        let sensor_pos = o;
-        let cmp_pos = o.offset(0, 0, -1); // comparator north of sensor, facing south (reads sensor)
-        let wire_pos = o.offset(0, 0, -2); // wire north of comparator to observe analog output
-        g.world.set_block(o.offset(0, -1, 0), st("stone"));
-        g.world.set_block(o.offset(0, -1, -1), st("stone"));
-        g.world.set_block(o.offset(0, -1, -2), st("stone"));
+        let (sensor_pos, cmp_pos, wire_pos) = (o, o.offset(0, 0, -1), o.offset(0, 0, -2));
+        for dz in -2..=0 { g.world.set_block(o.offset(0, -1, dz), st("stone")); }
         g.world.set_block(sensor_pos, st("sculk_sensor"));
         g.world.set_block(cmp_pos, st("comparator[facing=south]"));
         g.world.set_block(wire_pos, st("redstone_wire"));
         g.do_tick();
-
-        // Emit BlockPlace (freq 13) 4 blocks east -> travel time = 4 ticks, power = 15 - floor(15/8 * 4) = 8.
-        let src = sensor_pos.offset(4, 0, 0);
-        emit_block_event(&mut g, DimensionId::Overworld, GameEvent::BlockPlace, src, EventContext::default());
-        // Tick 1: selector chooses candidate (tick < game_time), travel_time = 4 -> decremented to 3.
+        emit_block_event(&mut g, DimensionId::Overworld, GameEvent::BlockPlace, sensor_pos.offset(4, 0, 0), EventContext::default());
         g.do_tick();
         assert_eq!(rs_data::get(g.world.get_block(sensor_pos.x, sensor_pos.y, sensor_pos.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_INACTIVE);
-        // Ticks 2..=4: travel_time reaches 0 on tick 4 -> sensor activates!
-        for _ in 0..3 {
-            g.do_tick();
-        }
+        for _ in 0..3 { g.do_tick(); }
         let s_st = g.world.get_block(sensor_pos.x, sensor_pos.y, sensor_pos.z);
-        assert_eq!(rs_data::get(s_st, rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_ACTIVE);
-        assert_eq!(rs_data::get(s_st, rs_data::P::Power), 8);
+        assert_eq!((rs_data::get(s_st, rs_data::P::SculkSensorPhase), rs_data::get(s_st, rs_data::P::Power)), (rs_data::SCULK_PHASE_ACTIVE, 8));
         assert_eq!(g.blocks.sculk.last_vibration_frequency(DimensionId::Overworld, sensor_pos), 13);
-
-        // Comparator updates after 2 game ticks (1 redstone tick) and outputs frequency 13 to wire.
-        for _ in 0..3 {
-            g.do_tick();
-        }
+        for _ in 0..3 { g.do_tick(); }
         assert_eq!(rs_data::get(g.world.get_block(wire_pos.x, wire_pos.y, wire_pos.z), rs_data::P::Power), 13);
-
-        // After 30 active ticks total (27 more ticks), sensor transitions to COOLDOWN, power = 0.
-        for _ in 0..27 {
-            g.do_tick();
-        }
+        for _ in 0..27 { g.do_tick(); }
         let s_cd = g.world.get_block(sensor_pos.x, sensor_pos.y, sensor_pos.z);
-        assert_eq!(rs_data::get(s_cd, rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_COOLDOWN);
-        assert_eq!(rs_data::get(s_cd, rs_data::P::Power), 0);
-
-        // After 10 cooldown ticks, sensor returns to INACTIVE.
-        for _ in 0..10 {
-            g.do_tick();
-        }
-        let s_in = g.world.get_block(sensor_pos.x, sensor_pos.y, sensor_pos.z);
-        assert_eq!(rs_data::get(s_in, rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_INACTIVE);
+        assert_eq!((rs_data::get(s_cd, rs_data::P::SculkSensorPhase), rs_data::get(s_cd, rs_data::P::Power)), (rs_data::SCULK_PHASE_COOLDOWN, 0));
+        for _ in 0..10 { g.do_tick(); }
+        assert_eq!(rs_data::get(g.world.get_block(sensor_pos.x, sensor_pos.y, sensor_pos.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_INACTIVE);
     }
 
     #[test]
     fn sculk_sensor_wool_occlusion_and_calibrated_filter_and_amethyst_resonance() {
         let mut g = crate::game::redstone::game_tests::setup("sculk-cal-res");
         let o = BlockPos::new(g.spawn[0] as i32, 200, g.spawn[2] as i32);
-
-        // 1. Wool occlusion: white_wool between source and sensor blocks vibration.
-        let occluded_sensor = o;
-        g.world.set_block(occluded_sensor, st("sculk_sensor"));
+        g.world.set_block(o, st("sculk_sensor"));
         g.world.set_block(o.offset(2, 0, 0), st("white_wool"));
         g.do_tick();
         emit_block_event(&mut g, DimensionId::Overworld, GameEvent::BlockPlace, o.offset(4, 0, 0), EventContext::default());
-        for _ in 0..8 {
-            g.do_tick();
-        }
-        assert_eq!(
-            rs_data::get(g.world.get_block(occluded_sensor.x, occluded_sensor.y, occluded_sensor.z), rs_data::P::SculkSensorPhase),
-            rs_data::SCULK_PHASE_INACTIVE
-        );
+        for _ in 0..8 { g.do_tick(); }
+        assert_eq!(rs_data::get(g.world.get_block(o.x, o.y, o.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_INACTIVE);
 
-        // 2. Calibrated sculk sensor: facing=north, redstone_block on SOUTH (back) gives back signal 15.
         let cal_pos = o.offset(0, 0, 12);
         g.world.set_block(cal_pos, st("calibrated_sculk_sensor[facing=north]"));
         g.world.set_block(cal_pos.offset(0, 0, 1), st("redstone_block"));
         g.do_tick();
-        // Freq 13 (BlockPlace) does NOT match back signal 15 -> ignored.
         emit_block_event(&mut g, DimensionId::Overworld, GameEvent::BlockPlace, cal_pos.offset(3, 0, 0), EventContext::default());
-        for _ in 0..6 {
-            g.do_tick();
-        }
-        assert_eq!(
-            rs_data::get(g.world.get_block(cal_pos.x, cal_pos.y, cal_pos.z), rs_data::P::SculkSensorPhase),
-            rs_data::SCULK_PHASE_INACTIVE
-        );
-        // Freq 15 (Explode) matches back signal 15 -> activates for 10 ticks!
+        for _ in 0..6 { g.do_tick(); }
+        assert_eq!(rs_data::get(g.world.get_block(cal_pos.x, cal_pos.y, cal_pos.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_INACTIVE);
         emit_block_event(&mut g, DimensionId::Overworld, GameEvent::Explode, cal_pos.offset(3, 0, 0), EventContext::default());
-        for _ in 0..4 {
-            g.do_tick();
-        }
-        assert_eq!(
-            rs_data::get(g.world.get_block(cal_pos.x, cal_pos.y, cal_pos.z), rs_data::P::SculkSensorPhase),
-            rs_data::SCULK_PHASE_ACTIVE
-        );
-        // Deactivates after 10 ticks (not 30).
-        for _ in 0..10 {
-            g.do_tick();
-        }
-        assert_eq!(
-            rs_data::get(g.world.get_block(cal_pos.x, cal_pos.y, cal_pos.z), rs_data::P::SculkSensorPhase),
-            rs_data::SCULK_PHASE_COOLDOWN
-        );
+        for _ in 0..4 { g.do_tick(); }
+        assert_eq!(rs_data::get(g.world.get_block(cal_pos.x, cal_pos.y, cal_pos.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_ACTIVE);
+        for _ in 0..10 { g.do_tick(); }
+        assert_eq!(rs_data::get(g.world.get_block(cal_pos.x, cal_pos.y, cal_pos.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_COOLDOWN);
 
-        // 3. Amethyst resonance: sensor 1 adjacent to amethyst_block relays freq 13 to sensor 2.
-        let s1 = o.offset(0, 10, 0);
-        let ame = s1.offset(1, 0, 0);
-        let s2 = ame.offset(5, 0, 0);
+        let (s1, ame, s2) = (o.offset(0, 10, 0), o.offset(1, 10, 0), o.offset(6, 10, 0));
         g.world.set_block(s1, st("sculk_sensor"));
         g.world.set_block(ame, st("amethyst_block"));
         g.world.set_block(s2, st("sculk_sensor"));
         g.do_tick();
-        // Source is 5 blocks west of s1 (11 blocks from s2 -> out of s2's 8-block range).
         emit_block_event(&mut g, DimensionId::Overworld, GameEvent::BlockPlace, s1.offset(-5, 0, 0), EventContext::default());
-        // 5 ticks to reach s1, then 5 ticks for Resonate13 from amethyst_block to reach s2.
-        for _ in 0..12 {
-            g.do_tick();
-        }
-        assert_eq!(
-            rs_data::get(g.world.get_block(s2.x, s2.y, s2.z), rs_data::P::SculkSensorPhase),
-            rs_data::SCULK_PHASE_ACTIVE
-        );
+        for _ in 0..12 { g.do_tick(); }
+        assert_eq!(rs_data::get(g.world.get_block(s2.x, s2.y, s2.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_ACTIVE);
         assert_eq!(g.blocks.sculk.last_vibration_frequency(DimensionId::Overworld, s2), 13);
     }
 
@@ -1949,52 +1896,47 @@ mod tests {
     fn sculk_shrieker_shrieks_warns_darkness_and_summons_warden() {
         let mut g = crate::game::redstone::game_tests::setup("sculk-shrieker");
         let o = BlockPos::new(g.spawn[0] as i32, 200, g.spawn[2] as i32);
-        // Build a solid platform for Warden spawning around the shrieker.
-        for dx in -6..=6 {
-            for dz in -6..=6 {
-                g.world.set_block(o.offset(dx, -1, dz), st("stone"));
-            }
-        }
+        for dx in -6..=6 { for dz in -6..=6 { g.world.set_block(o.offset(dx, -1, dz), st("stone")); } }
         g.world.set_block(o, st("sculk_shrieker[can_summon=true]"));
         g.do_tick();
-
-        // Add a survival player near the shrieker.
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_in_tx, in_rx) = crossbeam_channel::unbounded();
-        let np = crate::net::NewPlayer {
-            name: "Tester".to_string(),
-            uuid: Uuid::new_v4(),
-            properties: Vec::new(),
-            info: crate::net::ClientInfo::default(),
-            inbound: in_rx,
-            outbound: tx,
-            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            backlog: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            saved: None,
-        };
-        let mut player = crate::game::player::Player::new(np, 0, g.alloc_eid(), [o.x as f64 + 2.5, o.y as f64, o.z as f64 + 0.5], 0, 8);
-        player.warden_spawn_tracker.warning_level = 3;
-        let player_eid = player.eid;
-        g.players.push(Some(player));
-        g.by_eid.insert(player_eid, 0);
-
-        // Trigger shriek -> warning_level becomes 4, SHRIEKING = true for 90 ticks.
-        try_shriek(&mut g, DimensionId::Overworld, o, 0);
+        let slot = crate::game::redstone::game_tests::add_test_player(&mut g, "Tester", [o.x as f64 + 2.5, o.y as f64, o.z as f64 + 0.5]);
+        let player_eid = { let p = g.player(slot).unwrap(); p.warden_spawn_tracker.warning_level = 3; p.eid };
+        try_shriek(&mut g, DimensionId::Overworld, o, slot);
         assert!(rs_data::on(g.world.get_block(o.x, o.y, o.z), rs_data::P::Shrieking));
-        assert_eq!(g.players[0].as_ref().unwrap().warden_spawn_tracker.warning_level, 4);
-        assert_eq!(g.players[0].as_ref().unwrap().warden_spawn_tracker.cooldown_ticks, 200);
-
-        // Advance 90 ticks: shrieking ends -> tryRespond summons Warden + applies Darkness!
-        for _ in 0..90 {
-            g.do_tick();
-        }
+        assert_eq!(g.player(slot).unwrap().warden_spawn_tracker.warning_level, 4);
+        assert_eq!(g.player(slot).unwrap().warden_spawn_tracker.cooldown_ticks, 200);
+        for _ in 0..90 { g.do_tick(); }
         assert!(!rs_data::on(g.world.get_block(o.x, o.y, o.z), rs_data::P::Shrieking));
         let warden_ty = lut().warden_entity_type.expect("warden entity type");
-        assert!(g.entities.list.iter().any(|e| !e.removed && e.ty == warden_ty), "expected Warden to be summoned at warning level 4");
-        assert!(
-            g.cs.effect.active_effects(player_eid).iter().any(|e| e.id == "minecraft:darkness"),
-            "expected Darkness effect to be applied within 40 blocks"
-        );
+        assert!(g.entities.list.iter().any(|e| !e.removed && e.ty == warden_ty));
+        assert!(g.cs.effect.active_effects(player_eid).iter().any(|e| e.id == "minecraft:darkness"));
+    }
+
+    #[test]
+    fn vibration_ring_hook_and_avoid_vibration_advancement() {
+        static HOOK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn count_hook(_g: &mut Game, _v: &RecentVibration) { HOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        let mut g = crate::game::redstone::game_tests::setup("sculk-hook-avoid");
+        let o = BlockPos::new(g.spawn[0] as i32, 200, g.spawn[2] as i32);
+        let before = HOOK_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        g.blocks.sculk.register_vibration_hook(count_hook);
+        // Hook + ring fire even when no sculk sensors exist in dimension (for Warden/Allay AI).
+        emit_game_event(&mut g, DimensionId::Overworld, GameEvent::Step, [o.x as f64, o.y as f64, o.z as f64], EventContext::default());
+        assert_eq!(HOOK_COUNT.load(std::sync::atomic::Ordering::Relaxed), before + 1);
+        let mut seen = 0usize;
+        g.blocks.sculk.for_each_vibration_since(DimensionId::Overworld, 0, |v| { if v.event == GameEvent::Step { seen += 1; } });
+        assert_eq!(seen, 1);
+
+        // Sneaking player near a sculk sensor triggers `minecraft:adventure/avoid_vibration` without activating sensor.
+        g.world.set_block(o, st("sculk_sensor"));
+        g.do_tick();
+        let slot = crate::game::redstone::game_tests::add_test_player(&mut g, "Sneaker", [o.x as f64 + 2.5, o.y as f64, o.z as f64 + 0.5]);
+        { let p = g.player(slot).unwrap(); p.sneaking = true; }
+        let ctx = EventContext::from_player(&g, slot, None);
+        emit_game_event(&mut g, DimensionId::Overworld, GameEvent::Step, [o.x as f64 + 2.5, o.y as f64, o.z as f64 + 0.5], ctx);
+        for _ in 0..4 { g.do_tick(); }
+        assert_eq!(rs_data::get(g.world.get_block(o.x, o.y, o.z), rs_data::P::SculkSensorPhase), rs_data::SCULK_PHASE_INACTIVE);
+        let adv_idx = crate::advancements::registry().by_id("minecraft:adventure/avoid_vibration").unwrap();
+        assert!(g.player(slot).unwrap().advancements.is_done(adv_idx));
     }
 }

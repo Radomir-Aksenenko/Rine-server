@@ -83,6 +83,19 @@ pub fn is_fence_block(state_id: u16) -> bool {
     name.ends_with("_fence")
 }
 
+/// Vanilla `Mob.canBeLeashed`: passive/neutral/mountable/golem/boat entities can be leashed;
+/// bosses, villagers, wandering_trader, bats, water animals, and hostile monsters cannot.
+#[inline]
+pub fn can_be_leashed(ent_name: &str) -> bool {
+    !matches!(
+        ent_name,
+        "ender_dragon" | "wither" | "warden" | "villager" | "wandering_trader" | "bat"
+            | "squid" | "glow_squid" | "dolphin" | "cod" | "salmon" | "pufferfish" | "tropical_fish"
+            | "tadpole" | "guardian" | "elder_guardian" | "panda" | "turtle" | "ghast" | "blaze"
+            | "shulker" | "phantom" | "creaking" | "breeze"
+    )
+}
+
 /// Manages all active leashes and fence knots across all dimensions.
 #[derive(Default)]
 pub struct LeashManager {

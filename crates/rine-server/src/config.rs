@@ -193,6 +193,8 @@ pub struct Config {
     pub generator_settings: String,
     /// Vanilla `generate-structures`.
     pub generate_structures: bool,
+    /// Vanilla `bonus-chest` (`WorldOptions.generateBonusChest`).
+    pub bonus_chest: bool,
     /// Vanilla `initial-enabled-packs`.
     pub initial_enabled_packs: Vec<String>,
     /// Vanilla `initial-disabled-packs`.
@@ -298,6 +300,7 @@ impl Default for Config {
             level_type: "minecraft:normal".into(),
             generator_settings: "{}".into(),
             generate_structures: true,
+            bonus_chest: false,
             initial_enabled_packs: vec!["vanilla".into()],
             initial_disabled_packs: Vec::new(),
             management_server_enabled: false,
@@ -432,6 +435,7 @@ impl Config {
         if let Some(v) = get("level-type").filter(|s| !s.is_empty()) { cfg.level_type = v.to_ascii_lowercase(); }
         if let Some(v) = get("generator-settings").filter(|s| !s.is_empty()) { cfg.generator_settings = v.to_string(); }
         if let Some(v) = get("generate-structures").and_then(parse_bool) { cfg.generate_structures = v; }
+        if let Some(v) = get("bonus-chest").and_then(parse_bool) { cfg.bonus_chest = v; }
         if let Some(v) = get("initial-enabled-packs") { cfg.initial_enabled_packs = split_csv(v); }
         if let Some(v) = get("initial-disabled-packs") { cfg.initial_disabled_packs = split_csv(v); }
         if let Some(v) = get("management-server-enabled").and_then(parse_bool) { cfg.management_server_enabled = v; }
@@ -464,6 +468,7 @@ impl Config {
         let server_ip = if host == "0.0.0.0" { "" } else { host };
         map.insert("accepts-transfers", self.accepts_transfers.to_string());
         map.insert("allow-flight", self.allow_flight.to_string());
+        map.insert("bonus-chest", self.bonus_chest.to_string());
         map.insert("broadcast-console-to-ops", self.broadcast_console_to_ops.to_string());
         map.insert("broadcast-rcon-to-ops", self.broadcast_rcon_to_ops.to_string());
         map.insert("bug-report-link", self.bug_report_link.clone());
@@ -561,6 +566,18 @@ impl Config {
             .rsplit_once(':')
             .and_then(|(_, p)| p.parse().ok())
             .unwrap_or(25565)
+    }
+
+    /// Clamped Vanilla `max-world-size` (`1..=29999984`).
+    #[inline]
+    pub fn clamped_max_world_size(&self) -> i32 {
+        self.max_world_size.clamp(1, 29_999_984)
+    }
+
+    /// Clamped Vanilla `entity-broadcast-range-percentage` (`10..=1000`).
+    #[inline]
+    pub fn clamped_entity_broadcast_range_percentage(&self) -> u32 {
+        self.entity_broadcast_range_percentage.clamp(10, 1000)
     }
 
     /// Vanilla 26.3 [`rine_data::flags::FeatureFlagSet`] derived from
@@ -934,5 +951,19 @@ initial-disabled-packs=trade_rebalance
 
         let props_off = Config::from_server_properties_str("white-list=false\n");
         assert!(!props_off.white_list);
+        assert!(!props_off.bonus_chest);
+
+        let with_bonus = Config::from_server_properties_str(
+            "bonus-chest=true\nmax-world-size=50000000\nentity-broadcast-range-percentage=5000\nmax-chained-neighbor-updates=42\ngenerate-structures=false\nmanagement-server-tls-keystore-password=s3cr3t\n",
+        );
+        assert!(with_bonus.bonus_chest);
+        assert_eq!(with_bonus.clamped_max_world_size(), 29_999_984);
+        assert_eq!(with_bonus.clamped_entity_broadcast_range_percentage(), 1000);
+        assert_eq!(with_bonus.max_chained_neighbor_updates, 42);
+        assert!(!with_bonus.generate_structures);
+        assert_eq!(with_bonus.management_server_tls_keystore_password, "s3cr3t");
+        let serialized = with_bonus.to_server_properties_string();
+        assert!(serialized.contains("bonus-chest=true"));
+        assert!(serialized.contains("management-server-tls-keystore-password=s3cr3t"));
     }
 }

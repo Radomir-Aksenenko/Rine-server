@@ -430,6 +430,12 @@ pub struct GoalMob<'a> {
     pub teleport_out: &'a mut Option<[f64; 3]>,
     pub trample_egg_out: &'a mut Option<[i32; 3]>,
     pub alert_others_out: &'a mut Option<(u64, MobTarget)>,
+    pub ghast_explosion_power: u8,
+    pub blaze_height_offset: f32,
+    pub blaze_charged_out: &'a mut Option<bool>,
+    pub ghast_charging_out: &'a mut Option<bool>,
+    pub crossbow_charging_out: &'a mut Option<bool>,
+    pub level_event_out: &'a mut Option<(i32, [i32; 3], i32)>,
 }
 
 pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, GoalSelector<4>) {

@@ -5,8 +5,12 @@
 //! regular mobs incur zero per-tick allocations.
 
 pub mod aquatic;
+mod boss_live;
+pub mod bosses;
+pub mod brain;
 pub mod hostile;
 pub mod mounts;
+pub mod nbt;
 pub mod nether_end;
 pub mod passive;
 pub mod tameable;
@@ -89,6 +93,10 @@ pub struct BehaviorTickCtx<'a, L: BlockLookup, M: MobQuery> {
     pub in_lava: bool,
     pub is_baby: bool,
     pub no_ai: bool,
+    pub persistence_required: bool,
+    pub in_rain_or_snow: bool,
+    pub has_rider: bool,
+    pub player_standing_on_top: bool,
     pub health: &'a mut f32,
     pub max_health: f32,
     pub air_supply: &'a mut i16,
@@ -137,11 +145,17 @@ pub struct BehaviorTickOut {
     pub discard: bool,
     pub enter_hive: Option<[i32; 3]>,
     pub alert_others: Option<(u64, MobTarget)>,
+    pub barter_complete: bool,
+    pub explode_power: Option<f32>,
+    pub dragon_breath_cloud: Option<[f64; 3]>,
+    pub warden_darkness: bool,
+    pub warden_sonic_boom: Option<Uuid>,
 }
 
 /// Input context for [`MobBehavior::on_hurt`].
 pub struct HurtBehaviorCtx<'a> {
     pub damage: f32,
+    pub cause: &'static str,
     pub health: f32,
     pub max_health: f32,
     pub in_water: bool,
@@ -231,6 +245,17 @@ enum BehaviorState {
     Enderman(nether_end::EndermanBehavior),
     Endermite(nether_end::EndermiteBehavior),
     Guardian(nether_end::GuardianBehavior),
+    // Wave 5: Live 26.3 & Boss State Machines
+    CopperGolem(bosses::CopperGolemState),
+    SulfurCube(bosses::SulfurCubeState),
+    HappyGhast { state: bosses::HappyGhastState, harness_color: Option<u8> },
+    Nautilus { state: bosses::NautilusState, saddled: bool },
+    Creaking(bosses::CreakingState),
+    Warden(bosses::WardenState),
+    Breeze(bosses::BreezeState),
+    Shulker(bosses::ShulkerState),
+    ZombieVillager(bosses::ZombieVillagerCureState),
+    EnderDragon(bosses::EnderDragonState),
 }
 
 /// Boxed optional species-specific state attached to `MobState` (8 bytes when absent).
@@ -317,6 +342,17 @@ impl MobBehavior {
             "endermite" => BehaviorState::Endermite(nether_end::EndermiteBehavior::new()),
             "guardian" => BehaviorState::Guardian(nether_end::GuardianBehavior::new(false)),
             "elder_guardian" => BehaviorState::Guardian(nether_end::GuardianBehavior::new(true)),
+            "copper_golem" => BehaviorState::CopperGolem(bosses::CopperGolemState::default()),
+            "sulfur_cube" => BehaviorState::SulfurCube(bosses::SulfurCubeState::default()),
+            "happy_ghast" => BehaviorState::HappyGhast { state: bosses::HappyGhastState::default(), harness_color: None },
+            "nautilus" => BehaviorState::Nautilus { state: bosses::NautilusState::default(), saddled: false },
+            "zombie_nautilus" => BehaviorState::Nautilus { state: bosses::NautilusState { is_zombie: true, ..Default::default() }, saddled: false },
+            "creaking" => BehaviorState::Creaking(bosses::CreakingState::default()),
+            "warden" => BehaviorState::Warden(bosses::WardenState::default()),
+            "breeze" => BehaviorState::Breeze(bosses::BreezeState::default()),
+            "shulker" => BehaviorState::Shulker(bosses::ShulkerState::default()),
+            "zombie_villager" => BehaviorState::ZombieVillager(bosses::ZombieVillagerCureState::default()),
+            "ender_dragon" => BehaviorState::EnderDragon(bosses::EnderDragonState::default()),
             _ => return Self { inner: None },
         };
         Self { inner: Some(Box::new(state)) }
@@ -382,6 +418,16 @@ impl MobBehavior {
             BehaviorState::Enderman(b) => b.tick(ctx),
             BehaviorState::Endermite(b) => b.tick(ctx),
             BehaviorState::Guardian(b) => b.tick(ctx),
+            BehaviorState::CopperGolem(b) => boss_live::tick_copper_golem(b, ctx),
+            BehaviorState::SulfurCube(b) => boss_live::tick_sulfur_cube(b, ctx),
+            BehaviorState::HappyGhast { state, .. } => boss_live::tick_happy_ghast(state, ctx),
+            BehaviorState::Nautilus { state, .. } => boss_live::tick_nautilus(state, ctx),
+            BehaviorState::Creaking(b) => boss_live::tick_creaking(b, ctx),
+            BehaviorState::Warden(b) => boss_live::tick_warden(b, ctx),
+            BehaviorState::Breeze(_) => BehaviorTickOut::default(),
+            BehaviorState::Shulker(b) => boss_live::tick_shulker(b, ctx),
+            BehaviorState::ZombieVillager(b) => boss_live::tick_zombie_villager(b, ctx),
+            BehaviorState::EnderDragon(b) => boss_live::tick_ender_dragon(b, ctx),
         }
     }
 
@@ -408,6 +454,9 @@ impl MobBehavior {
             BehaviorState::Phantom(b) => b.on_hurt(),
             BehaviorState::ZombifiedPiglin(b) => b.on_hurt(ctx),
             BehaviorState::Enderman(b) => b.on_hurt(ctx),
+            BehaviorState::SulfurCube(b) => boss_live::on_hurt_sulfur_cube(b, ctx),
+            BehaviorState::Warden(b) => boss_live::on_hurt_warden(b, ctx),
+            BehaviorState::Breeze(b) => boss_live::on_hurt_breeze(b, ctx),
             _ => HurtBehaviorOut::default(),
         }
     }
@@ -455,6 +504,12 @@ impl MobBehavior {
             BehaviorState::Piglin(b) => b.meta_hash(),
             BehaviorState::Hoglin(b) => b.meta_hash(),
             BehaviorState::Enderman(b) => b.meta_hash(),
+            BehaviorState::CopperGolem(b) => boss_live::meta_hash_copper_golem(b),
+            BehaviorState::SulfurCube(b) => boss_live::meta_hash_sulfur_cube(b),
+            BehaviorState::Creaking(b) => boss_live::meta_hash_creaking(b),
+            BehaviorState::Shulker(b) => boss_live::meta_hash_shulker(b),
+            BehaviorState::ZombieVillager(b) => u64::from(b.converting),
+            BehaviorState::EnderDragon(b) => (b.phase() as i32) as u64,
             _ => 0,
         }
     }
@@ -500,6 +555,12 @@ impl MobBehavior {
             BehaviorState::Piglin(s) => s.write_metadata(b, only_non_default),
             BehaviorState::Hoglin(s) => s.write_metadata(b, only_non_default),
             BehaviorState::Enderman(s) => s.write_metadata(b, only_non_default),
+            BehaviorState::CopperGolem(s) => boss_live::write_meta_copper_golem(s, b, only_non_default),
+            BehaviorState::SulfurCube(s) => boss_live::write_meta_sulfur_cube(s, b, only_non_default),
+            BehaviorState::Creaking(s) => boss_live::write_meta_creaking(s, b, only_non_default),
+            BehaviorState::Shulker(s) => boss_live::write_meta_shulker(s, b, only_non_default),
+            BehaviorState::ZombieVillager(s) => boss_live::write_meta_zombie_villager(s, b, only_non_default),
+            BehaviorState::EnderDragon(s) => boss_live::write_meta_ender_dragon(s, b, only_non_default),
             _ => (b, false),
         }
     }
@@ -1021,9 +1082,145 @@ impl MobBehavior {
     pub fn blaze_is_charged(&self) -> bool {
         matches!(self.inner.as_deref(), Some(BehaviorState::Blaze(b)) if b.is_charged())
     }
-
+    pub fn blaze_set_charged(&mut self, v: bool) {
+        if let Some(BehaviorState::Blaze(b)) = self.inner.as_deref_mut() { b.set_charged(v); }
+    }
+    pub fn blaze_allowed_height_offset(&self) -> f32 {
+        match self.inner.as_deref() { Some(BehaviorState::Blaze(b)) => b.allowed_height_offset(), _ => 0.5 }
+    }
     pub fn ghast_is_charging(&self) -> bool {
         matches!(self.inner.as_deref(), Some(BehaviorState::Ghast(b)) if b.is_charging())
+    }
+    pub fn ghast_set_charging(&mut self, v: bool) {
+        if let Some(BehaviorState::Ghast(b)) = self.inner.as_deref_mut() { b.set_charging(v); }
+    }
+    pub fn ghast_explosion_power(&self) -> u8 {
+        match self.inner.as_deref() { Some(BehaviorState::Ghast(b)) => b.explosion_power(), _ => 1 }
+    }
+    pub fn ghast_set_explosion_power(&mut self, p: u8) {
+        if let Some(BehaviorState::Ghast(b)) = self.inner.as_deref_mut() { b.set_explosion_power(p); }
+    }
+    pub fn set_charging_crossbow(&mut self, v: bool) {
+        match self.inner.as_deref_mut() {
+            Some(BehaviorState::Pillager(b)) => b.set_charging_crossbow(v),
+            Some(BehaviorState::Piglin(b)) => b.set_charging_crossbow(v),
+            _ => {}
+        }
+    }
+    pub fn equine_is_saddled(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::Equine(b)) if b.is_saddled())
+    }
+    pub fn equine_set_saddled(&mut self, v: bool) {
+        if let Some(BehaviorState::Equine(b)) = self.inner.as_deref_mut() { b.set_saddled(v); }
+    }
+    pub fn equine_has_body_armor(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::Equine(b)) if b.has_body_armor())
+    }
+    pub fn equine_set_body_armor(&mut self, v: bool) {
+        if let Some(BehaviorState::Equine(b)) = self.inner.as_deref_mut() { b.set_body_armor(v); }
+    }
+    pub fn equine_has_chest(&self) -> bool {
+        match self.inner.as_deref() {
+            Some(BehaviorState::Equine(b)) => b.has_chest(),
+            Some(BehaviorState::Llama(b)) => b.has_chest(),
+            _ => false,
+        }
+    }
+    pub fn equine_set_attributes(&mut self, hp: f32, spd: f64, jmp: f64) {
+        if let Some(BehaviorState::Equine(b)) = self.inner.as_deref_mut() { b.set_attributes(hp, spd, jmp); }
+    }
+    pub fn llama_set_strength(&mut self, s: u8) {
+        if let Some(BehaviorState::Llama(b)) = self.inner.as_deref_mut() { b.set_strength(s); }
+    }
+    pub fn camel_is_saddled(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::Camel(b)) if b.is_saddled())
+    }
+    pub fn camel_set_saddled(&mut self, v: bool) {
+        if let Some(BehaviorState::Camel(b)) = self.inner.as_deref_mut() { b.set_saddled(v); }
+    }
+    pub fn strider_is_saddled(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::Strider(b)) if b.is_saddled())
+    }
+    pub fn strider_set_saddled(&mut self, v: bool) {
+        if let Some(BehaviorState::Strider(b)) = self.inner.as_deref_mut() { b.set_saddled(v); }
+    }
+    pub fn allay_held_item(&self) -> Option<u32> {
+        match self.inner.as_deref() { Some(BehaviorState::Allay(b)) => { let id = b.held_item(); (id != 0).then_some(id) } _ => None }
+    }
+    pub fn allay_try_pickup_item(&mut self, item_id: u32, avail: u8) -> u8 {
+        match self.inner.as_deref_mut() { Some(BehaviorState::Allay(b)) => b.try_pickup_item(item_id, avail), _ => 0 }
+    }
+    pub fn copper_golem_weather_state(&self) -> Option<u8> { match self.inner.as_deref() { Some(BehaviorState::CopperGolem(b)) => Some(b.weather_state as u8), _ => None } }
+    pub fn copper_golem_set_weather_state(&mut self, state: u8) {
+        if let Some(BehaviorState::CopperGolem(b)) = self.inner.as_deref_mut() {
+            b.weather_state = match state { 1 => bosses::CopperWeatherState::Exposed, 2 => bosses::CopperWeatherState::Weathered, 3 => bosses::CopperWeatherState::Oxidized, _ => bosses::CopperWeatherState::Unaffected };
+        }
+    }
+    pub fn copper_golem_wax(&mut self) -> bool { match self.inner.as_deref_mut() { Some(BehaviorState::CopperGolem(b)) => b.apply_wax(), _ => false } }
+    pub fn copper_golem_scrape(&mut self) -> bool { match self.inner.as_deref_mut() { Some(BehaviorState::CopperGolem(b)) => b.scrape_with_axe(), _ => false } }
+    pub fn copper_golem_shear_antenna(&mut self) -> Option<crate::stack::Stack> { match self.inner.as_deref_mut() { Some(BehaviorState::CopperGolem(b)) => b.shear_antenna(), _ => None } }
+    pub fn sulfur_cube_swallow_item(&mut self, stack: &crate::stack::Stack) -> bool { match self.inner.as_deref_mut() { Some(BehaviorState::SulfurCube(b)) => b.swallow_item(stack), _ => false } }
+    pub fn sulfur_cube_shear(&mut self) -> Option<crate::stack::Stack> { match self.inner.as_deref_mut() { Some(BehaviorState::SulfurCube(b)) => b.shear(), _ => None } }
+    pub fn sulfur_cube_prime(&mut self) -> bool { match self.inner.as_deref_mut() { Some(BehaviorState::SulfurCube(b)) => b.prime_on_ignition(), _ => false } }
+    pub fn happy_ghast_harness(&self) -> Option<u8> { match self.inner.as_deref() { Some(BehaviorState::HappyGhast { harness_color, .. }) => *harness_color, _ => None } }
+    pub fn happy_ghast_set_harness(&mut self, color: Option<u8>) { if let Some(BehaviorState::HappyGhast { harness_color, .. }) = self.inner.as_deref_mut() { *harness_color = color; } }
+    pub fn nautilus_is_saddled(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::Nautilus { saddled: true, .. }))
+    }
+    pub fn nautilus_set_saddled(&mut self, v: bool) {
+        if let Some(BehaviorState::Nautilus { saddled, .. }) = self.inner.as_deref_mut() { *saddled = v; }
+    }
+    pub fn nautilus_burns_in_sun(&self, has_armor: bool, has_rider: bool) -> bool {
+        match self.inner.as_deref() { Some(BehaviorState::Nautilus { state, .. }) => state.burns_in_sun(has_armor, has_rider), _ => false }
+    }
+    pub fn creaking_home_pos(&self) -> Option<rine_protocol::BlockPos> {
+        match self.inner.as_deref() { Some(BehaviorState::Creaking(b)) => b.home_pos, _ => None }
+    }
+    pub fn creaking_set_home_pos(&mut self, pos: Option<rine_protocol::BlockPos>) {
+        if let Some(BehaviorState::Creaking(b)) = self.inner.as_deref_mut() { b.home_pos = pos; }
+    }
+    pub fn creaking_begin_tear_down(&mut self) {
+        if let Some(BehaviorState::Creaking(b)) = self.inner.as_deref_mut() { b.begin_tear_down(); }
+    }
+    pub fn warden_on_vibration(&mut self, info: &brain::VibrationInfo) {
+        if let Some(BehaviorState::Warden(b)) = self.inner.as_deref_mut() { b.on_vibration(info); }
+    }
+    pub fn warden_increase_anger(&mut self, uuid: Uuid, amount: i32) {
+        if let Some(BehaviorState::Warden(b)) = self.inner.as_deref_mut() { b.increase_anger(uuid, amount); }
+    }
+    pub fn shulker_set_peek(&mut self, p: u8) {
+        if let Some(BehaviorState::Shulker(b)) = self.inner.as_deref_mut() { b.peek = p; }
+    }
+    pub fn shulker_is_closed(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::Shulker(b)) if b.is_closed())
+    }
+    pub fn zombie_villager_start_converting(&mut self, starter: Option<Uuid>, rng: &mut u64) -> bool {
+        if let Some(BehaviorState::ZombieVillager(b)) = self.inner.as_deref_mut() {
+            if !b.converting { b.start_converting(starter, rng); return true; }
+        }
+        false
+    }
+    pub fn zombie_villager_is_converting(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::ZombieVillager(b)) if b.converting)
+    }
+    pub fn zombie_villager_starter(&self) -> Option<Uuid> {
+        match self.inner.as_deref() { Some(BehaviorState::ZombieVillager(b)) => b.conversion_starter, _ => None }
+    }
+    pub fn ender_dragon_part_damage(&mut self, is_head: bool, dmg: f32, is_arrow: bool, max_hp: f32) -> Option<f32> {
+        let part = if is_head { bosses::DragonPartKind::Head } else { bosses::DragonPartKind::Body };
+        match self.inner.as_deref_mut() {
+            Some(BehaviorState::EnderDragon(b)) => Some(b.compute_part_damage(part, dmg, is_arrow, max_hp)),
+            _ => None,
+        }
+    }
+    pub fn ender_dragon_start_dying(&mut self) -> bool {
+        if let Some(BehaviorState::EnderDragon(b)) = self.inner.as_deref_mut() {
+            if b.phase() != bosses::DragonPhase::Dying { b.start_dying(); return true; }
+        }
+        false
+    }
+    pub fn ender_dragon_is_dying(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::EnderDragon(b)) if b.phase() == bosses::DragonPhase::Dying)
     }
 }
 
@@ -1203,6 +1400,10 @@ mod tests {
             in_nether: false,
             height: 0.9,
             width: 0.6,
+            persistence_required: false,
+            in_rain_or_snow: false,
+            has_rider: false,
+            player_standing_on_top: false,
         };
         beh.tick(&mut ctx)
     }
@@ -1270,6 +1471,7 @@ mod tests {
             has_living_attacker: true,
             is_environmental_panic: false,
             attacker_uuid: None,
+            cause: "mob_attack",
             rng: &mut rng,
         });
         assert_eq!(hurt.damage_sub, 1.0);
@@ -1305,6 +1507,7 @@ mod tests {
                 has_living_attacker: true,
                 is_environmental_panic: false,
                 attacker_uuid: None,
+                cause: "mob_attack",
                 rng: &mut r,
             });
             if res.grant_self_effect.is_some() {
@@ -1547,6 +1750,7 @@ mod tests {
             has_living_attacker: true,
             is_environmental_panic: false,
             attacker_uuid: None,
+            cause: "mob_attack",
             rng: &mut rng,
         });
         assert_eq!(hurt.damage_mult, 0.0);
@@ -1584,6 +1788,7 @@ mod tests {
             has_living_attacker: true,
             is_environmental_panic: false,
             attacker_uuid: None,
+            cause: "mob_attack",
             rng: &mut rng,
         });
         assert_eq!(gh.sound, Some("minecraft:entity.iron_golem.damage"));
@@ -1613,6 +1818,7 @@ mod tests {
             hurt_time: 0, last_hurt_by: None, target: &mut target, rng: &mut rng, nav: &mut nav,
             move_ctrl: &mut move_ctrl, look_ctrl: &mut look_ctrl, players: &players, mobs: &mobs,
             tick: 1, day_time: 13000, difficulty: 2, mob_griefing: true, in_nether: false, height: 1.95, width: 0.6,
+            persistence_required: false, in_rain_or_snow: false, has_rider: false, player_standing_on_top: false,
         };
         let night_out = wt.tick(&mut wctx);
         assert_eq!(night_out.grant_self_effect, Some((14, 12000, 0)));
@@ -1644,6 +1850,7 @@ mod tests {
             hurt_time: 0, last_hurt_by: None, target: &mut target, rng: &mut rng, nav: &mut nav,
             move_ctrl: &mut move_ctrl, look_ctrl: &mut look_ctrl, players: &near_p, mobs: &cub_mobs,
             tick: 8, day_time: 6000, difficulty: 2, mob_griefing: true, in_nether: false, height: 1.4, width: 1.4,
+            persistence_required: false, in_rain_or_snow: false, has_rider: false, player_standing_on_top: false,
         };
         let pbo = pb.tick(&mut pb_ctx);
         assert!(pb.polar_bear_is_standing());
@@ -1736,7 +1943,7 @@ mod tests {
         let mut bartered = false;
         for t in 1..=125 {
             let o = run_tick(&mut piglin, "piglin", &mut grid, &mut pos, &mut vel, &mut og, false, &mut hp, 16.0, &mut air, 0, &players, &mobs, t);
-            if o.drop_item.is_some() {
+            if o.barter_complete {
                 bartered = true;
                 break;
             }

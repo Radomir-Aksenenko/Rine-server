@@ -327,6 +327,7 @@ pub(super) fn stop(kind: &mut GoalKind, mob: &mut GoalMob<'_>) {
             *charge_ticks = 0;
             *attack_delay = 0;
             *see_time = 0;
+            *mob.crossbow_charging_out = Some(false);
             mob.nav.stop();
         }
         GoalKind::SpearUse { engage_time, fleeing_time, away_pos, done, .. } => {
@@ -459,13 +460,16 @@ pub(super) fn tick<L: BlockLookup>(
                     if !out_of_range {
                         *state = CrossbowState::Charging;
                         *charge_ticks = 0;
+                        *mob.crossbow_charging_out = Some(true);
                     }
                 }
                 CrossbowState::Charging => {
                     *charge_ticks += 1;
+                    *mob.crossbow_charging_out = Some(true);
                     if *charge_ticks >= 25 {
                         *state = CrossbowState::Charged;
                         *attack_delay = 20 + next_int(mob.rng, 20);
+                        *mob.crossbow_charging_out = Some(false);
                     }
                 }
                 CrossbowState::Charged => {
@@ -494,6 +498,7 @@ pub(super) fn tick<L: BlockLookup>(
                         });
                         *state = CrossbowState::Uncharged;
                         *charge_ticks = 0;
+                        *mob.crossbow_charging_out = Some(false);
                     }
                 }
             }
@@ -655,6 +660,10 @@ mod tests {
         let mut tp = None;
         let mut trample = None;
         let mut alert = None;
+        let mut blaze_ch = None;
+        let mut ghast_ch = None;
+        let mut xbow_ch = None;
+        let mut le_ev = None;
         {
             let mut gm = GoalMob {
                 eid: 1, ty: vty, dim: DimensionId::Overworld, pos: [1.5, 64.0, 0.5], eye_y: 65.6, width: 0.6,
@@ -669,6 +678,9 @@ mod tests {
                 look_ctrl: &mut lc, nav: &mut nav, attack_player_out: &mut ap, attack_mob_out: &mut am,
                 shot_out: &mut shot, eat_block_out: &mut eat, eat_start_out: &mut eats, teleport_out: &mut tp,
                 trample_egg_out: &mut trample, alert_others_out: &mut alert,
+                ghast_explosion_power: 1, blaze_height_offset: 0.5,
+                blaze_charged_out: &mut blaze_ch, ghast_charging_out: &mut ghast_ch,
+                crossbow_charging_out: &mut xbow_ch, level_event_out: &mut le_ev,
             };
             tick_selector(&mut vsel, &mut gm, &mut grid, &players, &mobs, 1, true);
         }
@@ -702,6 +714,9 @@ mod tests {
                 look_ctrl: &mut lc, nav: &mut nav, attack_player_out: &mut ap, attack_mob_out: &mut am,
                 shot_out: &mut shot, eat_block_out: &mut eat, eat_start_out: &mut eats, teleport_out: &mut tp,
                 trample_egg_out: &mut trample, alert_others_out: &mut alert,
+                ghast_explosion_power: 1, blaze_height_offset: 0.5,
+                blaze_charged_out: &mut blaze_ch, ghast_charging_out: &mut ghast_ch,
+                crossbow_charging_out: &mut xbow_ch, level_event_out: &mut le_ev,
             };
             tick_selector(&mut wsel, &mut gm, &mut grid, &p_bone, &mobs, 2, true);
         }
@@ -727,6 +742,9 @@ mod tests {
                 look_ctrl: &mut lc, nav: &mut nav, attack_player_out: &mut ap, attack_mob_out: &mut am,
                 shot_out: &mut shot, eat_block_out: &mut eat, eat_start_out: &mut eats, teleport_out: &mut tp,
                 trample_egg_out: &mut trample, alert_others_out: &mut alert,
+                ghast_explosion_power: 1, blaze_height_offset: 0.5,
+                blaze_charged_out: &mut blaze_ch, ghast_charging_out: &mut ghast_ch,
+                crossbow_charging_out: &mut xbow_ch, level_event_out: &mut le_ev,
             };
             tick_selector(&mut lsel, &mut gm, &mut grid, &players, &lmobs, 4, true);
         }
@@ -750,6 +768,9 @@ mod tests {
                 look_ctrl: &mut lc, nav: &mut nav, attack_player_out: &mut ap, attack_mob_out: &mut am,
                 shot_out: &mut shot, eat_block_out: &mut eat, eat_start_out: &mut eats, teleport_out: &mut tp,
                 trample_egg_out: &mut trample, alert_others_out: &mut alert,
+                ghast_explosion_power: 1, blaze_height_offset: 0.5,
+                blaze_charged_out: &mut blaze_ch, ghast_charging_out: &mut ghast_ch,
+                crossbow_charging_out: &mut xbow_ch, level_event_out: &mut le_ev,
             };
             tick_selector(&mut psel, &mut gm, &mut grid, &p_bone, &mobs, t, true);
             if shot.is_some() {
@@ -776,6 +797,9 @@ mod tests {
                 look_ctrl: &mut lc, nav: &mut nav, attack_player_out: &mut ap, attack_mob_out: &mut am,
                 shot_out: &mut shot, eat_block_out: &mut eat, eat_start_out: &mut eats, teleport_out: &mut tp,
                 trample_egg_out: &mut trample, alert_others_out: &mut alert,
+                ghast_explosion_power: 1, blaze_height_offset: 0.5,
+                blaze_charged_out: &mut blaze_ch, ghast_charging_out: &mut ghast_ch,
+                crossbow_charging_out: &mut xbow_ch, level_event_out: &mut le_ev,
             };
             tick_selector(&mut cr_sel, &mut gm, &mut grid, &p_bone, &mobs, 8, true);
         }

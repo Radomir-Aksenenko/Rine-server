@@ -128,9 +128,10 @@ impl Game {
         let cfg = &shared.config;
         let level_meta = rine_world::level::LevelMeta::load(&cfg.world_dir);
         let world_seed = level_meta.as_ref().and_then(|m| m.seed).unwrap_or(cfg.seed);
-        let world = World::new_overworld(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, &cfg.level_type, &cfg.generator_settings);
-        let nether = World::new_dim(world_seed, &cfg.world_dir, false, rine_world::DimensionId::Nether);
-        let the_end = World::new_dim(world_seed, &cfg.world_dir, false, rine_world::DimensionId::End);
+        let wopts = rine_world::gen::presets::WorldOptions { generate_structures: cfg.generate_structures, bonus_chest: cfg.bonus_chest };
+        let world = World::new_overworld_with_options(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, &cfg.level_type, &cfg.generator_settings, wopts);
+        let nether = World::new_dim_with_options(world_seed, &cfg.world_dir, false, rine_world::DimensionId::Nether, wopts);
+        let the_end = World::new_dim_with_options(world_seed, &cfg.world_dir, false, rine_world::DimensionId::End, wopts);
         let dim_meta = dimension::DimMeta::new(world_seed);
         let dragon_fight = dimension::dragon::DragonFight::new(world_seed);
         let (sx, sy, sz) = level_meta.as_ref().and_then(|m| m.spawn).unwrap_or_else(|| world.find_spawn());
@@ -213,6 +214,10 @@ impl Game {
         };
         g.cs.world.difficulty = Some(cfg_difficulty);
         g.cs.world.hardcore = cfg_hardcore;
+        let max_ws = g.shared.config.clamped_max_world_size() as i32;
+        g.cs.world.border.absolute_max = max_ws;
+        g.cs.world.nether_border.absolute_max = max_ws;
+        g.cs.world.end_border.absolute_max = max_ws;
         g.cs.world.weather.rng = (world_seed as u64) ^ 0x5EED_CAFE_BABE_1234;
         if let Some(meta) = &level_meta {
             playerdata::apply_level_meta(&mut g, meta);
@@ -325,27 +330,7 @@ impl Game {
             else { tracing::info!("{}", cmd::render_plain(&msg)); }
         }
         for req in rpcs {
-            use crate::net::services::{jsonrpc::error_code, notifications::{PlayerRef, ServerStatusInfo}};
-            let m = req.method.strip_prefix("minecraft:").unwrap_or(&req.method);
-            let res = match m {
-                "server/status" => Ok(ServerStatusInfo { started: true, players: self.players.iter().flatten().map(|p| PlayerRef { id: p.uuid, name: p.name.clone() }).collect(), version_name: rine_protocol::VERSION_NAME.into(), protocol: rine_protocol::PROTOCOL_VERSION }.to_json()),
-                "players" => Ok(serde_json::Value::Array(self.players.iter().flatten().map(|p| PlayerRef { id: p.uuid, name: p.name.clone() }.to_json()).collect())),
-                "server/stop" => { self.running.store(false, std::sync::atomic::Ordering::Relaxed); Ok(serde_json::json!(true)) }
-                "server/save" => { dimension::save_all_worlds(self); playerdata::save_all(self, false); Ok(serde_json::json!(true)) }
-                "server/system_message" => {
-                    let msg = req.params.get(0).and_then(|v| v.as_str().or_else(|| v.get("message").and_then(|s| s.as_str()))).or_else(|| req.params.get("message").and_then(|s| s.as_str())).unwrap_or("");
-                    if !msg.is_empty() { self.broadcast_chat(&Text::plain(msg)); }
-                    Ok(serde_json::json!(true))
-                }
-                "serversettings/max_players" => Ok(serde_json::json!(self.shared.config.max_players)),
-                "serversettings/motd" => Ok(serde_json::json!(self.shared.config.motd)),
-                "serversettings/difficulty" => Ok(serde_json::json!(cmd::commands::world::difficulty(self))),
-                "serversettings/spawn_protection_radius" => Ok(serde_json::json!(self.shared.config.spawn_protection)),
-                "serversettings/pause_when_empty_seconds" => Ok(serde_json::json!(self.shared.config.pause_when_empty_seconds)),
-                "serversettings/status_heartbeat_interval" => Ok(serde_json::json!(self.shared.config.status_heartbeat_interval)),
-                _ => Err((error_code::METHOD_NOT_FOUND, format!("Method not found: {}", req.method))),
-            };
-            let _ = req.reply.send(res);
+            crate::net::services::jsonrpc::dispatch_rpc_with(req, self);
         }
     }
 
@@ -408,6 +393,7 @@ impl Game {
                 self.world.request(ChunkPos::new(sc.x + dx, sc.z + dz));
             }
         }
+        if let Some(net) = &self.net { net.notify_server_started(); }
         let mut next = Instant::now();
         let mut window = std::collections::VecDeque::with_capacity(100);
         while self.running.load(std::sync::atomic::Ordering::Relaxed) {
@@ -426,6 +412,7 @@ impl Game {
                 self.tps = ((window.len() - 1) as f64 / span).min(max_tps);
             }
             cmd::commands::world::record_tick_time(&mut self, took.as_secs_f64() * 1000.0);
+            cmd::commands::misc::profiling::tick(&mut self);
             next += cmd::commands::world::tick_interval(&self);
             let now = Instant::now();
             if now - next > Duration::from_secs(2) {
@@ -433,6 +420,7 @@ impl Game {
             }
             self.wait_until(next);
         }
+        if let Some(net) = &self.net { net.notify_server_shutting_down(); }
         tracing::info!("saving world...");
         for p in self.players.iter_mut().flatten() {
             let pk = out::disconnect(&Text::key("multiplayer.disconnect.server_shutdown"));
@@ -449,6 +437,7 @@ impl Game {
         self.save_all_advancements(true); self.save_all_stats(true);
         crate::playerdata::flush();
         crate::usercache::flush();
+        self.rules.save_sync();
         for dim in rine_world::DimensionId::ALL {
             let loaded_chunks: Vec<ChunkPos> = self.dim_world(dim).chunks.keys().copied().collect();
             for (cp, tags) in entity_data::snapshot_chunk_entities_in(&self.entities, &self.ent_meta, dim, loaded_chunks) {
@@ -617,7 +606,11 @@ impl Game {
             cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
         }
 
-        // 9. disconnects + flush
+        // 9. debug MSPT telemetry + disconnects + flush
+        let tick_ns = t0.elapsed().as_nanos() as i64;
+        for (slot, frame) in self.debug_subscribers.sample_tick_frames(tick_ns, 0, 0, tick_ns) {
+            if let Some(p) = self.player(slot) { p.out.push(frame); }
+        }
         self.flush_players(true);
         cmd::commands::world::end_tick_sprint_work(self);
         mark(7, &mut t);
@@ -799,8 +792,12 @@ impl Game {
         self.unload_idle_chunks();
     }
 
-    #[inline]
-    pub fn world_dir(&self) -> &str { &self.shared.config.world_dir }
+    #[inline] pub fn world_dir(&self) -> &str { &self.shared.config.world_dir }
+    pub(super) fn import_maps_from_store(&mut self, world_dir: &str, max_id: i32) { self.maps.import_from_store(&mut self.cs.world.maps, world_dir, max_id, self.tick); }
+    pub(super) fn export_maps_to_store(&mut self) { self.maps.export_to_store(&mut self.cs.world.maps); }
+    pub(super) fn collect_dirty_maps_for_save(&self, last: &mut Option<i32>, dirty: &mut Vec<(i32, rine_world::level::MapSavedData)>) {
+        self.maps.collect_dirty_for_save(&self.cs.world.maps, last, dirty);
+    }
 
     fn unload_idle_chunks(&mut self) {
         let spawn = ChunkPos::of_block(self.spawn[0] as i32, self.spawn[2] as i32);
@@ -913,6 +910,7 @@ impl Game {
         p.send(out::set_health(p.health, p.food, p.saturation));
         p.op = self.is_op(&p.name);
         let level = self.op_level_of(&p.name);
+        p.net_session.sync_permissions(level, p.info.chat_mode);
         p.send(out::entity_event(eid, 24 + level as i8));
         let tree = self.cmds.packet(level);
         p.out.push(tree);
@@ -920,21 +918,25 @@ impl Game {
         let (rb_s, rb_a) = p.recipe_book.initial_sync_packets(); p.send(rb_s); p.send(rb_a);
         p.send(out::Meta::new(eid).humanoid_arm(15, p.info.main_hand.clamp(0, 1)).byte(16, p.info.skin_parts).finish());
 
-        // tab list: everyone to the newcomer, newcomer to everyone
+        // tab list: everyone to the newcomer (including active chat sessions), newcomer to everyone
         let mut entries = Vec::with_capacity(self.players.len() + 1);
         for o in self.players.iter().flatten() {
-            entries.push(out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: o.ping_ms });
+            entries.push((out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: o.ping_ms }, o.net_session.chat_session_info()));
         }
-        entries.push(out::InfoEntry { uuid: p.uuid, name: &p.name, props: &p.props, gamemode: gm as i32, ping: 0 });
-        let all = out::info_add(&entries);
+        entries.push((out::InfoEntry { uuid: p.uuid, name: &p.name, props: &p.props, gamemode: gm as i32, ping: 0 }, p.net_session.chat_session_info()));
+        let all = out::info_add_with_chat(&entries);
         drop(entries);
         p.send(all);
         let prev_name = crate::usercache::record_login(p.uuid, &p.name);
-        let me = out::frame(out::info_add(&[out::InfoEntry { uuid: p.uuid, name: &p.name, props: &p.props, gamemode: gm as i32, ping: 0 }]));
-        let joined = out::frame(out::system_chat(&join_message(&p.name, prev_name), false));
+        let silent_reconfig = p.info.reconfiguring;
+        let me = out::frame(out::info_add_with_chat(&[(out::InfoEntry { uuid: p.uuid, name: &p.name, props: &p.props, gamemode: gm as i32, ping: 0 }, p.net_session.chat_session_info())]));
+        let joined = (!silent_reconfig).then(|| out::frame(out::system_chat(&join_message(&p.name, prev_name), false)));
         for o in self.players.iter_mut().flatten() {
             o.out.push(me.clone());
-            o.out.push(joined.clone());
+            if let Some(j) = &joined { o.out.push(j.clone()); }
+        }
+        if !silent_reconfig {
+            if let Some(net) = &self.net { net.notify_player_joined(p.uuid, p.name.clone()); }
         }
         plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
         if let Some(d) = &saved {
@@ -952,11 +954,7 @@ impl Game {
         track::equipment_changed(self, slot);
         if let Some(d) = &saved {
             for e in &d.effects {
-                cmd::commands::effect::add_effect(
-                    self,
-                    eid,
-                    cmd::commands::effect::Effect::new(e.id.clone(), e.duration, e.amplifier, e.ambient, e.show_particles, e.show_icon),
-                );
+                cmd::commands::effect::add_effect(self, eid, playerdata::effect_from_data(e));
             }
             if d.absorption > 0.0 || d.fire_ticks > 0 {
                 track::flags_changed(self, slot);
@@ -1132,6 +1130,7 @@ impl Game {
 
             p.op = self.is_op(&p.name);
             let level = self.op_level_of(&p.name);
+            p.net_session.sync_permissions(level, p.info.chat_mode);
             p.send(out::entity_event(eid, 24 + level as i8));
             let tree = self.cmds.packet(level);
             p.out.push(tree);
@@ -1140,7 +1139,10 @@ impl Game {
             p.send(out::Meta::new(eid).humanoid_arm(15, p.info.main_hand.clamp(0, 1)).byte(16, p.info.skin_parts).finish());
 
             let prev_name = crate::usercache::record_login(p.uuid, &p.name);
-            joined_frames.push(out::frame(out::system_chat(&join_message(&p.name, prev_name), false)));
+            if !p.info.reconfiguring {
+                joined_frames.push(out::frame(out::system_chat(&join_message(&p.name, prev_name), false)));
+                if let Some(net) = &self.net { net.notify_player_joined(p.uuid, p.name.clone()); }
+            }
             if let Some(d) = &saved {
                 let xp_pkt = cmd::commands::experience::restore(self, eid, d.xp_level, d.xp_progress, d.xp_total);
                 p.send(xp_pkt);
@@ -1154,35 +1156,15 @@ impl Game {
             return;
         }
 
-        let entries_all: Vec<out::InfoEntry> = prev_slots
-            .iter()
-            .chain(accepted.iter().map(|(s, _, _)| s))
-            .filter_map(|&s| {
-                self.players[s].as_ref().map(|o| out::InfoEntry {
-                    uuid: o.uuid,
-                    name: &o.name,
-                    props: &o.props,
-                    gamemode: o.gamemode as i32,
-                    ping: o.ping_ms,
-                })
-            })
+        let entries_all: Vec<_> = prev_slots.iter().chain(accepted.iter().map(|(s, _, _)| s))
+            .filter_map(|&s| self.players[s].as_ref().map(|o| (out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: o.ping_ms }, o.net_session.chat_session_info())))
             .collect();
-        let all_info = out::frame(out::info_add(&entries_all));
+        let all_info = out::frame(out::info_add_with_chat(&entries_all));
         drop(entries_all);
-
-        let entries_new: Vec<out::InfoEntry> = accepted
-            .iter()
-            .filter_map(|(s, _, _)| {
-                self.players[*s].as_ref().map(|o| out::InfoEntry {
-                    uuid: o.uuid,
-                    name: &o.name,
-                    props: &o.props,
-                    gamemode: o.gamemode as i32,
-                    ping: 0,
-                })
-            })
+        let entries_new: Vec<_> = accepted.iter()
+            .filter_map(|(s, _, _)| self.players[*s].as_ref().map(|o| (out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: 0 }, o.net_session.chat_session_info())))
             .collect();
-        let newcomers_info = out::frame(out::info_add(&entries_new));
+        let newcomers_info = out::frame(out::info_add_with_chat(&entries_new));
         drop(entries_new);
 
         for &pslot in &prev_slots {
@@ -1215,11 +1197,7 @@ impl Game {
             track::equipment_changed(self, slot);
             if let Some(d) = &saved {
                 for e in &d.effects {
-                    cmd::commands::effect::add_effect(
-                        self,
-                        eid,
-                        cmd::commands::effect::Effect::new(e.id.clone(), e.duration, e.amplifier, e.ambient, e.show_particles, e.show_icon),
-                    );
+                    cmd::commands::effect::add_effect(self, eid, playerdata::effect_from_data(e));
                 }
                 if d.absorption > 0.0 || d.fire_ticks > 0 {
                     track::flags_changed(self, slot);
@@ -1262,24 +1240,20 @@ impl Game {
             .world
             .locator_bar_enabled
             .then(|| cmd::commands::world::encode_waypoint_frame(1, p.uuid, "minecraft:default", None, [0, 0, 0]));
+        let silent_reconfig = p.info.is_reconfiguring();
+        if !silent_reconfig {
+            if let Some(net) = &self.net { net.notify_player_left(p.uuid, p.name.clone()); }
+        }
         let left_text = Text::tr("multiplayer.player.left", vec![Text::plain(p.name.clone()).insertion(p.name.clone())]).color("yellow");
         let left = out::frame(out::system_chat(&left_text, false));
         let mut left_plain: Option<Bytes> = None;
         for o in self.players.iter_mut().flatten() {
             o.out.push(rm.clone());
-            if o.tracked.remove(&p.eid) {
-                o.out.push(despawn.clone());
-            }
-            if let Some(wp) = &untrack_wp {
-                o.out.push(wp.clone());
-            }
-            if o.accepts_system(false) {
-                if o.info.chat_colors {
-                    o.out.push(left.clone());
-                } else {
-                    let f = left_plain
-                        .get_or_insert_with(|| out::frame(out::system_chat(&player::strip_chat_colors(&left_text), false)))
-                        .clone();
+            if o.tracked.remove(&p.eid) { o.out.push(despawn.clone()); }
+            if let Some(wp) = &untrack_wp { o.out.push(wp.clone()); }
+            if !silent_reconfig && o.accepts_system(false) {
+                if o.info.chat_colors { o.out.push(left.clone()); } else {
+                    let f = left_plain.get_or_insert_with(|| out::frame(out::system_chat(&player::strip_chat_colors(&left_text), false))).clone();
                     o.out.push(f);
                 }
             }
@@ -1930,6 +1904,21 @@ impl Game {
             actions::interact_armor_stand(self, slot, inv_slot, eid, eye, reach, location, creative); return;
         }
         if actions::interact_vehicle(self, slot, inv_slot, eid, eye, reach, &stack) { return; }
+        if let Some(i) = self.entities.slot_of(eid) {
+            let is_cush = matches!(self.entities.list[i].kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::Cushion(_)));
+            if is_cush || matches!(self.entities.list[i].kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::Interaction(_))) {
+                let (tick, udim, upos) = (self.tick as i64, self.entities.list[i].dim, self.entities.list[i].pos);
+                if let Some((act, snd)) = entity::ai::misc_ent::interact_utility_entity(&mut self.entities.list[i], player_uuid, tick) {
+                    if let Some(s) = snd { track::sound_near_dim(self, udim, s, 7, upos, 1.0, 1.0, None); }
+                    if is_cush && act {
+                        if let Some(peid) = self.player(slot).map(|p| p.eid) {
+                            let _ = entity::ai::effects::mount_entity(&mut self.entities, |id| id == peid, peid, eid);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let Some((target_ty, pos, target_dim, target_alive, is_armor_stand)) = self.entities.get(eid).and_then(|e| {
             let m = e.mid();
             let d2 = (m[0] - eye[0]).powi(2) + (m[1] - eye[1]).powi(2) + (m[2] - eye[2]).powi(2);
@@ -1967,6 +1956,24 @@ impl Game {
         let (tracker_pkts, particle_pkt) = entity::ai::interact_mob::apply_interact_to_entities(&mut self.entities, &mut self.next_eid, &mut self.ent_meta, eid, target_dim, pos, &res);
         for pkt in tracker_pkts { track::send_to_trackers(self, eid, &pkt); }
         if let Some(pkt) = particle_pkt { track::send_near_dim(self, target_dim, pos, 32.0, None, &pkt); }
+        if res.mount_mob {
+            if let Some(peid) = self.player(slot).map(|p| p.eid) {
+                let _ = entity::ai::interact_mob::interact_mob_mount(&mut self.entities, peid, eid);
+            }
+        }
+        if res.leash_toggle {
+            if let Some(peid) = self.player(slot).map(|p| p.eid) {
+                match entity::ai::interact_mob::apply_leash_interact(&mut self.entities, peid, player_uuid, eid) {
+                    Some(true) => self.consume_one_slot(slot, inv_slot),
+                    Some(false) => {
+                        if let Some(lid) = rine_data::get().items.by_name("lead").map(|i| i.id) {
+                            entity::spawn_item_in(self, target_dim, pos, [0.0, 0.2, 0.0], crate::stack::Stack::new(lid, 1), 10);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
         if let Some(snd) = res.sound { track::sound_near_dim(self, target_dim, snd, 7, pos, 1.0, 1.0, None); }
         if let Some(give) = res.give_item { self.give_or_drop_slot(slot, inv_slot, give); }
         else if res.wear_amount > 0 { durability::wear(self, slot, inv_slot, res.wear_amount); }

@@ -636,6 +636,8 @@ pub struct MobRules {
     pub mob_griefing: bool,
     pub in_nether: bool,
     pub dim: rine_world::DimensionId,
+    pub raining: bool,
+    pub has_rider: bool,
 }
 
 impl Default for MobRules {
@@ -648,6 +650,8 @@ impl Default for MobRules {
             mob_griefing: true,
             in_nether: false,
             dim: rine_world::DimensionId::Overworld,
+            raining: false,
+            has_rider: false,
         }
     }
 }
@@ -682,6 +686,7 @@ pub struct MobTickOut {
     pub trigger_skeleton_trap: bool,
     pub wither_spawn_explode: Option<[f64; 3]>, pub wither_spawn_sound: bool, pub wither_break_blocks: bool, pub wither_side_shots: [Option<([f64; 3], [f64; 3], bool)>; 2], pub bubble_surface_pos: Option<[i32; 3]>,
     pub drop_item: Option<(&'static str, u8)>, pub set_block: Option<([i32; 3], u16)>, pub grant_player_effect: Option<(usize, u8, i32, u8)>, pub level_event: Option<(i32, [i32; 3], i32)>,
+    pub enter_hive: Option<[i32; 3]>, pub barter_complete: bool, pub explode_power: Option<f32>, pub dragon_breath_cloud: Option<[f64; 3]>, pub warden_darkness: bool, pub warden_sonic_boom: Option<uuid::Uuid>,
 }
 
 /// Result of `hurt_mob`, handled on the game thread for packets and loot.
@@ -785,12 +790,17 @@ pub fn hurt_mob_with_breach(
         in_water: mob.in_water, in_liquid: mob.in_water || mob.in_lava,
         has_living_attacker: attacker_pos.is_some(),
         is_environmental_panic: matches!(cause, "in_fire" | "on_fire" | "lava" | "drown"),
-        attacker_uuid: None, rng: &mut mob.rng,
+        attacker_uuid: None, cause, rng: &mut mob.rng,
     });
     if hb.cancel {
         return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel };
     }
     final_dmg = (final_dmg - hb.damage_sub).max(0.0) * hb.damage_mult;
+    let is_arrow = matches!(cause, "arrow" | "trident");
+    let is_head = attacker_pos.is_none_or(|ap| ap[1] >= pos[1] + 1.5);
+    if let Some(ddmg) = mob.behavior.ender_dragon_part_damage(is_head, final_dmg, is_arrow, mob.max_health) {
+        final_dmg = ddmg;
+    }
     if let Some((e, d, a)) = hb.grant_self_effect { mob.add_effect(e, d, a); }
     if let Some(s) = mob.behavior.armadillo_state() { mob.armadillo_state = s; }
     if final_dmg <= 0.0 && amount == 0.0 {
@@ -858,9 +868,14 @@ pub fn hurt_mob_with_breach(
     };
 
     let died = if mob.health <= 0.0 && !mob.dead {
-        mob.dead = true;
-        mob.death_time = 0;
-        true
+        if mob.behavior.ender_dragon_start_dying() {
+            mob.health = 1.0;
+            false
+        } else {
+            mob.dead = true;
+            mob.death_time = 0;
+            true
+        }
     } else {
         false
     };
@@ -1121,8 +1136,6 @@ pub fn tick_mob(
                 out.wither_break_blocks = wout.break_blocks;
                 out.wither_side_shots = wout.side_shots;
             }
-        } else if prof.archetype == MobArchetype::Witch && tick % 60 == 0 && mob.health < mob.max_health {
-            mob.health = (mob.health + 4.0).min(mob.max_health);
         } else if prof.archetype == MobArchetype::Villager && mob.golem_cooldown == 0 {
             let needed = if mob.panic_ticks > 0 && tick % 20 == 0 { 3 } else if tick % 200 == 0 { 5 } else { 0 };
             if needed > 0 {
@@ -1190,7 +1203,12 @@ pub fn tick_mob(
         mob.fire_ticks = 0;
     }
     let is_day = is_daytime(day_time);
-    if prof.burns_in_sun && is_day && !mob.in_water && cache.can_see_sky(bx, (pos[1] + eye_height as f64).floor() as i32, bz) {
+    let sun_eligible = if mob_name == "zombie_nautilus" {
+        mob.behavior.nautilus_burns_in_sun(equip::has_sun_helmet(mob.equip.as_deref()), rules.has_rider)
+    } else {
+        prof.burns_in_sun
+    };
+    if sun_eligible && is_day && !mob.in_water && cache.can_see_sky(bx, (pos[1] + eye_height as f64).floor() as i32, bz) {
         if next_f32(&mut mob.rng) * 30.0 < 1.2 {
             // Exact vanilla `Mob.burnUndead`: head slot blocks sun and takes 0..=1 durability wear
             if equip::has_sun_helmet(mob.equip.as_deref()) {
@@ -1338,12 +1356,6 @@ pub fn tick_mob(
                 }
             }
         }
-        "witch" => {
-            if mob.health < mob.max_health * 0.75 && tick % 80 == 0 {
-                mob.health = (mob.health + 4.0).min(mob.max_health);
-                out.sound = Some(("minecraft:entity.witch.drink", 6, 1.0, 1.0));
-            }
-        }
         "enderman" => {
             mob.enderman_angry = mob.target.is_some();
         }
@@ -1406,6 +1418,16 @@ pub fn tick_mob(
     }
 
     // 5d. Deep species-specific behavior state machine (`MobBehavior::tick`)
+    let in_rain_or_snow = rules.raining && cache.can_see_sky(bx, by + 1, bz);
+    let player_standing_on_top = mob_name == "happy_ghast"
+        && players.nearest(*pos, 5.0).is_some_and(|(p, _)| {
+            p.pos[1] >= pos[1] + height - 0.3 && (p.pos[0] - pos[0]).abs() <= width * 0.6 && (p.pos[2] - pos[2]).abs() <= width * 0.6
+        });
+    if let Some(w) = mob.behavior.copper_golem_weather_state() {
+        if i32::from(w) != mob.variant {
+            mob.behavior.copper_golem_set_weather_state(mob.variant.clamp(0, 3) as u8);
+        }
+    }
     let bout = mob.behavior.tick(&mut behaviors::BehaviorTickCtx {
         lookup: cache, eid, ty: mob.ty, mob_name, pos, vel, rot,
         y_head_rot: &mut mob.y_head_rot, y_body_rot: &mut mob.y_body_rot,
@@ -1418,10 +1440,13 @@ pub fn tick_mob(
         rng: &mut mob.rng, nav: &mut mob.nav, move_ctrl: &mut mob.move_ctrl, look_ctrl: &mut mob.look_ctrl,
         players, mobs: mobs_grid, tick, day_time, difficulty,
         mob_griefing: rules.mob_griefing, in_nether: rules.in_nether, height, width,
+        persistence_required: mob.persistence_required, in_rain_or_snow,
+        has_rider: rules.has_rider, player_standing_on_top,
     });
     if let Some(s) = mob.behavior.armadillo_state() { mob.armadillo_state = s; }
     if let Some(s) = mob.behavior.pufferfish_state() { mob.puff_state = s; }
     if let Some(c) = mob.behavior.strider_is_cold() { mob.strider_cold = c; }
+    if let Some(w) = mob.behavior.copper_golem_weather_state() { mob.variant = i32::from(w); }
     if mob_name == "bee" { if mob.behavior.bee_has_nectar() { mob.bee_flags |= behaviors::passive::BEE_FLAG_HAS_NECTAR; } else { mob.bee_flags &= !behaviors::passive::BEE_FLAG_HAS_NECTAR; } }
     if let Some(snd) = bout.sound { out.sound = Some(snd); }
     if let Some(ev) = bout.entity_event { if out.entity_event.is_none() { out.entity_event = Some(ev); } }
@@ -1435,6 +1460,12 @@ pub fn tick_mob(
     if bout.set_block.is_some() { out.set_block = bout.set_block; }
     if bout.grant_player_effect.is_some() { out.grant_player_effect = bout.grant_player_effect; }
     if bout.level_event.is_some() { out.level_event = bout.level_event; }
+    if bout.enter_hive.is_some() { out.enter_hive = bout.enter_hive; }
+    if bout.barter_complete { out.barter_complete = true; }
+    if bout.explode_power.is_some() { out.explode_power = bout.explode_power; }
+    if bout.dragon_breath_cloud.is_some() { out.dragon_breath_cloud = bout.dragon_breath_cloud; }
+    if bout.warden_darkness { out.warden_darkness = true; }
+    if bout.warden_sonic_boom.is_some() { out.warden_sonic_boom = bout.warden_sonic_boom; }
     if let Some((dmg, cause)) = bout.hurt_self {
         if !invulnerable {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, dmg, cause, None, None, tick);
@@ -1468,6 +1499,12 @@ pub fn tick_mob(
         let mut attack_mob_out: Option<(i32, f32, f32)> = None;
         let mut eat_start_out = false;
         let mut teleport_out: Option<[f64; 3]> = None;
+        let mut blaze_charged_out: Option<bool> = None;
+        let mut ghast_charging_out: Option<bool> = None;
+        let mut crossbow_charging_out: Option<bool> = None;
+        let mut goal_level_event: Option<(i32, [i32; 3], i32)> = None;
+        let ghast_explosion_power = mob.behavior.ghast_explosion_power();
+        let blaze_height_offset = mob.behavior.blaze_allowed_height_offset();
         let eye_y = pos[1] + eye_height as f64;
         {
             let mut gm = GoalMob {
@@ -1522,10 +1559,21 @@ pub fn tick_mob(
                 teleport_out: &mut teleport_out,
                 trample_egg_out: &mut out.trample_egg,
                 alert_others_out: &mut out.alert_others,
+                ghast_explosion_power,
+                blaze_height_offset,
+                blaze_charged_out: &mut blaze_charged_out,
+                ghast_charging_out: &mut ghast_charging_out,
+                crossbow_charging_out: &mut crossbow_charging_out,
+                level_event_out: &mut goal_level_event,
             };
             tick_selector(&mut mob.targets, &mut gm, cache, players, mobs_grid, tick, is_day);
             tick_selector(&mut mob.goals, &mut gm, cache, players, mobs_grid, tick, is_day);
         }
+        if let Some(c) = blaze_charged_out { mob.behavior.blaze_set_charged(c); }
+        if let Some(c) = ghast_charging_out { mob.behavior.ghast_set_charging(c); }
+        if let Some(c) = crossbow_charging_out { mob.behavior.set_charging_crossbow(c); }
+        if prof.archetype == MobArchetype::Shulker { mob.behavior.shulker_set_peek(mob.shulker_peek); }
+        if goal_level_event.is_some() && out.level_event.is_none() { out.level_event = goal_level_event; }
 
         if eat_start_out && out.entity_event.is_none() {
             out.entity_event = Some(10); // EntityEvent.EAT_GRASS
@@ -1559,7 +1607,7 @@ pub fn tick_mob(
             if let Some(sb) = mob.nav.take_pending_block_change().or_else(|| mob.nav.step_doors(cache, *pos, prof.can_open_doors)) {
                 if out.set_block.is_none() { out.set_block = Some(sb); }
             }
-            out.path_req = mob.nav.build_request(ent_idx, *pos, width as f32, height as f32, prof);
+            out.path_req = mob.nav.build_request(ent_idx, rules.dim, *pos, width as f32, height as f32, prof);
 
             let baby_speed = if mob.is_baby { prof.baby_speed_mult } else { 1.0 };
             let land_mult = if !mob.in_water { prof.land_speed_mult } else { 1.0 };

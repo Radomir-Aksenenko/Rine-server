@@ -216,16 +216,30 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
             let Some(p) = player else { return false };
             let reg = crate::advancements::registry();
             checks.iter().all(|(adv_id, check)| {
-                let Some(idx) = reg.by_id(adv_id) else { return false };
+                if let Some(idx) = reg.by_id(adv_id) {
+                    return match check {
+                        rine_command::args::selector::AdvancementCheck::Done(expected) => p.advancements.is_done(idx) == *expected,
+                        rine_command::args::selector::AdvancementCheck::Criteria(crits) => {
+                            let Some(def) = reg.get(idx) else { return false };
+                            crits.iter().all(|(cname, expected)| {
+                                def.criteria_names
+                                    .iter()
+                                    .position(|n| n == cname)
+                                    .is_some_and(|ci| p.advancements.has_criterion(idx, ci as u16) == *expected)
+                            })
+                        }
+                    };
+                }
                 match check {
-                    rine_command::args::selector::AdvancementCheck::Done(expected) => p.advancements.is_done(idx) == *expected,
+                    rine_command::args::selector::AdvancementCheck::Done(expected) => {
+                        g.cs.datapack.is_custom_adv_done(p.uuid, adv_id) == Some(*expected)
+                    }
                     rine_command::args::selector::AdvancementCheck::Criteria(crits) => {
-                        let Some(def) = reg.get(idx) else { return false };
+                        if !g.cs.datapack.has_custom_advancement(adv_id) {
+                            return false;
+                        }
                         crits.iter().all(|(cname, expected)| {
-                            def.criteria_names
-                                .iter()
-                                .position(|n| n == cname)
-                                .is_some_and(|ci| p.advancements.has_criterion(idx, ci as u16) == *expected)
+                            g.cs.datapack.has_custom_criterion(p.uuid, adv_id, cname) == Some(*expected)
                         })
                     }
                 }
@@ -233,7 +247,13 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
         }
         Filter::Predicate { id, negated } => {
             let norm = if id.contains(':') { std::borrow::Cow::Borrowed(id.as_str()) } else { std::borrow::Cow::Owned(format!("minecraft:{id}")) };
-            let matched = g.cs.predicates.get(norm.as_ref()).is_some_and(|cond| {
+            let cond = g
+                .cs
+                .datapack
+                .predicates
+                .get(norm.as_ref())
+                .or_else(|| g.cs.predicates.get(norm.as_ref()));
+            let matched = cond.is_some_and(|cond| {
                 let dim = entity_dim(g, eid);
                 let pos = entity_pos(g, eid).unwrap_or([0.0; 3]);
                 eval_predicate(g, dim, pos, Some(eid), cond)
@@ -349,6 +369,25 @@ fn eval_predicate_depth(
     }
     let score_refs: Vec<(&str, i32)> = score_pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let player_profile = player_prof_owned.as_ref().map(|(n, u)| (n.as_str(), *u));
+    let pred_lookup = |name: &str| {
+        if let Some(c) = g.cs.datapack.predicates.get(name).or_else(|| g.cs.predicates.get(name)) {
+            return Some(c);
+        }
+        if !name.contains(':') {
+            let full = format!("minecraft:{name}");
+            return g.cs.datapack.predicates.get(&full).or_else(|| g.cs.predicates.get(&full));
+        }
+        None
+    };
+    let storage_lookup = |id: &str| {
+        if let Some(t) = g.cs.storage.get(id) {
+            return Some(t.clone());
+        }
+        if !id.contains(':') {
+            return g.cs.storage.get(&format!("minecraft:{id}")).cloned();
+        }
+        None
+    };
     let ctx = crate::components::loot_cond::LootEvalCtx {
         tool: tool_tpl.as_ref(),
         block_state,
@@ -365,6 +404,8 @@ fn eval_predicate_depth(
         entity_on_fire,
         entity_is_baby,
         player_profile,
+        storage_lookup: Some(&storage_lookup),
+        predicate_lookup: Some(&pred_lookup),
         ..Default::default()
     };
     let mut rng = g.cs.random.next_world_u32(g.world_seed, g.tick) as u64 ^ (bp[0] as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (bp[2] as u64);
@@ -1052,5 +1093,41 @@ mod tests {
         assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Arbitrary, 2, dist, &mut rng), vec![10, 20]);
         let rand_res = sort_keyed_and_limit(ids, Sort::Random, 3, dist, &mut rng);
         assert_eq!(rand_res.len(), 3);
+    }
+
+    #[test]
+    fn recursive_reference_predicates_and_datapack_advancements_in_selectors() {
+        use crate::components::loot_cond::CompiledCondition;
+        let mut g = crate::game::redstone::game_tests::setup("select-dp-pred-adv");
+        g.cs.datapack.predicates.insert(
+            "demo:is_rain".into(),
+            CompiledCondition::parse(&serde_json::json!({
+                "condition": "minecraft:weather_check",
+                "raining": true
+            })),
+        );
+        g.cs.datapack.predicates.insert(
+            "demo:outer_ref".into(),
+            CompiledCondition::parse(&serde_json::json!({
+                "condition": "minecraft:reference",
+                "name": "demo:is_rain"
+            })),
+        );
+        let outer = g.cs.datapack.predicates.get("demo:outer_ref").unwrap().clone();
+        g.cs.world.weather.rain_level = 0.0;
+        assert!(!eval_predicate(&g, rine_world::DimensionId::Overworld, [0.0, 64.0, 0.0], None, &outer));
+        g.cs.world.weather.rain_level = 1.0;
+        assert!(eval_predicate(&g, rine_world::DimensionId::Overworld, [0.0, 64.0, 0.0], None, &outer));
+
+        // Custom datapack advancement check via DatapackStore
+        let uid = uuid::Uuid::new_v4();
+        g.cs.datapack.advancements.insert(
+            "demo:custom_root".into(),
+            serde_json::json!({ "criteria": { "step": { "trigger": "minecraft:tick" } } }),
+        );
+        assert_eq!(g.cs.datapack.is_custom_adv_done(uid, "demo:custom_root"), Some(false));
+        assert!(g.cs.datapack.grant_custom_criterion(uid, "demo:custom_root", "step"));
+        assert_eq!(g.cs.datapack.is_custom_adv_done(uid, "demo:custom_root"), Some(true));
+        assert_eq!(g.cs.datapack.has_custom_criterion(uid, "demo:custom_root", "step"), Some(true));
     }
 }

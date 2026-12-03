@@ -9,6 +9,7 @@ use rine_command::{CmdError, CmdResult};
 use rine_protocol::text::{click_suggest, hover_text, Text};
 use rine_world::poi::PoiType;
 
+const STRUCTURE_REGISTRY: &str = "minecraft:worldgen/structure";
 const BIOME_REGISTRY: &str = "minecraft:worldgen/biome";
 const POI_REGISTRY: &str = "minecraft:point_of_interest_type";
 const MAX_BIOME_RADIUS: i32 = 6400;
@@ -41,7 +42,24 @@ fn target(x: &Ctx, name: &str) -> CmdResult<ResourceOrTag> {
 fn structure(x: &mut Ctx) -> CmdResult<i32> {
     let r = target(x, "structure")?;
     let query = printable(&r);
-    let wanted = rine_worldgen::structure::engine::resolve_structure_query(&query);
+    let wanted = if r.tag {
+        if let Some(members) = x.g.cs.datapack.tag_members(STRUCTURE_REGISTRY, &r.id) {
+            let mut out = Vec::with_capacity(members.len());
+            for m in members {
+                let resolved = rine_worldgen::structure::engine::resolve_structure_query(m);
+                if resolved.is_empty() {
+                    out.push(m.clone());
+                } else {
+                    out.extend(resolved);
+                }
+            }
+            out
+        } else {
+            rine_worldgen::structure::engine::resolve_structure_query(&query)
+        }
+    } else {
+        rine_worldgen::structure::engine::resolve_structure_query(&query)
+    };
     if wanted.is_empty() {
         return Err(CmdError::tr("commands.locate.structure.invalid", vec![Text::plain(query)]));
     }
@@ -63,8 +81,11 @@ fn structure(x: &mut Ctx) -> CmdResult<i32> {
     Ok(dist)
 }
 
-fn poi_matches(r: &ResourceOrTag, pt: PoiType) -> bool {
+fn poi_matches(r: &ResourceOrTag, dyn_members: Option<&[String]>, pt: PoiType) -> bool {
     if r.tag {
+        if let Some(members) = dyn_members {
+            return members.iter().any(|m| m == pt.id());
+        }
         let bare = pt.id().strip_prefix("minecraft:").unwrap_or(pt.id());
         let tag = r.id.strip_prefix("minecraft:").unwrap_or(&r.id);
         rine_data::get().registries.tag_contains(POI_REGISTRY, tag, bare)
@@ -78,10 +99,15 @@ fn poi(x: &mut Ctx) -> CmdResult<i32> {
     let src = x.src.pos;
     let origin = (src[0].floor() as i32, src[1].floor() as i32, src[2].floor() as i32);
     let dim = x.src.dim_id();
+    let dyn_members: Option<Vec<String>> = if r.tag {
+        x.g.cs.datapack.tag_members(POI_REGISTRY, &r.id).map(|s| s.to_vec())
+    } else {
+        None
+    };
     let found = x
         .g
         .dim_world_mut(dim)
-        .locate_poi(|pt| poi_matches(&r, pt), origin, POI_SEARCH_RADIUS);
+        .locate_poi(|pt| poi_matches(&r, dyn_members.as_deref(), pt), origin, POI_SEARCH_RADIUS);
     let Some(rec) = found else {
         return Err(CmdError::tr("commands.locate.poi.not_found", vec![Text::plain(printable(&r))]));
     };
@@ -101,17 +127,15 @@ fn poi(x: &mut Ctx) -> CmdResult<i32> {
     Ok(dist)
 }
 
-/// Biome ids (synced registry ids) that match the target.
-fn matching_biomes(r: &ResourceOrTag) -> Vec<bool> {
+/// Biome ids (synced registry ids) that match the target (consulting dynamic datapack tags first).
+fn matching_biomes(dp: &crate::game::cmd::datapack_store::DatapackStore, r: &ResourceOrTag) -> Vec<bool> {
     let data = rine_data::get();
     let reg = data.registries.synced(BIOME_REGISTRY);
     let mut ok = vec![false; 256];
     for (id, slot) in ok.iter_mut().enumerate() {
         let Some(name) = reg.name(id as u32) else { continue };
-        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
         *slot = if r.tag {
-            let tag = r.id.strip_prefix("minecraft:").unwrap_or(&r.id);
-            data.registries.tag_contains(BIOME_REGISTRY, tag, bare)
+            dp.tag_contains(BIOME_REGISTRY, &r.id, name)
         } else {
             name == r.id
         };
@@ -121,7 +145,7 @@ fn matching_biomes(r: &ResourceOrTag) -> Vec<bool> {
 
 fn biome(x: &mut Ctx) -> CmdResult<i32> {
     let r = target(x, "biome")?;
-    let ok = matching_biomes(&r);
+    let ok = matching_biomes(&x.g.cs.datapack, &r);
     let src = x.src.pos;
     let origin = [src[0].floor() as i32, src[1].floor() as i32, src[2].floor() as i32];
     let dim = x.src.dim_id();
@@ -208,5 +232,20 @@ mod tests {
         let (ok_poi, dist) = run_console(&mut g, "locate poi minecraft:home");
         assert!(ok_poi, "/locate poi minecraft:home must find placed bed");
         assert!(dist <= 256);
+
+        // Dynamic datapack #biome and #poi tags are consulted by `/locate`.
+        g.cs.datapack
+            .dynamic_tags
+            .entry(super::BIOME_REGISTRY.into())
+            .or_default()
+            .insert("demo:custom_plains".into(), vec!["minecraft:plains".into()]);
+        g.cs.datapack
+            .dynamic_tags
+            .entry(super::POI_REGISTRY.into())
+            .or_default()
+            .insert("demo:custom_beds".into(), vec!["minecraft:home".into()]);
+        g.cmds.set_dynamic_registries(g.cs.datapack.build_parse_overlay());
+        assert!(run_console(&mut g, "locate biome #demo:custom_plains").0);
+        assert!(run_console(&mut g, "locate poi #demo:custom_beds").0);
     }
 }

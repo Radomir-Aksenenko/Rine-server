@@ -322,7 +322,7 @@ pub trait WireEvalHost {
     /// Non-wire block signal into `pos` (`RedstoneWireEvaluator.getBlockSignal`).
     fn block_signal(&mut self, pos: BlockPos) -> u8;
     fn set_wire_power(&mut self, pos: BlockPos, state: u16, power: u8, skip_wire_shape: bool);
-    fn notify_neighbor(&mut self, pos: BlockPos);
+    fn notify_neighbor(&mut self, pos: BlockPos, orientation: Orientation);
     fn rand_orientation_index(&mut self) -> u8;
 }
 
@@ -393,13 +393,13 @@ impl ExperimentalWireEvaluator {
                     let npos = wire_pos.offset(dx, dy, dz);
                     let nstate = host.get_block(npos);
                     let n_orient = orientation.with_front_preserve_up(dir);
-                    host.notify_neighbor(npos);
+                    host.notify_neighbor(npos, n_orient);
                     if host.is_conductor(nstate, npos) {
                         let back = opposite(dir);
                         for d2 in n_orient.directions() {
                             if d2 != back {
                                 let (sx, sy, sz) = step(d2);
-                                host.notify_neighbor(npos.offset(sx, sy, sz));
+                                host.notify_neighbor(npos.offset(sx, sy, sz), n_orient.with_front_preserve_up(d2));
                             }
                         }
                     }
@@ -612,12 +612,13 @@ mod tests {
     struct WireWorld {
         /// 0 = air, 1..=16 = wire with power (v - 1), 100 = conductor, 200 = power source (15)
         cells: AHashMap<BlockPos, u16>,
-        notified: Vec<BlockPos>,
+        notified: Vec<(BlockPos, Orientation)>,
+        shape_flags: Vec<(BlockPos, bool)>,
     }
 
     impl WireWorld {
         fn new() -> Self {
-            Self { cells: AHashMap::new(), notified: Vec::new() }
+            Self { cells: AHashMap::new(), notified: Vec::new(), shape_flags: Vec::new() }
         }
         fn put_wire(&mut self, p: BlockPos, power: u8) {
             self.cells.insert(p, 1 + u16::from(power));
@@ -655,11 +656,12 @@ mod tests {
             }
             0
         }
-        fn set_wire_power(&mut self, pos: BlockPos, _state: u16, power: u8, _skip_wire_shape: bool) {
+        fn set_wire_power(&mut self, pos: BlockPos, _state: u16, power: u8, skip_wire_shape: bool) {
             self.cells.insert(pos, 1 + u16::from(power));
+            self.shape_flags.push((pos, skip_wire_shape));
         }
-        fn notify_neighbor(&mut self, pos: BlockPos) {
-            self.notified.push(pos);
+        fn notify_neighbor(&mut self, pos: BlockPos, orientation: Orientation) {
+            self.notified.push((pos, orientation));
         }
         fn rand_orientation_index(&mut self) -> u8 {
             Orientation::of(UP, NORTH, SideBias::Left).index()
@@ -675,16 +677,23 @@ mod tests {
         for x in 0..=4 {
             w.put_wire(BlockPos::new(x, 0, 0), 0);
         }
-        eval.update_power_strength(&mut w, BlockPos::new(0, 0, 0), Some(Orientation::of(UP, EAST, SideBias::Left)), false);
+        eval.update_power_strength(&mut w, BlockPos::new(0, 0, 0), Some(Orientation::of(UP, EAST, SideBias::Left)), true);
         assert_eq!(w.power_of(BlockPos::new(0, 0, 0)), 15);
         assert_eq!(w.power_of(BlockPos::new(4, 0, 0)), 11);
+        // Initial wire emits shape updates when shape_update_initial=true; downstream wires skip them
+        assert_eq!(w.shape_flags[0], (BlockPos::new(0, 0, 0), false));
+        assert!(w.shape_flags[1..].iter().all(|&(_, skip)| skip));
+        // Neighbor notifications carry front-preserved orientation toward the notified neighbor
+        assert!(w.notified.iter().any(|&(p, o)| p == BlockPos::new(1, 0, 0) && o.front() == EAST));
 
         // Add source B at x=5 and remove source A at x=-1: wire must turn off from A then relight from B
+        w.shape_flags.clear();
         w.put_source(BlockPos::new(5, 0, 0));
         w.cells.remove(&BlockPos::new(-1, 0, 0));
         eval.update_power_strength(&mut w, BlockPos::new(0, 0, 0), Some(Orientation::of(UP, EAST, SideBias::Left)), false);
         assert_eq!(w.power_of(BlockPos::new(4, 0, 0)), 15);
         assert_eq!(w.power_of(BlockPos::new(0, 0, 0)), 11);
+        assert!(w.shape_flags.iter().all(|&(_, skip)| skip));
         assert!(!w.notified.is_empty());
     }
 }

@@ -48,6 +48,9 @@ struct LightDone {
     version: u64,
     complete: bool,
     sections: Vec<(Option<Arc<[u8; 2048]>>, Option<Arc<[u8; 2048]>>)>,
+    extreme_light: [Option<Arc<[u8; 2048]>>; 4],
+    sky_light_sources: [i16; 256],
+    sky_sources_version: u64,
     frame: Option<Bytes>,
 }
 
@@ -258,6 +261,7 @@ pub struct World {
     poi: rine_world::PoiManager,
     /// Vanilla 26.3 `TicketStorage` + `DistanceManager` (`FULL` / `BLOCK_TICKING` / `ENTITY_TICKING`).
     tickets: rine_world::DistanceManager,
+    simulation_distance: i32,
     /// Vanilla 26.3 per-dimension `Raids` SavedData state (`raids.dat`).
     raids: rine_world::saved::RaidsStore,
     /// Active End Gateway BE positions in loaded chunks mapped to `teleportCooldown` (0 = ready).
@@ -390,30 +394,29 @@ impl World {
         Self::new_dim(seed, dir, vanilla_vegetation, DimensionId::Overworld)
     }
 
-    /// Creates the Overworld with Vanilla 26.3 `level-type` (`minecraft:normal`, `minecraft:flat`,
-    /// `minecraft:debug_all_block_states`, `minecraft:amplified`, `minecraft:large_biomes`,
-    /// `minecraft:single_biome_surface`, `minecraft:caves`, `minecraft:floating_islands`).
+    /// Creates the Overworld with Vanilla 26.3 `level-type` and default `WorldOptions`.
     pub fn new_overworld(seed: i64, dir: &str, vanilla_vegetation: bool, level_type: &str, generator_settings: &str) -> Self {
+        Self::new_overworld_with_options(seed, dir, vanilla_vegetation, level_type, generator_settings, rine_world::gen::presets::WorldOptions::default())
+    }
+
+    /// Creates the Overworld with Vanilla 26.3 `level-type` and explicit `WorldOptions` (`generate_structures`, `bonus_chest`).
+    pub fn new_overworld_with_options(
+        seed: i64, dir: &str, vanilla_vegetation: bool, level_type: &str, generator_settings: &str,
+        options: rine_world::gen::presets::WorldOptions,
+    ) -> Self {
         let lt = level_type.trim().to_ascii_lowercase();
         let short = lt.strip_prefix("minecraft:").unwrap_or(&lt);
         let generator = match short {
-            "flat" => Generator::flat(rine_world::gen::presets::FlatLevelGeneratorSettings::from_server_settings(generator_settings)),
+            "flat" => Generator::flat_with_options(seed, rine_world::gen::presets::FlatLevelGeneratorSettings::from_server_settings(generator_settings), options),
             "debug_all_block_states" | "debug" => Generator::debug(),
             _ => match rine_worldgen::WorldPreset::from_level_type(short) {
                 Some(preset) if preset != rine_worldgen::WorldPreset::Normal => {
                     let fixed = (preset == rine_worldgen::WorldPreset::SingleBiomeSurface)
                         .then(|| rine_world::gen::presets::parse_single_biome(generator_settings))
                         .flatten();
-                    Generator::for_overworld_preset(
-                        seed,
-                        vanilla_vegetation,
-                        Some(dir),
-                        preset,
-                        fixed.as_deref(),
-                        rine_world::gen::presets::WorldOptions::default(),
-                    )
+                    Generator::for_overworld_preset(seed, vanilla_vegetation, Some(dir), preset, fixed.as_deref(), options)
                 }
-                _ => Generator::for_dim(seed, vanilla_vegetation, dir, DimensionId::Overworld),
+                _ => Generator::for_dim_with_options(seed, vanilla_vegetation, dir, DimensionId::Overworld, options),
             },
         };
         Self::with_generator(generator, dir, DimensionId::Overworld)
@@ -430,8 +433,11 @@ impl World {
     }
 
     pub fn new_dim(seed: i64, dir: &str, vanilla_vegetation: bool, dim: DimensionId) -> Self {
-        let generator = Generator::for_dim(seed, vanilla_vegetation, dir, dim);
-        Self::with_generator(generator, dir, dim)
+        Self::new_dim_with_options(seed, dir, vanilla_vegetation, dim, rine_world::gen::presets::WorldOptions::default())
+    }
+
+    pub fn new_dim_with_options(seed: i64, dir: &str, vanilla_vegetation: bool, dim: DimensionId, options: rine_world::gen::presets::WorldOptions) -> Self {
+        Self::with_generator(Generator::for_dim_with_options(seed, vanilla_vegetation, dir, dim, options), dir, dim)
     }
 
     fn with_generator(generator: Generator, dir: &str, dim: DimensionId) -> Self {
@@ -439,54 +445,24 @@ impl World {
         let (light_tx, light_rx) = crossbeam_channel::unbounded();
         let init_cap = if dim == DimensionId::Overworld { 16384 } else { 256 };
         Self {
-            dim,
-            chunks: AHashMap::with_capacity(init_cap),
-            viewer_idx: AHashMap::new(),
-            pending: AHashSet::new(),
-            saving: Default::default(),
-            persisting: Default::default(),
-            gen_queue: Default::default(),
-            anchors: Vec::new(),
-            anchor_dedup: Vec::new(),
-            prepared_tick: AHashSet::new(),
-            tx,
-            rx,
+            dim, chunks: AHashMap::with_capacity(init_cap), viewer_idx: AHashMap::new(), pending: AHashSet::new(),
+            saving: Default::default(), persisting: Default::default(), gen_queue: Default::default(),
+            anchors: Vec::new(), anchor_dedup: Vec::new(), prepared_tick: AHashSet::new(), tx, rx,
             generator: Arc::new(generator),
             store: Arc::new(RegionStore::open_dim(dir, dim)),
             entity_store: Arc::new(rine_world::anvil::AnvilStore::open_entities_dim(dir, dim)),
-            saving_entities: Default::default(),
-            entity_loaded: Vec::new(),
-            newly_generated: Vec::new(),
-            entity_nonempty_on_disk: AHashSet::new(),
-            changes: AHashMap::new(),
-            touched: Vec::new(),
-            fluid_touched: Vec::new(),
-            wake: Vec::new(),
-            fluids: Default::default(),
-            redstone: Default::default(),
-            rs_events: Vec::new(),
-            be_removed: Vec::new(),
-            be_added: Vec::new(),
-            sculk_changed: Vec::new(),
-            rs_mute: false,
-            rs_time: 0,
-            rs_loaded: Vec::new(),
-            lightning_rods: AHashMap::new(),
-            brushable: AHashMap::new(),
-            poi: rine_world::PoiManager::open(dir, dim),
-            tickets: rine_world::DistanceManager::new(),
-            raids: rine_world::saved::RaidsStore::default(),
-            end_gateways: AHashMap::new(),
-            light_engine: rine_world::light_engine::LevelLightEngine::new(),
-            inc_light_chunks: AHashSet::new(),
-            relight: AHashSet::new(),
-            relight_scratch: Vec::new(),
-            light_jobs: AHashSet::new(),
-            light_tx,
-            light_rx,
-            light_buf: BytesMut::new(),
-            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            next_uid: 0,
+            saving_entities: Default::default(), entity_loaded: Vec::new(), newly_generated: Vec::new(),
+            entity_nonempty_on_disk: AHashSet::new(), changes: AHashMap::new(), touched: Vec::new(),
+            fluid_touched: Vec::new(), wake: Vec::new(), fluids: Default::default(), redstone: Default::default(),
+            rs_events: Vec::new(), be_removed: Vec::new(), be_added: Vec::new(), sculk_changed: Vec::new(),
+            rs_mute: false, rs_time: 0, rs_loaded: Vec::new(), lightning_rods: AHashMap::new(),
+            brushable: AHashMap::new(), poi: rine_world::PoiManager::open(dir, dim),
+            tickets: rine_world::DistanceManager::new(), simulation_distance: 10,
+            raids: rine_world::saved::RaidsStore::default(), end_gateways: AHashMap::new(),
+            light_engine: rine_world::light_engine::LevelLightEngine::new(), inc_light_chunks: AHashSet::new(),
+            relight: AHashSet::new(), relight_scratch: Vec::new(), light_jobs: AHashSet::new(),
+            light_tx, light_rx, light_buf: BytesMut::new(),
+            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)), next_uid: 0,
         }
     }
 
@@ -580,6 +556,9 @@ impl World {
     pub fn tick_tickets(&mut self) -> bool { self.tickets.tick() }
     pub fn add_portal_ticket(&mut self, pos: ChunkPos) { self.tickets.add_portal_ticket(pos); }
     pub fn add_ender_pearl_ticket(&mut self, pos: ChunkPos) { self.tickets.add_ender_pearl_ticket(pos); }
+    pub fn set_dragon_ticket(&mut self, pos: ChunkPos, active: bool) { self.tickets.set_dragon_ticket(pos, active); }
+    #[inline]
+    pub fn set_simulation_distance(&mut self, sim_dist: i32) { self.simulation_distance = sim_dist.clamp(2, 32); }
     pub fn set_forced_ticket(&mut self, pos: ChunkPos, forced: bool) -> bool { self.tickets.set_chunk_forced(pos, forced) }
     #[inline]
     pub fn full_chunk_status(&mut self, pos: ChunkPos) -> rine_world::FullChunkStatus { self.tickets.full_status(pos) }
@@ -636,32 +615,39 @@ impl World {
         }
         self.pending.remove(&pos);
         let in_flight = self.saving.lock().get(&pos).map(|e| e.snap.materialize());
-        let (mut chunk, block_ticks) = match in_flight.or_else(|| self.store.load(pos)) {
+        let (mut chunk, block_ticks, gen_ents, is_new) = match in_flight.or_else(|| self.store.load(pos)) {
             Some(mut c) => {
                 if c.status != rine_world::ChunkStatus::Full || c.below_zero_retrogen.is_some() {
                     let gen = &self.generator;
                     c = rine_world::chunk_pyramid::ProtoChunk::from_chunk(c).upgrade_to_full(|p| gen.generate(p));
                 }
                 c.dirty = false;
-                (c, Vec::new())
+                (c, Vec::new(), Vec::new(), false)
             }
             None => {
                 let (mut c, ticks, gen_ents) = self.generator.generate_full(pos);
-                // Single-chunk initial light only; keep `light_complete = false` so 3x3 cross-chunk
-                // lighting runs once all 8 neighbors are present (prevents chunk-border light seams).
                 rine_world::light::light_chunk(&mut c);
                 self.store.save(&c);
                 c.dirty = false;
                 if self.generator.saves_generated() {
                     self.generator.chunk_saved(pos);
                 }
-                if !gen_ents.is_empty() {
-                    self.entity_nonempty_on_disk.insert(pos);
-                    self.entity_loaded.push((pos, gen_ents));
-                }
-                (c, ticks)
+                (c, ticks, gen_ents, true)
             }
         };
+        let in_flight_ents = self.saving_entities.lock().get(&pos).map(|v| (**v).clone());
+        let mut ents = in_flight_ents
+            .or_else(|| self.entity_store.load_raw_nbt(pos).map(|t| super::entity_data::decode_entity_chunk_nbt(&t)))
+            .unwrap_or_default();
+        if !gen_ents.is_empty() { ents.extend(gen_ents); }
+        if !ents.is_empty() {
+            self.entity_nonempty_on_disk.insert(pos);
+            self.entity_loaded.push((pos, ents));
+        }
+        if is_new {
+            self.poi.check_consistency_with_blocks(&chunk);
+            self.newly_generated.push(pos);
+        }
         if !chunk.light_complete {
             rine_world::light::light_chunk(&mut chunk);
         }
@@ -812,8 +798,12 @@ impl World {
         self.anchors.clear();
         self.anchors.extend_from_slice(&self.anchor_dedup);
         self.gen_queue.update_anchors(&self.anchors);
-        let sim_dist = self.anchors.iter().map(|&(_, r)| r).max().unwrap_or(10);
-        self.tickets.update_player_tickets(&self.anchors, sim_dist);
+        self.tickets.update_player_tickets(&self.anchors, self.simulation_distance);
+    }
+
+    pub fn update_player_anchors_with_sim(&mut self, anchors: &[(ChunkPos, i32)], sim_dist: i32) {
+        self.set_simulation_distance(sim_dist);
+        self.update_player_anchors(anchors);
     }
 
     /// Ask for a chunk to be loaded or generated on the priority `GEN_POOL`.
@@ -1340,6 +1330,13 @@ impl World {
                 s.sky = sky;
                 s.block_light = bl;
             }
+            let [bl_b, bl_a, sky_b, sky_a] = done.extreme_light;
+            slot.chunk.block_light_below = bl_b;
+            slot.chunk.block_light_above = bl_a;
+            slot.chunk.sky_light_below = sky_b;
+            slot.chunk.sky_light_above = sky_a;
+            slot.chunk.sky_light_sources = done.sky_light_sources;
+            slot.chunk.sky_sources_version = done.sky_sources_version;
             slot.chunk.light_complete = done.complete;
             // light is stored with the chunk; a save between the block change and this
             // result must not leave the old light on disk
@@ -1400,8 +1397,10 @@ impl World {
                     rine_world::light::light_chunk_with_neighbors(&mut tmp, &nb_refs);
                     let complete = tmp.light_complete;
                     let frame = Some(encode_chunk_frame(&tmp));
+                    let extreme_light = [tmp.block_light_below, tmp.block_light_above, tmp.sky_light_below, tmp.sky_light_above];
+                    let (sky_light_sources, sky_sources_version) = (tmp.sky_light_sources, tmp.sky_sources_version);
                     let sections = tmp.sections.into_iter().map(|s| (s.sky, s.block_light)).collect();
-                    let _ = tx.send(LightDone { pos: cp, uid, version, complete, sections, frame });
+                    let _ = tx.send(LightDone { pos: cp, uid, version, complete, sections, extreme_light, sky_light_sources, sky_sources_version, frame });
                 });
             }
         }
@@ -1419,15 +1418,10 @@ impl World {
                 victims.push(*p);
             }
         }
-        if self.dim == DimensionId::Overworld {
-            super::blockinv::mark_dirty_all(self);
-        }
+        let dim = self.dim;
+        super::blockinv::mark_dirty_all_in(dim, self);
         for &p in &victims {
-            let containers = if self.dim == DimensionId::Overworld {
-                super::blockinv::snapshot_and_forget_chunk(p)
-            } else {
-                super::blockinv::ChunkContainerSnap::default()
-            };
+            let containers = super::blockinv::snapshot_and_forget_chunk_in(dim, p);
             self.viewer_idx.remove(&p);
             self.lightning_rods.remove(&p);
             if let Some(mut s) = self.chunks.remove(&p) {
@@ -1458,9 +1452,10 @@ impl World {
         enqueue_chunk_save(snap, false, self.store.clone(), self.saving.clone(), self.generator.clone());
     }
 
-    /// Saves the changed chunks, then writes the decoration frontier on `IO_SAVE_POOL`.
+    /// Saves the changed chunks, flushes POIs, and writes the decoration frontier on `IO_SAVE_POOL`.
     pub fn save_all(&mut self) {
         self.save_chunks();
+        let _ = self.poi.flush_all();
         if self.persisting.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
@@ -1526,10 +1521,8 @@ impl World {
     }
 
     pub(super) fn save_chunks(&mut self) {
-        let is_overworld = self.dim == DimensionId::Overworld;
-        if is_overworld {
-            super::blockinv::mark_dirty_all(self);
-        }
+        let dim = self.dim;
+        super::blockinv::mark_dirty_all_in(dim, self);
         let mut snaps = Vec::new();
         let last_update = self.rs_time as i64;
         for (&cp, s) in self.chunks.iter_mut() {
@@ -1538,23 +1531,14 @@ impl World {
             if s.chunk.dirty || !bt.is_empty() || !ft.is_empty() {
                 s.chunk.dirty = false;
                 s.chunk.last_update = last_update;
-                let containers = if is_overworld {
-                    super::blockinv::snapshot_chunk(cp)
-                } else {
-                    super::blockinv::ChunkContainerSnap::default()
-                };
+                let containers = super::blockinv::snapshot_chunk_in(dim, cp);
                 let mut snap_chunk = Chunk::clone(&s.chunk);
                 snap_chunk.block_ticks = bt;
                 snap_chunk.fluid_ticks = ft;
-                snaps.push(Arc::new(PendingChunkSave {
-                    chunk: snap_chunk,
-                    containers,
-                }));
+                snaps.push(Arc::new(PendingChunkSave { chunk: snap_chunk, containers }));
             }
         }
-        for c in snaps {
-            self.queue_save(c);
-        }
+        for c in snaps { self.queue_save(c); }
     }
 
     /// Vanilla `ServerChunkCache.tickSpawningChunk`: increments `chunk.inhabited_time`

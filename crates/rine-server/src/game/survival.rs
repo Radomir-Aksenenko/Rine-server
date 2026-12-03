@@ -308,7 +308,7 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
             let pk = p.inventory_packet();
             p.send(pk);
         }
-        g.award_stat(slot, crate::stats::StatKey::new(crate::stats::TYPE_USED, empty_id), 1);
+        g.award_stat(slot, crate::stats::StatKey::used(empty_id), 1);
         super::track::sound_near(g, "minecraft:ui.cartography_table.take_result", 7, pos, 1.0, 1.0, None);
         super::track::equipment_changed(g, slot);
         if let Some(drop_stack) = overflow {

@@ -115,6 +115,9 @@ pub struct DatapackStore {
     // --- Dynamic Tags (all 34 tag registries) ---
     /// `canonical_registry_id ("minecraft:block")` -> `tag_id ("ns:name")` -> resolved element ids.
     pub dynamic_tags: AHashMap<String, AHashMap<String, Vec<String>>>,
+
+    /// Per-player granted criteria for custom datapack advancements (`player_uuid -> adv_id -> criteria`).
+    pub custom_adv_progress: AHashMap<uuid::Uuid, AHashMap<String, AHashSet<String>>>,
 }
 
 impl DatapackStore {
@@ -147,13 +150,100 @@ impl DatapackStore {
         }
     }
 
-    /// Installs the store fields from a completed snapshot (keeps `pending_reload` cleared).
+    /// Installs the store fields from a completed snapshot (keeps `pending_reload` cleared
+    /// and preserves custom datapack advancement progress across reloads).
     pub fn install(&mut self, mut snap_store: DatapackStore, available: Vec<Pack>, selected: Vec<Pack>) {
         snap_store.available_packs = available;
         snap_store.selected_packs = selected;
         snap_store.packs_cached = true;
         snap_store.pending_reload = None;
+        snap_store.custom_adv_progress = std::mem::take(&mut self.custom_adv_progress);
         *self = snap_store;
+    }
+
+    /// Returns resolved members of a dynamically loaded datapack tag (`data/<ns>/tags/<reg>/<id>.json`),
+    /// if present in this store.
+    pub fn tag_members(&self, registry: &str, tag: &str) -> Option<&[String]> {
+        let norm_reg = norm_id(registry);
+        let norm_tag = norm_id(tag);
+        self.dynamic_tags
+            .get(norm_reg.as_ref())?
+            .get(norm_tag.as_ref())
+            .map(Vec::as_slice)
+    }
+
+    /// Returns `true` if `id` (with or without `minecraft:` prefix) is a loaded datapack advancement.
+    pub fn has_custom_advancement(&self, id: &str) -> bool {
+        let norm = norm_id(id);
+        self.advancements.contains_key(norm.as_ref())
+    }
+
+    /// Evaluates whether `player` has completed custom datapack advancement `id`.
+    /// Returns `None` if `id` is not present in `self.advancements`.
+    pub fn is_custom_adv_done(&self, player: uuid::Uuid, id: &str) -> Option<bool> {
+        let norm = norm_id(id);
+        let def = self.advancements.get(norm.as_ref())?;
+        let obtained = self
+            .custom_adv_progress
+            .get(&player)
+            .and_then(|m| m.get(norm.as_ref()));
+        let Some(crits) = def.get("criteria").and_then(serde_json::Value::as_object) else {
+            return Some(false);
+        };
+        if crits.is_empty() {
+            return Some(false);
+        }
+        if let Some(reqs) = def.get("requirements").and_then(serde_json::Value::as_array) {
+            let done = !reqs.is_empty()
+                && reqs.iter().all(|grp| {
+                    grp.as_array().is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .any(|c| obtained.is_some_and(|set| set.contains(c)))
+                    })
+                });
+            Some(done)
+        } else {
+            let done = crits.keys().all(|c| obtained.is_some_and(|set| set.contains(c)));
+            Some(done)
+        }
+    }
+
+    /// Evaluates whether `player` has obtained `criterion` on custom datapack advancement `id`.
+    /// Returns `None` if `id` or `criterion` does not exist in `self.advancements`.
+    pub fn has_custom_criterion(&self, player: uuid::Uuid, id: &str, criterion: &str) -> Option<bool> {
+        let norm = norm_id(id);
+        let def = self.advancements.get(norm.as_ref())?;
+        let crits = def.get("criteria").and_then(serde_json::Value::as_object)?;
+        if !crits.contains_key(criterion) {
+            return None;
+        }
+        let has = self
+            .custom_adv_progress
+            .get(&player)
+            .and_then(|m| m.get(norm.as_ref()))
+            .is_some_and(|set| set.contains(criterion));
+        Some(has)
+    }
+
+    /// Grants `criterion` on custom datapack advancement `id` for `player`.
+    pub fn grant_custom_criterion(&mut self, player: uuid::Uuid, id: &str, criterion: &str) -> bool {
+        let norm = norm_id(id).into_owned();
+        let valid = self
+            .advancements
+            .get(&norm)
+            .and_then(|d| d.get("criteria"))
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|c| c.contains_key(criterion));
+        if !valid {
+            return false;
+        }
+        self.custom_adv_progress
+            .entry(player)
+            .or_default()
+            .entry(norm)
+            .or_default()
+            .insert(criterion.to_string())
     }
 
     /// Checks whether `entry` belongs to `#tag` in `registry`, consulting dynamic
@@ -344,6 +434,219 @@ impl DatapackStore {
         }
         crate::out::update_tags(&payload)
     }
+
+    /// Encodes a full reset Play-phase `C_UPDATE_ADVANCEMENTS` packet (`ClientboundUpdateAdvancementsPacket`)
+    /// combining vanilla advancements + player progress with custom datapack advancements for `/reload`.
+    pub fn encode_play_update_advancements(
+        &self,
+        pa: &crate::advancements::PlayerAdvancements,
+        player_uuid: uuid::Uuid,
+    ) -> BytesMut {
+        let reg = crate::advancements::registry();
+        let vanilla_visible: Vec<u16> = reg
+            .defs
+            .iter()
+            .filter(|def| {
+                def.display.as_ref().is_some_and(|d| !d.hidden || pa.is_done(def.idx))
+                    || pa.has_progress(def.idx)
+            })
+            .map(|def| def.idx)
+            .collect();
+        let mut custom_ids: Vec<&String> = self
+            .advancements
+            .keys()
+            .filter(|id| reg.by_id(id).is_none())
+            .collect();
+        custom_ids.sort_unstable();
+
+        let vanilla_prog: Vec<u16> = vanilla_visible
+            .iter()
+            .copied()
+            .filter(|&idx| pa.has_progress(idx))
+            .collect();
+        let player_custom = self.custom_adv_progress.get(&player_uuid);
+        let custom_prog: Vec<&String> = custom_ids
+            .iter()
+            .copied()
+            .filter(|id| player_custom.and_then(|m| m.get(*id)).is_some_and(|s| !s.is_empty()))
+            .collect();
+
+        rine_protocol::frame::packet(rine_protocol::ids::play::C_UPDATE_ADVANCEMENTS, |b| {
+            b.w_bool(true); // reset = true on reload
+            b.w_varint((vanilla_visible.len() + custom_ids.len()) as i32);
+            for &idx in &vanilla_visible {
+                let def = &reg.defs[idx as usize];
+                b.w_str(&def.id);
+                match &def.parent_id {
+                    Some(p) => {
+                        b.w_bool(true);
+                        b.w_str(p);
+                    }
+                    None => b.w_bool(false),
+                }
+                match &def.display {
+                    Some(d) => {
+                        b.w_bool(true);
+                        d.title_nbt.write_network(b);
+                        d.desc_nbt.write_network(b);
+                        crate::components::write_item_stack_template(
+                            b,
+                            d.icon.item,
+                            d.icon.count,
+                            d.icon.damage,
+                            d.icon.patch.as_deref(),
+                        );
+                        b.w_varint(d.frame as i32);
+                        let mut flags = 0i32;
+                        if d.background.is_some() {
+                            flags |= 1;
+                        }
+                        if d.show_toast {
+                            flags |= 2;
+                        }
+                        if d.hidden {
+                            flags |= 4;
+                        }
+                        b.w_i32(flags);
+                        if let Some(bg) = &d.background {
+                            b.w_str(bg);
+                        }
+                    }
+                    None => b.w_bool(false),
+                }
+                b.w_varint(def.requirements.len() as i32);
+                for grp in &def.requirements {
+                    b.w_varint(grp.len() as i32);
+                    for &ci in grp {
+                        b.w_str(&def.criteria_names[ci as usize]);
+                    }
+                }
+                b.w_bool(def.sends_telemetry);
+                b.w_f32(def.x);
+                b.w_f32(def.y);
+            }
+            for &id in &custom_ids {
+                let v = &self.advancements[id];
+                b.w_str(id);
+                match v.get("parent").and_then(serde_json::Value::as_str) {
+                    Some(p) => {
+                        b.w_bool(true);
+                        b.w_str(norm_id(p).as_ref());
+                    }
+                    None => b.w_bool(false),
+                }
+                if let Some(d) = v.get("display").and_then(serde_json::Value::as_object) {
+                    b.w_bool(true);
+                    let title = d.get("title").map(json_to_tag).unwrap_or_else(|| Tag::String(id.clone()));
+                    let desc = d.get("description").map(json_to_tag).unwrap_or_else(|| Tag::String(String::new()));
+                    title.write_network(b);
+                    desc.write_network(b);
+                    let icon = d
+                        .get("icon")
+                        .map(json_to_tag)
+                        .and_then(|t| crate::stack::Stack::from_nbt(&t))
+                        .unwrap_or_else(|| {
+                            let stone = rine_data::get().items.by_name("stone").map_or(1, |i| i.id);
+                            crate::stack::Stack::new(stone, 1)
+                        });
+                    crate::components::write_item_stack_template(b, icon.item, icon.count, icon.damage, icon.patch.as_deref());
+                    let frame = match d.get("frame").and_then(serde_json::Value::as_str) {
+                        Some("challenge") => 1,
+                        Some("goal") => 2,
+                        _ => 0,
+                    };
+                    b.w_varint(frame);
+                    let bg = d.get("background").and_then(serde_json::Value::as_str);
+                    let show_toast = d.get("show_toast").and_then(serde_json::Value::as_bool).unwrap_or(true);
+                    let hidden = d.get("hidden").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                    let mut flags = 0i32;
+                    if bg.is_some() {
+                        flags |= 1;
+                    }
+                    if show_toast {
+                        flags |= 2;
+                    }
+                    if hidden {
+                        flags |= 4;
+                    }
+                    b.w_i32(flags);
+                    if let Some(bg) = bg {
+                        b.w_str(norm_id(bg).as_ref());
+                    }
+                } else {
+                    b.w_bool(false);
+                }
+                let mut crit_names: Vec<&str> = v
+                    .get("criteria")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                crit_names.sort_unstable();
+                if let Some(reqs) = v.get("requirements").and_then(serde_json::Value::as_array) {
+                    b.w_varint(reqs.len() as i32);
+                    for grp in reqs {
+                        let arr = grp.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                        b.w_varint(arr.len() as i32);
+                        for item in arr {
+                            b.w_str(item.as_str().unwrap_or(""));
+                        }
+                    }
+                } else {
+                    b.w_varint(crit_names.len() as i32);
+                    for cname in &crit_names {
+                        b.w_varint(1);
+                        b.w_str(cname);
+                    }
+                }
+                let telemetry = v
+                    .get("sends_telemetry_event")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                b.w_bool(telemetry);
+                b.w_f32(0.0);
+                b.w_f32(0.0);
+            }
+            // removed (empty when reset = true)
+            b.w_varint(0);
+            // progress map
+            b.w_varint((vanilla_prog.len() + custom_prog.len()) as i32);
+            for &idx in &vanilla_prog {
+                let def = &reg.defs[idx as usize];
+                b.w_str(&def.id);
+                b.w_varint(def.criteria_names.len() as i32);
+                for (ci, cname) in def.criteria_names.iter().enumerate() {
+                    b.w_str(cname);
+                    if pa.has_criterion(idx, ci as u16) {
+                        b.w_bool(true);
+                        b.w_i64(1);
+                    } else {
+                        b.w_bool(false);
+                    }
+                }
+            }
+            for &id in &custom_prog {
+                let obtained = player_custom.and_then(|m| m.get(id));
+                let mut crit_names: Vec<&str> = self.advancements[id]
+                    .get("criteria")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                crit_names.sort_unstable();
+                b.w_str(id);
+                b.w_varint(crit_names.len() as i32);
+                for cname in crit_names {
+                    b.w_str(cname);
+                    if obtained.is_some_and(|s| s.contains(cname)) {
+                        b.w_bool(true);
+                        b.w_i64(1);
+                    } else {
+                        b.w_bool(false);
+                    }
+                }
+            }
+            b.w_bool(false); // show_advancements = false on reload
+        })
+    }
 }
 
 fn norm_id(id: &str) -> std::borrow::Cow<'_, str> {
@@ -405,7 +708,7 @@ pub fn load_snapshot(world_dir: &str, data_packs: Option<&Tag>) -> DatapackSnaps
 
     let mut function_sources: BTreeMap<String, String> = BTreeMap::new();
     let mut function_tag_files: Vec<(String, serde_json::Value)> = Vec::new();
-    let mut raw_reg_tags: AHashMap<String, BTreeMap<String, Vec<(String, bool)>>> = AHashMap::new();
+    let mut raw_reg_tags: AHashMap<String, BTreeMap<String, (bool, Vec<(String, bool)>)>> = AHashMap::new();
     let mut store = DatapackStore::default();
 
     // Load packs in priority order; higher-priority filters block resources from earlier packs.
@@ -426,8 +729,9 @@ pub fn load_snapshot(world_dir: &str, data_packs: Option<&Tag>) -> DatapackSnaps
             } else if let Some(after_tags) = rest.strip_prefix("tags/") {
                 if let Some((reg_id, tag_id)) = split_tag_path(ns, after_tags) {
                     if let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) {
-                        let entries = raw_reg_tags.entry(reg_id).or_default().entry(tag_id).or_default();
+                        let (replaced, entries) = raw_reg_tags.entry(reg_id).or_default().entry(tag_id).or_default();
                         if j.get("replace").and_then(|v| v.as_bool()).unwrap_or(false) {
+                            *replaced = true;
                             entries.clear();
                         }
                         if let Some(arr) = j.get("values").and_then(|v| v.as_array()) {
@@ -529,7 +833,7 @@ pub fn load_snapshot(world_dir: &str, data_packs: Option<&Tag>) -> DatapackSnaps
 
 fn resolve_generic_tag(
     reg_id: &str,
-    raw_map: &BTreeMap<String, Vec<(String, bool)>>,
+    raw_map: &BTreeMap<String, (bool, Vec<(String, bool)>)>,
     static_regs: &rine_data::registry::Registries,
     tag_id: &str,
     out: &mut Vec<String>,
@@ -539,7 +843,18 @@ fn resolve_generic_tag(
     if !seen_tags.insert(tag_id.to_string()) {
         return;
     }
-    if let Some(entries) = raw_map.get(tag_id) {
+    let short = tag_id.strip_prefix("minecraft:").unwrap_or(tag_id);
+    if let Some((replaced, entries)) = raw_map.get(tag_id) {
+        if !*replaced {
+            if let Some(static_members) = static_regs.tags.get(reg_id).and_then(|m| m.get(tag_id).or_else(|| m.get(short))) {
+                for m in static_members {
+                    let norm = norm_id(m).into_owned();
+                    if seen_entries.insert(norm.clone()) {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
         for (raw_entry, _req) in entries {
             if let Some(sub) = raw_entry.strip_prefix('#') {
                 let sub_norm = norm_id(sub).into_owned();
@@ -554,7 +869,6 @@ fn resolve_generic_tag(
         return;
     }
     // Fall back to static `rine_data` tag when a datapack tag references `#minecraft:...`.
-    let short = tag_id.strip_prefix("minecraft:").unwrap_or(tag_id);
     if let Some(static_members) = static_regs.tags.get(reg_id).and_then(|m| m.get(tag_id).or_else(|| m.get(short))) {
         for m in static_members {
             let norm = norm_id(m).into_owned();
@@ -612,9 +926,13 @@ mod tests {
         let reg_pkts = st.encode_registry_data_packets();
         assert_eq!(reg_pkts.len(), rine_data::registry::SYNCED.len());
 
-        // Verify Play-phase C_UPDATE_TAGS encodes cleanly
+        // Verify Play-phase C_UPDATE_TAGS and C_UPDATE_ADVANCEMENTS encode cleanly
         let tags_pkt = st.encode_play_update_tags();
         assert!(!tags_pkt.is_empty());
+        let pa = crate::advancements::PlayerAdvancements::new();
+        let adv_pkt = st.encode_play_update_advancements(&pa, uuid::Uuid::nil());
+        assert!(!adv_pkt.is_empty());
+        assert!(st.tag_members("minecraft:block", "demo:my_blocks").is_some());
 
         // Verify parse overlay sees dynamic entries and tags
         let ov = st.build_parse_overlay();

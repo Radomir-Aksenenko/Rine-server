@@ -1050,6 +1050,10 @@ fn stop_goal(kind: &mut GoalKind, mob: &mut GoalMob<'_>) {
                 *mob.guardian_attack_target = 0;
                 *mob.target = None;
                 *mob.guardian_stroll_trigger = true;
+            } else if *kind == SpecialRangedKind::Blaze {
+                *mob.blaze_charged_out = Some(false);
+            } else if *kind == SpecialRangedKind::Ghast {
+                *mob.ghast_charging_out = Some(false);
             }
             mob.nav.stop();
         }
@@ -1385,11 +1389,12 @@ fn tick_goal<L: BlockLookup>(
             *cooldown -= 1;
             match *kind {
                 SpecialRangedKind::Blaze => {
-                    // Hover above target slightly like vanilla `Blaze.aiStep`
-                    if t.eye_y > mob.eye_y && mob.vel[1] < 0.25 {
+                    // Single unified hover + charge + fireball volley (`Blaze.aiStep` / `BlazeAttackGoal`).
+                    if t.eye_y + mob.blaze_height_offset as f64 > mob.eye_y && mob.vel[1] < 0.25 {
                         mob.vel[1] += (0.3 - mob.vel[1]) * 0.3;
                     }
                     if d2 < 4.0 {
+                        *mob.blaze_charged_out = Some(false);
                         if *cooldown <= 0 {
                             *cooldown = 20;
                             emit_melee_attack(mob, mob.prof.attack_damage);
@@ -1398,8 +1403,10 @@ fn tick_goal<L: BlockLookup>(
                         *step += 1;
                         if *step == 1 {
                             *cooldown = 60;
+                            *mob.blaze_charged_out = Some(true);
                         } else if *step <= 4 {
                             *cooldown = 6;
+                            *mob.blaze_charged_out = Some(true);
                             let spread = d2.sqrt().sqrt() * 0.5 * 0.15;
                             let dir = [
                                 dx / len + (next_f64(mob.rng) - 0.5) * spread,
@@ -1410,26 +1417,34 @@ fn tick_goal<L: BlockLookup>(
                                 start: [mob.pos[0], mob.pos[1] + 1.0, mob.pos[2]],
                                 vel: [dir[0] * 0.9, dir[1] * 0.9, dir[2] * 0.9],
                             });
+                            *mob.level_event_out = Some((1018, [mob.pos[0].floor() as i32, mob.pos[1].floor() as i32, mob.pos[2].floor() as i32], 0));
                         } else {
                             *cooldown = 100;
                             *step = 0;
+                            *mob.blaze_charged_out = Some(false);
                         }
                     }
                 }
                 SpecialRangedKind::Ghast => {
                     if has_los && d2 < 64.0 * 64.0 {
                         *charge += 1;
+                        let bp = [mob.pos[0].floor() as i32, mob.pos[1].floor() as i32, mob.pos[2].floor() as i32];
+                        if *charge == 10 {
+                            *mob.level_event_out = Some((1015, bp, 0));
+                        }
                         if *charge >= 20 {
                             *mob.shot_out = Some(ProjectileShot::LargeFireball {
                                 start: [mob.pos[0] + dx / len * 2.0, mob.pos[1] + 2.0, mob.pos[2] + dz / len * 2.0],
                                 vel: [dx / len * 1.0, dy / len * 1.0, dz / len * 1.0],
-                                power: 1,
+                                power: mob.ghast_explosion_power.max(1),
                             });
+                            *mob.level_event_out = Some((1016, bp, 0));
                             *charge = -40;
                         }
                     } else if *charge > 0 {
                         *charge -= 1;
                     }
+                    *mob.ghast_charging_out = Some(*charge > 10);
                 }
                 SpecialRangedKind::Witch => {
                     if d2 > 64.0 {

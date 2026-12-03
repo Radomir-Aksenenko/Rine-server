@@ -158,9 +158,7 @@ pub(super) fn collect_chunks_near_players(
     let area = pc_vec.len().saturating_mul(side.saturating_mul(side));
     if pc_vec.len() <= 16 && world.chunks.len() <= area {
         for &cp in world.chunks.keys() {
-            if pc_vec.iter().any(|p| (p.x - cp.x).abs() <= radius && (p.z - cp.z).abs() <= radius) {
-                emit(cp);
-            }
+            if pc_vec.iter().any(|p| (p.x - cp.x).abs() <= radius && (p.z - cp.z).abs() <= radius) { emit(cp); }
         }
         return;
     }
@@ -169,49 +167,29 @@ pub(super) fn collect_chunks_near_players(
         if !single {
             sc.seen.clear();
             let need = area.saturating_sub(sc.seen.capacity());
-            if need > 0 {
-                sc.seen.reserve(need);
-            }
+            if need > 0 { sc.seen.reserve(need); }
         }
         for &pc in pc_vec {
-            for dx in -radius..=radius {
-                for dz in -radius..=radius {
-                    let q = ChunkPos::new(pc.x + dx, pc.z + dz);
-                    if world.chunks.contains_key(&q) && (single || sc.seen.insert(q)) {
-                        emit(q);
-                    }
-                }
-            }
+            for dx in -radius..=radius { for dz in -radius..=radius {
+                let q = ChunkPos::new(pc.x + dx, pc.z + dz);
+                if world.chunks.contains_key(&q) && (single || sc.seen.insert(q)) { emit(q); }
+            }}
         }
         return;
     }
     // Coarse 2D CSR grid guarantees O(P + C) even for thousands of spread players
     let shift = ((radius as u32).max(1) + 1).next_power_of_two().trailing_zeros();
-    sc.map.clear();
-    sc.counts.clear();
+    sc.map.clear(); sc.counts.clear();
     for &pc in pc_vec {
         let k = (pc.x >> shift, pc.z >> shift);
-        let cid = match sc.map.get(&k) {
-            Some(&id) => id,
-            None => {
-                let id = sc.counts.len() as u32;
-                sc.map.insert(k, id);
-                sc.counts.push(0);
-                id
-            }
-        };
+        let cid = *sc.map.entry(k).or_insert_with(|| { let id = sc.counts.len() as u32; sc.counts.push(0); id });
         sc.counts[cid as usize] += 1;
     }
-    sc.starts.clear();
-    sc.starts.reserve(sc.counts.len() + 1);
+    sc.starts.clear(); sc.starts.reserve(sc.counts.len() + 1);
     let mut sum = 0u32;
     sc.starts.push(0);
-    for &c in &sc.counts {
-        sum += c;
-        sc.starts.push(sum);
-    }
-    sc.cursors.clear();
-    sc.cursors.extend_from_slice(&sc.starts[..sc.counts.len()]);
+    for &c in &sc.counts { sum += c; sc.starts.push(sum); }
+    sc.cursors.clear(); sc.cursors.extend_from_slice(&sc.starts[..sc.counts.len()]);
     sc.items.resize(sum as usize, ChunkPos::new(0, 0));
     for &pc in pc_vec {
         let cid = sc.map[&(pc.x >> shift, pc.z >> shift)] as usize;
@@ -220,20 +198,13 @@ pub(super) fn collect_chunks_near_players(
         *dst += 1;
     }
     for &cp in world.chunks.keys() {
-        let bx = cp.x >> shift;
-        let bz = cp.z >> shift;
-        'hit: for dx in -1..=1 {
-            for dz in -1..=1 {
-                let Some(&cid) = sc.map.get(&(bx + dx, bz + dz)) else { continue };
-                let slice = &sc.items[sc.starts[cid as usize] as usize..sc.starts[cid as usize + 1] as usize];
-                for p in slice {
-                    if (p.x - cp.x).abs() <= radius && (p.z - cp.z).abs() <= radius {
-                        emit(cp);
-                        break 'hit;
-                    }
-                }
+        let (bx, bz) = (cp.x >> shift, cp.z >> shift);
+        'hit: for dx in -1..=1 { for dz in -1..=1 {
+            let Some(&cid) = sc.map.get(&(bx + dx, bz + dz)) else { continue };
+            for p in &sc.items[sc.starts[cid as usize] as usize..sc.starts[cid as usize + 1] as usize] {
+                if (p.x - cp.x).abs() <= radius && (p.z - cp.z).abs() <= radius { emit(cp); break 'hit; }
             }
-        }
+        }}
     }
 }
 
@@ -254,8 +225,8 @@ pub struct Entities {
     /// Entity ids by chunk, rebuilt on the tracker's periodic pass. Entries can
     /// be stale (an entity may have moved): the tracker checks positions.
     pub grid: AHashMap<ChunkPos, Vec<i32>>,
-    /// Per-`MobCategory` live non-persistent mob counts for O(1) `NaturalSpawner` caps.
-    pub mob_counts: [i32; 8],
+    /// Per-dimension, per-`MobCategory` live non-persistent mob counts for O(1) `NaturalSpawner` caps.
+    pub mob_counts: [[i32; 8]; 3],
     /// Total live `Kind::Mob` entities (fast skip for push/cramming).
     pub(super) mob_total: usize,
     /// Reusable scratch buffer for `ItemIndex` across ticks.
@@ -285,6 +256,10 @@ pub struct Entities {
     pub custom_potions: AHashMap<i32, crate::potion::PotionContentsData>,
     /// Active `WitherBoss` `ServerBossEvent` boss bar tracker (zero cost when no Withers exist).
     pub wither_bars: ai::wither::WitherBossBarTracker,
+    /// Encapsulated world-level entity systems (Raids, Custom Spawners, POI, Vibrations).
+    pub world_events: ai::systems::world_events::WorldEventsState,
+    /// Active entity leashes and fence knots across all dimensions.
+    pub leashes: ai::systems::riding::leash::LeashManager,
 }
 
 impl Entities {
@@ -294,6 +269,10 @@ impl Entities {
     }
     pub fn get(&self, eid: i32) -> Option<&Ent> {
         self.slot_of(eid).map(|i| &self.list[i])
+    }
+
+    pub fn get_mut(&mut self, eid: i32) -> Option<&mut Ent> {
+        self.slot_of(eid).map(|i| &mut self.list[i])
     }
     pub fn spawn(&mut self, e: Ent) {
         let id = e.eid as usize;
@@ -570,21 +549,46 @@ impl ai::effects::EffectHost for Game {
         true
     }
     #[inline] fn insert_vehicle_container_item(&mut self, vehicle_eid: i32, stack: Stack) -> Stack { let mut items = super::containers::entity_store_items(vehicle_eid, 5); let rem = ai::systems::riding::insert_stack_into_slots(&mut items, stack); super::containers::set_entity_store_items(vehicle_eid, items); rem }
+    #[inline] fn biome_name_in(&self, dim: rine_world::DimensionId, x: i32, y: i32, z: i32) -> &'static str { let bid = self.dim_world(dim).biome_at(x, y, z); rine_data::get().registries.find("minecraft:worldgen/biome").and_then(|r| r.entries.get(bid as usize)).map_or("minecraft:plains", String::as_str) }
+    #[inline] fn process_mob_blasts_in(&mut self, dim: rine_world::DimensionId, blasts: Vec<[f64; 3]>, power: f32, wd: bool) { if wd { super::explosion::explode_batch_wither_dangerous(self, dim, blasts, power); } else { super::explosion::explode_batch_kind(self, dim, blasts, power, false, super::explosion::ExplosionKind::Mob); } }
+    #[inline] fn process_tnt_blasts_in(&mut self, dim: rine_world::DimensionId, blasts: Vec<([f64; 3], f32)>) { for (p, r) in blasts { super::explosion::explode_batch_kind(self, dim, vec![p], r, false, super::explosion::ExplosionKind::Tnt); } }
+    #[inline] fn on_creaking_hurt_in(&mut self, dim: rine_world::DimensionId, _pos: [f64; 3], eid: i32) -> bool { let Some(hp) = self.blocks.creaking_hearts.find_by_creaking(dim, eid) else { return false }; super::redstone::be_runtime::on_creaking_hurt(self, dim, hp); true }
+    #[inline] fn try_enter_beehive(&mut self, dim: rine_world::DimensionId, pos: BlockPos, has_nectar: bool) -> bool { super::redstone::be_runtime::beehive_add_occupant(self, dim, pos, super::blocks::beehive::BeeOccupant::with_nectar(has_nectar, 0)) }
+    #[inline] fn activate_command_block_minecart(&mut self, eid: i32) { super::cmd::cmdblock::activate_minecart(self, eid); }
+    #[inline] fn on_cured_zombie_villager(&mut self, starter: Option<Uuid>, zombie_ty: u16, villager_ty: u16) { if let Some(u) = starter { if let Some(s) = self.players.iter().position(|o| o.as_ref().is_some_and(|p| p.uuid == u)) { self.check_cured_zombie_villager_advancements(s, zombie_ty, villager_ty); } } }
+    #[inline] fn has_player_effect(&self, slot: usize, effect_id: &str) -> bool { self.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| self.cs.effect.active_effects(p.eid).iter().any(|ef| ef.id == effect_id)) }
+    #[inline] fn get_player_effect_amp(&self, slot: usize, effect_id: &str) -> Option<u8> { let eid = self.players.get(slot)?.as_ref()?.eid; self.cs.effect.active_effects(eid).iter().find(|ef| ef.id == effect_id).map(|ef| ef.amp.clamp(0, 255) as u8) }
+    #[inline] fn get_player_effect_rem(&self, slot: usize, effect_id: &str) -> Option<(i32, i32)> { let eid = self.players.get(slot)?.as_ref()?.eid; self.cs.effect.active_effects(eid).iter().find(|ef| ef.id == effect_id).map(|ef| (ef.amp, ef.dur)) }
+    #[inline] fn remove_player_effect(&mut self, slot: usize, effect_id: &str) { if let Some(eid) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) { super::cmd::commands::effect::remove_one(self, eid, effect_id); } }
+    #[inline] fn send_packet_to_player(&mut self, slot: usize, frame: &Bytes) { if let Some(p) = self.player(slot) { p.out.push(frame.clone()); } }
+    #[inline] fn player_slot_by_uuid(&self, uuid: Uuid) -> Option<usize> { self.players.iter().position(|o| o.as_ref().is_some_and(|p| p.uuid == uuid)) }
+    #[inline] fn award_custom_stat(&mut self, slot: usize, stat: u32, delta: i32) { if let Some(p) = self.player(slot) { p.stats.increment(crate::stats::StatKey::custom(stat), delta); } }
+    #[inline] fn on_raid_advancement(&mut self, slot: usize, hero: bool) { let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return }; let c = if hero { p.advancements.on_hero_of_the_village() } else { p.advancements.on_voluntary_exile() }; if !c.is_empty() { self.finish_advancements(slot, c, true); } }
+    #[inline] fn player_time_since_rest(&self, slot: usize) -> i32 { self.players.get(slot).and_then(|o| o.as_ref()).map_or(0, |p| p.stats.get(crate::stats::StatKey::custom(crate::stats::custom::TIME_SINCE_REST))) }
+    #[inline] fn player_spawner_snap(&self, slot: usize) -> Option<ai::systems::world_events::SpawnerPlayer> { let p = self.players.get(slot)?.as_ref()?; (!p.dead && p.dim == rine_world::DimensionId::Overworld).then_some(ai::systems::world_events::SpawnerPlayer { eid: p.eid, uuid: p.uuid, pos: p.pos, is_spectator: p.gamemode == 3, is_creative: p.gamemode == 1, time_since_rest: p.stats.get(crate::stats::StatKey::custom(crate::stats::custom::TIME_SINCE_REST)) }) }
+    #[inline] fn overworld_surface_y(&self, x: i32, z: i32) -> i32 { self.world.chunks.get(&ChunkPos::new(x >> 4, z >> 4)).map_or(64, |sc| sc.chunk.surface_y(x & 15, z & 15)) }
+    #[inline] fn has_overworld_chunks_around(&self, x: i32, z: i32, r: i32) -> bool { let (cr, cx, cz) = ((r >> 4).max(1), x >> 4, z >> 4); self.world.chunks.contains_key(&ChunkPos::new(cx, cz)) && self.world.chunks.contains_key(&ChunkPos::new(cx + cr, cz)) && self.world.chunks.contains_key(&ChunkPos::new(cx - cr, cz)) }
+    #[inline] fn is_near_village_bed(&self, dim: rine_world::DimensionId, pos: [f64; 3]) -> Option<BlockPos> { let (bx, by, bz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32); let (w, blocks) = (self.dim_world(dim), &rine_data::get().blocks); for dx in (-16..=16).step_by(2) { for dz in (-16..=16).step_by(2) { for dy in -4..=4 { let st = w.get_block(bx + dx, by + dy, bz + dz); if st != 0 && blocks.block_of(st).name.ends_with("_bed") { return Some(BlockPos::new(bx + dx, by + dy, bz + dz)); } }}} None }
+    #[inline] fn is_raining_overworld(&self) -> bool { self.cs.world.weather.raining }
+    #[inline] fn is_thundering_overworld(&self) -> bool { self.cs.world.weather.thundering }
+}
+
+/// Updates boat paddle metadata from `ServerboundPaddleBoatPacket` (`BoatState::set_paddles`).
+pub fn handle_paddle_boat(g: &mut Game, slot: usize, left: bool, right: bool) {
+    let Some(peid) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else { return };
+    let Some(&veid) = g.entities.passengers.iter().find(|(_, ps)| ps.contains(&peid)).map(|(v, _)| v) else { return };
+    if let Some(si) = g.entities.slot_of(veid) { if let Kind::Boat(boat) = &mut g.entities.list[si].kind { if boat.set_paddles(left, right) { let f = boat.paddle_meta_frame(veid); g.entities.extra.push((veid, f)); } } }
 }
 
 /// Drop an item from a player's view direction (`LivingEntity.createItemStackToDrop`, `randomly = false`).
 pub fn drop_from_player(g: &mut Game, slot: usize, stack: Stack, thrown: bool) {
-    if stack.is_empty() {
-        return;
-    }
+    if stack.is_empty() { return; }
     let (item_id, item_count) = (stack.item, stack.count);
     let Some((dim, eye, yaw, pitch)) = g.player(slot).map(|p| (p.dim, p.eye(), p.yaw, p.pitch)) else { return };
     let (at, vel) = crate::item_drops::player_drop_pos_vel(eye, yaw, pitch, false);
     spawn_item_in(g, dim, at, vel, stack, 40);
     g.award_stat(slot, crate::stats::StatKey::dropped(item_id), item_count);
-    if thrown {
-        g.award_custom_stat(slot, crate::stats::custom::DROP, 1);
-    }
+    if thrown { g.award_custom_stat(slot, crate::stats::custom::DROP, 1); }
 }
 
 pub fn rand_f64(seed: u64) -> f64 {
@@ -1122,6 +1126,8 @@ pub fn tick(g: &mut Game) {
     let tick_num = g.tick;
     let difficulty = super::cmd::commands::world::difficulty(g);
     let tnt_explodes = g.rules.bool_at(super::cmd::rules::IDX_TNT_EXPLODES);
+    let minecart_improvements = g.enabled_features.contains(rine_data::flags::FeatureFlags::MINECART_IMPROVEMENTS);
+    let max_cart_speed = g.rules.max_minecart_speed().max(1) as f64;
     let mob_rules = ai::MobRules {
         fall_damage: g.rules.bool_at(super::cmd::rules::IDX_FALL_DAMAGE),
         fire_damage: g.rules.bool_at(super::cmd::rules::IDX_FIRE_DAMAGE),
@@ -1130,6 +1136,8 @@ pub fn tick(g: &mut Game) {
         mob_griefing: g.rules.bool_at(super::cmd::rules::IDX_MOB_GRIEFING),
         in_nether: false,
         dim: rine_world::DimensionId::Overworld,
+        raining: g.cs.world.weather.raining,
+        has_rider: false,
     };
     let ent_meta = &g.ent_meta;
     let passengers_ref = &g.entities.passengers;
@@ -1196,6 +1204,7 @@ pub fn tick(g: &mut Game) {
                     let mut rules = mob_rules;
                     rules.dim = e.dim;
                     rules.in_nether = e.dim == rine_world::DimensionId::Nether;
+                    rules.has_rider = passengers_ref.get(&e.eid).is_some_and(|v| !v.is_empty());
                     let Kind::Mob(mob) = &mut e.kind else { unreachable!() };
                     let (prev_ground, prev_fall) = (e.on_ground, mob.fall_distance);
                     let out = ai::tick_mob(
@@ -1376,11 +1385,16 @@ pub fn tick(g: &mut Game) {
                 if let Kind::Minecart(mc) = &mut e.kind {
                     let prev = e.pos;
                     let has_p = passengers_ref.get(&e.eid).is_some_and(|v| !v.is_empty());
+                    mc.new_behavior = minecart_improvements;
+                    mc.max_speed_bps = max_cart_speed;
                     let vout = ai::vehicle::step_minecart(cache, &mut e.pos, &mut e.vel, &mut e.rot, &mut e.on_ground, e.no_gravity, has_p, mc);
                     clamp_border(e.dim, prev, &mut e.pos, &mut e.vel, half_w);
-                    if let Some(exp) = vout.explode { e.removed = true; if tnt_explodes { fx.explode.push(exp); } }
+                    if let Some(exp) = vout.explode { e.removed = true; if tnt_explodes { fx.explode.push((e.dim, exp, vout.explode_radius.max(1.0))); } }
                     if vout.hopper_suck { fx.hopper_carts.push((e.eid, e.pos)); }
                     if vout.eject_passengers { fx.eject_vehicles.push(e.eid); }
+                    if vout.command_block_activated { fx.cmdblock_carts.push(e.eid); }
+                    if let Some(lit) = vout.fuel_changed { fx.meta_frames.push((e.eid, out::frame(out::Meta::new(e.eid).boolean(13, lit).finish()))); }
+                    if vout.spawner_spawn { fx.spawner_carts.push((e.dim, e.pos, tick_num ^ (e.eid as u64))); }
                     if let Some(bp) = vout.bubble_surface_pos { fx.bubble_surface_particles.push((e.dim, bp)); }
                     return;
                 }
@@ -1388,17 +1402,11 @@ pub fn tick(g: &mut Game) {
                     let (pulse, dirty_radius, dirty_wait) = cloud.step(e.eid, e.age, e.pos, &mut e.removed);
                     if dirty_radius.is_some() || dirty_wait.is_some() {
                         let mut m = out::Meta::new(e.eid);
-                        if let Some(r) = dirty_radius {
-                            m = m.float(8, r);
-                        }
-                        if let Some(w) = dirty_wait {
-                            m = m.boolean(9, w);
-                        }
+                        if let Some(r) = dirty_radius { m = m.float(8, r); }
+                        if let Some(w) = dirty_wait { m = m.boolean(9, w); }
                         fx.meta_frames.push((e.eid, out::frame(m.finish())));
                     }
-                    if let Some(pulse) = pulse {
-                        fx.cloud_pulses.push(pulse);
-                    }
+                    if let Some(pulse) = pulse { fx.cloud_pulses.push(pulse); }
                     return;
                 }
                 if let Kind::Utility(uk) = &mut e.kind {
@@ -1412,15 +1420,13 @@ pub fn tick(g: &mut Game) {
                 }
                 if e.asleep && !wakes.is_empty() {
                     let k = cell(e.pos);
-                    if wakes.contains(&k) || wakes.contains(&[k[0], k[1] - 1, k[2]]) {
-                        e.asleep = false;
-                    }
+                    if wakes.contains(&k) || wakes.contains(&[k[0], k[1] - 1, k[2]]) { e.asleep = false; }
                 }
                 if e.asleep {
                     // resting TNT: only the fuse counts down
                     if let Kind::Tnt { fuse } = &mut e.kind {
                         *fuse -= 1;
-                        if *fuse <= 0 { e.removed = true; if tnt_explodes { fx.explode.push([e.pos[0], e.pos[1] + 0.06125, e.pos[2]]); } }
+                        if *fuse <= 0 { e.removed = true; if tnt_explodes { fx.explode.push((e.dim, [e.pos[0], e.pos[1] + 0.06125, e.pos[2]], 4.0)); } }
                     }
                     return;
                 }
@@ -1492,21 +1498,15 @@ pub fn tick(g: &mut Game) {
                                 }
                                 if *health <= 0 {
                                     e.removed = true;
-                                    if stack.patch.is_some() {
-                                        fx.destroyed_containers.push((e.pos, stack.clone()));
-                                    }
+                                    if stack.patch.is_some() { fx.destroyed_containers.push((e.dim, e.pos, stack.clone())); }
                                 }
                             }
                         }
                     }
-                    if e.age >= 6000 {
-                        e.removed = true;
-                    }
+                    if e.age >= 6000 { e.removed = true; }
                     return;
                 }
-                if !e.no_gravity {
-                    e.vel[1] -= 0.04;
-                }
+                if !e.no_gravity { e.vel[1] -= 0.04; }
                 let (prev_pos, pre_vy) = (e.pos, e.vel[1]);
                 let (delta, _) = move_box_cached(cache, &mut e.pos, &mut e.vel, e.rot[0], w, h, &mut e.on_ground, 0.0);
                 clamp_border(e.dim, prev_pos, &mut e.pos, &mut e.vel, w * 0.5);
@@ -1516,14 +1516,13 @@ pub fn tick(g: &mut Game) {
                     Kind::Tnt { fuse } => {
                         e.vel = [e.vel[0] * 0.98, e.vel[1] * 0.98, e.vel[2] * 0.98];
                         if e.on_ground {
-                            e.vel[0] *= 0.7;
-                            e.vel[2] *= 0.7;
+                            e.vel[0] *= 0.7; e.vel[2] *= 0.7;
                             if !block_bounced { e.vel[1] *= -0.5; }
                         }
                         let fluid = ai::fluid::sample_entity_fluids(cache, e.pos, w, h, 0.15, true);
                         fluid.apply_currents(&mut e.vel, false);
                         *fuse -= 1;
-                        if *fuse <= 0 { e.removed = true; if tnt_explodes { fx.explode.push([e.pos[0], e.pos[1] + 0.06125, e.pos[2]]); } }
+                        if *fuse <= 0 { e.removed = true; if tnt_explodes { fx.explode.push((e.dim, [e.pos[0], e.pos[1] + 0.06125, e.pos[2]], 4.0)); } }
                     }
                     Kind::Falling { state } => {
                         use ai::path_type::BlockLookup as _;
@@ -1560,15 +1559,13 @@ pub fn tick(g: &mut Game) {
 
     pf.push(("physics", lap_ms(&mut pt)));
 
-    // ---- parallel A* batch solve
+    // ---- parallel A* batch solve across all 3 dimensions
     if !fx.path_reqs.is_empty() {
-        let solved = ai::pathfind::solve_paths_parallel(&g.world, &fx.path_reqs);
+        let solved = ai::pathfind::solve_paths_parallel([&g.world, &g.extra_worlds[0], &g.extra_worlds[1]], &fx.path_reqs);
         for (req, res) in fx.path_reqs.iter().zip(solved.into_iter()) {
             if let Some(e) = g.entities.list.get_mut(req.ent_idx) {
                 let pos = e.pos;
-                if let Kind::Mob(mob) = &mut e.kind {
-                    ai::apply_path(mob, pos, res);
-                }
+                if let Kind::Mob(mob) = &mut e.kind { ai::apply_path(mob, pos, res); }
             }
         }
     }
@@ -1584,6 +1581,16 @@ pub fn tick(g: &mut Game) {
     ai::effects::apply_all_fx(g, fx, &spatial_grid);
     g.entities.spatial_grid = spatial_grid;
     g.entities.item_frames = item_frames;
+    ai::systems::world_events::runtime::tick_world_events(g);
+    ai::systems::world_events::runtime::tick_leashes(g);
+    if g.entities.list.iter().any(|e| !e.removed && ai::push::can_be_collided_with(e)) {
+        for p in g.players.iter_mut().flatten() {
+            if !p.dead && p.gamemode != 3 {
+                let prev_y = p.pos[1] - p.vel[1];
+                ai::push::resolve_solid_entity_standing(&mut p.pos, &mut p.vel, &mut p.on_ground, 0.3, prev_y, p.eid, &g.entities.list);
+            }
+        }
+    }
     pf.push(("effects", lap_ms(&mut pt)));
 
     // ---- item merging (vanilla: every 2 ticks while moving, 40 ticks at rest) and pickup
@@ -1601,7 +1608,10 @@ pub fn tick(g: &mut Game) {
     }
     g.entities.item_cells = item_cells;
     for (puuid, parent_ty, partner_ty, child_ty) in ai::interact_mob::tick_mob_breeding(&mut g.entities, &mut g.next_eid, &mut g.ent_meta) {
-        if let Some(slot) = g.players.iter().position(|o| o.as_ref().is_some_and(|p| p.uuid == puuid)) { g.check_bred_animals_advancements(slot, parent_ty, partner_ty, child_ty); }
+        if let Some(slot) = g.players.iter().position(|o| o.as_ref().is_some_and(|p| p.uuid == puuid)) {
+            if let Some(p) = g.player(slot) { p.stats.increment(crate::stats::StatKey::custom(crate::stats::custom::ANIMALS_BRED), 1); }
+            g.check_bred_animals_advancements(slot, parent_ty, partner_ty, child_ty);
+        }
     }
     pf.push(("items", lap_ms(&mut pt)));
 
@@ -1679,6 +1689,12 @@ pub fn tick(g: &mut Game) {
         g.entities.moves.extend(g.entities.list.par_iter_mut().map_init(|| bytes::BytesMut::with_capacity(4096), encode_move).filter_map(|x| x).collect::<Vec<_>>());
     }
     pf.push(("moves", lap_ms(&mut pt)));
+    let removed_stores: Vec<(i32, rine_world::DimensionId, [f64; 3])> = g.entities.list.iter().filter(|e| e.removed && matches!(e.kind, Kind::Boat(b) if b.has_chest) || (e.removed && matches!(e.kind, Kind::Minecart(mc) if matches!(mc.kind, ai::vehicle::MinecartKind::Chest | ai::vehicle::MinecartKind::Hopper)))).map(|e| (e.eid, e.dim, e.pos)).collect();
+    for (veid, dim, pos) in removed_stores {
+        for st in super::containers::close_and_remove_entity_store(g, veid) {
+            if !st.is_empty() { spawn_item_in(g, dim, [pos[0], pos[1] + 0.5, pos[2]], [0.0, 0.2, 0.0], st, 10); }
+        }
+    }
     let gone = g.entities.removed.len();
     g.entities.compact();
     for eid in &g.entities.removed[gone..] {

@@ -58,10 +58,20 @@ pub fn complete(g: &Game, slot: usize, command: &str) -> SuggestOut {
         Vec::new()
     };
     let recipes_owned = recipe_adv::all_learnable_recipes(g);
-    let advancements_owned: Vec<String> = advancements::registry().defs.iter().map(|d| d.id.clone()).collect();
+    let mut advancements_owned: Vec<String> = advancements::registry().defs.iter().map(|d| d.id.clone()).collect();
+    for id in g.cs.datapack.advancements.keys() {
+        if !advancements_owned.iter().any(|existing| existing == id) {
+            advancements_owned.push(id.clone());
+        }
+    }
     let storages_owned: Vec<String> = g.cs.storage.keys().cloned().collect();
     let stopwatches_owned: Vec<String> = g.cs.stopwatch.watches.keys().cloned().collect();
-    let predicates_owned: Vec<String> = g.cs.predicates.keys().cloned().collect();
+    let mut predicates_owned: Vec<String> = g.cs.predicates.keys().cloned().collect();
+    for id in g.cs.datapack.predicates.keys() {
+        if !predicates_owned.iter().any(|existing| existing == id) {
+            predicates_owned.push(id.clone());
+        }
+    }
     let loot_tables_owned: Vec<String> = g.cs.datapack.loot_tables.keys().cloned().collect();
     let item_modifiers_owned: Vec<String> = g.cs.datapack.item_modifiers.keys().cloned().collect();
     let dialogs_owned: Vec<String> = g

@@ -88,6 +88,28 @@ impl AllayBehavior {
         (held, carried, count)
     }
 
+    #[inline]
+    pub(super) fn held_item(&self) -> u32 {
+        self.held_item
+    }
+
+    pub(super) fn try_pickup_item(&mut self, item_id: u32, avail_count: u8) -> u8 {
+        if self.held_item == 0 || self.held_item != item_id || self.pickup_cooldown > 0 || avail_count == 0 {
+            return 0;
+        }
+        if self.carried_item != 0 && self.carried_item != item_id {
+            return 0;
+        }
+        let max_s = crate::game::player::max_stack(item_id).clamp(1, 64) as u8;
+        let space = max_s.saturating_sub(self.carried_count);
+        let take = avail_count.min(space);
+        if take > 0 {
+            self.carried_item = item_id;
+            self.carried_count = self.carried_count.saturating_add(take);
+        }
+        take
+    }
+
     pub(super) fn try_duplicate(&mut self) -> bool {
         if self.dancing && self.duplication_cooldown == 0 {
             self.duplication_cooldown = 6000;
@@ -488,6 +510,31 @@ impl BeeBehavior {
     #[inline]
     pub(super) fn has_nectar(&self) -> bool {
         self.has_nectar
+    }
+
+    #[inline]
+    pub(super) fn set_has_nectar(&mut self, v: bool) {
+        self.has_nectar = v;
+    }
+
+    #[inline]
+    pub(super) fn hive_pos(&self) -> Option<[i32; 3]> {
+        self.hive_pos
+    }
+
+    #[inline]
+    pub(super) fn set_hive_pos(&mut self, pos: Option<[i32; 3]>) {
+        self.hive_pos = pos;
+    }
+
+    #[inline]
+    pub(super) fn anger_ticks(&self) -> i32 {
+        self.anger_ticks
+    }
+
+    #[inline]
+    pub(super) fn set_anger_ticks(&mut self, t: i32) {
+        self.anger_ticks = t.max(0);
     }
 
     pub(super) fn on_hurt(&mut self, rng: &mut u64) -> HurtBehaviorOut {

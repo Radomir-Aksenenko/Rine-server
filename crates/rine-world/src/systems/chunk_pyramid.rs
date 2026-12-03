@@ -244,8 +244,8 @@ impl BelowZeroRetrogen {
         self.missing_bedrock.iter().any(|&w| w != 0)
     }
 
-    /// Applies Vanilla `BelowZeroRetrogen.replaceOldBedrock` and fills below-zero terrain
-    /// from `generated` into `chunk` for `Y < 0` when upgrading a 1.17 chunk!
+    /// Applies Vanilla `BelowZeroRetrogen.replaceOldBedrock` + `applyBedrockMask` and fills below-zero
+    /// terrain from `generated` into `chunk` for `Y < 0` when upgrading a 1.17 chunk.
     pub fn apply_below_zero_terrain(&self, chunk: &mut Chunk, generated: &Chunk) {
         if chunk.dim != DimensionId::Overworld || generated.dim != DimensionId::Overworld {
             return;
@@ -255,6 +255,18 @@ impl BelowZeroRetrogen {
         // Copy sections 0..4 (`Y = -64..-1`) from newly generated Overworld chunk.
         for sy in 0..4usize.min(chunk.sections.len()).min(generated.sections.len()) {
             chunk.sections[sy] = generated.sections[sy].clone();
+        }
+        // Vanilla `BelowZeroRetrogen.applyBedrockMask`: columns with missing Y=0 bedrock stay void air below Y=0.
+        if self.has_any_bedrock_hole() {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    if self.has_bedrock_hole(lx, lz) {
+                        for y in chunk.min_y()..0 {
+                            chunk.set_raw(lx as i32, y, lz as i32, 0);
+                        }
+                    }
+                }
+            }
         }
         // Replace old Y=0..=4 bedrock with deepslate where retrogen applies (`BelowZeroRetrogen.replaceOldBedrock`).
         for lz in 0..16i32 {
@@ -323,19 +335,36 @@ impl ProtoChunk {
             crate::light::light_chunk(&mut self.chunk);
             return self.chunk;
         }
-        if !self.chunk.status.has_terrain() {
-            // Below `Terrain` (e.g. `Empty`, `StructureStarts`, `StructureReferences`, `Biomes`):
-            // run full generation while preserving any already-recorded structure starts/references.
+        if !self.chunk.status.is_or_after(ChunkStatus::Features) {
+            // Pre-`Features` proto chunk (`Empty`, `StructureStarts`, `StructureReferences`, `Biomes`, `Terrain`):
+            // do not skip the `Features` decoration step; run full generation while preserving
+            // already-recorded structures, block entities, ticks, and chunk metadata.
             let old_structs = self.chunk.structures.clone();
+            let old_bes = std::mem::take(&mut self.chunk.block_entities);
+            let old_bt = std::mem::take(&mut self.chunk.block_ticks);
+            let old_ft = std::mem::take(&mut self.chunk.fluid_ticks);
+            let old_last = self.chunk.last_update;
+            let old_inhab = self.chunk.inhabited_time;
             let mut full = generate_full(self.chunk.pos);
             if !old_structs.starts.is_empty() && full.structures.starts.is_empty() {
                 full.structures = old_structs;
             }
+            if !old_bes.is_empty() && full.block_entities.is_empty() {
+                full.block_entities = old_bes;
+            }
+            if !old_bt.is_empty() && full.block_ticks.is_empty() {
+                full.block_ticks = old_bt;
+            }
+            if !old_ft.is_empty() && full.fluid_ticks.is_empty() {
+                full.fluid_ticks = old_ft;
+            }
+            full.last_update = full.last_update.max(old_last);
+            full.inhabited_time = full.inhabited_time.max(old_inhab);
             full.status = ChunkStatus::Full;
             crate::light::light_chunk(&mut full);
             return full;
         }
-        // Already has terrain (`Terrain`, `Features`, `InitializeLight`, `Light`, `Spawn`):
+        // Already decorated (`Features`, `InitializeLight`, `Light`, `Spawn`):
         // preserve existing blocks/entities, ensure heightmaps & lighting, promote to `Full`.
         self.chunk.finish_bulk();
         if (self.chunk.status as u8) < (ChunkStatus::Light as u8) {
@@ -374,7 +403,8 @@ mod tests {
         let deepslate = rine_data::get().blocks.default_state("minecraft:deepslate");
         let stone = rine_data::get().blocks.default_state("minecraft:stone");
 
-        // 1. Pre-1.18 chunk with bedrock at Y=0 and BelowZeroRetrogen -> below-zero sections filled & Y=0 bedrock replaced.
+        // 1. Pre-1.18 chunk with bedrock at Y=0 and BelowZeroRetrogen -> below-zero sections filled,
+        //    Y=0 bedrock replaced, and missing_bedrock hole at (0,0) carved to void air below Y=0.
         let mut old = Chunk::new(ChunkPos::new(0, 0));
         old.set(4, 0, 4, bedrock);
         old.set(4, 64, 4, stone);
@@ -383,6 +413,8 @@ mod tests {
         assert!(bzr.has_bedrock_hole(0, 0));
         let upgraded = ProtoChunk::from_loaded(old, Some(bzr)).upgrade_to_full(|cp| {
             let mut fresh = Chunk::new(cp);
+            fresh.set(0, -64, 0, bedrock);
+            fresh.set(0, -1, 0, deepslate);
             fresh.set(4, -64, 4, bedrock);
             fresh.set(4, -32, 4, deepslate);
             fresh
@@ -392,5 +424,19 @@ mod tests {
         assert_eq!(upgraded.get(4, 0, 4), deepslate, "old Y=0 bedrock replaced with deepslate");
         assert_eq!(upgraded.get(4, -64, 4), bedrock, "below-zero bedrock generated");
         assert_eq!(upgraded.get(4, -32, 4), deepslate, "below-zero deepslate generated");
+        assert_eq!(upgraded.get(0, -64, 0), 0, "missing_bedrock column carved to void air");
+        assert_eq!(upgraded.get(0, -1, 0), 0, "missing_bedrock column carved to void air");
+
+        // 2. Terrain-status proto chunk must run `Features` via `generate_full` instead of skipping decoration.
+        let mut terrain = Chunk::new(ChunkPos::new(1, 0));
+        terrain.status = ChunkStatus::Terrain;
+        let oak = rine_data::get().blocks.default_state("minecraft:oak_log");
+        let full = ProtoChunk::from_loaded(terrain, None).upgrade_to_full(|cp| {
+            let mut gen = Chunk::new(cp);
+            gen.set(8, 70, 8, oak);
+            gen
+        });
+        assert_eq!(full.status, ChunkStatus::Full);
+        assert_eq!(full.get(8, 70, 8), oak, "Terrain proto chunk must receive Features decoration");
     }
 }

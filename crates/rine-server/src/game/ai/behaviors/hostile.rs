@@ -781,34 +781,19 @@ impl PillagerBehavior {
         }
     }
 
+    #[inline]
+    pub(super) fn set_charging_crossbow(&mut self, v: bool) {
+        self.charging = v && !self.crossbow_broken;
+    }
+
     pub(super) fn tick<L: BlockLookup, M: MobQuery>(
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
-        let mut out = BehaviorTickOut::default();
-        if ctx.no_ai || self.crossbow_broken {
-            self.charging = false;
-            return out;
-        }
-        if ctx.target.is_none() {
+        let out = BehaviorTickOut::default();
+        if ctx.no_ai || self.crossbow_broken || ctx.target.is_none() {
             self.charging = false;
             self.charge_ticks = 0;
-            return out;
-        }
-        if self.attack_delay > 0 {
-            self.attack_delay -= 1;
-            self.charging = false;
-        } else if !self.charging {
-            self.charging = true;
-            self.charge_ticks = 0;
-        } else {
-            self.charge_ticks += 1;
-            if self.charge_ticks >= 25 {
-                self.charging = false;
-                self.charge_ticks = 0;
-                self.attack_delay = 20 + next_int(ctx.rng, 21);
-                out.sound = Some(("minecraft:item.crossbow.shoot", 5, 1.0, 1.0));
-            }
         }
         out
     }

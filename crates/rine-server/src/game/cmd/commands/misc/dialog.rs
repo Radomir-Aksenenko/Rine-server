@@ -75,13 +75,7 @@ fn clear(x: &mut Ctx) -> CmdResult<i32> {
 fn show_packet(g: &Game, holder: &IdOrInline) -> CmdResult<bytes::BytesMut> {
     match holder {
         IdOrInline::Id(name) => {
-            if let Some(tag) = g
-                .cs
-                .datapack
-                .dynamic_registries
-                .get("minecraft:dialog")
-                .and_then(|m| m.get(name))
-            {
+            if let Some(tag) = g.cs.datapack.dialog(name) {
                 return Ok(out::show_dialog_inline(tag));
             }
             if let Some(id) = rine_data::get().registries.id("minecraft:dialog", name) {
@@ -118,7 +112,7 @@ pub fn handle_custom_click_action(g: &mut Game, slot: usize, action_id: &str, pa
         payload: payload.clone(),
         tick: g.tick,
     });
-    let payload_snbt = payload.as_ref().map(|t| format!("{t:?}"));
+    let payload_snbt = payload.as_ref().map(crate::game::cmd::commands::data::to_snbt);
     crate::game::plugins::check(
         g,
         rine_plugin::SyncKind::CustomClickAction,
@@ -128,4 +122,31 @@ pub fn handle_custom_click_action(g: &mut Game, slot: usize, action_id: &str, pa
             payload_snbt,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datapack_dialog_normalizes_missing_namespace_and_formats_snbt_payload() {
+        let mut g = crate::game::redstone::game_tests::setup("dialog-dp-snbt");
+        g.cs.datapack
+            .dynamic_registries
+            .entry("minecraft:dialog".into())
+            .or_default()
+            .insert(
+                "minecraft:welcome".into(),
+                Tag::compound()
+                    .with("type", Tag::String("minecraft:notice".into()))
+                    .with("title", Tag::String("Hi".into())),
+            );
+        assert!(show_packet(&g, &IdOrInline::Id("welcome".into())).is_ok());
+        assert!(show_packet(&g, &IdOrInline::Id("minecraft:welcome".into())).is_ok());
+
+        let payload = Tag::compound().with("choice", Tag::String("yes".into())).with("n", Tag::Int(3));
+        let snbt = crate::game::cmd::commands::data::to_snbt(&payload);
+        assert!(snbt.contains("choice:\"yes\"") && snbt.contains("n:3"));
+        assert!(!snbt.contains("Compound"));
+    }
 }

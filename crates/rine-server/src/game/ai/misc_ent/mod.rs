@@ -851,6 +851,47 @@ pub fn step_utility(
     }
 }
 
+/// Handles player left-click (attack) on `UtilityKind::Cushion` or `UtilityKind::Interaction`.
+/// Returns `Some((optional_drop, optional_sound))` when handled.
+pub fn attack_utility_entity(
+    ent: &mut crate::game::entity::Ent,
+    player_uuid: uuid::Uuid,
+    game_time: i64,
+    creative: bool,
+) -> Option<(Option<Stack>, Option<&'static str>)> {
+    match &mut ent.kind {
+        crate::game::entity::Kind::Utility(UtilityKind::Cushion(c)) => {
+            ent.removed = true;
+            let drop = if creative { None } else { c.drop_item() };
+            Some((drop, Some(CushionState::SOUND_BREAK)))
+        }
+        crate::game::entity::Kind::Utility(UtilityKind::Interaction(st)) => {
+            st.on_attack(player_uuid, game_time);
+            Some((None, None))
+        }
+        _ => None,
+    }
+}
+
+/// Handles player right-click (interact) on `UtilityKind::Interaction` or `UtilityKind::Cushion`.
+/// Returns `Some((should_swing_or_mount, optional_sound))` when handled.
+pub fn interact_utility_entity(
+    ent: &mut crate::game::entity::Ent,
+    player_uuid: uuid::Uuid,
+    game_time: i64,
+) -> Option<(bool, Option<&'static str>)> {
+    match &mut ent.kind {
+        crate::game::entity::Kind::Utility(UtilityKind::Interaction(st)) => {
+            st.on_interact(player_uuid, game_time);
+            Some((st.response, None))
+        }
+        crate::game::entity::Kind::Utility(UtilityKind::Cushion(_)) => {
+            Some((true, Some(CushionState::SOUND_SIT)))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -217,6 +217,11 @@ impl NotificationManager {
         self.services.len()
     }
 
+    #[inline]
+    pub fn has_services(&self) -> bool {
+        !self.services.is_empty()
+    }
+
     /// Emits a notification to all registered services, enforcing Vanilla rate limits
     /// (`server/activity` 30s, `world/upgrade_progress` 1s).
     pub fn emit(&mut self, event: ServerNotification) -> bool {
@@ -224,6 +229,9 @@ impl NotificationManager {
     }
 
     pub fn emit_at(&mut self, event: ServerNotification, now: Instant) -> bool {
+        if self.services.is_empty() {
+            return false;
+        }
         match &event {
             ServerNotification::ServerActivityOccurred => {
                 if self

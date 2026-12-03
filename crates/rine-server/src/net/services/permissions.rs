@@ -146,6 +146,25 @@ impl PermissionSet {
     }
 
     #[inline]
+    pub fn has(&self, perm: &Permission) -> bool {
+        self.has_permission(perm)
+    }
+
+    #[inline]
+    pub fn level(&self) -> PermissionLevel {
+        match self {
+            Self::None | Self::Atoms(_) => PermissionLevel::All,
+            Self::All => PermissionLevel::Owners,
+            Self::Level(lvl) | Self::LevelWithChat { level: lvl, .. } => *lvl,
+            Self::Union(sets) => sets
+                .iter()
+                .map(Self::level)
+                .max()
+                .unwrap_or(PermissionLevel::All),
+        }
+    }
+
+    #[inline]
     pub fn has_permission(&self, perm: &Permission) -> bool {
         match self {
             Self::None => false,

@@ -2,10 +2,9 @@
 //! `finalizeSpawn` variants/riders, and player interactions/breeding).
 
 
-pub mod bosses;
-pub mod brain;
 pub mod drops;
 pub mod effects;
+pub(crate) mod effects_extra;
 pub mod equip;
 pub mod finalize;
 pub mod fishing;
@@ -114,4 +113,52 @@ pub trait EffectHost {
     /// Inserts an item sucked by a `hopper_minecart` into its container storage, returning leftover stack.
     #[inline]
     fn insert_vehicle_container_item(&mut self, _vehicle_eid: i32, stack: Stack) -> Stack { stack }
+    #[inline]
+    fn biome_name_in(&self, _dim: rine_world::DimensionId, _x: i32, _y: i32, _z: i32) -> &'static str { "minecraft:plains" }
+    #[inline]
+    fn process_mob_blasts_in(&mut self, _dim: rine_world::DimensionId, blasts: Vec<[f64; 3]>, power: f32, wither_dangerous: bool) {
+        self.process_mob_blasts_power(blasts, power, wither_dangerous);
+    }
+    #[inline]
+    fn process_tnt_blasts_in(&mut self, _dim: rine_world::DimensionId, blasts: Vec<([f64; 3], f32)>) {
+        self.process_blasts(blasts.into_iter().map(|(p, _)| p).collect());
+    }
+    #[inline]
+    fn on_creaking_hurt_in(&mut self, _dim: rine_world::DimensionId, _pos: [f64; 3], _eid: i32) -> bool { false }
+    #[inline]
+    fn try_enter_beehive(&mut self, _dim: rine_world::DimensionId, _pos: BlockPos, _has_nectar: bool) -> bool { false }
+    #[inline]
+    fn activate_command_block_minecart(&mut self, _eid: i32) {}
+    #[inline]
+    fn on_cured_zombie_villager(&mut self, _starter: Option<Uuid>, _zombie_ty: u16, _villager_ty: u16) {}
+    #[inline]
+    fn has_player_effect(&self, _slot: usize, _effect_id: &str) -> bool { false }
+    #[inline]
+    fn get_player_effect_amp(&self, _slot: usize, _effect_id: &str) -> Option<u8> { None }
+    #[inline]
+    fn get_player_effect_rem(&self, _slot: usize, _effect_id: &str) -> Option<(i32, i32)> { None }
+    #[inline]
+    fn remove_player_effect(&mut self, _slot: usize, _effect_id: &str) {}
+    #[inline]
+    fn send_packet_to_player(&mut self, _slot: usize, _frame: &bytes::Bytes) {}
+    #[inline]
+    fn player_spawner_snap(&self, _slot: usize) -> Option<world_events::SpawnerPlayer> { None }
+    #[inline]
+    fn overworld_surface_y(&self, _x: i32, _z: i32) -> i32 { 64 }
+    #[inline]
+    fn has_overworld_chunks_around(&self, _x: i32, _z: i32, _radius_blocks: i32) -> bool { false }
+    #[inline]
+    fn player_slot_by_uuid(&self, _uuid: Uuid) -> Option<usize> { None }
+    #[inline]
+    fn award_custom_stat(&mut self, _slot: usize, _stat: u32, _delta: i32) {}
+    #[inline]
+    fn on_raid_advancement(&mut self, _slot: usize, _hero: bool) {}
+    #[inline]
+    fn player_time_since_rest(&self, _slot: usize) -> i32 { 0 }
+    #[inline]
+    fn is_near_village_bed(&self, _dim: rine_world::DimensionId, _pos: [f64; 3]) -> Option<BlockPos> { None }
+    #[inline]
+    fn is_raining_overworld(&self) -> bool { false }
+    #[inline]
+    fn is_thundering_overworld(&self) -> bool { false }
 }

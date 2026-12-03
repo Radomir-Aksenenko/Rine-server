@@ -376,9 +376,19 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
 }
 
 pub(super) fn spawn_area_effect_cloud<H: EffectHost>(h: &mut H, pos: [f64; 3], cloud: AreaEffectCloudState) -> i32 {
+    spawn_area_effect_cloud_in(h, rine_world::DimensionId::Overworld, pos, cloud)
+}
+
+pub(super) fn spawn_area_effect_cloud_in<H: EffectHost>(
+    h: &mut H,
+    dim: rine_world::DimensionId,
+    pos: [f64; 3],
+    cloud: AreaEffectCloudState,
+) -> i32 {
     let eid = h.alloc_eid();
     let ty = rine_data::get().entities.id("area_effect_cloud").map_or(0, |v| v as u16);
     let mut e = Ent::new(eid, Uuid::new_v4(), ty, Kind::AreaEffectCloud(Box::new(cloud)), pos, [0.0; 3]);
+    e.dim = dim;
     e.no_gravity = true;
     h.entities_mut().spawn(e);
     eid

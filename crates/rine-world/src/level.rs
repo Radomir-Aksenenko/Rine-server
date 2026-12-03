@@ -624,9 +624,10 @@ impl LevelMeta {
         fs::create_dir_all(root_dir)?;
 
         // 1. PrimaryLevelData -> level.dat (with level.dat_old rotation, LevelStorageSource.saveLevelData).
-        // Preserve existing ServerBrands / WasModded / initialized / DataPacks / enabled_features if present.
+        // Preserve existing ServerBrands / WasModded / initialized / DataPacks / enabled_features / version_history if present.
         let existing_extras = load_primary_extras_from_dir(root_dir);
-        let level_root = Tag::compound().with("Data", self.build_primary_level_tag(existing_extras.as_ref()));
+        let existing_vh = load_version_history_from_dir(root_dir);
+        let level_root = Tag::compound().with("Data", self.build_primary_level_tag(existing_extras.as_ref(), &existing_vh));
         write_nbt_atomic(&root_dir.join("level.dat"), Some(&root_dir.join("level.dat_old")), &level_root)?;
 
         let data_mc = root_dir.join("data").join("minecraft");
@@ -665,17 +666,25 @@ impl LevelMeta {
             }
         }
 
-        // 3. ServerClockManager -> data/minecraft/world_clocks.dat.
+        // 3. ServerClockManager -> data/minecraft/world_clocks.dat (preserve non-overworld clocks).
         if let Some(clock) = self.clock.or_else(|| {
             self.day_time.map(|total_ticks| ClockMeta { total_ticks, ..ClockMeta::default() })
         }) {
-            let ov = Tag::compound()
-                .with("total_ticks", Tag::Long(clock.total_ticks))
-                .with("partial_tick", Tag::Float(clock.partial_tick))
-                .with("rate", Tag::Float(clock.rate))
-                .with("paused", Tag::Byte(clock.paused as i8));
-            let data = Tag::compound().with("minecraft:overworld", ov);
-            write_saved_data(&data_mc.join("world_clocks.dat"), data)?;
+            let clocks_path = data_mc.join("world_clocks.dat");
+            let mut clocks = load_world_clocks_from_dir(root_dir).unwrap_or_default();
+            clocks.insert("minecraft:overworld".to_string(), clock);
+            let mut entries = Vec::with_capacity(clocks.len());
+            for (k, c) in clocks {
+                entries.push((
+                    k,
+                    Tag::compound()
+                        .with("total_ticks", Tag::Long(c.total_ticks))
+                        .with("partial_tick", Tag::Float(c.partial_tick))
+                        .with("rate", Tag::Float(c.rate))
+                        .with("paused", Tag::Byte(c.paused as i8)),
+                ));
+            }
+            write_saved_data(&clocks_path, Tag::Compound(entries))?;
         }
 
         // 4. WeatherData -> data/minecraft/weather.dat.
@@ -740,11 +749,22 @@ impl LevelMeta {
         Ok(())
     }
 
-    fn build_primary_level_tag(&self, extras: Option<&PrimaryLevelExtras>) -> Tag {
-        let mut vh: Vec<Tag> = self.version_history.iter().map(|&v| Tag::Int(v)).collect();
-        if self.version_history.last().copied() != Some(DATA_VERSION) {
-            vh.push(Tag::Int(DATA_VERSION));
+    fn build_primary_level_tag(&self, extras: Option<&PrimaryLevelExtras>, existing_vh: &[i32]) -> Tag {
+        let mut merged_vh: Vec<i32> = if !self.version_history.is_empty() {
+            let mut v = existing_vh.to_vec();
+            for &ver in &self.version_history {
+                if !v.contains(&ver) {
+                    v.push(ver);
+                }
+            }
+            v
+        } else {
+            existing_vh.to_vec()
+        };
+        if merged_vh.last().copied() != Some(DATA_VERSION) {
+            merged_vh.push(DATA_VERSION);
         }
+        let vh: Vec<Tag> = merged_vh.into_iter().map(Tag::Int).collect();
 
         let (sx, sy, sz) = self.spawn.unwrap_or((0, 64, 0));
         let spawn_dim = self.spawn_dimension.as_deref().unwrap_or("minecraft:overworld");
@@ -823,6 +843,31 @@ impl LevelMeta {
     pub fn save_primary_extras(world_dir: &str, extras: &PrimaryLevelExtras) -> std::io::Result<()> {
         let _guard = save_lock().lock();
         save_primary_extras_to_dir(Path::new(world_dir), extras)
+    }
+
+    /// Loads all clocks from `data/minecraft/world_clocks.dat` (`minecraft:overworld`, `minecraft:the_end`, etc.).
+    pub fn load_world_clocks(world_dir: &str) -> Option<BTreeMap<String, ClockMeta>> {
+        load_world_clocks_from_dir(Path::new(world_dir))
+    }
+
+    /// Saves all clocks into `data/minecraft/world_clocks.dat`.
+    pub fn save_world_clocks(world_dir: &str, clocks: &BTreeMap<String, ClockMeta>) -> std::io::Result<()> {
+        let _guard = save_lock().lock();
+        let path = Path::new(world_dir).join("data").join("minecraft").join("world_clocks.dat");
+        let entries: Vec<(String, Tag)> = clocks
+            .iter()
+            .map(|(k, c)| {
+                (
+                    k.clone(),
+                    Tag::compound()
+                        .with("total_ticks", Tag::Long(c.total_ticks))
+                        .with("partial_tick", Tag::Float(c.partial_tick))
+                        .with("rate", Tag::Float(c.rate))
+                        .with("paused", Tag::Byte(c.paused as i8)),
+                )
+            })
+            .collect();
+        write_saved_data(&path, Tag::Compound(entries))
     }
 
     /// Loads `data/minecraft/world_gen_settings.dat` (`WorldGenSettings`).
@@ -1120,6 +1165,90 @@ fn int_array_3(t: &Tag) -> Option<(i32, i32, i32)> {
         Tag::Compound(_) => Some((int_field(t, "X")?, int_field(t, "Y")?, int_field(t, "Z")?)),
         _ => None,
     }
+}
+
+impl WorldGenSettingsMeta {
+    /// Builds Vanilla 26.3 `WorldGenSettingsMeta` matching `server.properties` `level-type`,
+    /// `generator-settings`, `generate-structures`, and `bonus_chest`.
+    pub fn for_level_type(
+        seed: i64, level_type: &str, generator_settings: &str, generate_structures: bool, bonus_chest: bool,
+    ) -> Self {
+        let mut dimensions = default_vanilla_dimensions();
+        let norm = level_type.trim().to_ascii_lowercase();
+        let short = norm.strip_prefix("minecraft:").unwrap_or(&norm);
+        let noise_gen = |settings: &str, biome_source: Tag| {
+            Tag::compound()
+                .with("type", Tag::String("minecraft:noise".into()))
+                .with("settings", Tag::String(settings.into()))
+                .with("biome_source", biome_source)
+        };
+        let multi_ow = || {
+            Tag::compound()
+                .with("type", Tag::String("minecraft:multi_noise".into()))
+                .with("preset", Tag::String("minecraft:overworld".into()))
+        };
+        let ow_gen = match short {
+            "flat" | "superflat" => {
+                let fl = crate::gen::presets::FlatLevelGeneratorSettings::from_server_settings(generator_settings);
+                let layers = fl.layers.iter().map(|l| {
+                    Tag::compound().with("block", Tag::String(l.block.clone())).with("height", Tag::Int(l.height as i32))
+                }).collect();
+                let mut settings = Tag::compound()
+                    .with("biome", Tag::String(fl.biome))
+                    .with("layers", Tag::List(layers))
+                    .with("lakes", Tag::Byte(fl.lakes as i8))
+                    .with("features", Tag::Byte(fl.features as i8));
+                if let Some(ovs) = fl.structure_overrides {
+                    settings = settings.with("structure_overrides", Tag::List(ovs.into_iter().map(Tag::String).collect()));
+                }
+                Tag::compound().with("type", Tag::String("minecraft:flat".into())).with("settings", settings)
+            }
+            "debug" | "debug_all_block_states" => Tag::compound().with("type", Tag::String("minecraft:debug".into())),
+            "amplified" => noise_gen("minecraft:amplified", multi_ow()),
+            "large_biomes" | "largebiomes" => noise_gen("minecraft:large_biomes", multi_ow()),
+            "floating_islands" => noise_gen("minecraft:floating_islands", multi_ow()),
+            "caves" => noise_gen("minecraft:caves", multi_ow()),
+            "single_biome_surface" | "single_biome" => {
+                let biome = if generator_settings.trim().is_empty() { "minecraft:plains" } else { generator_settings.trim() };
+                noise_gen("minecraft:overworld", Tag::compound().with("type", Tag::String("minecraft:fixed".into())).with("biome", Tag::String(biome.into())))
+            }
+            _ => noise_gen("minecraft:overworld", multi_ow()),
+        };
+        dimensions.insert(
+            "minecraft:overworld".into(),
+            Tag::compound().with("type", Tag::String("minecraft:overworld".into())).with("generator", ow_gen),
+        );
+        Self { seed, generate_structures, bonus_chest, legacy_custom_options: None, dimensions }
+    }
+}
+
+fn load_version_history_from_dir(root_dir: &Path) -> Vec<i32> {
+    let Some(root) = read_nbt_file(&root_dir.join("level.dat")).or_else(|| read_nbt_file(&root_dir.join("level.dat_old"))) else {
+        return Vec::new();
+    };
+    let data = root.get("Data").unwrap_or(&root);
+    match data.get("version_history") {
+        Some(Tag::List(items)) => items.iter().filter_map(|t| if let Tag::Int(v) = t { Some(*v) } else { None }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn load_world_clocks_from_dir(root_dir: &Path) -> Option<BTreeMap<String, ClockMeta>> {
+    let root = read_nbt_file(&root_dir.join("data").join("minecraft").join("world_clocks.dat"))?;
+    let Tag::Compound(entries) = root.get("data").unwrap_or(&root) else { return None };
+    let mut out = BTreeMap::new();
+    for (k, v) in entries {
+        if let Some(total_ticks) = long_field(v, "total_ticks") {
+            let key = if k.contains(':') { k.clone() } else { format!("minecraft:{k}") };
+            out.insert(key, ClockMeta {
+                total_ticks,
+                partial_tick: float_field(v, "partial_tick").unwrap_or(0.0),
+                rate: float_field(v, "rate").unwrap_or(1.0).max(0.0),
+                paused: bool_field(v, "paused").unwrap_or(false),
+            });
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn load_primary_extras_from_dir(root_dir: &Path) -> Option<PrimaryLevelExtras> {

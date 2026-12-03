@@ -410,3 +410,221 @@ fn give_stack(g: &mut Game, player: &str, item: &str, count: i32, components_snb
 pub fn block_name(state: u16) -> String {
     rine_data::get().blocks.block_of(state).name.clone()
 }
+
+// ---------------------------------------------------------------------------
+// Zero-allocation fast-path event emit helpers (no-op when `g.plugins` is None)
+// ---------------------------------------------------------------------------
+
+/// Emits cancellable [`Event::EntityDamage`]. Returns `true` if a plugin cancelled the hit.
+#[allow(dead_code)]
+#[inline]
+pub fn emit_entity_damage(
+    g: &Game,
+    entity_id: i32,
+    entity_type: &str,
+    cause: &str,
+    amount: f32,
+    attacker: Option<&str>,
+) -> bool {
+    if g.plugins.is_none() {
+        return false;
+    }
+    check(
+        g,
+        SyncKind::EntityDamage,
+        Event::EntityDamage {
+            entity_id,
+            entity_type: entity_type.to_string(),
+            cause: cause.to_string(),
+            amount,
+            attacker: attacker.map(str::to_string),
+        },
+    )
+}
+
+/// Emits [`Event::EntityDeath`].
+#[allow(dead_code)]
+#[inline]
+pub fn emit_entity_death(g: &Game, entity_id: i32, entity_type: &str, killer: Option<&str>) {
+    if g.plugins.is_none() {
+        return;
+    }
+    post(
+        g,
+        Event::EntityDeath {
+            entity_id,
+            entity_type: entity_type.to_string(),
+            killer: killer.map(str::to_string),
+        },
+    );
+}
+
+/// Emits [`Event::PlayerDeath`].
+#[allow(dead_code)]
+#[inline]
+pub fn emit_player_death(g: &Game, name: &str, message: &str, killer: Option<&str>) {
+    if g.plugins.is_none() {
+        return;
+    }
+    post(
+        g,
+        Event::PlayerDeath {
+            name: name.to_string(),
+            message: message.to_string(),
+            killer: killer.map(str::to_string),
+        },
+    );
+}
+
+/// Emits cancellable [`Event::InventoryClick`]. Returns `true` if a plugin cancelled the click.
+#[allow(dead_code)]
+#[inline]
+pub fn emit_inventory_click(
+    g: &Game,
+    name: &str,
+    window_id: i32,
+    slot: i16,
+    button: i8,
+    item: &str,
+) -> bool {
+    if g.plugins.is_none() {
+        return false;
+    }
+    check(
+        g,
+        SyncKind::InventoryClick,
+        Event::InventoryClick {
+            name: name.to_string(),
+            window_id,
+            slot,
+            button,
+            item: item.to_string(),
+        },
+    )
+}
+
+/// Emits cancellable [`Event::EntitySpawn`]. Returns `true` if a plugin cancelled the spawn.
+#[allow(dead_code)]
+#[inline]
+pub fn emit_entity_spawn(
+    g: &Game,
+    entity_id: i32,
+    entity_type: &str,
+    dim: DimensionId,
+    pos: [f64; 3],
+) -> bool {
+    if g.plugins.is_none() {
+        return false;
+    }
+    check(
+        g,
+        SyncKind::EntitySpawn,
+        Event::EntitySpawn {
+            entity_id,
+            entity_type: entity_type.to_string(),
+            dim: dim.key().to_string(),
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+        },
+    )
+}
+
+/// Emits cancellable [`Event::Explosion`]. Returns `true` if a plugin cancelled the blast.
+#[allow(dead_code)]
+#[inline]
+pub fn emit_explosion(
+    g: &Game,
+    dim: DimensionId,
+    pos: [f64; 3],
+    radius: f32,
+    block_count: usize,
+) -> bool {
+    if g.plugins.is_none() {
+        return false;
+    }
+    check(
+        g,
+        SyncKind::Explosion,
+        Event::Explosion {
+            dim: dim.key().to_string(),
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            radius,
+            block_count,
+        },
+    )
+}
+
+/// Emits cancellable [`Event::WeatherChange`]. Returns `true` if a plugin cancelled the weather change.
+#[allow(dead_code)]
+#[inline]
+pub fn emit_weather_change(g: &Game, dim: DimensionId, raining: bool, thundering: bool) -> bool {
+    if g.plugins.is_none() {
+        return false;
+    }
+    check(
+        g,
+        SyncKind::WeatherChange,
+        Event::WeatherChange {
+            dim: dim.key().to_string(),
+            raining,
+            thundering,
+        },
+    )
+}
+
+/// Emits [`Event::ChunkLoad`].
+#[allow(dead_code)]
+#[inline]
+pub fn emit_chunk_load(g: &Game, dim: DimensionId, cx: i32, cz: i32, is_new: bool) {
+    if g.plugins.is_none() {
+        return;
+    }
+    post(
+        g,
+        Event::ChunkLoad {
+            dim: dim.key().to_string(),
+            cx,
+            cz,
+            is_new,
+        },
+    );
+}
+
+/// Emits [`Event::ChunkUnload`].
+#[allow(dead_code)]
+#[inline]
+pub fn emit_chunk_unload(g: &Game, dim: DimensionId, cx: i32, cz: i32) {
+    if g.plugins.is_none() {
+        return;
+    }
+    post(
+        g,
+        Event::ChunkUnload {
+            dim: dim.key().to_string(),
+            cx,
+            cz,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_helpers_are_noop_without_plugins() {
+        let g = crate::game::redstone::game_tests::setup("plugins-emit-helpers");
+        assert!(!emit_entity_damage(&g, 1, "minecraft:zombie", "player", 5.0, Some("Steve")));
+        emit_entity_death(&g, 1, "minecraft:zombie", Some("Steve"));
+        emit_player_death(&g, "Steve", "Steve fell from a high place", None);
+        assert!(!emit_inventory_click(&g, "Steve", 0, 36, 0, "minecraft:diamond"));
+        assert!(!emit_entity_spawn(&g, 2, "minecraft:cow", DimensionId::Overworld, [0.0, 64.0, 0.0]));
+        assert!(!emit_explosion(&g, DimensionId::Overworld, [0.0, 64.0, 0.0], 4.0, 12));
+        assert!(!emit_weather_change(&g, DimensionId::Overworld, true, false));
+        emit_chunk_load(&g, DimensionId::Overworld, 0, 0, true);
+        emit_chunk_unload(&g, DimensionId::Overworld, 0, 0);
+    }
+}

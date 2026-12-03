@@ -42,6 +42,11 @@ impl BlazeBehavior {
         self.charged = v;
     }
 
+    #[inline]
+    pub(super) fn allowed_height_offset(&self) -> f32 {
+        self.allowed_height_offset
+    }
+
     /// Vanilla `Snowball.onHitEntity`: deals 3.0 damage to Blazes.
     #[inline]
     pub fn snowball_damage() -> f32 {
@@ -52,10 +57,7 @@ impl BlazeBehavior {
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
-        let mut out = BehaviorTickOut::default();
-        if !*ctx.on_ground && ctx.vel[1] < 0.0 {
-            ctx.vel[1] *= 0.6;
-        }
+        let out = BehaviorTickOut::default();
         if ctx.no_ai {
             return out;
         }
@@ -66,43 +68,10 @@ impl BlazeBehavior {
             let tri = (next_f32(ctx.rng) - next_f32(ctx.rng)) * 6.891;
             self.allowed_height_offset = 0.5 + tri;
         }
-        if let Some(MobTarget::Player(slot)) = *ctx.target {
-            if let Some(p) = ctx.players.by_slot(slot) {
-                let d2 = dist_sq(*ctx.pos, p.pos);
-                if p.eye_y > ctx.pos[1] + 1.5 + self.allowed_height_offset as f64 {
-                    ctx.vel[1] += (0.3 - ctx.vel[1]) * 0.3;
-                }
-                if (4.0..=2304.0).contains(&d2) {
-                    self.attack_time -= 1;
-                    if self.attack_time <= 0 {
-                        self.attack_step += 1;
-                        if self.attack_step == 1 {
-                            self.attack_time = 60;
-                            self.charged = true;
-                        } else if self.attack_step <= 4 {
-                            self.attack_time = 6;
-                            out.level_event = Some((
-                                1018,
-                                [ctx.pos[0].floor() as i32, ctx.pos[1].floor() as i32, ctx.pos[2].floor() as i32],
-                                0,
-                            ));
-                        } else {
-                            self.attack_time = 100;
-                            self.attack_step = 0;
-                            self.charged = false;
-                        }
-                    }
-                } else {
-                    self.charged = false;
-                    self.attack_step = 0;
-                }
-            } else {
-                self.charged = false;
-                self.attack_step = 0;
-            }
-        } else {
+        if ctx.target.is_none() {
             self.charged = false;
             self.attack_step = 0;
+            self.attack_time = 0;
         }
         out
     }
@@ -146,6 +115,11 @@ impl GhastBehavior {
     }
 
     #[inline]
+    pub(super) fn set_charging(&mut self, v: bool) {
+        self.charging = v;
+    }
+
+    #[inline]
     pub(super) fn explosion_power(&self) -> u8 {
         self.explosion_power
     }
@@ -159,40 +133,11 @@ impl GhastBehavior {
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
-        let mut out = BehaviorTickOut::default();
-        if ctx.no_ai {
+        if ctx.no_ai || ctx.target.is_none() {
             self.charging = false;
-            return out;
+            self.charge_time = 0;
         }
-        let has_close_target = match *ctx.target {
-            Some(MobTarget::Player(slot)) => ctx
-                .players
-                .by_slot(slot)
-                .is_some_and(|p| dist_sq(*ctx.pos, p.pos) < 4096.0),
-            _ => false,
-        };
-        if has_close_target {
-            self.charge_time += 1;
-            if self.charge_time == 10 {
-                out.level_event = Some((
-                    1015,
-                    [ctx.pos[0].floor() as i32, ctx.pos[1].floor() as i32, ctx.pos[2].floor() as i32],
-                    0,
-                ));
-            }
-            if self.charge_time >= 20 {
-                self.charge_time = -40;
-                out.level_event = Some((
-                    1016,
-                    [ctx.pos[0].floor() as i32, ctx.pos[1].floor() as i32, ctx.pos[2].floor() as i32],
-                    0,
-                ));
-            }
-        } else if self.charge_time > 0 {
-            self.charge_time -= 1;
-        }
-        self.charging = self.charge_time > 10;
-        out
+        BehaviorTickOut::default()
     }
 
     pub(super) fn meta_hash(&self) -> u64 {
@@ -311,6 +256,11 @@ impl PiglinBehavior {
     }
 
     #[inline]
+    pub(super) fn set_charging_crossbow(&mut self, v: bool) {
+        self.charging_crossbow = v;
+    }
+
+    #[inline]
     pub(super) fn is_dancing(&self) -> bool {
         self.dancing
     }
@@ -368,14 +318,13 @@ impl PiglinBehavior {
             }
             return out;
         }
-        // Admiring gold -> barter drop at tick 0.
+        // Admiring gold -> barter drop at tick 0 (real `loot_catalog` roll handled in `effects.rs`).
         if self.admiring_ticks > 0 {
             self.admiring_ticks -= 1;
             ctx.nav.stop();
             out.skip_goals = true;
             if self.admiring_ticks == 0 {
-                let (item, count) = roll_piglin_barter(ctx.rng);
-                out.drop_item = Some((item, count));
+                out.barter_complete = true;
                 out.sound = Some(("minecraft:entity.piglin.admiring_item", 5, 1.0, 1.0));
             }
             return out;
@@ -402,24 +351,8 @@ impl PiglinBehavior {
                 return out;
             }
         }
-        // Crossbow attack charge state (`DATA_IS_CHARGING_CROSSBOW`).
-        if self.has_crossbow && !ctx.is_baby && ctx.target.is_some() {
-            if self.crossbow_cd > 0 {
-                self.crossbow_cd -= 1;
-                self.charging_crossbow = false;
-            } else if !self.charging_crossbow {
-                self.charging_crossbow = true;
-                self.charge_ticks = 0;
-            } else {
-                self.charge_ticks += 1;
-                if self.charge_ticks >= 25 {
-                    self.charging_crossbow = false;
-                    self.charge_ticks = 0;
-                    self.crossbow_cd = 20 + next_int(ctx.rng, 21);
-                    out.sound = Some(("minecraft:item.crossbow.shoot", 5, 1.0, 1.0));
-                }
-            }
-        } else {
+        // Crossbow charging metadata is synchronized directly from `RangedCrossbowAttackGoal`.
+        if ctx.target.is_none() || ctx.is_baby {
             self.charging_crossbow = false;
             self.charge_ticks = 0;
         }
@@ -819,7 +752,7 @@ impl EndermiteBehavior {
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
         let mut out = BehaviorTickOut::default();
-        if !ctx.no_ai {
+        if !ctx.no_ai && !ctx.persistence_required {
             self.lifetime += 1;
             if self.lifetime >= ENDERMITE_MAX_LIFE {
                 out.discard = true;
@@ -873,16 +806,8 @@ impl GuardianBehavior {
                 }
             }
         }
-        // Elder Guardian Mining Fatigue III aura every 1200 ticks within 50 blocks.
-        if self.is_elder {
-            self.elder_effect_cd -= 1;
-            if self.elder_effect_cd <= 0 {
-                self.elder_effect_cd = 1200;
-                if let Some((p, _)) = ctx.players.nearest(*ctx.pos, 50.0) {
-                    out.grant_player_effect = Some((p.slot, 4, 6000, 2)); // Mining Fatigue III for 5m
-                }
-            }
-        }
+        // Elder Guardian Mining Fatigue III aura is dispatched solely by `ai/mod.rs` (`apply_elder_guardian_effect`).
+        let _ = (self.is_elder, self.elder_effect_cd);
         out
     }
 }

@@ -662,7 +662,7 @@ impl SchoolingFishBehavior {
 pub const TADPOLE_TICKS_TO_BE_FROG: i32 = 24_000;
 
 #[derive(Clone, Debug)]
-pub(super) struct TadpoleBehavior {
+pub(crate) struct TadpoleBehavior {
     age: i32,
     age_locked: bool,
     from_bucket: bool,

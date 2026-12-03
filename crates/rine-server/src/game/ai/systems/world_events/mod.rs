@@ -8,6 +8,7 @@
 //! wiring narrow and `deslop-please`-clean.
 
 pub mod raids;
+pub mod runtime;
 pub mod spawners;
 
 #[allow(unused_imports)]
@@ -20,7 +21,7 @@ pub use spawners::{
     PatrolSpawner, PhantomSpawner, SpawnerPlayer, WanderingTraderSpawner,
 };
 
-use super::brain::{DeliveredVibration, GameEvent, GameEventContext, PoiManager, VibrationDispatcher, VibrationListenerKind};
+use super::super::behaviors::brain::{DeliveredVibration, GameEvent, GameEventContext, PoiManager, VibrationDispatcher, VibrationListenerKind};
 use rine_protocol::BlockPos;
 use rine_world::{Chunk, DimensionId};
 
@@ -146,12 +147,60 @@ impl WorldEventsState {
             .tick(view, &self.poi, &mut self.rng, &mut self.spawn_scratch);
         &self.spawn_scratch
     }
+
+    pub fn check_bad_omen_trigger(&mut self, dim: DimensionId, player: &RaidPlayerInfo, difficulty: u8, raids_disabled: bool) -> Option<(i32, i32)> {
+        self.raids.check_bad_omen_trigger(dim, player, difficulty, raids_disabled, &self.poi)
+    }
+
+    pub fn create_or_extend_raid(
+        &mut self,
+        dim: DimensionId,
+        player_uuid: uuid::Uuid,
+        fallback_pos: BlockPos,
+        raid_omen_amp: i32,
+        difficulty: u8,
+        raids_disabled: bool,
+    ) -> Option<i32> {
+        self.raids.create_or_extend_raid(dim, player_uuid, fallback_pos, raid_omen_amp, difficulty, raids_disabled, &self.poi, &mut self.rng)
+    }
+
+    #[inline]
+    pub fn is_village(&self, dim: DimensionId, pos: BlockPos) -> bool {
+        self.poi.is_village(dim, pos)
+    }
+
+    #[inline]
+    pub fn has_active_raids(&self) -> bool {
+        self.raids.active_count() > 0
+    }
+
+    #[inline]
+    pub fn register_raid_member(&mut self, raid_id: i32, eid: i32, wave: i32, hp: f32, is_leader: bool) {
+        if let Some(raid) = self.raids.raid_mut(raid_id) {
+            raid.register_raider(eid, wave, hp, is_leader);
+        }
+    }
+
+    pub fn tick_raids<F>(
+        &mut self,
+        dim: DimensionId,
+        difficulty: u8,
+        raids_disabled: bool,
+        players: &[RaidPlayerInfo],
+        live_raiders: &ahash::AHashMap<i32, LiveRaiderInfo>,
+        find_surface_y: F,
+        out: &mut RaidTickEffects,
+    ) where
+        F: FnMut(i32, i32) -> i32,
+    {
+        self.raids.tick(dim, difficulty, raids_disabled, &self.poi, players, live_raiders, find_surface_y, &mut self.rng, out);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::brain::PoiType;
+    use super::super::super::behaviors::brain::PoiType;
     use super::super::equip;
     use crate::stack::Stack;
     use ahash::AHashMap;

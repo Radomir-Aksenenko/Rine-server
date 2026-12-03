@@ -37,7 +37,6 @@ pub struct State {
     pub allow_commands: bool,
     pub chase: Option<ChaseMode>,
     pub raid: Option<ActiveRaid>,
-    pub warden_warning: AHashMap<Uuid, i32>,
     pub in_config: AHashMap<Uuid, String>,
 }
 
@@ -237,8 +236,8 @@ fn serverpack_pop(x: &mut Ctx) -> CmdResult<i32> {
 
 fn warden_clear(x: &mut Ctx) -> CmdResult<i32> {
     let slot = x.source_player()?;
-    if let Some(u) = super::uuid_of(x, slot) {
-        x.g.cs.dev.warden_warning.insert(u, 0);
+    if let Some(p) = x.g.player(slot) {
+        p.warden_spawn_tracker.reset();
     }
     let name = x.player_name(slot);
     x.success(Text::tr("commands.warden_spawn_tracker.clear.success.single", vec![name]), true);
@@ -248,8 +247,8 @@ fn warden_clear(x: &mut Ctx) -> CmdResult<i32> {
 fn warden_set(x: &mut Ctx) -> CmdResult<i32> {
     let slot = x.source_player()?;
     let level = x.int("warning_level").clamp(0, 4);
-    if let Some(u) = super::uuid_of(x, slot) {
-        x.g.cs.dev.warden_warning.insert(u, level);
+    if let Some(p) = x.g.player(slot) {
+        p.warden_spawn_tracker.warning_level = level;
     }
     let name = x.player_name(slot);
     x.success(Text::tr("commands.warden_spawn_tracker.set.success.single", vec![name]), true);
@@ -366,7 +365,20 @@ fn raid_sound(x: &mut Ctx) -> CmdResult<i32> {
 fn raid_spawnleader(x: &mut Ctx) -> CmdResult<i32> {
     x.success(Text::plain("Spawned a raid captain"), false);
     let src = x.src.clone();
-    let _ = summon::create_entity(x.g, &src, "minecraft:pillager", src.pos, &Tag::compound(), false)?;
+    let nbt = Tag::compound().with("PatrolLeader", Tag::Byte(1));
+    let eid = summon::create_entity(x.g, &src, "minecraft:pillager", src.pos, &nbt, true)?;
+    if let Some(ent) = x.g.entities.get_mut(eid) {
+        if let crate::game::entity::Kind::Mob(m) = &mut ent.kind {
+            let eq = m
+                .equip
+                .get_or_insert_with(|| Box::new(crate::game::entity::ai::equip::MobEquip::default()));
+            eq.set_slot(
+                crate::game::entity::ai::equip::SLOT_HEAD,
+                crate::game::entity::ai::systems::world_events::ominous_banner_stack(),
+            );
+            eq.set_guaranteed_drop(crate::game::entity::ai::equip::SLOT_HEAD);
+        }
+    }
     Ok(1)
 }
 
@@ -395,7 +407,55 @@ fn raid_setomen(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn raid_glow(x: &mut Ctx) -> CmdResult<i32> {
-    let _slot = x.source_player()?;
+    let slot = x.source_player()?;
+    let Some((dim, ppos)) = x
+        .g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.dim, p.pos))
+    else {
+        return Err(CmdError::key("permissions.requires.player"));
+    };
+    let center = x
+        .g
+        .cs
+        .dev
+        .raid
+        .as_ref()
+        .map(|r| [r.center[0] as f64, r.center[1] as f64, r.center[2] as f64])
+        .unwrap_or(ppos);
+    let max_dist_sq = 96.0 * 96.0;
+    let ents_reg = &rine_data::get().entities.list;
+    let raider_eids: Vec<i32> = x
+        .g
+        .entities
+        .list
+        .iter()
+        .filter(|e| !e.removed && e.dim == dim)
+        .filter(|e| {
+            let dx = e.pos[0] - center[0];
+            let dy = e.pos[1] - center[1];
+            let dz = e.pos[2] - center[2];
+            dx * dx + dy * dy + dz * dz <= max_dist_sq
+        })
+        .filter(|e| {
+            ents_reg.get(e.ty as usize).is_some_and(|info| {
+                let full = format!("minecraft:{}", info.name);
+                rine_data::get().registries.tag_contains("minecraft:entity_type", "minecraft:raiders", &full)
+                    || x.g.cs.datapack.tag_contains("minecraft:entity_type", "minecraft:raiders", &full)
+            })
+        })
+        .map(|e| e.eid)
+        .collect();
+    for eid in raider_eids {
+        crate::game::cmd::commands::effect::add_effect(
+            x.g,
+            eid,
+            crate::game::cmd::commands::effect::Effect::new("minecraft:glowing", 1000, 1, false, true, true),
+        );
+        x.g.ent_meta.entry(eid).or_default().glowing = true;
+    }
     Ok(1)
 }
 
@@ -405,12 +465,44 @@ fn debugpath(x: &mut Ctx) -> CmdResult<i32> {
     let Some(eid) = x.src.entity else {
         return Err(CmdError::new(Text::plain("Source is not a mob")));
     };
-    if x.g.by_eid.contains_key(&eid) || x.g.entities.get(eid).is_none() {
+    if x.g.by_eid.contains_key(&eid) {
         return Err(CmdError::new(Text::plain("Source is not a mob")));
     }
-    let _target = x.block_pos("to")?;
-    x.success(Text::plain("Made path"), true);
-    Ok(1)
+    let Some((dim, start, ty, (w, h))) = x.g.entities.get(eid).and_then(|e| {
+        if e.removed || !matches!(e.kind, crate::game::entity::Kind::Mob(_)) {
+            None
+        } else {
+            Some((e.dim, e.pos, e.ty, e.size()))
+        }
+    }) else {
+        return Err(CmdError::new(Text::plain("Source is not a mob")));
+    };
+    let target = x.block_pos("to")?;
+    let mut params = crate::game::entity::ai::pathfind::MobPathParams::for_dims(w as f32, h as f32, 3, 0.6);
+    params.apply_profile_malus(crate::game::entity::ai::mobs::profile(ty));
+    let req = crate::game::entity::ai::pathfind::PathRequest {
+        ent_idx: 0,
+        dim,
+        start,
+        target,
+        reach_range: 0,
+        max_visited: 1024,
+        max_range: 48.0,
+        avoid_sun: false,
+        params,
+    };
+    let results = crate::game::entity::ai::pathfind::solve_paths_parallel(
+        [&x.g.world, &x.g.extra_worlds[0], &x.g.extra_worlds[1]],
+        &[req],
+    );
+    match results.into_iter().next().flatten() {
+        None => Err(CmdError::new(Text::plain("Path not found"))),
+        Some(path) if !path.reached => Err(CmdError::new(Text::plain("Target not reached"))),
+        Some(_) => {
+            x.success(Text::plain("Made path"), true);
+            Ok(1)
+        }
+    }
 }
 
 fn debugmobspawning(x: &mut Ctx) -> CmdResult<i32> {
@@ -418,24 +510,214 @@ fn debugmobspawning(x: &mut Ctx) -> CmdResult<i32> {
     Ok(1)
 }
 
-fn spawn_armor_trims_all(x: &mut Ctx) -> CmdResult<i32> {
-    let _slot = x.source_player()?;
+fn spawn_trimmed_stands(x: &mut Ctx, patterns: &[String]) -> CmdResult<i32> {
+    use crate::game::entity::ai::misc_ent::decoration::{
+        AS_SLOT_CHEST, AS_SLOT_FEET, AS_SLOT_HEAD, AS_SLOT_LEGS,
+    };
+    let slot = x.source_player()?;
+    let (origin, facing_yaw) = x
+        .g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.pos, p.yaw))
+        .unwrap_or((x.src.pos, x.src.rot[1]));
+    let d = rine_data::get();
+    let mut materials: Vec<String> = d.registries.synced("minecraft:trim_material").entries.clone();
+    if let Some(dyn_mats) = x.g.cs.datapack.dynamic_registries.get("minecraft:trim_material") {
+        for k in dyn_mats.keys() {
+            if !materials.iter().any(|m| m == k) {
+                materials.push(k.clone());
+            }
+        }
+    }
+    let armor_slots: [(usize, u32); 4] = [
+        (AS_SLOT_HEAD, d.items.by_name("diamond_helmet").map_or(0, |i| i.id)),
+        (AS_SLOT_CHEST, d.items.by_name("diamond_chestplate").map_or(0, |i| i.id)),
+        (AS_SLOT_LEGS, d.items.by_name("diamond_leggings").map_or(0, |i| i.id)),
+        (AS_SLOT_FEET, d.items.by_name("diamond_boots").map_or(0, |i| i.id)),
+    ];
+    let trim_cid = crate::components::ids().trim;
+    let yaw_rad = (facing_yaw as f64).to_radians();
+    let base_x = origin[0].floor() + 0.5 - yaw_rad.sin() * 5.0;
+    let base_y = origin[1].floor() + 0.5;
+    let base_z = origin[2].floor() + 0.5 + yaw_rad.cos() * 5.0;
     let src = x.src.clone();
-    let _ = summon::create_entity(x.g, &src, "minecraft:armor_stand", src.pos, &Tag::compound(), false)?;
+
+    for (mat_idx, material) in materials.iter().enumerate() {
+        for (pat_idx, pattern) in patterns.iter().enumerate() {
+            let pos = [
+                base_x + pat_idx as f64 * 3.0,
+                base_y + mat_idx as f64 * 3.0,
+                base_z,
+            ];
+            let label = format!(
+                "{} & {}",
+                pattern.strip_prefix("minecraft:").unwrap_or(pattern),
+                material.strip_prefix("minecraft:").unwrap_or(material)
+            );
+            let nbt = Tag::compound()
+                .with("NoGravity", Tag::Byte(1))
+                .with("CustomName", Tag::String(label))
+                .with("CustomNameVisible", Tag::Byte(1));
+            let eid = summon::create_entity(x.g, &src, "minecraft:armor_stand", pos, &nbt, false)?;
+            if let Some(ent) = x.g.entities.get_mut(eid) {
+                ent.rot = [180.0, 0.0];
+                if let crate::game::entity::Kind::Utility(
+                    crate::game::entity::ai::misc_ent::UtilityKind::ArmorStand(stand),
+                ) = &mut ent.kind
+                {
+                    let trim_tag = Tag::compound()
+                        .with("material", Tag::String(material.clone()))
+                        .with("pattern", Tag::String(pattern.clone()));
+                    for &(slot_idx, item_id) in &armor_slots {
+                        if item_id != 0 {
+                            let mut st = crate::stack::Stack::new(item_id, 1);
+                            st.set_component_nbt(trim_cid, trim_tag.clone());
+                            stand.set_slot(slot_idx, st);
+                        }
+                    }
+                }
+            }
+        }
+    }
     x.success(Text::plain("Armorstands with trimmed armor spawned around you"), true);
     Ok(1)
 }
 
+fn spawn_armor_trims_all(x: &mut Ctx) -> CmdResult<i32> {
+    let mut patterns: Vec<String> = rine_data::get()
+        .registries
+        .synced("minecraft:trim_pattern")
+        .entries
+        .clone();
+    if let Some(dyn_pats) = x.g.cs.datapack.dynamic_registries.get("minecraft:trim_pattern") {
+        for k in dyn_pats.keys() {
+            if !patterns.iter().any(|p| p == k) {
+                patterns.push(k.clone());
+            }
+        }
+    }
+    spawn_trimmed_stands(x, &patterns)
+}
+
 fn spawn_armor_trims_one(x: &mut Ctx) -> CmdResult<i32> {
-    let _slot = x.source_player()?;
     let pat = x.id("pattern").to_string();
-    if rine_data::get().registries.id("minecraft:trim_pattern", &pat).is_none()
-        && !x.g.cs.datapack.has_dynamic_entry("minecraft:trim_pattern", &pat)
+    let norm = if pat.contains(':') {
+        pat.clone()
+    } else {
+        format!("minecraft:{pat}")
+    };
+    if rine_data::get().registries.id("minecraft:trim_pattern", &norm).is_none()
+        && !x.g.cs.datapack.has_dynamic_entry("minecraft:trim_pattern", &norm)
     {
         return Err(CmdError::tr("Invalid pattern", vec![Text::plain(pat)]));
     }
-    let src = x.src.clone();
-    let _ = summon::create_entity(x.g, &src, "minecraft:armor_stand", src.pos, &Tag::compound(), false)?;
-    x.success(Text::plain("Armorstands with trimmed armor spawned around you"), true);
-    Ok(1)
+    spawn_trimmed_stands(x, &[norm])
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::game::cmd::exec;
+    use crate::game::cmd::source::Source;
+    use crate::game::entity::Kind;
+    use rine_protocol::nbt::Tag;
+    use rine_protocol::BlockPos;
+    use rine_world::ChunkPos;
+    use std::sync::Arc;
+
+    fn run_src(g: &mut crate::game::Game, mut s: Source, cmd: &str) -> (bool, i32) {
+        let res = Arc::new(std::sync::Mutex::new((false, 0i32)));
+        let res2 = res.clone();
+        s.callback = Some(Arc::new(move |_g, ok, v| {
+            *res2.lock().unwrap() = (ok, v);
+        }));
+        let Ok(ch) = g.cmds.parse(cmd, s.level) else {
+            return (false, 0);
+        };
+        exec::in_context(g, |g| exec::queue_command(g, Arc::from(cmd), ch, s, None));
+        let out = *res.lock().unwrap();
+        out
+    }
+
+    #[test]
+    fn dev_commands_wire_warden_raid_trims_and_pathfinding() {
+        let mut g = crate::game::redstone::game_tests::setup("dev-cmds-real");
+        g.cmds.enable_dev_commands();
+        g.world.ensure_chunk(ChunkPos::new(0, 0), 0);
+        let stone = rine_data::get().blocks.default_state("minecraft:stone");
+        for x in 0..10 {
+            for z in 0..10 {
+                g.world.set_block(BlockPos::new(x, 63, z), stone);
+                g.world.set_block(BlockPos::new(x, 64, z), 0);
+                g.world.set_block(BlockPos::new(x, 65, z), 0);
+            }
+        }
+
+        let slot = crate::game::redstone::game_tests::add_test_player(&mut g, "DevTester", [2.5, 64.0, 2.5]);
+
+        // 1. `/raid spawnleader` spawns a pillager with PatrolLeader=1b and Ominous Banner on head
+        let mut csrc = Source::console(&g);
+        csrc.pos = [2.5, 64.0, 2.5];
+        assert!(run_src(&mut g, csrc.clone(), "raid spawnleader").0);
+        let cap = g
+            .entities
+            .list
+            .iter()
+            .find(|e| !e.removed && e.info().name == "pillager")
+            .expect("raid captain pillager spawned");
+        let cap_eid = cap.eid;
+        if let Kind::Mob(m) = &cap.kind {
+            let head = m.equip.as_ref().expect("captain equip").head();
+            assert!(!head.is_empty(), "captain must wear ominous banner");
+            assert!(head.component_nbt(crate::components::ids().banner_patterns).is_some());
+        } else {
+            panic!("expected Kind::Mob");
+        }
+        let meta = g.ent_meta.get(&cap_eid).expect("captain meta");
+        assert_eq!(meta.extra.as_ref().and_then(|t| t.get("PatrolLeader")).and_then(Tag::as_byte), Some(1));
+
+        // 2. `/debugpath` runs real A* pathfinder for a mob over solid ground
+        let mut mob_src = Source::console(&g);
+        mob_src.entity = Some(cap_eid);
+        mob_src.pos = [2.5, 64.0, 2.5];
+        assert!(run_src(&mut g, mob_src, "debugpath 6 64 6").0);
+
+        // 3. `/warden_spawn_tracker` mutates Player.warden_spawn_tracker (and `/raid glow` + `/spawn_armor_trims`)
+        let mut p_src = Source::player(&g, slot).expect("player source");
+        p_src.level = 4;
+        assert!(run_src(&mut g, p_src.clone(), "warden_spawn_tracker set 3").0);
+        assert_eq!(g.players[slot].as_ref().unwrap().warden_spawn_tracker.warning_level, 3);
+        assert!(run_src(&mut g, p_src.clone(), "warden_spawn_tracker clear").0);
+        assert_eq!(g.players[slot].as_ref().unwrap().warden_spawn_tracker.warning_level, 0);
+
+        assert!(run_src(&mut g, p_src.clone(), "raid glow").0);
+        assert!(g.ent_meta.get(&cap_eid).is_some_and(|m| m.glowing));
+
+        let stands_before = g
+            .entities
+            .list
+            .iter()
+            .filter(|e| !e.removed && e.info().name == "armor_stand")
+            .count();
+        assert!(run_src(&mut g, p_src, "spawn_armor_trims minecraft:sentry").0);
+        let stands_after: Vec<_> = g
+            .entities
+            .list
+            .iter()
+            .filter(|e| !e.removed && e.info().name == "armor_stand")
+            .collect();
+        assert!(stands_after.len() > stands_before + 1);
+        let trim_cid = crate::components::ids().trim;
+        let has_trimmed = stands_after.iter().any(|e| {
+            if let Kind::Utility(crate::game::entity::ai::misc_ent::UtilityKind::ArmorStand(st)) = &e.kind {
+                st.slots[crate::game::entity::ai::misc_ent::AS_SLOT_HEAD]
+                    .component_nbt(trim_cid)
+                    .is_some()
+            } else {
+                false
+            }
+        });
+        assert!(has_trimmed, "spawned armor stands must wear trimmed armor");
+    }
 }

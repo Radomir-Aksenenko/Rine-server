@@ -78,6 +78,19 @@ pub struct ClientInfo {
     pub login_query_answers: Vec<(i32, Option<Vec<u8>>)>,
     /// Dialog / custom click actions received during configuration (`cfg/S custom_click_action`).
     pub config_click_actions: Vec<(String, Option<rine_protocol::nbt::Tag>)>,
+    /// `true` when this connection re-entered Play via `S_CONFIGURATION_ACKNOWLEDGED`
+    /// reconfiguration (suppresses fake `"joined the game"` broadcasts).
+    pub reconfiguring: bool,
+    /// Shared flag set by `net::handle` right before clearing `alive` when transitioning
+    /// from Play to Configuration via `S_CONFIGURATION_ACKNOWLEDGED` (suppresses fake `"left the game"`).
+    pub reconfig_active: Arc<AtomicBool>,
+}
+
+impl ClientInfo {
+    #[inline]
+    pub fn is_reconfiguring(&self) -> bool {
+        self.reconfig_active.load(Ordering::Acquire)
+    }
 }
 
 impl Default for ClientInfo {
@@ -101,6 +114,8 @@ impl Default for ClientInfo {
             acked_pings: Vec::new(),
             login_query_answers: Vec::new(),
             config_click_actions: Vec::new(),
+            reconfiguring: false,
+            reconfig_active: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -185,6 +200,7 @@ pub struct NetServices {
     rcon_tx: crossbeam_channel::Sender<rcon::RconCommand>,
     rpc_tx: crossbeam_channel::Sender<services::jsonrpc::RpcRequest>,
     notifications: Arc<parking_lot::Mutex<services::notifications::NotificationManager>>,
+    has_notifications: Arc<AtomicBool>,
     resource_packs: Vec<session::ResourcePackSpec>,
     code_of_conduct: session::CodeOfConductStore,
     server_links: Vec<crate::out::ServerLink>,
@@ -204,7 +220,9 @@ pub struct NetHandles {
     rcon_rx: crossbeam_channel::Receiver<rcon::RconCommand>,
     rpc_rx: crossbeam_channel::Receiver<services::jsonrpc::RpcRequest>,
     notifications: Arc<parking_lot::Mutex<services::notifications::NotificationManager>>,
+    has_notifications: Arc<AtomicBool>,
     text_filter: Option<Arc<services::text_filter::ServerTextFilter>>,
+    async_text_filter: Option<services::text_filter::AsyncTextFilterHandle>,
     snapshot: Arc<PlayerSnapshot>,
     server_data_frame: Bytes,
     mojang: Arc<MojangClient>,
@@ -236,6 +254,7 @@ impl NetServices {
         let notifications = Arc::new(parking_lot::Mutex::new(
             services::notifications::NotificationManager::new(),
         ));
+        let has_notifications = Arc::new(AtomicBool::new(false));
         let text_filter = services::text_filter::ServerTextFilter::from_config(cfg);
         let resource_packs = session::ResourcePackSpec::queue_from_config(cfg);
         let code_of_conduct = session::CodeOfConductStore::load(cfg);
@@ -253,6 +272,7 @@ impl NetServices {
             rcon_tx,
             rpc_tx,
             notifications: notifications.clone(),
+            has_notifications: has_notifications.clone(),
             resource_packs,
             code_of_conduct,
             server_links,
@@ -270,7 +290,9 @@ impl NetServices {
             rcon_rx,
             rpc_rx,
             notifications,
+            has_notifications,
             text_filter,
+            async_text_filter: None,
             snapshot,
             server_data_frame,
             mojang,
@@ -330,23 +352,34 @@ impl NetServices {
                 }
             });
         }
+        if cfg.online_mode {
+            rt.spawn(async move {
+                let _ = services::chat_crypto::fetch_mojang_profile_public_keys(
+                    services::chat_crypto::MOJANG_PUBLIC_KEYS_URL,
+                )
+                .await;
+            });
+        }
         if cfg.management_server_enabled {
             let host = cfg.management_server_host.clone();
             let port = cfg.management_server_port;
-            let sec = services::jsonrpc::SecurityConfig::new(
+            let sec = services::jsonrpc::SecurityConfig::new_with_tls_password(
                 cfg.management_server_secret.clone(),
                 &cfg.management_server_allowed_origins,
                 cfg.management_server_tls_enabled,
                 cfg.management_server_tls_keystore.clone(),
+                cfg.management_server_tls_keystore_password.clone(),
             );
             let rpc_tx = self.rpc_tx.clone();
             let notifs = self.notifications.clone();
+            let has_notifs = self.has_notifications.clone();
             let wake_rpc = wake.clone();
             let run = running.clone();
             rt.spawn(async move {
                 match services::jsonrpc::ManagementServer::start(&host, port, sec, rpc_tx, wake_rpc, run).await {
                     Ok(srv) => {
                         notifs.lock().register_service(srv.notification_service());
+                        has_notifs.store(true, Ordering::Release);
                     }
                     Err(e) => tracing::error!("JSON-RPC management server failed: {e}"),
                 }
@@ -357,6 +390,11 @@ impl NetServices {
 
 impl NetHandles {
     pub fn set_runtime(&mut self, handle: tokio::runtime::Handle) {
+        if let Some(ref tf) = self.text_filter {
+            if self.async_text_filter.is_none() {
+                self.async_text_filter = Some(tf.spawn_worker(&handle, self.wake.clone()));
+            }
+        }
         self.net_rt = Some(handle);
     }
 
@@ -385,12 +423,160 @@ impl NetHandles {
         self.text_filter.as_deref()
     }
 
+    #[inline]
+    pub fn async_text_filter(&self) -> Option<&services::text_filter::AsyncTextFilterHandle> {
+        self.async_text_filter.as_ref()
+    }
+
+    #[inline]
+    pub fn has_notification_services(&self) -> bool {
+        self.has_notifications.load(Ordering::Acquire)
+    }
+
     pub fn emit_notification(&self, event: services::notifications::ServerNotification) {
-        self.notifications.lock().emit(event);
+        if self.has_notification_services() {
+            self.notifications.lock().emit(event);
+        }
     }
 
     pub fn register_notification_service(&self, svc: Arc<dyn services::notifications::NotificationService>) {
         self.notifications.lock().register_service(svc);
+        self.has_notifications.store(true, Ordering::Release);
+    }
+
+    pub fn notify_player_joined(&self, id: Uuid, name: impl Into<String>) {
+        if self.has_notification_services() {
+            self.emit_notification(services::notifications::ServerNotification::PlayerJoined(
+                services::notifications::PlayerRef { id, name: name.into() },
+            ));
+        }
+    }
+
+    pub fn notify_player_left(&self, id: Uuid, name: impl Into<String>) {
+        if self.has_notification_services() {
+            self.emit_notification(services::notifications::ServerNotification::PlayerLeft(
+                services::notifications::PlayerRef { id, name: name.into() },
+            ));
+        }
+    }
+
+    pub fn notify_server_started(&self) {
+        self.emit_notification(services::notifications::ServerNotification::ServerStarted);
+    }
+
+    pub fn notify_server_shutting_down(&self) {
+        self.emit_notification(services::notifications::ServerNotification::ServerShuttingDown);
+    }
+
+    pub fn notify_server_save_started(&self) {
+        self.emit_notification(services::notifications::ServerNotification::ServerSaveStarted);
+    }
+
+    pub fn notify_server_save_completed(&self) {
+        self.emit_notification(services::notifications::ServerNotification::ServerSaveCompleted);
+    }
+
+    pub fn notify_server_activity(&self) {
+        self.emit_notification(services::notifications::ServerNotification::ServerActivityOccurred);
+    }
+
+    pub fn notify_player_oped(
+        &self,
+        id: Uuid,
+        name: impl Into<String>,
+        permission_level: u8,
+        bypasses_player_limit: bool,
+    ) {
+        if self.has_notification_services() {
+            self.emit_notification(services::notifications::ServerNotification::PlayerOped(
+                services::notifications::OperatorRef {
+                    player: services::notifications::PlayerRef { id, name: name.into() },
+                    permission_level,
+                    bypasses_player_limit,
+                },
+            ));
+        }
+    }
+
+    pub fn notify_player_deoped(
+        &self,
+        id: Uuid,
+        name: impl Into<String>,
+        permission_level: u8,
+        bypasses_player_limit: bool,
+    ) {
+        if self.has_notification_services() {
+            self.emit_notification(services::notifications::ServerNotification::PlayerDeoped(
+                services::notifications::OperatorRef {
+                    player: services::notifications::PlayerRef { id, name: name.into() },
+                    permission_level,
+                    bypasses_player_limit,
+                },
+            ));
+        }
+    }
+
+    pub fn notify_allowlist_added(&self, id: Uuid, name: impl Into<String>) {
+        if self.has_notification_services() {
+            self.emit_notification(
+                services::notifications::ServerNotification::PlayerAddedToAllowlist(
+                    services::notifications::PlayerRef { id, name: name.into() },
+                ),
+            );
+        }
+    }
+
+    pub fn notify_allowlist_removed(&self, id: Uuid, name: impl Into<String>) {
+        if self.has_notification_services() {
+            self.emit_notification(
+                services::notifications::ServerNotification::PlayerRemovedFromAllowlist(
+                    services::notifications::PlayerRef { id, name: name.into() },
+                ),
+            );
+        }
+    }
+
+    pub fn notify_player_banned(&self, ban: services::notifications::UserBanRef) {
+        self.emit_notification(services::notifications::ServerNotification::PlayerBanned(ban));
+    }
+
+    pub fn notify_player_unbanned(&self, id: Uuid, name: impl Into<String>) {
+        if self.has_notification_services() {
+            self.emit_notification(services::notifications::ServerNotification::PlayerUnbanned(
+                services::notifications::PlayerRef { id, name: name.into() },
+            ));
+        }
+    }
+
+    pub fn notify_ip_banned(&self, ban: services::notifications::IpBanRef) {
+        self.emit_notification(services::notifications::ServerNotification::IpBanned(ban));
+    }
+
+    pub fn notify_ip_unbanned(&self, ip: impl Into<String>) {
+        if self.has_notification_services() {
+            self.emit_notification(services::notifications::ServerNotification::IpUnbanned(
+                ip.into(),
+            ));
+        }
+    }
+
+    pub fn notify_game_rule_changed(
+        &self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        rule_type: &'static str,
+    ) {
+        if self.has_notification_services() {
+            self.emit_notification(services::notifications::ServerNotification::GameRuleChanged {
+                key: key.into(),
+                value: value.into(),
+                rule_type,
+            });
+        }
+    }
+
+    pub fn notify_status_heartbeat(&self, status: services::notifications::ServerStatusInfo) {
+        self.emit_notification(services::notifications::ServerNotification::StatusHeartbeat(status));
     }
 
     #[inline]
@@ -770,6 +956,7 @@ async fn handle(&self, sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -
         .ok()
         .flatten();
         let backlog = Arc::new(AtomicUsize::new(0));
+        let reconfig_active = info.reconfig_active.clone();
         let eff_addr = SocketAddr::new(peer_ip, addr.port());
         let np = NewPlayer {
             name: profile.name.clone(),
@@ -861,7 +1048,11 @@ async fn handle(&self, sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -
         }
         .await;
         drop(in_tx);
-        alive.store(false, Ordering::Relaxed);
+        if switched_to_config {
+            // Mark reconfiguration before clearing `alive` so `Game::leave` does not broadcast a fake quit.
+            reconfig_active.store(true, Ordering::Release);
+        }
+        alive.store(false, Ordering::Release);
         shared.online.fetch_sub(1, Ordering::Relaxed);
         let writer_res = writer.await.ok().flatten();
         if switched_to_config {
@@ -1216,7 +1407,12 @@ async fn run_configuration(
         return Ok(None);
     }
 
-    let mut info = ClientInfo { transferred, login_query_answers, ..ClientInfo::default() };
+    let mut info = ClientInfo {
+        transferred,
+        reconfiguring,
+        login_query_answers,
+        ..ClientInfo::default()
+    };
     let mut stage = ConfigStage::WaitingKnownPacks;
     let mut ka = KeepAliveTimer::new(Instant::now());
 
@@ -1304,7 +1500,8 @@ async fn run_configuration(
             }
             cfg::S_SELECT_KNOWN_PACKS => {
                 if stage != ConfigStage::WaitingKnownPacks {
-                    continue;
+                    c.disconnect_config(&Text::key("multiplayer.disconnect.invalid_packet")).await;
+                    return Ok(None);
                 }
                 let n = r.varint()?;
                 if !(0..=64).contains(&n) {
@@ -1358,9 +1555,11 @@ async fn run_configuration(
                 stage = self.advance_config_stage(c, &info.locale, ConfigStage::WaitingKnownPacks).await?;
             }
             cfg::S_ACCEPT_CODE_OF_CONDUCT => {
-                if stage == ConfigStage::WaitingCodeOfConduct {
-                    stage = self.advance_config_stage(c, &info.locale, ConfigStage::WaitingCodeOfConduct).await?;
+                if stage != ConfigStage::WaitingCodeOfConduct {
+                    c.disconnect_config(&Text::key("multiplayer.disconnect.invalid_packet")).await;
+                    return Ok(None);
                 }
+                stage = self.advance_config_stage(c, &info.locale, ConfigStage::WaitingCodeOfConduct).await?;
             }
             cfg::S_RESOURCE_PACK => {
                 let id = r.uuid()?;
@@ -1402,9 +1601,11 @@ async fn run_configuration(
                 info.config_click_actions.push((action_id, payload));
             }
             cfg::S_FINISH => {
-                if stage == ConfigStage::WaitingFinish {
-                    break;
+                if stage != ConfigStage::WaitingFinish {
+                    c.disconnect_config(&Text::key("multiplayer.disconnect.invalid_packet")).await;
+                    return Ok(None);
                 }
+                break;
             }
             id => tracing::debug!("ignoring config packet {id}"),
         }

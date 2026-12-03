@@ -97,6 +97,27 @@ pub struct PlayerData {
     /// Vanilla `warden_spawn_tracker` (`WardenSpawnTracker`).
     #[serde(default)]
     pub warden_spawn_tracker: WardenSpawnTrackerData,
+    /// Vanilla `SleepTimer` (`Player.sleepCounter`).
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub sleep_timer: i16,
+    /// Vanilla `HurtTime` (`LivingEntity.hurtTime`).
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub hurt_time: i16,
+    /// Vanilla `DeathTime` (`LivingEntity.deathTime`).
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub death_time: i16,
+    /// Vanilla `HurtByTimestamp` (`LivingEntity.lastHurtByMobTimestamp`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub hurt_by_timestamp: i32,
+    /// Vanilla `current_explosion_impact_pos` / `last_explosion_impact_pos` (`Player.currentImpulseImpactPos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_explosion_impact_pos: Option<[f64; 3]>,
+    /// Vanilla `spawn_extra_particles_on_fall` (`Player.spawnExtraParticlesOnFall`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spawn_extra_particles_on_fall: bool,
+    /// Vanilla `raid_omen_position` (`ServerPlayer.raidOmenPosition`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raid_omen_position: Option<[i32; 3]>,
     /// Vanilla `TicksFrozen` (`Entity.DATA_TICKS_FROZEN`, `0..=140`).
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub ticks_frozen: i32,
@@ -161,6 +182,13 @@ impl Default for PlayerData {
             last_death_location: None,
             entered_nether_pos: None,
             warden_spawn_tracker: WardenSpawnTrackerData::default(),
+            sleep_timer: 0,
+            hurt_time: 0,
+            death_time: 0,
+            hurt_by_timestamp: 0,
+            last_explosion_impact_pos: None,
+            spawn_extra_particles_on_fall: false,
+            raid_omen_position: None,
             ticks_frozen: 0,
             effects: Vec::new(),
             dimension: default_overworld_dim(),
@@ -299,6 +327,10 @@ fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
+fn is_zero_i16(v: &i16) -> bool {
+    *v == 0
+}
+
 /// Serializable `MobEffectInstance` (`active_effects` list entry).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -309,6 +341,8 @@ pub struct EffectData {
     pub ambient: bool,
     pub show_particles: bool,
     pub show_icon: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_effect: Option<Box<EffectData>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -463,6 +497,47 @@ fn item_of(t: &Tag) -> Option<ItemData> {
     Stack::from_nbt(t).map(|s| ItemData::of(&s))
 }
 
+fn effect_to_nbt(e: &EffectData, depth: u8) -> Tag {
+    let mut c = Tag::compound()
+        .with("id", Tag::String(e.id.clone()))
+        .with("amplifier", Tag::Byte(e.amplifier.clamp(0, 255) as i8))
+        .with("duration", Tag::Int(e.duration))
+        .with("ambient", Tag::bool(e.ambient))
+        .with("show_particles", Tag::bool(e.show_particles))
+        .with("show_icon", Tag::bool(e.show_icon));
+    if depth < 16 {
+        if let Some(h) = &e.hidden_effect {
+            c.put("hidden_effect", effect_to_nbt(h, depth + 1));
+        }
+    }
+    c
+}
+
+fn effect_from_nbt(e: &Tag, parent_id: Option<&str>, depth: u8) -> Option<EffectData> {
+    let id = e.get_str("id").or(parent_id)?.to_string();
+    let duration = e.get_int_or("duration", 0);
+    if duration == 0 {
+        return None;
+    }
+    let show_particles = e.get_bool_or("show_particles", true);
+    let hidden_effect = if depth < 16 {
+        e.get_compound("hidden_effect")
+            .and_then(|h| effect_from_nbt(h, Some(&id), depth + 1))
+            .map(Box::new)
+    } else {
+        None
+    };
+    Some(EffectData {
+        id,
+        amplifier: (e.get_byte_or("amplifier", 0) as u8) as i32,
+        duration,
+        ambient: e.get_bool_or("ambient", false),
+        show_particles,
+        show_icon: e.get_bool_or("show_icon", show_particles),
+        hidden_effect,
+    })
+}
+
 /// The player's saved NBT with the keys of `Player.addAdditionalSaveData`
 /// and its parents that Rine models. The item on the cursor goes back into
 /// the inventory, as when the inventory menu closes (`placeItemBackInInventory`).
@@ -519,6 +594,10 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
         .with("PortalCooldown", Tag::Int(d.portal_cooldown.max(0)))
         .with("UUID", rine_protocol::nbt::uuid_tag(uuid))
         .with("Health", Tag::Float(d.health))
+        .with("HurtTime", Tag::Short(d.hurt_time))
+        .with("DeathTime", Tag::Short(d.death_time))
+        .with("HurtByTimestamp", Tag::Int(d.hurt_by_timestamp))
+        .with("SleepTimer", Tag::Short(d.sleep_timer))
         .with("AbsorptionAmount", Tag::Float(d.absorption.max(0.0)))
         .with("Score", Tag::Int(d.score))
         .with("XpLevel", Tag::Int(d.xp_level))
@@ -567,6 +646,15 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
     if let Some(ep) = d.entered_nether_pos {
         t.put("entered_nether_pos", Tag::doubles(&ep));
     }
+    if let Some(imp) = d.last_explosion_impact_pos {
+        t.put("current_explosion_impact_pos", Tag::doubles(&imp));
+    }
+    if d.spawn_extra_particles_on_fall {
+        t.put("spawn_extra_particles_on_fall", Tag::bool(true));
+    }
+    if let Some(rp) = d.raid_omen_position {
+        t.put("raid_omen_position", Tag::IntArray(rp.to_vec()));
+    }
     if d.ticks_frozen > 0 {
         t = t.with("TicksFrozen", Tag::Int(d.ticks_frozen));
     }
@@ -574,19 +662,7 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
         t.put("equipment", equipment);
     }
     if !d.effects.is_empty() {
-        let fx_list: Vec<Tag> = d
-            .effects
-            .iter()
-            .map(|e| {
-                Tag::compound()
-                    .with("id", Tag::String(e.id.clone()))
-                    .with("amplifier", Tag::Byte(e.amplifier.clamp(0, 255) as i8))
-                    .with("duration", Tag::Int(e.duration))
-                    .with("ambient", Tag::bool(e.ambient))
-                    .with("show_particles", Tag::bool(e.show_particles))
-                    .with("show_icon", Tag::bool(e.show_icon))
-            })
-            .collect();
+        let fx_list: Vec<Tag> = d.effects.iter().map(|e| effect_to_nbt(e, 0)).collect();
         t.put("active_effects", Tag::List(fx_list));
     }
     if let Some(r) = &d.respawn {
@@ -706,22 +782,7 @@ pub fn from_nbt(t: &Tag) -> PlayerData {
     let effects = t
         .get_list("active_effects")
         .iter()
-        .filter_map(|e| {
-            let id = e.get_str("id")?.to_string();
-            let duration = e.get_int_or("duration", 0);
-            if duration == 0 {
-                return None;
-            }
-            let show_particles = e.get_bool_or("show_particles", true);
-            Some(EffectData {
-                id,
-                amplifier: (e.get_byte_or("amplifier", 0) as u8) as i32,
-                duration,
-                ambient: e.get_bool_or("ambient", false),
-                show_particles,
-                show_icon: e.get_bool_or("show_icon", show_particles),
-            })
-        })
+        .filter_map(|e| effect_from_nbt(e, None, 0))
         .collect();
     let fire_raw = t.get_short_or("Fire", -20);
     let dimension = t.get_str("Dimension").unwrap_or("minecraft:overworld").to_string();
@@ -761,6 +822,14 @@ pub fn from_nbt(t: &Tag) -> PlayerData {
         })
     });
     let entered_nether_pos = t.get_doubles::<3>("entered_nether_pos");
+    let last_explosion_impact_pos = t
+        .get_doubles::<3>("current_explosion_impact_pos")
+        .or_else(|| t.get_doubles::<3>("last_explosion_impact_pos"));
+    let spawn_extra_particles_on_fall = t.get_bool_or("spawn_extra_particles_on_fall", false);
+    let raid_omen_position = match t.get("raid_omen_position") {
+        Some(Tag::IntArray(v)) if v.len() >= 3 => Some([v[0], v[1], v[2]]),
+        _ => None,
+    };
     let warden_spawn_tracker = t
         .get_compound("warden_spawn_tracker")
         .map(|w| WardenSpawnTrackerData {
@@ -858,6 +927,13 @@ pub fn from_nbt(t: &Tag) -> PlayerData {
         last_death_location,
         entered_nether_pos,
         warden_spawn_tracker,
+        sleep_timer: t.get_short_or("SleepTimer", 0).max(0),
+        hurt_time: t.get_short_or("HurtTime", 0).max(0),
+        death_time: t.get_short_or("DeathTime", 0).max(0),
+        hurt_by_timestamp: t.get_int_or("HurtByTimestamp", 0),
+        last_explosion_impact_pos,
+        spawn_extra_particles_on_fall,
+        raid_omen_position,
         ticks_frozen: t.get_int_or("TicksFrozen", 0).clamp(0, 140),
         effects,
         dimension,
@@ -1066,7 +1142,23 @@ mod tests {
                 ambient: false,
                 show_particles: true,
                 show_icon: true,
+                hidden_effect: Some(Box::new(EffectData {
+                    id: "minecraft:speed".into(),
+                    amplifier: 0,
+                    duration: 1200,
+                    ambient: true,
+                    show_particles: false,
+                    show_icon: true,
+                    hidden_effect: None,
+                })),
             }],
+            sleep_timer: 42,
+            hurt_time: 7,
+            death_time: 3,
+            hurt_by_timestamp: 999,
+            last_explosion_impact_pos: Some([1.5, 65.0, -2.5]),
+            spawn_extra_particles_on_fall: true,
+            raid_omen_position: Some([10, 64, -20]),
             ..Default::default()
         };
         let t = to_nbt(Uuid::new_v4(), &d);
@@ -1075,9 +1167,19 @@ mod tests {
         assert!((t.get_float_or("AbsorptionAmount", 0.0) - 8.0).abs() < 1e-5);
         assert_eq!(t.get_short_or("Fire", 0), 120);
         assert_eq!(t.get_int_or("TicksFrozen", 0), 95);
+        assert_eq!(t.get_short_or("SleepTimer", 0), 42);
+        assert_eq!(t.get_short_or("HurtTime", 0), 7);
+        assert_eq!(t.get_short_or("DeathTime", 0), 3);
+        assert_eq!(t.get_int_or("HurtByTimestamp", 0), 999);
+        assert_eq!(t.get_doubles::<3>("current_explosion_impact_pos"), Some([1.5, 65.0, -2.5]));
+        assert!(t.get_bool_or("spawn_extra_particles_on_fall", false));
         assert_eq!(t.get_list("active_effects").len(), 1);
         let back = from_nbt(&t);
         assert_eq!((back.xp_level, back.xp_total, back.fire_ticks, back.ticks_frozen), (12, 230, 120, 95));
+        assert_eq!((back.sleep_timer, back.hurt_time, back.death_time, back.hurt_by_timestamp), (42, 7, 3, 999));
+        assert_eq!(back.last_explosion_impact_pos, Some([1.5, 65.0, -2.5]));
+        assert!(back.spawn_extra_particles_on_fall);
+        assert_eq!(back.raid_omen_position, Some([10, 64, -20]));
         assert!((back.xp_progress - 0.45).abs() < 1e-5);
         assert!((back.absorption - 8.0).abs() < 1e-5);
         assert_eq!(back.effects, d.effects);

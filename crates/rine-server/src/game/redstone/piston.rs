@@ -3,8 +3,9 @@
 
 use super::data::*;
 use super::engine::*;
+use rine_protocol::nbt::Tag;
 use rine_protocol::BlockPos;
-use rine_world::{MAX_Y, MIN_Y};
+use std::sync::OnceLock;
 
 const MAX_PUSH: usize = 12;
 
@@ -35,15 +36,15 @@ fn push_reaction(st: u16) -> Push {
     t().push[block(st) as usize]
 }
 
-/// `PistonBaseBlock.isPushable`.
-pub fn is_pushable(st: u16, pos: BlockPos, dir: u8, allow_destroy: bool, conn: u8) -> bool {
-    if pos.y < MIN_Y || pos.y > MAX_Y {
+/// `PistonBaseBlock.isPushable` (dimension-aware Y bounds).
+pub fn is_pushable(st: u16, pos: BlockPos, dir: u8, allow_destroy: bool, conn: u8, min_y: i32, max_y: i32) -> bool {
+    if pos.y < min_y || pos.y > max_y {
         return false;
     }
     if is_air(st) {
         return true;
     }
-    if dir == DOWN && pos.y == MIN_Y || dir == UP && pos.y == MAX_Y {
+    if dir == DOWN && pos.y == min_y || dir == UP && pos.y == max_y {
         return false;
     }
     if !is_base(st) {
@@ -133,7 +134,7 @@ pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: 
         let moving = set(set(ids.moving_default, P::Facing, dir), P::Type, sticky as u8);
         set_block(rs, l, pos, moving, fl::NONE | fl::KNOWN_SHAPE, UPDATE_LIMIT);
         let base_state = set(rine_data::get().blocks.blocks[block(st) as usize].default_state as u16, P::Facing, b & 7);
-        add_moving(rs, pos, base_state, dir, false, true);
+        add_moving(rs, l, pos, base_state, dir, false, true);
         update_neighbors_at(rs, l, pos, ids.moving_piston);
         neighbour_shapes(rs, l, moving, pos, fl::CLIENTS, UPDATE_LIMIT);
         if sticky {
@@ -149,7 +150,8 @@ pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: 
                 }
             }
             if !piece {
-                if a != 1 || is_air(ms) || !is_pushable(ms, two, opposite(dir), false, dir) || push_reaction(ms) != Push::Normal && !is_base(ms) {
+                let (min_y, max_y) = (l.dim().min_y(), l.dim().max_y());
+                if a != 1 || is_air(ms) || !is_pushable(ms, two, opposite(dir), false, dir, min_y, max_y) || push_reaction(ms) != Push::Normal && !is_base(ms) {
                     remove_block(rs, l, front, false);
                 } else {
                     move_blocks(rs, l, pos, dir, false);
@@ -165,11 +167,13 @@ pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: 
     true
 }
 
-fn add_moving(rs: &mut Rs, pos: BlockPos, state: u16, dir: u8, extending: bool, source: bool) {
+fn add_moving<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, state: u16, dir: u8, extending: bool, source: bool) {
     rs.next_uid += 1;
     let uid = rs.next_uid;
-    rs.moving.insert(pos, Moving { state, dir, extending, source, progress: 0.0, progress_o: 0.0, last_ticked: 0, uid });
+    let m = Moving { state, dir, extending, source, progress: 0.0, progress_o: 0.0, last_ticked: 0, uid };
+    rs.moving.insert(pos, m);
     rs.movers.push((pos, uid));
+    l.save_moving_piston(pos, Some(m));
 }
 
 // ------------------------------------------------------------------ resolver
@@ -186,9 +190,10 @@ fn resolve<L: Lvl>(sc: &mut Scratch, l: &L, piston: BlockPos, dir: u8, extending
     let (push_dir, start) = if extending { (dir, rel(piston, dir)) } else { (opposite(dir), rel_n(piston, dir, 2)) };
     sc.to_push.clear();
     sc.to_destroy.clear();
+    let (min_y, max_y) = (l.dim().min_y(), l.dim().max_y());
     let mut r = Res { l, piston, push_dir, sc };
     let ns = l.get(start);
-    if !is_pushable(ns, start, push_dir, false, dir) {
+    if !is_pushable(ns, start, push_dir, false, dir, min_y, max_y) {
         if extending && push_reaction(ns) == Push::Destroy {
             r.sc.to_destroy.push(start);
             return true;
@@ -212,8 +217,9 @@ fn resolve<L: Lvl>(sc: &mut Scratch, l: &L, piston: BlockPos, dir: u8, extending
 impl<L: Lvl> Res<'_, L> {
     fn add_line(&mut self, start: BlockPos, dir: u8) -> bool {
         let pd = self.push_dir;
+        let (min_y, max_y) = (self.l.dim().min_y(), self.l.dim().max_y());
         let mut ns = self.l.get(start);
-        if is_air(ns) || !is_pushable(ns, start, pd, false, dir) || start == self.piston || self.sc.to_push.contains(&start) {
+        if is_air(ns) || !is_pushable(ns, start, pd, false, dir, min_y, max_y) || start == self.piston || self.sc.to_push.contains(&start) {
             return true;
         }
         let mut count = 1usize;
@@ -224,7 +230,7 @@ impl<L: Lvl> Res<'_, L> {
             let p = rel_n(start, opposite(pd), count as i32);
             let prev = ns;
             ns = self.l.get(p);
-            if is_air(ns) || !can_stick(prev, ns) || !is_pushable(ns, p, pd, false, opposite(pd)) || p == self.piston {
+            if is_air(ns) || !can_stick(prev, ns) || !is_pushable(ns, p, pd, false, opposite(pd), min_y, max_y) || p == self.piston {
                 break;
             }
             count += 1;
@@ -254,7 +260,7 @@ impl<L: Lvl> Res<'_, L> {
             if is_air(ns) {
                 return true;
             }
-            if !is_pushable(ns, p, pd, true, pd) || p == self.piston {
+            if !is_pushable(ns, p, pd, true, pd, min_y, max_y) || p == self.piston {
                 return false;
             }
             if push_reaction(ns) == Push::Destroy {
@@ -414,7 +420,7 @@ fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extend
         if let Some(e) = delete_after[..del_len].iter_mut().find(|(q, _)| *q == old) {
             e.1 = bs;
         }
-        add_moving(rs, pos, bs, dir, extending, false);
+        add_moving(rs, l, pos, bs, dir, extending, false);
         set_block(rs, l, old, ids.air_state, fl::CLIENTS | fl::KNOWN_SHAPE | fl::MOVE_BY_PISTON | fl::SKIP_ON_PLACE, UPDATE_LIMIT);
         to_update.push(bs);
     }
@@ -424,7 +430,7 @@ fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extend
         let ms = set(set(ids.moving_default, P::Facing, dir), P::Type, sticky as u8);
         retain_del(&mut delete_after, &mut del_len, arm);
         set_block(rs, l, arm, ms, fl::NONE | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
-        add_moving(rs, arm, head, dir, true, true);
+        add_moving(rs, l, arm, head, dir, true, true);
     }
     let mut keys = [BlockPos::new(0, 0, 0); MAX_PUSH];
     for i in 0..del_len {
@@ -471,6 +477,7 @@ pub fn final_tick<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
         l.piston_push_entities(pos, m.state, m.dir, m.extending, m.progress, 1.0);
     }
     rs.moving.remove(&pos);
+    l.save_moving_piston(pos, None);
     if kind(l.get(pos)) == K::MovingPiston {
         let ns = if m.source { t().ids.air_state } else { update_from_neighbour_shapes(rs, l, m.state, pos) };
         set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
@@ -496,6 +503,7 @@ pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
         m.progress_o = m.progress;
         if m.progress_o >= 1.0 {
             rs.moving.remove(&pos);
+            l.save_moving_piston(pos, None);
             if kind(l.get(pos)) == K::MovingPiston {
                 let ns = update_from_neighbour_shapes(rs, l, m.state, pos);
                 if is_air(ns) {
@@ -513,6 +521,7 @@ pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
             l.piston_push_entities(pos, m.state, m.dir, m.extending, m.progress, new_progress);
             m.progress = new_progress;
             rs.moving.insert(pos, m);
+            l.save_moving_piston(pos, Some(m));
             keep.push((pos, uid));
         }
     }
@@ -533,4 +542,133 @@ pub fn fitting_base(head: u16, base: u16) -> bool {
 pub fn head_can_survive<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> bool {
     let base = l.get(rel(pos, opposite(get(st, P::Facing))));
     fitting_base(st, base) || kind(base) == K::MovingPiston && get(base, P::Facing) == get(st, P::Facing)
+}
+
+/// Cached `minecraft:block_entity_type` registry id for `minecraft:piston`.
+#[inline]
+pub fn piston_be_type_id() -> Option<u32> {
+    static ID: OnceLock<Option<u32>> = OnceLock::new();
+    *ID.get_or_init(|| rine_data::get().registries.find("minecraft:block_entity_type").and_then(|r| r.id("minecraft:piston")))
+}
+
+fn state_to_vanilla_nbt(state: u16) -> Tag {
+    let b = &rine_data::get().blocks;
+    let info = b.block_of(state);
+    let name = if info.name.contains(':') { info.name.clone() } else { format!("minecraft:{}", info.name) };
+    if info.props.is_empty() {
+        return Tag::compound().with("Name", Tag::String(name));
+    }
+    let rel = state as u32 - info.min_state;
+    let props = info
+        .props
+        .iter()
+        .map(|p| {
+            let i = (rel / p.stride.max(1)) as usize % p.values.len().max(1);
+            (p.name.clone(), Tag::String(p.values.get(i).cloned().unwrap_or_default()))
+        })
+        .collect();
+    Tag::compound().with("Name", Tag::String(name)).with("Properties", Tag::Compound(props))
+}
+
+fn state_from_vanilla_nbt(tag: &Tag) -> Option<u16> {
+    if let Some(st) = crate::game::entity_data::block_state_from_tag(tag) {
+        return Some(st);
+    }
+    let name = tag.get_str("Name")?;
+    let b = &rine_data::get().blocks;
+    let info = b.block(name.strip_prefix("minecraft:").unwrap_or(name))?;
+    let mut state = info.default_state;
+    if let Some(props) = tag.get_compound("Properties") {
+        for (k, v) in props.entries() {
+            let Some(p) = info.props.iter().find(|p| p.name == *k) else { continue };
+            let Some(want) = v.as_str().and_then(|v| p.values.iter().position(|x| x == v)) else { continue };
+            let cur = ((state - info.min_state) / p.stride.max(1)) as usize % p.values.len().max(1);
+            state = state - cur as u32 * p.stride + want as u32 * p.stride;
+        }
+    }
+    Some(state as u16)
+}
+
+/// `PistonMovingBlockEntity.saveAdditional`: encodes `blockState`, `facing`, `progress`, `extending`, `source`.
+pub fn moving_to_nbt(m: Moving) -> Tag {
+    Tag::compound()
+        .with("blockState", state_to_vanilla_nbt(m.state))
+        .with("facing", Tag::Int(i32::from(m.dir)))
+        .with("progress", Tag::Float(m.progress_o))
+        .with("extending", Tag::Byte(i8::from(m.extending)))
+        .with("source", Tag::Byte(i8::from(m.source)))
+}
+
+/// `PistonMovingBlockEntity.loadAdditional`: decodes a persisted moving piston block entity.
+pub fn moving_from_nbt(tag: &Tag, uid: u64) -> Option<Moving> {
+    let state = tag.get("blockState").and_then(state_from_vanilla_nbt).unwrap_or(t().ids.air_state);
+    let dir = match tag.get("facing") {
+        Some(Tag::Int(v)) => (*v).clamp(0, 5) as u8,
+        Some(Tag::Byte(v)) => (*v).clamp(0, 5) as u8,
+        _ => DOWN,
+    };
+    let progress = match tag.get("progress") {
+        Some(Tag::Float(v)) if v.is_finite() => v.clamp(0.0, 1.0),
+        Some(Tag::Double(v)) if v.is_finite() => (*v as f32).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    let extending = matches!(tag.get("extending"), Some(Tag::Byte(v)) if *v != 0);
+    let source = matches!(tag.get("source"), Some(Tag::Byte(v)) if *v != 0);
+    Some(Moving { state, dir, extending, source, progress, progress_o: progress, last_ticked: 0, uid })
+}
+
+/// Upserts or removes the `minecraft:piston` block entity NBT in `chunk` for `pos`.
+pub fn write_moving_be(chunk: &mut rine_world::Chunk, pos: BlockPos, moving: Option<Moving>) {
+    match moving {
+        Some(m) => {
+            if let Some(tid) = piston_be_type_id() {
+                crate::game::blockent::upsert_be(chunk, pos, tid, Some(moving_to_nbt(m)));
+            }
+        }
+        None => {
+            let (lx, lz) = ((pos.x & 15) as u8, (pos.z & 15) as u8);
+            let before = chunk.block_entities.len();
+            if let Some(tid) = piston_be_type_id() {
+                chunk.block_entities.retain(|b| !(b.x == lx && b.z == lz && b.y as i32 == pos.y && b.type_id == tid));
+                if chunk.block_entities.len() != before {
+                    chunk.dirty = true;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_pushable_respects_dimension_y_bounds() {
+        rine_data::init();
+        let stone = rine_data::get().blocks.default_state("minecraft:stone");
+        // Nether/End (0..=255): y=0 cannot push down, y=255 cannot push up, y=-1 is out of bounds
+        assert!(!is_pushable(stone, BlockPos::new(0, 0, 0), DOWN, false, DOWN, 0, 255));
+        assert!(is_pushable(stone, BlockPos::new(0, 0, 0), UP, false, UP, 0, 255));
+        assert!(!is_pushable(stone, BlockPos::new(0, 255, 0), UP, false, UP, 0, 255));
+        assert!(!is_pushable(stone, BlockPos::new(0, -1, 0), NORTH, false, NORTH, 0, 255));
+        // Overworld (-64..=319): y=0 can push down and y=255 can push up
+        assert!(is_pushable(stone, BlockPos::new(0, 0, 0), DOWN, false, DOWN, -64, 319));
+        assert!(is_pushable(stone, BlockPos::new(0, 255, 0), UP, false, UP, -64, 319));
+    }
+
+    #[test]
+    fn moving_piston_nbt_roundtrip() {
+        rine_data::init();
+        let st = rine_data::get().blocks.parse_state("minecraft:oak_stairs[facing=east,half=top]").unwrap();
+        let m = Moving { state: st, dir: EAST, extending: true, source: false, progress: 0.5, progress_o: 0.5, last_ticked: 10, uid: 7 };
+        let tag = moving_to_nbt(m);
+        let decoded = moving_from_nbt(&tag, 99).unwrap();
+        assert_eq!(decoded.state, st);
+        assert_eq!(decoded.dir, EAST);
+        assert!(decoded.extending);
+        assert!(!decoded.source);
+        assert_eq!(decoded.progress, 0.5);
+        assert_eq!(decoded.progress_o, 0.5);
+        assert_eq!(decoded.uid, 99);
+    }
 }

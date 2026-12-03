@@ -157,16 +157,17 @@ pub struct DragonFight {
     boss_uuid: Uuid,
     boss_viewers: AHashSet<Uuid>,
     last_progress: f32,
+    dragon_ticket_active: bool,
 }
 
 impl DragonFight {
     pub fn new(seed: i64) -> Self {
-        // Shuffled 0..20 gateway angle indices (vanilla `EnderDragonFight.gateways`).
+        // Vanilla `EnderDragonFight.<init>`: `Util.shuffle(0..20, RandomSource.createThreadLocalInstance(seed))` (Java LCG).
+        use rine_worldgen::random::{Legacy, Rng};
         let mut gw: Vec<u8> = (0..20).collect();
-        let mut s = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+        let mut rng = Legacy::new(seed);
         for i in (1..gw.len()).rev() {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let j = ((s >> 33) as usize) % (i + 1);
+            let j = rng.next_int_bound((i + 1) as i32) as usize;
             gw.swap(i, j);
         }
         Self {
@@ -187,6 +188,7 @@ impl DragonFight {
             boss_uuid: Uuid::from_u128(0xE1DE_2D2A_601F_4F16_A1B2_C3D4_E5F6_0001),
             boss_viewers: AHashSet::new(),
             last_progress: 1.0,
+            dragon_ticket_active: false,
         }
     }
 
@@ -839,9 +841,14 @@ fn ignite_end_crystals(g: &mut Game) {
     }
 }
 
-/// Per-tick End Dragon Fight update: Boss Bar sync, crystal healing, dragon death -> exit portal + egg + gateway.
+/// Per-tick End Dragon Fight update: Boss Bar sync, dragon chunk ticket, crystal healing, dragon death -> exit portal + egg + gateway.
 pub fn tick(g: &mut Game) {
     let any_in_end = g.players.iter().flatten().any(|p| p.dim == DimensionId::End);
+    let fight_active = any_in_end && (!g.dragon_fight.dragon_killed || g.dragon_fight.respawn_stage.is_some());
+    if fight_active != g.dragon_fight.dragon_ticket_active {
+        g.dragon_fight.dragon_ticket_active = fight_active;
+        g.dim_world_mut(DimensionId::End).set_dragon_ticket(ChunkPos::new(0, 0), fight_active);
+    }
     if !any_in_end && g.dragon_fight.boss_viewers.is_empty() {
         return;
     }

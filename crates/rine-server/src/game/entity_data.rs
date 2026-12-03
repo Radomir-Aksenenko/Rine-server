@@ -328,13 +328,15 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
     let live = BaseLive { pos: e.pos, vel: e.vel, rot: e.rot, fall_distance, on_ground: e.on_ground, uuid: e.uuid, no_gravity: e.no_gravity };
     save_base(&mut c, &live, Some(m));
     if let Kind::Mob(mob) = &e.kind {
-        // Sync live Fire / Air on save for living mobs
+        // Sync live Fire / Air / TicksFrozen in place (never emit duplicate TicksFrozen).
+        let mut had_frozen = false;
         for (k, v) in &mut c {
-            if k == "Fire" {
-                *v = Tag::Short(mob.fire_ticks);
-            } else if k == "Air" {
-                *v = Tag::Short(mob.air_supply);
-            }
+            if k == "Fire" { *v = Tag::Short(mob.fire_ticks); }
+            else if k == "Air" { *v = Tag::Short(mob.air_supply); }
+            else if k == "TicksFrozen" { *v = Tag::Int(mob.ticks_frozen); had_frozen = true; }
+        }
+        if !had_frozen && mob.ticks_frozen > 0 {
+            put(&mut c, "TicksFrozen", Tag::Int(mob.ticks_frozen));
         }
     }
     let types = &rine_data::get().entities;
@@ -356,19 +358,18 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Health", Tag::Float(mob.health));
             put(&mut c, "HurtTime", Tag::Short(mob.hurt_time as i16));
             put(&mut c, "DeathTime", Tag::Short(mob.death_time as i16));
-            if mob.ticks_frozen > 0 {
-                put(&mut c, "TicksFrozen", Tag::Int(mob.ticks_frozen));
-            }
             put(&mut c, "PersistenceRequired", Tag::bool(mob.persistence_required));
             put(&mut c, "LeftHanded", Tag::bool(mob.left_handed));
-            if mob.no_ai {
-                put(&mut c, "NoAI", Tag::bool(true));
-            }
+            if mob.no_ai { put(&mut c, "NoAI", Tag::bool(true)); }
             if prof.uses_age_nbt {
-                put(&mut c, "Age", Tag::Int(mob.baby_age));
+                let age = if mob.is_baby { mob.baby_age } else { mob.breed_cooldown.max(0) };
+                put(&mut c, "Age", Tag::Int(age));
             } else if types.knows_key(e.ty as u32, "IsBaby") {
                 put(&mut c, "IsBaby", Tag::bool(mob.is_baby));
             }
+            if mob.in_love > 0 { put(&mut c, "InLove", Tag::Int(mob.in_love)); }
+            super::entity::ai::behaviors::nbt::save_active_effects(mob.active_effects.as_deref(), &mut c);
+            super::entity::ai::behaviors::nbt::save_behavior_nbt(&mob.behavior, &mut c);
             if prof.archetype == super::entity::ai::mobs::MobArchetype::Creeper {
                 put(&mut c, "powered", Tag::bool(mob.powered));
                 put(&mut c, "Fuse", Tag::Short(mob.max_swell as i16));
@@ -467,12 +468,13 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
                 }
             }
         }
-        Kind::Arrow { damage, in_ground, in_ground_time, pickup, crit, .. } => {
+        Kind::Arrow { kind, damage, in_ground, in_ground_time, pickup, crit, .. } => {
             put(&mut c, "damage", Tag::Double(f64::from(*damage)));
             put(&mut c, "inGround", Tag::bool(*in_ground));
             put(&mut c, "life", Tag::Short(*in_ground_time as i16));
             put(&mut c, "pickup", Tag::Byte(*pickup as i8));
             put(&mut c, "crit", Tag::bool(*crit));
+            super::entity::ai::behaviors::nbt::save_arrow_extra(e.eid, *kind, &mut c);
         }
         Kind::XpOrb { value, count } => {
             put(&mut c, "Age", Tag::Short(e.age as i16));
@@ -480,7 +482,25 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Value", Tag::Int(*value));
             put(&mut c, "Count", Tag::Int(*count as i32));
         }
-        Kind::Minecart(mc) => mc.save_nbt(&mut c),
+        Kind::Minecart(mc) => {
+            mc.save_nbt(&mut c);
+            let slots = match mc.kind {
+                super::entity::ai::vehicle::MinecartKind::Chest => 27,
+                super::entity::ai::vehicle::MinecartKind::Hopper => 5,
+                _ => 0,
+            };
+            if slots > 0 {
+                let items = super::containers::entity_store_items(e.eid, slots);
+                if let Some(it) = super::entity::ai::behaviors::nbt::encode_items_nbt(&items) { put(&mut c, "Items", it); }
+            }
+        }
+        Kind::Boat(b) if b.has_chest => {
+            let items = super::containers::entity_store_items(e.eid, 27);
+            if let Some(it) = super::entity::ai::behaviors::nbt::encode_items_nbt(&items) { put(&mut c, "Items", it); }
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::LeashKnot(bp)) => {
+            put(&mut c, "block_pos", Tag::IntArray(bp.to_vec()));
+        }
         Kind::AreaEffectCloud(cloud) => cloud.save_nbt(&mut c, e.age),
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => f.save_nbt(&mut c),
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) => p.save_nbt(&mut c),
@@ -630,11 +650,14 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             mob.persistence_required = t.get_bool_or("PersistenceRequired", false);
             mob.left_handed = t.get_bool_or("LeftHanded", false);
             if prof.uses_age_nbt {
-                mob.baby_age = t.get_int_or("Age", 0);
-                mob.is_baby = mob.baby_age < 0;
+                let age = t.get_int_or("Age", 0);
+                if age < 0 { mob.baby_age = age; mob.is_baby = true; } else { mob.breed_cooldown = age; mob.is_baby = false; }
             } else if types.knows_key(ty_id as u32, "IsBaby") {
                 mob.is_baby = t.get_bool_or("IsBaby", false);
             }
+            mob.in_love = t.get_int_or("InLove", 0).max(0);
+            mob.active_effects = super::entity::ai::behaviors::nbt::load_active_effects(t);
+            super::entity::ai::behaviors::nbt::load_behavior_nbt(&mut mob.behavior, t);
             mob.sent_is_baby = mob.is_baby;
             if prof.archetype == super::entity::ai::mobs::MobArchetype::Creeper {
                 mob.powered = t.get_bool_or("powered", false);
@@ -746,13 +769,14 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             mob.sent_head_rot = e.rot[0];
             mob.sent_health = mob.health;
         }
-        Kind::Arrow { damage, in_ground, in_ground_time, pickup, crit, .. } => {
-            own = &["damage", "inGround", "life", "pickup", "crit"];
+        Kind::Arrow { kind, damage, in_ground, in_ground_time, pickup, crit, .. } => {
+            own = &["damage", "inGround", "life", "pickup", "crit", "item", "PierceLevel", "Loyalty", "Owner"];
             *damage = t.get("damage").and_then(Tag::as_double).unwrap_or(2.0) as f32;
             *in_ground = t.get_bool_or("inGround", false);
             *in_ground_time = t.get_short_or("life", 0).max(0) as u16;
             *pickup = t.get("pickup").and_then(Tag::as_byte).unwrap_or(0).clamp(0, 2) as u8;
             *crit = t.get_bool_or("crit", false);
+            super::entity::ai::behaviors::nbt::load_arrow_extra(e.eid, kind, t);
         }
         Kind::XpOrb { value, count } => {
             own = &["Age", "Health", "Value", "Count"];
@@ -761,8 +785,18 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             *count = t.get_int_or("Count", 1).clamp(1, u16::MAX as i32) as u16;
         }
         Kind::Minecart(mc) => {
-            own = &["DisplayOffset", "PushX", "PushZ", "Fuel", "fuse", "explosion_power", "explosion_speed_factor", "Enabled"];
+            own = &["DisplayOffset", "PushX", "PushZ", "Fuel", "fuse", "explosion_power", "explosion_speed_factor", "Enabled", "Items"];
             mc.load_nbt(t);
+            let slots = match mc.kind { super::entity::ai::vehicle::MinecartKind::Chest => 27, super::entity::ai::vehicle::MinecartKind::Hopper => 5, _ => 0 };
+            if slots > 0 { if let Some(items) = super::entity::ai::behaviors::nbt::decode_items_nbt(slots, t) { super::containers::set_entity_store_items(e.eid, items); } }
+        }
+        Kind::Boat(b) if b.has_chest => {
+            own = &["Items"];
+            if let Some(items) = super::entity::ai::behaviors::nbt::decode_items_nbt(27, t) { super::containers::set_entity_store_items(e.eid, items); }
+        }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::LeashKnot(bp)) => {
+            own = &["block_pos"];
+            if let Some(Tag::IntArray(a)) = t.get("block_pos") { if a.len() >= 3 { *bp = [a[0], a[1], a[2]]; } }
         }
         Kind::AreaEffectCloud(cloud) => {
             own = &["Age", "Duration", "WaitTime", "ReapplicationDelay", "DurationOnUse", "RadiusOnUse", "RadiusPerTick", "Radius", "Owner", "custom_particle", "potion_contents", "potion_duration_scale"];
@@ -806,11 +840,11 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                 _ => None,
             });
         }
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Display(d)) => d.load_nbt(t),
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Interaction(i)) => i.load_nbt(t),
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Mannequin(m)) => m.load_nbt(t),
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Cushion(cs)) => cs.load_nbt(t),
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::OminousItemSpawner { state, .. }) => state.load_nbt(t),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Display(d)) => { own = super::entity::ai::behaviors::nbt::DISPLAY_OWN_KEYS; d.load_nbt(t); }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Interaction(i)) => { own = super::entity::ai::behaviors::nbt::INTERACTION_OWN_KEYS; i.load_nbt(t); }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Mannequin(m)) => { own = super::entity::ai::behaviors::nbt::MANNEQUIN_OWN_KEYS; m.load_nbt(t); }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Cushion(cs)) => { own = super::entity::ai::behaviors::nbt::CUSHION_OWN_KEYS; cs.load_nbt(t); }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::OminousItemSpawner { state, .. }) => { own = super::entity::ai::behaviors::nbt::OMINOUS_OWN_KEYS; state.load_nbt(t); }
         Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
             own = &["dangerous"];
             *dangerous = t.get_bool_or("dangerous", false);
@@ -839,8 +873,12 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
     // Keys the type does not know are dropped, as vanilla drops them.
     let def = defaults(e.ty);
     let mut extra: Vec<(String, Tag)> = Vec::new();
+    let is_mob = matches!(e.kind, Kind::Mob(_));
     for (k, v) in t.entries() {
-        if BASE.contains(&k.as_str()) || own.contains(&k.as_str()) {
+        if BASE.contains(&k.as_str())
+            || own.contains(&k.as_str())
+            || (is_mob && super::entity::ai::behaviors::nbt::MOB_BEHAVIOR_OWN_KEYS.contains(&k.as_str()))
+        {
             continue;
         }
         let like = def.and_then(|d| d.get(k));
@@ -1568,26 +1606,13 @@ pub fn spawn_frame_packed(e: &Ent) -> Bytes {
 
 /// Spawns a dispensed throwable projectile (XP bottle, potions, snowball, egg) and returns its LevelEvent id.
 #[allow(clippy::too_many_arguments)]
-pub fn dispense_throwable(
-    entities: &mut Entities,
-    next_eid: &mut i32,
-    uk: crate::item_use::ItemUseKind,
-    stack: &Stack,
-    at: [f64; 3],
-    yaw: f32,
-    pitch: f32,
-    seed: u64,
-) -> i32 {
+pub fn dispense_throwable(entities: &mut Entities, next_eid: &mut i32, uk: crate::item_use::ItemUseKind, stack: &Stack, at: [f64; 3], yaw: f32, pitch: f32, seed: u64) -> i32 {
     let (tk, spd, meta_item) = match uk {
         crate::item_use::ItemUseKind::ExperienceBottle => (super::entity::ThrowableKind::ExperienceBottle, 1.375f32, false),
         crate::item_use::ItemUseKind::SplashPotion | crate::item_use::ItemUseKind::LingeringPotion => {
             let (contents, scale) = stack.potion_contents();
             let (pr, _) = crate::potion::PotionRef::from_contents(&contents, scale);
-            let tk = if matches!(uk, crate::item_use::ItemUseKind::SplashPotion) {
-                super::entity::ThrowableKind::SplashPotion(pr)
-            } else {
-                super::entity::ThrowableKind::LingeringPotion(pr)
-            };
+            let tk = if matches!(uk, crate::item_use::ItemUseKind::SplashPotion) { super::entity::ThrowableKind::SplashPotion(pr) } else { super::entity::ThrowableKind::LingeringPotion(pr) };
             (tk, 1.375, true)
         }
         _ if crate::combat_data::item(stack.item).is_snowball() => (super::entity::ThrowableKind::Snowball, 1.1, false),
@@ -1600,84 +1625,33 @@ pub fn dispense_throwable(
 
 /// Encodes initial synched entity metadata (`DATA_RADIUS=8`, `DATA_WAITING=9`, `DATA_PARTICLE=10`) for `AreaEffectCloud`.
 pub fn cloud_spawn_meta(cloud: &crate::potion::AreaEffectCloudState, eid: i32) -> Bytes {
-    let mut m = crate::out::Meta::new(eid)
-        .float(8, cloud.radius.clamp(0.0, 32.0))
-        .boolean(9, cloud.sent_waiting);
+    let mut m = crate::out::Meta::new(eid).float(8, cloud.radius.clamp(0.0, 32.0)).boolean(9, cloud.sent_waiting);
     let pt_reg = rine_data::get().registries.find("minecraft:particle_type");
     m = match cloud.effective_particle() {
-        crate::potion::CloudParticle::DragonBreath(power) => {
-            let pid = pt_reg.and_then(|r| r.id("minecraft:dragon_breath")).unwrap_or(15) as i32;
-            m.particle_power(10, pid, power)
-        }
-        crate::potion::CloudParticle::EntityEffect(color) => {
-            let pid = pt_reg.and_then(|r| r.id("minecraft:entity_effect")).unwrap_or(28) as i32;
-            m.particle_color(10, pid, color)
-        }
+        crate::potion::CloudParticle::DragonBreath(power) => m.particle_power(10, pt_reg.and_then(|r| r.id("minecraft:dragon_breath")).unwrap_or(15) as i32, power),
+        crate::potion::CloudParticle::EntityEffect(color) => m.particle_color(10, pt_reg.and_then(|r| r.id("minecraft:entity_effect")).unwrap_or(28) as i32, color),
     };
     crate::out::frame(m.finish())
 }
 
 /// Spawns a firework rocket with exact vanilla `FireworkRocketEntity` synched metadata.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_firework_rocket(
-    entities: &mut Entities,
-    next_eid: &mut i32,
-    owner_eid: i32,
-    pos: [f64; 3],
-    vel: [f64; 3],
-    stack: &Stack,
-    attached: Option<(usize, i32)>,
-    shot_at_angle: bool,
-    seed: u64,
-) -> i32 {
+pub fn spawn_firework_rocket(entities: &mut Entities, next_eid: &mut i32, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], stack: &Stack, attached: Option<(usize, i32)>, shot_at_angle: bool, seed: u64) -> i32 {
     spawn_firework_rocket_in(entities, next_eid, rine_world::DimensionId::Overworld, owner_eid, pos, vel, stack, attached, shot_at_angle, seed)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_firework_rocket_in(
-    entities: &mut Entities,
-    next_eid: &mut i32,
-    dim: rine_world::DimensionId,
-    owner_eid: i32,
-    pos: [f64; 3],
-    vel: [f64; 3],
-    stack: &Stack,
-    attached: Option<(usize, i32)>,
-    shot_at_angle: bool,
-    seed: u64,
-) -> i32 {
+pub fn spawn_firework_rocket_in(entities: &mut Entities, next_eid: &mut i32, dim: rine_world::DimensionId, owner_eid: i32, pos: [f64; 3], vel: [f64; 3], stack: &Stack, attached: Option<(usize, i32)>, shot_at_angle: bool, seed: u64) -> i32 {
     let (flight, explosions) = crate::item_use::firework_params(stack);
     let lifetime = crate::item_use::firework_lifetime(flight, seed);
     let ty = rine_data::get().entities.id("firework_rocket").unwrap_or(0) as u16;
     let eid = *next_eid;
     *next_eid += 1;
-    let attached_player = attached.map(|(s, _)| s);
-    let attached_eid = attached.map(|(_, id)| id);
-    let mut e = Ent::new(
-        eid,
-        uuid::Uuid::new_v4(),
-        ty,
-        Kind::SpecialProj {
-            kind: super::projectile::SpecialProjKind::FireworkRocket {
-                lifetime,
-                shot_at_angle,
-                attached_player,
-                attached_eid,
-                explosions,
-            },
-            owner_eid,
-        },
-        pos,
-        vel,
-    );
-    e.dim = dim;
-    e.sent_pos = pos;
-    e.sent_vel = vel;
-    e.spawn_data = owner_eid;
+    let (attached_player, attached_eid) = (attached.map(|(s, _)| s), attached.map(|(_, id)| id));
+    let mut e = Ent::new(eid, uuid::Uuid::new_v4(), ty, Kind::SpecialProj { kind: super::projectile::SpecialProjKind::FireworkRocket { lifetime, shot_at_angle, attached_player, attached_eid, explosions }, owner_eid }, pos, vel);
+    e.dim = dim; e.sent_pos = pos; e.sent_vel = vel; e.spawn_data = owner_eid;
     let single = stack.with_count(1);
-    e.spawn_meta = Some(crate::out::frame(
-        crate::out::Meta::new(eid)
-            .item(8, &single)
+    e.spawn_meta = Some(crate::out::frame(crate::out::Meta::new(eid).item(8, &single)
             .optional_uint(9, attached_eid)
             .boolean(10, shot_at_angle)
             .finish(),

@@ -1052,7 +1052,7 @@ async fn multi_pack_resource_pack_queue_json_prompt_sha1_pop_and_localized_coc()
                 packs_seen += 1;
                 if packs_seen == 1 {
                     assert_eq!(url, "https://example.com/pack1.zip");
-                    assert_eq!(hash, "", "invalid non-hex SHA-1 must be cleared");
+                    assert_eq!(hash, "not-a-valid-sha1", "invalid SHA-1 is retained with a warning per DedicatedServerProperties");
                     assert!(has_prompt);
                     let prompt_tag = rine_protocol::nbt::read::read_network(&mut r).unwrap().unwrap();
                     assert!(matches!(prompt_tag, rine_protocol::nbt::Tag::Compound(_)));

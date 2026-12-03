@@ -616,7 +616,11 @@ impl AnvilStore {
             }
             let mut r = Reader::new(&sc.raw);
             let mut acc = Accounter::new(Accounter::UNCOMPRESSED_QUOTA);
-            let (_, root) = read_named_with(&mut r, &mut acc).ok()??;
+            let (_, mut root) = read_named_with(&mut r, &mut acc).ok()??;
+            let dv = nbt_data_version(&root);
+            if (dv > 0 && dv < DATA_VERSION_26_3) || root.get("Level").is_some() {
+                upgrade_chunk_nbt_in_place(&mut root, false);
+            }
             import_chunk_nbt_with(pos, self.dim, &root, sc)
         })
     }
@@ -699,6 +703,16 @@ pub fn import_chunk_nbt_dim(pos: ChunkPos, dim: DimensionId, root: &Tag) -> Opti
 }
 
 fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut AnvilScratch) -> Option<Chunk> {
+    let mut upgraded_owned: Option<Tag> = None;
+    let dv = nbt_data_version(root);
+    if (dv > 0 && dv < DATA_VERSION_26_3) || root.get("Level").is_some() {
+        let mut cloned = root.clone();
+        if upgrade_chunk_nbt_in_place(&mut cloned, false) {
+            upgraded_owned = Some(cloned);
+        }
+    }
+    let root = upgraded_owned.as_ref().unwrap_or(root);
+
     let status_str = match root.get("Status")? {
         Tag::String(s) => s.as_str(),
         _ => return None,
@@ -728,6 +742,8 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
     let mut loaded_light_sections = 0usize;
     let mut block_light_below: Option<Arc<[u8; 2048]>> = None;
     let mut block_light_above: Option<Arc<[u8; 2048]>> = None;
+    let mut sky_light_below: Option<Arc<[u8; 2048]>> = None;
+    let mut sky_light_above: Option<Arc<[u8; 2048]>> = None;
 
     if let Some(Tag::List(sec_tags)) = root.get("sections") {
         for st_tag in sec_tags {
@@ -753,6 +769,26 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
                             }
                         }
                         loaded_light_sections += 1;
+                    }
+                }
+                if dim.has_skylight() {
+                    if let Some(Tag::ByteArray(sky)) = st_tag.get("SkyLight") {
+                        if sky.len() == 2048 {
+                            let bytes: &[u8; 2048] = unsafe { &*(sky.as_ptr() as *const [u8; 2048]) };
+                            let arc = if is_all_byte(bytes, 0xFF) {
+                                Some(full_sky_arc())
+                            } else if !is_all_byte(bytes, 0x00) {
+                                Some(alloc_nibble_arc(bytes))
+                            } else {
+                                None
+                            };
+                            if sy_idx == -1 {
+                                sky_light_below = arc;
+                            } else {
+                                sky_light_above = arc;
+                            }
+                            loaded_light_sections += 1;
+                        }
                     }
                 }
                 continue;
@@ -819,10 +855,14 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
         structures,
         block_light_below,
         block_light_above,
+        sky_light_below,
+        sky_light_above,
         sky_light_sources: [(min_y - 1) as i16; 256],
         sky_sources_version: u64::MAX,
         blending_data: None,
         below_zero_retrogen: None,
+        post_processing: root.get("PostProcessing").cloned(),
+        upgrade_data: root.get("UpgradeData").cloned(),
     };
 
     let height = dim.height() as u64;
@@ -1469,13 +1509,16 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
     let min_sec_y = chunk.min_section_y();
     let mut is_light_on = false;
     let mut section_tags = Vec::with_capacity(chunk.sections.len() + 2);
-    if let Some(bl) = &chunk.block_light_below {
+    if chunk.block_light_below.is_some() || chunk.sky_light_below.is_some() {
         is_light_on = true;
-        section_tags.push(
-            Tag::compound()
-                .with("Y", Tag::Byte((min_sec_y - 1) as i8))
-                .with("BlockLight", Tag::ByteArray(bl.iter().map(|&b| b as i8).collect())),
-        );
+        let mut t = Tag::compound().with("Y", Tag::Byte((min_sec_y - 1) as i8));
+        if let Some(sky) = &chunk.sky_light_below {
+            t = t.with("SkyLight", Tag::ByteArray(sky.iter().map(|&b| b as i8).collect()));
+        }
+        if let Some(bl) = &chunk.block_light_below {
+            t = t.with("BlockLight", Tag::ByteArray(bl.iter().map(|&b| b as i8).collect()));
+        }
+        section_tags.push(t);
     }
     for (sy, s) in chunk.sections.iter().enumerate() {
         let mut fields = Vec::with_capacity(5);
@@ -1492,13 +1535,16 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
         }
         section_tags.push(Tag::Compound(fields));
     }
-    if let Some(bl) = &chunk.block_light_above {
+    if chunk.block_light_above.is_some() || chunk.sky_light_above.is_some() {
         is_light_on = true;
-        section_tags.push(
-            Tag::compound()
-                .with("Y", Tag::Byte((min_sec_y + chunk.sections.len() as i32) as i8))
-                .with("BlockLight", Tag::ByteArray(bl.iter().map(|&b| b as i8).collect())),
-        );
+        let mut t = Tag::compound().with("Y", Tag::Byte((min_sec_y + chunk.sections.len() as i32) as i8));
+        if let Some(sky) = &chunk.sky_light_above {
+            t = t.with("SkyLight", Tag::ByteArray(sky.iter().map(|&b| b as i8).collect()));
+        }
+        if let Some(bl) = &chunk.block_light_above {
+            t = t.with("BlockLight", Tag::ByteArray(bl.iter().map(|&b| b as i8).collect()));
+        }
+        section_tags.push(t);
     }
 
     let mut be_tags = Vec::with_capacity(chunk.block_entities.len());
@@ -1549,6 +1595,12 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
     if let Some((target_status, missing_bedrock)) = &chunk.below_zero_retrogen {
         root = root.with("below_zero_retrogen", encode_below_zero_retrogen(*target_status, missing_bedrock));
     }
+    if let Some(pp) = &chunk.post_processing {
+        root = root.with("PostProcessing", pp.clone());
+    }
+    if let Some(ud) = &chunk.upgrade_data {
+        root = root.with("UpgradeData", ud.clone());
+    }
     root
 }
 
@@ -1571,6 +1623,41 @@ fn decode_blending_data(tag: Option<&Tag>) -> Option<rine_worldgen::blending::Bl
             bd.heights = parsed;
         }
     }
+    if let Some(Tag::List(cols)) = t.get("densities") {
+        for (idx, col_tag) in cols.iter().enumerate().take(bd.densities.len()) {
+            if let Tag::List(vals) = unwrap_list_wrapper(col_tag) {
+                if !vals.is_empty() {
+                    let mut col = Vec::with_capacity(vals.len());
+                    for v in vals {
+                        match unwrap_list_wrapper(v) {
+                            Tag::Double(d) => col.push(*d),
+                            Tag::Float(f) => col.push(f64::from(*f)),
+                            Tag::Int(i) => col.push(f64::from(*i)),
+                            _ => col.push(0.0),
+                        }
+                    }
+                    bd.densities[idx] = Some(col);
+                }
+            }
+        }
+    }
+    if let Some(Tag::List(cols)) = t.get("biomes") {
+        for (idx, col_tag) in cols.iter().enumerate().take(bd.biomes.len()) {
+            if let Tag::List(vals) = unwrap_list_wrapper(col_tag) {
+                if !vals.is_empty() {
+                    let mut col = Vec::with_capacity(vals.len());
+                    for v in vals {
+                        if let Tag::String(s) = unwrap_list_wrapper(v) {
+                            col.push(s.clone());
+                        }
+                    }
+                    if !col.is_empty() {
+                        bd.biomes[idx] = Some(col);
+                    }
+                }
+            }
+        }
+    }
     Some(bd)
 }
 
@@ -1581,7 +1668,262 @@ fn encode_blending_data(bd: &rine_worldgen::blending::BlendingData) -> Tag {
     if bd.heights.iter().any(|h| h.is_finite() && *h < 1.0e9) {
         t = t.with("heights", Tag::List(bd.heights.iter().map(|&h| Tag::Double(h)).collect()));
     }
+    if bd.densities.iter().any(|c| c.is_some()) {
+        let cols: Vec<Tag> = bd
+            .densities
+            .iter()
+            .map(|c| match c {
+                Some(vals) => Tag::List(vals.iter().map(|&d| Tag::Double(d)).collect()),
+                None => Tag::List(Vec::new()),
+            })
+            .collect();
+        t = t.with("densities", Tag::List(cols));
+    }
+    if bd.biomes.iter().any(|c| c.is_some()) {
+        let cols: Vec<Tag> = bd
+            .biomes
+            .iter()
+            .map(|c| match c {
+                Some(vals) => Tag::List(vals.iter().map(|s| Tag::String(s.clone())).collect()),
+                None => Tag::List(Vec::new()),
+            })
+            .collect();
+        t = t.with("biomes", Tag::List(cols));
+    }
     t
+}
+
+/// Returns the `DataVersion` integer inside an NBT compound, or `0` if absent.
+#[inline]
+pub(crate) fn nbt_data_version(tag: &Tag) -> i32 {
+    match tag.get("DataVersion") {
+        Some(Tag::Int(v)) => *v,
+        Some(Tag::Compound(_)) => 0,
+        _ => match tag.get("Data").and_then(|d| d.get("DataVersion")) {
+            Some(Tag::Int(v)) => *v,
+            _ => 0,
+        },
+    }
+}
+
+/// Renames pre-26.3 block ids to Vanilla 26.3 canonical ids (1.17–1.21.x -> 26.3).
+pub(crate) fn fix_block_id_ver(id: &str, from_version: i32) -> &str {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    if from_version < 2680 && short == "grass_path" { return "minecraft:dirt_path"; }
+    if from_version < 3698 && short == "grass" { return "minecraft:short_grass"; }
+    if from_version < 4541 && short == "chain" { return "minecraft:iron_chain"; }
+    id
+}
+
+/// Renames pre-26.3 item ids to Vanilla 26.3 canonical ids (1.17–1.21.x -> 26.3).
+pub(crate) fn fix_item_id_ver(id: &str, from_version: i32) -> &str {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    if from_version < 2680 && short == "grass_path" { return "minecraft:dirt_path"; }
+    if from_version < 3698 && short == "grass" { return "minecraft:short_grass"; }
+    if from_version < 3837 && short == "scute" { return "minecraft:turtle_scute"; }
+    if from_version < 4541 && short == "chain" { return "minecraft:iron_chain"; }
+    if from_version < 5012 {
+        return match short {
+            "ocean_explorer_map" => "minecraft:ocean_monument_map",
+            "swamp_explorer_map" => "minecraft:swamp_hut_map",
+            "trial_explorer_map" => "minecraft:buried_trial_chambers_map",
+            "woodland_explorer_map" => "minecraft:woodland_mansion_map",
+            "jungle_explorer_map" => "minecraft:jungle_pyramid_map",
+            _ => id,
+        };
+    }
+    id
+}
+
+fn fix_enchantment_id_ver(id: &str, from_version: i32) -> &str {
+    let short = id.strip_prefix("minecraft:").unwrap_or(id);
+    if from_version < 3803 && short == "sweeping" { "minecraft:sweeping_edge" } else { id }
+}
+
+fn convert_enchantment_list_to_map(raw: Tag, from_ver: i32) -> Tag {
+    match raw {
+        Tag::List(entries) => {
+            let mut map = Vec::with_capacity(entries.len());
+            for ent in entries {
+                let Some(id_raw) = ent.get_str("id") else { continue };
+                let fixed_raw = fix_enchantment_id_ver(id_raw, from_ver);
+                let id = if fixed_raw.contains(':') { fixed_raw.to_string() } else { format!("minecraft:{fixed_raw}") };
+                map.push((id, Tag::Int(int_field(&ent, "lvl").unwrap_or(1).clamp(1, 255))));
+            }
+            Tag::Compound(map)
+        }
+        Tag::Compound(mut fields) => {
+            if let Some(pos) = fields.iter().position(|(k, _)| k == "levels") {
+                if let (_, Tag::Compound(inner)) = fields.remove(pos) {
+                    return convert_enchantment_list_to_map(Tag::Compound(inner), from_ver);
+                }
+            }
+            for (k, _) in fields.iter_mut() {
+                let fixed = fix_enchantment_id_ver(k, from_ver);
+                if fixed != k.as_str() { *k = fixed.to_string(); }
+            }
+            Tag::Compound(fields)
+        }
+        other => other,
+    }
+}
+
+fn upgrade_palette_entry_in_place(entry: &mut Tag, from_ver: i32) {
+    match entry {
+        Tag::String(s) => {
+            let fixed = fix_block_id_ver(s, from_ver);
+            if fixed != s.as_str() { *s = fixed.to_string(); }
+        }
+        Tag::Compound(fields) => {
+            let (mut id_val, mut props_val) = (None, None);
+            for (k, v) in fields.drain(..) {
+                match k.as_str() {
+                    "Name" | "id" => if let Tag::String(s) = v { id_val = Some(fix_block_id_ver(&s, from_ver).to_string()); },
+                    "Properties" | "properties" => if matches!(&v, Tag::Compound(p) if !p.is_empty()) { props_val = Some(v); },
+                    _ => {}
+                }
+            }
+            let Some(id) = id_val else { return };
+            match props_val {
+                Some(props) => { fields.push(("id".into(), Tag::String(id))); fields.push(("properties".into(), props)); }
+                None => *entry = Tag::String(id),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Migrates a pre-26.3 item stack (`tag` -> `components`, enchantment list -> flat map, item renames).
+pub(crate) fn upgrade_item_stack_nbt_in_place(stack: &mut Tag, from_ver: i32) {
+    let Tag::Compound(fields) = stack else { return };
+    for (k, v) in fields.iter_mut() {
+        if k == "id" {
+            if let Tag::String(s) = v {
+                let fixed = fix_item_id_ver(s, from_ver);
+                if fixed != s.as_str() { *s = fixed.to_string(); }
+            }
+        }
+    }
+    if let Some(pos) = fields.iter().position(|(k, _)| k == "Count") {
+        let count_i32 = match &fields[pos].1 { Tag::Byte(b) => i32::from(*b), Tag::Int(i) => *i, Tag::Short(s) => i32::from(*s), _ => 1 };
+        fields.remove(pos);
+        if !fields.iter().any(|(k, _)| k == "count") { fields.push(("count".into(), Tag::Int(count_i32.max(1)))); }
+    }
+    if from_ver < 3837 {
+        if let Some(pos) = fields.iter().position(|(k, _)| k == "tag") {
+            if let (_, Tag::Compound(legacy)) = fields.remove(pos) {
+                let mut comps = Vec::new();
+                for (lk, lv) in legacy {
+                    match lk.as_str() {
+                        "Damage" => comps.push(("minecraft:damage".into(), lv)),
+                        "RepairCost" => comps.push(("minecraft:repair_cost".into(), lv)),
+                        "CustomModelData" => comps.push(("minecraft:custom_model_data".into(), lv)),
+                        "Potion" => if let Tag::String(p) = lv { comps.push(("minecraft:potion_contents".into(), Tag::compound().with("potion", Tag::String(p)))); },
+                        "Unbreakable" => if matches!(lv, Tag::Byte(b) if b != 0) || matches!(lv, Tag::Int(i) if i != 0) { comps.push(("minecraft:unbreakable".into(), Tag::compound())); },
+                        "display" => if let Tag::Compound(disp) = lv {
+                            for (dk, dv) in disp {
+                                if dk == "Name" { comps.push(("minecraft:custom_name".into(), dv)); }
+                                else if dk == "Lore" { comps.push(("minecraft:lore".into(), dv)); }
+                            }
+                        },
+                        "Enchantments" => comps.push(("minecraft:enchantments".into(), convert_enchantment_list_to_map(lv, from_ver))),
+                        "StoredEnchantments" => comps.push(("minecraft:stored_enchantments".into(), convert_enchantment_list_to_map(lv, from_ver))),
+                        _ => {}
+                    }
+                }
+                if !comps.is_empty() && !fields.iter().any(|(k, _)| k == "components") {
+                    fields.push(("components".into(), Tag::Compound(comps)));
+                }
+            }
+        }
+    }
+    if let Some((_, Tag::Compound(comps))) = fields.iter_mut().find(|(k, _)| k == "components") {
+        for (ck, cv) in comps.iter_mut() {
+            if ck == "minecraft:enchantments" || ck == "minecraft:stored_enchantments" {
+                let taken = std::mem::replace(cv, Tag::compound());
+                *cv = convert_enchantment_list_to_map(taken, from_ver);
+            }
+        }
+    }
+}
+
+/// Upgrades a Chunk NBT compound (`DataFixTypes.CHUNK`) from pre-26.3 `DataVersion` to `DATA_VERSION_26_3`.
+pub(crate) fn upgrade_chunk_nbt_in_place(root: &mut Tag, erase_cache: bool) -> bool {
+    let from_ver = nbt_data_version(root);
+    if from_ver >= DATA_VERSION_26_3 && !erase_cache {
+        return false;
+    }
+    if let Tag::Compound(entries) = root {
+        if let Some(pos) = entries.iter().position(|(k, _)| k == "Level") {
+            if let (_, Tag::Compound(level_fields)) = entries.remove(pos) {
+                for (k, v) in level_fields {
+                    let mapped_k = match k.as_str() {
+                        "Sections" => "sections".to_string(),
+                        "TileEntities" => "block_entities".to_string(),
+                        "TileTicks" => "block_ticks".to_string(),
+                        "LiquidTicks" => "fluid_ticks".to_string(),
+                        "Structures" => "structures".to_string(),
+                        _ => k,
+                    };
+                    if !entries.iter().any(|(ek, _)| ek == &mapped_k) {
+                        entries.push((mapped_k, v));
+                    }
+                }
+            }
+        }
+        for (k, v) in entries.iter_mut() {
+            if k == "Status" {
+                if let Tag::String(s) = v {
+                    let short = s.strip_prefix("minecraft:").unwrap_or(s.as_str());
+                    match short {
+                        "noise" | "surface" | "carvers" | "liquid_carvers" | "protochunk" => *s = "minecraft:terrain".to_string(),
+                        "postprocessed" => *s = "minecraft:full".to_string(),
+                        other if !s.contains(':') => *s = format!("minecraft:{other}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some((_, Tag::List(sections))) = entries.iter_mut().find(|(k, _)| k == "sections") {
+            for sec in sections.iter_mut() {
+                if let Tag::Compound(sec_fields) = sec {
+                    if let Some((_, Tag::Compound(bs_fields))) = sec_fields.iter_mut().find(|(k, _)| k == "block_states") {
+                        if let Some((_, Tag::List(pal))) = bs_fields.iter_mut().find(|(k, _)| k == "palette") {
+                            for entry in pal.iter_mut() {
+                                upgrade_palette_entry_in_place(entry, from_ver);
+                            }
+                        }
+                    }
+                    if erase_cache {
+                        sec_fields.retain(|(k, _)| k != "BlockLight" && k != "SkyLight");
+                    }
+                }
+            }
+        }
+        if let Some((_, Tag::List(bes))) = entries.iter_mut().find(|(k, _)| k == "block_entities") {
+            for be in bes.iter_mut() {
+                if let Tag::Compound(be_fields) = be {
+                    if let Some((_, Tag::List(items))) = be_fields.iter_mut().find(|(k, _)| k == "Items") {
+                        for item in items.iter_mut() {
+                            upgrade_item_stack_nbt_in_place(item, from_ver);
+                        }
+                    }
+                    if let Some((_, item)) = be_fields.iter_mut().find(|(k, _)| k == "item" || k == "Book" || k == "RecordItem") {
+                        upgrade_item_stack_nbt_in_place(item, from_ver);
+                    }
+                }
+            }
+        }
+        if erase_cache {
+            entries.retain(|(k, _)| k != "Heightmaps" && k != "isLightOn");
+        }
+        if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == "DataVersion") {
+            *existing = Tag::Int(DATA_VERSION_26_3);
+        } else {
+            entries.push(("DataVersion".to_string(), Tag::Int(DATA_VERSION_26_3)));
+        }
+    }
+    true
 }
 
 fn decode_below_zero_retrogen(tag: Option<&Tag>) -> Option<(ChunkStatus, [u64; 4])> {

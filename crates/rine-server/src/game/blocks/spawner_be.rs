@@ -1130,4 +1130,38 @@ mod tests {
         tick_trial_spawner(&mut g, dim, tpos, true);
         assert_eq!(b.get_prop(g.world.get_block(tpos.x, tpos.y, tpos.z), "trial_spawner_state"), Some("cooldown"));
     }
+
+    #[test]
+    fn tick_spawners_runs_vault_when_spawner_blocks_disabled_and_beyond_40_blocks() {
+        rine_data::init();
+        let mut g = crate::game::redstone::game_tests::setup("vault_no_40_cap");
+        let dim = DimensionId::Overworld;
+        let b = &rine_data::get().blocks;
+        let vpos = crate::game::redstone::game_tests::origin(&g).offset(2, 1, 2);
+        let vst = b.parse_state("minecraft:vault[ominous=false,vault_state=unlocking]").unwrap();
+        g.world.set_block(vpos, vst);
+        let server_data = Tag::compound()
+            .with("state_updating_resumes_at", Tag::Long(20))
+            .with(
+                "items_to_eject",
+                Tag::List(vec![Tag::compound()
+                    .with("id", Tag::String("minecraft:emerald".into()))
+                    .with("count", Tag::Int(1))]),
+            );
+        set_be_and_sync(&mut g, dim, vpos, Tag::compound().with("server_data", server_data));
+
+        // Disable spawner_blocks_work AND place player 80 blocks away: Vault must still advance!
+        g.rules.set(crate::game::cmd::rules::IDX_SPAWNER_BLOCKS_WORK, crate::game::cmd::rules::Value::Bool(false));
+        let _ = crate::game::redstone::game_tests::add_test_player(
+            &mut g,
+            "FarViewer",
+            [vpos.x as f64 + 80.5, vpos.y as f64, vpos.z as f64 + 0.5],
+        );
+        g.tick = 20;
+        crate::game::structures::spawner::tick_spawners(&mut g);
+        assert_eq!(
+            b.get_prop(g.world.get_block(vpos.x, vpos.y, vpos.z), "vault_state"),
+            Some("ejecting")
+        );
+    }
 }

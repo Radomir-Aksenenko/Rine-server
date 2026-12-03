@@ -65,6 +65,38 @@ pub struct FullChunk {
     pub entities: Vec<GeneratedEntity>,
 }
 
+/// Sentinel `BlockEntity::type_id` used to carry `Slot.entities` inside `SavedSlot.block_entities`
+/// without breaking external `SavedSlot` struct literals or binary `slot_codec` records.
+const SAVED_ENTITY_SENTINEL: &str = "rine:saved_structure_entity";
+
+fn encode_saved_entity(entity: &GeneratedEntity) -> BlockEntity {
+    let ((x, y, z), nbt) = entity;
+    let mut raw = Vec::with_capacity(24 + nbt.len());
+    raw.extend_from_slice(&x.to_le_bytes());
+    raw.extend_from_slice(&y.to_le_bytes());
+    raw.extend_from_slice(&z.to_le_bytes());
+    raw.extend_from_slice(nbt);
+    BlockEntity {
+        pos: (x.floor() as i32, y.floor() as i32, z.floor() as i32),
+        type_id: SAVED_ENTITY_SENTINEL.to_owned(),
+        data: BlockEntityData::RawNbt(raw),
+    }
+}
+
+fn decode_saved_entity(be: &BlockEntity) -> Option<GeneratedEntity> {
+    if be.type_id != SAVED_ENTITY_SENTINEL {
+        return None;
+    }
+    let BlockEntityData::RawNbt(raw) = &be.data else { return None };
+    if raw.len() < 24 {
+        return None;
+    }
+    let x = f64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let y = f64::from_le_bytes(raw[8..16].try_into().ok()?);
+    let z = f64::from_le_bytes(raw[16..24].try_into().ok()?);
+    Some(((x, y, z), raw[24..].to_vec()))
+}
+
 /// A partial chunk as written to a `SlotStore`. Block and tick states index `palette`, biomes index
 /// `biome_palette`; both are name lists so a record survives palette changes between builds.
 #[derive(Clone, Debug, PartialEq)]
@@ -252,6 +284,14 @@ impl Pipeline {
     /// Output palette of the decorated chunks.
     pub fn palette(&self) -> &[String] {
         self.decorator.palette()
+    }
+
+    /// Structure starts whose bounding box overlaps chunk `(cx, cz)`.
+    pub fn starts_overlapping_chunk(&self, cx: i32, cz: i32) -> Vec<Arc<crate::structure::gen::StructureStart>> {
+        self.structures
+            .as_ref()
+            .map(|e| e.starts_overlapping_chunk(&self.overworld, cx, cz))
+            .unwrap_or_default()
     }
 
     /// The carved proto chunk and its worldgen heights. Not cached: the scheduler keeps each chunk once.
@@ -808,6 +848,11 @@ impl Pipeline {
 
     fn export_owned(&self, s: Slot) -> SavedSlot {
         let h = s.heights.as_ref().expect("free");
+        let mut block_entities: Vec<BlockEntity> = Vec::with_capacity(s.block_entities.len() + s.entities.len());
+        block_entities.extend(s.block_entities.into_values());
+        for ent in &s.entities {
+            block_entities.push(encode_saved_entity(ent));
+        }
         SavedSlot {
             final_chunk: false,
             decorated: s.decorated,
@@ -818,12 +863,17 @@ impl Pipeline {
             wg: [s.wg[..256].to_vec(), s.wg[256..512].to_vec()],
             heights: h[..HEIGHT_VALUES].to_vec(),
             ticks: s.ticks,
-            block_entities: s.block_entities.into_values().collect(),
+            block_entities,
         }
     }
 
     fn export(&self, s: &Slot) -> SavedSlot {
         let h = s.heights.as_ref().expect("free");
+        let mut block_entities: Vec<BlockEntity> = Vec::with_capacity(s.block_entities.len() + s.entities.len());
+        block_entities.extend(s.block_entities.values().cloned());
+        for ent in &s.entities {
+            block_entities.push(encode_saved_entity(ent));
+        }
         SavedSlot {
             final_chunk: false,
             decorated: s.decorated,
@@ -834,7 +884,7 @@ impl Pipeline {
             wg: [s.wg[..256].to_vec(), s.wg[256..512].to_vec()],
             heights: h[..HEIGHT_VALUES].to_vec(),
             ticks: s.ticks.clone(),
-            block_entities: s.block_entities.values().cloned().collect(),
+            block_entities,
         }
     }
 
@@ -858,6 +908,15 @@ impl Pipeline {
         let biomes: Vec<u16> = saved.biomes.iter().map(|&v| map(v, &biome_remap)).collect();
         let biome_mask = crate::feature::chunk_biome_mask(&biomes);
         let max_ocean_floor_wg = crate::feature::heightmap::wg_ocean_floor_max(&wg_arr);
+        let mut block_entities = ChunkBlockEntities::default();
+        let mut entities = Vec::new();
+        for entity in &saved.block_entities {
+            if let Some(gen_ent) = decode_saved_entity(entity) {
+                entities.push(gen_ent);
+            } else {
+                block_entities.insert(entity.pos, entity.clone());
+            }
+        }
         Slot {
             blocks: Some(saved.blocks.iter().map(|&v| map(v, &remap)).collect()),
             biomes,
@@ -870,8 +929,8 @@ impl Pipeline {
             dirty: false,
             pins: 0,
             ticks: saved.ticks.iter().map(|&(p, v)| (p, map(v, &remap))).collect(),
-            block_entities: saved.block_entities.iter().map(|entity| (entity.pos, entity.clone())).collect(),
-            entities: Vec::new(),
+            block_entities,
+            entities,
             ghost: false,
         }
     }
@@ -976,6 +1035,33 @@ mod tests {
         drop(p);
         let resumed = make().with_store(Box::new(store));
         assert!(resumed.full_chunk(1, 0).block_entities.contains(&entity));
+    }
+
+    #[test]
+    fn slot_structure_entities_survive_restart_and_slot_codec() {
+        let make = || Pipeline::with_features(Arc::new(Overworld::new(8)), &|id| id == "minecraft:monster_room").unwrap();
+        let store = MemStore::default();
+        let p = make().with_store(Box::new(store.clone()));
+        p.ensure(&[(1, 0)]);
+        let gen_entity: GeneratedEntity = ((18.5, 65.0, 4.5), vec![10, 0, 0, 0]);
+        {
+            let mut g = p.lock();
+            let slot = g.slots.get_mut(&(1, 0)).unwrap();
+            slot.entities.push(gen_entity.clone());
+            slot.touched = true;
+            slot.dirty = true;
+            slot.pins -= 1;
+        }
+        p.persist();
+        let saved = store.0.lock().get(&(1, 0)).cloned().expect("saved slot");
+        let encoded = slot_codec::encode(&saved).expect("encode slot");
+        let decoded = slot_codec::decode(&encoded).expect("decode slot");
+        assert_eq!(decoded, saved);
+        drop(p);
+        let resumed = make().with_store(Box::new(store));
+        let full = resumed.full_chunk(1, 0);
+        assert!(full.entities.contains(&gen_entity));
+        assert!(full.block_entities.iter().all(|be| be.type_id != SAVED_ENTITY_SENTINEL));
     }
 
     /// Each chunk is decorated exactly once, and a final has all nine neighbours decorated.

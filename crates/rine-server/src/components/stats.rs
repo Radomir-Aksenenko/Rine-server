@@ -233,7 +233,7 @@ pub struct StatKey {
 #[allow(dead_code)]
 impl StatKey {
     #[inline]
-    pub const fn new(stat_type: u8, value_id: u32) -> Self {
+    const fn new(stat_type: u8, value_id: u32) -> Self {
         Self { stat_type, value_id }
     }
     #[inline]

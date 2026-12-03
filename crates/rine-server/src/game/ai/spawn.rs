@@ -866,22 +866,23 @@ where
 
 /// Counts chunk-resident non-persistent mobs per `MobCategory`.
 #[inline]
-pub fn on_mob_added(counts: &mut [i32; 8], e: &crate::game::entity::Ent) {
+pub fn on_mob_added(counts: &mut [[i32; 8]; 3], e: &crate::game::entity::Ent) {
     if !e.removed {
         if let Kind::Mob(m) = &e.kind {
             if !m.persistence_required {
-                counts[profile(e.ty).category as usize] += 1;
+                counts[e.dim.index()][profile(e.ty).category as usize] += 1;
             }
         }
     }
 }
 
 #[inline]
-pub fn on_mob_removed(counts: &mut [i32; 8], e: &crate::game::entity::Ent) {
+pub fn on_mob_removed(counts: &mut [[i32; 8]; 3], e: &crate::game::entity::Ent) {
     if let Kind::Mob(m) = &e.kind {
         if !m.persistence_required {
+            let di = e.dim.index();
             let idx = profile(e.ty).category as usize;
-            counts[idx] = (counts[idx] - 1).max(0);
+            counts[di][idx] = (counts[di][idx] - 1).max(0);
         }
     }
 }
@@ -1076,24 +1077,9 @@ pub fn tick_spawner(g: &mut Game) {
         }
 
         let mut dim_counts = [0i32; 7];
-        if dim == rine_world::DimensionId::Overworld {
-            for ci in 0..7 {
-                dim_counts[ci] = g.entities.mob_counts[SPAWN_CATS[ci] as usize];
-            }
-        } else {
-            for e in &g.entities.list {
-                if e.removed || e.dim != dim {
-                    continue;
-                }
-                if let Kind::Mob(m) = &e.kind {
-                    if !m.persistence_required {
-                        let ci = profile(e.ty).category as usize;
-                        if ci < 7 {
-                            dim_counts[ci] += 1;
-                        }
-                    }
-                }
-            }
+        let dc = &g.entities.mob_counts[dim.index()];
+        for ci in 0..7 {
+            dim_counts[ci] = dc[SPAWN_CATS[ci] as usize];
         }
 
         let mut caps = [0i32; 7];
@@ -1643,7 +1629,7 @@ mod tests {
             }
         }
         assert!(
-            g.entities.mob_counts[MobCategory::Creature as usize] > 0,
+            g.entities.mob_counts[0][MobCategory::Creature as usize] > 0,
             "chunk-gen spawner must spawn passive surface animals across plains chunks"
         );
 
@@ -1685,7 +1671,7 @@ mod tests {
         for _ in 0..5 {
             tick_spawner(&mut g);
         }
-        assert_eq!(g.entities.mob_counts[MobCategory::Monster as usize], 0);
+        assert_eq!(g.entities.mob_counts[0][MobCategory::Monster as usize], 0);
 
         // 3. Enable spawn_mobs at midnight on Normal -> monsters spawn >=24m from player & never exceed cap
         if let Some(idx) = crate::game::cmd::rules::GameRules::index("spawn_mobs") {
@@ -1695,7 +1681,7 @@ mod tests {
             g.tick += 1;
             tick_spawner(&mut g);
         }
-        let m_count = g.entities.mob_counts[MobCategory::Monster as usize];
+        let m_count = g.entities.mob_counts[0][MobCategory::Monster as usize];
         let cap = (MobCategory::Monster.max_per_chunk() * g.world.chunks.len() as i32) / MAGIC_CHUNKS;
         assert!(m_count > 0 && m_count <= cap, "spawned {m_count} within cap {cap}");
         let ppos = g.players.iter().flatten().next().unwrap().pos;

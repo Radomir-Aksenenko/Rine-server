@@ -394,6 +394,7 @@ impl PathNavigation {
     pub fn build_request(
         &mut self,
         ent_idx: usize,
+        dim: rine_world::DimensionId,
         pos: [f64; 3],
         width: f32,
         height: f32,
@@ -405,6 +406,7 @@ impl PathNavigation {
         let follow = prof.follow_range.max(16.0);
         Some(PathRequest {
             ent_idx,
+            dim,
             start: pos,
             target,
             reach_range,

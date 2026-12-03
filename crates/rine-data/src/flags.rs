@@ -152,20 +152,22 @@ impl FeatureFlagSet {
     }
 }
 
-const fn eq_str(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
+const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
         return false;
     }
     let mut i = 0;
-    while i < ab.len() {
-        if ab[i] != bb[i] {
+    while i < a.len() {
+        if a[i] != b[i] {
             return false;
         }
         i += 1;
     }
     true
+}
+
+const fn eq_str(a: &str, b: &str) -> bool {
+    eq_bytes(a.as_bytes(), b.as_bytes())
 }
 
 /// Vanilla 26.3 `net.minecraft.world.flag.FeatureFlagRegistry`.
@@ -340,9 +342,48 @@ impl FeatureFlags {
         Self::is_item_enabled(result_item, enabled)
     }
 
+    /// Maps a built-in experimental feature pack id (`trade_rebalance`,
+    /// `redstone_experiments`, `minecart_improvements`, with optional `minecraft:` prefix)
+    /// to its corresponding Vanilla 26.3 `FeatureFlag`.
+    #[inline]
+    pub const fn feature_pack_flag(pack_id: &str) -> Option<FeatureFlag> {
+        let short = match pack_id.as_bytes() {
+            [b'm', b'i', b'n', b'e', b'c', b'r', b'a', b'f', b't', b':', ..] => {
+                // const-compatible strip_prefix("minecraft:")
+                let bytes = pack_id.as_bytes();
+                if eq_bytes(bytes, b"minecraft:trade_rebalance") {
+                    return Some(Self::TRADE_REBALANCE);
+                }
+                if eq_bytes(bytes, b"minecraft:redstone_experiments") {
+                    return Some(Self::REDSTONE_EXPERIMENTS);
+                }
+                if eq_bytes(bytes, b"minecraft:minecart_improvements") {
+                    return Some(Self::MINECART_IMPROVEMENTS);
+                }
+                return None;
+            }
+            _ => pack_id,
+        };
+        if eq_str(short, "trade_rebalance") {
+            Some(Self::TRADE_REBALANCE)
+        } else if eq_str(short, "redstone_experiments") {
+            Some(Self::REDSTONE_EXPERIMENTS)
+        } else if eq_str(short, "minecart_improvements") {
+            Some(Self::MINECART_IMPROVEMENTS)
+        } else {
+            None
+        }
+    }
+
     /// Required features for a command (e.g. `gamerule max_minecart_speed`).
     #[inline]
-    pub fn is_command_enabled(_command: &str, enabled: FeatureFlagSet) -> bool {
+    pub fn is_command_enabled(command: &str, enabled: FeatureFlagSet) -> bool {
+        let trimmed = command.trim().trim_start_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("gamerule ") {
+            if let Some(rule) = rest.split_whitespace().next() {
+                return Self::is_gamerule_enabled(rule, enabled);
+            }
+        }
         Self::VANILLA_SET.is_subset_of(enabled)
     }
 
@@ -413,5 +454,23 @@ mod tests {
         assert!(FeatureFlags::is_block_enabled("minecraft:stone", enabled));
         assert!(FeatureFlags::is_entity_enabled("minecraft:minecart", enabled));
         assert!(FeatureFlags::is_recipe_enabled("minecraft:minecart", enabled));
+
+        assert!(!FeatureFlags::is_command_enabled("gamerule max_minecart_speed", FeatureFlags::DEFAULT_FLAGS));
+        assert!(!FeatureFlags::is_command_enabled("/gamerule minecraft:max_minecart_speed 20", FeatureFlags::DEFAULT_FLAGS));
+        assert!(FeatureFlags::is_command_enabled("gamerule max_minecart_speed", enabled));
+        assert!(FeatureFlags::is_command_enabled("gamerule keep_inventory", FeatureFlags::DEFAULT_FLAGS));
+
+        assert_eq!(FeatureFlags::feature_pack_flag("trade_rebalance"), Some(FeatureFlags::TRADE_REBALANCE));
+        assert_eq!(FeatureFlags::feature_pack_flag("minecraft:redstone_experiments"), Some(FeatureFlags::REDSTONE_EXPERIMENTS));
+        assert_eq!(FeatureFlags::feature_pack_flag("minecart_improvements"), Some(FeatureFlags::MINECART_IMPROVEMENTS));
+        assert_eq!(FeatureFlags::feature_pack_flag("vanilla"), None);
+
+        let trade = FeatureFlags::DEFAULT_FLAGS.join(FeatureFlagSet::of(FeatureFlags::TRADE_REBALANCE));
+        assert!(FeatureFlags::uses_trade_rebalance(trade));
+        assert!(!FeatureFlags::uses_experimental_redstone(trade));
+
+        let redstone = FeatureFlags::DEFAULT_FLAGS.join(FeatureFlagSet::of(FeatureFlags::REDSTONE_EXPERIMENTS));
+        assert!(FeatureFlags::uses_experimental_redstone(redstone));
+        assert!(!FeatureFlags::uses_new_minecart_behavior(redstone));
     }
 }

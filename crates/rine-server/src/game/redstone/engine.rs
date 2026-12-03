@@ -160,7 +160,12 @@ pub trait Lvl {
     }
     /// `Level.skyDarken`: how much the sky light is dimmed now (time, weather).
     fn sky_darken(&self) -> u8 {
-        0
+        if !self.dim().has_skylight() {
+            return 0;
+        }
+        let rain = if self.raining() { 1.0 } else { 0.0 };
+        let thunder = if self.thundering() { 1.0 } else { 0.0 };
+        crate::game::blocks::sky_darken(self.day_time(), rain, thunder)
     }
     fn raining(&self) -> bool {
         false
@@ -217,6 +222,14 @@ pub trait Lvl {
     }
     /// Schedule a water fluid tick at `pos` (`SimpleWaterloggedBlock.updateShape`).
     fn schedule_water_tick(&mut self, _p: BlockPos) {}
+    /// `CommandBlockEntity.getSuccessCount()` clamped to `0..=15` (`CommandBlock.getAnalogOutputSignal`).
+    fn command_block_signal(&self, _p: BlockPos) -> u8 {
+        0
+    }
+    /// Persist `ComparatorBlockEntity.OutputSignal` into chunk BE NBT.
+    fn save_comparator_output(&mut self, _p: BlockPos, _output: u8) {}
+    /// Persist or clear `PistonMovingBlockEntity` (`minecraft:piston`) in chunk BE NBT.
+    fn save_moving_piston(&mut self, _p: BlockPos, _moving: Option<Moving>) {}
     /// `PistonMovingBlockEntity.moveCollidedEntities` + `moveStuckEntities`.
     #[allow(clippy::too_many_arguments)]
     fn piston_push_entities(
@@ -266,6 +279,7 @@ enum Upd {
     Simple {
         pos: BlockPos,
         block: u16,
+        orient: Option<super::experimental::Orientation>,
     },
     Full {
         pos: BlockPos,
@@ -332,6 +346,8 @@ pub struct Rs {
     parked: AHashMap<(i32, i32), Vec<Tick>>,
     /// Vanilla `FeatureFlags.REDSTONE_EXPERIMENTS` toggle (default `false` in 26.3).
     pub experimental_redstone: bool,
+    /// Incoming orientation for the active experimental wire neighbor update.
+    wire_orient: Option<super::experimental::Orientation>,
     /// Reusable buffers for `ExperimentalRedstoneWireEvaluator`.
     experimental_eval: super::experimental::ExperimentalWireEvaluator,
 }
@@ -362,6 +378,7 @@ impl Default for Rs {
             rng: Default::default(),
             parked: AHashMap::new(),
             experimental_redstone: false,
+            wire_orient: None,
             experimental_eval: Default::default(),
         }
     }
@@ -429,9 +446,8 @@ impl Rs {
         }
     }
 
-    /// A chunk is about to unload: finish its moving blocks (vanilla saves
-    /// them and resumes after loading; Rine does not save block entities)
-    /// and forget its block entity data.
+    /// A chunk is about to unload: persist moving pistons (`minecraft:piston`)
+    /// and comparator `OutputSignal` into chunk BE NBT, then drop runtime entries.
     pub fn chunk_unloaded(&mut self, cx: i32, cz: i32, chunk: &mut rine_world::Chunk) {
         let inside = |p: &BlockPos| p.x >> 4 == cx && p.z >> 4 == cz;
         if self.moving.keys().any(inside) {
@@ -439,14 +455,24 @@ impl Rs {
             for (p, m) in done {
                 self.moving.remove(&p);
                 if kind(chunk.get(p.x & 15, p.y, p.z & 15)) == K::MovingPiston {
-                    let mut st = m.state;
-                    if has(st, P::Waterlogged) {
-                        st = setb(st, P::Waterlogged, false);
-                    }
-                    chunk.set(p.x & 15, p.y, p.z & 15, st);
+                    piston::write_moving_be(chunk, p, Some(m));
                 }
             }
             self.movers.retain(|(p, _)| !inside(p));
+        }
+        for (&p, &out) in &self.comparators {
+            if inside(&p) {
+                let st = chunk.get(p.x & 15, p.y, p.z & 15);
+                if kind(st) == K::Comparator {
+                    if let Some(tid) = crate::game::blockent::type_of_block(block(st) as u32) {
+                        let mut tag = crate::game::blockent::find(chunk, p)
+                            .and_then(|be| be.nbt.clone())
+                            .unwrap_or_else(rine_protocol::nbt::Tag::compound);
+                        crate::game::blockent::put(&mut tag, "OutputSignal", rine_protocol::nbt::Tag::Int(i32::from(out)));
+                        crate::game::blockent::upsert_be(chunk, p, tid, Some(tag));
+                    }
+                }
+            }
         }
         self.comparators.retain(|p, _| !inside(p));
         self.daylight.retain(|p| !inside(p));
@@ -662,9 +688,11 @@ fn run_next<L: Lvl>(rs: &mut Rs, l: &mut L) -> bool {
             neighbor_changed(rs, l, st, np, b, false);
             (next as usize) < 6
         }
-        Upd::Simple { pos, block: b } => {
+        Upd::Simple { pos, block: b, orient } => {
             let st = l.get(pos);
+            let prev_orient = std::mem::replace(&mut rs.wire_orient, orient);
             neighbor_changed(rs, l, st, pos, b, false);
+            rs.wire_orient = prev_orient;
             false
         }
         Upd::Full { pos, state, block: b, piston } => {
@@ -691,7 +719,7 @@ pub fn update_neighbors_except<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, bl
 
 /// `Level.neighborChanged(pos, block, orientation)`.
 pub fn neighbor_changed_at<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, blk: u16) {
-    add_and_run(rs, l, Upd::Simple { pos, block: blk });
+    add_and_run(rs, l, Upd::Simple { pos, block: blk, orient: None });
 }
 
 /// `Level.neighborChanged(state, pos, block, orientation, movedByPiston)`.
@@ -795,7 +823,7 @@ fn post_set<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, old: u16, st: u16, fl
     }
     if flags & fl::NEIGHBORS != 0 {
         update_neighbors_at(rs, l, pos, block(old));
-        if has_analog(st) {
+        if has_analog_output(st) {
             update_comparators(rs, l, pos, block(st));
         }
     }
@@ -1164,6 +1192,7 @@ fn analog_table() -> &'static [u8] {
                     "sculk_sensor" | "calibrated_sculk_sensor" => 0xFC,
                     "decorated_pot" => 0xFA,
                     "creaking_heart" => 0xF9,
+                    "command_block" | "chain_command_block" | "repeating_command_block" => 0xF8,
                     _ if n.ends_with("_shelf") => 0xFB,
                     _ if n.ends_with("copper_golem_statue") => match b.get_prop(st, "copper_golem_pose") {
                         Some("standing") => 1,
@@ -1194,9 +1223,15 @@ pub fn analog_output<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> u8 {
     analog_output_dir(l, st, pos, opposite(get(st, P::Facing)))
 }
 
+#[inline]
+fn has_analog_output(st: u16) -> bool {
+    has_analog(st) || analog_table().get(st as usize).copied() == Some(0xF8)
+}
+
 /// `BlockState.getAnalogOutputSignal(level, pos, direction)`.
 pub fn analog_output_dir<L: Lvl>(l: &L, st: u16, pos: BlockPos, dir: u8) -> u8 {
     match analog_table().get(st as usize).copied().unwrap_or(0xFF) {
+        0xF8 => l.command_block_signal(pos),
         0xF9 => l.creaking_heart_signal(pos),
         0xFA => l.decorated_pot_signal(pos),
         0xFB => {
@@ -1247,7 +1282,7 @@ pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
         }
         K::Wire => {
             if wire_can_survive(l, pos) {
-                wire_update_power(rs, l, pos, st);
+                wire_update_power(rs, l, pos, st, false);
             } else {
                 drop_resources(l, st, pos);
                 remove_block(rs, l, pos, false);
@@ -1510,7 +1545,7 @@ pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16
     match kind(st) {
         K::Wire => {
             if changed {
-                wire_update_power(rs, l, pos, st);
+                wire_update_power(rs, l, pos, st, true);
                 for d in [UP, DOWN] {
                     update_neighbors_at(rs, l, rel(pos, d), block(st));
                 }
@@ -1603,7 +1638,7 @@ pub fn after_removal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, pis
                 for d in ALL {
                     update_neighbors_at(rs, l, rel(pos, d), block(st));
                 }
-                wire_update_power(rs, l, pos, st);
+                wire_update_power(rs, l, pos, st, false);
                 wire_update_neighbors_of_wires(rs, l, pos);
             }
         }
@@ -1675,7 +1710,7 @@ pub fn after_removal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, pis
             update_comparators(rs, l, pos, block(st));
         }
         _ => {
-            if has_analog(st) {
+            if has_analog_output(st) {
                 update_comparators(rs, l, pos, block(st));
             }
         }
@@ -2050,12 +2085,13 @@ impl<L: Lvl> super::experimental::WireEvalHost for EngineWireHost<'_, L> {
         self.rs.wire_signals = true;
         s
     }
-    fn set_wire_power(&mut self, pos: BlockPos, state: u16, power: u8, _skip_wire_shape: bool) {
-        set_block(self.rs, self.l, pos, set(state, P::Power, power), fl::CLIENTS, UPDATE_LIMIT);
+    fn set_wire_power(&mut self, pos: BlockPos, state: u16, power: u8, skip_wire_shape: bool) {
+        let flags = fl::CLIENTS | if skip_wire_shape { fl::SKIP_WIRE_SHAPE } else { 0 };
+        set_block(self.rs, self.l, pos, set(state, P::Power, power), flags, UPDATE_LIMIT);
     }
-    fn notify_neighbor(&mut self, pos: BlockPos) {
+    fn notify_neighbor(&mut self, pos: BlockPos, orientation: super::experimental::Orientation) {
         let wire = t().ids.wire;
-        neighbor_changed_at(self.rs, self.l, pos, wire);
+        add_and_run(self.rs, self.l, Upd::Simple { pos, block: wire, orient: Some(orientation) });
     }
     fn rand_orientation_index(&mut self) -> u8 {
         (self.l.rand() * 48.0) as u8 % 48
@@ -2064,11 +2100,12 @@ impl<L: Lvl> super::experimental::WireEvalHost for EngineWireHost<'_, L> {
 
 /// `DefaultRedstoneWireEvaluator.updatePowerStrength` or `ExperimentalRedstoneWireEvaluator`
 /// when `rs.experimental_redstone` is enabled (`FeatureFlags.REDSTONE_EXPERIMENTS`).
-fn wire_update_power<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
+fn wire_update_power<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16, shape_update_initial: bool) {
     if rs.experimental_redstone {
+        let orient = rs.wire_orient;
         let mut eval = std::mem::take(&mut rs.experimental_eval);
         let mut host = EngineWireHost { rs, l };
-        eval.update_power_strength(&mut host, pos, None, false);
+        eval.update_power_strength(&mut host, pos, orient, shape_update_initial);
         host.rs.experimental_eval = eval;
         return;
     }
@@ -2154,13 +2191,13 @@ fn comparator_input<L: Lvl>(rs: &Rs, l: &L, pos: BlockPos, st: u16) -> u8 {
     let f = get(st, P::Facing);
     let tp = rel(pos, f);
     let ts = l.get(tp);
-    if has_analog(ts) {
+    if has_analog_output(ts) {
         r = analog_output_dir(l, ts, tp, opposite(f));
     } else if r < 15 && conductor(ts) {
         let tp2 = rel(tp, f);
         let ts2 = l.get(tp2);
         let frame = l.item_frame_signal(tp2, f);
-        let blk = if has_analog(ts2) { Some(analog_output_dir(l, ts2, tp2, opposite(f))) } else { None };
+        let blk = if has_analog_output(ts2) { Some(analog_output_dir(l, ts2, tp2, opposite(f))) } else { None };
         if let Some(best) = match (frame, blk) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
@@ -2277,6 +2314,9 @@ fn repeater_tick<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
 fn comparator_refresh<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     let out = comparator_calc(rs, l, pos, st);
     let old = rs.comparators.insert(pos, out).unwrap_or(0);
+    if old != out {
+        l.save_comparator_output(pos, out);
+    }
     if old != out || get(st, P::Mode) == 0 {
         let sto = diode_should_turn_on(rs, l, pos, st);
         let on_ = on(st, P::Powered);
@@ -2610,6 +2650,10 @@ fn ring_bell<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     let dir = get(st, P::Facing);
     queue_block_event(rs, pos, block(st), 1, dir);
     l.sound("block.bell.use", pos, 2.0, 1.0, CAT_BLOCKS, false);
+    let dim = l.dim();
+    if let Some(g) = l.game() {
+        g.blocks.bells.on_ring(dim, pos);
+    }
 }
 
 /// Instrument names by `NoteBlockInstrument` (block below / mob head above).
@@ -2767,14 +2811,14 @@ fn note_event<L: Lvl>(l: &mut L, st: u16, pos: BlockPos) -> bool {
 
 /// Daylight detector update (`DaylightDetectorBlock.updateSignalStrength`).
 pub fn daylight_update<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
+    // Vanilla `DaylightDetectorBlock`: only ticks/updates in dimensions with skylight.
+    if !l.dim().has_skylight() {
+        return;
+    }
     let day = l.day_time();
     let tod = time_of_day(day);
     let sun = tod * std::f32::consts::TAU;
-    let darken = {
-        let mut h = 1.0 - ((sun.cos() * 2.0) + 0.5);
-        h = h.clamp(0.0, 1.0);
-        (h * 11.0) as i32
-    };
+    let darken = l.sky_darken() as i32;
     let mut target = l.sky_light(pos) as i32 - darken;
     if on(st, P::Inverted) {
         target = 15 - target;
@@ -3033,7 +3077,7 @@ impl<L: Lvl> super::tripwire::Host for TripwireHost<'_, L> {
 /// Moving piston and daylight detector block entities (`tickBlockEntities`).
 pub fn tick_block_entities<L: Lvl>(rs: &mut Rs, l: &mut L) {
     piston::tick_movers(rs, l);
-    if l.time() % 20 == 0 && !rs.daylight.is_empty() {
+    if l.dim().has_skylight() && l.time() % 20 == 0 && !rs.daylight.is_empty() {
         let mut list: Vec<BlockPos> = rs.daylight.iter().copied().collect();
         list.sort_by_key(|p| (p.x, p.z, p.y));
         for p in list {

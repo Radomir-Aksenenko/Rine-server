@@ -11,7 +11,7 @@
 //! - Loss / timeout / celebration (600 ticks) and NBT persistence (`Raid.MAP_CODEC`)
 
 use super::super::super::mobs::next_int;
-use super::super::brain::PoiManager;
+use super::super::super::behaviors::brain::PoiManager;
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use rine_protocol::nbt::Tag;

@@ -7,7 +7,7 @@
 //! - `ominous_banner_stack` / `ominous_bottle_stack` (`Raid.getOminousBannerInstance`)
 
 use super::super::super::mobs::{next_f32, next_int};
-use super::super::brain::{Occupancy, PoiManager, PoiType};
+use super::super::super::behaviors::brain::{Occupancy, PoiManager, PoiType};
 use crate::components;
 use crate::stack::Stack;
 use rine_protocol::nbt::Tag;

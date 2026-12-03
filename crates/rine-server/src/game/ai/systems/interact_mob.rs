@@ -29,6 +29,9 @@ pub struct MobInteractOutcome {
     pub convert_to_ty: Option<u16>,
     pub force_meta_sync: bool,
     pub open_merchant: bool,
+    pub mount_mob: bool,
+    pub leash_toggle: bool,
+    pub duplicate_mob: bool,
 }
 
 struct InteractLut {
@@ -451,7 +454,7 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
         return out;
     }
 
-    // 6b. Copper Golem (`CopperGolem.java:206-268`): empty-hand item retrieval, honeycomb waxing, axe scraping
+    // 6b. Copper Golem (`CopperGolem.java:206-268`): empty-hand item retrieval, honeycomb waxing, axe scraping, antenna shearing
     if ent_name == "copper_golem" {
         if item == 0 {
             if let Some(eq) = mob.equip.as_deref_mut() {
@@ -467,17 +470,251 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
         } else {
             let iname = rine_data::get().items.get(item).map_or("", |it| it.name.as_str());
             let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
-            if short == "honeycomb" {
+            if short == "honeycomb" && mob.behavior.copper_golem_wax() {
                 out.consume_one = true;
                 out.sound = Some("minecraft:item.honeycomb.wax_on");
+                out.particle = Some(("minecraft:wax_on", 6));
                 out.handled = true;
                 return out;
             }
-            if short.ends_with("_axe") && mob.variant > 0 {
-                mob.variant -= 1;
+            if short.ends_with("_axe") && mob.behavior.copper_golem_scrape() {
+                if let Some(w) = mob.behavior.copper_golem_weather_state() { mob.variant = i32::from(w); }
                 out.wear_tool = true;
                 out.sound = Some("minecraft:item.axe.scrape");
                 out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+            if item == l.shears {
+                if let Some(dropped) = mob.behavior.copper_golem_shear_antenna() {
+                    out.drop_items.push(dropped);
+                    out.wear_tool = true;
+                    out.sound = Some("minecraft:entity.copper_golem.shear");
+                    out.handled = true;
+                    return out;
+                }
+            }
+        }
+    }
+
+    // 6c. Sulfur Cube (`SulfurCube`): shearing embedded item, flint_and_steel / fire_charge ignition
+    if ent_name == "sulfur_cube" {
+        if item == l.shears {
+            if let Some(dropped) = mob.behavior.sulfur_cube_shear() {
+                out.drop_items.push(dropped);
+                out.wear_tool = true;
+                out.sound = Some("minecraft:entity.sheep.shear");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        } else if item != 0 && (item == l.flint_and_steel || item == l.fire_charge) && mob.behavior.sulfur_cube_prime() {
+            if item == l.flint_and_steel { out.wear_tool = true; } else { out.consume_one = true; }
+            out.sound = Some("minecraft:entity.tnt.primed");
+            out.force_meta_sync = true;
+            out.handled = true;
+            return out;
+        }
+    }
+
+    // 6d. Lead interaction (`Leashable`)
+    if item != 0 {
+        let iname = rine_data::get().items.get(item).map_or("", |it| it.name.as_str());
+        let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
+        if short == "lead" && super::riding::leash::can_be_leashed(ent_name) {
+            out.leash_toggle = true;
+            out.handled = true;
+            return out;
+        }
+    }
+
+    // 6e. Zombie Villager curing (`ZombieVillager.mobInteract`: Weakness + golden_apple -> 3600..6000t cure)
+    if ent_name == "zombie_villager" && item != 0 {
+        let iname = rine_data::get().items.get(item).map_or("", |it| it.name.as_str());
+        let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
+        if short == "golden_apple" && mob.has_effect(crate::potion::EFF_WEAKNESS) && !mob.behavior.zombie_villager_is_converting() {
+            if mob.behavior.zombie_villager_start_converting(Some(player_uuid), &mut mob.rng) {
+                if let Some(fx) = mob.active_effects.as_deref_mut() { fx.list.retain(|e| e.effect != crate::potion::EFF_WEAKNESS); }
+                mob.add_effect(5, 6000, 0);
+                mob.persistence_required = true;
+                out.consume_one = true;
+                out.entity_event = Some(16);
+                out.sound = Some("minecraft:entity.zombie_villager.cure");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        }
+    }
+
+    // 6f. Allay item give / take / amethyst duplication (`Allay.mobInteract`)
+    if ent_name == "allay" {
+        let iname = if item != 0 { rine_data::get().items.get(item).map_or("", |it| it.name.as_str()) } else { "" };
+        let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
+        if short == "amethyst_shard" && mob.behavior.allay_is_dancing() && mob.behavior.allay_try_duplicate() {
+            out.consume_one = true;
+            out.duplicate_mob = true;
+            out.sound = Some("minecraft:block.amethyst_block.chime");
+            out.entity_event = Some(18);
+            out.handled = true;
+            return out;
+        }
+        if item != 0 && mob.behavior.allay_held_item().is_none() {
+            if mob.behavior.allay_give_item(item, player_uuid) {
+                let eq = mob.equip.get_or_insert_with(|| Box::new(super::equip::MobEquip::default()));
+                eq.set_slot(super::equip::SLOT_MAINHAND, stack.with_count(1));
+                out.consume_one = true;
+                out.sound = Some("minecraft:entity.allay.item_given");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        } else if item == 0 && mob.behavior.allay_held_item().is_some() {
+            if let Some((held_id, inv_id, inv_cnt)) = mob.behavior.allay_take_item() {
+                if let Some(eq) = mob.equip.as_deref_mut() { eq.set_slot(super::equip::SLOT_MAINHAND, Stack::EMPTY); }
+                if held_id != 0 { out.give_item = Some(Stack::new(held_id, 1)); }
+                if inv_id != 0 && inv_cnt > 0 { out.drop_items.push(Stack::new(inv_id, i32::from(inv_cnt))); }
+                out.sound = Some("minecraft:entity.allay.item_taken");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        }
+    }
+
+    // 6g. Dolphin fish feeding (`Dolphin.mobInteract`)
+    if ent_name == "dolphin" && (l.breed_food_mask.get(item as usize).copied().unwrap_or(0) & FOOD_FISH) != 0 {
+        mob.behavior.feed_dolphin_fish(None);
+        out.consume_one = true;
+        out.sound = Some("minecraft:entity.dolphin.eat");
+        out.particle = Some(("minecraft:happy_villager", 6));
+        out.handled = true;
+        return out;
+    }
+
+    // 6h. Ocelot trusting (`Ocelot.mobInteract`)
+    if ent_name == "ocelot" && !mob.behavior.ocelot_is_trusting() && (l.breed_food_mask.get(item as usize).copied().unwrap_or(0) & FOOD_FISH) != 0 {
+        if let Some((trusted, ev)) = mob.behavior.ocelot_try_trust(&mut mob.rng) {
+            if trusted { mob.persistence_required = true; }
+            out.consume_one = true;
+            out.entity_event = Some(ev);
+            out.force_meta_sync = true;
+            out.handled = true;
+            return out;
+        }
+    }
+
+    // 6i. Mountable mobs: saddling, armor/chest/carpet/harness, food-on-a-stick boost, ride-taming & mounting
+    if matches!(
+        ent_name,
+        "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" | "camel" | "camel_husk"
+            | "llama" | "trader_llama" | "pig" | "strider" | "happy_ghast" | "nautilus" | "zombie_nautilus"
+    ) {
+        let iname = if item != 0 { rine_data::get().items.get(item).map_or("", |it| it.name.as_str()) } else { "" };
+        let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
+        if short == "saddle" && !mob.is_baby {
+            let saddled_now = match ent_name {
+                "pig" if !mob.behavior.pig_is_saddled() => { mob.behavior.pig_set_saddled(true); true }
+                "strider" if !mob.behavior.strider_is_saddled() => { mob.behavior.strider_set_saddled(true); true }
+                "camel" | "camel_husk" if !mob.behavior.camel_is_saddled() => { mob.behavior.camel_set_saddled(true); true }
+                "horse" | "donkey" | "mule" | "skeleton_horse" | "zombie_horse" if mob.tamed && !mob.behavior.equine_is_saddled() => {
+                    mob.behavior.equine_set_saddled(true); true
+                }
+                "nautilus" | "zombie_nautilus" if !mob.behavior.nautilus_is_saddled() => { mob.behavior.nautilus_set_saddled(true); true }
+                _ => false,
+            };
+            if saddled_now {
+                out.consume_one = true;
+                out.sound = Some("minecraft:entity.horse.saddle");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        }
+        if matches!(ent_name, "horse" | "zombie_horse") && mob.tamed && short.ends_with("_horse_armor") && !mob.behavior.equine_has_body_armor() {
+            mob.behavior.equine_set_body_armor(true);
+            let eq = mob.equip.get_or_insert_with(|| Box::new(super::equip::MobEquip::default()));
+            eq.set_slot(super::equip::SLOT_CHEST, stack.with_count(1));
+            out.consume_one = true;
+            out.sound = Some("minecraft:entity.horse.armor");
+            out.force_meta_sync = true;
+            out.handled = true;
+            return out;
+        }
+        if matches!(ent_name, "donkey" | "mule" | "llama" | "trader_llama") && mob.tamed && short == "chest" && !mob.behavior.equine_has_chest() {
+            mob.behavior.equine_set_chest(true);
+            out.consume_one = true;
+            out.sound = Some("minecraft:entity.donkey.chest");
+            out.force_meta_sync = true;
+            out.handled = true;
+            return out;
+        }
+        if matches!(ent_name, "llama" | "trader_llama") && short.ends_with("_carpet") {
+            let color_idx = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+                .iter().position(|c| short.strip_suffix("_carpet") == Some(*c));
+            if let Some(ci) = color_idx {
+                mob.behavior.llama_set_carpet(Some(ci as u8));
+                out.consume_one = true;
+                out.sound = Some("minecraft:entity.llama.swag");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        }
+        if ent_name == "happy_ghast" && !mob.is_baby {
+            if short.ends_with("_harness") && mob.behavior.happy_ghast_harness().is_none() {
+                let ci = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+                    .iter().position(|c| short.strip_suffix("_harness") == Some(*c)).unwrap_or(0) as u8;
+                mob.behavior.happy_ghast_set_harness(Some(ci));
+                out.consume_one = true;
+                out.sound = Some("minecraft:entity.horse.saddle");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+            if item == l.shears && mob.behavior.happy_ghast_harness().is_some() {
+                mob.behavior.happy_ghast_set_harness(None);
+                out.wear_tool = true;
+                out.sound = Some("minecraft:entity.sheep.shear");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        }
+        if ent_name == "pig" && short == "carrot_on_a_stick" && mob.behavior.pig_is_saddled() && mob.behavior.pig_boost(&mut mob.rng) {
+            out.wear_tool = true;
+            out.wear_amount = 7;
+            out.force_meta_sync = true;
+            out.handled = true;
+            return out;
+        }
+        if ent_name == "strider" && short == "warped_fungus_on_a_stick" && mob.behavior.strider_is_saddled() && mob.behavior.strider_boost(&mut mob.rng) {
+            out.wear_tool = true;
+            out.wear_amount = 1;
+            out.force_meta_sync = true;
+            out.handled = true;
+            return out;
+        }
+        let food_hit = (l.breed_food_mask.get(item as usize).copied().unwrap_or(0) & animal_food_mask(ent_name)) != 0;
+        if !mob.is_baby && !food_hit && item != l.shears && short != "name_tag" && !short.ends_with("_spawn_egg") {
+            let can_mount = match ent_name {
+                "pig" => mob.behavior.pig_is_saddled(),
+                "strider" => mob.behavior.strider_is_saddled(),
+                "happy_ghast" => mob.behavior.happy_ghast_harness().is_some(),
+                "nautilus" | "zombie_nautilus" => mob.behavior.nautilus_is_saddled(),
+                _ => true,
+            };
+            if can_mount {
+                if matches!(ent_name, "horse" | "donkey" | "mule" | "llama" | "trader_llama") && !mob.tamed {
+                    if mob.behavior.equine_try_tame_ride(&mut mob.rng) == Some(true) {
+                        mob.tamed = true;
+                        mob.owner_uuid = Some(player_uuid);
+                        mob.persistence_required = true;
+                        out.entity_event = Some(7);
+                        out.force_meta_sync = true;
+                    }
+                }
+                out.mount_mob = true;
                 out.handled = true;
                 return out;
             }
@@ -525,6 +762,42 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
             return out;
         }
         if mob.tamed && mob.owner_uuid == Some(player_uuid) {
+            let iname = if item != 0 { rine_data::get().items.get(item).map_or("", |it| it.name.as_str()) } else { "" };
+            let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
+            if short == "wolf_armor" && mob.behavior.wolf_armor_durability() <= 0 {
+                let max_d = rine_data::get().items.get(item).map_or(64, |it| it.max_damage.max(64));
+                let rem = (max_d - i32::from(stack.damage)).max(1);
+                mob.behavior.wolf_equip_armor(rem);
+                let eq = mob.equip.get_or_insert_with(|| Box::new(super::equip::MobEquip::default()));
+                eq.set_slot(super::equip::SLOT_CHEST, stack.with_count(1));
+                out.consume_one = true;
+                out.sound = Some("minecraft:item.armor.equip_wolf");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+            if item == l.armadillo_scute && mob.behavior.wolf_repair_armor_scute() {
+                out.consume_one = true;
+                out.sound = Some("minecraft:item.wolf_armor.repair");
+                out.handled = true;
+                return out;
+            }
+            if item == l.shears && mob.behavior.wolf_armor_durability() > 0 {
+                if let Some(rem) = mob.behavior.wolf_shear_armor() {
+                    if let Some(eq) = mob.equip.as_deref_mut() { eq.set_slot(super::equip::SLOT_CHEST, Stack::EMPTY); }
+                    if let Some(wa) = rine_data::get().items.by_name("wolf_armor") {
+                        let max_d = wa.max_damage.max(64);
+                        let mut st = Stack::new(wa.id, 1);
+                        st.damage = (max_d - rem).max(0) as u16;
+                        out.drop_items.push(st);
+                    }
+                    out.wear_tool = true;
+                    out.sound = Some("minecraft:item.armor.unequip_wolf");
+                    out.force_meta_sync = true;
+                    out.handled = true;
+                    return out;
+                }
+            }
             if (fmask & FOOD_MEAT) != 0 && mob.health < mob.max_health {
                 mob.health = (mob.health + 6.0).min(mob.max_health);
                 out.consume_one = true;
@@ -727,6 +1000,9 @@ pub fn tick_mob_breeding(
         breeder: Option<Uuid>,
         collar: u8,
         seed: u64,
+        panda_genes: Option<(u8, u8)>,
+        equine_attrs: Option<(f32, f64, f64)>,
+        llama_strength: Option<u8>,
     }
 
     let ents = &rine_data::get().entities.list;
@@ -847,6 +1123,32 @@ pub fn tick_mob_breeding(
             };
             let inherit_tame = matches!(name_a, "wolf" | "cat") && tamed_a;
             let child_collar = if inherit_tame { mix_dye_color(collar_a, collar_b, &mut seed) } else { 14 };
+            // Vanilla genetics: Panda Mendelian genes, Equine averaged attributes, Llama inherited strength.
+            let panda_genes = if name_a == "panda" {
+                let ga = match &entities.list[ia].kind { Kind::Mob(m) => m.behavior.panda_genes(), _ => None };
+                let gb = match &entities.list[ib].kind { Kind::Mob(m) => m.behavior.panda_genes(), _ => None };
+                ga.zip(gb).map(|((am, ah), (bm, bh))| super::super::behaviors::tameable::breed_panda_genes(am, ah, bm, bh, &mut seed))
+            } else {
+                None
+            };
+            let equine_attrs = if matches!(name_a, "horse" | "donkey" | "mule") {
+                let aa = match &entities.list[ia].kind { Kind::Mob(m) => m.behavior.equine_attributes(), _ => None };
+                let ab = match &entities.list[ib].kind { Kind::Mob(m) => m.behavior.equine_attributes(), _ => None };
+                aa.zip(ab).map(|((ah, aspd, aj), (bh, bspd, bj))| (
+                    super::super::behaviors::mounts::create_offspring_attribute(f64::from(ah), f64::from(bh), 15.0, 30.0, &mut seed) as f32,
+                    super::super::behaviors::mounts::create_offspring_attribute(aspd, bspd, 0.1125, 0.3375, &mut seed),
+                    super::super::behaviors::mounts::create_offspring_attribute(aj, bj, 0.4, 1.0, &mut seed),
+                ))
+            } else {
+                None
+            };
+            let llama_strength = if matches!(name_a, "llama" | "trader_llama") {
+                let sa = match &entities.list[ia].kind { Kind::Mob(m) => m.behavior.llama_strength(), _ => None };
+                let sb = match &entities.list[ib].kind { Kind::Mob(m) => m.behavior.llama_strength(), _ => None };
+                sa.zip(sb).map(|(a, b)| super::super::behaviors::mounts::LlamaBehavior::inherit_strength(a, b, &mut seed))
+            } else {
+                None
+            };
             babies.push(BabySpawn {
                 ty: child_ty,
                 partner_ty: ty_b,
@@ -858,6 +1160,9 @@ pub fn tick_mob_breeding(
                 breeder,
                 collar: child_collar,
                 seed,
+                panda_genes,
+                equine_attrs,
+                llama_strength,
             });
             break;
         }
@@ -890,6 +1195,18 @@ pub fn tick_mob_breeding(
                     m.health = 40.0;
                     m.sent_health = 40.0;
                 }
+            }
+            if let Some((gm, gh)) = b.panda_genes {
+                m.behavior.panda_set_genes(gm, gh);
+            }
+            if let Some((hp, spd, jmp)) = b.equine_attrs {
+                m.behavior.equine_set_attributes(hp, spd, jmp);
+                m.max_health = hp;
+                m.health = hp;
+                m.sent_health = hp;
+            }
+            if let Some(ls) = b.llama_strength {
+                m.behavior.llama_set_strength(ls);
             }
             m.sent_variant_hash = m.variant_meta_hash();
         }
@@ -955,6 +1272,20 @@ pub fn apply_interact_to_entities(
             }
         }
     }
+    if res.duplicate_mob {
+        if let Some(i) = entities.slot_of(eid) {
+            let (ty, rot) = (entities.list[i].ty, entities.list[i].rot);
+            let new_eid = *next_eid;
+            *next_eid += 1;
+            let kind = crate::game::entity_data::other_kind(ty);
+            let mut ne = Ent::new(new_eid, Uuid::new_v4(), ty, kind, [pos[0] + 0.5, pos[1], pos[2]], [0.0; 3]);
+            ne.dim = dim;
+            ne.sent_pos = ne.pos;
+            ne.rot = rot;
+            entities.spawn(ne);
+            ent_meta.entry(new_eid).or_default();
+        }
+    }
     if let Some(ev) = res.entity_event {
         tracker_pkts.push(out::frame(out::entity_event(eid, ev)));
     }
@@ -982,4 +1313,116 @@ pub fn apply_interact_to_entities(
         })
     });
     (tracker_pkts, particle_pkt)
+}
+
+/// Mounts `player_eid` onto a mountable mob `mob_eid` (`MobInteractOutcome.mount_mob == true`).
+pub fn interact_mob_mount(entities: &mut Entities, player_eid: i32, mob_eid: i32) -> bool {
+    super::effects::mount_entity(entities, |id| id == player_eid, player_eid, mob_eid)
+}
+
+/// Attaches or detaches a `lead` between `player_eid` and `mob_eid` (`MobInteractOutcome.leash_toggle == true`).
+/// Returns `Some(true)` if leashed (consume 1 lead), `Some(false)` if unleashed (drop 1 lead), or `None` if ineligible.
+pub fn apply_leash_interact(entities: &mut Entities, player_eid: i32, player_uuid: Uuid, mob_eid: i32) -> Option<bool> {
+    let (dim, name) = {
+        let mob_ent = entities.get(mob_eid)?;
+        let n = rine_data::get().entities.list.get(mob_ent.ty as usize).map_or("", |e| e.name.as_str());
+        (mob_ent.dim, n)
+    };
+    if !super::riding::leash::can_be_leashed(name) {
+        return None;
+    }
+    if entities.leashes.holder_of(mob_eid) == Some(player_eid) {
+        let (_, pkt, empty_knot) = entities.leashes.detach(mob_eid);
+        if let Some(f) = pkt {
+            entities.extra.push((mob_eid, f));
+        }
+        if let Some(keid) = empty_knot {
+            if let Some(ki) = entities.slot_of(keid) {
+                entities.list[ki].removed = true;
+            }
+        }
+        Some(false)
+    } else {
+        if let Some(f) = entities.leashes.attach_to_entity(mob_eid, dim, player_eid, Some(player_uuid), false) {
+            entities.extra.push((mob_eid, f));
+        }
+        Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::entity_data;
+
+    #[test]
+    fn mountables_wolf_armor_allay_ocelot_dolphin_zombie_villager_and_lead_interactions() {
+        rine_data::init();
+        let items = &rine_data::get().items;
+        let ents = &rine_data::get().entities;
+        let puuid = Uuid::from_u128(10);
+        let mk_stack = |name: &str| Stack::new(items.by_name(name).expect(name).id, 1);
+
+        // 1. Horse: saddle + horse armor + mount
+        let hty = ents.id("horse").unwrap() as u16;
+        let mut hmob = MobState::new(hty);
+        hmob.tamed = true;
+        hmob.owner_uuid = Some(puuid);
+        let r_sad = interact_mob(&mut hmob, "horse", puuid, &mk_stack("saddle"));
+        assert!(r_sad.handled && r_sad.consume_one && hmob.behavior.equine_is_saddled());
+        let r_arm = interact_mob(&mut hmob, "horse", puuid, &mk_stack("diamond_horse_armor"));
+        assert!(r_arm.handled && hmob.behavior.equine_has_body_armor());
+        let r_mnt = interact_mob(&mut hmob, "horse", puuid, &Stack::EMPTY);
+        assert!(r_mnt.handled && r_mnt.mount_mob);
+
+        // 2. Happy Ghast harness equip/mount/shear & Nautilus saddle/mount
+        let hgty = ents.id("happy_ghast").unwrap() as u16;
+        let mut hgmob = MobState::new(hgty);
+        assert!(!interact_mob(&mut hgmob, "happy_ghast", puuid, &Stack::EMPTY).mount_mob);
+        let r_har = interact_mob(&mut hgmob, "happy_ghast", puuid, &mk_stack("red_harness"));
+        assert!(r_har.handled && hgmob.behavior.happy_ghast_harness().is_some());
+        assert!(interact_mob(&mut hgmob, "happy_ghast", puuid, &Stack::EMPTY).mount_mob);
+
+        let nty = ents.id("nautilus").unwrap() as u16;
+        let mut nmob = MobState::new(nty);
+        assert!(interact_mob(&mut nmob, "nautilus", puuid, &mk_stack("saddle")).handled);
+        assert!(interact_mob(&mut nmob, "nautilus", puuid, &Stack::EMPTY).mount_mob);
+
+        // 3. Wolf armor equip, scute repair, shear
+        let wty = ents.id("wolf").unwrap() as u16;
+        let mut wmob = MobState::new(wty);
+        wmob.tamed = true;
+        wmob.owner_uuid = Some(puuid);
+        assert!(interact_mob(&mut wmob, "wolf", puuid, &mk_stack("wolf_armor")).handled);
+        assert!(wmob.behavior.wolf_armor_durability() > 0);
+        let r_sh = interact_mob(&mut wmob, "wolf", puuid, &mk_stack("shears"));
+        assert!(r_sh.handled && !r_sh.drop_items.is_empty() && wmob.behavior.wolf_armor_durability() == 0);
+
+        // 4. Zombie Villager curing (Weakness + golden_apple)
+        let zvty = ents.id("zombie_villager").unwrap() as u16;
+        let mut zvmob = MobState::new(zvty);
+        assert!(!interact_mob(&mut zvmob, "zombie_villager", puuid, &mk_stack("golden_apple")).handled);
+        zvmob.add_effect(crate::potion::EFF_WEAKNESS, 400, 0);
+        let r_cure = interact_mob(&mut zvmob, "zombie_villager", puuid, &mk_stack("golden_apple"));
+        assert!(r_cure.handled && r_cure.consume_one && zvmob.behavior.zombie_villager_is_converting());
+
+        // 5. Allay give/take & Lead toggle + leash manager attach/detach
+        let aty = ents.id("allay").unwrap() as u16;
+        let mut amob = MobState::new(aty);
+        let dia = mk_stack("diamond");
+        assert!(interact_mob(&mut amob, "allay", puuid, &dia).handled);
+        assert_eq!(amob.behavior.allay_held_item(), Some(dia.item));
+        let r_take = interact_mob(&mut amob, "allay", puuid, &Stack::EMPTY);
+        assert!(r_take.handled && r_take.give_item.as_ref().is_some_and(|s| s.item == dia.item));
+
+        let cow_ty = ents.id("cow").unwrap() as u16;
+        let mut cmob = MobState::new(cow_ty);
+        assert!(interact_mob(&mut cmob, "cow", puuid, &mk_stack("lead")).leash_toggle);
+        let mut entities = Entities::default();
+        entities.spawn(Ent::new(77, Uuid::from_u128(77), cow_ty, entity_data::other_kind(cow_ty), [0.0; 3], [0.0; 3]));
+        assert_eq!(apply_leash_interact(&mut entities, 1, puuid, 77), Some(true));
+        assert_eq!(entities.leashes.holder_of(77), Some(1));
+        assert_eq!(apply_leash_interact(&mut entities, 1, puuid, 77), Some(false));
+        assert_eq!(entities.leashes.holder_of(77), None);
+    }
 }

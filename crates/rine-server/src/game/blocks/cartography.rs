@@ -666,7 +666,7 @@ impl MapItemSavedData {
     }
 
     #[inline]
-    pub fn set_color(&mut self, x: usize, y: usize, color: u8) {
+    pub(crate) fn set_color(&mut self, x: usize, y: usize, color: u8) {
         if x < 128 && y < 128 {
             self.colors[x + y * 128] = color;
             for h in &mut self.carried_by {
@@ -676,7 +676,7 @@ impl MapItemSavedData {
     }
 
     #[inline]
-    pub fn update_color(&mut self, x: usize, y: usize, new_color: u8) -> bool {
+    fn update_color(&mut self, x: usize, y: usize, new_color: u8) -> bool {
         if x < 128 && y < 128 && self.colors[x + y * 128] != new_color {
             self.set_color(x, y, new_color);
             true
@@ -686,11 +686,13 @@ impl MapItemSavedData {
     }
 
     #[inline]
-    pub fn decorations(&self) -> &[(String, MapDecoration)] {
+    #[allow(dead_code)]
+    fn decorations(&self) -> &[(String, MapDecoration)] {
         &self.decorations
     }
 
     #[inline]
+    #[cfg(test)]
     pub fn banners(&self) -> &[MapBanner] {
         &self.banners
     }
@@ -1101,6 +1103,128 @@ impl MapStorage {
     #[inline]
     pub fn len(&self) -> usize {
         self.maps.len()
+    }
+
+    /// Hydrates live map data from persistent `MapStore` on world load.
+    pub fn import_from_store(
+        &mut self,
+        store: &mut crate::game::cmd::commands::world::MapStore,
+        world_dir: &str,
+        max_id: i32,
+        game_time: u64,
+    ) {
+        if max_id < 0 || !self.maps.is_empty() {
+            return;
+        }
+        for id in 0..=max_id {
+            let live = match store.get_or_load(world_dir, id) {
+                Some(saved) => MapItemSavedData::from_saved(saved, game_time),
+                None => MapItemSavedData::create_fresh(0, 0, 0, true, false, DimensionId::Overworld),
+            };
+            let _ = self.insert_new(live);
+        }
+    }
+
+    /// Exports modified live maps into `MapStore` for persistence.
+    pub fn export_to_store(&self, store: &mut crate::game::cmd::commands::world::MapStore) {
+        for id in 0..(self.maps.len() as i32) {
+            let Some(live) = self.maps.get(&id) else { continue };
+            let frames = store.maps.get(&id).map_or_else(Vec::new, |m| m.frames.clone());
+            let saved = live.to_saved(frames);
+            if store.maps.get(&id) != Some(&saved) {
+                store.insert(id, saved);
+            }
+        }
+    }
+
+    /// Appends live maps that differ from `store` into a background save snapshot.
+    pub fn collect_dirty_for_save(
+        &self,
+        store: &crate::game::cmd::commands::world::MapStore,
+        last_map_id: &mut Option<i32>,
+        dirty_maps: &mut Vec<(i32, rine_world::level::MapSavedData)>,
+    ) {
+        for id in 0..(self.maps.len() as i32) {
+            let Some(live) = self.maps.get(&id) else { continue };
+            let frames = store.maps.get(&id).map_or_else(Vec::new, |m| m.frames.clone());
+            let saved = live.to_saved(frames);
+            *last_map_id = Some(last_map_id.map_or(id, |cur| cur.max(id)));
+            if store.maps.get(&id) != Some(&saved) {
+                if let Some(existing) = dirty_maps.iter_mut().find(|(mid, _)| *mid == id) {
+                    existing.1 = saved;
+                } else {
+                    dirty_maps.push((id, saved));
+                }
+            }
+        }
+    }
+}
+
+fn dye_color_idx(name: &str) -> u8 {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    crate::components::DYE_COLORS
+        .iter()
+        .position(|&c| c == short)
+        .unwrap_or(0) as u8
+}
+
+impl MapItemSavedData {
+    fn from_saved(m: &rine_world::level::MapSavedData, game_time: u64) -> Self {
+        let dim = DimensionId::from_key(&m.dimension).unwrap_or(DimensionId::Overworld);
+        let mut live = Self::create_fresh(
+            m.x_center,
+            m.z_center,
+            m.scale.clamp(0, 4) as u8,
+            m.tracking_position,
+            m.unlimited_tracking,
+            dim,
+        );
+        live.center_x = m.x_center;
+        live.center_z = m.z_center;
+        let copy_len = m.colors.len().min(16384);
+        live.colors[..copy_len].copy_from_slice(&m.colors[..copy_len]);
+        for b in &m.banners {
+            let name = b.name.as_ref().map(crate::game::cmd::select::text_from_tag);
+            let _ = live.toggle_banner(
+                BlockPos::new(b.pos.0, b.pos.1, b.pos.2),
+                dye_color_idx(&b.color),
+                name,
+                game_time,
+            );
+        }
+        live.locked = m.locked;
+        live
+    }
+
+    fn to_saved(
+        &self,
+        existing_frames: Vec<rine_world::level::MapFrameMeta>,
+    ) -> rine_world::level::MapSavedData {
+        let banners = self
+            .banners
+            .iter()
+            .map(|b| rine_world::level::MapBannerMeta {
+                pos: (b.pos.x, b.pos.y, b.pos.z),
+                color: crate::components::DYE_COLORS
+                    .get(b.color as usize)
+                    .copied()
+                    .unwrap_or("white")
+                    .to_string(),
+                name: b.name.as_ref().map(|t| t.to_nbt()),
+            })
+            .collect();
+        rine_world::level::MapSavedData {
+            dimension: self.dimension.key().to_string(),
+            x_center: self.center_x,
+            z_center: self.center_z,
+            scale: self.scale as i8,
+            colors: self.colors.to_vec(),
+            tracking_position: self.tracking_position,
+            unlimited_tracking: self.unlimited_tracking,
+            locked: self.locked,
+            banners,
+            frames: existing_frames,
+        }
     }
 }
 #[cfg(test)]

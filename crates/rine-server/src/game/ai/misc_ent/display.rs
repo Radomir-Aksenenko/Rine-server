@@ -322,8 +322,21 @@ impl DisplayVariant {
                 common.save_nbt(out);
                 if *block_state != 0 {
                     let b = &rine_data::get().blocks;
+                    let info = b.block_of(*block_state);
                     let mut bs = Tag::compound();
-                    bs.put("Name", Tag::String(b.block_of(*block_state).name.clone()));
+                    bs.put("Name", Tag::String(info.name.clone()));
+                    if *block_state as u32 != info.default_state && !info.props.is_empty() {
+                        let rel = *block_state as u32 - info.min_state;
+                        let props: Vec<(String, Tag)> = info
+                            .props
+                            .iter()
+                            .map(|p| {
+                                let i = (rel / p.stride.max(1)) as usize % p.values.len().max(1);
+                                (p.name.clone(), Tag::String(p.values.get(i).cloned().unwrap_or_default()))
+                            })
+                            .collect();
+                        bs.put("Properties", Tag::Compound(props));
+                    }
                     out.push(("block_state".into(), bs));
                 }
             }
@@ -734,6 +747,23 @@ impl MannequinState {
         }
         if let Some(desc) = &self.description {
             out.push(("description".into(), desc.to_nbt()));
+        }
+        if self.model_layers != 0x7F {
+            const LAYERS: [(u8, &str); 7] = [
+                (1 << 0, "cape"),
+                (1 << 1, "jacket"),
+                (1 << 2, "left_sleeve"),
+                (1 << 3, "right_sleeve"),
+                (1 << 4, "left_pants_leg"),
+                (1 << 5, "right_pants_leg"),
+                (1 << 6, "hat"),
+            ];
+            let hidden: Vec<Tag> = LAYERS
+                .iter()
+                .filter(|(bit, _)| (self.model_layers & bit) == 0)
+                .map(|(_, name)| Tag::String((*name).to_string()))
+                .collect();
+            out.push(("hidden_layers".into(), Tag::List(hidden)));
         }
     }
 

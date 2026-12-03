@@ -92,7 +92,7 @@ enum Backend {
     Overworld(Box<OverworldGen>),
     Nether(Box<nether::NetherGenerator>, Arc<rine_worldgen::structure::engine::StructureEngine>),
     End(Box<end::EndGenerator>, Arc<rine_worldgen::structure::engine::StructureEngine>),
-    Flat(Box<presets::FlatLevelSource>),
+    Flat(Box<presets::FlatLevelSource>, Option<Arc<rine_worldgen::structure::engine::StructureEngine>>),
     Debug(Box<presets::DebugLevelSource>),
 }
 
@@ -146,10 +146,29 @@ impl Generator {
 
     /// Creates a Vanilla 26.3 Superflat (`FlatLevelSource`) generator.
     pub fn flat(settings: presets::FlatLevelGeneratorSettings) -> Self {
+        Self::flat_with_options(0, settings, presets::WorldOptions::default())
+    }
+
+    /// Creates a Vanilla 26.3 Superflat (`FlatLevelSource`) generator with world seed & options.
+    pub fn flat_with_options(
+        seed: i64,
+        settings: presets::FlatLevelGeneratorSettings,
+        options: presets::WorldOptions,
+    ) -> Self {
+        let fl = presets::FlatLevelSource::with_seed(settings, seed);
+        let has_overrides = fl.has_structure_overrides();
+        let eng = if options.generate_structures && has_overrides {
+            Some(Arc::new(rine_worldgen::structure::engine::StructureEngine::for_biomes(
+                seed,
+                &[fl.biome_name()],
+            )))
+        } else {
+            None
+        };
         Self {
             dim: DimensionId::Overworld,
-            options: presets::WorldOptions::default(),
-            backend: Backend::Flat(Box::new(presets::FlatLevelSource::new(settings))),
+            options,
+            backend: Backend::Flat(Box::new(fl), eng),
         }
     }
 
@@ -164,7 +183,7 @@ impl Generator {
 
     /// True if this generator uses `FlatLevelSource` (`CommonPlayerSpawnInfo.isFlat`).
     pub fn is_flat(&self) -> bool {
-        matches!(self.backend, Backend::Flat(_))
+        matches!(self.backend, Backend::Flat(..))
     }
 
     /// True if this generator uses `DebugLevelSource` (`CommonPlayerSpawnInfo.isDebug`).
@@ -486,14 +505,36 @@ impl Generator {
                     let heights = DimHeights::End(eg);
                     let biome_fn = |p: (i32, i32, i32)| eg.biome_name_at(p.0, p.2);
                     let bf = eng.beardifier_for_chunk_with(&heights, &biome_fn, pos.x, pos.z);
-                    let mut chunk = eg.generate_with_beardifier(pos, Some(&bf));
+                    // Vanilla step order: terrain & spikes/islands -> SURFACE_STRUCTURES (end_city) -> VEGETAL_DECORATION (chorus_plant).
+                    let mut chunk = eg.generate_terrain_and_pre_structures(pos, Some(&bf));
                     let (ticks, ents) = place_dim_structures(&mut chunk, eg.seed(), 0, eng, &heights, &biome_fn);
+                    eg.finish_vegetal_decoration(&mut chunk);
                     (chunk, ticks, ents)
                 } else {
                     (eg.generate(pos), Vec::new(), Vec::new())
                 }
             }
-            Backend::Flat(fl) => (fl.generate(pos), Vec::new(), Vec::new()),
+            Backend::Flat(fl, eng) => {
+                let mut chunk = fl.generate(pos);
+                if self.options.generate_structures {
+                    if let Some(eng) = eng {
+                        let heights = DimHeights::Flat(fl);
+                        let bname = fl.biome_name();
+                        let biome_fn = |_: (i32, i32, i32)| bname;
+                        let (ticks, ents) = place_dim_structures_filtered(
+                            &mut chunk,
+                            fl.seed(),
+                            SEA_LEVEL,
+                            eng,
+                            &heights,
+                            &biome_fn,
+                            &|sid| fl.allows_structure_id(sid),
+                        );
+                        return (chunk, ticks, ents);
+                    }
+                }
+                (chunk, Vec::new(), Vec::new())
+            }
             Backend::Debug(dbg) => (dbg.generate(pos), Vec::new(), Vec::new()),
         }
     }
@@ -505,13 +546,16 @@ impl Generator {
         }
     }
 
-    /// Vanilla `/locate structure` across Overworld, Nether, and The End.
+    /// Vanilla `/locate structure` across Overworld, Nether, The End, and Superflat.
     pub fn locate_structure(
         &self,
         wanted: &[String],
         origin: (i32, i32, i32),
         max_radius_chunks: i32,
     ) -> Option<(String, (i32, i32, i32))> {
+        if !self.options.generate_structures {
+            return None;
+        }
         match &self.backend {
             Backend::Overworld(ow) => ow.vegetation.as_ref()?.locate_structure(wanted, origin, max_radius_chunks),
             Backend::Nether(ng, eng) => eng.locate_structure_with(
@@ -528,7 +572,15 @@ impl Generator {
                 origin,
                 max_radius_chunks,
             ),
-            Backend::Flat(..) | Backend::Debug(..) => None,
+            Backend::Flat(fl, Some(eng)) => {
+                let filtered: Vec<String> = wanted.iter().filter(|id| fl.allows_structure_id(id)).cloned().collect();
+                if filtered.is_empty() {
+                    return None;
+                }
+                let bname = fl.biome_name();
+                eng.locate_structure_with(&DimHeights::Flat(fl), &|_| bname, &filtered, origin, max_radius_chunks)
+            }
+            Backend::Flat(_, None) | Backend::Debug(..) => None,
         }
     }
 
@@ -564,7 +616,7 @@ impl Generator {
             }
             Backend::Nether(ng, _) => find_closest_biome_2d(origin, radius, h_step, wanted_synced, |x, z| ng.biome_id_at(x, z)),
             Backend::End(eg, _) => find_closest_biome_2d(origin, radius, h_step, wanted_synced, |x, z| eg.biome_id_at(x, z)),
-            Backend::Flat(fl) => {
+            Backend::Flat(fl, _) => {
                 let id = fl.biome_id();
                 wanted_synced.get(id as usize).copied().unwrap_or(false).then_some((origin, id))
             }
@@ -587,10 +639,22 @@ impl Generator {
         if let Some(pipeline) = ow.vegetation.as_ref() {
             let generated = pipeline.full_chunk(pos.x, pos.z);
             let cb = &generated.blocks;
-            debug_assert_eq!(cb.min_y, MIN_Y);
             let qh = (cb.height / 4) as usize;
             let pal = &ow.vanilla_pal;
-            let mut chunk = Chunk::from_worldgen_blocks(pos, &cb.blocks, pal, &cb.biomes, &ow.vanilla_bmap, qh);
+            let mut chunk = Chunk::from_worldgen_blocks_with_min_y(
+                pos,
+                DimensionId::Overworld,
+                cb.min_y,
+                &cb.blocks,
+                pal,
+                &cb.biomes,
+                &ow.vanilla_bmap,
+                qh,
+            );
+            let overlapping = pipeline.starts_overlapping_chunk(pos.x, pos.z);
+            if !overlapping.is_empty() {
+                record_chunk_structures(&mut chunk, &overlapping);
+            }
             post_process_bubble_columns(&mut chunk);
             for be in &generated.block_entities {
                 if let Some(type_id) = block_entity_type(&be.type_id) {
@@ -628,25 +692,29 @@ impl Generator {
 
         let raw = ow.vanilla.generate(pos.x, pos.z);
         let (pal, bmap) = Self::map_palettes(ow, &raw);
-        debug_assert_eq!(raw.min_y, MIN_Y);
         let mut grid = Grid::new(ow.ids.air);
-        for (i, &v) in raw.blocks.iter().enumerate().take(grid.data.len()) {
-            grid.data[i] = pal[v as usize];
+        let y_off = (raw.min_y - MIN_Y).max(0) as usize;
+        let dst_start = (y_off * 256).min(grid.data.len());
+        let copy_len = raw.blocks.len().min(grid.data.len().saturating_sub(dst_start));
+        for i in 0..copy_len {
+            grid.data[dst_start + i] = pal[raw.blocks[i] as usize];
         }
-        let qh = (raw.height / 4) as usize;
+        let qh = (raw.height / 4).max(1) as usize;
+        let top_y = (raw.min_y + raw.height - 1).min(crate::chunk::MAX_Y);
+        let bot_y = raw.min_y.max(MIN_Y);
         // columns: surface = highest motion-blocking non-fluid block, biome there
-        let mut cols = [Column { surface: MIN_Y, biome: Biome::Plains }; 256];
+        let mut cols = [Column { surface: bot_y, biome: Biome::Plains }; 256];
         for lz in 0..16i32 {
             for lx in 0..16i32 {
-                let mut y = MIN_Y + raw.height - 1;
-                while y > MIN_Y {
+                let mut y = top_y;
+                while y > bot_y {
                     let st = grid.get(lx, y, lz);
                     if !b.is_air(st) && !b.has(st, rine_data::blocks::flag::NO_COLLISION) {
                         break;
                     }
                     y -= 1;
                 }
-                let qy = (((y + 1 - MIN_Y) >> 2) as usize).min(qh - 1);
+                let qy = (((y + 1 - raw.min_y).max(0) >> 2) as usize).min(qh - 1);
                 let bi = raw.biomes[(qy * 4 + (lz as usize >> 2)) * 4 + (lx as usize >> 2)];
                 let name = raw.biome_palette[bi as usize].as_str();
                 cols[(lz * 16 + lx) as usize] = Column { surface: y, biome: biome::from_vanilla(name) };
@@ -656,6 +724,7 @@ impl Generator {
         trees::place_local(&mut grid, &ow.ids, ow.seed, pos.x, pos.z, &cols);
         decor::place_local(&mut grid, &ow.ids, ow.seed, pos.x, pos.z, &cols);
 
+        let sec_offset = (raw.min_y - MIN_Y) >> 4;
         let mut chunk = Chunk::new(pos);
         for sy in 0..SECTIONS {
             let slice = &grid.data[sy * 4096..(sy + 1) * 4096];
@@ -670,10 +739,11 @@ impl Generator {
                 }
                 sec.blocks = Some(arc);
             }
+            let src_sy_i = sy as i32 - sec_offset;
             for qy in 0..4usize {
+                let gy = (src_sy_i * 4 + qy as i32).clamp(0, (qh - 1) as i32) as usize;
                 for qz in 0..4usize {
                     for qx in 0..4usize {
-                        let gy = (sy * 4 + qy).min(qh - 1);
                         let bi = raw.biomes[(gy * 4 + qz) * 4 + qx];
                         sec.biomes[(qy << 4) | (qz << 2) | qx] = bmap[bi as usize];
                     }
@@ -738,7 +808,7 @@ impl Generator {
         match &self.backend {
             Backend::End(..) => return (100, 49, 0),
             Backend::Nether(..) => return (0, 64, 0),
-            Backend::Flat(fl) => return (0, fl.spawn_height(), 0),
+            Backend::Flat(fl, _) => return (0, fl.spawn_height(), 0),
             Backend::Debug(..) => return (0, presets::DebugLevelSource::BLOCK_HEIGHT + 1, 0),
             Backend::Overworld(..) => {}
         }
@@ -894,6 +964,7 @@ fn block_entity_nbt(data: &rine_worldgen::feature::block_entity::BlockEntityData
 enum DimHeights<'a> {
     Nether(&'a nether::NetherGenerator),
     End(&'a end::EndGenerator),
+    Flat(&'a presets::FlatLevelSource),
 }
 
 impl rine_worldgen::structure::jigsaw::HeightProvider for DimHeights<'_> {
@@ -901,15 +972,20 @@ impl rine_worldgen::structure::jigsaw::HeightProvider for DimHeights<'_> {
         match self {
             Self::Nether(ng) => ng.surface_height(x, z),
             Self::End(eg) => eg.surface_height(x, z),
+            Self::Flat(fl) => fl.base_height(),
         }
     }
     fn gen_min_y(&self) -> i32 {
-        0
+        match self {
+            Self::Nether(_) | Self::End(_) => 0,
+            Self::Flat(_) => MIN_Y,
+        }
     }
     fn gen_max_y(&self) -> i32 {
         match self {
             Self::Nether(_) => 127,
             Self::End(_) => 255,
+            Self::Flat(_) => crate::chunk::MAX_Y,
         }
     }
 }
@@ -1015,6 +1091,54 @@ impl rine_worldgen::structure::template::StructureAccess for ChunkStructureAcces
     }
 }
 
+/// Records Vanilla 26.3 `StructureStart` NBT compounds (`starts`) and packed chunk references
+/// (`References`) into `chunk.structures` for all generated starts overlapping `chunk.pos`.
+fn record_chunk_structures(
+    chunk: &mut Chunk,
+    starts: &[Arc<rine_worldgen::structure::gen::StructureStart>],
+) {
+    use rine_protocol::nbt::Tag;
+    let cx = chunk.pos.x;
+    let cz = chunk.pos.z;
+    for start in starts {
+        let (sx, sz) = start.start_chunk;
+        let packed = ChunkPos::new(sx, sz).pack();
+        if let Some((_, list)) = chunk.structures.references.iter_mut().find(|(id, _)| id == &start.structure_id) {
+            if !list.contains(&packed) {
+                list.push(packed);
+            }
+        } else {
+            chunk.structures.references.push((start.structure_id.clone(), vec![packed]));
+        }
+        if sx == cx && sz == cz {
+            let bb = start.bb;
+            let children: Vec<Tag> = start
+                .pieces
+                .iter()
+                .map(|p| {
+                    let pbb = p.bounding_box();
+                    Tag::compound().with(
+                        "BB",
+                        Tag::IntArray(vec![pbb.min_x, pbb.min_y, pbb.min_z, pbb.max_x, pbb.max_y, pbb.max_z]),
+                    )
+                })
+                .collect();
+            let start_tag = Tag::compound()
+                .with("id", Tag::String(start.structure_id.clone()))
+                .with("ChunkX", Tag::Int(sx))
+                .with("ChunkZ", Tag::Int(sz))
+                .with("references", Tag::Int(0))
+                .with("bb", Tag::IntArray(vec![bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.max_y, bb.max_z]))
+                .with("Children", Tag::List(children));
+            if let Some(slot) = chunk.structures.starts.iter_mut().find(|(id, _)| id == &start.structure_id) {
+                slot.1 = start_tag;
+            } else {
+                chunk.structures.starts.push((start.structure_id.clone(), start_tag));
+            }
+        }
+    }
+}
+
 fn place_dim_structures<F>(
     chunk: &mut Chunk,
     seed: i64,
@@ -1026,12 +1150,33 @@ fn place_dim_structures<F>(
 where
     F: Fn((i32, i32, i32)) -> &'static str,
 {
+    place_dim_structures_filtered(chunk, seed, sea_level, engine, heights, biome_at, &|_| true)
+}
+
+fn place_dim_structures_filtered<F, P>(
+    chunk: &mut Chunk,
+    seed: i64,
+    sea_level: i32,
+    engine: &rine_worldgen::structure::engine::StructureEngine,
+    heights: &DimHeights<'_>,
+    biome_at: &F,
+    allow_structure: &P,
+) -> (Vec<(rine_protocol::BlockPos, u16)>, Vec<rine_protocol::nbt::Tag>)
+where
+    F: Fn((i32, i32, i32)) -> &'static str,
+    P: Fn(&str) -> bool,
+{
     let cx = chunk.pos.x;
     let cz = chunk.pos.z;
-    let starts = engine.starts_overlapping_chunk_with(heights, biome_at, cx, cz);
+    let starts: Vec<_> = engine
+        .starts_overlapping_chunk_with(heights, biome_at, cx, cz)
+        .into_iter()
+        .filter(|s| allow_structure(&s.structure_id))
+        .collect();
     if starts.is_empty() {
         return (Vec::new(), Vec::new());
     }
+    record_chunk_structures(chunk, &starts);
     let chunk_bb = rine_worldgen::structure::geom::BoundingBox::chunk_box(cx, cz, chunk.min_y(), chunk.max_y());
     let deco_seed = {
         use rine_worldgen::random::Rng;
@@ -1608,5 +1753,44 @@ mod tests {
         let (sx, sy, sz) = gen.find_spawn();
         assert!((sx - tx).abs() <= 16 * 17 && (sz - tz).abs() <= 16 * 17);
         assert!(sy > SEA_LEVEL);
+    }
+
+    #[test]
+    fn worldgen_populates_chunk_structures_floating_islands_and_flat_options() {
+        rine_data::init();
+        // 1. FloatingIslands (`min_y = 0, height = 256`) places terrain at Y >= 0 without panicking or shifting below Y=0.
+        let fi = Generator::for_overworld_preset(
+            42,
+            false,
+            None,
+            rine_worldgen::WorldPreset::FloatingIslands,
+            None,
+            presets::WorldOptions::default(),
+        );
+        let c = fi.generate(ChunkPos::new(0, 0));
+        for y in MIN_Y..0 {
+            assert_eq!(c.get(8, y, 8), 0, "FloatingIslands must stay air below Y=0");
+        }
+
+        // 2. End city generation populates `chunk.structures.starts` + `references` with bounding boxes.
+        let end_gen = Generator::for_dim(42, true, "", DimensionId::End);
+        if let Some((sid, (wx, _, wz))) = end_gen.locate_structure(&["minecraft:end_city".to_string()], (1000, 64, 1000), 64) {
+            let ec = end_gen.generate(ChunkPos::new(wx >> 4, wz >> 4));
+            assert!(
+                ec.structures.starts.iter().any(|(id, tag)| id == &sid && tag.get("bb").is_some() && tag.get("Children").is_some()),
+                "expected StructureStart with bb & Children for {sid}"
+            );
+            assert!(ec.structures.references.iter().any(|(id, refs)| id == &sid && !refs.is_empty()));
+        }
+
+        // 3. Flat preset honors `structure_overrides`, `lakes`, `features`, and `locate_structure`.
+        let parsed = presets::FlatLevelGeneratorSettings::from_server_settings(
+            r#"{"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":8},{"block":"minecraft:grass_block","height":1}],"biome":"minecraft:plains","lakes":true,"features":true,"structure_overrides":["minecraft:villages"]}"#,
+        );
+        assert!(parsed.lakes && parsed.features);
+        assert_eq!(parsed.structure_overrides.as_deref(), Some(&["minecraft:villages".to_string()][..]));
+        let flat = Generator::flat_with_options(12345, parsed, presets::WorldOptions::default());
+        assert!(flat.locate_structure(&["minecraft:village_plains".to_string()], (0, 0, 0), 64).is_some());
+        assert!(flat.locate_structure(&["minecraft:desert_pyramid".to_string()], (0, 0, 0), 16).is_none());
     }
 }

@@ -294,8 +294,21 @@ impl EndGenerator {
     }
 
     /// Generates an End chunk with optional Vanilla 26.3 `Beardifier` terrain adaptation
-    /// (`end.json`: `add(squeeze(interpolated(...)), beardifier)`).
+    /// (`end.json`: `add(squeeze(interpolated(...)), beardifier)`), including vegetal decoration.
     pub fn generate_with_beardifier<A: rine_worldgen::overworld::DensityAdjuster>(
+        &self,
+        pos: ChunkPos,
+        beardifier: Option<&A>,
+    ) -> Chunk {
+        let mut chunk = self.generate_terrain_and_pre_structures(pos, beardifier);
+        self.finish_vegetal_decoration(&mut chunk);
+        chunk
+    }
+
+    /// Generates End terrain + pre-structure features (spikes, small islands, return gateways),
+    /// stopping before step 9 `VEGETAL_DECORATION` (`chorus_plant`) so `SURFACE_STRUCTURES`
+    /// (`end_city`) run first as in Vanilla 26.3.
+    pub fn generate_terrain_and_pre_structures<A: rine_worldgen::overworld::DensityAdjuster>(
         &self,
         pos: ChunkPos,
         beardifier: Option<&A>,
@@ -386,19 +399,22 @@ impl EndGenerator {
         self.place_spikes_in_chunk(&mut chunk, wx0, wz0);
 
         // 4. Small floating End islands (`EndIslandFeature` / `end_island_decorated`, step 4 RAW_GENERATION in `small_end_islands`).
-        // Sampled across the 3x3 chunk neighborhood and clipped to this chunk so islands spanning chunk borders are seamless.
         self.place_small_end_islands(&mut chunk, pos);
 
         // 5. Outer End return gateways (`EndGatewayFeature` / `end_gateway_return`, step 4 SURFACE_STRUCTURES in `end_highlands`).
         self.place_end_gateways(&mut chunk, pos);
 
-        // 6. Outer island Chorus Plants (`ChorusPlantFeature` / `chorus_plant`, step 9 VEGETAL_DECORATION in `end_highlands`).
-        if biome == EndBiome::EndHighlands && any_possible_land {
-            self.place_chorus_plants(&mut chunk, pos);
-        }
-
         chunk.finish_bulk();
         chunk
+    }
+
+    /// Runs step 9 `VEGETAL_DECORATION` (`ChorusPlantFeature`) after `SURFACE_STRUCTURES`.
+    pub fn finish_vegetal_decoration(&self, chunk: &mut Chunk) {
+        let pos = chunk.pos;
+        if self.biome_for_chunk(pos.x, pos.z) == EndBiome::EndHighlands && chunk.sections.iter().any(|s| s.non_air > 0) {
+            self.place_chorus_plants(chunk, pos);
+            chunk.finish_bulk();
+        }
     }
 
     fn place_spikes_in_chunk(&self, chunk: &mut Chunk, wx0: i32, wz0: i32) {

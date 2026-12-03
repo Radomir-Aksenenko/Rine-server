@@ -9,7 +9,7 @@ use super::path_type::{
 };
 use crate::game::world::World;
 use rayon::prelude::*;
-use rine_world::{MAX_Y, MIN_Y};
+use rine_world::{DimensionId, MAX_Y, MIN_Y};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -144,6 +144,7 @@ pub struct PathResult {
 #[derive(Clone, Debug)]
 pub struct PathRequest {
     pub ent_idx: usize,
+    pub dim: DimensionId,
     pub start: [f64; 3],
     pub target: [i32; 3],
     pub reach_range: i32,
@@ -1205,7 +1206,7 @@ fn solve_path_with_batch<L: BlockLookup>(
 }
 
 /// Solves a batch of path requests concurrently against an immutable `&World`.
-pub fn solve_paths_parallel(world: &World, requests: &[PathRequest]) -> Vec<Option<PathResult>> {
+pub fn solve_paths_parallel(worlds: [&World; 3], requests: &[PathRequest]) -> Vec<Option<PathResult>> {
     if requests.is_empty() {
         return Vec::new();
     }
@@ -1214,20 +1215,31 @@ pub fn solve_paths_parallel(world: &World, requests: &[PathRequest]) -> Vec<Opti
         batch_id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
     }
     if requests.len() < 32 {
-        let mut cache = ChunkBlockCache::new(world);
+        let mut caches = [
+            ChunkBlockCache::new(worlds[0]),
+            ChunkBlockCache::new(worlds[1]),
+            ChunkBlockCache::new(worlds[2]),
+        ];
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            requests.iter().map(|req| solve_path_with_batch(&mut scratch, &mut cache, req, batch_id)).collect()
+            requests
+                .iter()
+                .map(|req| solve_path_with_batch(&mut scratch, &mut caches[req.dim.index()], req, batch_id))
+                .collect()
         })
     } else {
         requests
             .par_iter()
             .map_init(
-                || ChunkBlockCache::new(world),
-                |cache, req| {
+                || [
+                    ChunkBlockCache::new(worlds[0]),
+                    ChunkBlockCache::new(worlds[1]),
+                    ChunkBlockCache::new(worlds[2]),
+                ],
+                |caches, req| {
                     SCRATCH.with(|cell| {
                         let mut scratch = cell.borrow_mut();
-                        solve_path_with_batch(&mut scratch, cache, req, batch_id)
+                        solve_path_with_batch(&mut scratch, &mut caches[req.dim.index()], req, batch_id)
                     })
                 },
             )
@@ -1251,6 +1263,7 @@ mod tests {
         }
         let req = PathRequest {
             ent_idx: 0,
+            dim: DimensionId::Overworld,
             start: [0.5, 64.0, 0.5],
             target: [6, 64, 0],
             reach_range: 1,
@@ -1273,6 +1286,7 @@ mod tests {
         g.floor(4, 0, 7, 2, 64, "stone"); // 1-block step up at x=4
         let req = PathRequest {
             ent_idx: 0,
+            dim: DimensionId::Overworld,
             start: [1.5, 64.0, 1.5],
             target: [6, 65, 1],
             reach_range: 0,
@@ -1292,6 +1306,7 @@ mod tests {
         g2.floor(3, 0, 5, 2, 65, "stone");
         let req2 = PathRequest {
             ent_idx: 0,
+            dim: DimensionId::Overworld,
             start: [1.5, 71.0, 1.5],
             target: [4, 66, 1],
             reach_range: 0,
@@ -1316,6 +1331,7 @@ mod tests {
         let mut s2 = PathScratch::new();
         let req = PathRequest {
             ent_idx: 0,
+            dim: DimensionId::Overworld,
             start: [0.5, 64.0, 0.5],
             target: [8, 64, 0],
             reach_range: 1,
@@ -1340,6 +1356,7 @@ mod tests {
         g.set(3, 64, -1, "lava[level=0]");
         let req = PathRequest {
             ent_idx: 0,
+            dim: DimensionId::Overworld,
             start: [0.5, 64.0, 0.5],
             target: [6, 64, 0],
             reach_range: 1,
@@ -1397,6 +1414,7 @@ mod tests {
         for i in 0..48 {
             reqs.push(PathRequest {
                 ent_idx: i,
+                dim: DimensionId::Overworld,
                 start: [1.5 + (i % 4) as f64, 64.0, 1.5 + ((i / 4) % 4) as f64],
                 target: [12 - (i % 3) as i32, if i % 5 == 0 { 65 } else { 64 }, 4 + (i % 7) as i32],
                 reach_range: 1,
@@ -1406,7 +1424,7 @@ mod tests {
                 params: MobPathParams::default(),
             });
         }
-        let warm = solve_paths_parallel(&w, &reqs);
+        let warm = solve_paths_parallel([&w, &w, &w], &reqs);
         let mut cold_scratch = PathScratch::new();
         let mut cold_cache = ChunkBlockCache::new(&w);
         for (i, req) in reqs.iter().enumerate() {
@@ -1418,6 +1436,21 @@ mod tests {
                 assert_eq!(wr.nodes, cr.nodes, "req {i} nodes mismatch");
             }
         }
+        // Verify multi-dimension routing: End request reads from worlds[2], not worlds[0]
+        let empty = World::new(0, &std::env::temp_dir().to_string_lossy(), false);
+        let end_req = PathRequest {
+            ent_idx: 0,
+            dim: DimensionId::End,
+            start: [1.5, 64.0, 1.5],
+            target: [4, 64, 4],
+            reach_range: 1,
+            max_visited: 400,
+            max_range: 32.0,
+            avoid_sun: false,
+            params: MobPathParams::default(),
+        };
+        let end_res = solve_paths_parallel([&empty, &empty, &w], &[end_req]);
+        assert!(end_res[0].as_ref().is_some_and(|p| p.reached), "End mob must pathfind on worlds[2] terrain");
     }
 
     #[test]
@@ -1445,6 +1478,7 @@ mod tests {
             &mut gw,
             &PathRequest {
                 ent_idx: 0,
+                dim: DimensionId::Overworld,
                 start: [1.5, 64.0, 0.5],
                 target: [5, 64, 0],
                 reach_range: 0,
@@ -1472,6 +1506,7 @@ mod tests {
             &mut gf,
             &PathRequest {
                 ent_idx: 1,
+                dim: DimensionId::Overworld,
                 start: [1.5, 64.0, 0.5],
                 target: [5, 64, 0],
                 reach_range: 0,
@@ -1499,6 +1534,7 @@ mod tests {
             &mut g,
             &PathRequest {
                 ent_idx: 0,
+                dim: DimensionId::Overworld,
                 start: [1.5, 64.0, 0.5],
                 target: [5, 64, 0],
                 reach_range: 0,
@@ -1553,6 +1589,7 @@ mod tests {
             &mut gw,
             &PathRequest {
                 ent_idx: 0,
+                dim: DimensionId::Overworld,
                 start: [1.5, 64.0, 0.5],
                 target: [5, 64, 0],
                 reach_range: 0,
@@ -1599,6 +1636,7 @@ mod tests {
             &mut gd,
             &PathRequest {
                 ent_idx: 0,
+                dim: DimensionId::Overworld,
                 start: [1.5, 64.0, 0.5],
                 target: [5, 64, 0],
                 reach_range: 0,
@@ -1637,6 +1675,7 @@ mod tests {
             &mut gl,
             &PathRequest {
                 ent_idx: 0,
+                dim: DimensionId::Overworld,
                 start: [0.5, 64.0, 0.5],
                 target: [6, 64, 0],
                 reach_range: 0,
@@ -1680,6 +1719,7 @@ mod tests {
             &mut ga,
             &PathRequest {
                 ent_idx: 0,
+                dim: DimensionId::Overworld,
                 start: [1.5, 63.0, 0.5],
                 target: [5, 64, 0],
                 reach_range: 0,
@@ -1704,6 +1744,7 @@ mod tests {
             &mut gr,
             &PathRequest {
                 ent_idx: 0,
+                dim: DimensionId::Overworld,
                 start: [0.5, 64.0, 0.5],
                 target: [4, 64, 0],
                 reach_range: 0,

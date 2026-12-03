@@ -524,10 +524,20 @@ pub fn install_snapshot(g: &mut Game, snap: crate::game::cmd::datapack_store::Da
     // Refresh command argument dynamic registries overlay & invalidate parse cache.
     let overlay = g.cs.datapack.build_parse_overlay();
     g.cmds.set_dynamic_registries(overlay);
-    // Broadcast updated Play-phase `C_UPDATE_TAGS` to all online players (`PlayerList.reloadResources`).
+    // Broadcast updated Play-phase `C_UPDATE_TAGS`, `C_UPDATE_RECIPES`, and per-player
+    // `C_UPDATE_ADVANCEMENTS` to all online players (`PlayerList.reloadResources`).
     if g.players.iter().any(Option::is_some) {
-        let pkt = g.cs.datapack.encode_play_update_tags();
-        g.broadcast.push(crate::out::frame(pkt));
+        let tags_pkt = g.cs.datapack.encode_play_update_tags();
+        g.broadcast.push(crate::out::frame(tags_pkt));
+        g.broadcast.push(crate::stonecutter::update_recipes_frame());
+        for slot in 0..g.players.len() {
+            let adv_pkt = g.players[slot]
+                .as_ref()
+                .map(|p| g.cs.datapack.encode_play_update_advancements(&p.advancements, p.uuid));
+            if let (Some(pkt), Some(p)) = (adv_pkt, g.players[slot].as_mut()) {
+                p.send(pkt);
+            }
+        }
     }
     let st = &mut g.cs.function;
     st.ticking = tags.get("minecraft:tick").cloned().unwrap_or_else(|| Arc::from([]));

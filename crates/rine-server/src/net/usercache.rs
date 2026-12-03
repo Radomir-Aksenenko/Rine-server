@@ -263,7 +263,7 @@ fn parse_json_entry(elem: &serde_json::Value) -> Option<(Uuid, String, i64)> {
     Some((uuid, name, expires_on))
 }
 
-fn offline_uuid(name: &str) -> Uuid {
+pub fn offline_uuid(name: &str) -> Uuid {
     use md5::{Digest, Md5};
     let mut h: [u8; 16] = Md5::digest(format!("OfflinePlayer:{name}").as_bytes()).into();
     h[6] = (h[6] & 0x0f) | 0x30;
@@ -451,6 +451,10 @@ impl GlobalUserCache {
         res
     }
 
+    fn resolve_by_uuid(&self, uuid: Uuid) -> Option<String> {
+        self.inner.lock().get_by_uuid(uuid)
+    }
+
     fn writer_loop(&self) {
         let Some(path) = &self.path else { return };
         loop {
@@ -506,6 +510,11 @@ pub fn record_login(uuid: Uuid, name: &str) -> Option<String> {
 /// profiles when `resolve_offline` is enabled.
 pub fn get_by_name(name: &str, resolve_offline: bool) -> Option<(String, Uuid)> {
     global().resolve_by_name(name, resolve_offline)
+}
+
+/// Resolves a cached username by UUID from `usercache.json`.
+pub fn get_by_uuid(uuid: Uuid) -> Option<String> {
+    global().resolve_by_uuid(uuid)
 }
 
 /// Flushes any pending `usercache.json` changes synchronously on server shutdown.

@@ -2,7 +2,11 @@
 //! `<world>/gamerules.txt` as `name=value` lines.
 
 use ahash::AHashMap;
-use std::sync::OnceLock;
+use parking_lot::{Condvar, Mutex};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
@@ -109,7 +113,93 @@ pub fn all_rules() -> impl Iterator<Item = &'static RuleDef> {
 
 pub struct GameRules {
     values: Vec<Value>,
-    path: Option<std::path::PathBuf>,
+    path: Option<PathBuf>,
+    dirty: bool,
+}
+
+struct BgRulesWriter {
+    pending: Mutex<HashMap<PathBuf, String>>,
+    dirty_gen: AtomicU64,
+    saved_gen: AtomicU64,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+    done_cv: Condvar,
+}
+
+impl BgRulesWriter {
+    fn spawn() -> Arc<Self> {
+        let arc = Arc::new(Self {
+            pending: Mutex::new(HashMap::new()),
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let bg = Arc::clone(&arc);
+        let _ = std::thread::Builder::new()
+            .name("gamerules-io".into())
+            .spawn(move || bg.worker_loop());
+        arc
+    }
+
+    fn enqueue(&self, path: PathBuf, text: String) {
+        self.pending.lock().insert(path, text);
+        self.dirty_gen.fetch_add(1, Ordering::Release);
+        self.wake_cv.notify_one();
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let mut guard = self.wake_lock.lock();
+            while self.dirty_gen.load(Ordering::Acquire) == self.saved_gen.load(Ordering::Acquire) {
+                self.wake_cv.wait(&mut guard);
+            }
+            drop(guard);
+            let target = self.dirty_gen.load(Ordering::Acquire);
+            let batch: Vec<(PathBuf, String)> = {
+                let mut map = self.pending.lock();
+                map.drain().collect()
+            };
+            for (path, text) in batch {
+                write_rules_atomic(&path, &text);
+            }
+            self.saved_gen.store(target, Ordering::Release);
+            let _g = self.wake_lock.lock();
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn flush(&self) {
+        let target = self.dirty_gen.load(Ordering::Acquire);
+        let mut guard = self.wake_lock.lock();
+        while self.saved_gen.load(Ordering::Acquire) < target {
+            self.done_cv.wait(&mut guard);
+        }
+    }
+}
+
+static RULES_WRITER: OnceLock<Arc<BgRulesWriter>> = OnceLock::new();
+
+#[inline]
+fn rules_writer() -> &'static Arc<BgRulesWriter> {
+    RULES_WRITER.get_or_init(BgRulesWriter::spawn)
+}
+
+fn write_rules_atomic(p: &std::path::Path, text: &str) {
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = p.with_extension("txt.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        if std::fs::rename(&tmp, p).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    if let Err(e) = std::fs::write(p, text) {
+        tracing::warn!("cannot write {}: {e}", p.display());
+    }
 }
 
 pub const IDX_ADVANCE_TIME: usize = 0;
@@ -159,11 +249,23 @@ impl GameRules {
                 }
             }
         }
-        Self { values, path: Some(path) }
+        Self { values, path: Some(path), dirty: false }
     }
 
     pub fn defaults() -> Self {
-        Self { values: all_rules().map(|r| r.default).collect(), path: None }
+        Self { values: all_rules().map(|r| r.default).collect(), path: None, dirty: false }
+    }
+
+    /// Returns `true` if rule values have been modified since the last save enqueue.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Typed O(1) accessor for Vanilla 26.3 `max_minecart_speed` (`MINECART_IMPROVEMENTS`).
+    #[inline]
+    pub fn max_minecart_speed(&self) -> i32 {
+        self.int_at(IDX_MAX_MINECART_SPEED)
     }
 
     /// Index of a rule by id, with or without the `minecraft:` prefix.
@@ -217,8 +319,11 @@ impl GameRules {
     }
 
     pub fn set(&mut self, idx: usize, v: Value) {
-        self.values[idx] = v;
-        self.save();
+        if idx < self.values.len() {
+            self.values[idx] = v;
+            self.dirty = true;
+            self.save_async();
+        }
     }
 
     #[inline]
@@ -284,8 +389,7 @@ impl GameRules {
         rine_protocol::nbt::Tag::Compound(entries)
     }
 
-    fn save(&self) {
-        let Some(p) = &self.path else { return };
+    fn encode_text(&self) -> String {
         let mut t = String::new();
         for (r, v) in all_rules().zip(&self.values) {
             if *v != r.default {
@@ -295,11 +399,39 @@ impl GameRules {
                 }
             }
         }
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        t
+    }
+
+    /// Schedules an off-tick atomic write of `<world>/gamerules.txt` if dirty.
+    pub fn save_async(&mut self) {
+        if !self.dirty {
+            return;
         }
-        if let Err(e) = std::fs::write(p, t) {
-            tracing::warn!("cannot write {}: {e}", p.display());
+        let Some(p) = self.path.clone() else {
+            self.dirty = false;
+            return;
+        };
+        self.dirty = false;
+        let text = self.encode_text();
+        rules_writer().enqueue(p, text);
+    }
+
+    /// Synchronously persists pending dirty rules (used during world save / shutdown).
+    pub fn save_sync(&mut self) {
+        if self.dirty {
+            if let Some(p) = &self.path {
+                let text = self.encode_text();
+                write_rules_atomic(p, &text);
+            }
+            self.dirty = false;
+        }
+        Self::flush_io();
+    }
+
+    /// Waits for all queued off-tick `gamerules.txt` writes to complete.
+    pub fn flush_io() {
+        if let Some(w) = RULES_WRITER.get() {
+            w.flush();
         }
     }
 }
@@ -343,8 +475,25 @@ mod tests {
 
         let rules = GameRules::defaults();
         assert_eq!(rules.int("max_minecart_speed"), 8);
+        assert_eq!(rules.max_minecart_speed(), 8);
+        assert!(!rules.is_dirty());
         assert_eq!(GameRules::parse_value(IDX_MAX_MINECART_SPEED, "0"), None);
         assert_eq!(GameRules::parse_value(IDX_MAX_MINECART_SPEED, "1001"), None);
         assert_eq!(GameRules::parse_value(IDX_MAX_MINECART_SPEED, "50"), Some(Value::Int(50)));
+    }
+
+    #[test]
+    fn set_persists_off_tick_and_reloads() {
+        let dir = std::env::temp_dir().join(format!("rine-rules-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mut rules = GameRules::load(&dir_str);
+        rules.set(IDX_MAX_MINECART_SPEED, Value::Int(42));
+        assert_eq!(rules.max_minecart_speed(), 42);
+        GameRules::flush_io();
+
+        let reloaded = GameRules::load(&dir_str);
+        assert_eq!(reloaded.max_minecart_speed(), 42);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

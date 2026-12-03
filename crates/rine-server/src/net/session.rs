@@ -8,10 +8,11 @@
 //! - [`CodeOfConductStore`] for `codeofconduct/<locale>.txt` loading with `en_us.txt` fallback.
 
 use crate::config::{Config, ResourcePackEntry};
-use crate::net::status::parse_text_or_plain;
+use crate::net::status::{parse_json_text, parse_text_or_plain};
 use crate::out::{KnownLinkType, ServerLink};
 use ahash::{AHashMap, AHashSet};
 use bytes::{Bytes, BytesMut};
+use flate2::read::DeflateDecoder;
 use parking_lot::Mutex;
 use rine_protocol::frame::{encode_frame, packet};
 use rine_protocol::ids::config as cfg_id;
@@ -19,6 +20,7 @@ use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
 use rine_protocol::Writer;
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -444,17 +446,26 @@ impl ResourcePackSpec {
             }
         };
         let hash = if sha1.is_empty() {
+            tracing::warn!(
+                "You specified a resource pack without providing a sha1 hash. Pack will be updated on the client only if you change the name of the pack."
+            );
             String::new()
-        } else if is_valid_sha1(sha1) {
-            sha1.to_string()
         } else {
-            tracing::warn!("Invalid sha1 for resource-pack-sha1: '{sha1}' (expected 40 hex chars)");
-            String::new()
+            if !is_valid_sha1(sha1) {
+                tracing::warn!("Invalid sha1 for resource-pack-sha1");
+            }
+            sha1.to_string()
         };
         let prompt = if prompt.is_empty() {
             None
         } else {
-            Some(parse_text_or_plain(prompt))
+            match parse_json_text(prompt) {
+                Some(t) => Some(t),
+                None => {
+                    tracing::warn!("Failed to parse resource pack prompt '{prompt}'");
+                    None
+                }
+            }
         };
         Some(Self {
             id,
@@ -904,42 +915,427 @@ fn load_entry_json_tag(data_root: &Path, reg_path: &str, entry_id: &str) -> Opti
     Some(json_to_nbt(&val))
 }
 
+/// Vanilla 26.3 server data pack format (`SharedConstants.DATA_PACK_FORMAT` = 121.0).
+const DATA_PACK_FORMAT: (i32, i32) = (121, 0);
+
+#[derive(Clone, Debug)]
+struct DpFilterPattern {
+    namespace: Option<String>,
+    path: Option<String>,
+}
+
+impl DpFilterPattern {
+    fn matches(&self, ns: &str, path: &str) -> bool {
+        let ns_ok = self.namespace.as_deref().is_none_or(|p| dp_pattern_match(p, ns));
+        let path_ok = self.path.as_deref().is_none_or(|p| dp_pattern_match(p, path));
+        ns_ok && path_ok
+    }
+}
+
+fn dp_pattern_match(pat: &str, text: &str) -> bool {
+    if pat.is_empty() || pat == ".*" {
+        return true;
+    }
+    let anchored_start = pat.starts_with('^');
+    let anchored_end = pat.ends_with('$');
+    let core = pat.trim_start_matches('^').trim_end_matches('$');
+    let norm = core.replace(".*", "*");
+    if anchored_start && anchored_end {
+        dp_wildcard_eq(&norm, text)
+    } else if anchored_start {
+        dp_wildcard_eq(&format!("{norm}*"), text)
+    } else if anchored_end {
+        dp_wildcard_eq(&format!("*{norm}"), text)
+    } else if norm.contains('*') {
+        dp_wildcard_eq(&format!("*{norm}*"), text)
+    } else {
+        text.contains(&norm)
+    }
+}
+
+fn dp_wildcard_eq(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+struct DpPackMeta {
+    active_overlays: Vec<String>,
+    filters: Vec<DpFilterPattern>,
+}
+
+fn dp_parse_format_pair(v: &serde_json::Value, default_minor: i32) -> Option<(i32, i32)> {
+    if let Some(n) = v.as_i64() {
+        return Some((n as i32, default_minor));
+    }
+    if let Some(arr) = v.as_array() {
+        let major = arr.first()?.as_i64()? as i32;
+        let minor = arr.get(1).and_then(|x| x.as_i64()).unwrap_or(default_minor as i64) as i32;
+        return Some((major, minor));
+    }
+    None
+}
+
+fn dp_parse_format_range(obj: &serde_json::Value) -> ((i32, i32), (i32, i32)) {
+    if obj.get("min_format").is_some() || obj.get("max_format").is_some() {
+        let lo = obj.get("min_format").and_then(|v| dp_parse_format_pair(v, 0)).unwrap_or((0, 0));
+        let hi = obj
+            .get("max_format")
+            .and_then(|v| dp_parse_format_pair(v, i32::MAX))
+            .unwrap_or((i32::MAX, i32::MAX));
+        return (lo, hi);
+    }
+    if let Some(fmts) = obj.get("formats") {
+        if let Some(n) = fmts.as_i64() {
+            return ((n as i32, 0), (n as i32, i32::MAX));
+        }
+        if let Some(a) = fmts.as_array() {
+            let lo = a.first().and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let hi = a.get(1).and_then(|x| x.as_i64()).unwrap_or(lo as i64) as i32;
+            return ((lo, 0), (hi, i32::MAX));
+        }
+        if let Some(m) = fmts.as_object() {
+            let lo = m.get("min_inclusive").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            let hi = m.get("max_inclusive").and_then(|x| x.as_i64()).unwrap_or(i32::MAX as i64) as i32;
+            return ((lo, 0), (hi, i32::MAX));
+        }
+    }
+    ((0, 0), (i32::MAX, i32::MAX))
+}
+
+fn parse_dp_mcmeta(text: &str) -> DpPackMeta {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return DpPackMeta { active_overlays: Vec::new(), filters: Vec::new() };
+    };
+    let mut active_overlays = Vec::new();
+    if let Some(entries) = v.get("overlays").and_then(|o| o.get("entries")).and_then(|e| e.as_array()) {
+        for e in entries {
+            let Some(dir) = e.get("directory").and_then(|d| d.as_str()) else { continue };
+            if dir.is_empty() || dir.contains("..") || dir.contains('/') || dir.contains('\\') {
+                continue;
+            }
+            let (lo, hi) = dp_parse_format_range(e);
+            if DATA_PACK_FORMAT >= lo && DATA_PACK_FORMAT <= hi {
+                active_overlays.push(dir.to_string());
+            }
+        }
+    }
+    let mut filters = Vec::new();
+    if let Some(blocks) = v.get("filter").and_then(|f| f.get("block")).and_then(|b| b.as_array()) {
+        for b in blocks {
+            let namespace = b.get("namespace").and_then(|x| x.as_str()).map(str::to_string);
+            let path = b.get("path").and_then(|x| x.as_str()).map(str::to_string);
+            if namespace.is_some() || path.is_some() {
+                filters.push(DpFilterPattern { namespace, path });
+            }
+        }
+    }
+    DpPackMeta { active_overlays, filters }
+}
+
+fn is_zip_file(p: &Path) -> bool {
+    p.is_file()
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+/// Zero-dependency ZIP reader supporting Stored (0) and Deflate (8) entries via EOCD.
+fn for_each_zip_entry(bytes: &[u8], mut f: impl FnMut(&str, &[u8]) -> bool) {
+    if bytes.len() < 22 {
+        return;
+    }
+    let min_pos = bytes.len().saturating_sub(65_557);
+    let mut eocd = None;
+    for i in (min_pos..=bytes.len() - 22).rev() {
+        if bytes[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let Some(eocd_pos) = eocd else { return };
+    let total_entries = u16::from_le_bytes([bytes[eocd_pos + 10], bytes[eocd_pos + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        bytes[eocd_pos + 12],
+        bytes[eocd_pos + 13],
+        bytes[eocd_pos + 14],
+        bytes[eocd_pos + 15],
+    ]) as usize;
+    let cd_off = u32::from_le_bytes([
+        bytes[eocd_pos + 16],
+        bytes[eocd_pos + 17],
+        bytes[eocd_pos + 18],
+        bytes[eocd_pos + 19],
+    ]) as usize;
+    if cd_off.checked_add(cd_size).is_none_or(|end| end > bytes.len()) {
+        return;
+    }
+    let mut cur = cd_off;
+    for _ in 0..total_entries {
+        if cur + 46 > cd_off + cd_size || bytes[cur..cur + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            break;
+        }
+        let method = u16::from_le_bytes([bytes[cur + 10], bytes[cur + 11]]);
+        let comp_size = u32::from_le_bytes([
+            bytes[cur + 20],
+            bytes[cur + 21],
+            bytes[cur + 22],
+            bytes[cur + 23],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[cur + 28], bytes[cur + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cur + 30], bytes[cur + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cur + 32], bytes[cur + 33]]) as usize;
+        let local_off = u32::from_le_bytes([
+            bytes[cur + 42],
+            bytes[cur + 43],
+            bytes[cur + 44],
+            bytes[cur + 45],
+        ]) as usize;
+        let name_start = cur + 46;
+        let next = name_start + name_len + extra_len + comment_len;
+        if next > bytes.len() {
+            break;
+        }
+        let raw_name = std::str::from_utf8(&bytes[name_start..name_start + name_len]).unwrap_or("");
+        let name = raw_name.trim_start_matches("./").trim_start_matches('/');
+        cur = next;
+        if name.is_empty() || name.ends_with('/') {
+            continue;
+        }
+        if local_off + 30 > bytes.len() || bytes[local_off..local_off + 4] != [0x50, 0x4b, 0x03, 0x04] {
+            continue;
+        }
+        let l_name_len = u16::from_le_bytes([bytes[local_off + 26], bytes[local_off + 27]]) as usize;
+        let l_extra_len = u16::from_le_bytes([bytes[local_off + 28], bytes[local_off + 29]]) as usize;
+        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let Some(data_end) = data_start.checked_add(comp_size) else { continue };
+        if data_end > bytes.len() {
+            continue;
+        }
+        let comp = &bytes[data_start..data_end];
+        let keep_going = match method {
+            0 => f(name, comp),
+            8 => {
+                let mut dec = DeflateDecoder::new(comp);
+                let mut out = Vec::new();
+                if dec.read_to_end(&mut out).is_ok() {
+                    f(name, &out)
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        };
+        if !keep_going {
+            break;
+        }
+    }
+}
+
+fn load_enabled_datapack_paths(world_dir: &str) -> Vec<PathBuf> {
+    let dp_root = Path::new(world_dir).join("datapacks");
+    let Ok(rd) = std::fs::read_dir(&dp_root) else {
+        return Vec::new();
+    };
+    let mut discovered: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !(p.is_dir() || is_zip_file(&p)) {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_string();
+            Some((format!("file/{name}"), p))
+        })
+        .collect();
+    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let state_path = Path::new(world_dir).join("rine_datapacks.json");
+    let (enabled_ids, disabled_ids): (Vec<String>, Vec<String>) = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|v| {
+            let list = |k: &str| -> Vec<String> {
+                v.get(k)
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default()
+            };
+            (list("enabled"), list("disabled"))
+        })
+        .unwrap_or_default();
+
+    let mut ordered = Vec::with_capacity(discovered.len());
+    let mut chosen: AHashSet<String> = AHashSet::new();
+    for id in &enabled_ids {
+        if let Some((_, p)) = discovered.iter().find(|(did, _)| did == id) {
+            if chosen.insert(id.clone()) {
+                ordered.push(p.clone());
+            }
+        }
+    }
+    for (id, p) in discovered {
+        if !chosen.contains(&id) && !disabled_ids.contains(&id) {
+            chosen.insert(id);
+            ordered.push(p);
+        }
+    }
+    ordered
+}
+
+struct DatapackRegistryScan {
+    overrides: BTreeMap<String, Tag>,
+    vanilla_filters: Vec<DpFilterPattern>,
+}
+
+impl DatapackRegistryScan {
+    fn is_vanilla_entry_blocked(&self, reg_path: &str, entry_id: &str) -> bool {
+        if self.vanilla_filters.is_empty() {
+            return false;
+        }
+        let (ns, rel) = entry_id.split_once(':').unwrap_or(("minecraft", entry_id));
+        let path_json = format!("{reg_path}/{rel}.json");
+        let path_stem = format!("{reg_path}/{rel}");
+        self.vanilla_filters
+            .iter()
+            .any(|f| f.matches(ns, &path_json) || f.matches(ns, &path_stem))
+    }
+}
+
 fn scan_datapack_registry_overrides(
     world_dir: &str,
     reg_path: &str,
-) -> BTreeMap<String, Tag> {
-    let mut out = BTreeMap::new();
-    let dp_root = Path::new(world_dir).join("datapacks");
-    let Ok(packs) = std::fs::read_dir(&dp_root) else {
-        return out;
+) -> DatapackRegistryScan {
+    let mut out: BTreeMap<String, Tag> = BTreeMap::new();
+    let mut vanilla_filters: Vec<DpFilterPattern> = Vec::new();
+    let ordered_packs = load_enabled_datapack_paths(world_dir);
+
+    for pack in ordered_packs {
+        if pack.is_dir() {
+            let meta = std::fs::read_to_string(pack.join("pack.mcmeta"))
+                .ok()
+                .map(|s| parse_dp_mcmeta(&s))
+                .unwrap_or(DpPackMeta { active_overlays: Vec::new(), filters: Vec::new() });
+
+            apply_dp_filters(&mut out, reg_path, &meta.filters);
+            vanilla_filters.extend(meta.filters);
+
+            scan_data_dir_for_registry(&pack.join("data"), reg_path, &mut out);
+            for ov in &meta.active_overlays {
+                let ov_data = pack.join(ov).join("data");
+                if ov_data.is_dir() {
+                    scan_data_dir_for_registry(&ov_data, reg_path, &mut out);
+                }
+            }
+        } else if is_zip_file(&pack) {
+            let Ok(bytes) = std::fs::read(&pack) else { continue };
+            let mut mcmeta_text = None;
+            for_each_zip_entry(&bytes, |name, data| {
+                if name == "pack.mcmeta" {
+                    if let Ok(s) = std::str::from_utf8(data) {
+                        mcmeta_text = Some(s.to_string());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            let meta = mcmeta_text
+                .as_deref()
+                .map(parse_dp_mcmeta)
+                .unwrap_or(DpPackMeta { active_overlays: Vec::new(), filters: Vec::new() });
+
+            apply_dp_filters(&mut out, reg_path, &meta.filters);
+            vanilla_filters.extend(meta.filters);
+
+            scan_zip_prefix_for_registry(&bytes, "data/", reg_path, &mut out);
+            for ov in &meta.active_overlays {
+                let prefix = format!("{ov}/data/");
+                scan_zip_prefix_for_registry(&bytes, &prefix, reg_path, &mut out);
+            }
+        }
+    }
+    DatapackRegistryScan { overrides: out, vanilla_filters }
+}
+
+fn apply_dp_filters(out: &mut BTreeMap<String, Tag>, reg_path: &str, filters: &[DpFilterPattern]) {
+    if filters.is_empty() {
+        return;
+    }
+    out.retain(|id, _| {
+        let (ns, rel) = id.split_once(':').unwrap_or(("minecraft", id.as_str()));
+        let path_json = format!("{reg_path}/{rel}.json");
+        let path_stem = format!("{reg_path}/{rel}");
+        !filters
+            .iter()
+            .any(|f| f.matches(ns, &path_json) || f.matches(ns, &path_stem))
+    });
+}
+
+fn scan_data_dir_for_registry(data_dir: &Path, reg_path: &str, out: &mut BTreeMap<String, Tag>) {
+    let Ok(namespaces) = std::fs::read_dir(data_dir) else {
+        return;
     };
-    let mut pack_dirs: Vec<PathBuf> = packs
+    let mut ns_dirs: Vec<PathBuf> = namespaces
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    pack_dirs.sort();
-    for pack in pack_dirs {
-        let data_dir = pack.join("data");
-        let Ok(namespaces) = std::fs::read_dir(&data_dir) else {
+    ns_dirs.sort();
+    for ns_path in ns_dirs {
+        let Some(ns) = ns_path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
             continue;
         };
-        for ns_entry in namespaces.flatten() {
-            let ns_path = ns_entry.path();
-            if !ns_path.is_dir() {
-                continue;
-            }
-            let Some(ns) = ns_entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let reg_dir = ns_path.join(reg_path);
-            if !reg_dir.is_dir() {
-                continue;
-            }
-            collect_json_tags_recursive(&reg_dir, &reg_dir, &ns, &mut out);
+        let reg_dir = ns_path.join(reg_path);
+        if reg_dir.is_dir() {
+            collect_json_tags_recursive(&reg_dir, &reg_dir, &ns, out);
         }
     }
-    out
+}
+
+fn scan_zip_prefix_for_registry(
+    bytes: &[u8],
+    data_prefix: &str,
+    reg_path: &str,
+    out: &mut BTreeMap<String, Tag>,
+) {
+    let target = format!("{reg_path}/");
+    for_each_zip_entry(bytes, |name, data| {
+        if let Some(after_data) = name.strip_prefix(data_prefix) {
+            if let Some((ns, rest)) = after_data.split_once('/') {
+                if let Some(rel_json) = rest.strip_prefix(&target) {
+                    if let Some(stem) = rel_json.strip_suffix(".json") {
+                        if let Ok(raw) = std::str::from_utf8(data) {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+                                out.insert(format!("{ns}:{stem}"), json_to_nbt(&val));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    });
 }
 
 fn collect_json_tags_recursive(
@@ -951,8 +1347,9 @@ fn collect_json_tags_recursive(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let p = entry.path();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
         if p.is_dir() {
             collect_json_tags_recursive(base, &p, ns, out);
         } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
@@ -985,18 +1382,28 @@ pub fn build_registry_config_frames(
 
     for (&reg_name, reg) in rine_data::registry::SYNCED.iter().zip(&data.registries.synced) {
         let reg_path = reg_name.strip_prefix("minecraft:").unwrap_or(reg_name);
-        let dp_overrides = world_dir
+        let dp_scan = world_dir
             .map(|w| scan_datapack_registry_overrides(w, reg_path))
-            .unwrap_or_default();
+            .unwrap_or(DatapackRegistryScan {
+                overrides: BTreeMap::new(),
+                vanilla_filters: Vec::new(),
+            });
 
-        let mut entries: Vec<RegistryEntryData> = Vec::with_capacity(reg.entries.len() + dp_overrides.len());
+        let mut entries: Vec<RegistryEntryData> =
+            Vec::with_capacity(reg.entries.len() + dp_scan.overrides.len());
         let mut seen: AHashSet<String> = AHashSet::with_capacity(reg.entries.len());
 
         for e in &reg.entries {
+            if let Some(dp_tag) = dp_scan.overrides.get(e) {
+                seen.insert(e.clone());
+                entries.push(RegistryEntryData { id: e.clone(), data: Some(dp_tag.clone()) });
+                continue;
+            }
+            if dp_scan.is_vanilla_entry_blocked(reg_path, e) {
+                continue;
+            }
             seen.insert(e.clone());
-            let tag = if let Some(dp_tag) = dp_overrides.get(e) {
-                Some(dp_tag.clone())
-            } else if !client_has_core {
+            let tag = if !client_has_core {
                 vanilla_root
                     .as_deref()
                     .and_then(|root| load_entry_json_tag(root, reg_path, e))
@@ -1008,7 +1415,7 @@ pub fn build_registry_config_frames(
         }
 
         // Custom datapack entries not present in vanilla core always serialize with NBT.
-        for (id, tag) in dp_overrides {
+        for (id, tag) in dp_scan.overrides {
             if seen.insert(id.clone()) {
                 entries.push(RegistryEntryData { id, data: Some(tag) });
             }
@@ -1217,5 +1624,139 @@ mod tests {
         let decoded = rine_protocol::nbt::read::read_network(&mut r).unwrap().expect("nbt tag");
         assert_eq!(decoded, tag);
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn resource_pack_retains_invalid_sha1_and_parses_prompt_strictly_as_json() {
+        let cfg = Config {
+            resource_pack: "https://example.com/p.zip".into(),
+            resource_pack_sha1: "not-40-hex".into(),
+            resource_pack_prompt: "not valid json".into(),
+            extra_resource_packs: vec![ResourcePackEntry {
+                url: "https://example.com/p2.zip".into(),
+                id: String::new(),
+                sha1: "0123456789abcdef0123456789abcdef01234567".into(),
+                required: true,
+                prompt: r#"{"text":"Accept me","color":"gold"}"#.into(),
+            }],
+            ..Config::default()
+        };
+        let queue = ResourcePackSpec::queue_from_config(&cfg);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].hash, "not-40-hex", "invalid SHA-1 must be retained per DedicatedServerProperties");
+        assert!(queue[0].prompt.is_none(), "invalid JSON prompt must return None");
+        assert_eq!(queue[1].hash, "0123456789abcdef0123456789abcdef01234567");
+        assert!(queue[1].prompt.is_some());
+    }
+
+    #[test]
+    fn scan_datapack_registry_overrides_supports_zip_order_overlays_and_filter_block() {
+        fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+            let mut out = Vec::new();
+            let mut central = Vec::new();
+            for (name, data) in entries {
+                let off = out.len() as u32;
+                let nb = name.as_bytes();
+                let sz = data.len() as u32;
+                out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+
+                central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u32.to_le_bytes());
+                central.extend_from_slice(&0u32.to_le_bytes());
+                central.extend_from_slice(&sz.to_le_bytes());
+                central.extend_from_slice(&sz.to_le_bytes());
+                central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u32.to_le_bytes());
+                central.extend_from_slice(&off.to_le_bytes());
+                central.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_sz = central.len() as u32;
+            out.extend_from_slice(&central);
+            out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            std::fs::write(path, out).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("rine_dp_reg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dp = dir.join("datapacks");
+        std::fs::create_dir_all(dp.join("base/data/demo/worldgen/biome")).unwrap();
+        std::fs::create_dir_all(dp.join("disabled_pack/data/demo/worldgen/biome")).unwrap();
+
+        std::fs::write(
+            dp.join("base/pack.mcmeta"),
+            r#"{"pack":{"description":"base","min_format":121,"max_format":121}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dp.join("base/data/demo/worldgen/biome/shared.json"),
+            r#"{"temperature": 0.1}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dp.join("base/data/demo/worldgen/biome/blocked_biome.json"),
+            r#"{"temperature": 0.2}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dp.join("disabled_pack/data/demo/worldgen/biome/from_disabled.json"),
+            r#"{"temperature": 0.9}"#,
+        )
+        .unwrap();
+
+        // Zip pack layered on top: overrides `shared`, adds overlay override, blocks `blocked_biome`
+        let zip_mcmeta = br#"{"pack":{"description":"zip","min_format":121,"max_format":121},"overlays":{"entries":[{"directory":"ov26","formats":[120,122]}]},"filter":{"block":[{"namespace":"demo","path":"worldgen/biome/blocked_biome.json"}]}}"#;
+        write_stored_zip(
+            &dp.join("top.zip"),
+            &[
+                ("pack.mcmeta", zip_mcmeta),
+                ("data/demo/worldgen/biome/shared.json", br#"{"temperature": 0.5}"#),
+                ("ov26/data/demo/worldgen/biome/shared.json", br#"{"temperature": 0.8}"#),
+                ("data/demo/worldgen/biome/zip_only.json", br#"{"temperature": 1.0}"#),
+            ],
+        );
+
+        let state = serde_json::json!({
+            "enabled": ["vanilla", "file/base", "file/top.zip"],
+            "disabled": ["file/disabled_pack"]
+        });
+        std::fs::write(dir.join("rine_datapacks.json"), state.to_string()).unwrap();
+
+        let scan = scan_datapack_registry_overrides(&dir.to_string_lossy(), "worldgen/biome");
+        assert!(!scan.overrides.contains_key("demo:from_disabled"), "disabled pack must be skipped");
+        assert!(!scan.overrides.contains_key("demo:blocked_biome"), "filter.block must remove lower-pack entry");
+        assert!(scan.overrides.contains_key("demo:zip_only"), "zip entry must be loaded");
+        assert_eq!(
+            scan.overrides.get("demo:shared"),
+            Some(&json_to_nbt(&serde_json::json!({"temperature": 0.8}))),
+            "overlay in higher-priority zip must win"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,14 +13,10 @@ use crate::stack::Stack;
 use rine_protocol::BlockPos;
 
 #[inline]
-fn has_silk_touch(st: &Stack) -> bool {
-    has_enchant(st, "silk_touch", "minecraft:silk_touch")
-}
+fn has_silk_touch(st: &Stack) -> bool { has_enchant(st, "silk_touch", "minecraft:silk_touch") }
 
 #[inline]
-fn has_vanishing_curse(st: &Stack) -> bool {
-    has_enchant(st, "vanishing_curse", "minecraft:vanishing_curse")
-}
+fn has_vanishing_curse(st: &Stack) -> bool { has_enchant(st, "vanishing_curse", "minecraft:vanishing_curse") }
 
 /// Vanilla `Player.blockActionRestricted`: checks `minecraft:can_break` in Adventure mode.
 pub fn can_adventure_break(g: &Game, slot: usize, dim: rine_world::DimensionId, pos: BlockPos) -> bool {
@@ -31,22 +27,16 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
     let dim = g.player(slot).map_or(rine_world::DimensionId::Overworld, |p| p.dim);
     let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     if !within_world_border_in(g, dim, pos) {
-        if let Some(p) = g.player(slot) {
-            p.send(out::block_update(pos, st));
-        }
+        if let Some(p) = g.player(slot) { p.send(out::block_update(pos, st)); }
         return;
     }
     let b = &rine_data::get().blocks;
-    if b.is_air(st) || b.state(st).hardness < 0.0 {
-        return; // air or unbreakable (bedrock)
-    }
+    if b.is_air(st) || b.state(st).hardness < 0.0 { return; }
     let eid = g.player(slot).map(|p| p.eid).unwrap_or(0);
     let name = g.player(slot).map(|p| p.name.clone()).unwrap_or_default();
     let ev = rine_plugin::Event::BlockBreak { name, x: pos.x, y: pos.y, z: pos.z, block: super::plugins::block_name(st) };
     if super::plugins::check(g, rine_plugin::SyncKind::BlockBreak, ev) {
-        if let Some(p) = g.player(slot) {
-            p.send(out::block_update(pos, st));
-        }
+        if let Some(p) = g.player(slot) { p.send(out::block_update(pos, st)); }
         return;
     }
     // Shulker boxes keep their contents on the dropped item (`ShulkerBoxBlock.playerWillDestroy`).
@@ -128,6 +118,14 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
         entity::spawn_item_in(g, dim, [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5], vel, s, 10);
     } else if let Some((item_drops, drop_pos, silk_touch)) = pre_item_drops.take() {
         let blk_name = b.block_of(st).name.as_str();
+        // `BeehiveBlock.playerDestroy`: release & anger bees when broken without Silk Touch.
+        if blk_name == "minecraft:beehive" || blk_name == "minecraft:bee_nest" {
+            let released = super::redstone::be_runtime::on_beehive_broken(g, dim, pos, silk_touch, Some(slot));
+            if let Some(p) = g.player(slot) {
+                let advs = p.advancements.on_bee_nest_destroyed(st, &tool_for_break, released as i32);
+                g.flush_adv(slot, advs);
+            }
+        }
         // `InfestedBlock.spawnAfterBreak`: spawn a silverfish when broken without Silk Touch.
         if blk_name.starts_with("minecraft:infested_") && !silk_touch {
             if let Some(sf_ty) = rine_data::get().entities.id("silverfish").map(|v| v as u16) {
@@ -1121,6 +1119,25 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             super::actions::attack_armor_stand(g, slot, idx, eye);
             return;
         }
+        if matches!(
+            g.entities.list[idx].kind,
+            entity::Kind::Utility(
+                entity::ai::misc_ent::UtilityKind::Cushion(_) | entity::ai::misc_ent::UtilityKind::Interaction(_)
+            )
+        ) {
+            let (puuid, creative) = g.players.get(slot).and_then(|o| o.as_ref()).map_or((uuid::Uuid::nil(), false), |p| (p.uuid, p.gamemode == 1));
+            let tick = g.tick as i64;
+            let (edim, epos, res) = {
+                let ent = &mut g.entities.list[idx];
+                let d = entity::ai::misc_ent::attack_utility_entity(ent, puuid, tick, creative);
+                (ent.dim, ent.pos, d)
+            };
+            if let Some((drop_opt, snd)) = res {
+                if let Some(st) = drop_opt { entity::spawn_item_in(g, edim, epos, [0.0, 0.2, 0.0], st, 10); }
+                if let Some(s) = snd { super::track::sound_near_dim(g, edim, s, 7, epos, 1.0, 1.0, None); }
+            }
+            return;
+        }
         // `EndCrystal.hurtServer`: non-invulnerable crystals explode with power 6.0 (BLOCK) and notify DragonFight.
         if matches!(g.entities.list[idx].kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::EndCrystal { .. })) {
             let (eid, dim, cpos) = {
@@ -1929,35 +1946,20 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
         let f = out::frame(out::entity_event(eid, 3));
         super::track::send_to_trackers(g, eid, &f);
 
-        if g.rules.bool("show_death_messages") {
-            super::survival::combat_fx::broadcast_death_msg(g, &name, &death_msg);
-        }
-        if g.rules.bool("ender_pearls_vanish_on_death") {
-            g.entities.discard_ender_pearls_of(eid);
-        }
-
+        if g.rules.bool("show_death_messages") { super::survival::combat_fx::broadcast_death_msg(g, &name, &death_msg); }
+        if g.rules.bool("ender_pearls_vanish_on_death") { g.entities.discard_ender_pearls_of(eid); }
         if !g.rules.bool("keep_inventory") {
             let (xp_pkt, drop_xp) = super::cmd::commands::experience::reset_on_death(g, eid);
             let items: Vec<Stack> = if let Some(p) = g.player(slot) {
                 p.send(xp_pkt);
                 // `Player.destroyVanishingCursedItems`: vanishing-cursed items are destroyed rather than dropped.
-                let mut it: Vec<Stack> = p
-                    .inv
-                    .slots
-                    .iter()
-                    .filter(|s| !s.is_empty() && !has_vanishing_curse(s))
-                    .cloned()
-                    .collect();
-                if !p.inv.cursor.is_empty() && !has_vanishing_curse(&p.inv.cursor) {
-                    it.push(p.inv.cursor.clone());
-                }
+                let mut it: Vec<Stack> = p.inv.slots.iter().filter(|s| !s.is_empty() && !has_vanishing_curse(s)).cloned().collect();
+                if !p.inv.cursor.is_empty() && !has_vanishing_curse(&p.inv.cursor) { it.push(p.inv.cursor.clone()); }
                 p.inv = Default::default();
                 let inv = p.inventory_packet();
                 p.send(inv);
                 it
-            } else {
-                Vec::new()
-            };
+            } else { Vec::new() };
             super::track::equipment_changed(g, slot);
             for s in items {
                 let (at, vel) = crate::item_drops::player_drop_pos_vel(eye, 0.0, 0.0, true);
@@ -1966,8 +1968,7 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
             if drop_xp > 0 {
                 let killer_slot = ctx.cause_eid.and_then(|ae| g.by_eid.get(&ae).copied());
                 let player_ty = rine_data::get().entities.id("player").map(|v| v as u16);
-                let consumed = super::redstone::on_entity_die_near_catalyst(g, dim, pos, drop_xp, killer_slot, player_ty);
-                if !consumed {
+                if !super::redstone::on_entity_die_near_catalyst(g, dim, pos, drop_xp, killer_slot, player_ty) {
                     g.entities.spawn_xp_orbs_in(&mut g.next_eid, dim, pos, drop_xp, g.tick ^ (eid as u64));
                 }
             }

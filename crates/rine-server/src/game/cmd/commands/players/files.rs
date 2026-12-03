@@ -79,7 +79,18 @@ pub fn parse_date(s: &str) -> Option<i64> {
 
 /// Reads a vanilla list file. Missing file: empty. Unreadable JSON is moved
 /// to `<file>.backup` (vanilla `StoredUserList.load`).
+/// If a background write for `file` is still in-flight, flushes first so
+/// `/whitelist reload` never observes stale pre-write disk contents.
 pub fn read_list(file: &str) -> Vec<Value> {
+    if let Some(w) = WRITER.get() {
+        if w.has_pending_file(file) {
+            w.flush();
+        }
+    }
+    read_list_raw(file)
+}
+
+fn read_list_raw(file: &str) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
     match serde_json::from_str::<Value>(&text) {
         Ok(Value::Array(v)) => v,
@@ -92,10 +103,24 @@ pub fn read_list(file: &str) -> Vec<Value> {
     }
 }
 
+/// Spawns an off-tick background read of a JSON list file for non-blocking reloads.
+#[allow(dead_code)]
+pub fn spawn_read_list(file: String) -> crossbeam_channel::Receiver<Vec<Value>> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let _ = std::thread::Builder::new()
+        .name("admin-lists-read".into())
+        .spawn(move || {
+            let list = read_list(&file);
+            let _ = tx.send(list);
+        });
+    rx
+}
+
 type SerializeJob = Box<dyn FnOnce() -> Option<String> + Send>;
 
 struct BgWriter {
     pending: Mutex<HashMap<String, SerializeJob>>,
+    in_flight: Mutex<HashMap<String, usize>>,
     dirty_gen: AtomicU64,
     saved_gen: AtomicU64,
     wake_lock: Mutex<()>,
@@ -107,6 +132,7 @@ impl BgWriter {
     fn spawn() -> Arc<Self> {
         let arc = Arc::new(Self {
             pending: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             dirty_gen: AtomicU64::new(0),
             saved_gen: AtomicU64::new(0),
             wake_lock: Mutex::new(()),
@@ -120,7 +146,12 @@ impl BgWriter {
         arc
     }
 
+    fn has_pending_file(&self, file: &str) -> bool {
+        self.pending.lock().contains_key(file) || self.in_flight.lock().contains_key(file)
+    }
+
     fn enqueue(&self, file: String, job: SerializeJob) {
+        *self.in_flight.lock().entry(file.clone()).or_insert(0) += 1;
         self.pending.lock().insert(file, job);
         self.dirty_gen.fetch_add(1, Ordering::Release);
         self.wake_cv.notify_one();
@@ -141,6 +172,13 @@ impl BgWriter {
             for (file, job) in batch {
                 if let Some(text) = job() {
                     write_atomic(&file, &text);
+                }
+                let mut fl = self.in_flight.lock();
+                if let Some(cnt) = fl.get_mut(&file) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        fl.remove(&file);
+                    }
                 }
             }
             self.saved_gen.store(target, Ordering::Release);
@@ -167,6 +205,11 @@ fn writer() -> &'static Arc<BgWriter> {
 
 fn write_atomic(file: &str, text: &str) {
     let path = Path::new(file);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, text).is_ok() {
         if std::fs::rename(&tmp, path).is_ok() {
@@ -223,4 +266,38 @@ pub fn flush() {
 /// `JsonObject.get(key).getAsString()` when present.
 pub fn str_field(o: &Value, key: &str) -> Option<String> {
     o.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct Entry {
+        name: String,
+    }
+
+    #[test]
+    fn off_tick_write_list_is_visible_to_read_list_and_backs_up_corrupt_json() {
+        let dir = std::env::temp_dir().join(format!("rine-admin-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wl = dir.join("whitelist.json");
+        let wl_s = wl.to_string_lossy().into_owned();
+        write_list(&wl_s, vec![Entry { name: "Alex".into() }]);
+        // `read_list` flushes any pending write for `wl_s` automatically
+        let rows = read_list(&wl_s);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(str_field(&rows[0], "name").as_deref(), Some("Alex"));
+
+        let ops_txt = dir.join("ops.txt");
+        write_ops_txt(&ops_txt.to_string_lossy(), vec!["Steve".into()]);
+        flush();
+        assert!(std::fs::read_to_string(&ops_txt).unwrap().contains("Steve"));
+
+        let corrupt = dir.join("bad.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        assert!(read_list(&corrupt.to_string_lossy()).is_empty());
+        assert!(dir.join("bad.json.backup").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

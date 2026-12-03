@@ -898,7 +898,7 @@ impl Game {
         }
     }
 
-    fn flush_adv(&mut self, slot: usize, completed: Vec<crate::advancements::Completed>) {
+    pub(super) fn flush_adv(&mut self, slot: usize, completed: Vec<crate::advancements::Completed>) {
         if !completed.is_empty() {
             self.finish_advancements(slot, completed, true);
         } else if let Some(p) = self.player(slot) {

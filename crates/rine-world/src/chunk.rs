@@ -316,6 +316,10 @@ pub struct Chunk {
     pub block_light_below: Option<Arc<[u8; 2048]>>,
     /// Extreme block light section above `max_y` (`sy = n_sec`, `min_section_y + n_sec`).
     pub block_light_above: Option<Arc<[u8; 2048]>>,
+    /// Extreme sky light section below `min_y` (`sy = -1`, `min_section_y - 1`).
+    pub sky_light_below: Option<Arc<[u8; 2048]>>,
+    /// Extreme sky light section above `max_y` (`sy = n_sec`, `min_section_y + n_sec`).
+    pub sky_light_above: Option<Arc<[u8; 2048]>>,
     /// Cached `ChunkSkyLightSources` lowest sky-source Y per column (`x + z*16`, `min_y - 1` = open to void).
     pub sky_light_sources: [i16; 256],
     /// `version` at which `sky_light_sources` was computed (`u64::MAX` = uninitialized).
@@ -324,6 +328,10 @@ pub struct Chunk {
     pub blending_data: Option<rine_worldgen::blending::BlendingData>,
     /// Optional Vanilla 26.3 `below_zero_retrogen` (`(target_status, missing_bedrock)`).
     pub below_zero_retrogen: Option<(ChunkStatus, [u64; 4])>,
+    /// Persisted Anvil `PostProcessing` list (proto-chunk post-processing block positions).
+    pub post_processing: Option<rine_protocol::nbt::Tag>,
+    /// Persisted Anvil `UpgradeData` compound (legacy chunk upgrade metadata).
+    pub upgrade_data: Option<rine_protocol::nbt::Tag>,
 }
 
 #[derive(Clone, Debug)]
@@ -361,10 +369,14 @@ impl Chunk {
             structures: ChunkStructures::default(),
             block_light_below: None,
             block_light_above: None,
+            sky_light_below: None,
+            sky_light_above: None,
             sky_light_sources: [(dim.min_y() - 1) as i16; 256],
             sky_sources_version: u64::MAX,
             blending_data: None,
             below_zero_retrogen: None,
+            post_processing: None,
+            upgrade_data: None,
         }
     }
 
@@ -542,28 +554,51 @@ impl Chunk {
         bmap: &[u8],
         qh: usize,
     ) -> Self {
+        Self::from_worldgen_blocks_with_min_y(pos, dim, dim.min_y(), raw_blocks, pal, raw_biomes, bmap, qh)
+    }
+
+    /// Dimension-aware variant supporting presets whose generator `raw_min_y` differs from `dim.min_y()`
+    /// (e.g. `FloatingIslands` with `raw_min_y = 0, height = 256` inside an Overworld chunk `min_y = -64`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_worldgen_blocks_with_min_y(
+        pos: ChunkPos,
+        dim: DimensionId,
+        raw_min_y: i32,
+        raw_blocks: &[u16],
+        pal: &[u16],
+        raw_biomes: &[u16],
+        bmap: &[u8],
+        qh: usize,
+    ) -> Self {
         let b = &rine_data::get().blocks;
         let fl = rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA;
         let rt = rine_data::blocks::flag::RANDOM_TICK;
         let n_sec = dim.sections();
+        let sec_offset = (raw_min_y - dim.min_y()) >> 4;
+        let raw_n_sec = raw_blocks.len() / 4096;
         let mut sections = Vec::with_capacity(n_sec);
         let mut top_non_air_sy: Option<usize> = None;
         for sy in 0..n_sec {
+            let src_sy_i = sy as i32 - sec_offset;
             let mut biomes = [0u8; 64];
-            for qy in 0..4usize {
-                for qz in 0..4usize {
-                    for qx in 0..4usize {
-                        let gy = (sy * 4 + qy).min(qh.saturating_sub(1));
-                        let bi = raw_biomes.get((gy * 4 + qz) * 4 + qx).copied().unwrap_or(0);
-                        biomes[(qy << 4) | (qz << 2) | qx] = bmap.get(bi as usize).copied().unwrap_or(0);
+            if qh > 0 {
+                let q_max = qh - 1;
+                for qy in 0..4usize {
+                    let gy = (src_sy_i * 4 + qy as i32).clamp(0, q_max as i32) as usize;
+                    for qz in 0..4usize {
+                        for qx in 0..4usize {
+                            let bi = raw_biomes.get((gy * 4 + qz) * 4 + qx).copied().unwrap_or(0);
+                            biomes[(qy << 4) | (qz << 2) | qx] = bmap.get(bi as usize).copied().unwrap_or(0);
+                        }
                     }
                 }
             }
-            if (sy + 1) * 4096 > raw_blocks.len() {
+            if src_sy_i < 0 || (src_sy_i as usize) >= raw_n_sec {
                 sections.push(Section { biomes, ..Section::default() });
                 continue;
             }
-            let slice = &raw_blocks[sy * 4096..(sy + 1) * 4096];
+            let src_sy = src_sy_i as usize;
+            let slice = &raw_blocks[src_sy * 4096..(src_sy + 1) * 4096];
             let first = pal[slice[0] as usize];
             let mut buf = [0u16; 4096];
             let mut uniform = true;
@@ -611,10 +646,14 @@ impl Chunk {
             structures: ChunkStructures::default(),
             block_light_below: None,
             block_light_above: None,
+            sky_light_below: None,
+            sky_light_above: None,
             sky_light_sources: [(dim.min_y() - 1) as i16; 256],
             sky_sources_version: u64::MAX,
             blending_data: None,
             below_zero_retrogen: None,
+            post_processing: None,
+            upgrade_data: None,
         };
         if let Some(top_sy) = top_non_air_sy {
             let top_y = dim.min_y() + (top_sy as i32) * 16 + 15;

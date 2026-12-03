@@ -4,7 +4,10 @@
 //!
 //! Matches `Paper-26.3/.../util/{datafix,filefix,worldupdate}/`.
 
-use crate::anvil::{AnvilStore, DATA_VERSION_26_3};
+use crate::anvil::{
+    fix_block_id_ver, fix_item_id_ver, nbt_data_version, upgrade_chunk_nbt_in_place,
+    upgrade_item_stack_nbt_in_place, AnvilStore, DATA_VERSION_26_3,
+};
 use crate::chunk::ChunkPos;
 use crate::dim::DimensionId;
 use crate::level::{LevelMeta, WorldSavedData, DATA_VERSION};
@@ -18,6 +21,10 @@ pub const FILE_FIXER_INTRODUCTION_VERSION: i32 = 4772;
 pub const DATA_VERSION_1_20_3: i32 = 3698;
 /// DataVersion for Minecraft 1.20.5 (Item `tag` -> `components`, `scute` -> `turtle_scute`).
 pub const DATA_VERSION_1_20_5: i32 = 3837;
+/// DataVersion for Minecraft 1.21.9 (`chain` -> `iron_chain`).
+pub const DATA_VERSION_1_21_9: i32 = 4541;
+/// DataVersion for Minecraft 26.3 explorer map renames.
+pub const DATA_VERSION_26_3_MAPS: i32 = 5012;
 
 /// Vanilla `DataFixTypes` categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +58,7 @@ impl DataFixers {
     /// Returns the `DataVersion` integer inside an NBT compound, or `0` if absent.
     #[inline]
     pub fn data_version(tag: &Tag) -> i32 {
-        match tag.get("DataVersion") {
-            Some(Tag::Int(v)) => *v,
-            Some(Tag::Compound(_)) => 0,
-            _ => match tag.get("Data").and_then(|d| d.get("DataVersion")) {
-                Some(Tag::Int(v)) => *v,
-                _ => 0,
-            },
-        }
+        nbt_data_version(tag)
     }
 
     /// True if `data_version` requires upgrading to `DATA_VERSION_26_3`.
@@ -68,107 +68,22 @@ impl DataFixers {
     }
 
     /// Renames pre-26.3 block ids to their Vanilla 26.3 canonical ids.
+    #[inline]
     pub fn fix_block_id(id: &str, from_version: i32) -> &str {
-        if from_version < DATA_VERSION_1_20_3 && (id == "minecraft:grass" || id == "grass") {
-            return "minecraft:short_grass";
-        }
-        id
+        fix_block_id_ver(id, from_version)
     }
 
     /// Renames pre-26.3 item ids to their Vanilla 26.3 canonical ids.
+    #[inline]
     pub fn fix_item_id(id: &str, from_version: i32) -> &str {
-        if from_version < DATA_VERSION_1_20_3 && (id == "minecraft:grass" || id == "grass") {
-            return "minecraft:short_grass";
-        }
-        if from_version < DATA_VERSION_1_20_5 && (id == "minecraft:scute" || id == "scute") {
-            return "minecraft:turtle_scute";
-        }
-        id
+        fix_item_id_ver(id, from_version)
     }
 
     /// Upgrades a Chunk NBT compound (`DataFixTypes.CHUNK`) from `from_version` to `DATA_VERSION_26_3`.
     /// Returns `true` if any migration was applied.
+    #[inline]
     pub fn upgrade_chunk_nbt(root: &mut Tag, erase_cache: bool) -> bool {
-        let from_ver = Self::data_version(root);
-        if from_ver >= DATA_VERSION_26_3 && !erase_cache {
-            return false;
-        }
-        // 1. Pre-1.18 `Level` wrapper flattening -> flat 1.18+ chunk schema.
-        if let Tag::Compound(entries) = root {
-            if let Some(pos) = entries.iter().position(|(k, _)| k == "Level") {
-                if let (_, Tag::Compound(level_fields)) = entries.remove(pos) {
-                    for (k, v) in level_fields {
-                        let mapped_k = match k.as_str() {
-                            "Sections" => "sections".to_string(),
-                            "TileEntities" => "block_entities".to_string(),
-                            "TileTicks" => "block_ticks".to_string(),
-                            "LiquidTicks" => "fluid_ticks".to_string(),
-                            "Structures" => "structures".to_string(),
-                            _ => k,
-                        };
-                        if !entries.iter().any(|(ek, _)| ek == &mapped_k) {
-                            entries.push((mapped_k, v));
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Normalize `Status` (`noise`/`surface`/`carvers`/`liquid_carvers` -> `minecraft:terrain`).
-        if let Tag::Compound(entries) = root {
-            for (k, v) in entries.iter_mut() {
-                if k == "Status" {
-                    if let Tag::String(s) = v {
-                        let short = s.strip_prefix("minecraft:").unwrap_or(s.as_str());
-                        match short {
-                            "noise" | "surface" | "carvers" | "liquid_carvers" | "protochunk" => {
-                                *s = "minecraft:terrain".to_string();
-                            }
-                            "postprocessed" => *s = "minecraft:full".to_string(),
-                            other if !s.contains(':') => *s = format!("minecraft:{other}"),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            // 3. Upgrade block palettes in `sections`: `{Name, Properties}` -> 26.3 `{id, properties}` / bare string + block renames.
-            if let Some((_, Tag::List(sections))) = entries.iter_mut().find(|(k, _)| k == "sections") {
-                for sec in sections.iter_mut() {
-                    if let Tag::Compound(sec_fields) = sec {
-                        if let Some((_, Tag::Compound(bs_fields))) = sec_fields.iter_mut().find(|(k, _)| k == "block_states") {
-                            if let Some((_, Tag::List(pal))) = bs_fields.iter_mut().find(|(k, _)| k == "palette") {
-                                for entry in pal.iter_mut() {
-                                    upgrade_palette_entry(entry, from_ver);
-                                }
-                            }
-                        }
-                        if erase_cache {
-                            sec_fields.retain(|(k, _)| k != "BlockLight" && k != "SkyLight");
-                        }
-                    }
-                }
-            }
-
-            // 4. Upgrade item stacks inside `block_entities` (`Items` lists).
-            if let Some((_, Tag::List(bes))) = entries.iter_mut().find(|(k, _)| k == "block_entities") {
-                for be in bes.iter_mut() {
-                    if let Tag::Compound(be_fields) = be {
-                        if let Some((_, Tag::List(items))) = be_fields.iter_mut().find(|(k, _)| k == "Items") {
-                            for item in items.iter_mut() {
-                                upgrade_item_stack_nbt(item, from_ver);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if erase_cache {
-                entries.retain(|(k, _)| k != "Heightmaps" && k != "isLightOn");
-            }
-            set_int_field(entries, "DataVersion", DATA_VERSION_26_3);
-        }
-        true
+        upgrade_chunk_nbt_in_place(root, erase_cache)
     }
 
     /// Upgrades an Entity Chunk NBT compound (`DataFixTypes.ENTITY_CHUNK`) to `DATA_VERSION_26_3`.
@@ -210,109 +125,11 @@ impl DataFixers {
     }
 }
 
-fn upgrade_palette_entry(entry: &mut Tag, from_ver: i32) {
-    match entry {
-        Tag::String(s) => {
-            let fixed = DataFixers::fix_block_id(s, from_ver);
-            if fixed != s.as_str() {
-                *s = fixed.to_string();
-            }
-        }
-        Tag::Compound(fields) => {
-            let mut id_val: Option<String> = None;
-            let mut props_val: Option<Tag> = None;
-            for (k, v) in fields.drain(..) {
-                match k.as_str() {
-                    "Name" | "id" => {
-                        if let Tag::String(s) = v {
-                            id_val = Some(DataFixers::fix_block_id(&s, from_ver).to_string());
-                        }
-                    }
-                    "Properties" | "properties" => {
-                        if matches!(&v, Tag::Compound(p) if !p.is_empty()) {
-                            props_val = Some(v);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(id) = id_val else { return };
-            match props_val {
-                Some(props) => {
-                    fields.push(("id".to_string(), Tag::String(id)));
-                    fields.push(("properties".to_string(), props));
-                }
-                None => {
-                    *entry = Tag::String(id);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Migrates a pre-1.20.5 item stack (`tag: {Damage, Unbreakable, Enchantments, display: {Name}}`)
-/// to 1.20.5–26.3 `components` schema (`ItemStackComponentizationFix`).
+/// Migrates a pre-1.20.5/1.21 item stack (`tag: {Damage, Unbreakable, Enchantments, StoredEnchantments, display, RepairCost, Potion}`)
+/// to 26.3 `components` schema (`ItemStackComponentizationFix`).
+#[inline]
 pub fn upgrade_item_stack_nbt(stack: &mut Tag, from_ver: i32) {
-    let Tag::Compound(fields) = stack else { return };
-    for (k, v) in fields.iter_mut() {
-        if k == "id" {
-            if let Tag::String(s) = v {
-                let fixed = DataFixers::fix_item_id(s, from_ver);
-                if fixed != s.as_str() {
-                    *s = fixed.to_string();
-                }
-            }
-        }
-    }
-    // Rename legacy `Count` (byte) -> `count` (int).
-    if let Some(pos) = fields.iter().position(|(k, _)| k == "Count") {
-        let count_i32 = match &fields[pos].1 {
-            Tag::Byte(b) => i32::from(*b),
-            Tag::Int(i) => *i,
-            Tag::Short(s) => i32::from(*s),
-            _ => 1,
-        };
-        fields.remove(pos);
-        if !fields.iter().any(|(k, _)| k == "count") {
-            fields.push(("count".to_string(), Tag::Int(count_i32.max(1))));
-        }
-    }
-    // Migrate legacy `tag` compound into `components`.
-    if from_ver < DATA_VERSION_1_20_5 {
-        if let Some(pos) = fields.iter().position(|(k, _)| k == "tag") {
-            if let (_, Tag::Compound(legacy)) = fields.remove(pos) {
-                let mut comps = Vec::new();
-                for (lk, lv) in legacy {
-                    match lk.as_str() {
-                        "Damage" => comps.push(("minecraft:damage".to_string(), lv)),
-                        "CustomModelData" => comps.push(("minecraft:custom_model_data".to_string(), lv)),
-                        "Unbreakable" => {
-                            if matches!(lv, Tag::Byte(b) if b != 0) || matches!(lv, Tag::Int(i) if i != 0) {
-                                comps.push(("minecraft:unbreakable".to_string(), Tag::compound()));
-                            }
-                        }
-                        "display" => {
-                            if let Tag::Compound(disp) = lv {
-                                for (dk, dv) in disp {
-                                    if dk == "Name" {
-                                        comps.push(("minecraft:custom_name".to_string(), dv));
-                                    } else if dk == "Lore" {
-                                        comps.push(("minecraft:lore".to_string(), dv));
-                                    }
-                                }
-                            }
-                        }
-                        "Enchantments" => comps.push(("minecraft:enchantments".to_string(), lv)),
-                        _ => {}
-                    }
-                }
-                if !comps.is_empty() && !fields.iter().any(|(k, _)| k == "components") {
-                    fields.push(("components".to_string(), Tag::Compound(comps)));
-                }
-            }
-        }
-    }
+    upgrade_item_stack_nbt_in_place(stack, from_ver);
 }
 
 fn set_int_field(entries: &mut Vec<(String, Tag)>, key: &str, val: i32) {
@@ -639,5 +456,99 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_enchantment_lists_chain_explorer_maps_and_auto_upgrades_in_anvil_import() {
+        rine_data::init();
+        // 1. Enchantments list -> flat map + sweeping -> sweeping_edge + explorer maps + chain -> iron_chain.
+        let mut sword = Tag::compound()
+            .with("id", Tag::String("minecraft:chain".into()))
+            .with("Count", Tag::Byte(2))
+            .with(
+                "tag",
+                Tag::compound()
+                    .with("RepairCost", Tag::Int(7))
+                    .with(
+                        "Enchantments",
+                        Tag::List(vec![Tag::compound()
+                            .with("id", Tag::String("minecraft:sweeping".into()))
+                            .with("lvl", Tag::Short(3))]),
+                    ),
+            );
+        upgrade_item_stack_nbt(&mut sword, 3465);
+        assert_eq!(sword.get("id"), Some(&Tag::String("minecraft:iron_chain".into())));
+        assert_eq!(sword.get("count"), Some(&Tag::Int(2)));
+        assert_eq!(
+            sword.get("components").and_then(|c| c.get("minecraft:repair_cost")),
+            Some(&Tag::Int(7))
+        );
+        assert_eq!(
+            sword
+                .get("components")
+                .and_then(|c| c.get("minecraft:enchantments"))
+                .and_then(|e| e.get("minecraft:sweeping_edge")),
+            Some(&Tag::Int(3))
+        );
+        assert_eq!(DataFixers::fix_item_id("minecraft:ocean_explorer_map", 5000), "minecraft:ocean_monument_map");
+
+        // 2. Anvil `import_chunk_nbt` auto-upgrades pre-26.3 chunks (`minecraft:chain` -> `minecraft:iron_chain`,
+        //    void `SkyLight` sections, `blending_data.{densities, biomes}`, `PostProcessing`, `UpgradeData`).
+        let legacy_chunk = Tag::compound()
+            .with("DataVersion", Tag::Int(4000))
+            .with("xPos", Tag::Int(0))
+            .with("zPos", Tag::Int(0))
+            .with("yPos", Tag::Int(-4))
+            .with("Status", Tag::String("minecraft:full".into()))
+            .with("isLightOn", Tag::Byte(1))
+            .with(
+                "sections",
+                Tag::List(vec![
+                    Tag::compound()
+                        .with("Y", Tag::Byte(-5))
+                        .with("SkyLight", Tag::ByteArray(vec![0x77i8; 2048])),
+                    Tag::compound()
+                        .with("Y", Tag::Byte(4))
+                        .with(
+                            "block_states",
+                            Tag::compound().with(
+                                "palette",
+                                Tag::List(vec![Tag::compound().with("Name", Tag::String("minecraft:chain".into()))]),
+                            ),
+                        )
+                        .with("SkyLight", Tag::ByteArray(vec![-1i8; 2048])),
+                    Tag::compound()
+                        .with("Y", Tag::Byte(20))
+                        .with("SkyLight", Tag::ByteArray(vec![-1i8; 2048])),
+                ]),
+            )
+            .with(
+                "blending_data",
+                Tag::compound()
+                    .with("min_section", Tag::Int(-4))
+                    .with("max_section", Tag::Int(20))
+                    .with("densities", Tag::List(vec![Tag::List(vec![Tag::Double(0.25), Tag::Double(-0.5)])]))
+                    .with("biomes", Tag::List(vec![Tag::List(vec![Tag::String("minecraft:plains".into())])])),
+            )
+            .with("PostProcessing", Tag::List(vec![Tag::List(vec![Tag::Short(42)])]))
+            .with("UpgradeData", Tag::compound().with("Sides", Tag::Byte(1)));
+
+        let chunk = crate::anvil::import_chunk_nbt(ChunkPos::new(0, 0), &legacy_chunk).expect("import upgraded chunk");
+        let iron_chain = rine_data::get().blocks.default_state("minecraft:iron_chain");
+        assert_eq!(chunk.get(0, 64, 0), iron_chain, "legacy minecraft:chain upgraded on load");
+        assert!(chunk.sky_light_below.is_some());
+        assert!(chunk.sky_light_above.is_some());
+        let bd = chunk.blending_data.as_ref().expect("blending_data preserved");
+        assert_eq!(bd.densities[0].as_deref(), Some(&[0.25, -0.5][..]));
+        assert_eq!(bd.biomes[0].as_deref(), Some(&["minecraft:plains".to_string()][..]));
+        let exported = crate::anvil::export_chunk_nbt(&chunk);
+        assert!(exported.get("PostProcessing").is_some());
+        assert!(exported.get("UpgradeData").is_some());
+        let round = crate::anvil::import_chunk_nbt(ChunkPos::new(0, 0), &exported).expect("re-import");
+        assert_eq!(round.blending_data, chunk.blending_data);
+        assert_eq!(round.post_processing, chunk.post_processing);
+        assert_eq!(round.upgrade_data, chunk.upgrade_data);
+        assert!(round.sky_light_below.is_some());
+        assert!(round.sky_light_above.is_some());
     }
 }

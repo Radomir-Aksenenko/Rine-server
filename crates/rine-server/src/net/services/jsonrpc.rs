@@ -8,19 +8,24 @@
 //! - `JsonRpcNotificationService` broadcasting all 20 `OutgoingRpcMethods`
 //!   notifications (including periodic `status_heartbeat`).
 
-use crate::net::services::notifications::{NotificationService, ServerNotification};
+use crate::net::services::notifications::{
+    IpBanRef, NotificationService, OperatorRef, PlayerRef, ServerNotification, ServerStatusInfo,
+    UserBanRef,
+};
 use base64::Engine;
 use parking_lot::Mutex;
 use rand::Rng;
 use rine_protocol::crypt::sha1_digest;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
+use uuid::Uuid;
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HTTP_HEADER_BYTES: usize = 65_536;
@@ -42,6 +47,7 @@ pub struct SecurityConfig {
     allowed_origins: HashSet<String>,
     tls_enabled: bool,
     tls_keystore: String,
+    tls_keystore_password: String,
 }
 
 impl SecurityConfig {
@@ -50,6 +56,22 @@ impl SecurityConfig {
         allowed_origins_csv: &str,
         tls_enabled: bool,
         tls_keystore: String,
+    ) -> Self {
+        Self::new_with_tls_password(
+            secret_key,
+            allowed_origins_csv,
+            tls_enabled,
+            tls_keystore,
+            String::new(),
+        )
+    }
+
+    pub fn new_with_tls_password(
+        secret_key: String,
+        allowed_origins_csv: &str,
+        tls_enabled: bool,
+        tls_keystore: String,
+        tls_keystore_password: String,
     ) -> Self {
         let secret = if secret_key.is_empty() {
             Self::generate_secret_key()
@@ -62,7 +84,23 @@ impl SecurityConfig {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .collect();
-        Self { secret_key: secret, allowed_origins, tls_enabled, tls_keystore }
+        let effective_password = if tls_keystore_password.is_empty() {
+            std::env::var("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD").unwrap_or_default()
+        } else {
+            tls_keystore_password
+        };
+        Self {
+            secret_key: secret,
+            allowed_origins,
+            tls_enabled,
+            tls_keystore,
+            tls_keystore_password: effective_password,
+        }
+    }
+
+    pub fn with_tls_password(mut self, password: String) -> Self {
+        self.tls_keystore_password = password;
+        self
     }
 
     /// Vanilla `SecurityConfig.generateSecretKey`: 40-character cryptographically random alphanumeric token.
@@ -87,6 +125,37 @@ impl SecurityConfig {
     #[inline]
     pub fn tls_keystore(&self) -> &str {
         &self.tls_keystore
+    }
+
+    #[inline]
+    pub fn tls_keystore_password(&self) -> &str {
+        &self.tls_keystore_password
+    }
+
+    /// Validates TLS configuration (`DedicatedServer.createSslContext` parity).
+    /// Fails closed when `tls_enabled` is true and keystore is missing or unreadable.
+    pub fn validate_tls(&self) -> Result<(), String> {
+        if !self.tls_enabled {
+            return Ok(());
+        }
+        if self.tls_keystore.trim().is_empty() {
+            return Err(
+                "management-server-tls-enabled is true but management-server-tls-keystore is empty; set management-server-tls-enabled=false or provide a keystore path".into(),
+            );
+        }
+        if !Path::new(&self.tls_keystore).is_file() {
+            return Err(format!(
+                "management-server-tls-keystore '{}' does not exist or is not a file",
+                self.tls_keystore
+            ));
+        }
+        if self.tls_keystore_password.is_empty() {
+            tracing::warn!(
+                "management-server-tls-keystore-password is empty for keystore '{}'; set it in config or MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD",
+                self.tls_keystore
+            );
+        }
+        Ok(())
     }
 
     /// Constant-time API key check matching `AuthenticationHandler.isValidApiKey`.
@@ -141,6 +210,749 @@ pub struct RpcRequest {
     pub method: String,
     pub params: Value,
     pub reply: oneshot::Sender<Result<Value, (i32, String)>>,
+}
+
+/// Vanilla `PlayerDto` input selector (UUID and/or player name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerSelector {
+    pub id: Option<Uuid>,
+    pub name: Option<String>,
+}
+
+/// Vanilla `PlayerService.KickDto`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KickTarget {
+    pub player: PlayerSelector,
+    pub message: Option<String>,
+}
+
+/// Vanilla `BanlistService.UserBanDto` input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BanInput {
+    pub player: PlayerSelector,
+    pub reason: Option<String>,
+    pub source: Option<String>,
+    pub expires: Option<String>,
+}
+
+/// Vanilla `IpBanlistService.IncomingIpBanDto` / `IpBanDto` input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpBanInput {
+    pub player: Option<PlayerSelector>,
+    pub ip: Option<String>,
+    pub reason: Option<String>,
+    pub source: Option<String>,
+    pub expires: Option<String>,
+}
+
+/// Vanilla `OperatorService.OperatorDto` input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorInput {
+    pub player: PlayerSelector,
+    pub permission_level: Option<u8>,
+    pub bypasses_player_limit: Option<bool>,
+}
+
+/// Vanilla `ServerStateService.SystemMessage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemMessageInput {
+    pub message: String,
+    pub overlay: bool,
+    pub receiving_players: Option<Vec<PlayerSelector>>,
+}
+
+/// Vanilla `GameRulesService.GameRuleUpdate` typed entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameRuleEntry {
+    pub key: String,
+    pub value: String,
+    pub rule_type: &'static str,
+}
+
+impl GameRuleEntry {
+    pub fn to_json(&self) -> Value {
+        let typed_val = match self.rule_type {
+            "boolean" => json!(self.value.eq_ignore_ascii_case("true")),
+            "integer" => self
+                .value
+                .parse::<i64>()
+                .map(|n| json!(n))
+                .unwrap_or_else(|_| json!(self.value)),
+            _ => json!(self.value),
+        };
+        json!({ "key": self.key, "value": typed_val, "type": self.rule_type })
+    }
+}
+
+/// Generic mutation operation for allowlist / bans / ip_bans / operators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListOp<T, R = T> {
+    Set(Vec<T>),
+    Add(Vec<T>),
+    Remove(Vec<R>),
+    Clear,
+}
+
+/// Snapshot of all 20 Vanilla `ServerSettingsService` settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerSettingsSnapshot {
+    pub autosave: bool,
+    pub difficulty: String,
+    pub enforce_allowlist: bool,
+    pub use_allowlist: bool,
+    pub max_players: u32,
+    pub pause_when_empty_seconds: i32,
+    pub player_idle_timeout: i32,
+    pub allow_flight: bool,
+    pub motd: String,
+    pub spawn_protection_radius: u32,
+    pub force_game_mode: bool,
+    pub game_mode: String,
+    pub view_distance: u8,
+    pub simulation_distance: u8,
+    pub accept_transfers: bool,
+    pub status_heartbeat_interval: i32,
+    pub operator_user_permission_level: u8,
+    pub hide_online_players: bool,
+    pub status_replies: bool,
+    pub entity_broadcast_range: u32,
+}
+
+impl ServerSettingsSnapshot {
+    pub fn get_json(&self, key: ServerSettingKey) -> Value {
+        match key {
+            ServerSettingKey::Autosave => json!(self.autosave),
+            ServerSettingKey::Difficulty => json!(self.difficulty),
+            ServerSettingKey::EnforceAllowlist => json!(self.enforce_allowlist),
+            ServerSettingKey::UseAllowlist => json!(self.use_allowlist),
+            ServerSettingKey::MaxPlayers => json!(self.max_players),
+            ServerSettingKey::PauseWhenEmptySeconds => json!(self.pause_when_empty_seconds),
+            ServerSettingKey::PlayerIdleTimeout => json!(self.player_idle_timeout),
+            ServerSettingKey::AllowFlight => json!(self.allow_flight),
+            ServerSettingKey::Motd => json!(self.motd),
+            ServerSettingKey::SpawnProtectionRadius => json!(self.spawn_protection_radius),
+            ServerSettingKey::ForceGameMode => json!(self.force_game_mode),
+            ServerSettingKey::GameMode => json!(self.game_mode),
+            ServerSettingKey::ViewDistance => json!(self.view_distance),
+            ServerSettingKey::SimulationDistance => json!(self.simulation_distance),
+            ServerSettingKey::AcceptTransfers => json!(self.accept_transfers),
+            ServerSettingKey::StatusHeartbeatInterval => json!(self.status_heartbeat_interval),
+            ServerSettingKey::OperatorUserPermissionLevel => {
+                json!(self.operator_user_permission_level)
+            }
+            ServerSettingKey::HideOnlinePlayers => json!(self.hide_online_players),
+            ServerSettingKey::StatusReplies => json!(self.status_replies),
+            ServerSettingKey::EntityBroadcastRange => json!(self.entity_broadcast_range),
+        }
+    }
+}
+
+/// Key for all 20 Vanilla `serversettings/*` getters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerSettingKey {
+    Autosave,
+    Difficulty,
+    EnforceAllowlist,
+    UseAllowlist,
+    MaxPlayers,
+    PauseWhenEmptySeconds,
+    PlayerIdleTimeout,
+    AllowFlight,
+    Motd,
+    SpawnProtectionRadius,
+    ForceGameMode,
+    GameMode,
+    ViewDistance,
+    SimulationDistance,
+    AcceptTransfers,
+    StatusHeartbeatInterval,
+    OperatorUserPermissionLevel,
+    HideOnlinePlayers,
+    StatusReplies,
+    EntityBroadcastRange,
+}
+
+/// Validated mutation for all 20 Vanilla `serversettings/*/set` setters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerSettingUpdate {
+    Autosave(bool),
+    Difficulty(String),
+    EnforceAllowlist(bool),
+    UseAllowlist(bool),
+    MaxPlayers(u32),
+    PauseWhenEmptySeconds(i32),
+    PlayerIdleTimeout(i32),
+    AllowFlight(bool),
+    Motd(String),
+    SpawnProtectionRadius(u32),
+    ForceGameMode(bool),
+    GameMode(String),
+    ViewDistance(u8),
+    SimulationDistance(u8),
+    AcceptTransfers(bool),
+    StatusHeartbeatInterval(i32),
+    OperatorUserPermissionLevel(u8),
+    HideOnlinePlayers(bool),
+    StatusReplies(bool),
+    EntityBroadcastRange(u32),
+}
+
+impl ServerSettingUpdate {
+    #[inline]
+    pub const fn key(&self) -> ServerSettingKey {
+        match self {
+            Self::Autosave(_) => ServerSettingKey::Autosave,
+            Self::Difficulty(_) => ServerSettingKey::Difficulty,
+            Self::EnforceAllowlist(_) => ServerSettingKey::EnforceAllowlist,
+            Self::UseAllowlist(_) => ServerSettingKey::UseAllowlist,
+            Self::MaxPlayers(_) => ServerSettingKey::MaxPlayers,
+            Self::PauseWhenEmptySeconds(_) => ServerSettingKey::PauseWhenEmptySeconds,
+            Self::PlayerIdleTimeout(_) => ServerSettingKey::PlayerIdleTimeout,
+            Self::AllowFlight(_) => ServerSettingKey::AllowFlight,
+            Self::Motd(_) => ServerSettingKey::Motd,
+            Self::SpawnProtectionRadius(_) => ServerSettingKey::SpawnProtectionRadius,
+            Self::ForceGameMode(_) => ServerSettingKey::ForceGameMode,
+            Self::GameMode(_) => ServerSettingKey::GameMode,
+            Self::ViewDistance(_) => ServerSettingKey::ViewDistance,
+            Self::SimulationDistance(_) => ServerSettingKey::SimulationDistance,
+            Self::AcceptTransfers(_) => ServerSettingKey::AcceptTransfers,
+            Self::StatusHeartbeatInterval(_) => ServerSettingKey::StatusHeartbeatInterval,
+            Self::OperatorUserPermissionLevel(_) => ServerSettingKey::OperatorUserPermissionLevel,
+            Self::HideOnlinePlayers(_) => ServerSettingKey::HideOnlinePlayers,
+            Self::StatusReplies(_) => ServerSettingKey::StatusReplies,
+            Self::EntityBroadcastRange(_) => ServerSettingKey::EntityBroadcastRange,
+        }
+    }
+}
+
+/// Typed representation of every advertised method in [`INCOMING_RPC_METHODS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcAction {
+    AllowlistGet,
+    AllowlistMutate(ListOp<PlayerSelector>),
+    BansGet,
+    BansMutate(ListOp<BanInput, PlayerSelector>),
+    IpBansGet,
+    IpBansMutate(ListOp<IpBanInput, String>),
+    PlayersGet,
+    PlayersKick(Vec<KickTarget>),
+    OperatorsGet,
+    OperatorsMutate(ListOp<OperatorInput, PlayerSelector>),
+    ServerStatus,
+    ServerSave { flush: bool },
+    ServerStop,
+    ServerSystemMessage(SystemMessageInput),
+    GetSetting(ServerSettingKey),
+    SetSetting(ServerSettingUpdate),
+    GameRulesGet,
+    GameRuleUpdate { key: String, value: String },
+}
+
+/// Narrow backend interface implemented by `Game` to serve all 68 Vanilla JSON-RPC methods.
+pub trait RpcBackend {
+    fn server_status(&self) -> ServerStatusInfo;
+    fn online_players(&self) -> Vec<PlayerRef>;
+    fn kick_players(&mut self, targets: Vec<KickTarget>) -> Vec<PlayerRef>;
+    fn save_server(&mut self, flush: bool) -> bool;
+    fn stop_server(&mut self) -> bool;
+    fn send_system_message(&mut self, msg: SystemMessageInput) -> bool;
+    fn allowlist(&self) -> Vec<PlayerRef>;
+    fn mutate_allowlist(&mut self, op: ListOp<PlayerSelector>) -> Vec<PlayerRef>;
+    fn bans(&self) -> Vec<UserBanRef>;
+    fn mutate_bans(&mut self, op: ListOp<BanInput, PlayerSelector>) -> Vec<UserBanRef>;
+    fn ip_bans(&self) -> Vec<IpBanRef>;
+    fn mutate_ip_bans(&mut self, op: ListOp<IpBanInput, String>) -> Vec<IpBanRef>;
+    fn operators(&self) -> Vec<OperatorRef>;
+    fn mutate_operators(&mut self, op: ListOp<OperatorInput, PlayerSelector>) -> Vec<OperatorRef>;
+    fn settings_snapshot(&self) -> ServerSettingsSnapshot;
+    fn apply_setting(&mut self, update: ServerSettingUpdate) -> Result<ServerSettingsSnapshot, String>;
+    fn game_rules(&self) -> Vec<GameRuleEntry>;
+    fn update_game_rule(&mut self, key: &str, value: &str) -> Result<GameRuleEntry, String>;
+}
+
+fn invalid_params(msg: impl Into<String>) -> (i32, String) {
+    (error_code::INVALID_PARAMS, msg.into())
+}
+
+fn extract_param<'a>(params: &'a Value, field: &str) -> Option<&'a Value> {
+    match params {
+        Value::Array(arr) => arr.first(),
+        Value::Object(map) => map.get(field).or_else(|| {
+            if map.len() == 1 {
+                map.values().next()
+            } else {
+                None
+            }
+        }),
+        Value::Null => None,
+        other => Some(other),
+    }
+}
+
+fn req_bool(params: &Value, field: &str) -> Result<bool, (i32, String)> {
+    extract_param(params, field)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid_params(format!("expected boolean parameter '{field}'")))
+}
+
+fn req_i64(params: &Value, field: &str) -> Result<i64, (i32, String)> {
+    extract_param(params, field)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid_params(format!("expected integer parameter '{field}'")))
+}
+
+fn req_str<'a>(params: &'a Value, field: &str) -> Result<&'a str, (i32, String)> {
+    extract_param(params, field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_params(format!("expected string parameter '{field}'")))
+}
+
+fn req_array<'a>(params: &'a Value, field: &str) -> Result<&'a Vec<Value>, (i32, String)> {
+    match params {
+        Value::Array(arr) => {
+            if let Some(Value::Array(inner)) = arr.first() {
+                Ok(inner)
+            } else {
+                Ok(arr)
+            }
+        }
+        Value::Object(map) => map
+            .get(field)
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_params(format!("expected array parameter '{field}'"))),
+        _ => Err(invalid_params(format!("expected array parameter '{field}'"))),
+    }
+}
+
+fn parse_player_selector(v: &Value) -> Result<PlayerSelector, (i32, String)> {
+    if let Some(s) = v.as_str() {
+        return if let Ok(id) = Uuid::parse_str(s) {
+            Ok(PlayerSelector { id: Some(id), name: None })
+        } else {
+            Ok(PlayerSelector { id: None, name: Some(s.to_string()) })
+        };
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| invalid_params("expected player object"))?;
+    let id = match obj.get("id").and_then(Value::as_str) {
+        Some(raw) if !raw.is_empty() => Some(
+            Uuid::parse_str(raw)
+                .map_err(|_| invalid_params(format!("invalid player UUID: {raw}")))?,
+        ),
+        _ => None,
+    };
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if id.is_none() && name.is_none() {
+        return Err(invalid_params("player selector requires 'id' or 'name'"));
+    }
+    Ok(PlayerSelector { id, name })
+}
+
+fn parse_message_str(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        return Some(s.to_string());
+    }
+    v.as_object().and_then(|o| {
+        o.get("literal")
+            .or_else(|| o.get("text"))
+            .or_else(|| o.get("translatable"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    })
+}
+
+fn parse_player_list(params: &Value, field: &str) -> Result<Vec<PlayerSelector>, (i32, String)> {
+    req_array(params, field)?
+        .iter()
+        .map(parse_player_selector)
+        .collect()
+}
+
+fn parse_ban_list(params: &Value, field: &str) -> Result<Vec<BanInput>, (i32, String)> {
+    req_array(params, field)?
+        .iter()
+        .map(|v| {
+            let obj = v.as_object().ok_or_else(|| invalid_params("expected ban object"))?;
+            let player_val = obj
+                .get("player")
+                .ok_or_else(|| invalid_params("ban entry missing 'player'"))?;
+            Ok(BanInput {
+                player: parse_player_selector(player_val)?,
+                reason: obj.get("reason").and_then(Value::as_str).map(ToString::to_string),
+                source: obj.get("source").and_then(Value::as_str).map(ToString::to_string),
+                expires: obj.get("expires").and_then(Value::as_str).map(ToString::to_string),
+            })
+        })
+        .collect()
+}
+
+fn parse_ip_ban_list(params: &Value, field: &str) -> Result<Vec<IpBanInput>, (i32, String)> {
+    req_array(params, field)?
+        .iter()
+        .map(|v| {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| invalid_params("expected ip ban object"))?;
+            let player = match obj.get("player") {
+                Some(pv) if !pv.is_null() => Some(parse_player_selector(pv)?),
+                _ => None,
+            };
+            let ip = obj
+                .get("ip")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if player.is_none() && ip.is_none() {
+                return Err(invalid_params("ip ban requires 'ip' or 'player'"));
+            }
+            Ok(IpBanInput {
+                player,
+                ip,
+                reason: obj.get("reason").and_then(Value::as_str).map(ToString::to_string),
+                source: obj.get("source").and_then(Value::as_str).map(ToString::to_string),
+                expires: obj.get("expires").and_then(Value::as_str).map(ToString::to_string),
+            })
+        })
+        .collect()
+}
+
+fn parse_operator_list(params: &Value, field: &str) -> Result<Vec<OperatorInput>, (i32, String)> {
+    req_array(params, field)?
+        .iter()
+        .map(|v| {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| invalid_params("expected operator object"))?;
+            let player_val = obj
+                .get("player")
+                .ok_or_else(|| invalid_params("operator entry missing 'player'"))?;
+            let permission_level = obj
+                .get("permissionLevel")
+                .and_then(Value::as_u64)
+                .map(|n| n.min(4) as u8);
+            let bypasses_player_limit = obj.get("bypassesPlayerLimit").and_then(Value::as_bool);
+            Ok(OperatorInput {
+                player: parse_player_selector(player_val)?,
+                permission_level,
+                bypasses_player_limit,
+            })
+        })
+        .collect()
+}
+
+fn parse_kick_list(params: &Value, field: &str) -> Result<Vec<KickTarget>, (i32, String)> {
+    req_array(params, field)?
+        .iter()
+        .map(|v| {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| invalid_params("expected kick object"))?;
+            let player_val = obj
+                .get("player")
+                .ok_or_else(|| invalid_params("kick entry missing 'player'"))?;
+            let message = obj.get("message").and_then(parse_message_str);
+            Ok(KickTarget { player: parse_player_selector(player_val)?, message })
+        })
+        .collect()
+}
+
+fn parse_system_message(params: &Value) -> Result<SystemMessageInput, (i32, String)> {
+    let target = extract_param(params, "message").unwrap_or(params);
+    if let Some(s) = target.as_str() {
+        return Ok(SystemMessageInput {
+            message: s.to_string(),
+            overlay: false,
+            receiving_players: None,
+        });
+    }
+    let obj = target
+        .as_object()
+        .ok_or_else(|| invalid_params("expected system message string or object"))?;
+    let message = obj
+        .get("message")
+        .and_then(parse_message_str)
+        .or_else(|| parse_message_str(target))
+        .ok_or_else(|| invalid_params("missing system message text"))?;
+    let overlay = obj.get("overlay").and_then(Value::as_bool).unwrap_or(false);
+    let receiving_players = match obj.get("receivingPlayers").and_then(Value::as_array) {
+        Some(arr) => {
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                list.push(parse_player_selector(item)?);
+            }
+            Some(list)
+        }
+        None => None,
+    };
+    Ok(SystemMessageInput { message, overlay, receiving_players })
+}
+
+fn parse_gamerule_update(params: &Value) -> Result<(String, String), (i32, String)> {
+    let target = extract_param(params, "gamerule").unwrap_or(params);
+    let obj = target
+        .as_object()
+        .ok_or_else(|| invalid_params("expected gamerule object"))?;
+    let key = obj
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid_params("gamerule update missing 'key'"))?
+        .to_string();
+    let val_node = obj
+        .get("value")
+        .ok_or_else(|| invalid_params("gamerule update missing 'value'"))?;
+    let value = match val_node {
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return Err(invalid_params("invalid gamerule value")),
+    };
+    Ok((key, value))
+}
+
+/// Parses any of the 68 advertised Vanilla JSON-RPC 2.0 methods into a typed [`RpcAction`].
+pub fn parse_rpc_action(method: &str, params: &Value) -> Result<RpcAction, (i32, String)> {
+    let m = method.strip_prefix("minecraft:").unwrap_or(method);
+    match m {
+        "allowlist" => Ok(RpcAction::AllowlistGet),
+        "allowlist/set" => Ok(RpcAction::AllowlistMutate(ListOp::Set(parse_player_list(params, "players")?))),
+        "allowlist/add" => Ok(RpcAction::AllowlistMutate(ListOp::Add(parse_player_list(params, "add")?))),
+        "allowlist/remove" => Ok(RpcAction::AllowlistMutate(ListOp::Remove(parse_player_list(params, "remove")?))),
+        "allowlist/clear" => Ok(RpcAction::AllowlistMutate(ListOp::Clear)),
+
+        "bans" => Ok(RpcAction::BansGet),
+        "bans/set" => Ok(RpcAction::BansMutate(ListOp::Set(parse_ban_list(params, "bans")?))),
+        "bans/add" => Ok(RpcAction::BansMutate(ListOp::Add(parse_ban_list(params, "add")?))),
+        "bans/remove" => Ok(RpcAction::BansMutate(ListOp::Remove(parse_player_list(params, "remove")?))),
+        "bans/clear" => Ok(RpcAction::BansMutate(ListOp::Clear)),
+
+        "ip_bans" => Ok(RpcAction::IpBansGet),
+        "ip_bans/set" => Ok(RpcAction::IpBansMutate(ListOp::Set(parse_ip_ban_list(params, "banlist")?))),
+        "ip_bans/add" => Ok(RpcAction::IpBansMutate(ListOp::Add(parse_ip_ban_list(params, "add")?))),
+        "ip_bans/remove" => {
+            let ips = req_array(params, "ip")?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .ok_or_else(|| invalid_params("expected IP string"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(RpcAction::IpBansMutate(ListOp::Remove(ips)))
+        }
+        "ip_bans/clear" => Ok(RpcAction::IpBansMutate(ListOp::Clear)),
+
+        "players" => Ok(RpcAction::PlayersGet),
+        "players/kick" => Ok(RpcAction::PlayersKick(parse_kick_list(params, "kick")?)),
+
+        "operators" => Ok(RpcAction::OperatorsGet),
+        "operators/set" => Ok(RpcAction::OperatorsMutate(ListOp::Set(parse_operator_list(params, "operators")?))),
+        "operators/add" => Ok(RpcAction::OperatorsMutate(ListOp::Add(parse_operator_list(params, "add")?))),
+        "operators/remove" => Ok(RpcAction::OperatorsMutate(ListOp::Remove(parse_player_list(params, "remove")?))),
+        "operators/clear" => Ok(RpcAction::OperatorsMutate(ListOp::Clear)),
+
+        "server/status" => Ok(RpcAction::ServerStatus),
+        "server/save" => {
+            let flush = extract_param(params, "flush")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(RpcAction::ServerSave { flush })
+        }
+        "server/stop" => Ok(RpcAction::ServerStop),
+        "server/system_message" => Ok(RpcAction::ServerSystemMessage(parse_system_message(params)?)),
+
+        "serversettings/autosave" => Ok(RpcAction::GetSetting(ServerSettingKey::Autosave)),
+        "serversettings/autosave/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::Autosave(req_bool(params, "enable")?))),
+        "serversettings/difficulty" => Ok(RpcAction::GetSetting(ServerSettingKey::Difficulty)),
+        "serversettings/difficulty/set" => {
+            let raw = req_str(params, "difficulty")?.trim().to_ascii_lowercase();
+            let norm = match raw.as_str() {
+                "peaceful" | "easy" | "normal" | "hard" => raw,
+                _ => return Err(invalid_params(format!("invalid difficulty: {raw}"))),
+            };
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::Difficulty(norm)))
+        }
+        "serversettings/enforce_allowlist" => Ok(RpcAction::GetSetting(ServerSettingKey::EnforceAllowlist)),
+        "serversettings/enforce_allowlist/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::EnforceAllowlist(req_bool(params, "enforce")?))),
+        "serversettings/use_allowlist" => Ok(RpcAction::GetSetting(ServerSettingKey::UseAllowlist)),
+        "serversettings/use_allowlist/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::UseAllowlist(req_bool(params, "use")?))),
+        "serversettings/max_players" => Ok(RpcAction::GetSetting(ServerSettingKey::MaxPlayers)),
+        "serversettings/max_players/set" => {
+            let n = req_i64(params, "max")?;
+            if n < 0 || n > u32::MAX as i64 {
+                return Err(invalid_params("max_players out of range"));
+            }
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::MaxPlayers(n as u32)))
+        }
+        "serversettings/pause_when_empty_seconds" => Ok(RpcAction::GetSetting(ServerSettingKey::PauseWhenEmptySeconds)),
+        "serversettings/pause_when_empty_seconds/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::PauseWhenEmptySeconds(req_i64(params, "seconds")? as i32))),
+        "serversettings/player_idle_timeout" => Ok(RpcAction::GetSetting(ServerSettingKey::PlayerIdleTimeout)),
+        "serversettings/player_idle_timeout/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::PlayerIdleTimeout(req_i64(params, "seconds")? as i32))),
+        "serversettings/allow_flight" => Ok(RpcAction::GetSetting(ServerSettingKey::AllowFlight)),
+        "serversettings/allow_flight/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::AllowFlight(req_bool(params, "allow")?))),
+        "serversettings/motd" => Ok(RpcAction::GetSetting(ServerSettingKey::Motd)),
+        "serversettings/motd/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::Motd(req_str(params, "message")?.to_string()))),
+        "serversettings/spawn_protection_radius" => Ok(RpcAction::GetSetting(ServerSettingKey::SpawnProtectionRadius)),
+        "serversettings/spawn_protection_radius/set" => {
+            let n = req_i64(params, "radius")?;
+            if n < 0 {
+                return Err(invalid_params("spawn_protection_radius must be >= 0"));
+            }
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::SpawnProtectionRadius(n as u32)))
+        }
+        "serversettings/force_game_mode" => Ok(RpcAction::GetSetting(ServerSettingKey::ForceGameMode)),
+        "serversettings/force_game_mode/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::ForceGameMode(req_bool(params, "force")?))),
+        "serversettings/game_mode" => Ok(RpcAction::GetSetting(ServerSettingKey::GameMode)),
+        "serversettings/game_mode/set" => {
+            let raw = req_str(params, "mode")?.trim().to_ascii_lowercase();
+            let norm = match raw.as_str() {
+                "survival" | "creative" | "adventure" | "spectator" => raw,
+                _ => return Err(invalid_params(format!("invalid game_mode: {raw}"))),
+            };
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::GameMode(norm)))
+        }
+        "serversettings/view_distance" => Ok(RpcAction::GetSetting(ServerSettingKey::ViewDistance)),
+        "serversettings/view_distance/set" => {
+            let n = req_i64(params, "distance")?.clamp(2, 32) as u8;
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::ViewDistance(n)))
+        }
+        "serversettings/simulation_distance" => Ok(RpcAction::GetSetting(ServerSettingKey::SimulationDistance)),
+        "serversettings/simulation_distance/set" => {
+            let n = req_i64(params, "distance")?.clamp(2, 32) as u8;
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::SimulationDistance(n)))
+        }
+        "serversettings/accept_transfers" => Ok(RpcAction::GetSetting(ServerSettingKey::AcceptTransfers)),
+        "serversettings/accept_transfers/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::AcceptTransfers(req_bool(params, "accept")?))),
+        "serversettings/status_heartbeat_interval" => Ok(RpcAction::GetSetting(ServerSettingKey::StatusHeartbeatInterval)),
+        "serversettings/status_heartbeat_interval/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::StatusHeartbeatInterval(req_i64(params, "seconds")? as i32))),
+        "serversettings/operator_user_permission_level" => Ok(RpcAction::GetSetting(ServerSettingKey::OperatorUserPermissionLevel)),
+        "serversettings/operator_user_permission_level/set" => {
+            let n = req_i64(params, "level")?;
+            if !(0..=4).contains(&n) {
+                return Err(invalid_params("operator_user_permission_level must be 0..=4"));
+            }
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::OperatorUserPermissionLevel(n as u8)))
+        }
+        "serversettings/hide_online_players" => Ok(RpcAction::GetSetting(ServerSettingKey::HideOnlinePlayers)),
+        "serversettings/hide_online_players/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::HideOnlinePlayers(req_bool(params, "hide")?))),
+        "serversettings/status_replies" => Ok(RpcAction::GetSetting(ServerSettingKey::StatusReplies)),
+        "serversettings/status_replies/set" => Ok(RpcAction::SetSetting(ServerSettingUpdate::StatusReplies(req_bool(params, "enable")?))),
+        "serversettings/entity_broadcast_range" => Ok(RpcAction::GetSetting(ServerSettingKey::EntityBroadcastRange)),
+        "serversettings/entity_broadcast_range/set" => {
+            let n = req_i64(params, "percentage_points")?.clamp(10, 1000) as u32;
+            Ok(RpcAction::SetSetting(ServerSettingUpdate::EntityBroadcastRange(n)))
+        }
+
+        "gamerules" => Ok(RpcAction::GameRulesGet),
+        "gamerules/update" => {
+            let (key, value) = parse_gamerule_update(params)?;
+            Ok(RpcAction::GameRuleUpdate { key, value })
+        }
+
+        _ => Err((error_code::METHOD_NOT_FOUND, format!("Method not found: {method}"))),
+    }
+}
+
+/// Executes a parsed [`RpcAction`] against any [`RpcBackend`] and returns the JSON-RPC result value.
+pub fn execute_rpc_action<B: RpcBackend>(
+    action: RpcAction,
+    backend: &mut B,
+) -> Result<Value, (i32, String)> {
+    match action {
+        RpcAction::AllowlistGet => Ok(Value::Array(
+            backend.allowlist().iter().map(PlayerRef::to_json).collect(),
+        )),
+        RpcAction::AllowlistMutate(op) => Ok(Value::Array(
+            backend
+                .mutate_allowlist(op)
+                .iter()
+                .map(PlayerRef::to_json)
+                .collect(),
+        )),
+        RpcAction::BansGet => Ok(Value::Array(
+            backend.bans().iter().map(UserBanRef::to_json).collect(),
+        )),
+        RpcAction::BansMutate(op) => Ok(Value::Array(
+            backend
+                .mutate_bans(op)
+                .iter()
+                .map(UserBanRef::to_json)
+                .collect(),
+        )),
+        RpcAction::IpBansGet => Ok(Value::Array(
+            backend.ip_bans().iter().map(IpBanRef::to_json).collect(),
+        )),
+        RpcAction::IpBansMutate(op) => Ok(Value::Array(
+            backend
+                .mutate_ip_bans(op)
+                .iter()
+                .map(IpBanRef::to_json)
+                .collect(),
+        )),
+        RpcAction::PlayersGet => Ok(Value::Array(
+            backend
+                .online_players()
+                .iter()
+                .map(PlayerRef::to_json)
+                .collect(),
+        )),
+        RpcAction::PlayersKick(targets) => Ok(Value::Array(
+            backend
+                .kick_players(targets)
+                .iter()
+                .map(PlayerRef::to_json)
+                .collect(),
+        )),
+        RpcAction::OperatorsGet => Ok(Value::Array(
+            backend
+                .operators()
+                .iter()
+                .map(OperatorRef::to_json)
+                .collect(),
+        )),
+        RpcAction::OperatorsMutate(op) => Ok(Value::Array(
+            backend
+                .mutate_operators(op)
+                .iter()
+                .map(OperatorRef::to_json)
+                .collect(),
+        )),
+        RpcAction::ServerStatus => Ok(backend.server_status().to_json()),
+        RpcAction::ServerSave { flush } => Ok(json!(backend.save_server(flush))),
+        RpcAction::ServerStop => Ok(json!(backend.stop_server())),
+        RpcAction::ServerSystemMessage(msg) => Ok(json!(backend.send_system_message(msg))),
+        RpcAction::GetSetting(key) => Ok(backend.settings_snapshot().get_json(key)),
+        RpcAction::SetSetting(update) => {
+            let key = update.key();
+            let snap = backend
+                .apply_setting(update)
+                .map_err(|e| (error_code::INVALID_PARAMS, e))?;
+            Ok(snap.get_json(key))
+        }
+        RpcAction::GameRulesGet => Ok(Value::Array(
+            backend
+                .game_rules()
+                .iter()
+                .map(GameRuleEntry::to_json)
+                .collect(),
+        )),
+        RpcAction::GameRuleUpdate { key, value } => backend
+            .update_game_rule(&key, &value)
+            .map(|entry| entry.to_json())
+            .map_err(|e| (error_code::INVALID_PARAMS, e)),
+    }
+}
+
+/// Parses, executes, and replies to a single [`RpcRequest`] in one call from `Game::process_net_requests`.
+pub fn dispatch_rpc_with<B: RpcBackend>(req: RpcRequest, backend: &mut B) {
+    let res = parse_rpc_action(&req.method, &req.params)
+        .and_then(|action| execute_rpc_action(action, backend));
+    let _ = req.reply.send(res);
 }
 
 /// Registered Vanilla 26.3 `IncomingRpcMethods` catalog for `rpc.discover`.
@@ -267,10 +1079,15 @@ impl ManagementServer {
         wake: crossbeam_channel::Sender<()>,
         running: Arc<AtomicBool>,
     ) -> std::io::Result<Arc<Self>> {
+        if let Err(msg) = security.validate_tls() {
+            tracing::error!("Management server TLS configuration invalid: {msg}");
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
+        }
         if security.tls_enabled() && !security.tls_keystore().is_empty() {
             tracing::info!(
-                "Management server TLS keystore configured at '{}' (plain WS listener active unless external TLS terminator wraps socket)",
-                security.tls_keystore()
+                "Management server TLS keystore validated at '{}' (password configured={}; plain WS listener active unless external TLS terminator wraps socket)",
+                security.tls_keystore(),
+                !security.tls_keystore_password().is_empty()
             );
         }
         let listener = TcpListener::bind((host, port)).await?;
@@ -741,5 +1558,287 @@ mod tests {
             frame.push(b ^ mask[i & 3]);
         }
         stream.write_all(&frame).await.unwrap();
+    }
+
+    struct MockBackend {
+        settings: ServerSettingsSnapshot,
+        allowlist: Vec<PlayerRef>,
+        bans: Vec<UserBanRef>,
+        ip_bans: Vec<IpBanRef>,
+        ops: Vec<OperatorRef>,
+        rules: Vec<GameRuleEntry>,
+        saved: bool,
+        stopped: bool,
+        last_sys_msg: Option<String>,
+    }
+
+    impl Default for MockBackend {
+        fn default() -> Self {
+            Self {
+                settings: ServerSettingsSnapshot {
+                    autosave: true,
+                    difficulty: "easy".into(),
+                    enforce_allowlist: false,
+                    use_allowlist: false,
+                    max_players: 20,
+                    pause_when_empty_seconds: 60,
+                    player_idle_timeout: 0,
+                    allow_flight: false,
+                    motd: "A Minecraft Server".into(),
+                    spawn_protection_radius: 16,
+                    force_game_mode: false,
+                    game_mode: "survival".into(),
+                    view_distance: 10,
+                    simulation_distance: 10,
+                    accept_transfers: false,
+                    status_heartbeat_interval: 0,
+                    operator_user_permission_level: 4,
+                    hide_online_players: false,
+                    status_replies: true,
+                    entity_broadcast_range: 100,
+                },
+                allowlist: Vec::new(),
+                bans: Vec::new(),
+                ip_bans: Vec::new(),
+                ops: Vec::new(),
+                rules: vec![GameRuleEntry {
+                    key: "minecraft:do_daylight_cycle".into(),
+                    value: "true".into(),
+                    rule_type: "boolean",
+                }],
+                saved: false,
+                stopped: false,
+                last_sys_msg: None,
+            }
+        }
+    }
+
+    impl RpcBackend for MockBackend {
+        fn server_status(&self) -> ServerStatusInfo {
+            ServerStatusInfo {
+                started: true,
+                players: Vec::new(),
+                version_name: "26.3".into(),
+                protocol: 777,
+            }
+        }
+        fn online_players(&self) -> Vec<PlayerRef> { Vec::new() }
+        fn kick_players(&mut self, targets: Vec<KickTarget>) -> Vec<PlayerRef> {
+            targets
+                .into_iter()
+                .map(|t| PlayerRef {
+                    id: t.player.id.unwrap_or_else(Uuid::nil),
+                    name: t.player.name.unwrap_or_else(|| "kicked".into()),
+                })
+                .collect()
+        }
+        fn save_server(&mut self, _flush: bool) -> bool { self.saved = true; true }
+        fn stop_server(&mut self) -> bool { self.stopped = true; true }
+        fn send_system_message(&mut self, msg: SystemMessageInput) -> bool {
+            self.last_sys_msg = Some(msg.message);
+            true
+        }
+        fn allowlist(&self) -> Vec<PlayerRef> { self.allowlist.clone() }
+        fn mutate_allowlist(&mut self, op: ListOp<PlayerSelector>) -> Vec<PlayerRef> {
+            match op {
+                ListOp::Clear => self.allowlist.clear(),
+                ListOp::Set(v) | ListOp::Add(v) => {
+                    for p in v {
+                        self.allowlist.push(PlayerRef {
+                            id: p.id.unwrap_or_else(Uuid::nil),
+                            name: p.name.unwrap_or_default(),
+                        });
+                    }
+                }
+                ListOp::Remove(v) => {
+                    for p in v {
+                        self.allowlist.retain(|e| Some(&e.name) != p.name.as_ref());
+                    }
+                }
+            }
+            self.allowlist.clone()
+        }
+        fn bans(&self) -> Vec<UserBanRef> { self.bans.clone() }
+        fn mutate_bans(&mut self, op: ListOp<BanInput, PlayerSelector>) -> Vec<UserBanRef> {
+            match op {
+                ListOp::Clear => self.bans.clear(),
+                ListOp::Set(v) | ListOp::Add(v) => {
+                    for b in v {
+                        self.bans.push(UserBanRef {
+                            player: PlayerRef {
+                                id: b.player.id.unwrap_or_else(Uuid::nil),
+                                name: b.player.name.unwrap_or_default(),
+                            },
+                            reason: b.reason,
+                            source: b.source.unwrap_or_else(|| "Management server".into()),
+                            expires: b.expires,
+                        });
+                    }
+                }
+                ListOp::Remove(_) => self.bans.clear(),
+            }
+            self.bans.clone()
+        }
+        fn ip_bans(&self) -> Vec<IpBanRef> { self.ip_bans.clone() }
+        fn mutate_ip_bans(&mut self, op: ListOp<IpBanInput, String>) -> Vec<IpBanRef> {
+            match op {
+                ListOp::Clear => self.ip_bans.clear(),
+                ListOp::Set(v) | ListOp::Add(v) => {
+                    for b in v {
+                        if let Some(ip) = b.ip {
+                            self.ip_bans.push(IpBanRef {
+                                ip,
+                                reason: b.reason,
+                                source: b.source.unwrap_or_else(|| "Management server".into()),
+                                expires: b.expires,
+                            });
+                        }
+                    }
+                }
+                ListOp::Remove(ips) => self.ip_bans.retain(|e| !ips.contains(&e.ip)),
+            }
+            self.ip_bans.clone()
+        }
+        fn operators(&self) -> Vec<OperatorRef> { self.ops.clone() }
+        fn mutate_operators(&mut self, op: ListOp<OperatorInput, PlayerSelector>) -> Vec<OperatorRef> {
+            match op {
+                ListOp::Clear => self.ops.clear(),
+                ListOp::Set(v) | ListOp::Add(v) => {
+                    for o in v {
+                        self.ops.push(OperatorRef {
+                            player: PlayerRef {
+                                id: o.player.id.unwrap_or_else(Uuid::nil),
+                                name: o.player.name.unwrap_or_default(),
+                            },
+                            permission_level: o.permission_level.unwrap_or(4),
+                            bypasses_player_limit: o.bypasses_player_limit.unwrap_or(false),
+                        });
+                    }
+                }
+                ListOp::Remove(_) => self.ops.clear(),
+            }
+            self.ops.clone()
+        }
+        fn settings_snapshot(&self) -> ServerSettingsSnapshot { self.settings.clone() }
+        fn apply_setting(&mut self, update: ServerSettingUpdate) -> Result<ServerSettingsSnapshot, String> {
+            match update {
+                ServerSettingUpdate::Autosave(v) => self.settings.autosave = v,
+                ServerSettingUpdate::Difficulty(v) => self.settings.difficulty = v,
+                ServerSettingUpdate::EnforceAllowlist(v) => self.settings.enforce_allowlist = v,
+                ServerSettingUpdate::UseAllowlist(v) => self.settings.use_allowlist = v,
+                ServerSettingUpdate::MaxPlayers(v) => self.settings.max_players = v,
+                ServerSettingUpdate::PauseWhenEmptySeconds(v) => self.settings.pause_when_empty_seconds = v,
+                ServerSettingUpdate::PlayerIdleTimeout(v) => self.settings.player_idle_timeout = v,
+                ServerSettingUpdate::AllowFlight(v) => self.settings.allow_flight = v,
+                ServerSettingUpdate::Motd(v) => self.settings.motd = v,
+                ServerSettingUpdate::SpawnProtectionRadius(v) => self.settings.spawn_protection_radius = v,
+                ServerSettingUpdate::ForceGameMode(v) => self.settings.force_game_mode = v,
+                ServerSettingUpdate::GameMode(v) => self.settings.game_mode = v,
+                ServerSettingUpdate::ViewDistance(v) => self.settings.view_distance = v,
+                ServerSettingUpdate::SimulationDistance(v) => self.settings.simulation_distance = v,
+                ServerSettingUpdate::AcceptTransfers(v) => self.settings.accept_transfers = v,
+                ServerSettingUpdate::StatusHeartbeatInterval(v) => self.settings.status_heartbeat_interval = v,
+                ServerSettingUpdate::OperatorUserPermissionLevel(v) => self.settings.operator_user_permission_level = v,
+                ServerSettingUpdate::HideOnlinePlayers(v) => self.settings.hide_online_players = v,
+                ServerSettingUpdate::StatusReplies(v) => self.settings.status_replies = v,
+                ServerSettingUpdate::EntityBroadcastRange(v) => self.settings.entity_broadcast_range = v,
+            }
+            Ok(self.settings.clone())
+        }
+        fn game_rules(&self) -> Vec<GameRuleEntry> { self.rules.clone() }
+        fn update_game_rule(&mut self, key: &str, value: &str) -> Result<GameRuleEntry, String> {
+            let entry = GameRuleEntry {
+                key: key.to_string(),
+                value: value.to_string(),
+                rule_type: "boolean",
+            };
+            self.rules = vec![entry.clone()];
+            Ok(entry)
+        }
+    }
+
+    #[test]
+    fn all_advertised_rpc_methods_dispatch_cleanly_and_tls_validation_enforces_keystore() {
+        let mut backend = MockBackend::default();
+        let sample_params = |m: &str| -> Value {
+            match m {
+                "allowlist/set" => json!({"players": [{"name": "Steve"}]}),
+                "allowlist/add" => json!({"add": [{"name": "Alex"}]}),
+                "allowlist/remove" => json!({"remove": [{"name": "Alex"}]}),
+                "bans/set" => json!({"bans": [{"player": {"name": "Griefer"}, "reason": "bad"}]}),
+                "bans/add" => json!({"add": [{"player": {"name": "Griefer2"}}]}),
+                "bans/remove" => json!({"remove": [{"name": "Griefer"}]}),
+                "ip_bans/set" => json!({"banlist": [{"ip": "198.51.100.1"}]}),
+                "ip_bans/add" => json!({"add": [{"ip": "198.51.100.2", "reason": "spam"}]}),
+                "ip_bans/remove" => json!({"ip": ["198.51.100.2"]}),
+                "players/kick" => json!({"kick": [{"player": {"name": "Steve"}, "message": "bye"}]}),
+                "operators/set" => json!({"operators": [{"player": {"name": "Admin"}, "permissionLevel": 4}]}),
+                "operators/add" => json!({"add": [{"player": {"name": "Mod"}, "permissionLevel": 2}]}),
+                "operators/remove" => json!({"remove": [{"name": "Mod"}]}),
+                "server/save" => json!({"flush": true}),
+                "server/system_message" => json!({"message": {"message": "hello", "overlay": false}}),
+                "serversettings/autosave/set" => json!({"enable": false}),
+                "serversettings/difficulty/set" => json!({"difficulty": "hard"}),
+                "serversettings/enforce_allowlist/set" => json!({"enforce": true}),
+                "serversettings/use_allowlist/set" => json!({"use": true}),
+                "serversettings/max_players/set" => json!({"max": 42}),
+                "serversettings/pause_when_empty_seconds/set" => json!({"seconds": 30}),
+                "serversettings/player_idle_timeout/set" => json!({"seconds": 15}),
+                "serversettings/allow_flight/set" => json!({"allow": true}),
+                "serversettings/motd/set" => json!({"message": "New MOTD"}),
+                "serversettings/spawn_protection_radius/set" => json!({"radius": 8}),
+                "serversettings/force_game_mode/set" => json!({"force": true}),
+                "serversettings/game_mode/set" => json!({"mode": "creative"}),
+                "serversettings/view_distance/set" => json!({"distance": 12}),
+                "serversettings/simulation_distance/set" => json!({"distance": 8}),
+                "serversettings/accept_transfers/set" => json!({"accept": true}),
+                "serversettings/status_heartbeat_interval/set" => json!({"seconds": 10}),
+                "serversettings/operator_user_permission_level/set" => json!({"level": 3}),
+                "serversettings/hide_online_players/set" => json!({"hide": true}),
+                "serversettings/status_replies/set" => json!({"enable": false}),
+                "serversettings/entity_broadcast_range/set" => json!({"percentage_points": 125}),
+                "gamerules/update" => json!({"gamerule": {"key": "minecraft:do_daylight_cycle", "value": false}}),
+                _ => Value::Null,
+            }
+        };
+
+        for &(method, _) in INCOMING_RPC_METHODS {
+            let action = parse_rpc_action(method, &sample_params(method))
+                .unwrap_or_else(|e| panic!("failed to parse {method}: {e:?}"));
+            let val = execute_rpc_action(action, &mut backend)
+                .unwrap_or_else(|e| panic!("failed to execute {method}: {e:?}"));
+            assert!(!val.is_null(), "method {method} returned null");
+        }
+        assert_eq!(backend.settings.difficulty, "hard");
+        assert_eq!(backend.settings.max_players, 42);
+        assert_eq!(backend.settings.game_mode, "creative");
+        assert_eq!(backend.settings.entity_broadcast_range, 125);
+        assert!(backend.saved && backend.stopped);
+
+        // TLS validation: enabled with empty/missing keystore must fail; disabled succeeds; valid file succeeds
+        let bad_empty = SecurityConfig::new_with_tls_password("k".into(), "", true, String::new(), "pw".into());
+        assert!(bad_empty.validate_tls().is_err());
+
+        let bad_missing = SecurityConfig::new_with_tls_password(
+            "k".into(),
+            "",
+            true,
+            "nonexistent_keystore_file_12345.p12".into(),
+            "pw".into(),
+        );
+        assert!(bad_missing.validate_tls().is_err());
+
+        let tmp = std::env::temp_dir().join(format!("rine_tls_ks_{}.p12", std::process::id()));
+        std::fs::write(&tmp, b"dummy").unwrap();
+        let good_tls = SecurityConfig::new_with_tls_password(
+            "k".into(),
+            "",
+            true,
+            tmp.to_string_lossy().into_owned(),
+            "topsecret".into(),
+        );
+        assert_eq!(good_tls.tls_keystore_password(), "topsecret");
+        assert!(good_tls.validate_tls().is_ok());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

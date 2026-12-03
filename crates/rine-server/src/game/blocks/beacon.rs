@@ -272,6 +272,8 @@ pub struct BeaconTickOut {
     pub activated: bool,
     pub deactivated: bool,
     pub changed: bool,
+    /// True when `C_BLOCK_ENTITY_DATA` should be broadcast to chunk viewers (levels or powers changed).
+    pub sync_block_entity: bool,
     pub levels: i32,
     pub primary: Option<u8>,
     pub secondary: Option<u8>,
@@ -296,6 +298,7 @@ pub struct Beacon {
     synced_levels: i32,
     synced_primary: Option<u8>,
     synced_secondary: Option<u8>,
+    be_data_dirty: bool,
 }
 
 impl Default for Beacon {
@@ -317,6 +320,7 @@ impl Beacon {
             synced_levels: 0,
             synced_primary: None,
             synced_secondary: None,
+            be_data_dirty: false,
         }
     }
 
@@ -354,9 +358,35 @@ impl Beacon {
     /// Returns `true` when `SoundEvents.BEACON_POWER_SELECT` should be played (`!beamSections.isEmpty()`).
     pub fn set_effects(&mut self, primary: Option<u8>, secondary: Option<u8>) -> bool {
         let play_select = self.beam_clear;
-        self.primary_power = filter_effect(primary);
-        self.secondary_power = filter_effect(secondary);
+        let next_primary = filter_effect(primary);
+        let next_secondary = filter_effect(secondary);
+        if next_primary != self.primary_power || next_secondary != self.secondary_power {
+            self.be_data_dirty = true;
+        }
+        self.primary_power = next_primary;
+        self.secondary_power = next_secondary;
         play_select
+    }
+
+    /// Returns and clears the dirty flag indicating `C_BLOCK_ENTITY_DATA` should be broadcast.
+    #[inline]
+    pub fn take_be_data_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.be_data_dirty, false)
+    }
+
+    /// Encodes `BeaconBlockEntity.getUpdateTag()` (`primary_effect`, `secondary_effect`, `Levels`).
+    pub fn to_update_nbt(&self) -> Tag {
+        let mut tag = Tag::compound();
+        self.write_nbt(&mut tag);
+        tag
+    }
+
+    /// Encodes `BeaconBlockEntity.getUpdatePacket()` (`C_BLOCK_ENTITY_DATA`).
+    pub fn update_packet(&self, pos: BlockPos) -> Option<bytes::BytesMut> {
+        let bid = rine_data::get().blocks.block("minecraft:beacon")?.id;
+        let tid = blockent::type_of_block(bid)?;
+        let tag = self.to_update_nbt();
+        Some(crate::out::block_entity_data(pos, tid, &tag))
     }
 
     /// Returns any `ContainerData` slots that changed since the last sync.
@@ -443,6 +473,7 @@ impl Beacon {
         }
 
         out.changed = self.levels != previous_levels;
+        out.sync_block_entity = out.changed || self.take_be_data_dirty();
         out.levels = self.levels;
         out.primary = self.primary_power;
         out.secondary = self.secondary_power;
@@ -481,6 +512,31 @@ fn load_effect_tag(t: &Tag, key: &str) -> Option<u8> {
     let Tag::String(s) = t.get(key)? else { return None };
     let id = potion::effect_id_from_str(s)?;
     filter_effect(Some(id))
+}
+
+/// Persists `beacon` into chunk BE NBT and broadcasts `C_BLOCK_ENTITY_DATA` to chunk viewers
+/// (`BeaconBlockEntity.getUpdatePacket()` / `setChanged()`).
+pub fn broadcast_block_entity_data(
+    g: &mut crate::game::Game,
+    dim: rine_world::DimensionId,
+    pos: BlockPos,
+    beacon: &Beacon,
+) {
+    let Some(bid) = rine_data::get().blocks.block("minecraft:beacon").map(|b| b.id) else { return };
+    let Some(tid) = blockent::type_of_block(bid) else { return };
+    let cp = rine_world::ChunkPos::new(pos.x >> 4, pos.z >> 4);
+    let nbt = if let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&cp) {
+        let mut tag = blockent::find(&slot.chunk, pos)
+            .and_then(|be| be.nbt.clone())
+            .unwrap_or_else(Tag::compound);
+        beacon.write_nbt(&mut tag);
+        blockent::upsert_be(&mut slot.chunk, pos, tid, Some(tag.clone()));
+        tag
+    } else {
+        beacon.to_update_nbt()
+    };
+    let pkt = crate::out::frame(crate::out::block_entity_data(pos, tid, &nbt));
+    g.send_chunk_viewers_dim(dim, cp, &pkt);
 }
 
 #[cfg(test)]
@@ -616,5 +672,35 @@ mod tests {
         let o160 = b.server_tick(pos, 160, -64, 66, get_blocked);
         assert!(!o160.apply_effects);
         assert!(!o160.play_ambient);
+    }
+
+    #[test]
+    fn set_effects_marks_dirty_and_broadcasts_block_entity_data() {
+        rine_data::init();
+        let mut b = Beacon::new();
+        assert!(!b.take_be_data_dirty());
+        b.set_effects(Some(EFF_SPEED), Some(EFF_REGENERATION));
+        assert!(b.take_be_data_dirty());
+        assert!(!b.take_be_data_dirty());
+        // Setting identical effects does not re-dirty
+        b.set_effects(Some(EFF_SPEED), Some(EFF_REGENERATION));
+        assert!(!b.take_be_data_dirty());
+        // Changing effect triggers sync_block_entity on server_tick and builds C_BLOCK_ENTITY_DATA
+        b.set_effects(Some(EFF_HASTE), Some(EFF_REGENERATION));
+        let pos = BlockPos::new(0, 64, 0);
+        let pkt = b.update_packet(pos).expect("beacon update packet");
+        assert!(!pkt.is_empty());
+        let tick_out = b.server_tick(pos, 1, -64, 65, |_, _, _| 0);
+        assert!(tick_out.sync_block_entity);
+
+        // broadcast_block_entity_data persists NBT to chunk BE
+        let mut g = crate::game::redstone::game_tests::setup("beacon_be_sync");
+        let bpos = crate::game::redstone::game_tests::origin(&g).offset(2, 1, 2);
+        g.world.set_block(bpos, rine_data::get().blocks.default_state("minecraft:beacon"));
+        broadcast_block_entity_data(&mut g, rine_world::DimensionId::Overworld, bpos, &b);
+        let cp = rine_world::ChunkPos::new(bpos.x >> 4, bpos.z >> 4);
+        let ch = &g.world.chunks.get(&cp).unwrap().chunk;
+        let be = blockent::find(ch, bpos).expect("beacon BE persisted");
+        assert_eq!(be.nbt.as_ref().and_then(|t| t.get_str("primary_effect")), Some("minecraft:haste"));
     }
 }

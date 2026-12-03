@@ -652,6 +652,88 @@ pub struct InfoEntry<'a> {
     pub ping: i32,
 }
 
+/// Optional `RemoteChatSession.Data` payload for `C_PLAYER_INFO_UPDATE` `INITIALIZE_CHAT` (bit `0x02`).
+#[derive(Clone, Copy)]
+pub struct InfoChatSession<'a> {
+    pub session_id: Uuid,
+    pub expires_at: i64,
+    pub pub_key_der: &'a [u8],
+    pub key_sig: &'a [u8],
+}
+
+fn write_chat_session_data(
+    b: &mut BytesMut,
+    session_id: Uuid,
+    expires_at: i64,
+    pub_key_der: &[u8],
+    key_sig: &[u8],
+) {
+    b.w_uuid(session_id);
+    b.w_i64(expires_at);
+    b.w_varint(pub_key_der.len() as i32);
+    b.w_slice(pub_key_der);
+    b.w_varint(key_sig.len() as i32);
+    b.w_slice(key_sig);
+}
+
+/// `C_PLAYER_INFO_UPDATE` action bit `0x02` (`INITIALIZE_CHAT`) for a single player.
+pub fn info_initialize_chat(
+    uuid: Uuid,
+    session_id: Uuid,
+    expires_at: i64,
+    pub_key_der: &[u8],
+    key_sig: &[u8],
+) -> BytesMut {
+    packet(C_PLAYER_INFO_UPDATE, |b| {
+        b.w_u8(0b0000_0010);
+        b.w_varint(1);
+        b.w_uuid(uuid);
+        b.w_bool(true);
+        write_chat_session_data(b, session_id, expires_at, pub_key_der, key_sig);
+    })
+}
+
+/// `C_PLAYER_INFO_UPDATE` action bit `0x02` (`INITIALIZE_CHAT`) clearing a player's chat session.
+pub fn info_clear_chat(uuid: Uuid) -> BytesMut {
+    packet(C_PLAYER_INFO_UPDATE, |b| {
+        b.w_u8(0b0000_0010);
+        b.w_varint(1);
+        b.w_uuid(uuid);
+        b.w_bool(false);
+    })
+}
+
+/// ADD_PLAYER | INITIALIZE_CHAT | UPDATE_GAME_MODE | UPDATE_LISTED | UPDATE_LATENCY
+pub fn info_add_with_chat(entries: &[(InfoEntry<'_>, Option<InfoChatSession<'_>>)]) -> BytesMut {
+    packet(C_PLAYER_INFO_UPDATE, |b| {
+        b.w_u8(0b0001_1111);
+        b.w_varint(entries.len() as i32);
+        for (e, chat) in entries {
+            b.w_uuid(e.uuid);
+            b.w_str(e.name);
+            b.w_varint(e.props.len() as i32);
+            for (n, v, s) in e.props {
+                b.w_str(n);
+                b.w_str(v);
+                b.w_bool(s.is_some());
+                if let Some(s) = s {
+                    b.w_str(s);
+                }
+            }
+            match chat {
+                Some(c) => {
+                    b.w_bool(true);
+                    write_chat_session_data(b, c.session_id, c.expires_at, c.pub_key_der, c.key_sig);
+                }
+                None => b.w_bool(false),
+            }
+            b.w_varint(e.gamemode);
+            b.w_bool(true);
+            b.w_varint(e.ping);
+        }
+    })
+}
+
 /// ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED | UPDATE_LATENCY
 pub fn info_add(entries: &[InfoEntry]) -> BytesMut {
     packet(C_PLAYER_INFO_UPDATE, |b| {
@@ -1486,5 +1568,47 @@ mod tests {
             ],
             [true, false, false, true, true, true, false, false]
         );
+    }
+
+    #[test]
+    fn info_initialize_chat_and_info_add_with_chat_match_vanilla_wire_format() {
+        let player_id = Uuid::new_v4();
+        let sess_id = Uuid::new_v4();
+        let expires = 1_800_000_000_000i64;
+        let pub_der = [0x30u8, 0x82, 0x01, 0x22];
+        let sig = [0xABu8; 8];
+
+        let pkt = info_initialize_chat(player_id, sess_id, expires, &pub_der, &sig);
+        let mut r = Reader::new(&pkt);
+        assert_eq!(r.varint().unwrap(), C_PLAYER_INFO_UPDATE);
+        assert_eq!(r.u8().unwrap(), 0x02);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.uuid().unwrap(), player_id);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.uuid().unwrap(), sess_id);
+        assert_eq!(r.i64().unwrap(), expires);
+        assert_eq!(r.byte_array(512).unwrap(), &pub_der);
+        assert_eq!(r.byte_array(4096).unwrap(), &sig);
+        assert_eq!(r.remaining(), 0);
+
+        let entry = InfoEntry { uuid: player_id, name: "Alex", props: &[], gamemode: 0, ping: 15 };
+        let chat = InfoChatSession { session_id: sess_id, expires_at: expires, pub_key_der: &pub_der, key_sig: &sig };
+        let add_pkt = info_add_with_chat(&[(entry, Some(chat))]);
+        let mut r = Reader::new(&add_pkt);
+        assert_eq!(r.varint().unwrap(), C_PLAYER_INFO_UPDATE);
+        assert_eq!(r.u8().unwrap(), 0b0001_1111);
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.uuid().unwrap(), player_id);
+        assert_eq!(r.string(16).unwrap(), "Alex");
+        assert_eq!(r.varint().unwrap(), 0); // props
+        assert!(r.bool().unwrap()); // has chat session
+        assert_eq!(r.uuid().unwrap(), sess_id);
+        assert_eq!(r.i64().unwrap(), expires);
+        assert_eq!(r.byte_array(512).unwrap(), &pub_der);
+        assert_eq!(r.byte_array(4096).unwrap(), &sig);
+        assert_eq!(r.varint().unwrap(), 0); // gamemode
+        assert!(r.bool().unwrap()); // listed
+        assert_eq!(r.varint().unwrap(), 15); // ping
+        assert_eq!(r.remaining(), 0);
     }
 }

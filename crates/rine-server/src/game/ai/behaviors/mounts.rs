@@ -74,6 +74,16 @@ impl CamelBehavior {
     }
 
     #[inline]
+    pub(super) fn last_pose_change_tick(&self) -> i64 {
+        self.last_pose_change_tick
+    }
+
+    #[inline]
+    pub(super) fn set_last_pose_change_tick(&mut self, t: i64) {
+        self.last_pose_change_tick = t;
+    }
+
+    #[inline]
     pub(super) fn is_refusing_to_move(&self, tick: u64) -> bool {
         let elapsed = (tick as i64).saturating_sub(self.last_pose_change_tick);
         self.sitting || elapsed < CAMEL_STAND_TRANSITION_TICKS
@@ -287,8 +297,18 @@ impl EquineBehavior {
     }
 
     #[inline]
+    pub(super) fn is_saddled(&self) -> bool {
+        self.saddled
+    }
+
+    #[inline]
     pub(super) fn set_saddled(&mut self, v: bool) {
         self.saddled = v;
+    }
+
+    #[inline]
+    pub(super) fn has_body_armor(&self) -> bool {
+        self.has_body_armor
     }
 
     #[inline]
@@ -297,8 +317,25 @@ impl EquineBehavior {
     }
 
     #[inline]
+    pub(super) fn temper(&self) -> i32 {
+        self.temper
+    }
+
+    #[inline]
+    pub(super) fn set_temper(&mut self, t: i32) {
+        self.temper = t.clamp(0, self.max_temper);
+    }
+
+    #[inline]
     pub(super) fn attributes(&self) -> (f32, f64, f64) {
         (self.max_health_attr, self.speed_attr, self.jump_strength)
+    }
+
+    #[inline]
+    pub(super) fn set_attributes(&mut self, max_hp: f32, speed: f64, jump: f64) {
+        self.max_health_attr = max_hp.clamp(15.0, 30.0);
+        self.speed_attr = speed.clamp(0.1125, 0.3375);
+        self.jump_strength = jump.clamp(0.4, 1.0);
     }
 
     pub(super) fn modify_temper(&mut self, amount: i32) -> i32 {
@@ -456,7 +493,7 @@ pub fn create_offspring_attribute(
 pub const TRADER_LLAMA_DEFAULT_DESPAWN: i32 = 47999;
 
 #[derive(Clone, Debug)]
-pub(super) struct LlamaBehavior {
+pub(crate) struct LlamaBehavior {
     is_trader: bool,
     strength: u8,
     has_chest: bool,
@@ -489,6 +526,41 @@ impl LlamaBehavior {
     }
 
     #[inline]
+    pub(super) fn set_strength(&mut self, s: u8) {
+        self.strength = s.clamp(1, 5);
+    }
+
+    #[inline]
+    pub(super) fn has_chest(&self) -> bool {
+        self.has_chest
+    }
+
+    #[inline]
+    pub(super) fn carpet_color(&self) -> Option<u8> {
+        self.carpet_color
+    }
+
+    #[inline]
+    pub(super) fn temper(&self) -> i32 {
+        self.temper
+    }
+
+    #[inline]
+    pub(super) fn set_temper(&mut self, t: i32) {
+        self.temper = t.clamp(0, 30);
+    }
+
+    #[inline]
+    pub(super) fn despawn_delay(&self) -> i32 {
+        self.despawn_delay
+    }
+
+    #[inline]
+    pub(super) fn set_despawn_delay(&mut self, d: i32) {
+        self.despawn_delay = d.max(0);
+    }
+
+    #[inline]
     pub(super) fn inventory_slots(&self) -> usize {
         if self.has_chest { usize::from(self.strength) * 3 } else { 0 }
     }
@@ -503,7 +575,7 @@ impl LlamaBehavior {
         self.carpet_color = color.map(|c| c & 0x0F);
     }
 
-    pub(super) fn inherit_strength(a: u8, b: u8, rng: &mut u64) -> u8 {
+    pub(crate) fn inherit_strength(a: u8, b: u8, rng: &mut u64) -> u8 {
         let base = a.max(b).clamp(1, 5);
         if next_f32(rng) < 0.04 { (base + 1).min(5) } else { base }
     }
@@ -592,6 +664,11 @@ impl StriderBehavior {
     #[inline]
     pub(super) fn is_cold(&self) -> bool {
         self.cold
+    }
+
+    #[inline]
+    pub(super) fn is_saddled(&self) -> bool {
+        self.saddled
     }
 
     #[inline]

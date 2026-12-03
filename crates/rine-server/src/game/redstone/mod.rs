@@ -14,7 +14,7 @@
 //!   called from vanilla `neighborChanged` and from scheduled ticks.
 //! - `schedule_tick(g, pos, delay, priority)`: vanilla `scheduleTick`.
 
-mod be_runtime;
+pub(crate) mod be_runtime;
 pub mod data;
 pub mod engine;
 pub mod experimental;
@@ -23,7 +23,7 @@ pub mod rails;
 pub mod tripwire;
 pub use be_runtime::{
     decorated_pot_projectile_hit_dim, handle_set_test_block, handle_test_instance_block_action,
-    run_test_instance_block, trigger_test_block,
+    on_beehive_broken, run_test_instance_block, trigger_test_block,
 };
 #[cfg(test)]
 pub(crate) mod game_tests;
@@ -494,7 +494,7 @@ pub fn load_scan(c: &rine_world::Chunk) -> LoadScan {
     let tb = data::t();
     let water_src = super::blocks::bubble::water_source_state();
     let wanted = |st: u16| {
-        matches!(tb.kind[block(st) as usize], K::Daylight | K::Comparator | K::LightningRod)
+        matches!(tb.kind[block(st) as usize], K::Daylight | K::Comparator | K::MovingPiston | K::LightningRod)
             || super::blocks::conduit::is_conduit(st)
             || super::blocks::sulfur::is_potent_sulfur(st)
             || super::blocks::creaking_heart::is_creaking_heart(st)
@@ -587,29 +587,89 @@ fn chunks_loaded_dim(g: &mut Game, dim: rine_world::DimensionId) {
                 }
                 K::Comparator => {
                     if !rs.comparators.contains_key(&p) {
-                        rs.comparators.insert(p, if data::on(st, data::P::Powered) { 15 } else { 0 });
-                        engine::schedule(rs, l, p, block(st), 1, engine::prio::NORMAL);
+                        let saved = l.game().and_then(|game| {
+                            game.dim_world(dim)
+                                .chunks
+                                .get(&ChunkPos::new(p.x >> 4, p.z >> 4))
+                                .and_then(|s| super::blockent::find(&s.chunk, p))
+                                .and_then(|be| be.nbt.as_ref())
+                                .and_then(|nbt| nbt.get("OutputSignal"))
+                                .and_then(rine_protocol::nbt::Tag::as_int)
+                                .map(|v| v.clamp(0, 15) as u8)
+                        });
+                        if let Some(sig) = saved {
+                            rs.comparators.insert(p, sig);
+                        } else {
+                            rs.comparators.insert(p, if data::on(st, data::P::Powered) { 15 } else { 0 });
+                            engine::schedule(rs, l, p, block(st), 1, engine::prio::NORMAL);
+                        }
+                    }
+                }
+                K::MovingPiston => {
+                    if !rs.moving.contains_key(&p) {
+                        rs.next_uid += 1;
+                        let uid = rs.next_uid;
+                        let saved = l.game().and_then(|game| {
+                            game.dim_world(dim)
+                                .chunks
+                                .get(&ChunkPos::new(p.x >> 4, p.z >> 4))
+                                .and_then(|s| super::blockent::find(&s.chunk, p))
+                                .and_then(|be| be.nbt.as_ref())
+                                .and_then(|nbt| piston::moving_from_nbt(nbt, uid))
+                        });
+                        // Fallback finishes an orphaned moving_piston next tick so it is never stranded.
+                        let m = saved.unwrap_or(engine::Moving {
+                            state: data::t().ids.air_state,
+                            dir: data::get(st, data::P::Facing),
+                            extending: false,
+                            source: false,
+                            progress: 1.0,
+                            progress_o: 1.0,
+                            last_ticked: 0,
+                            uid,
+                        });
+                        rs.moving.insert(p, m);
+                        rs.movers.push((p, uid));
                     }
                 }
                 _ => {
                     let gt = l.time() as i64;
                     if let Some(game) = l.game() {
+                        let be_nbt = game
+                            .dim_world(dim)
+                            .chunks
+                            .get(&ChunkPos::new(p.x >> 4, p.z >> 4))
+                            .and_then(|s| super::blockent::find(&s.chunk, p))
+                            .and_then(|be| be.nbt.clone());
                         if super::blocks::conduit::is_conduit(st) {
                             game.blocks.conduits.register(dim, p);
+                            if let Some(target_uuid) = be_nbt.as_ref().and_then(|t| t.get("Target")).and_then(uuid_from_nbt) {
+                                if let Some(eid) = game.entities.list.iter().find(|e| !e.removed && e.dim == dim && e.uuid == target_uuid).map(|e| e.eid) {
+                                    if let Some(cs) = game.blocks.conduits.get_mut(dim, p) {
+                                        cs.target_eid = Some(eid);
+                                    }
+                                }
+                            }
                         } else if super::blocks::sulfur::is_potent_sulfur(st) {
                             game.blocks.sulfurs.register(dim, p, gt);
+                            if let Some(cd) = be_nbt.as_ref().and_then(|t| t.get("countdown")).and_then(rine_protocol::nbt::Tag::as_int) {
+                                if let Some(entry) = game.blocks.sulfurs.get_mut(dim, p) {
+                                    entry.waiting_countdown = cd;
+                                }
+                            }
                         } else if super::blocks::creaking_heart::is_creaking_heart(st) {
                             game.blocks.creaking_hearts.track(dim, p);
+                            if let Some(cuuid) = be_nbt.as_ref().and_then(|t| t.get("creaking")).and_then(uuid_from_nbt) {
+                                if let Some(eid) = game.entities.list.iter().find(|e| !e.removed && e.dim == dim && e.uuid == cuuid).map(|e| e.eid) {
+                                    if let Some(hr) = game.blocks.creaking_hearts.get_mut(dim, p) {
+                                        hr.creaking_eid = Some(eid);
+                                    }
+                                }
+                            }
                         } else if super::blocks::beehive::is_beehive(st) {
                             game.blocks.beehives.track(dim, p);
                         } else if super::blocks::sculk_catalyst::is_sculk_catalyst(st) {
-                            let nbt = game
-                                .dim_world(dim)
-                                .chunks
-                                .get(&ChunkPos::new(p.x >> 4, p.z >> 4))
-                                .and_then(|s| super::blockent::find(&s.chunk, p))
-                                .and_then(|be| be.nbt.clone());
-                            game.blocks.sculk_catalysts.register(dim, p, nbt.as_ref());
+                            game.blocks.sculk_catalysts.register(dim, p, be_nbt.as_ref());
                         }
                     }
                 }
@@ -791,7 +851,8 @@ pub fn on_projectile_block_hit_dim(
     false
 }
 
-/// `TargetBlock.onProjectileHit`: sets target power `1..=15` and schedules reset (`20t` arrow/trident, `8t` other).
+/// `TargetBlock.onProjectileHit`: sets target power `1..=15`, schedules reset (`20t` arrow/trident, `8t` other),
+/// and awards `TARGET_HIT` stat + `target_hit` advancement to the shooter player.
 pub fn target_hit_dim(
     g: &mut Game,
     dim: rine_world::DimensionId,
@@ -808,6 +869,43 @@ pub fn target_hit_dim(
     with_engine_dim(g, dim, None, |rs, l| {
         power = engine::target_projectile_hit(rs, l, pos, st, face, hit_pos, is_arrow);
     });
+    if power > 0 {
+        let mut best: Option<(f64, i32, u16)> = None;
+        for e in &g.entities.list {
+            if e.dim != dim {
+                continue;
+            }
+            let owner_eid = match &e.kind {
+                entity::Kind::Arrow { owner_eid, .. } if is_arrow => *owner_eid,
+                entity::Kind::Throwable { owner_eid, .. }
+                | entity::Kind::HurtingProj { owner_eid, .. }
+                | entity::Kind::SpecialProj { owner_eid, .. }
+                    if !is_arrow =>
+                {
+                    *owner_eid
+                }
+                _ => continue,
+            };
+            if owner_eid <= 0 {
+                continue;
+            }
+            let dx = e.pos[0] - hit_pos[0];
+            let dy = e.pos[1] - hit_pos[1];
+            let dz = e.pos[2] - hit_pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= 6.25 && best.is_none_or(|(bd, _, _)| d2 < bd) {
+                best = Some((d2, owner_eid, e.ty));
+            }
+        }
+        if let Some((_, owner_eid, proj_ty)) = best {
+            if let Some(&slot) = g.by_eid.get(&owner_eid) {
+                if let Some(player_pos) = g.player(slot).map(|p| p.pos) {
+                    g.award_custom_stat(slot, crate::stats::custom::TARGET_HIT, 1);
+                    g.check_target_hit_advancements(slot, i32::from(power), proj_ty, player_pos, hit_pos);
+                }
+            }
+        }
+    }
     power
 }
 
@@ -985,7 +1083,9 @@ fn with_engine(g: &mut Game, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut 
 }
 
 pub(crate) fn with_engine_dim(g: &mut Game, dim: rine_world::DimensionId, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut GameLvl)) {
+    let experimental_redstone = g.enabled_features.contains(rine_data::flags::FeatureFlags::REDSTONE_EXPERIMENTS);
     let mut rs = std::mem::take(&mut g.dim_world_mut(dim).redstone);
+    rs.experimental_redstone = experimental_redstone;
     {
         let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut l = GameLvl {
@@ -1182,10 +1282,24 @@ fn detector_rail_signal_in(g: &Game, dim: rine_world::DimensionId, min: [f64; 3]
     ((fullness / slots as f32) * 14.0).floor() as u8 + 1
 }
 
+#[inline]
+fn uuid_from_nbt(t: &rine_protocol::nbt::Tag) -> Option<uuid::Uuid> {
+    let rine_protocol::nbt::Tag::IntArray(a) = t else { return None };
+    if a.len() != 4 {
+        return None;
+    }
+    let v = ((a[0] as u32 as u128) << 96)
+        | ((a[1] as u32 as u128) << 64)
+        | ((a[2] as u32 as u128) << 32)
+        | (a[3] as u32 as u128);
+    Some(uuid::Uuid::from_u128(v))
+}
+
 fn count_in(g: &Game, dim: rine_world::DimensionId, min: [f64; 3], max: [f64; 3], living_only: bool) -> usize {
     let mut n = 0usize;
     for p in g.players.iter().flatten() {
         if p.dim == dim
+            && !p.dead
             && p.gamemode != 3
             && p.pos[0] + 0.3 > min[0]
             && p.pos[0] - 0.3 < max[0]
@@ -1197,11 +1311,23 @@ fn count_in(g: &Game, dim: rine_world::DimensionId, min: [f64; 3], max: [f64; 3]
             n += 1;
         }
     }
-    if !living_only {
-        for e in &g.entities.list {
-            if !e.removed && e.dim == dim && e.pos[1] < max[1] && intersects(entity_box(e), min, max) {
-                n += 1;
+    for e in &g.entities.list {
+        if e.removed || e.dim != dim || e.pos[1] >= max[1] {
+            continue;
+        }
+        if living_only {
+            let is_living = match &e.kind {
+                entity::Kind::Mob(m) => !m.dead,
+                entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ArmorStand(s)) => !s.is_marker(),
+                entity::Kind::Other { living } => *living,
+                _ => false,
+            };
+            if !is_living {
+                continue;
             }
+        }
+        if intersects(entity_box(e), min, max) {
+            n += 1;
         }
     }
     n
@@ -1546,6 +1672,40 @@ impl Lvl for GameLvl<'_> {
         self.g.dim_world_mut(self.dim).fluids.schedule(p, super::fluids::Kind::Water, due);
     }
 
+    fn command_block_signal(&self, p: BlockPos) -> u8 {
+        self.chunk(chunk_of(p))
+            .and_then(|c| super::blockent::find(c, p))
+            .and_then(|be| be.nbt.as_ref())
+            .and_then(|nbt| nbt.get("SuccessCount"))
+            .and_then(rine_protocol::nbt::Tag::as_int)
+            .map_or(0, |v| v.clamp(0, 15) as u8)
+    }
+
+    fn save_comparator_output(&mut self, p: BlockPos, output: u8) {
+        self.cache.set(NO_CHUNK);
+        let cp = chunk_of(p);
+        if let Some(slot) = self.g.dim_world_mut(self.dim).chunks.get_mut(&cp) {
+            let st = slot.chunk.get(p.x & 15, p.y, p.z & 15);
+            if kind(st) == K::Comparator {
+                if let Some(tid) = super::blockent::type_of_block(block(st) as u32) {
+                    let mut tag = super::blockent::find(&slot.chunk, p)
+                        .and_then(|be| be.nbt.clone())
+                        .unwrap_or_else(rine_protocol::nbt::Tag::compound);
+                    super::blockent::put(&mut tag, "OutputSignal", rine_protocol::nbt::Tag::Int(i32::from(output)));
+                    super::blockent::upsert_be(&mut slot.chunk, p, tid, Some(tag));
+                }
+            }
+        }
+    }
+
+    fn save_moving_piston(&mut self, p: BlockPos, moving: Option<engine::Moving>) {
+        self.cache.set(NO_CHUNK);
+        let cp = chunk_of(p);
+        if let Some(slot) = self.g.dim_world_mut(self.dim).chunks.get_mut(&cp) {
+            piston::write_moving_be(&mut slot.chunk, p, moving);
+        }
+    }
+
     fn piston_push_entities(
         &mut self,
         pos: BlockPos,
@@ -1677,6 +1837,17 @@ impl Lvl for View<'_> {
             }
         })
     }
+    fn command_block_signal(&self, p: BlockPos) -> u8 {
+        self.g
+            .dim_world(self.dim)
+            .chunks
+            .get(&chunk_of(p))
+            .and_then(|s| super::blockent::find(&s.chunk, p))
+            .and_then(|be| be.nbt.as_ref())
+            .and_then(|nbt| nbt.get("SuccessCount"))
+            .and_then(rine_protocol::nbt::Tag::as_int)
+            .map_or(0, |v| v.clamp(0, 15) as u8)
+    }
     fn height_world_surface(&self, x: i32, z: i32) -> i32 {
         let min_y = self.dim.min_y();
         match self.g.dim_world(self.dim).chunks.get(&ChunkPos::new(x >> 4, z >> 4)) {
@@ -1689,5 +1860,65 @@ impl Lvl for View<'_> {
     }
     fn dim(&self) -> rine_world::DimensionId {
         self.dim
+    }
+}
+
+#[cfg(test)]
+mod domain3_tests {
+    use super::*;
+    use rine_protocol::nbt::Tag;
+    use rine_world::DimensionId;
+
+    #[test]
+    fn domain3_stone_plate_mob_nether_daylight_cmdblock_and_bell() {
+        rine_data::init();
+        let mut g = game_tests::setup("domain3_rs");
+        let b = &rine_data::get().blocks;
+        let o = game_tests::origin(&g);
+
+        // 1. Stone pressure plate (`living_only = true`) detects alive Kind::Mob.
+        let ppos = o.offset(2, 1, 2);
+        let pig_ty = rine_data::get().entities.id("minecraft:pig").unwrap() as u16;
+        let _ = entity::spawn_mob_in(&mut g, DimensionId::Overworld, pig_ty, [ppos.x as f64 + 0.5, ppos.y as f64, ppos.z as f64 + 0.5]);
+        let min = [ppos.x as f64 + 0.125, ppos.y as f64, ppos.z as f64 + 0.125];
+        let max = [ppos.x as f64 + 0.875, ppos.y as f64 + 0.25, ppos.z as f64 + 0.875];
+        assert_eq!(count_in(&g, DimensionId::Overworld, min, max, true), 1);
+
+        // 2. Command block comparator analog output reads SuccessCount clamped to 0..=15.
+        let cbpos = o.offset(6, 1, 2);
+        let cbst = b.default_state("minecraft:command_block");
+        g.world.set_block(cbpos, cbst);
+        let cp = ChunkPos::new(cbpos.x >> 4, cbpos.z >> 4);
+        let tid = super::super::blockent::type_of_block(block(cbst) as u32).unwrap();
+        let tag = Tag::compound().with("SuccessCount", Tag::Int(22));
+        super::super::blockent::upsert_be(&mut g.world.chunks.get_mut(&cp).unwrap().chunk, cbpos, tid, Some(tag));
+        let view = View { g: &g, dim: DimensionId::Overworld };
+        assert_eq!(engine::analog_output(&view, cbst, cbpos), 15);
+
+        // 3. Daylight detector reflects weather sky_darken in Overworld.
+        let dl_pos = o.offset(8, 1, 2);
+        let dl_st = b.parse_state("minecraft:daylight_detector[inverted=false,power=0]").unwrap();
+        g.world.set_block(dl_pos, dl_st);
+        g.day_time = 6000;
+        g.cs.world.weather.rain_level = 0.0;
+        g.cs.world.weather.thunder_level = 0.0;
+        with_engine_dim(&mut g, DimensionId::Overworld, None, |rs, l| engine::daylight_update(rs, l, dl_st, dl_pos));
+        let clear_pow = data::get(g.world.get_block(dl_pos.x, dl_pos.y, dl_pos.z), data::P::Power);
+        g.cs.world.weather.rain_level = 1.0;
+        g.cs.world.weather.thunder_level = 1.0;
+        let cur_dl = g.world.get_block(dl_pos.x, dl_pos.y, dl_pos.z);
+        with_engine_dim(&mut g, DimensionId::Overworld, None, |rs, l| engine::daylight_update(rs, l, cur_dl, dl_pos));
+        let storm_pow = data::get(g.world.get_block(dl_pos.x, dl_pos.y, dl_pos.z), data::P::Power);
+        assert!(storm_pow < clear_pow, "storm sky_darken must lower daylight detector power");
+
+        // 4. Redstone bell ringing registers in `g.blocks.bells` for raider resonation.
+        let bell_pos = o.offset(10, 1, 2);
+        let bell_st = b.default_state("minecraft:bell");
+        let rb_st = b.default_state("minecraft:redstone_block");
+        g.world.set_block(bell_pos, bell_st);
+        g.do_tick();
+        g.world.set_block(bell_pos.offset(1, 0, 0), rb_st);
+        g.do_tick();
+        assert!(g.blocks.bells.get_mut(DimensionId::Overworld, bell_pos).is_some());
     }
 }

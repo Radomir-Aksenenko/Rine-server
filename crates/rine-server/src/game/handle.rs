@@ -106,6 +106,10 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_CHAT => {
             let parsed = crate::net::play_session::ParsedChatPacket::read(&mut r)?;
+            if crate::net::play_session::has_illegal_chat_chars(&parsed.message) {
+                super::cmd::commands::players::disconnect(g, slot, &Text::key("multiplayer.disconnect.illegal_characters"));
+                return Ok(());
+            }
             let enforce_secure = g.shared.config.online_mode && g.shared.config.enforce_secure_profile;
             let Some((unpacked, spam_exceeded, chat_hidden)) = (|| {
                 let p_name = g.players.get(slot)?.as_ref()?.name.clone();
@@ -159,8 +163,8 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             }
             tracing::info!("<{sender_name}> {clean}");
             let display_name = super::cmd::feedback::player_display_name(g, slot);
-            g.global_chat_index = g.global_chat_index.wrapping_add(1);
             let idx = g.global_chat_index;
+            g.global_chat_index = g.global_chat_index.wrapping_add(1);
             for o in g.players.iter_mut().flatten() {
                 if o.info.chat_mode == 0 {
                     let pkt = o.net_session.format_player_chat_for_viewer(idx, &verified, o.info.text_filtering, &display_name);
@@ -170,6 +174,10 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_CHAT_COMMAND => {
             let cmd = r.string(32767)?;
+            if crate::net::play_session::has_illegal_chat_chars(cmd) {
+                super::cmd::commands::players::disconnect(g, slot, &Text::key("multiplayer.disconnect.illegal_characters"));
+                return Ok(());
+            }
             let spam_exceeded = (|| {
                 let p_name = g.players.get(slot)?.as_ref()?.name.clone();
                 let is_op = g.op_level_of(&p_name) > 0;
@@ -186,6 +194,16 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_CHAT_COMMAND_SIGNED => {
             let parsed = crate::net::play_session::ParsedSignedCommand::read(&mut r)?;
+            if crate::net::play_session::has_illegal_chat_chars(&parsed.command) {
+                super::cmd::commands::players::disconnect(g, slot, &Text::key("multiplayer.disconnect.illegal_characters"));
+                return Ok(());
+            }
+            let enforce_secure = g.shared.config.online_mode && g.shared.config.enforce_secure_profile;
+            let expected_refs: Vec<(&str, &str)> = parsed
+                .argument_signatures
+                .iter()
+                .map(|(k, _)| (k.as_str(), parsed.command.as_str()))
+                .collect();
             let Some((validation_err, spam_exceeded)) = (|| {
                 let p_name = g.players.get(slot)?.as_ref()?.name.clone();
                 let is_op = g.op_level_of(&p_name) > 0;
@@ -193,19 +211,21 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 p.last_action = Instant::now();
                 let val_err = p
                     .net_session
-                    .validate_chat_message(parsed.timestamp_ms, None, parsed.last_seen)
+                    .verify_signed_command_arguments(p.uuid, &parsed, &expected_refs, enforce_secure)
                     .err();
-                let spam = val_err.is_none() && p.net_session.check_cmd_spam(is_op);
+                let spam = !matches!(val_err, Some(e) if e.should_disconnect()) && p.net_session.check_cmd_spam(is_op);
                 Some((val_err, spam))
             })() else {
                 return Ok(());
             };
-            if validation_err.is_some() {
-                super::cmd::commands::players::disconnect(
-                    g,
-                    slot,
-                    &Text::key("multiplayer.disconnect.chat_validation_failed"),
-                );
+            if let Some(err) = validation_err {
+                if err.should_disconnect() {
+                    super::cmd::commands::players::disconnect(g, slot, &Text::key(err.translation_key()));
+                    return Ok(());
+                }
+                if let Some(p) = g.player(slot) {
+                    p.send(out::system_chat(&Text::key(err.translation_key()).color("red"), false));
+                }
                 return Ok(());
             }
             if spam_exceeded {
@@ -229,11 +249,33 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_CHAT_SESSION_UPDATE => {
             let data = crate::net::play_session::RemoteChatSessionData::read(&mut r)?;
-            let err_key = g
-                .player(slot)
-                .and_then(|p| p.net_session.on_chat_session_update_for(p.uuid, data, &[]).err());
-            if let Some(key) = err_key {
-                super::cmd::commands::players::disconnect(g, slot, &Text::key(key));
+            let online = g.shared.config.online_mode;
+            let enforce = g.shared.config.enforce_secure_profile;
+            let res = g.player(slot).map(|p| {
+                let uuid = p.uuid;
+                match p.net_session.on_chat_session_update_online(uuid, data, online, enforce) {
+                    Ok(()) => Ok(p.net_session.chat_session_info().map(|s| {
+                        out::frame(out::info_initialize_chat(
+                            uuid,
+                            s.session_id,
+                            s.expires_at,
+                            s.pub_key_der,
+                            s.key_sig,
+                        ))
+                    })),
+                    Err(key) => Err(key),
+                }
+            });
+            match res {
+                Some(Ok(Some(init_frame))) => {
+                    for o in g.players.iter_mut().flatten() {
+                        o.out.push(init_frame.clone());
+                    }
+                }
+                Some(Err(key)) => {
+                    super::cmd::commands::players::disconnect(g, slot, &Text::key(key));
+                }
+                _ => {}
             }
         }
         55 => {
@@ -520,6 +562,32 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 super::sleep::leave_bed(g, slot);
                 return Ok(());
             }
+            if action == 5 {
+                let peid = g.player(slot).map(|p| {
+                    p.net_session.on_open_mount_inventory();
+                    p.eid
+                });
+                if let Some(peid) = peid {
+                    if let Some(mount_eid) = super::survival::anticheat::vehicle_of_eid(g, peid) {
+                        let mount_spec = g.entities.get(mount_eid).and_then(|e| {
+                            let name = rine_data::get().entities.get(e.ty as u32)?.name.as_str();
+                            let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                            let (cols, kind) = match short {
+                                "horse" | "skeleton_horse" | "zombie_horse" | "camel" | "camel_husk" => (0u8, super::containers::MountInvKind::Horse),
+                                "donkey" | "mule" => (5u8, super::containers::MountInvKind::Horse),
+                                "llama" | "trader_llama" => (3u8, super::containers::MountInvKind::Llama),
+                                "nautilus" | "zombie_nautilus" => (0u8, super::containers::MountInvKind::Nautilus),
+                                _ => return None,
+                            };
+                            Some((cols, kind))
+                        });
+                        if let Some((cols, kind)) = mount_spec {
+                            let _ = super::containers::open_mount_inventory(g, slot, mount_eid, cols, kind);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let Some((eid, food, may_fly, dead)) = g
                 .players
                 .get(slot)
@@ -548,7 +616,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 2 => p.sprinting = false,
                 3 => p.net_session.on_riding_jump_start(data),
                 4 => p.net_session.on_riding_jump_stop(),
-                5 => p.net_session.on_open_mount_inventory(),
+                5 => {}
                 6 => {
                     // `ServerboundPlayerCommandPacket.Action.START_FALL_FLYING`
                     if !p.on_ground && !p.flying && !p.dead && !p.fall_flying && crate::item_use::can_elytra_glide(&p.inv.slots[crate::item_use::SLOT_CHEST]) {
@@ -628,6 +696,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             if let Some(p) = g.player(slot) {
                 let _ = p.net_session.on_boat_paddles(left, right);
             }
+            super::entity::handle_paddle_boat(g, slot, left, right);
             super::survival::anticheat::handle_paddle_boat(g, slot, left, right);
         }
         S_PLAYER_ABILITIES => {
@@ -1319,6 +1388,7 @@ mod tests {
             rand::random::<u32>()
         ));
         let mut cfg = crate::config::Config::default();
+        cfg.online_mode = false;
         cfg.world_dir = dir.to_string_lossy().into_owned();
         let (new_tx, new_rx) = crossbeam_channel::unbounded();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);

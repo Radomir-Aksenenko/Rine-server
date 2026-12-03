@@ -9,13 +9,91 @@
 
 use crate::net::packets::{player_chat, FilterMask, PackedSignature};
 use crate::net::services::text_filter::OwnedFilterMask;
+use base64::Engine;
 use bytes::BytesMut;
+use parking_lot::RwLock;
 use rine_protocol::crypt;
 use rine_protocol::text::Text;
 use rine_protocol::{ProtoError, Reader};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use uuid::Uuid;
+
+/// Vanilla AuthLib endpoint returning Mojang `playerCertificateKeys` X.509 DER public keys.
+pub const MOJANG_PUBLIC_KEYS_URL: &str = "https://api.minecraftservices.com/publickeys";
+
+static MOJANG_PROFILE_KEYS: OnceLock<RwLock<Vec<Vec<u8>>>> = OnceLock::new();
+
+fn mojang_keys_store() -> &'static RwLock<Vec<Vec<u8>>> {
+    MOJANG_PROFILE_KEYS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Returns the currently loaded Mojang Yggdrasil profile-key root CA public keys (X.509 DER).
+pub fn mojang_profile_public_keys_der() -> Vec<Vec<u8>> {
+    mojang_keys_store().read().clone()
+}
+
+/// Configures trusted Mojang / custom Yggdrasil profile-key root CA public keys (X.509 DER).
+/// Malformed DER entries are ignored.
+pub fn set_mojang_profile_public_keys_der(keys: Vec<Vec<u8>>) {
+    let valid: Vec<Vec<u8>> = keys
+        .into_iter()
+        .filter(|der| crypt::is_valid_public_key_der(der))
+        .collect();
+    *mojang_keys_store().write() = valid;
+}
+
+/// Parses Mojang `MinecraftServicesKeyInfo.KeySetResponse` JSON
+/// (`{"playerCertificateKeys":[{"publicKey":"<base64 DER>"}, ...]}`).
+pub fn parse_mojang_public_keys_json(body: &str) -> Vec<Vec<u8>> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("playerCertificateKeys").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(raw_b64) = entry.get("publicKey").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let compact: String = raw_b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(compact) {
+            if crypt::is_valid_public_key_der(&der) {
+                out.push(der);
+            }
+        }
+    }
+    out
+}
+
+/// Fetches Mojang `playerCertificateKeys` off-tick and caches valid DER keys globally.
+pub async fn fetch_mojang_profile_public_keys(url: &str) -> Vec<Vec<u8>> {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let Ok(resp) = client.get(url).send().await else {
+        tracing::warn!("Failed to fetch Mojang profile public keys from {url}");
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        tracing::warn!("Mojang profile public keys endpoint returned HTTP {}", resp.status());
+        return Vec::new();
+    }
+    let Ok(body) = resp.text().await else {
+        return Vec::new();
+    };
+    let keys = parse_mojang_public_keys_json(&body);
+    if !keys.is_empty() {
+        tracing::info!("Loaded {} Mojang profile public key(s)", keys.len());
+        set_mojang_profile_public_keys_der(keys.clone());
+    }
+    keys
+}
 
 /// Vanilla `LastSeenMessages.LAST_SEEN_MESSAGES_MAX_LENGTH`.
 pub const LAST_SEEN_WINDOW: usize = 20;
@@ -264,7 +342,7 @@ pub const MESSAGE_EXPIRES_SERVER_MS: i64 = 5 * 60 * 1000;
 /// Vanilla `minecraft:chat` registry ID in `datapack_registries.json` (`minecraft:chat_type`).
 pub const CHAT_TYPE_CHAT: u32 = 0;
 
-/// Vanilla `SignedMessageChain.DecodeException` translation keys.
+/// Vanilla `SignedMessageChain.DecodeException` & `LastSeenMessagesValidator` translation keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatDecodeError {
     MissingProfileKey,
@@ -272,6 +350,8 @@ pub enum ChatDecodeError {
     ExpiredProfileKey,
     InvalidSignature,
     OutOfOrderChat,
+    InvalidCommandSignature,
+    ValidationFailed,
 }
 
 impl ChatDecodeError {
@@ -283,13 +363,17 @@ impl ChatDecodeError {
             Self::ExpiredProfileKey => "chat.disabled.expiredProfileKey",
             Self::InvalidSignature => "chat.disabled.invalid_signature",
             Self::OutOfOrderChat => "chat.disabled.out_of_order_chat",
+            Self::InvalidCommandSignature => "chat.disabled.invalid_command_signature",
+            Self::ValidationFailed => "multiplayer.disconnect.chat_validation_failed",
         }
     }
 
-    /// Returns `true` when vanilla kicks the client rather than just warning.
+    /// Returns `true` when vanilla kicks the client rather than sending a red warning
+    /// (`ServerGamePacketListenerImpl.handleMessageDecodeFailure` L2525-2528 vs
+    /// `unpackAndApplyLastSeen` L2611 / fatal broken chain).
     #[inline]
     pub const fn should_disconnect(self) -> bool {
-        matches!(self, Self::ExpiredProfileKey | Self::OutOfOrderChat | Self::InvalidSignature | Self::ChainBroken)
+        matches!(self, Self::ChainBroken | Self::ValidationFailed)
     }
 }
 
@@ -378,11 +462,25 @@ pub struct ProfilePublicKey {
 impl ProfilePublicKey {
     /// Validates `data.key_signature` against one of the trusted Mojang root keys
     /// (`SHA1withRSA` over `ProfilePublicKey.Data.signedPayload(profile_id)`),
-    /// or structural RSA validity when `trusted_root_keys` is empty (offline/local test mode).
+    /// or structural RSA validity when `trusted_root_keys_der` is empty (offline/local test mode).
     pub fn create_validated(
         profile_id: Uuid,
         data: RemoteChatSessionData,
         trusted_root_keys_der: &[&[u8]],
+        now_ms: i64,
+    ) -> Result<Self, &'static str> {
+        Self::create_validated_strict(profile_id, data, trusted_root_keys_der, false, now_ms)
+    }
+
+    /// Validates `ProfilePublicKey.Data` with explicit strict CA enforcement.
+    /// When `require_trusted_signature` is `true` (e.g. `online_mode && enforce_secure_profile`),
+    /// an empty `trusted_root_keys_der` or failed `SHA1withRSA` signature always rejects with
+    /// `multiplayer.disconnect.invalid_public_key_signature`.
+    pub fn create_validated_strict(
+        profile_id: Uuid,
+        data: RemoteChatSessionData,
+        trusted_root_keys_der: &[&[u8]],
+        require_trusted_signature: bool,
         now_ms: i64,
     ) -> Result<Self, &'static str> {
         if !data.has_valid_rsa_key() {
@@ -399,6 +497,8 @@ impl ProfilePublicKey {
             if !ok {
                 return Err("multiplayer.disconnect.invalid_public_key_signature");
             }
+        } else if require_trusted_signature {
+            return Err("multiplayer.disconnect.invalid_public_key_signature");
         }
         Ok(Self { data })
     }
@@ -500,6 +600,12 @@ impl SignedMessageChainDecoder {
         if !key.verify_message(&link, &body, &sig) {
             self.set_chain_broken();
             return Err(ChatDecodeError::InvalidSignature);
+        }
+        if now_ms.saturating_sub(body.timestamp_ms) > MESSAGE_EXPIRES_SERVER_MS {
+            tracing::warn!(
+                "Received expired chat: '{}'. Is the client/server system time unsynchronized?",
+                body.content
+            );
         }
         self.next_link = link.advance();
         Ok(VerifiedChatMessage {
@@ -722,5 +828,49 @@ mod tests {
         assert_eq!(r.bytes(256).unwrap(), &sig1_bytes);
         assert_eq!(r.string(256).unwrap(), "second");
         let _ = msg0;
+    }
+
+    #[test]
+    fn mojang_public_keys_json_strict_enforcement_and_decode_error_classification() {
+        let ca = crypt::RsaSigningKey::generate(1024).unwrap();
+        let player = crypt::RsaSigningKey::generate(2048).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(ca.public_key_der());
+        let json = serde_json::json!({
+            "playerCertificateKeys": [{ "publicKey": b64 }, { "publicKey": "not-valid-der" }]
+        })
+        .to_string();
+        let parsed = parse_mojang_public_keys_json(&json);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0], ca.public_key_der());
+
+        let uid = Uuid::new_v4();
+        let now_ms = 1_750_000_000_000i64;
+        let unsigned_data = RemoteChatSessionData {
+            session_id: Uuid::new_v4(),
+            expires_at_ms: now_ms + 3_600_000,
+            public_key_der: player.public_key_der().to_vec(),
+            key_signature: vec![1, 2, 3, 4],
+        };
+        // Strict online mode rejects unsigned/forged key even if no root keys are loaded
+        assert_eq!(
+            ProfilePublicKey::create_validated_strict(uid, unsigned_data.clone(), &[], true, now_ms)
+                .unwrap_err(),
+            "multiplayer.disconnect.invalid_public_key_signature"
+        );
+        // Offline/test mode accepts structurally valid key
+        assert!(ProfilePublicKey::create_validated_strict(uid, unsigned_data, &[], false, now_ms).is_ok());
+
+        // Error classification matches ServerGamePacketListenerImpl.java:2525-2528 & 2611
+        assert!(!ChatDecodeError::ExpiredProfileKey.should_disconnect());
+        assert!(!ChatDecodeError::OutOfOrderChat.should_disconnect());
+        assert!(!ChatDecodeError::InvalidSignature.should_disconnect());
+        assert!(!ChatDecodeError::MissingProfileKey.should_disconnect());
+        assert!(!ChatDecodeError::InvalidCommandSignature.should_disconnect());
+        assert!(ChatDecodeError::ChainBroken.should_disconnect());
+        assert!(ChatDecodeError::ValidationFailed.should_disconnect());
+        assert_eq!(
+            ChatDecodeError::ValidationFailed.translation_key(),
+            "multiplayer.disconnect.chat_validation_failed"
+        );
     }
 }

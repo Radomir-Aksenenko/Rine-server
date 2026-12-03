@@ -679,9 +679,7 @@ pub fn poll_worlds(g: &mut Game) {
         let loaded = g.dim_world_mut(dim).collect_loaded(tick);
         for &cp in &loaded {
             super::blocks::sculk::on_chunk_loaded(g, dim, cp);
-            if dim == DimensionId::Overworld {
-                super::blockinv::chunk_loaded(g, cp);
-            }
+            super::blockinv::chunk_loaded_in(g, dim, cp);
         }
         let (world, entities, next_eid, ent_meta) = match dim {
             DimensionId::Overworld => (&mut g.world, &mut g.entities, &mut g.next_eid, &mut g.ent_meta),

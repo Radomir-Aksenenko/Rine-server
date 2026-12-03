@@ -8,6 +8,7 @@
 //! zero-allocation offer computation and button clicks.
 
 use crate::components;
+use crate::components::enchant_data::{self, EnchantRegistry, EnchantSpec, ALL_ENCHANTMENTS};
 use crate::stack::Stack;
 use rine_protocol::nbt::Tag;
 use rine_protocol::BlockPos;
@@ -99,94 +100,10 @@ fn java_round_f32(v: f32) -> i32 {
     (v + 0.5_f32).floor() as i32
 }
 
-#[derive(Clone, Copy, Debug)]
-struct EnchSpecDef {
-    short: &'static str,
-    full: &'static str,
-    weight: i32,
-    max_level: i32,
-    min_base: i32,
-    min_step: i32,
-    max_base: i32,
-    max_step: i32,
-    supported_tag: &'static str,
-    primary_tag: Option<&'static str>,
-    exclusive_tag: Option<&'static str>,
-}
-
-/// Vanilla 26.3 enchantment definitions from `vanilla-data/generated/data/minecraft/enchantment/*.json`.
-const ENCH_DEFS: &[EnchSpecDef] = &[
-    EnchSpecDef { short: "aqua_affinity", full: "minecraft:aqua_affinity", weight: 2, max_level: 1, min_base: 1, min_step: 0, max_base: 41, max_step: 0, supported_tag: "minecraft:enchantable/head_armor", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "bane_of_arthropods", full: "minecraft:bane_of_arthropods", weight: 5, max_level: 5, min_base: 5, min_step: 8, max_base: 25, max_step: 8, supported_tag: "minecraft:enchantable/weapon", primary_tag: Some("minecraft:enchantable/melee_weapon"), exclusive_tag: Some("minecraft:exclusive_set/damage") },
-    EnchSpecDef { short: "binding_curse", full: "minecraft:binding_curse", weight: 1, max_level: 1, min_base: 25, min_step: 0, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/equippable", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "blast_protection", full: "minecraft:blast_protection", weight: 2, max_level: 4, min_base: 5, min_step: 8, max_base: 13, max_step: 8, supported_tag: "minecraft:enchantable/armor", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/armor") },
-    EnchSpecDef { short: "breach", full: "minecraft:breach", weight: 2, max_level: 4, min_base: 15, min_step: 9, max_base: 65, max_step: 9, supported_tag: "minecraft:enchantable/mace", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/damage") },
-    EnchSpecDef { short: "channeling", full: "minecraft:channeling", weight: 1, max_level: 1, min_base: 25, min_step: 0, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/trident", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "density", full: "minecraft:density", weight: 5, max_level: 5, min_base: 5, min_step: 8, max_base: 25, max_step: 8, supported_tag: "minecraft:enchantable/mace", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/damage") },
-    EnchSpecDef { short: "depth_strider", full: "minecraft:depth_strider", weight: 2, max_level: 3, min_base: 10, min_step: 10, max_base: 25, max_step: 10, supported_tag: "minecraft:enchantable/foot_armor", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/boots") },
-    EnchSpecDef { short: "efficiency", full: "minecraft:efficiency", weight: 10, max_level: 5, min_base: 1, min_step: 10, max_base: 51, max_step: 10, supported_tag: "minecraft:enchantable/mining", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "feather_falling", full: "minecraft:feather_falling", weight: 5, max_level: 4, min_base: 5, min_step: 6, max_base: 11, max_step: 6, supported_tag: "minecraft:enchantable/foot_armor", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "fire_aspect", full: "minecraft:fire_aspect", weight: 2, max_level: 2, min_base: 10, min_step: 20, max_base: 60, max_step: 20, supported_tag: "minecraft:enchantable/fire_aspect", primary_tag: Some("minecraft:enchantable/melee_weapon"), exclusive_tag: None },
-    EnchSpecDef { short: "fire_protection", full: "minecraft:fire_protection", weight: 5, max_level: 4, min_base: 10, min_step: 8, max_base: 18, max_step: 8, supported_tag: "minecraft:enchantable/armor", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/armor") },
-    EnchSpecDef { short: "flame", full: "minecraft:flame", weight: 2, max_level: 1, min_base: 20, min_step: 0, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/bow", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "fortune", full: "minecraft:fortune", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, supported_tag: "minecraft:enchantable/mining_loot", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/mining") },
-    EnchSpecDef { short: "frost_walker", full: "minecraft:frost_walker", weight: 2, max_level: 2, min_base: 10, min_step: 10, max_base: 25, max_step: 10, supported_tag: "minecraft:enchantable/foot_armor", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/boots") },
-    EnchSpecDef { short: "impaling", full: "minecraft:impaling", weight: 2, max_level: 5, min_base: 1, min_step: 8, max_base: 21, max_step: 8, supported_tag: "minecraft:enchantable/trident", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/damage") },
-    EnchSpecDef { short: "infinity", full: "minecraft:infinity", weight: 1, max_level: 1, min_base: 20, min_step: 0, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/bow", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/bow") },
-    EnchSpecDef { short: "knockback", full: "minecraft:knockback", weight: 5, max_level: 2, min_base: 5, min_step: 20, max_base: 55, max_step: 20, supported_tag: "minecraft:enchantable/melee_weapon", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "looting", full: "minecraft:looting", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, supported_tag: "minecraft:enchantable/melee_weapon", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "loyalty", full: "minecraft:loyalty", weight: 5, max_level: 3, min_base: 12, min_step: 7, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/trident", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "luck_of_the_sea", full: "minecraft:luck_of_the_sea", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, supported_tag: "minecraft:enchantable/fishing", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "lunge", full: "minecraft:lunge", weight: 5, max_level: 3, min_base: 5, min_step: 8, max_base: 25, max_step: 8, supported_tag: "minecraft:enchantable/lunge", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "lure", full: "minecraft:lure", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, supported_tag: "minecraft:enchantable/fishing", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "mending", full: "minecraft:mending", weight: 2, max_level: 1, min_base: 25, min_step: 25, max_base: 75, max_step: 25, supported_tag: "minecraft:enchantable/durability", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "multishot", full: "minecraft:multishot", weight: 2, max_level: 1, min_base: 20, min_step: 0, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/crossbow", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/crossbow") },
-    EnchSpecDef { short: "piercing", full: "minecraft:piercing", weight: 10, max_level: 4, min_base: 1, min_step: 10, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/crossbow", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/crossbow") },
-    EnchSpecDef { short: "power", full: "minecraft:power", weight: 10, max_level: 5, min_base: 1, min_step: 10, max_base: 16, max_step: 10, supported_tag: "minecraft:enchantable/bow", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "projectile_protection", full: "minecraft:projectile_protection", weight: 5, max_level: 4, min_base: 3, min_step: 6, max_base: 9, max_step: 6, supported_tag: "minecraft:enchantable/armor", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/armor") },
-    EnchSpecDef { short: "protection", full: "minecraft:protection", weight: 10, max_level: 4, min_base: 1, min_step: 11, max_base: 12, max_step: 11, supported_tag: "minecraft:enchantable/armor", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/armor") },
-    EnchSpecDef { short: "punch", full: "minecraft:punch", weight: 2, max_level: 2, min_base: 12, min_step: 20, max_base: 37, max_step: 20, supported_tag: "minecraft:enchantable/bow", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "quick_charge", full: "minecraft:quick_charge", weight: 5, max_level: 3, min_base: 12, min_step: 20, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/crossbow", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "respiration", full: "minecraft:respiration", weight: 2, max_level: 3, min_base: 10, min_step: 10, max_base: 40, max_step: 10, supported_tag: "minecraft:enchantable/head_armor", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "riptide", full: "minecraft:riptide", weight: 2, max_level: 3, min_base: 17, min_step: 7, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/trident", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/riptide") },
-    EnchSpecDef { short: "sharpness", full: "minecraft:sharpness", weight: 10, max_level: 5, min_base: 1, min_step: 11, max_base: 21, max_step: 11, supported_tag: "minecraft:enchantable/sharp_weapon", primary_tag: Some("minecraft:enchantable/melee_weapon"), exclusive_tag: Some("minecraft:exclusive_set/damage") },
-    EnchSpecDef { short: "silk_touch", full: "minecraft:silk_touch", weight: 1, max_level: 1, min_base: 15, min_step: 0, max_base: 65, max_step: 0, supported_tag: "minecraft:enchantable/mining_loot", primary_tag: None, exclusive_tag: Some("minecraft:exclusive_set/mining") },
-    EnchSpecDef { short: "smite", full: "minecraft:smite", weight: 5, max_level: 5, min_base: 5, min_step: 8, max_base: 25, max_step: 8, supported_tag: "minecraft:enchantable/weapon", primary_tag: Some("minecraft:enchantable/melee_weapon"), exclusive_tag: Some("minecraft:exclusive_set/damage") },
-    EnchSpecDef { short: "soul_speed", full: "minecraft:soul_speed", weight: 1, max_level: 3, min_base: 10, min_step: 10, max_base: 25, max_step: 10, supported_tag: "minecraft:enchantable/foot_armor", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "sweeping_edge", full: "minecraft:sweeping_edge", weight: 2, max_level: 3, min_base: 5, min_step: 9, max_base: 20, max_step: 9, supported_tag: "minecraft:enchantable/sweeping", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "swift_sneak", full: "minecraft:swift_sneak", weight: 1, max_level: 3, min_base: 25, min_step: 25, max_base: 75, max_step: 25, supported_tag: "minecraft:enchantable/leg_armor", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "thorns", full: "minecraft:thorns", weight: 1, max_level: 3, min_base: 10, min_step: 20, max_base: 60, max_step: 20, supported_tag: "minecraft:enchantable/armor", primary_tag: Some("minecraft:enchantable/chest_armor"), exclusive_tag: None },
-    EnchSpecDef { short: "unbreaking", full: "minecraft:unbreaking", weight: 5, max_level: 3, min_base: 5, min_step: 8, max_base: 55, max_step: 8, supported_tag: "minecraft:enchantable/durability", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "vanishing_curse", full: "minecraft:vanishing_curse", weight: 1, max_level: 1, min_base: 25, min_step: 0, max_base: 50, max_step: 0, supported_tag: "minecraft:enchantable/vanishing", primary_tag: None, exclusive_tag: None },
-    EnchSpecDef { short: "wind_burst", full: "minecraft:wind_burst", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, supported_tag: "minecraft:enchantable/mace", primary_tag: None, exclusive_tag: None },
-];
-
-/// Vanilla 26.3 `DataComponents.ENCHANTABLE` defaults (`Items.java`, `ToolMaterial.java`, `ArmorMaterials.java`).
-fn default_item_enchantable(short_name: &str) -> u8 {
-    match short_name {
-        // Explicit `.enchantable(...)` items
-        "bow" | "book" | "fishing_rod" | "trident" | "crossbow" => 1,
-        "mace" => 15,
-        // Turtle helmet (`ArmorMaterials.TURTLE_SCUTE`)
-        "turtle_helmet" => 9,
-        // Armor (`Item.Properties.humanoidArmor`)
-        "leather_helmet" | "leather_chestplate" | "leather_leggings" | "leather_boots" => 15,
-        "copper_helmet" | "copper_chestplate" | "copper_leggings" | "copper_boots" => 8,
-        "chainmail_helmet" | "chainmail_chestplate" | "chainmail_leggings" | "chainmail_boots" => 12,
-        "iron_helmet" | "iron_chestplate" | "iron_leggings" | "iron_boots" => 9,
-        "golden_helmet" | "golden_chestplate" | "golden_leggings" | "golden_boots" => 25,
-        "diamond_helmet" | "diamond_chestplate" | "diamond_leggings" | "diamond_boots" => 10,
-        "netherite_helmet" | "netherite_chestplate" | "netherite_leggings" | "netherite_boots" => 15,
-        // Tools & spears (`ToolMaterial.applyCommonProperties` / `Item.Properties.spear`)
-        "wooden_sword" | "wooden_pickaxe" | "wooden_axe" | "wooden_shovel" | "wooden_hoe" | "wooden_spear" => 15,
-        "stone_sword" | "stone_pickaxe" | "stone_axe" | "stone_shovel" | "stone_hoe" | "stone_spear" => 5,
-        "copper_sword" | "copper_pickaxe" | "copper_axe" | "copper_shovel" | "copper_hoe" | "copper_spear" => 13,
-        "iron_sword" | "iron_pickaxe" | "iron_axe" | "iron_shovel" | "iron_hoe" | "iron_spear" => 14,
-        "diamond_sword" | "diamond_pickaxe" | "diamond_axe" | "diamond_shovel" | "diamond_hoe" | "diamond_spear" => 10,
-        "golden_sword" | "golden_pickaxe" | "golden_axe" | "golden_shovel" | "golden_hoe" | "golden_spear" => 22,
-        "netherite_sword" | "netherite_pickaxe" | "netherite_axe" | "netherite_shovel" | "netherite_hoe" | "netherite_spear" => 15,
-        _ => 0,
-    }
+/// Strip leading `#` from a tag identifier so `registries.tag_contains` matches canonical tag keys.
+#[inline]
+fn strip_hash(tag: &str) -> &str {
+    tag.strip_prefix('#').unwrap_or(tag)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -247,43 +164,45 @@ fn lut() -> &'static EnchantLut {
             }
         }
 
+        // Enchantable defaults come from `enchant_data::EnchantRegistry::default_enchantability`;
+        // `enchanted_book` has no `DataComponents.ENCHANTABLE` in Vanilla `Items.java`.
         let mut item_enchantable_value = vec![0u8; n_items];
-        for (id, name) in item_reg.entries.iter().enumerate() {
-            let short = name.strip_prefix("minecraft:").unwrap_or(name.as_str());
-            item_enchantable_value[id] = default_item_enchantable(short);
+        for id in 0..n_items {
+            if id as u32 != enchanted_book_id {
+                item_enchantable_value[id] = EnchantRegistry::default_enchantability(id as u32).clamp(0, 255) as u8;
+            }
         }
 
-        // Build `table_enchants` in exact `#minecraft:in_enchanting_table` tag order.
+        // Build `table_enchants` in exact `#minecraft:in_enchanting_table` tag order using `enchant_data`.
         let ench_reg = d.registries.find("minecraft:enchantment");
         let mut min_cost_by_id = vec![(0i32, 0i32); ench_reg.map_or(0, |r| r.entries.len())];
         if let Some(reg) = ench_reg {
-            for def in ENCH_DEFS {
-                if let Some(id) = reg.id_with_default_ns(def.short) {
+            for def in ALL_ENCHANTMENTS {
+                if let Some(id) = reg.id_with_default_ns(def.id) {
                     if let Some(slot) = min_cost_by_id.get_mut(id as usize) {
-                        *slot = (def.min_base, def.min_step);
+                        *slot = (def.min_cost_base as i32, def.min_cost_step as i32);
                     }
                 }
             }
         }
         let mut table_enchants = Vec::new();
-        let mut table_defs: Vec<&'static EnchSpecDef> = Vec::new();
+        let mut table_defs: Vec<&'static EnchantSpec> = Vec::new();
         if let (Some(reg), Some(ench_tags)) = (ench_reg, d.registries.tags.get("minecraft:enchantment")) {
             if let Some(in_table) = ench_tags.get("minecraft:in_enchanting_table") {
                 for entry in in_table {
-                    let short = entry.strip_prefix("minecraft:").unwrap_or(entry.as_str());
                     if let (Some(reg_id), Some(def)) = (
                         reg.id_with_default_ns(entry),
-                        ENCH_DEFS.iter().find(|e| e.short == short),
+                        enchant_data::spec(entry),
                     ) {
                         table_enchants.push(TableEnchant {
                             reg_id,
-                            full_name: def.full,
-                            weight: def.weight,
-                            max_level: def.max_level,
-                            min_base: def.min_base,
-                            min_step: def.min_step,
-                            max_base: def.max_base,
-                            max_step: def.max_step,
+                            full_name: def.full_id,
+                            weight: def.weight as i32,
+                            max_level: def.max_level as i32,
+                            min_base: def.min_cost_base as i32,
+                            min_step: def.min_cost_step as i32,
+                            max_base: def.max_cost_base as i32,
+                            max_step: def.max_cost_step as i32,
                             exclusive_mask: 0,
                         });
                         table_defs.push(def);
@@ -292,10 +211,11 @@ fn lut() -> &'static EnchantLut {
             }
             // Populate symmetric exclusive_mask over `table_enchants` indices.
             for i in 0..table_enchants.len() {
-                if let Some(ex_tag) = table_defs[i].exclusive_tag {
+                if let Some(ex_tag) = table_defs[i].exclusive_set {
+                    let ex_clean = strip_hash(ex_tag);
                     let mut mask = 0u64;
                     for (j, te) in table_enchants.iter().enumerate() {
-                        if j < 64 && d.registries.tag_contains("minecraft:enchantment", ex_tag, te.full_name) {
+                        if j < 64 && d.registries.tag_contains("minecraft:enchantment", ex_clean, te.full_name) {
                             mask |= 1u64 << j;
                         }
                     }
@@ -320,11 +240,13 @@ fn lut() -> &'static EnchantLut {
                 break;
             }
             let bit = 1u64 << i;
+            let sup_tag = strip_hash(def.supported_items);
+            let pri_tag = def.primary_items.map(strip_hash);
             for (item_id, name) in item_reg.entries.iter().enumerate() {
-                if !d.registries.tag_contains("minecraft:item", def.supported_tag, name) {
+                if !d.registries.tag_contains("minecraft:item", sup_tag, name) {
                     continue;
                 }
-                if let Some(pri) = def.primary_tag {
+                if let Some(pri) = pri_tag {
                     if !d.registries.tag_contains("minecraft:item", pri, name) {
                         continue;
                     }

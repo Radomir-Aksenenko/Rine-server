@@ -1302,7 +1302,7 @@ fn mob_special_behaviors_conversions_and_resistances() {
     let mut rot = [0.0; 2];
     let mut on_g = true;
     let mut rem = false;
-    let rules_nether = MobRules { fall_damage: true, fire_damage: true, drowning_damage: true, freeze_damage: true, mob_griefing: true, in_nether: true, dim: rine_world::DimensionId::Nether };
+    let rules_nether = MobRules { fall_damage: true, fire_damage: true, drowning_damage: true, freeze_damage: true, mob_griefing: true, in_nether: true, dim: rine_world::DimensionId::Nether, ..MobRules::default() };
     let rules_ow = MobRules { in_nether: false, ..rules_nether };
     for t in 1..=310 {
         let o = tick_mob(&mut cache, 0, 10, &mut pos, &mut pvel, &mut rot, &mut on_g, false, false, false, &mut rem, &mut piglin, &empty_players, &empty_grid, t, 6000, 2, rules_nether, 0.6, 1.95, 1.79);

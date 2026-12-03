@@ -270,6 +270,23 @@ impl FlatLevelGeneratorSettings {
             if let Some(features) = json_extract_bool(trimmed, "\"features\"") {
                 settings.features = features;
             }
+            if let Some(arr) = json_extract_bracketed(trimmed, "\"structure_overrides\"", '[', ']') {
+                let mut overrides = Vec::new();
+                let mut r = arr;
+                while let Some(s) = r.find('"') {
+                    let sub = &r[s + 1..];
+                    let Some(e) = sub.find('"') else { break };
+                    let entry = sub[..e].trim();
+                    if !entry.is_empty() {
+                        overrides.push(if entry.contains(':') { entry.to_string() } else { format!("minecraft:{entry}") });
+                    }
+                    r = &sub[e + 1..];
+                }
+                settings.structure_overrides = Some(overrides);
+            } else if let Some(single) = json_extract_str(trimmed, "\"structure_overrides\"") {
+                let entry = if single.contains(':') { single } else { format!("minecraft:{single}") };
+                settings.structure_overrides = Some(vec![entry]);
+            }
             return settings;
         }
         Self::from_preset(trimmed)
@@ -329,13 +346,19 @@ fn json_extract_bracketed<'a>(s: &'a str, key: &str, open: char, close: char) ->
 /// Vanilla 26.3 `FlatLevelSource` chunk generator.
 pub struct FlatLevelSource {
     settings: FlatLevelGeneratorSettings,
+    seed: i64,
     /// Pre-expanded per-Y block states starting at `MIN_Y` (capped at `HEIGHT`).
     expanded: Vec<u16>,
     biome_id: u8,
+    biome_name: &'static str,
 }
 
 impl FlatLevelSource {
     pub fn new(settings: FlatLevelGeneratorSettings) -> Self {
+        Self::with_seed(settings, 0)
+    }
+
+    pub fn with_seed(settings: FlatLevelGeneratorSettings, seed: i64) -> Self {
         let data = rine_data::get();
         let blocks = &data.blocks;
         let max_layers = HEIGHT as usize;
@@ -350,21 +373,74 @@ impl FlatLevelSource {
                 break;
             }
         }
-        let biome_id = data
-            .registries
-            .find("minecraft:worldgen/biome")
+        let biome_reg = data.registries.find("minecraft:worldgen/biome");
+        let biome_id = biome_reg
             .and_then(|r| r.id(&settings.biome).or_else(|| r.id("minecraft:plains")))
             .unwrap_or(0) as u8;
-        Self { settings, expanded, biome_id }
+        let biome_name = biome_reg
+            .and_then(|r| r.name(biome_id as u32))
+            .unwrap_or("minecraft:plains");
+        Self { settings, seed, expanded, biome_id, biome_name }
     }
 
     pub fn settings(&self) -> &FlatLevelGeneratorSettings {
         &self.settings
     }
 
+    pub fn has_structure_overrides(&self) -> bool {
+        self.settings.structure_overrides.as_ref().is_none_or(|v| !v.is_empty())
+    }
+
+    #[inline]
+    pub fn seed(&self) -> i64 {
+        self.seed
+    }
+
     #[inline]
     pub fn biome_id(&self) -> u8 {
         self.biome_id
+    }
+
+    #[inline]
+    pub fn biome_name(&self) -> &'static str {
+        self.biome_name
+    }
+
+    /// True if `structure_id` (e.g. `"minecraft:village_plains"`) is enabled by `settings.structure_overrides`.
+    pub fn allows_structure_id(&self, structure_id: &str) -> bool {
+        let Some(ref overrides) = self.settings.structure_overrides else {
+            return true;
+        };
+        let sid = structure_id.strip_prefix("minecraft:").unwrap_or(structure_id);
+        overrides.iter().any(|ov| {
+            let o = ov.strip_prefix("minecraft:").unwrap_or(ov.as_str());
+            if o == sid {
+                return true;
+            }
+            match o {
+                "villages" => sid.starts_with("village_"),
+                "mineshafts" => sid.starts_with("mineshaft"),
+                "strongholds" => sid == "stronghold",
+                "pillager_outposts" => sid == "pillager_outpost",
+                "ruined_portals" => sid.starts_with("ruined_portal"),
+                "desert_pyramids" => sid == "desert_pyramid",
+                "igloos" => sid == "igloo",
+                "jungle_temples" => sid == "jungle_pyramid",
+                "swamp_huts" => sid == "swamp_hut",
+                "ocean_monuments" => sid == "monument",
+                "ocean_ruins" => sid.starts_with("ocean_ruin_"),
+                "shipwrecks" => sid.starts_with("shipwreck"),
+                "buried_treasures" => sid == "buried_treasure",
+                "woodland_mansions" => sid == "mansion",
+                "ancient_cities" => sid == "ancient_city",
+                "trail_ruins" => sid == "trail_ruins",
+                "trial_chambers" => sid == "trial_chambers",
+                "end_cities" => sid == "end_city",
+                "nether_complexes" => sid == "fortress" || sid == "bastion_remnant",
+                "nether_fossils" => sid == "nether_fossil",
+                _ => false,
+            }
+        })
     }
 
     /// Vanilla `FlatLevelSource.getSpawnHeight`: `minY + min(height, layers.size())`.
@@ -383,7 +459,8 @@ impl FlatLevelSource {
         MIN_Y
     }
 
-    /// Generates one flat chunk with uniform layers and `FixedBiomeSource(settings.biome)`.
+    /// Generates one flat chunk with uniform layers, `FixedBiomeSource(settings.biome)`,
+    /// and optional Vanilla `lakes` and `features` decoration.
     pub fn generate(&self, pos: ChunkPos) -> Chunk {
         let mut chunk = Chunk::new(pos);
         for sec in &mut chunk.sections {
@@ -411,8 +488,137 @@ impl FlatLevelSource {
                 }
             }
         }
+        if self.settings.lakes {
+            self.place_flat_lakes(&mut chunk, pos);
+        }
+        if self.settings.features {
+            self.place_flat_features(&mut chunk, pos);
+        }
         chunk.finish_bulk();
         chunk
+    }
+
+    fn chunk_rng(&self, pos: ChunkPos, salt: i64) -> rine_worldgen::random::Legacy {
+        use rine_worldgen::random::Rng;
+        let mut r = rine_worldgen::random::Legacy::new(self.seed);
+        let a = r.next_long() | 1;
+        let b = r.next_long() | 1;
+        let deco = ((pos.x * 16) as i64).wrapping_mul(a).wrapping_add(((pos.z * 16) as i64).wrapping_mul(b)) ^ self.seed;
+        rine_worldgen::random::Legacy::new(deco.wrapping_add(salt))
+    }
+
+    fn place_flat_lakes(&self, chunk: &mut Chunk, pos: ChunkPos) {
+        use rine_worldgen::random::Rng;
+        let base_h = self.base_height();
+        if base_h <= MIN_Y + 5 {
+            return;
+        }
+        let b = &rine_data::get().blocks;
+        let water = b.default_state("minecraft:water");
+        let lava = b.default_state("minecraft:lava");
+        let stone = b.default_state("minecraft:stone");
+        let bedrock = b.default_state("minecraft:bedrock");
+        let mut rng = self.chunk_rng(pos, 20_000);
+        let is_water = rng.next_int_bound(4) == 0;
+        let is_lava = !is_water && rng.next_int_bound(8) == 0;
+        if !is_water && !is_lava {
+            return;
+        }
+        let fluid = if is_water { water } else { lava };
+        let cx = 4 + rng.next_int_bound(8);
+        let cz = 4 + rng.next_int_bound(8);
+        let surface_y = base_h - 1;
+        let rx = 2 + rng.next_int_bound(2);
+        let rz = 2 + rng.next_int_bound(2);
+        let depth = 2 + rng.next_int_bound(2);
+        for dz in -(rz + 1)..=(rz + 1) {
+            for dx in -(rx + 1)..=(rx + 1) {
+                let lx = cx + dx;
+                let lz = cz + dz;
+                if !(0..16).contains(&lx) || !(0..16).contains(&lz) {
+                    continue;
+                }
+                let dist_sq = (dx * dx) as f32 / ((rx * rx).max(1) as f32) + (dz * dz) as f32 / ((rz * rz).max(1) as f32);
+                if dist_sq <= 1.0 {
+                    for dy in 0..depth {
+                        let y = surface_y - dy;
+                        if y > MIN_Y && chunk.get(lx, y, lz) != bedrock {
+                            chunk.set_raw(lx, y, lz, fluid);
+                        }
+                    }
+                } else if is_lava && dist_sq <= 1.5 {
+                    let y = surface_y;
+                    if y > MIN_Y && !b.is_air(chunk.get(lx, y, lz)) && chunk.get(lx, y, lz) != bedrock {
+                        chunk.set_raw(lx, y, lz, stone);
+                    }
+                }
+            }
+        }
+    }
+
+    fn place_flat_features(&self, chunk: &mut Chunk, pos: ChunkPos) {
+        use rine_worldgen::random::Rng;
+        let base_h = self.base_height();
+        if base_h <= MIN_Y || base_h >= MIN_Y + HEIGHT - 8 {
+            return;
+        }
+        let b = &rine_data::get().blocks;
+        let grass_block = b.default_state("minecraft:grass_block");
+        let sand = b.default_state("minecraft:sand");
+        let short_grass = b.default_state("minecraft:short_grass");
+        let dandelion = b.default_state("minecraft:dandelion");
+        let poppy = b.default_state("minecraft:poppy");
+        let dead_bush = b.default_state("minecraft:dead_bush");
+        let oak_log = b.default_state("minecraft:oak_log");
+        let oak_leaves = b.parse_state("minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]")
+            .unwrap_or_else(|| b.default_state("minecraft:oak_leaves"));
+        let mut rng = self.chunk_rng(pos, 90_000);
+
+        for _ in 0..16 {
+            let lx = rng.next_int_bound(16);
+            let lz = rng.next_int_bound(16);
+            let ground = chunk.get(lx, base_h - 1, lz);
+            if !b.is_air(chunk.get(lx, base_h, lz)) {
+                continue;
+            }
+            if ground == grass_block {
+                let roll = rng.next_int_bound(10);
+                let plant = if roll < 7 {
+                    short_grass
+                } else if roll < 9 {
+                    dandelion
+                } else {
+                    poppy
+                };
+                chunk.set_raw(lx, base_h, lz, plant);
+            } else if ground == sand && rng.next_int_bound(8) == 0 {
+                chunk.set_raw(lx, base_h, lz, dead_bush);
+            }
+        }
+        // Occasional oak tree on grass_block surface (kept inside 2..14 so canopy fits cleanly in chunk).
+        if rng.next_int_bound(5) == 0 {
+            let tx = 2 + rng.next_int_bound(12);
+            let tz = 2 + rng.next_int_bound(12);
+            if chunk.get(tx, base_h - 1, tz) == grass_block && b.is_air(chunk.get(tx, base_h, tz)) {
+                let h = 4 + rng.next_int_bound(3);
+                for dy in 0..h {
+                    chunk.set_raw(tx, base_h + dy, tz, oak_log);
+                }
+                for dy in (h - 2)..=h {
+                    let r: i32 = if dy == h { 1 } else { 2 };
+                    for dz in -r..=r {
+                        for dx in -r..=r {
+                            if (dx != 0 || dz != 0 || dy == h) && (dx.abs() + dz.abs() <= r + 1) {
+                                let (lx, lz) = (tx + dx, tz + dz);
+                                if (0..16).contains(&lx) && (0..16).contains(&lz) && b.is_air(chunk.get(lx, base_h + dy, lz)) {
+                                    chunk.set_raw(lx, base_h + dy, lz, oak_leaves);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -557,6 +557,8 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all
         }
         chunk.block_light_below = None;
         chunk.block_light_above = None;
+        chunk.sky_light_below = if has_sky { Some(full_sky_arc()) } else { None };
+        chunk.sky_light_above = if has_sky { Some(full_sky_arc()) } else { None };
         let sentinel = (chunk.min_y() - 1) as i16;
         chunk.sky_light_sources.fill(sentinel);
         chunk.sky_sources_version = chunk.version;
@@ -809,7 +811,7 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all
         };
     }
 
-    // Extreme void block-light sections (`sy = -1` below `min_y` and `sy = n_sec` above `max_y`).
+    // Extreme void block-light & sky-light sections (`sy = -1` below `min_y` and `sy = n_sec` above `max_y`).
     chunk.block_light_below = if any_emit && bl_lo_sec == 0 {
         build_extreme_block_light_halo(&sc.block[..], &sc.occ[..], has_occ, 0, true)
     } else {
@@ -819,6 +821,14 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all
         build_extreme_block_light_halo(&sc.block[..], &sc.occ[..], has_occ, n_sec * 16 - 1, false)
     } else {
         None
+    };
+    chunk.sky_light_above = if has_sky { Some(full_sky_arc()) } else { None };
+    chunk.sky_light_below = if !has_sky {
+        None
+    } else if sky_max_row.is_none() {
+        Some(full_sky_arc())
+    } else {
+        build_extreme_sky_light_below_halo(&sc.sky[..], &sc.occ[..], has_occ)
     };
 
     // Keep chunk's `ChunkSkyLightSources` cache synchronized with the current chunk version.
@@ -1011,6 +1021,8 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
         }
         chunk.block_light_below = None;
         chunk.block_light_above = None;
+        chunk.sky_light_below = if has_sky { Some(full_sky_arc()) } else { None };
+        chunk.sky_light_above = if has_sky { Some(full_sky_arc()) } else { None };
         let sentinel = (chunk.min_y() - 1) as i16;
         chunk.sky_light_sources.fill(sentinel);
         chunk.sky_sources_version = chunk.version;
@@ -1146,6 +1158,114 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
     } else {
         None
     };
+    chunk.sky_light_above = if has_sky { Some(full_sky_arc()) } else { None };
+    chunk.sky_light_below = if !has_sky {
+        None
+    } else if sky_max_row.is_none() {
+        Some(full_sky_arc())
+    } else {
+        build_extreme_sky_light_below_single(&sc.sky[..], &sc.occ[..], has_occ)
+    };
+}
+
+fn pack_void_sky_below(direct_center: &[u8; 256], indirect_center: &[u8; 256], has_direct: bool, has_indirect: bool) -> Option<Arc<[u8; 2048]>> {
+    if !has_direct && !has_indirect {
+        return None;
+    }
+    if has_direct && direct_center.iter().all(|&v| v == 15) {
+        return Some(full_sky_arc());
+    }
+    let mut sec = [0u8; SECTION_CELLS];
+    for ly in 0..16usize {
+        let decay = (15 - ly) as u8;
+        let base = ly << 8;
+        for xz in 0..256 {
+            let d = if has_direct { direct_center[xz] } else { 0 };
+            let ind = if has_indirect { indirect_center[xz].saturating_sub(decay) } else { 0 };
+            sec[base + xz] = d.max(ind);
+        }
+    }
+    pack_nibbles(&sec)
+}
+
+fn build_extreme_sky_light_below_single(sky: &[u8], occ: &[u8], has_occ: bool) -> Option<Arc<[u8; 2048]>> {
+    let mut direct = [0u8; 256];
+    let mut indirect = [0u8; 256];
+    let mut has_direct = false;
+    let mut has_indirect = false;
+    for xz in 0..256 {
+        let l = sky[xz];
+        if l <= 1 || (has_occ && (occ[xz] & OCC_DOWN) != 0) {
+            continue;
+        }
+        if l == 15 {
+            direct[xz] = 15;
+            has_direct = true;
+        } else {
+            indirect[xz] = l - 1;
+            has_indirect = true;
+        }
+    }
+    if !has_direct && !has_indirect {
+        return None;
+    }
+    if has_direct {
+        spread_void_plane_2d(&mut direct, 16);
+    }
+    if has_indirect {
+        spread_void_plane_2d(&mut indirect, 16);
+    }
+    pack_void_sky_below(&direct, &indirect, has_direct, has_indirect)
+}
+
+fn build_extreme_sky_light_below_halo(sky: &[u8], occ: &[u8], has_occ: bool) -> Option<Arc<[u8; 2048]>> {
+    let mut direct = [0u8; HALO_W * HALO_W];
+    let mut indirect = [0u8; HALO_W * HALO_W];
+    let mut has_direct = false;
+    let mut has_indirect = false;
+    for hz in 0..HALO_W {
+        let zoff = hz * HALO_STRIDE_Z;
+        let poff = hz * HALO_W;
+        for hx in 0..HALO_W {
+            let l = sky[zoff + hx];
+            if l <= 1 || (has_occ && (occ[zoff + hx] & OCC_DOWN) != 0) {
+                continue;
+            }
+            if l == 15 {
+                direct[poff + hx] = 15;
+                has_direct = true;
+            } else {
+                indirect[poff + hx] = l - 1;
+                has_indirect = true;
+            }
+        }
+    }
+    if !has_direct && !has_indirect {
+        return None;
+    }
+    if has_direct {
+        spread_void_plane_2d(&mut direct, HALO_W);
+    }
+    if has_indirect {
+        spread_void_plane_2d(&mut indirect, HALO_W);
+    }
+    let mut d_center = [0u8; 256];
+    let mut i_center = [0u8; 256];
+    let mut any_d = false;
+    let mut any_i = false;
+    for lz in 0..16usize {
+        let src = (HALO + lz) * HALO_W + HALO;
+        let dst = lz << 4;
+        for lx in 0..16usize {
+            let dv = direct[src + lx];
+            let iv = indirect[src + lx];
+            d_center[dst + lx] = dv;
+            i_center[dst + lx] = iv;
+            any_d |= dv != 0;
+            any_i |= iv != 0;
+        }
+    }
+    pack_void_sky_below(&d_center, &i_center, any_d, any_i)
 }
 
 /// Exact 2D L1-distance light transform on a `w x w` empty air plane (O(w^2), zero allocs).

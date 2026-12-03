@@ -147,8 +147,12 @@ pub struct MinecartState {
     pub display_offset: i32,
     /// Feature-flag toggle for `NewMinecartBehavior` (`minecart_improvements`).
     pub new_behavior: bool,
+    /// `max_minecart_speed` gamerule in blocks/second (default 8.0, used when `new_behavior` is enabled).
+    pub max_speed_bps: f64,
     /// Tracks last broadcast `MinecartFurnace.DATA_ID_FUEL` (index 13).
     pub has_fuel_sent: bool,
+    /// Countdown ticks until next `MinecartSpawner` spawn attempt.
+    pub spawner_delay: i16,
 }
 
 impl MinecartState {
@@ -169,7 +173,9 @@ impl MinecartState {
             custom_display_block: None,
             display_offset: 6,
             new_behavior: false,
+            max_speed_bps: 8.0,
             has_fuel_sent: false,
+            spawner_delay: 20,
         }
     }
 
@@ -395,9 +401,11 @@ pub struct VehicleStepOut {
     pub command_block_activated: bool,
     /// Updated `MinecartFurnace.DATA_ID_FUEL` (index 13) when changed.
     pub fuel_changed: Option<bool>,
+    /// True when a `MinecartSpawner` delay reaches 0.
+    pub spawner_spawn: bool,
 }
 
-/// Advances one tick of a vanilla `AbstractMinecart` (`OldMinecartBehavior` + TNT/Furnace/Hopper).
+/// Advances one tick of a vanilla `AbstractMinecart` (`OldMinecartBehavior` + TNT/Furnace/Hopper/Spawner).
 #[allow(clippy::too_many_arguments)]
 pub fn step_minecart(
     cache: &mut ChunkBlockCache<'_>,
@@ -410,6 +418,15 @@ pub fn step_minecart(
     mc: &mut MinecartState,
 ) -> VehicleStepOut {
     let mut out = VehicleStepOut::default();
+
+    // Spawner minecart delay countdown
+    if mc.kind == MinecartKind::Spawner {
+        mc.spawner_delay -= 1;
+        if mc.spawner_delay <= 0 {
+            mc.spawner_delay = 200;
+            out.spawner_spawn = true;
+        }
+    }
 
     // TNT minecart fuse countdown
     if mc.kind == MinecartKind::Tnt && mc.fuse >= 0 {
@@ -531,7 +548,7 @@ pub fn step_minecart(
         pos[2] = z0 + ddz * prog;
 
         let scale = if has_passenger { 0.75 } else { 1.0 };
-        let base_max = if mc.new_behavior { 0.8 } else { 0.4 };
+        let base_max = if mc.new_behavior { (mc.max_speed_bps / 20.0).clamp(0.05, 50.0) } else { 0.4 };
         let max_spd = if fluid.in_water() { base_max * 0.5 } else { base_max };
         let mut step_v = [
             (scale * vel[0]).clamp(-max_spd, max_spd),

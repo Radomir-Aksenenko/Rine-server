@@ -708,6 +708,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.land_speed_mult = 0.0;
             p.attack_damage = 3.0;
             p.knockback_resistance = 0.3;
+            p.burns_in_sun = name == "zombie_nautilus";
             p.can_swim_only = true;
             p.can_breathe_underwater = true;
             p.can_float = false;

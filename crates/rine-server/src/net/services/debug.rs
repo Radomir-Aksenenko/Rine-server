@@ -495,6 +495,31 @@ impl ServerDebugSubscribers {
         self.has_any_subscriber(value.subscription_id())
             .then(|| crate::out::frame(debug_event(value)))
     }
+
+    /// Encodes a `ClientboundDebugSamplePacket` (`RemoteDebugSampleType.TICK_TIME`, F3+2 MSPT graph)
+    /// ONCE and returns `(player_slot, frame)` pairs for every subscribed player.
+    /// Zero allocations when no client is subscribed to `DEDICATED_SERVER_TICK_TIME`.
+    /// Sample order matches Vanilla `TpsDebugDimensions`:
+    /// `[FULL_TICK, TICK_SERVER_METHOD, SCHEDULED_TASKS, IDLE]`.
+    pub fn sample_tick_frames(
+        &self,
+        tick_ns: i64,
+        scheduled_tasks_ns: i64,
+        idle_ns: i64,
+        full_tick_ns: i64,
+    ) -> Vec<(usize, Bytes)> {
+        if !self.has_any_subscriber(sub_id::DEDICATED_SERVER_TICK_TIME) {
+            return Vec::new();
+        }
+        let samples = [full_tick_ns, tick_ns, scheduled_tasks_ns, idle_ns];
+        let frame = crate::out::frame(crate::out::debug_sample(
+            &samples,
+            sub_id::DEDICATED_SERVER_TICK_TIME,
+        ));
+        let mut slots = Vec::new();
+        self.subscribers_for(sub_id::DEDICATED_SERVER_TICK_TIME, &mut slots);
+        slots.into_iter().map(|slot| (slot, frame.clone())).collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -706,5 +731,33 @@ mod tests {
         assert_eq!(gc.entries().len(), 2);
         assert!(gc.entries()[0].props.fade_out);
         assert!(gc.entries()[1].props.always_on_top);
+    }
+
+    #[test]
+    fn sample_tick_frames_emits_c_debug_sample_only_when_subscribed() {
+        let mut subs = ServerDebugSubscribers::new();
+        assert!(subs.sample_tick_frames(1_000_000, 200_000, 50_000, 1_500_000).is_empty());
+
+        subs.set_player_subscriptions(2, &[sub_id::DEDICATED_SERVER_TICK_TIME]);
+        subs.set_player_subscriptions(7, &[sub_id::POIS, sub_id::DEDICATED_SERVER_TICK_TIME]);
+        let frames = subs.sample_tick_frames(1_000_000, 200_000, 50_000, 1_500_000);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].0, 2);
+        assert_eq!(frames[1].0, 7);
+        assert_eq!(frames[0].1, frames[1].1);
+
+        let mut dec = rine_protocol::FrameDecoder::default();
+        dec.set_compression(crate::out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed));
+        dec.feed(&frames[0].1);
+        let pkt = dec.next().unwrap().expect("decoded debug_sample frame");
+        let mut r = Reader::new(&pkt);
+        assert_eq!(r.varint().unwrap(), C_DEBUG_SAMPLE);
+        assert_eq!(r.varint().unwrap(), 4);
+        assert_eq!(r.i64().unwrap(), 1_500_000); // FULL_TICK
+        assert_eq!(r.i64().unwrap(), 1_000_000); // TICK_SERVER_METHOD
+        assert_eq!(r.i64().unwrap(), 200_000);   // SCHEDULED_TASKS
+        assert_eq!(r.i64().unwrap(), 50_000);    // IDLE
+        assert_eq!(r.varint().unwrap(), sub_id::DEDICATED_SERVER_TICK_TIME);
+        assert_eq!(r.remaining(), 0);
     }
 }

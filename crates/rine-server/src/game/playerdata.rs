@@ -10,6 +10,25 @@ use crate::playerdata::{
 };
 use crate::stack::Stack;
 
+fn effect_to_data(e: &Effect) -> EffectData {
+    EffectData {
+        id: e.id.clone(),
+        amplifier: e.amp,
+        duration: e.dur,
+        ambient: e.ambient,
+        show_particles: e.visible,
+        show_icon: e.show_icon,
+        hidden_effect: e.hidden.as_deref().map(|h| Box::new(effect_to_data(h))),
+    }
+}
+
+/// Rebuilds a live `Effect` (including stacked `hidden_effect`) from persisted `EffectData`.
+pub fn effect_from_data(e: &EffectData) -> Effect {
+    let mut fx = Effect::new(e.id.clone(), e.duration, e.amplifier, e.ambient, e.show_particles, e.show_icon);
+    fx.hidden = e.hidden_effect.as_deref().map(|h| Box::new(effect_from_data(h)));
+    fx
+}
+
 /// Snapshot of `p` on the game thread. `exhaustion`, XP and active effects come
 /// from the survival/command subsystems.
 pub fn capture(p: &Player, exhaustion: f32, xp: (i32, f32, i32), active_effects: &[Effect]) -> PlayerData {
@@ -21,17 +40,7 @@ pub fn capture(p: &Player, exhaustion: f32, xp: (i32, f32, i32), active_effects:
         .filter(|(_, s)| !s.is_empty())
         .map(|(i, s)| SlotData { slot: i as u8, item: ItemData::of(s) })
         .collect();
-    let effects = active_effects
-        .iter()
-        .map(|e| EffectData {
-            id: e.id.clone(),
-            amplifier: e.amp,
-            duration: e.dur,
-            ambient: e.ambient,
-            show_particles: e.visible,
-            show_icon: e.show_icon,
-        })
-        .collect();
+    let effects = active_effects.iter().map(effect_to_data).collect();
     let (invulnerable, may_fly, instabuild, may_build) = p.effective_abilities();
     let air = super::survival::air_of(p.slot, p.eid).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
     let food_tick_timer = super::survival::food_tick_timer_of(p.slot, p.eid) as i32;
@@ -94,6 +103,13 @@ pub fn capture(p: &Player, exhaustion: f32, xp: (i32, f32, i32), active_effects:
             warning_level: p.warden_spawn_tracker.warning_level,
             cooldown_ticks: p.warden_spawn_tracker.cooldown_ticks,
         },
+        sleep_timer: p.sleep_timer.clamp(0, i16::MAX as i32) as i16,
+        hurt_time: p.hurt_cooldown.clamp(0, 10) as i16,
+        death_time: if p.dead { 1 } else { 0 },
+        hurt_by_timestamp: p.last_hurt_by_ts,
+        last_explosion_impact_pos: None,
+        spawn_extra_particles_on_fall: false,
+        raid_omen_position: None,
         ticks_frozen: p.ticks_frozen,
         effects,
         dimension: p.dim.key().into(),
@@ -106,19 +122,137 @@ pub fn capture(p: &Player, exhaustion: f32, xp: (i32, f32, i32), active_effects:
     }
 }
 
-/// Captures `PlayerData` including live `attributes` from `Game::cs::effect`.
+fn uuid_to_i32_4(u: uuid::Uuid) -> [i32; 4] {
+    let b = u.as_bytes();
+    [
+        i32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+        i32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+        i32::from_be_bytes([b[8], b[9], b[10], b[11]]),
+        i32::from_be_bytes([b[12], b[13], b[14], b[15]]),
+    ]
+}
+
+fn uuid_from_i32_4(a: [i32; 4]) -> uuid::Uuid {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&a[0].to_be_bytes());
+    b[4..8].copy_from_slice(&a[1].to_be_bytes());
+    b[8..12].copy_from_slice(&a[2].to_be_bytes());
+    b[12..16].copy_from_slice(&a[3].to_be_bytes());
+    uuid::Uuid::from_bytes(b)
+}
+
+/// Captures `PlayerData` including live `attributes`, `root_vehicle`, shoulder entities, and extra player NBT.
 pub fn capture_for_game(g: &Game, p: &Player) -> PlayerData {
     let exh = super::survival::exhaustion_of(p.slot, p.eid);
     let xp = super::cmd::commands::experience::snapshot(g, p.eid);
     let fx = g.cs.effect.active_effects(p.eid);
     let mut data = capture(p, exh, xp, fx);
     data.attributes = g.cs.effect.snapshot_attributes(p.eid);
+    if let Some(veid) = super::survival::anticheat::vehicle_of_eid(g, p.eid) {
+        if let Some(attach_ent) = g.entities.get(veid).filter(|e| !e.removed && e.info().save) {
+            let attach_uuid = attach_ent.uuid;
+            let mut root_eid = veid;
+            for _ in 0..16 {
+                let Some(cur) = g.entities.get(root_eid) else { break };
+                if cur.vehicle_eid != 0 && g.entities.get(cur.vehicle_eid).is_some_and(|e| !e.removed) {
+                    root_eid = cur.vehicle_eid;
+                } else {
+                    break;
+                }
+            }
+            if let Some(root_ent) = g.entities.get(root_eid).filter(|e| !e.removed && e.info().save) {
+                let entity_tag = super::entity_data::save_with_passengers(&g.entities, &g.ent_meta, root_ent, 0);
+                data.root_vehicle = Some(crate::playerdata::RootVehicleData {
+                    attach: uuid_to_i32_4(attach_uuid),
+                    entity: entity_tag,
+                });
+            }
+        }
+    }
+    if let Some(extra) = g.ent_meta.get(&p.eid).and_then(|m| m.extra.as_ref()) {
+        if let Some(sl) = extra.get("ShoulderEntityLeft").filter(|t| !t.entries().is_empty()) {
+            data.shoulder_left = Some(sl.clone());
+        }
+        if let Some(sr) = extra.get("ShoulderEntityRight").filter(|t| !t.entries().is_empty()) {
+            data.shoulder_right = Some(sr.clone());
+        }
+        if let Some(pos) = extra.get_doubles::<3>("current_explosion_impact_pos") {
+            data.last_explosion_impact_pos = Some(pos);
+        }
+        if extra.get_bool_or("spawn_extra_particles_on_fall", false) {
+            data.spawn_extra_particles_on_fall = true;
+        }
+        if let Some(rine_protocol::nbt::Tag::IntArray(v)) = extra.get("raid_omen_position") {
+            if v.len() >= 3 {
+                data.raid_omen_position = Some([v[0], v[1], v[2]]);
+            }
+        }
+    }
     data
 }
 
-/// Restores player-scoped attributes from `PlayerData` into `Game::cs::effect`.
+/// Restores player-scoped attributes, shoulder entities, explosion/raid-omen metadata, and `RootVehicle` mount.
 pub fn apply_attributes(g: &mut Game, eid: i32, d: &PlayerData) {
+    use rine_protocol::nbt::Tag;
     g.cs.effect.restore_attributes(eid, &d.attributes);
+    if d.shoulder_left.is_some()
+        || d.shoulder_right.is_some()
+        || d.last_explosion_impact_pos.is_some()
+        || d.spawn_extra_particles_on_fall
+        || d.raid_omen_position.is_some()
+    {
+        let meta = g.ent_meta.entry(eid).or_default();
+        let extra = meta.extra.get_or_insert_with(Tag::compound);
+        if let Some(sl) = &d.shoulder_left {
+            extra.put("ShoulderEntityLeft", sl.clone());
+        }
+        if let Some(sr) = &d.shoulder_right {
+            extra.put("ShoulderEntityRight", sr.clone());
+        }
+        if let Some(pos) = d.last_explosion_impact_pos {
+            extra.put("current_explosion_impact_pos", Tag::doubles(&pos));
+        }
+        if d.spawn_extra_particles_on_fall {
+            extra.put("spawn_extra_particles_on_fall", Tag::bool(true));
+        }
+        if let Some(rp) = d.raid_omen_position {
+            extra.put("raid_omen_position", Tag::IntArray(rp.to_vec()));
+        }
+    }
+    if d.health > 0.0 {
+        if let Some(rv) = &d.root_vehicle {
+            let attach_uuid = uuid_from_i32_4(rv.attach);
+            let dim = rine_world::DimensionId::from_key(&d.dimension).unwrap_or(rine_world::DimensionId::Overworld);
+            let mut attach_eid = g
+                .entities
+                .list
+                .iter()
+                .find(|e| !e.removed && e.uuid == attach_uuid)
+                .map(|e| e.eid);
+            if attach_eid.is_none() {
+                let cp = rine_world::ChunkPos::of_block(d.pos[0].floor() as i32, d.pos[2].floor() as i32);
+                super::entity_data::spawn_loaded_entities_in(
+                    &mut g.entities,
+                    &mut g.next_eid,
+                    &mut g.ent_meta,
+                    dim,
+                    vec![(cp, vec![rv.entity.clone()])],
+                );
+                attach_eid = g
+                    .entities
+                    .list
+                    .iter()
+                    .find(|e| !e.removed && e.uuid == attach_uuid)
+                    .map(|e| e.eid);
+            }
+            if let Some(veid) = attach_eid {
+                let passengers = g.entities.passengers.entry(veid).or_default();
+                if !passengers.contains(&eid) {
+                    passengers.push(eid);
+                }
+            }
+        }
+    }
 }
 
 /// Puts saved state onto a freshly constructed player. The caller sends the
@@ -150,6 +284,9 @@ pub fn apply(p: &mut Player, d: &PlayerData) {
     p.warden_spawn_tracker.ticks_since_last_warning = d.warden_spawn_tracker.ticks_since_last_warning.max(0);
     p.warden_spawn_tracker.warning_level = d.warden_spawn_tracker.warning_level.clamp(0, 4);
     p.warden_spawn_tracker.cooldown_ticks = d.warden_spawn_tracker.cooldown_ticks.max(0);
+    p.sleep_timer = i32::from(d.sleep_timer.max(0));
+    p.hurt_cooldown = i32::from(d.hurt_time.clamp(0, 10));
+    p.last_hurt_by_ts = d.hurt_by_timestamp;
     if d.xp_seed != 0 {
         p.enchantment_seed = d.xp_seed;
     }
@@ -250,18 +387,23 @@ pub fn save_player(world_dir: &str, p: &Player, exhaustion: f32, xp: (i32, f32, 
     }
 }
 
+/// Saves one player using `capture_for_game` so live attributes, `RootVehicle`, and shoulder entities are never dropped.
+pub fn save_player_for_game(g: &Game, p: &Player, sync: bool) {
+    let dir = &g.shared.config.world_dir;
+    let data = capture_for_game(g, p);
+    if sync {
+        crate::playerdata::store_sync(dir, p.uuid, data);
+    } else {
+        crate::playerdata::store_async(dir, p.uuid, data, |job| {
+            super::world::spawn_background(job);
+        });
+    }
+}
+
 /// Saves every online player (periodic save and shutdown).
 pub fn save_all(g: &Game, sync: bool) {
-    let dir = &g.shared.config.world_dir;
     for p in g.players.iter().flatten() {
-        let data = capture_for_game(g, p);
-        if sync {
-            crate::playerdata::store_sync(dir, p.uuid, data);
-        } else {
-            crate::playerdata::store_async(dir, p.uuid, data, |job| {
-                super::world::spawn_background(job);
-            });
-        }
+        save_player_for_game(g, p, sync);
     }
 }
 
@@ -323,11 +465,18 @@ fn flush_saved_data() {
     }
 }
 
+/// Exports all live maps in `g.maps` into `g.cs.world.maps` so `MapStore::save` persists them.
+pub fn export_maps_to_store(g: &mut Game) {
+    g.export_maps_to_store();
+}
+
 /// Loads extended Vanilla 26.3 `WorldSavedData` (`PrimaryLevelExtras`, per-dim `world_border.dat`,
 /// `chunk_tickets.dat` `/forceload` tickets, `ender_dragon_fight.dat`, `random_sequences.dat`,
-/// `scheduled_events.dat`, `stopwatches.dat`, `maps/last_id.dat`, `wandering_trader.dat`).
+/// `scheduled_events.dat`, `stopwatches.dat`, `maps/last_id.dat` + `maps/<id>.dat`, `wandering_trader.dat`),
+/// hydrates `g.maps` & `extra_clocks`, syncs `simulation_distance`, and places bonus chest on new worlds.
 pub fn apply_world_saved_data(g: &mut Game, world_dir: &str) {
     let data = rine_world::level::WorldSavedData::load(world_dir);
+    let is_fresh_world = data.primary_extras.is_none();
     if let Some(mut extras) = data.primary_extras {
         if !extras.server_brands.iter().any(|b| b == "rine") {
             extras.server_brands.push("rine".to_string());
@@ -336,6 +485,31 @@ pub fn apply_world_saved_data(g: &mut Game, world_dir: &str) {
         g.cs.world.primary_extras = extras;
     } else {
         g.cs.world.primary_extras = rine_world::level::PrimaryLevelExtras::default();
+    }
+    let sim_dist = g.shared.config.simulation_distance as i32;
+    for dim in rine_world::DimensionId::ALL {
+        g.dim_world_mut(dim).set_simulation_distance(sim_dist);
+    }
+    if is_fresh_world && g.shared.config.bonus_chest {
+        let sp = (g.spawn[0].floor() as i32, g.spawn[1].floor() as i32, g.spawn[2].floor() as i32);
+        let seed = g.world_seed;
+        let tick = g.tick;
+        g.world.place_bonus_chest_near(sp, seed, tick);
+    }
+    if let Some(clocks) = rine_world::level::LevelMeta::load_world_clocks(world_dir) {
+        for (k, cm) in clocks {
+            if k != "minecraft:overworld" {
+                g.cs.world.extra_clocks.insert(
+                    k,
+                    super::cmd::commands::world::ExtraClock {
+                        total_ticks: cm.total_ticks,
+                        paused: cm.paused,
+                        rate: if cm.rate > 0.0 { cm.rate } else { 1.0 },
+                        partial: f64::from(cm.partial_tick),
+                    },
+                );
+            }
+        }
     }
     let now = g.tick;
     for (&dim, b) in &data.borders {
@@ -368,6 +542,7 @@ pub fn apply_world_saved_data(g: &mut Game, world_dir: &str) {
     if let Some(last_id) = data.last_map_id {
         g.cs.world.maps.last_id = last_id;
         g.cs.world.maps.index_dirty = false;
+        g.import_maps_from_store(world_dir, last_id.min(65_535));
     }
     if let Some(wt) = &data.wandering_trader {
         g.cs.world.trader.apply_meta(wt);
@@ -436,8 +611,39 @@ pub fn save_level_data(g: &Game, sync: bool) {
         boss_events: Some(super::cmd::commands::bossbar::to_tag(g)),
         game_rules: Some(g.rules.to_nbt()),
         command_storage: g.cs.storage.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        version_history: vec![rine_world::level::DATA_VERSION],
+        // Empty `version_history` tells `LevelMeta::write_all` to preserve existing history from `level.dat`
+        // and append `DATA_VERSION` only if not already the latest entry.
+        version_history: Vec::new(),
     };
+    let mut all_clocks = std::collections::BTreeMap::new();
+    all_clocks.insert(
+        "minecraft:overworld".to_string(),
+        rine_world::level::ClockMeta {
+            total_ticks: g.day_time,
+            partial_tick: c.partial as f32,
+            rate: c.rate,
+            paused: c.paused,
+        },
+    );
+    for (k, ec) in &g.cs.world.extra_clocks {
+        all_clocks.insert(
+            k.clone(),
+            rine_world::level::ClockMeta {
+                total_ticks: ec.total_ticks,
+                partial_tick: ec.partial as f32,
+                rate: ec.rate,
+                paused: ec.paused,
+            },
+        );
+    }
+    let cfg = &g.shared.config;
+    let world_gen_settings = Some(rine_world::level::WorldGenSettingsMeta::for_level_type(
+        g.world_seed,
+        &cfg.level_type,
+        &cfg.generator_settings,
+        cfg.generate_structures,
+        cfg.bonus_chest,
+    ));
     let mut extras = g.cs.world.primary_extras.clone();
     if !extras.server_brands.iter().any(|b| b == "rine") {
         extras.server_brands.push("rine".to_string());
@@ -480,7 +686,8 @@ pub fn save_level_data(g: &Game, sync: bool) {
     let scheduled_events = (!g.cs.function.timers.is_empty()).then(|| g.cs.function.timers.pack_saved());
     let stopwatches = (g.cs.stopwatch.dirty || !g.cs.stopwatch.watches.is_empty())
         .then(|| g.cs.stopwatch.pack_saved());
-    let (last_map_id, dirty_maps) = g.cs.world.maps.take_dirty_snapshot();
+    let (mut last_map_id, mut dirty_maps) = g.cs.world.maps.take_dirty_snapshot();
+    g.collect_dirty_maps_for_save(&mut last_map_id, &mut dirty_maps);
     let wandering_trader = (g.cs.world.trader.dirty
         || g.cs.world.trader.spawn_delay != 24000
         || g.cs.world.trader.spawn_chance != 25
@@ -488,6 +695,7 @@ pub fn save_level_data(g: &Game, sync: bool) {
     .then(|| g.cs.world.trader.to_meta());
     let saved_data = rine_world::level::WorldSavedData {
         primary_extras: Some(extras),
+        world_gen_settings,
         borders,
         dragon_fight: super::dimension::dragon::should_save(&g.dragon_fight)
             .then(|| super::dimension::dragon::to_meta(&g.dragon_fight, &g.entities)),
@@ -498,13 +706,15 @@ pub fn save_level_data(g: &Game, sync: bool) {
         last_map_id,
         wandering_trader,
         raids,
-        ..Default::default()
     };
     if sync {
         rine_world::level::flush_saves();
         flush_saved_data();
         if let Err(e) = meta.save_sync(&g.shared.config.world_dir) {
             tracing::warn!("failed to save level data: {e}");
+        }
+        if let Err(e) = rine_world::level::LevelMeta::save_world_clocks(&g.shared.config.world_dir, &all_clocks) {
+            tracing::warn!("failed to save world clocks: {e}");
         }
         if let Err(e) = saved_data.save_sync(&g.shared.config.world_dir) {
             tracing::warn!("failed to save world saved data: {e}");
@@ -520,6 +730,9 @@ pub fn save_level_data(g: &Game, sync: bool) {
         super::world::spawn_background(move || {
             if let Err(e) = meta.save_sync(&dir) {
                 tracing::warn!("failed to save level data: {e}");
+            }
+            if let Err(e) = rine_world::level::LevelMeta::save_world_clocks(&dir, &all_clocks) {
+                tracing::warn!("failed to save world clocks: {e}");
             }
             if let Err(e) = saved_data.save_sync(&dir) {
                 tracing::warn!("failed to save world saved data: {e}");
@@ -743,6 +956,55 @@ mod level_persistence_tests {
         assert_eq!(m.banners.len(), 1);
         assert_eq!(m.frames.len(), 1);
         assert_eq!(g2.cs.world.trader.spawn_delay, 22800);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_maps_extra_clocks_and_world_gen_settings_roundtrip() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("rine-maps-clocks-{}-{nanos}", std::process::id()));
+        let wdir = dir.to_string_lossy().to_string();
+
+        {
+            let mut g = make_game(&wdir);
+            let mut m = super::super::blocks::cartography::MapItemSavedData::create_fresh(
+                128,
+                -128,
+                1,
+                true,
+                false,
+                rine_world::DimensionId::Overworld,
+            );
+            m.set_color(12, 34, 77);
+            assert!(m.toggle_banner(rine_protocol::BlockPos::new(128, 70, -128), 14, None, 0));
+            let id = g.maps.insert_new(m);
+            assert_eq!(id, 0);
+            g.cs.world.extra_clocks.insert(
+                "minecraft:the_end".into(),
+                super::super::cmd::commands::world::ExtraClock {
+                    total_ticks: 9876,
+                    paused: true,
+                    rate: 0.5,
+                    partial: 0.25,
+                },
+            );
+            save_level_data(&g, true);
+        }
+
+        let g2 = make_game(&wdir);
+        let m2 = g2.maps.get(0).expect("g.maps must hydrate map 0 on load");
+        assert_eq!(m2.colors[12 + 34 * 128], 77);
+        assert_eq!(m2.scale, 1);
+        assert_eq!(m2.banners().len(), 1);
+        let end_clk = g2.cs.world.extra_clocks.get("minecraft:the_end").expect("extra_clocks restored");
+        assert_eq!(end_clk.total_ticks, 9876);
+        assert!(end_clk.paused);
+        let wgs = rine_world::level::LevelMeta::load_world_gen_settings(&wdir).expect("world_gen_settings saved");
+        assert_eq!(wgs.seed, 777);
+        assert!(wgs.generate_structures);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
