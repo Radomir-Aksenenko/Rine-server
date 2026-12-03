@@ -240,4 +240,52 @@ mod tests {
             assert!(!world.blocks.is_empty(), "{name} placed zero blocks");
         }
     }
+
+    #[test]
+    fn feature_pool_element_uses_full_decorator() {
+        let blocks = &rine_data::init().blocks;
+        let grass = blocks.default_state("minecraft:grass_block");
+        let stone = blocks.default_state("minecraft:stone");
+
+        // 1. `minecraft:pile_hay` (village hay pile via BlockPileFeature in Decorator)
+        let mut world = MemWorld::new();
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                world.set_block((dx, 63, dz), grass);
+            }
+        }
+        let elem = super::jigsaw::PoolElement::Feature {
+            feature_id: "minecraft:pile_hay".into(),
+            projection: super::jigsaw::Projection::Rigid,
+        };
+        let mut rng = Legacy::new(42);
+        let bb = BoundingBox::new(-16, 0, -16, 16, 128, 16);
+        assert!(elem.place(&mut world, (0, 64, 0), (0, 64, 0), Rotation::None, bb, &mut rng, super::template::LiquidSettings::ApplyWaterlogging, false));
+        let hay = blocks.block("minecraft:hay_block").unwrap().id;
+        assert!(world.blocks.values().any(|&st| blocks.block_of(st).id == hay), "Decorator must place hay_block for pile_hay");
+
+        // 2. `minecraft:sculk_patch_ancient_city` (SculkPatchFeature in Decorator)
+        let mut world2 = MemWorld::new();
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                for y in 60..=63 {
+                    world2.set_block((dx, y, dz), stone);
+                }
+            }
+        }
+        let elem2 = super::jigsaw::PoolElement::Feature {
+            feature_id: "minecraft:sculk_patch_ancient_city".into(),
+            projection: super::jigsaw::Projection::Rigid,
+        };
+        assert!(elem2.place(&mut world2, (0, 64, 0), (0, 64, 0), Rotation::None, bb, &mut rng, super::template::LiquidSettings::ApplyWaterlogging, false));
+        let sculk = blocks.block("minecraft:sculk").unwrap().id;
+        let vein = blocks.block("minecraft:sculk_vein").unwrap().id;
+        assert!(
+            world2.blocks.values().any(|&st| {
+                let id = blocks.block_of(st).id;
+                id == sculk || id == vein
+            }),
+            "Decorator must place sculk/sculk_vein for sculk_patch_ancient_city"
+        );
+    }
 }

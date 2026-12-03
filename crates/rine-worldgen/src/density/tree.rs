@@ -5,10 +5,17 @@
 //! Perlin/Smeared gradient summation order, in `Interpolated` corner evaluation, and in
 //! `ShiftB`/`NoiseFunction` amplitude placement. Each node keeps the branch of its Java class.
 
+use crate::blending::Blender;
 use crate::density::spline::{self, Sp};
 use crate::volume::Vol;
 use crate::mth::{clamp_f32, java_max, java_min, java_signum, lerp, lerp3};
 use crate::noise::{NoiseStack, SimplexNoise};
+use std::sync::Arc;
+
+/// Dynamic terrain-adaptation sampler for the `minecraft:beardifier` density node.
+pub trait BeardifierSampler: Send + Sync {
+    fn sample(&self, x: i32, y: i32, z: i32) -> f32;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
@@ -265,6 +272,14 @@ pub enum Node {
     RoundInt(RoundOp, u32),
     /// `RoundFunction.Sampler`.
     Round(RoundOp, u32, u32),
+    /// `minecraft:blend_alpha` (`Blender.blendOffsetAndFactor(x, z).alpha()`, default `1.0`).
+    BlendAlpha,
+    /// `minecraft:blend_offset` (`Blender.blendOffsetAndFactor(x, z).blendingOffset()`, default `0.0`).
+    BlendOffset,
+    /// `minecraft:blend_density` (`Blender.blendDensity(x, y, z, input)`, passthrough when no blender).
+    BlendDensity(u32),
+    /// `minecraft:beardifier` (structure terrain adaptation, default `0.0`).
+    Beardifier,
 }
 
 /// `SamplerContext` cache cell (`CacheCell`).
@@ -280,11 +295,13 @@ struct CacheCell {
 pub struct Ctx {
     cells: Option<Vec<CacheCell>>,
     pool: Vec<Vec<f32>>,
+    blender: Option<Arc<Blender>>,
+    beardifier: Option<Arc<dyn BeardifierSampler>>,
 }
 
 impl Ctx {
     pub fn uncached() -> Self {
-        Self { cells: None, pool: Vec::new() }
+        Self { cells: None, pool: Vec::new(), blender: None, beardifier: None }
     }
 
     pub fn cached(cache_count: usize) -> Self {
@@ -300,11 +317,235 @@ impl Ctx {
                     .collect(),
             ),
             pool: Vec::with_capacity(16),
+            blender: None,
+            beardifier: None,
+        }
+    }
+
+    /// Attaches a chunk-boundary `Blender` and/or `BeardifierSampler` for this chunk evaluation,
+    /// invalidating cached density cells so blended values are freshly computed.
+    pub fn attach_samplers(
+        &mut self,
+        blender: Option<Arc<Blender>>,
+        beardifier: Option<Arc<dyn BeardifierSampler>>,
+    ) {
+        self.reset();
+        self.blender = blender;
+        self.beardifier = beardifier;
+    }
+
+    #[inline]
+    fn is_plain(&self) -> bool {
+        self.blender.is_none() && self.beardifier.is_none()
+    }
+
+    #[inline]
+    fn blend_alpha_at(&self, x: i32, z: i32) -> f32 {
+        match &self.blender {
+            Some(b) => b.blend_offset_and_factor(x, z).alpha as f32,
+            None => 1.0,
+        }
+    }
+
+    #[inline]
+    fn blend_offset_at(&self, x: i32, z: i32) -> f32 {
+        match &self.blender {
+            Some(b) => b.blend_offset_and_factor(x, z).blending_offset as f32,
+            None => 0.0,
+        }
+    }
+
+    #[inline]
+    fn blend_density_at(&self, x: i32, y: i32, z: i32, density: f32) -> f32 {
+        match &self.blender {
+            Some(b) => b.blend_density(x, y, z, density as f64) as f32,
+            None => density,
+        }
+    }
+
+    #[inline]
+    fn beardifier_at(&self, x: i32, y: i32, z: i32) -> f32 {
+        match &self.beardifier {
+            Some(adj) => adj.sample(x, y, z),
+            None => 0.0,
+        }
+    }
+
+    fn fill_blend_alpha(&self, vol: &Vol, out: &mut [f32]) {
+        match &self.blender {
+            None => out.fill(1.0),
+            Some(b) => {
+                for z in 0..vol.sz {
+                    let bz = vol.block_z(z);
+                    for x in 0..vol.sx {
+                        let bx = vol.block_x(x);
+                        let a = b.blend_offset_and_factor(bx, bz).alpha as f32;
+                        let base = vol.index(x, 0, z);
+                        out[base..base + vol.sy as usize].fill(a);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_blend_offset(&self, vol: &Vol, out: &mut [f32]) {
+        match &self.blender {
+            None => out.fill(0.0),
+            Some(b) => {
+                for z in 0..vol.sz {
+                    let bz = vol.block_z(z);
+                    for x in 0..vol.sx {
+                        let bx = vol.block_x(x);
+                        let off = b.blend_offset_and_factor(bx, bz).blending_offset as f32;
+                        let base = vol.index(x, 0, z);
+                        out[base..base + vol.sy as usize].fill(off);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_blend_density(&self, vol: &Vol, out: &mut [f32]) {
+        let Some(b) = &self.blender else { return };
+        for z in 0..vol.sz {
+            let bz = vol.block_z(z);
+            for x in 0..vol.sx {
+                let bx = vol.block_x(x);
+                let base = vol.index(x, 0, z);
+                for y in 0..vol.sy {
+                    let idx = base + y as usize;
+                    out[idx] = b.blend_density(bx, vol.block_y(y), bz, out[idx] as f64) as f32;
+                }
+            }
+        }
+    }
+
+    fn fill_beardifier(&self, vol: &Vol, out: &mut [f32]) {
+        match &self.beardifier {
+            None => out.fill(0.0),
+            Some(adj) => {
+                for z in 0..vol.sz {
+                    let bz = vol.block_z(z);
+                    for x in 0..vol.sx {
+                        let bx = vol.block_x(x);
+                        let base = vol.index(x, 0, z);
+                        for y in 0..vol.sy {
+                            out[base + y as usize] = adj.sample(bx, vol.block_y(y), bz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_blend_alpha_masked<const BITMASK: bool>(&self, vol: &Vol, mask: &[u8], arg: u8, out: &mut [f32]) {
+        #[inline]
+        fn m_match<const BITMASK: bool>(m: u8, arg: u8) -> bool {
+            if BITMASK { (m & arg) != 0 } else { m == arg }
+        }
+        match &self.blender {
+            None => {
+                for (o, &m) in out.iter_mut().zip(mask) {
+                    if m_match::<BITMASK>(m, arg) { *o = 1.0; }
+                }
+            }
+            Some(b) => {
+                for z in 0..vol.sz {
+                    let bz = vol.block_z(z);
+                    for x in 0..vol.sx {
+                        let bx = vol.block_x(x);
+                        let base = vol.index(x, 0, z);
+                        let a = b.blend_offset_and_factor(bx, bz).alpha as f32;
+                        for y in 0..vol.sy as usize {
+                            if m_match::<BITMASK>(mask[base + y], arg) { out[base + y] = a; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_blend_offset_masked<const BITMASK: bool>(&self, vol: &Vol, mask: &[u8], arg: u8, out: &mut [f32]) {
+        #[inline]
+        fn m_match<const BITMASK: bool>(m: u8, arg: u8) -> bool {
+            if BITMASK { (m & arg) != 0 } else { m == arg }
+        }
+        match &self.blender {
+            None => {
+                for (o, &m) in out.iter_mut().zip(mask) {
+                    if m_match::<BITMASK>(m, arg) { *o = 0.0; }
+                }
+            }
+            Some(b) => {
+                for z in 0..vol.sz {
+                    let bz = vol.block_z(z);
+                    for x in 0..vol.sx {
+                        let bx = vol.block_x(x);
+                        let base = vol.index(x, 0, z);
+                        let off = b.blend_offset_and_factor(bx, bz).blending_offset as f32;
+                        for y in 0..vol.sy as usize {
+                            if m_match::<BITMASK>(mask[base + y], arg) { out[base + y] = off; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_blend_density_masked<const BITMASK: bool>(&self, vol: &Vol, mask: &[u8], arg: u8, out: &mut [f32]) {
+        #[inline]
+        fn m_match<const BITMASK: bool>(m: u8, arg: u8) -> bool {
+            if BITMASK { (m & arg) != 0 } else { m == arg }
+        }
+        let Some(b) = &self.blender else { return };
+        for z in 0..vol.sz {
+            let bz = vol.block_z(z);
+            for x in 0..vol.sx {
+                let bx = vol.block_x(x);
+                let base = vol.index(x, 0, z);
+                for y in 0..vol.sy {
+                    let idx = base + y as usize;
+                    if m_match::<BITMASK>(mask[idx], arg) {
+                        out[idx] = b.blend_density(bx, vol.block_y(y), bz, out[idx] as f64) as f32;
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_beardifier_masked<const BITMASK: bool>(&self, vol: &Vol, mask: &[u8], arg: u8, out: &mut [f32]) {
+        #[inline]
+        fn m_match<const BITMASK: bool>(m: u8, arg: u8) -> bool {
+            if BITMASK { (m & arg) != 0 } else { m == arg }
+        }
+        match &self.beardifier {
+            None => {
+                for (o, &m) in out.iter_mut().zip(mask) {
+                    if m_match::<BITMASK>(m, arg) { *o = 0.0; }
+                }
+            }
+            Some(adj) => {
+                for z in 0..vol.sz {
+                    let bz = vol.block_z(z);
+                    for x in 0..vol.sx {
+                        let bx = vol.block_x(x);
+                        let base = vol.index(x, 0, z);
+                        for y in 0..vol.sy {
+                            let idx = base + y as usize;
+                            if m_match::<BITMASK>(mask[idx], arg) {
+                                out[idx] = adj.sample(bx, vol.block_y(y), bz);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// Clear cached keys/volumes while keeping backing buffer capacities and the scratch pool warm.
     pub fn reset(&mut self) {
+        self.blender = None;
+        self.beardifier = None;
         if let Some(cells) = &mut self.cells {
             for cell in cells {
                 cell.volume = None;
@@ -484,6 +725,9 @@ impl Tree {
         };
         let b = match &nodes[id as usize] {
             Node::Const(c) | Node::Opaque(c) => finite_pair(*c, *c),
+            Node::BlendAlpha => (0.0, 1.0),
+            Node::BlendOffset => (-1.0, 1.0),
+            Node::BlendDensity(_) | Node::Beardifier => UNBOUNDED,
             Node::Passthrough(a) | Node::Cache { input: a, .. } => {
                 Self::compute_bounds(nodes, noises, *a, memo)
             }
@@ -738,7 +982,8 @@ impl Tree {
             ids.iter().all(|&c| Self::compute_y_free(nodes, c, memo))
         };
         let v = match &nodes[id as usize] {
-            Node::Const(_) | Node::Opaque(_) | Node::ShiftB { .. } => true,
+            Node::Const(_) | Node::Opaque(_) | Node::ShiftB { .. } | Node::BlendAlpha | Node::BlendOffset => true,
+            Node::BlendDensity(_) | Node::Beardifier => false,
             Node::Passthrough(a)
             | Node::AddC(a, _)
             | Node::SubC(_, a)
@@ -787,7 +1032,7 @@ impl Tree {
             return v;
         }
         let c = match &nodes[id as usize] {
-            Node::Const(_) | Node::Opaque(_) | Node::Gradient { .. } => 1,
+            Node::Const(_) | Node::Opaque(_) | Node::Gradient { .. } | Node::BlendAlpha | Node::BlendOffset | Node::Beardifier => 1,
             Node::NoiseSample { noise, .. } | Node::ShiftB { noise } => {
                 (noises[*noise].layer_count() as u32).max(1).saturating_mul(16)
             }
@@ -799,6 +1044,7 @@ impl Tree {
                 }
             }
             Node::Passthrough(a)
+            | Node::BlendDensity(a)
             | Node::AddC(a, _)
             | Node::SubC(_, a)
             | Node::MulC(a, _)
@@ -871,8 +1117,12 @@ impl Tree {
             | Node::Opaque(_)
             | Node::NoiseSample { .. }
             | Node::Gradient { .. }
-            | Node::Cache { .. } => true,
+            | Node::Cache { .. }
+            | Node::BlendAlpha
+            | Node::BlendOffset
+            | Node::Beardifier => true,
             Node::Passthrough(a)
+            | Node::BlendDensity(a)
             | Node::AddC(a, _)
             | Node::SubC(_, a)
             | Node::MulC(a, _)
@@ -923,7 +1173,7 @@ impl Tree {
 
     #[inline]
     pub(crate) fn peel_passthrough(&self, mut id: u32) -> u32 {
-        while let Node::Passthrough(inner) = self.nodes[id as usize] {
+        while let Node::Passthrough(inner) | Node::BlendDensity(inner) = self.nodes[id as usize] {
             id = inner;
         }
         id
@@ -933,7 +1183,7 @@ impl Tree {
     pub(crate) fn peel_cache(&self, mut id: u32) -> u32 {
         loop {
             match self.nodes[id as usize] {
-                Node::Passthrough(inner) | Node::Cache { input: inner, .. } => id = inner,
+                Node::Passthrough(inner) | Node::BlendDensity(inner) | Node::Cache { input: inner, .. } => id = inner,
                 _ => return id,
             }
         }
@@ -1046,6 +1296,13 @@ impl Tree {
         match &self.nodes[id as usize] {
             Node::Const(c) | Node::Opaque(c) => *c,
             Node::Passthrough(a) => self.value(*a, ctx, x, y, z),
+            Node::BlendAlpha => ctx.blend_alpha_at(x, z),
+            Node::BlendOffset => ctx.blend_offset_at(x, z),
+            Node::BlendDensity(a) => {
+                let v = self.value(*a, ctx, x, y, z);
+                ctx.blend_density_at(x, y, z, v)
+            }
+            Node::Beardifier => ctx.beardifier_at(x, y, z),
             Node::Add(a, b) => {
                 let l = self.value(*a, ctx, x, y, z);
                 l + self.value(*b, ctx, x, y, z)
@@ -1277,6 +1534,13 @@ impl Tree {
         match node {
             Node::Const(c) | Node::Opaque(c) => out.fill(*c),
             Node::Passthrough(a) => self.volume(*a, ctx, vol, out),
+            Node::BlendAlpha => ctx.fill_blend_alpha(vol, out),
+            Node::BlendOffset => ctx.fill_blend_offset(vol, out),
+            Node::BlendDensity(a) => {
+                self.volume(*a, ctx, vol, out);
+                ctx.apply_blend_density(vol, out);
+            }
+            Node::Beardifier => ctx.fill_beardifier(vol, out),
             Node::Add(a, b) => {
                 if let Some(c) = self.const_val(*b) {
                     self.volume(*a, ctx, vol, out);
@@ -1396,7 +1660,8 @@ impl Tree {
                                     if info.cell_xz * info.cell_y * info.cell_xz <= 128 {
                                         let mut leaves = Vec::new();
                                         let mut visited = 0usize;
-                                        if self.try_collect_cell_expr(out_range, info.cell_xz, info.cell_y, &mut leaves, &mut visited)
+                                        if ctx.is_plain()
+                                            && self.try_collect_cell_expr(out_range, info.cell_xz, info.cell_y, &mut leaves, &mut visited)
                                             && !leaves.is_empty()
                                             && leaves.len() <= 8
                                         {
@@ -1856,7 +2121,8 @@ impl Tree {
                             if let Some((c_const, expr_id, expr_when_in)) = pair {
                                 let mut leaves = Vec::new();
                                 let mut visited = 0usize;
-                                if self.try_collect_cell_expr(expr_id, info.cell_xz, info.cell_y, &mut leaves, &mut visited)
+                                if ctx.is_plain()
+                                    && self.try_collect_cell_expr(expr_id, info.cell_xz, info.cell_y, &mut leaves, &mut visited)
                                     && !leaves.is_empty()
                                     && leaves.len() <= 8
                                 {
@@ -2612,6 +2878,13 @@ impl Tree {
                 }
             }
             Node::Passthrough(a) => self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out),
+            Node::BlendAlpha => ctx.fill_blend_alpha_masked::<BITMASK>(vol, mask, arg, out),
+            Node::BlendOffset => ctx.fill_blend_offset_masked::<BITMASK>(vol, mask, arg, out),
+            Node::BlendDensity(a) => {
+                self.volume_masked_impl::<BITMASK>(*a, ctx, vol, mask, arg, out);
+                ctx.apply_blend_density_masked::<BITMASK>(vol, mask, arg, out);
+            }
+            Node::Beardifier => ctx.fill_beardifier_masked::<BITMASK>(vol, mask, arg, out),
             Node::NoiseSample { noise, xz, y: ys } => {
                 for (o, &m) in out.iter_mut().zip(mask) {
                     if m_match::<BITMASK>(m, arg) {
@@ -3089,6 +3362,7 @@ impl Tree {
         match &self.nodes[id as usize] {
             Node::Const(_) | Node::Opaque(_) => true,
             Node::Passthrough(a)
+            | Node::BlendDensity(a)
             | Node::AddC(a, _)
             | Node::SubC(_, a)
             | Node::MulC(a, _)
@@ -3127,7 +3401,7 @@ impl Tree {
     ) {
         match &self.nodes[id as usize] {
             Node::Const(c) | Node::Opaque(c) => dst[..len].fill(*c),
-            Node::Passthrough(a) => self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst),
+            Node::Passthrough(a) | Node::BlendDensity(a) => self.eval_cell_expr_buf(*a, leaves, leaf_bufs, len, dst),
             Node::Interpolated(_) => {
                 let li = leaves.iter().position(|&x| x == id).expect("collected leaf");
                 dst[..len].copy_from_slice(&leaf_bufs[li][..len]);

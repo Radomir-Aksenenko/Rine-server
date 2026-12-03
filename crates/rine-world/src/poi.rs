@@ -601,6 +601,28 @@ impl PoiManager {
             .min_by_key(|rec| (dist_sq(rec.pos, center), rec.pos.1, rec.pos.0, rec.pos.2))
     }
 
+    /// Returns Nether Portal POI positions within `radius` inside `border_bounds` and `<= max_y`,
+    /// sorted by Vanilla `PortalForcer.findClosestPortalPosition` priority `(dist_sq, y, x, z)`.
+    pub fn sorted_nether_portal_candidates(
+        &mut self,
+        origin: (i32, i32, i32),
+        radius: i32,
+        border_bounds: (f64, f64, f64, f64),
+        max_y: i32,
+    ) -> Vec<(i32, i32, i32)> {
+        let mut records = self.in_square(|t| t == PoiType::NetherPortal, origin, radius, PoiOccupancy::Any);
+        records.retain(|r| {
+            let (x, y, z) = r.pos;
+            y <= max_y
+                && (x as f64) >= border_bounds.0
+                && (x as f64) < border_bounds.1
+                && (z as f64) >= border_bounds.2
+                && (z as f64) < border_bounds.3
+        });
+        records.sort_by_key(|r| (dist_sq(r.pos, origin), r.pos.1, r.pos.0, r.pos.2));
+        records.into_iter().map(|r| r.pos).collect()
+    }
+
     /// Writes all dirty POI chunks to `dimensions/minecraft/<dim>/poi/r.<rx>.<rz>.mca`.
     pub fn flush_all(&mut self) -> std::io::Result<usize> {
         let Some(store) = &self.store else {

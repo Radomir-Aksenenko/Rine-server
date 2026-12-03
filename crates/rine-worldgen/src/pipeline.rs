@@ -234,6 +234,12 @@ impl Pipeline {
         self
     }
 
+    /// Disables structure generation (`WorldOptions.generateStructures == false`).
+    pub fn without_structures(mut self) -> Self {
+        self.structures = None;
+        self
+    }
+
     #[cfg(test)]
     fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;

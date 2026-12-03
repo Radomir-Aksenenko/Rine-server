@@ -313,6 +313,14 @@ fn extended_saved_data_roundtrip_and_vanilla_world_load() {
             spawn_chance: 50,
             wandering_trader_id: Some([10, 20, 30, 40]),
         }),
+        raids: BTreeMap::from([(
+            DimensionId::Overworld,
+            crate::saved::RaidsMeta {
+                raids: vec![crate::saved::RaidMeta::new(2, (64, 70, -32), 2)],
+                next_id: 2,
+                tick: 400,
+            },
+        )]),
     };
     saved.save_sync(&wdir).expect("save extended data");
 
@@ -326,6 +334,7 @@ fn extended_saved_data_roundtrip_and_vanilla_world_load() {
     assert_eq!(loaded.scheduled_events, saved.scheduled_events);
     assert_eq!(loaded.last_map_id, Some(7));
     assert_eq!(loaded.wandering_trader, saved.wandering_trader);
+    assert_eq!(loaded.raids, saved.raids);
 
     // Verify LevelMeta::save_sync preserves PrimaryLevelExtras (WasModded, DataPacks).
     level.save_sync(&wdir).expect("re-save level.dat");

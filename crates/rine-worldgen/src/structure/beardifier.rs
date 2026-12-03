@@ -199,3 +199,10 @@ impl crate::overworld::DensityAdjuster for Beardifier {
         Beardifier::sample(self, x, y, z)
     }
 }
+
+impl crate::density::tree::BeardifierSampler for Beardifier {
+    #[inline]
+    fn sample(&self, x: i32, y: i32, z: i32) -> f32 {
+        Beardifier::sample(self, x, y, z)
+    }
+}

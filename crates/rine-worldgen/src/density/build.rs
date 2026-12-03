@@ -471,10 +471,11 @@ impl Builder {
             }
             "blend_density" => {
                 let input = self.df_field(v, "input")?;
-                Ok(self.push(Node::Passthrough(input)))
+                Ok(self.push(Node::BlendDensity(input)))
             }
-            "blend_alpha" => Ok(self.push(Node::Opaque(1.0))),
-            "blend_offset" | "beardifier" => Ok(self.push(Node::Opaque(0.0))),
+            "blend_alpha" => Ok(self.push(Node::BlendAlpha)),
+            "blend_offset" => Ok(self.push(Node::BlendOffset)),
+            "beardifier" => Ok(self.push(Node::Beardifier)),
             "interpolated" => {
                 let input = self.df_field(v, "input")?;
                 let cxz = i32_of(field(v, "cell_size_xz")?)?;
@@ -650,14 +651,19 @@ impl Builder {
 
     /// The `noise_router` entries of `noise_settings/overworld.json`, resolved to node ids.
     pub fn router_entries(&mut self) -> BuildResult<HashMap<String, u32>> {
-        let settings = parse_json("noise_settings/overworld.json")?;
+        self.router_entries_for("noise_settings/overworld.json")
+    }
+
+    /// The `noise_router` entries of any bundled `noise_settings/*.json` (`overworld`, `amplified`,
+    /// `large_biomes`, `caves`, `floating_islands`), supporting both string refs and inline graphs.
+    pub fn router_entries_for(&mut self, settings_rel: &str) -> BuildResult<HashMap<String, u32>> {
+        let settings = parse_json(settings_rel)?;
         let router = field(&settings, "noise_router")?
             .as_object()
             .ok_or("noise_router must be an object")?;
         let mut out = HashMap::new();
         for (key, value) in router {
-            let name = value.as_str().ok_or("router entries are references")?;
-            out.insert(key.clone(), self.reference(name)?);
+            out.insert(key.clone(), self.df(value)?);
         }
         Ok(out)
     }

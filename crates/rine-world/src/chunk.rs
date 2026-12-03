@@ -26,6 +26,28 @@ pub fn is_full_sky_arc(a: &Arc<[u8; 2048]>) -> bool {
     Arc::ptr_eq(a, full_sky_ref())
 }
 
+/// Lazily cached distance-sorted chunk offsets `(dx, dz)` for view distances `0..=64`.
+pub fn spiral_offsets(r: i32) -> std::borrow::Cow<'static, [(i32, i32)]> {
+    const MAX_CACHED_R: usize = 64;
+    static TABLE: [OnceLock<Vec<(i32, i32)>>; MAX_CACHED_R + 1] = [const { OnceLock::new() }; MAX_CACHED_R + 1];
+    let make = |rad: i32| -> Vec<(i32, i32)> {
+        let side = (rad * 2 + 1) as usize;
+        let mut v = Vec::with_capacity(side * side);
+        for dx in -rad..=rad {
+            for dz in -rad..=rad {
+                v.push((dx, dz));
+            }
+        }
+        v.sort_by_key(|&(dx, dz)| (dx * dx + dz * dz, dx, dz));
+        v
+    };
+    if r >= 0 && (r as usize) <= MAX_CACHED_R {
+        std::borrow::Cow::Borrowed(TABLE[r as usize].get_or_init(|| make(r)).as_slice())
+    } else {
+        std::borrow::Cow::Owned(make(r.max(0)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ChunkPos {
     pub x: i32,
@@ -298,6 +320,10 @@ pub struct Chunk {
     pub sky_light_sources: [i16; 256],
     /// `version` at which `sky_light_sources` was computed (`u64::MAX` = uninitialized).
     pub sky_sources_version: u64,
+    /// Optional Vanilla 26.3 `blending_data` persisted in Anvil for chunk-boundary blending.
+    pub blending_data: Option<rine_worldgen::blending::BlendingData>,
+    /// Optional Vanilla 26.3 `below_zero_retrogen` (`(target_status, missing_bedrock)`).
+    pub below_zero_retrogen: Option<(ChunkStatus, [u64; 4])>,
 }
 
 #[derive(Clone, Debug)]
@@ -337,6 +363,8 @@ impl Chunk {
             block_light_above: None,
             sky_light_sources: [(dim.min_y() - 1) as i16; 256],
             sky_sources_version: u64::MAX,
+            blending_data: None,
+            below_zero_retrogen: None,
         }
     }
 
@@ -585,6 +613,8 @@ impl Chunk {
             block_light_above: None,
             sky_light_sources: [(dim.min_y() - 1) as i16; 256],
             sky_sources_version: u64::MAX,
+            blending_data: None,
+            below_zero_retrogen: None,
         };
         if let Some(top_sy) = top_non_air_sy {
             let top_y = dim.min_y() + (top_sy as i32) * 16 + 15;

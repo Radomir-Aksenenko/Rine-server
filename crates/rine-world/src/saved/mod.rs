@@ -1,5 +1,9 @@
-//! Live world-level `SavedData` managers (`MapIndex`/`MapItemSavedData` and `WanderingTraderData`).
+//! Live world-level `SavedData` managers (`MapIndex`/`MapItemSavedData`, `WanderingTraderData`,
+//! `RaidsStore`, and Vanilla 26.3 `DataFixers`/`WorldUpgrader`).
 
+pub mod datafix;
+
+pub use crate::raids::{RaidMeta, RaidStatus, RaidsMeta, RaidsStore};
 use crate::level::{LevelMeta, MapBannerMeta, MapFrameMeta, MapSavedData, WanderingTraderMeta};
 use ahash::{AHashMap, AHashSet};
 use rine_protocol::nbt::Tag;

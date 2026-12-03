@@ -433,7 +433,7 @@ fn anvil_block_entities_and_region_store_overlay() {
     let mca_bytes_before = std::fs::read(&mca_path).unwrap();
 
     // Opening via `RegionStore` must transparently load the chunk from `.mca`,
-    // persist subsequent modifications to `.rrg`, and never mutate the original `.mca`.
+    // and persist subsequent modifications directly back to Vanilla 26.3 `.mca`!
     let store = RegionStore::open(&dir.to_string_lossy());
     let loaded = store.load(pos).expect("loaded from anvil via RegionStore");
     assert_chunks_equal(&c, &loaded);
@@ -445,10 +445,15 @@ fn anvil_block_entities_and_region_store_overlay() {
     store.save(&modified);
     store.flush();
 
-    let from_rrg = store.load(pos).expect("reloaded from rrg overlay");
-    assert_eq!(from_rrg.get(8, 70, 9), gold);
-    assert_eq!(from_rrg.block_entities.len(), 2);
-    assert_eq!(std::fs::read(&mca_path).unwrap(), mca_bytes_before);
+    let reloaded = store.load(pos).expect("reloaded from Anvil .mca");
+    assert_eq!(reloaded.get(8, 70, 9), gold);
+    assert_eq!(reloaded.block_entities.len(), 2);
+    // Verify a fresh Vanilla AnvilStore reads our modification directly from `.mca`!
+    let vanilla_reader = AnvilStore::open(&dir.to_string_lossy());
+    let from_vanilla = vanilla_reader.load_chunk(pos).expect("readable by Vanilla 26.3 Anvil");
+    assert_eq!(from_vanilla.get(8, 70, 9), gold);
+    assert_eq!(from_vanilla.block_entities.len(), 2);
+    assert_ne!(std::fs::read(&mca_path).unwrap(), mca_bytes_before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

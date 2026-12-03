@@ -98,6 +98,7 @@ enum Backend {
 
 pub struct Generator {
     dim: DimensionId,
+    options: presets::WorldOptions,
     backend: Backend,
 }
 
@@ -107,27 +108,47 @@ const ORE_NAMES: [&str; 8] = ["coal", "iron", "copper", "gold", "redstone", "lap
 const TREE_WOODS: [&str; 6] = ["oak", "oak", "birch", "spruce", "acacia", "jungle"];
 
 impl Generator {
-    /// Generator with the long-standing live decoration (no vanilla vegetation pass).
+    /// Legacy fast generator (`vanilla_vegetation = false`) used by lightweight unit tests.
+    /// Production server defaults to `vanilla_vegetation = true` (Vanilla 26.3 pipeline in `Config::default()`).
     pub fn new(seed: i64) -> Self {
         Self::with_options(seed, false)
     }
 
-    /// `vanilla_vegetation`: decorate through `rine-worldgen` (carved terrain plus vanilla
-    /// grass, flowers and moss). Changes newly generated chunks and is about 3x slower
-    /// per chunk, so it is off unless the owner turns it on (`rine.toml`).
+    /// `vanilla_vegetation`: when `true` (default in `Config`), runs the full Vanilla 26.3
+    /// `rine-worldgen` decoration + carvers + structures pipeline. `false` selects the legacy
+    /// fast test-only generator.
     pub fn with_options(seed: i64, vanilla_vegetation: bool) -> Self {
-        Self::build(seed, vanilla_vegetation, None)
+        Self::build(seed, vanilla_vegetation, None, rine_worldgen::WorldPreset::Normal, None, presets::WorldOptions::default())
     }
 
     /// As `with_options`, keeping the vanilla decoration frontier under `<world_dir>/worldgen`.
     pub fn for_world(seed: i64, vanilla_vegetation: bool, world_dir: &str) -> Self {
-        Self::build(seed, vanilla_vegetation, Some(world_dir))
+        Self::build(seed, vanilla_vegetation, Some(world_dir), rine_worldgen::WorldPreset::Normal, None, presets::WorldOptions::default())
+    }
+
+    /// Creates an Overworld generator for any Vanilla 26.3 noise preset (`Normal`, `Amplified`,
+    /// `LargeBiomes`, `SingleBiomeSurface`, `Caves`, `FloatingIslands`) with `WorldOptions`.
+    pub fn for_overworld_preset(
+        seed: i64,
+        vanilla_vegetation: bool,
+        world_dir: Option<&str>,
+        preset: rine_worldgen::WorldPreset,
+        fixed_biome: Option<&str>,
+        options: presets::WorldOptions,
+    ) -> Self {
+        Self::build(seed, vanilla_vegetation, world_dir, preset, fixed_biome, options)
+    }
+
+    #[inline]
+    pub fn world_options(&self) -> presets::WorldOptions {
+        self.options
     }
 
     /// Creates a Vanilla 26.3 Superflat (`FlatLevelSource`) generator.
     pub fn flat(settings: presets::FlatLevelGeneratorSettings) -> Self {
         Self {
             dim: DimensionId::Overworld,
+            options: presets::WorldOptions::default(),
             backend: Backend::Flat(Box::new(presets::FlatLevelSource::new(settings))),
         }
     }
@@ -136,6 +157,7 @@ impl Generator {
     pub fn debug() -> Self {
         Self {
             dim: DimensionId::Overworld,
+            options: presets::WorldOptions { generate_structures: false, bonus_chest: false },
             backend: Backend::Debug(Box::new(presets::DebugLevelSource::new())),
         }
     }
@@ -152,10 +174,22 @@ impl Generator {
 
     /// Creates the generator for `dim` (`Overworld`, `Nether`, or `End`).
     pub fn for_dim(seed: i64, vanilla_vegetation: bool, world_dir: &str, dim: DimensionId) -> Self {
+        Self::for_dim_with_options(seed, vanilla_vegetation, world_dir, dim, presets::WorldOptions::default())
+    }
+
+    /// Creates the generator for `dim` with explicit `WorldOptions` (`generate_structures`, `bonus_chest`).
+    pub fn for_dim_with_options(
+        seed: i64,
+        vanilla_vegetation: bool,
+        world_dir: &str,
+        dim: DimensionId,
+        options: presets::WorldOptions,
+    ) -> Self {
         match dim {
-            DimensionId::Overworld => Self::for_world(seed, vanilla_vegetation, world_dir),
+            DimensionId::Overworld => Self::build(seed, vanilla_vegetation, Some(world_dir), rine_worldgen::WorldPreset::Normal, None, options),
             DimensionId::Nether => Self {
                 dim,
+                options,
                 backend: Backend::Nether(
                     Box::new(nether::NetherGenerator::new(seed)),
                     Arc::new(rine_worldgen::structure::engine::StructureEngine::for_biomes(
@@ -166,6 +200,7 @@ impl Generator {
             },
             DimensionId::End => Self {
                 dim,
+                options,
                 backend: Backend::End(
                     Box::new(end::EndGenerator::new(seed)),
                     Arc::new(rine_worldgen::structure::engine::StructureEngine::for_biomes(
@@ -190,7 +225,14 @@ impl Generator {
         self.dim
     }
 
-    fn build(seed: i64, vanilla_vegetation: bool, world_dir: Option<&str>) -> Self {
+    fn build(
+        seed: i64,
+        vanilla_vegetation: bool,
+        world_dir: Option<&str>,
+        preset: rine_worldgen::WorldPreset,
+        fixed_biome: Option<&str>,
+        options: presets::WorldOptions,
+    ) -> Self {
         let data = rine_data::init();
         let b = &data.blocks;
         let reg = data.registries.synced("minecraft:worldgen/biome");
@@ -244,12 +286,15 @@ impl Generator {
             "minecraft:windswept_savanna",
             "minecraft:wooded_badlands",
         ];
-        let vanilla = Arc::new(rine_worldgen::Overworld::new(seed));
+        let vanilla = Arc::new(rine_worldgen::Overworld::with_preset(seed, preset, fixed_biome));
         let vegetation = if !vanilla_vegetation {
             None
         } else {
             match rine_worldgen::pipeline::Pipeline::vanilla(Arc::clone(&vanilla)) {
-                Ok(pipeline) => Some({
+                Ok(mut pipeline) => Some({
+                    if !options.generate_structures {
+                        pipeline = pipeline.without_structures();
+                    }
                     let skipped = pipeline.skipped();
                     if !skipped.is_empty() {
                         let names: Vec<&str> = skipped.iter().map(|s| s.split_once(": ").map_or(s.as_str(), |(n, _)| n)).collect();
@@ -298,6 +343,7 @@ impl Generator {
 
         Self {
             dim: DimensionId::Overworld,
+            options,
             backend: Backend::Overworld(Box::new(OverworldGen {
                 vanilla,
                 vegetation,
@@ -424,28 +470,28 @@ impl Generator {
                 Self::generate_overworld_fresh(ow, pos)
             }
             Backend::Nether(ng, eng) => {
-                let mut chunk = ng.generate(pos);
-                let (ticks, ents) = place_dim_structures(
-                    &mut chunk,
-                    ng.seed(),
-                    32,
-                    eng,
-                    &DimHeights::Nether(ng),
-                    &|p| ng.biome_name_at(p.0, p.2),
-                );
-                (chunk, ticks, ents)
+                if self.options.generate_structures {
+                    let heights = DimHeights::Nether(ng);
+                    let biome_fn = |p: (i32, i32, i32)| ng.biome_name_at(p.0, p.2);
+                    let bf = eng.beardifier_for_chunk_with(&heights, &biome_fn, pos.x, pos.z);
+                    let mut chunk = ng.generate_with_beardifier(pos, Some(&bf));
+                    let (ticks, ents) = place_dim_structures(&mut chunk, ng.seed(), 32, eng, &heights, &biome_fn);
+                    (chunk, ticks, ents)
+                } else {
+                    (ng.generate(pos), Vec::new(), Vec::new())
+                }
             }
             Backend::End(eg, eng) => {
-                let mut chunk = eg.generate(pos);
-                let (ticks, ents) = place_dim_structures(
-                    &mut chunk,
-                    eg.seed(),
-                    0,
-                    eng,
-                    &DimHeights::End(eg),
-                    &|p| eg.biome_name_at(p.0, p.2),
-                );
-                (chunk, ticks, ents)
+                if self.options.generate_structures {
+                    let heights = DimHeights::End(eg);
+                    let biome_fn = |p: (i32, i32, i32)| eg.biome_name_at(p.0, p.2);
+                    let bf = eng.beardifier_for_chunk_with(&heights, &biome_fn, pos.x, pos.z);
+                    let mut chunk = eg.generate_with_beardifier(pos, Some(&bf));
+                    let (ticks, ents) = place_dim_structures(&mut chunk, eg.seed(), 0, eng, &heights, &biome_fn);
+                    (chunk, ticks, ents)
+                } else {
+                    (eg.generate(pos), Vec::new(), Vec::new())
+                }
             }
             Backend::Flat(fl) => (fl.generate(pos), Vec::new(), Vec::new()),
             Backend::Debug(dbg) => (dbg.generate(pos), Vec::new(), Vec::new()),

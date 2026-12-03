@@ -233,6 +233,97 @@ impl FlatLevelGeneratorSettings {
             structure_overrides: None,
         })
     }
+
+    /// Parses `server.properties` `generator-settings` (JSON object, preset name, or classic flat code),
+    /// defaulting to `classic_flat()`.
+    pub fn from_server_settings(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            return Self::classic_flat();
+        }
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            let mut settings = Self::classic_flat();
+            if let Some(layers_arr) = json_extract_bracketed(trimmed, "\"layers\"", '[', ']') {
+                let mut parsed = Vec::new();
+                let mut rest = layers_arr;
+                while let Some(start) = rest.find('{') {
+                    let sub = &rest[start..];
+                    let Some(end) = sub.find('}') else { break };
+                    let obj = &sub[..=end];
+                    if let (Some(block), Some(height)) = (json_extract_str(obj, "\"block\""), json_extract_u32(obj, "\"height\"")) {
+                        if height > 0 {
+                            parsed.push(FlatLayerInfo::new(height, block));
+                        }
+                    }
+                    rest = &sub[end + 1..];
+                }
+                if !parsed.is_empty() {
+                    settings.layers = parsed;
+                }
+            }
+            if let Some(biome) = json_extract_str(trimmed, "\"biome\"") {
+                settings.biome = biome;
+            }
+            if let Some(lakes) = json_extract_bool(trimmed, "\"lakes\"") {
+                settings.lakes = lakes;
+            }
+            if let Some(features) = json_extract_bool(trimmed, "\"features\"") {
+                settings.features = features;
+            }
+            return settings;
+        }
+        Self::from_preset(trimmed)
+            .or_else(|| Self::from_code(trimmed))
+            .unwrap_or_else(Self::classic_flat)
+    }
+}
+
+fn json_after_key<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let idx = s.find(key)?;
+    let rest = s[idx + key.len()..].trim_start();
+    rest.strip_prefix(':').map(str::trim_start)
+}
+
+fn json_extract_str(s: &str, key: &str) -> Option<String> {
+    let rest = json_after_key(s, key)?.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn json_extract_u32(s: &str, key: &str) -> Option<u32> {
+    let rest = json_after_key(s, key)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn json_extract_bool(s: &str, key: &str) -> Option<bool> {
+    let rest = json_after_key(s, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn json_extract_bracketed<'a>(s: &'a str, key: &str, open: char, close: char) -> Option<&'a str> {
+    let rest = json_after_key(s, key)?;
+    if !rest.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, ch) in rest.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&rest[1..i]);
+            }
+        }
+    }
+    None
 }
 
 /// Vanilla 26.3 `FlatLevelSource` chunk generator.
@@ -418,6 +509,106 @@ impl Default for DebugLevelSource {
     }
 }
 
+/// Vanilla 26.3 `WorldOptions` (`generateStructures`, `generateBonusChest`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldOptions {
+    pub generate_structures: bool,
+    pub bonus_chest: bool,
+}
+
+impl Default for WorldOptions {
+    #[inline]
+    fn default() -> Self {
+        Self { generate_structures: true, bonus_chest: false }
+    }
+}
+
+/// Extracts optional biome id for `minecraft:single_biome_surface` from `generator-settings`.
+pub fn parse_single_biome(generator_settings: &str) -> Option<String> {
+    let trimmed = generator_settings.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        return json_extract_str(trimmed, "\"biome\"")
+            .or_else(|| json_extract_str(trimmed, "\"single_biome\""));
+    }
+    Some(if trimmed.contains(':') { trimmed.to_string() } else { format!("minecraft:{trimmed}") })
+}
+
+/// Vanilla 26.3 `BonusChestFeature`: places a chest with `LootTable: "minecraft:chests/spawn_bonus_chest"`
+/// and up to 4 surrounding torches on solid ground inside `chunk` near `(spawn_x, spawn_y, spawn_z)`.
+pub fn place_bonus_chest_in_chunk(
+    chunk: &mut Chunk,
+    spawn_x: i32,
+    spawn_y: i32,
+    spawn_z: i32,
+    seed: i64,
+) -> Option<(i32, i32, i32)> {
+    let data = rine_data::get();
+    let b = &data.blocks;
+    let chest = b.default_state("minecraft:chest");
+    let torch = b.default_state("minecraft:torch");
+    let chest_be_type = data
+        .registries
+        .find("minecraft:block_entity_type")
+        .and_then(|r| r.id("minecraft:chest"))
+        .unwrap_or(0);
+    let min_y = chunk.min_y();
+    let max_y = chunk.max_y();
+    let cx0 = chunk.pos.x * 16;
+    let cz0 = chunk.pos.z * 16;
+
+    // Search deterministic spiral offsets inside the spawn chunk (matches BonusChestFeature).
+    let mut rng = (seed as u64) ^ 0xB040_5C4E_5712_3456;
+    for attempt in 0..32i32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let (wx, wz) = if attempt == 0 {
+            (spawn_x, spawn_z)
+        } else {
+            let dx = ((rng >> 16) % 9) as i32 - 4;
+            let dz = ((rng >> 24) % 9) as i32 - 4;
+            (spawn_x + dx, spawn_z + dz)
+        };
+        if (wx >> 4) != chunk.pos.x || (wz >> 4) != chunk.pos.z {
+            continue;
+        }
+        let lx = wx - cx0;
+        let lz = wz - cz0;
+        let top = (chunk.motion_blocking[lx as usize + lz as usize * 16] as i32 + min_y).clamp(min_y + 1, max_y - 1);
+        let y = if top > min_y + 1 { top } else { spawn_y.clamp(min_y + 1, max_y - 1) };
+        let cur = chunk.get(lx, y, lz);
+        let below = chunk.get(lx, y - 1, lz);
+        if !b.is_air(cur) || b.is_air(below) {
+            continue;
+        }
+        chunk.set(lx, y, lz, chest);
+        chunk.block_entities.retain(|be| !(be.x == lx as u8 && be.z == lz as u8 && be.y as i32 == y));
+        chunk.block_entities.push(crate::chunk::BlockEntity {
+            x: lx as u8,
+            y: y as i16,
+            z: lz as u8,
+            type_id: chest_be_type,
+            nbt: Some(
+                rine_protocol::nbt::Tag::compound()
+                    .with("LootTable", rine_protocol::nbt::Tag::String("minecraft:chests/spawn_bonus_chest".into()))
+                    .with("LootTableSeed", rine_protocol::nbt::Tag::Long(seed)),
+            ),
+        });
+        for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let tx = lx + dx;
+            let tz = lz + dz;
+            if (0..16).contains(&tx) && (0..16).contains(&tz) {
+                if b.is_air(chunk.get(tx, y, tz)) && !b.is_air(chunk.get(tx, y - 1, tz)) {
+                    chunk.set(tx, y, tz, torch);
+                }
+            }
+        }
+        return Some((wx, y, wz));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,5 +683,51 @@ mod tests {
         let neg = dbg.generate(ChunkPos::new(-1, -1));
         assert_eq!(neg.get(8, 60, 8), barrier);
         assert_eq!(neg.get(8, 70, 8), 0);
+    }
+
+    #[test]
+    fn bonus_chest_places_chest_with_loot_table_and_torches() {
+        rine_data::init();
+        let blocks = &rine_data::get().blocks;
+        let flat = FlatLevelSource::new(FlatLevelGeneratorSettings::classic_flat());
+        let mut chunk = flat.generate(ChunkPos::new(0, 0));
+        let pos = place_bonus_chest_in_chunk(&mut chunk, 8, MIN_Y + 4, 8, 999).expect("bonus chest placed");
+        assert_eq!(chunk.get(pos.0, pos.1, pos.2), blocks.default_state("minecraft:chest"));
+        let be = chunk
+            .block_entities
+            .iter()
+            .find(|be| be.x == pos.0 as u8 && be.y as i32 == pos.1 && be.z == pos.2 as u8)
+            .expect("chest block entity");
+        assert_eq!(
+            be.nbt.as_ref().and_then(|t| t.get_str("LootTable")),
+            Some("minecraft:chests/spawn_bonus_chest")
+        );
+        let torch = blocks.default_state("minecraft:torch");
+        let torches = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+            .iter()
+            .filter(|&&(dx, dz)| chunk.get(pos.0 + dx, pos.1, pos.2 + dz) == torch)
+            .count();
+        assert_eq!(torches, 4, "all 4 torches around bonus chest must be placed");
+    }
+
+    #[test]
+    fn world_options_generate_structures_false_disables_nether_structures_and_anvil_roundtrips_blending_retrogen() {
+        rine_data::init();
+        let opts = WorldOptions { generate_structures: false, bonus_chest: true };
+        let gen = crate::gen::Generator::for_dim_with_options(123, false, "", crate::DimensionId::Nether, opts);
+        assert!(!gen.world_options().generate_structures);
+        assert!(gen.world_options().bonus_chest);
+        let (c, ticks, ents) = gen.generate_full(ChunkPos::new(0, 0));
+        assert!(ticks.is_empty() && ents.is_empty());
+        assert_eq!(c.dim, crate::DimensionId::Nether);
+
+        // Verify Anvil NBT roundtrip for `blending_data` and `below_zero_retrogen`.
+        let mut chunk = Chunk::new(ChunkPos::new(3, -2));
+        chunk.blending_data = Some(rine_worldgen::blending::BlendingData::from_surface_heights(-4, 20, [72.0; 16]));
+        chunk.below_zero_retrogen = Some((crate::ChunkStatus::Full, [0b1010, 0, 0, 0]));
+        let nbt = crate::anvil::export_chunk_nbt(&chunk);
+        let reloaded = crate::anvil::import_chunk_nbt(ChunkPos::new(3, -2), &nbt).expect("reimport");
+        assert_eq!(reloaded.blending_data.as_ref().and_then(|b| b.height_at(0, 0)), Some(72.0));
+        assert_eq!(reloaded.below_zero_retrogen, Some((crate::ChunkStatus::Full, [0b1010, 0, 0, 0])));
     }
 }

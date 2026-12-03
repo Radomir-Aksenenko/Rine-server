@@ -340,8 +340,72 @@ impl PoolElement {
     }
 }
 
-/// Compact built-in placement for the 35 vanilla `feature_pool_element`s (piles, trees, patches, sculk).
+struct StructureLiveRegion<'a> {
+    world: &'a mut dyn StructureAccess,
+    tags: &'a crate::feature::region::Tags,
+    air_global: u16,
+}
+
+impl crate::feature::region::LiveRegion for StructureLiveRegion<'_> {
+    #[inline]
+    fn block(&self, pos: Pos) -> u16 {
+        self.tags.pal_of_global(self.world.get_block(pos))
+    }
+
+    #[inline]
+    fn set(&mut self, pos: Pos, state: u16, _flags: u32) -> bool {
+        if let Some(g) = self.tags.global_state(state) {
+            self.world.set_block(pos, g)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn destroy(&mut self, pos: Pos) {
+        self.world.set_block(pos, self.air_global);
+    }
+
+    #[inline]
+    fn schedule(&mut self, _pos: Pos, _state: u16) {}
+
+    #[inline]
+    fn height_of(&self, kind: HmKind, x: i32, z: i32) -> Option<i32> {
+        Some(self.world.height_at(kind, x, z))
+    }
+
+    #[inline]
+    fn world_seed(&self) -> i64 {
+        self.world.world_seed()
+    }
+}
+
+fn jigsaw_decorator() -> Option<&'static crate::feature::Decorator> {
+    static DEC: OnceLock<Option<crate::feature::Decorator>> = OnceLock::new();
+    DEC.get_or_init(|| crate::feature::Decorator::for_all_placed_features().ok()).as_ref()
+}
+
+/// Vanilla `FeaturePoolElement.place`: invokes the full `Decorator` placed/configured feature
+/// pipeline for `feature_id`, falling back only when an unknown/unbundled feature id is requested.
 fn place_pool_feature(world: &mut dyn StructureAccess, feature_id: &str, pos: Pos, rng: &mut impl Rng) {
+    let full_id = if feature_id.contains(':') {
+        feature_id.to_string()
+    } else {
+        format!("minecraft:{feature_id}")
+    };
+    if let Some(dec) = jigsaw_decorator() {
+        if dec.has_grower(&full_id) {
+            let min_y = world.min_y();
+            let height = (world.max_y() - min_y + 1).max(16);
+            let air_global = rine_data::get().blocks.default_state("minecraft:air");
+            let seed = rng.next_long();
+            let mut wg_rng = crate::feature::rng::WorldgenRng::new(seed);
+            let mut live = StructureLiveRegion { world, tags: dec.tags(), air_global };
+            let mut region = crate::feature::region::Region::live(dec.tags(), min_y, height, &mut live);
+            let _ = dec.place_grower(&full_id, &mut region, &mut wg_rng, pos);
+            return;
+        }
+    }
     let b = &rine_data::get().blocks;
     let short = feature_id.strip_prefix("minecraft:").unwrap_or(feature_id);
     if let Some(pile) = short.strip_prefix("pile_") {

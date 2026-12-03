@@ -161,6 +161,12 @@ impl Tags {
         if g == u16::MAX { None } else { Some(g) }
     }
 
+    /// Palette index for a `rine_data` global block state id, defaulting to `0` (`minecraft:air`).
+    #[inline]
+    pub fn pal_of_global(&self, global: u16) -> u16 {
+        self.global_to_pal.get(&global).copied().unwrap_or(0)
+    }
+
     #[inline]
     pub fn face_full(&self, state: u16, face: usize) -> bool {
         self.shapes[state as usize][0] & (1 << face) != 0

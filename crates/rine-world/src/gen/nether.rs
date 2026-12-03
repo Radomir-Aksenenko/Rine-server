@@ -269,9 +269,20 @@ impl NetherGenerator {
     }
 
     pub fn generate(&self, pos: ChunkPos) -> Chunk {
+        self.generate_with_beardifier::<rine_worldgen::overworld::NoAdjuster>(pos, None)
+    }
+
+    /// Generates a Nether chunk with optional Vanilla 26.3 `Beardifier` terrain adaptation
+    /// (`nether.json`: `add(squeeze(interpolated(...)), beardifier)`).
+    pub fn generate_with_beardifier<A: rine_worldgen::overworld::DensityAdjuster>(
+        &self,
+        pos: ChunkPos,
+        beardifier: Option<&A>,
+    ) -> Chunk {
         let mut chunk = Chunk::new_for(pos, DimensionId::Nether);
         let wx0 = pos.x * 16;
         let wz0 = pos.z * 16;
+        let beard_box = beardifier.and_then(|b| b.affected_box());
 
         // 1. Biomes (4x4 horizontal quarts, constant in Y for Nether).
         let mut quart_biomes = [NetherBiome::NetherWastes; 16];
@@ -341,10 +352,16 @@ impl NetherGenerator {
                     let mut val = d0;
                     for dy in 0..8usize {
                         let y = cy * 8 + dy;
-                        let sq = Self::squeeze(val);
+                        let yi = y as i32;
+                        let mut sq = Self::squeeze(val);
+                        if let (Some(b), Some((bx0, by0, bz0, bx1, by1, bz1))) = (beardifier, beard_box) {
+                            if wx >= bx0 && wx <= bx1 && wz >= bz0 && wz <= bz1 && yi >= by0 && yi <= by1 {
+                                sq += b.sample(wx, yi, wz);
+                            }
+                        }
                         col[y] = if sq > 0.0 {
                             ids.netherrack
-                        } else if (y as i32) < SEA_LEVEL {
+                        } else if yi < SEA_LEVEL {
                             ids.lava
                         } else {
                             ids.air

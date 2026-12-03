@@ -412,6 +412,37 @@ impl StructureEngine {
         }
     }
 
+    /// Builds a `Beardifier` for Nether, End, or custom dimensions using generic height/biome providers.
+    pub fn beardifier_for_chunk_with<F>(
+        &self,
+        heights: &dyn HeightProvider,
+        biome_at: &F,
+        cx: i32,
+        cz: i32,
+    ) -> Beardifier
+    where
+        F: Fn(Pos) -> &'static str,
+    {
+        let cat = catalog();
+        let mut candidates = Vec::with_capacity(16);
+        self.placement.candidate_starts_near(cx, cz, 8, &mut candidates);
+        let mut rigids = Vec::new();
+        let mut junctions = Vec::new();
+        for (set_idx, sx, sz) in candidates {
+            if !cat.set_has_beardifier[set_idx] {
+                continue;
+            }
+            if let Some(start) = self.start_at_with(heights, biome_at, set_idx, sx, sz) {
+                start.contribute_beardifier(cx, cz, &mut rigids, &mut junctions);
+            }
+        }
+        if rigids.is_empty() && junctions.is_empty() {
+            Beardifier::empty()
+        } else {
+            Beardifier::from_parts(rigids, junctions)
+        }
+    }
+
     /// Return all generated `StructureStart`s whose bounding box overlaps chunk `(cx, cz)`.
     pub fn starts_overlapping_chunk(&self, ow: &Overworld, cx: i32, cz: i32) -> Vec<Arc<StructureStart>> {
         let mut candidates = Vec::with_capacity(16);

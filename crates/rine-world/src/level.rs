@@ -201,14 +201,7 @@ impl Default for EnderDragonFightMeta {
 }
 
 /// Vanilla 26.3 `TicketStorage` entry (`dimensions/minecraft/<dim>/data/minecraft/chunk_tickets.dat`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChunkTicketMeta {
-    pub ticket_type: String,
-    pub chunk_x: i32,
-    pub chunk_z: i32,
-    pub level: i32,
-    pub ticks_left: i64,
-}
+pub use crate::systems::tickets::ChunkTicketMeta;
 
 /// Vanilla 26.3 `RandomSequences` (`data/minecraft/random_sequences.dat`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +313,7 @@ pub struct WorldSavedData {
     pub stopwatches: Option<BTreeMap<String, i64>>,
     pub last_map_id: Option<i32>,
     pub wandering_trader: Option<WanderingTraderMeta>,
+    pub raids: BTreeMap<DimensionId, crate::raids::RaidsMeta>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -372,7 +366,7 @@ static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn save_lock() -> &'static Mutex<()> {
+pub(crate) fn save_lock() -> &'static Mutex<()> {
     SAVE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
@@ -940,6 +934,17 @@ impl LevelMeta {
         let _guard = save_lock().lock();
         save_stopwatches_to_dir(Path::new(world_dir), watches)
     }
+
+    /// Loads per-dimension `dimensions/minecraft/<dim>/data/minecraft/raids.dat` (`Raids`).
+    pub fn load_raids(world_dir: &str, dim: DimensionId) -> Option<crate::raids::RaidsMeta> {
+        crate::raids::load_raids_from_dir(Path::new(world_dir), dim)
+    }
+
+    /// Saves per-dimension `dimensions/minecraft/<dim>/data/minecraft/raids.dat` (`Raids`).
+    pub fn save_raids(world_dir: &str, dim: DimensionId, raids: &crate::raids::RaidsMeta) -> std::io::Result<()> {
+        let _guard = save_lock().lock();
+        crate::raids::save_raids_to_dir(Path::new(world_dir), dim, raids)
+    }
 }
 
 impl WorldSavedData {
@@ -957,6 +962,7 @@ impl WorldSavedData {
             stopwatches: load_stopwatches_from_dir(root),
             last_map_id: load_map_index_from_dir(root),
             wandering_trader: load_wandering_trader_from_dir(root),
+            raids: BTreeMap::new(),
         };
         for dim in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End] {
             if let Some(b) = load_world_border_from_dir(root, dim) {
@@ -964,6 +970,9 @@ impl WorldSavedData {
             }
             if let Some(t) = load_chunk_tickets_from_dir(root, dim) {
                 out.chunk_tickets.insert(dim, t);
+            }
+            if let Some(r) = crate::raids::load_raids_from_dir(root, dim) {
+                out.raids.insert(dim, r);
             }
         }
         out
@@ -1002,6 +1011,9 @@ impl WorldSavedData {
         }
         if let Some(wt) = &self.wandering_trader {
             save_wandering_trader_to_dir(root, wt)?;
+        }
+        for (&dim, r) in &self.raids {
+            crate::raids::save_raids_to_dir(root, dim, r)?;
         }
         Ok(())
     }
@@ -1068,7 +1080,7 @@ fn default_vanilla_dimensions() -> BTreeMap<String, Tag> {
     dims
 }
 
-fn dim_data_dir(root_dir: &Path, dim: DimensionId) -> PathBuf {
+pub(crate) fn dim_data_dir(root_dir: &Path, dim: DimensionId) -> PathBuf {
     let folder = match dim {
         DimensionId::Overworld => "overworld",
         DimensionId::Nether => "the_nether",
@@ -1692,7 +1704,7 @@ fn set_compound_field(tag: &mut Tag, key: &str, value: Tag) {
 }
 
 /// `SavedDataStorage.encodeUnchecked`: wraps `data` with `DataVersion` and writes gzip NBT atomically.
-fn write_saved_data(path: &Path, data: Tag) -> std::io::Result<()> {
+pub(crate) fn write_saved_data(path: &Path, data: Tag) -> std::io::Result<()> {
     let root = Tag::compound()
         .with("data", data)
         .with("DataVersion", Tag::Int(DATA_VERSION));
@@ -1730,7 +1742,7 @@ fn write_nbt_atomic(target: &Path, backup: Option<&Path>, root: &Tag) -> std::io
     Ok(())
 }
 
-fn read_nbt_file(path: &Path) -> Option<Tag> {
+pub(crate) fn read_nbt_file(path: &Path) -> Option<Tag> {
     let bytes = fs::read(path).ok()?;
     let raw = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
         let mut out = Vec::with_capacity(bytes.len() * 2);

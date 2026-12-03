@@ -102,6 +102,44 @@ pub(crate) struct Ids {
     pub packed_ice: Blk,
 }
 
+/// Vanilla 26.3 noise-based world presets (`WorldPresets` / `NoiseGeneratorSettings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldPreset {
+    #[default]
+    Normal,
+    Amplified,
+    LargeBiomes,
+    SingleBiomeSurface,
+    Caves,
+    FloatingIslands,
+}
+
+impl WorldPreset {
+    pub fn from_level_type(level_type: &str) -> Option<Self> {
+        let lt = level_type.trim().to_ascii_lowercase();
+        let short = lt.strip_prefix("minecraft:").unwrap_or(&lt);
+        Some(match short {
+            "" | "normal" | "default" => Self::Normal,
+            "amplified" => Self::Amplified,
+            "large_biomes" | "largebiomes" => Self::LargeBiomes,
+            "single_biome_surface" | "single_biome" => Self::SingleBiomeSurface,
+            "caves" | "overworld_caves" => Self::Caves,
+            "floating_islands" | "overworld_floating_islands" => Self::FloatingIslands,
+            _ => return None,
+        })
+    }
+
+    pub const fn settings_rel(self) -> &'static str {
+        match self {
+            Self::Normal | Self::SingleBiomeSurface => "noise_settings/overworld.json",
+            Self::Amplified => "noise_settings/amplified.json",
+            Self::LargeBiomes => "noise_settings/large_biomes.json",
+            Self::Caves => "noise_settings/caves.json",
+            Self::FloatingIslands => "noise_settings/floating_islands.json",
+        }
+    }
+}
+
 /// The compiled overworld generator for one seed. `Sync`: chunks can be generated in parallel.
 pub struct Overworld {
     seed: i64,
@@ -110,6 +148,8 @@ pub struct Overworld {
     height: i32,
     sea_level: i32,
     biomes: Biomes,
+    fixed_biome: Option<u16>,
+    aquifers_enabled: bool,
     router: RouterRoots,
     aquifer: AquiferRoots,
     global_fluid: GlobalFluid,
@@ -260,20 +300,38 @@ impl Overworld {
 fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> Arc<ChunkClimate> {
     let mut ctx = o.take_samplers();
 
-    let surf_vol = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, 0, gz * 16, 4, 1, 4);
-    let mut surf_buf = [0f32; 16];
-    ctx.volume(o.aquifer.surface_level, &surf_vol, &mut surf_buf);
     let mut surface = [0i32; 16];
-    for lz in 0..QUARTS {
-        let row = (lz * 4) as usize;
-        for lx in 0..QUARTS {
-            surface[row + lx as usize] = surf_buf[surf_vol.index(lx, 0, lz)].floor() as i32;
+    if o.aquifers_enabled {
+        let surf_vol = Vol::with_step(QUARTS, 1, QUARTS, gx * 16, 0, gz * 16, 4, 1, 4);
+        let mut surf_buf = [0f32; 16];
+        ctx.volume(o.aquifer.surface_level, &surf_vol, &mut surf_buf);
+        for lz in 0..QUARTS {
+            let row = (lz * 4) as usize;
+            for lx in 0..QUARTS {
+                surface[row + lx as usize] = surf_buf[surf_vol.index(lx, 0, lz)].floor() as i32;
+            }
         }
     }
 
     let qy_count = o.height / 4;
     let vol = Vol::with_step(QUARTS, qy_count, QUARTS, gx * 16, o.min_y, gz * 16, 4, 4, 4);
     let size = vol.size();
+    if let Some(fixed) = o.fixed_biome {
+        o.put_samplers(ctx);
+        let out = vec![fixed; size];
+        let mut biome_mask = [0u128; 2];
+        let bi = fixed as usize;
+        if bi < 256 {
+            biome_mask[bi >> 7] |= 1u128 << (bi & 127);
+        }
+        return Arc::new(ChunkClimate {
+            biomes: out.into(),
+            surface,
+            quart_masks: [0u128; 16],
+            all_under_128: bi < 128,
+            biome_mask,
+        });
+    }
     let roots = [
         o.router.temperature,
         o.router.vegetation,
@@ -536,12 +594,32 @@ fn generate_bands(random: &mut AnyRng, ids: &[Blk; 7]) -> [Blk; 192] {
 impl Overworld {
     /// Compiles the overworld density, aquifer and surface rules for `seed` from the bundled 26.3 data.
     pub fn new(seed: i64) -> Self {
-        let settings = load_json("noise_settings/overworld.json");
+        Self::with_preset(seed, WorldPreset::Normal, None)
+    }
+
+    /// Compiles a Vanilla 26.3 noise-based world preset (`Normal`, `Amplified`, `LargeBiomes`,
+    /// `SingleBiomeSurface`, `Caves`, `FloatingIslands`). For `SingleBiomeSurface`, `fixed_biome`
+    /// selects the single biome id (defaulting to `"minecraft:plains"` if absent/unknown).
+    pub fn with_preset(seed: i64, preset: WorldPreset, fixed_biome_name: Option<&str>) -> Self {
+        let settings = load_json(preset.settings_rel());
         let min_y = settings["noise"]["min_y"].as_i64().expect("min_y") as i32;
         let height = settings["noise"]["height"].as_i64().expect("height") as i32;
         let sea_level = settings["sea_level"].as_i64().expect("sea_level") as i32;
 
         let biomes = Biomes::overworld(seed);
+        let fixed_biome = if preset == WorldPreset::SingleBiomeSurface || fixed_biome_name.is_some() {
+            let wanted = fixed_biome_name.unwrap_or("minecraft:plains");
+            let full = if wanted.contains(':') { wanted.to_string() } else { format!("minecraft:{wanted}") };
+            let idx = biomes
+                .names
+                .iter()
+                .position(|n| n == &full)
+                .or_else(|| biomes.names.iter().position(|n| n == "minecraft:plains"))
+                .unwrap_or(0) as u16;
+            Some(idx)
+        } else {
+            None
+        };
         let mut builder = Builder::new(seed);
         let mut df = |key: &str| -> u32 { builder.df(&settings["noise_router"][key]).expect("router entry") };
         let router = RouterRoots {
@@ -554,14 +632,27 @@ impl Overworld {
             preliminary_surface: df("chunk_surface_level"),
             final_density: df("final_density"),
         };
-        let mut aq_df = |key: &str| -> u32 { builder.df(&settings["aquifers"][key]).expect("aquifer entry") };
-        let aquifer = AquiferRoots {
-            barrier: aq_df("barrier"),
-            floodedness: aq_df("fluid_level_floodedness"),
-            spread: aq_df("fluid_level_spread"),
-            lava: aq_df("lava"),
-            exclusion: aq_df("exclusion"),
-            surface_level: aq_df("surface_level"),
+        let aquifers_enabled = settings.get("aquifers").is_some_and(|a| a.is_object());
+        let zero_node = builder.df(&Value::from(0.0)).expect("zero node");
+        let aquifer = if aquifers_enabled {
+            let mut aq_df = |key: &str| -> u32 { builder.df(&settings["aquifers"][key]).expect("aquifer entry") };
+            AquiferRoots {
+                barrier: aq_df("barrier"),
+                floodedness: aq_df("fluid_level_floodedness"),
+                spread: aq_df("fluid_level_spread"),
+                lava: aq_df("lava"),
+                exclusion: aq_df("exclusion"),
+                surface_level: aq_df("surface_level"),
+            }
+        } else {
+            AquiferRoots {
+                barrier: zero_node,
+                floodedness: zero_node,
+                spread: zero_node,
+                lava: zero_node,
+                exclusion: zero_node,
+                surface_level: zero_node,
+            }
         };
         let mut noise = |name: &str| -> usize { builder.noise(name).expect("surface noise") };
         let noises = SurfaceNoises {
@@ -595,11 +686,15 @@ impl Overworld {
             interner.get("minecraft:light_gray_terracotta"),
         ];
 
+        let mat_rule_name = settings
+            .get("material_rule")
+            .and_then(Value::as_str)
+            .unwrap_or("minecraft:overworld");
         let (rules, conds, root_rule) = {
             let mut rc = RuleCompiler::new(&mut builder, &mut interner, &biomes.names, root_random, min_y, height);
             let root = rc
-                .rule(&Value::String("minecraft:overworld".to_string()))
-                .expect("overworld material rule compiles");
+                .rule(&Value::String(mat_rule_name.to_string()))
+                .expect("material rule compiles");
             (rc.rules, rc.conds, root)
         };
 
@@ -668,6 +763,8 @@ impl Overworld {
             height,
             sea_level,
             biomes,
+            fixed_biome,
+            aquifers_enabled,
             router,
             aquifer,
             global_fluid,
@@ -904,7 +1001,8 @@ impl Overworld {
         Samplers { tree: &self.tree, ctx }
     }
 
-    pub(crate) fn put_samplers(&self, s: Samplers<'_>) {
+    pub(crate) fn put_samplers(&self, mut s: Samplers<'_>) {
+        s.ctx.reset();
         let need = self.tree.cache_count;
         CTX_POOL.with(|p| {
             let mut p = p.borrow_mut();
@@ -1124,6 +1222,11 @@ impl Overworld {
         self.generate_stages(cx, cz, false, false, true).0
     }
 
+    /// Generates chunk `(cx, cz)` using an active chunk-boundary [`crate::blending::Blender`].
+    pub fn generate_with_blender(&self, cx: i32, cz: i32, blender: Option<Arc<crate::blending::Blender>>) -> ChunkBlocks {
+        self.generate_stages_with_blender::<NoAdjuster>(cx, cz, false, false, true, None, None, blender).0
+    }
+
     /// `generate` plus `applyCarvers` (see `crate::carver`). Returns the carved chunk and its carving mask.
     pub fn generate_carved(&self, cx: i32, cz: i32) -> (ChunkBlocks, CarvingMask) {
         let (chunk, mask, _, _) = self.generate_stages(cx, cz, true, true, true);
@@ -1178,7 +1281,25 @@ impl Overworld {
         height_tags: Option<&crate::feature::region::Tags>,
         beardifier: Option<&A>,
     ) -> (ChunkBlocks, Option<CarvingMask>, [u128; 2], Option<(Arc<[i32; 512]>, Box<[i32; 1024]>, i32)>) {
+        self.generate_stages_with_blender(cx, cz, carve, keep_mask, include_palettes, height_tags, beardifier, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_stages_with_blender<A: DensityAdjuster>(
+        &self,
+        cx: i32,
+        cz: i32,
+        carve: bool,
+        keep_mask: bool,
+        include_palettes: bool,
+        height_tags: Option<&crate::feature::region::Tags>,
+        beardifier: Option<&A>,
+        blender: Option<Arc<crate::blending::Blender>>,
+    ) -> (ChunkBlocks, Option<CarvingMask>, [u128; 2], Option<(Arc<[i32; 512]>, Box<[i32; 1024]>, i32)>) {
         let mut samplers = self.take_samplers();
+        if blender.is_some() {
+            samplers.ctx.attach_samplers(blender, None);
+        }
         let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
         let column_count = (self.height as usize) * 256;
         let biome_map = BiomeMap::new(self, cx, cz);
@@ -1243,7 +1364,7 @@ impl Overworld {
                 let col_slice = &mut col_blocks[xz_off * h_usize..(xz_off + 1) * h_usize];
                 let wx = cx * 16 + x;
                 let wz = cz * 16 + z;
-                let col_skip = aq.column_skip_y(wx, wz);
+                let col_skip = if self.aquifers_enabled { aq.column_skip_y(wx, wz) } else { min_y - 1 };
                 let mut top_y = min_y;
 
                 let sky_start = (col_skip.max(self.sea_level - 1) + 1).max(min_y);
@@ -1472,9 +1593,81 @@ mod identity_test {
 
 #[cfg(test)]
 mod y_free_test {
+    use super::*;
+    use std::sync::Arc;
+
     #[test]
     fn climate_fields_except_depth_are_flat() {
-        let o = super::Overworld::new(1);
+        let o = Overworld::new(1);
         assert_eq!(o.climate_y_free, [true, true, true, true, false, true]);
+    }
+
+    #[test]
+    fn world_presets_compile_and_generate_distinct_terrain() {
+        let normal = Overworld::with_preset(42, WorldPreset::Normal, None);
+        let amplified = Overworld::with_preset(42, WorldPreset::Amplified, None);
+        let large = Overworld::with_preset(42, WorldPreset::LargeBiomes, None);
+        let single = Overworld::with_preset(42, WorldPreset::SingleBiomeSurface, Some("minecraft:desert"));
+        let caves = Overworld::with_preset(42, WorldPreset::Caves, None);
+        let floating = Overworld::with_preset(42, WorldPreset::FloatingIslands, None);
+
+        let cn = normal.generate(0, 0);
+        let ca = amplified.generate(0, 0);
+        let cl = large.generate(0, 0);
+        let cs = single.generate(0, 0);
+        let cc = caves.generate(0, 0);
+        let cf = floating.generate(0, 0);
+
+        assert_eq!(cn.height, 384);
+        assert_eq!(ca.height, 384);
+        assert_eq!(cl.height, 384);
+        assert_eq!(cc.height, 192);
+        assert_eq!(cf.height, 256);
+        assert_ne!(cn.blocks, ca.blocks, "amplified terrain must differ from normal");
+        assert_ne!(cn.blocks, cl.blocks, "large_biomes terrain must differ from normal");
+        assert!(cs.biomes.iter().all(|&b| cs.biome_palette[b as usize] == "minecraft:desert"));
+    }
+
+    #[test]
+    fn blender_and_beardifier_density_nodes_evaluate_dynamically() {
+        let mut b = Builder::new(7);
+        let alpha = b.df(&serde_json::json!({"type": "minecraft:blend_alpha"})).unwrap();
+        let offset = b.df(&serde_json::json!({"type": "minecraft:blend_offset"})).unwrap();
+        let bdens = b.df(&serde_json::json!({"type": "minecraft:blend_density", "input": -1.0})).unwrap();
+        let beard = b.df(&serde_json::json!({"type": "minecraft:beardifier"})).unwrap();
+        let tree = b.into_tree();
+
+        // Plain context matches vanilla defaults (1.0 / 0.0 / passthrough / 0.0).
+        let mut ctx = Ctx::uncached();
+        assert_eq!(tree.value(alpha, &mut ctx, 16, 64, 8), 1.0);
+        assert_eq!(tree.value(offset, &mut ctx, 16, 64, 8), 0.0);
+        assert_eq!(tree.value(bdens, &mut ctx, 16, 64, 8), -1.0);
+        assert_eq!(tree.value(beard, &mut ctx, 0, 64, 0), 0.0);
+
+        // Active Blender modifies alpha, offset, and blend_density smoothly near old chunk (0, 0).
+        let mut bd = crate::blending::BlendingData::from_surface_heights(-4, 20, [96.0; 16]);
+        let col = vec![1.0f64; bd.cell_count_per_column()];
+        for s in &mut bd.densities {
+            *s = Some(col.clone());
+        }
+        let mut blender = crate::blending::Blender::empty();
+        blender.insert(0, 0, bd);
+        let blender = Arc::new(blender);
+        ctx.attach_samplers(Some(Arc::clone(&blender)), None);
+        assert!(tree.value(alpha, &mut ctx, 16, 64, 8) < 0.5);
+        assert!((tree.value(offset, &mut ctx, 16, 64, 8) - crate::blending::Blender::height_to_offset(96.0) as f32).abs() < 1e-6);
+        assert!(tree.value(bdens, &mut ctx, 16, 64, 8) > -0.5);
+
+        // Active Beardifier modifies the `beardifier` node dynamically!
+        let bf = crate::structure::beardifier::Beardifier::from_parts(
+            vec![crate::structure::beardifier::Rigid {
+                bb: crate::structure::geom::BoundingBox::new(0, 60, 0, 4, 64, 4),
+                adjustment: crate::structure::beardifier::TerrainAdjustment::BeardThin,
+                ground_level_delta: 0,
+            }],
+            Vec::new(),
+        );
+        ctx.attach_samplers(Some(blender), Some(Arc::new(bf)));
+        assert!(tree.value(beard, &mut ctx, 2, 59, 2) > 0.0);
     }
 }

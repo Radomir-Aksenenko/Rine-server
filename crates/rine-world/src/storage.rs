@@ -371,7 +371,6 @@ impl RegionStore {
             DimensionId::Overworld => PathBuf::from(dir).join("chunks"),
             _ => PathBuf::from(dir).join(dim.storage_subpath()).join("chunks"),
         };
-        let _ = std::fs::create_dir_all(&root);
         Self {
             dim,
             root: root.clone(),
@@ -388,7 +387,12 @@ impl RegionStore {
         self.root.join(format!("r.{}.{}", p.x >> 5, p.z >> 5)).join(format!("c.{}.{}.bin", p.x, p.z))
     }
 
+    /// Loads chunk `p`, preferring Vanilla 26.3 Anvil `.mca` first and falling back
+    /// to legacy Rine `.rrg` / `.bin` files for backwards compatibility.
     pub fn load(&self, p: ChunkPos) -> Option<Chunk> {
+        if let Some(c) = self.anvil.load_chunk(p) {
+            return Some(c);
+        }
         let loaded = with_scratch(|sc| {
             if !self.pool.load_slot(p, &mut sc.comp) {
                 return None;
@@ -419,10 +423,19 @@ impl RegionStore {
                 }
             }
         }
-        self.anvil.load_chunk(p)
+        None
     }
 
+    /// Saves chunk `c` in Vanilla 26.3 Anvil `.mca` format (`dimensions/minecraft/<dim>/region/r.<rx>.<rz>.mca`)
+    /// so worlds created or edited by Rine open cleanly in Vanilla 26.3 without dual-format drift.
     pub fn save(&self, c: &Chunk) {
+        let _ = self.anvil.save_chunk(c);
+        self.pool.clear_slot(c.pos);
+    }
+
+    /// Legacy `.rrg` save path retained for migration/unit tests.
+    #[cfg(test)]
+    fn save_legacy_rrg(&self, c: &Chunk) {
         with_scratch(|sc| {
             sc.raw.clear();
             encode_into(c, &mut sc.raw);
@@ -439,6 +452,7 @@ impl RegionStore {
     }
 
     pub fn flush(&self) {
+        self.anvil.flush();
         self.pool.flush();
     }
 }
@@ -983,13 +997,13 @@ mod be_tests {
                     c0.set((i as i32) & 15, y, 0, st);
                 }
                 crate::light::light_chunk(&mut c0);
-                store.save(&c0);
+                store.save_legacy_rrg(&c0);
                 last_state = st;
             }
             let mut c1 = Chunk::new(p1);
             c1.set(4, 12, 7, oak);
             crate::light::light_chunk(&mut c1);
-            store.save(&c1);
+            store.save_legacy_rrg(&c1);
             store.flush();
         }
         let rrg_path = dir.join("chunks").join("r.0.0.rrg");
@@ -1003,6 +1017,14 @@ mod be_tests {
         assert_eq!(b1.get(4, 12, 7), oak);
         assert!(store.load(ChunkPos::new(-5, -5)).is_none());
         assert!(!dir.join("chunks").join("r.-1.-1.rrg").exists());
+
+        // Default `RegionStore::save` writes Vanilla 26.3 Anvil `.mca` directly.
+        store.save(&b0);
+        store.flush();
+        let mca_path = dir.join("dimensions/minecraft/overworld/region/r.0.0.mca");
+        assert!(mca_path.is_file(), "RegionStore::save must write Vanilla 26.3 .mca");
+        let direct_anvil = crate::anvil::AnvilStore::open_dim(&dir_s, DimensionId::Overworld);
+        assert_eq!(direct_anvil.load_chunk(p0).expect("vanilla anvil readable").get(19 & 15, 0, 0), last_state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

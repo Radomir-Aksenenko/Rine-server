@@ -1083,6 +1083,52 @@ impl Decorator {
         finish(c, &block_tags, OVERWORLD_MIN_Y, OVERWORLD_HEIGHT, Vec::new(), Vec::new(), Vec::new(), grower_ids)
     }
 
+    /// Compiles every bundled placed feature (`bundle["placed"]`) for direct live placement
+    /// (used by Jigsaw `FeaturePoolElement`, `BonusChestFeature`, and `/place feature`).
+    pub fn for_all_placed_features() -> Result<Self, String> {
+        let bundle = bundle();
+        let block_tags: HashMap<String, Vec<String>> = bundle["blockTags"]
+            .as_object()
+            .ok_or("blockTags")?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect()))
+            .collect();
+        let defaults: HashMap<String, String> = bundle["defaults"]
+            .as_object()
+            .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            .unwrap_or_default();
+        let mut c = Compiler {
+            bundle,
+            pal: Palette::new(&["minecraft:air".to_string()], defaults),
+            tag_names: region::tag_names(&block_tags),
+            sea_level: 63,
+            placed: Vec::new(),
+            named: HashMap::new(),
+            inline: HashMap::new(),
+            tree_states: None,
+            pale_moss_patch: None,
+        };
+        let mut grower_ids = HashMap::new();
+        if let Some(placed_obj) = bundle["placed"].as_object() {
+            for name in placed_obj.keys() {
+                if let Ok(idx) = c.placed_named(name) {
+                    grower_ids.insert(name.clone(), idx);
+                }
+            }
+        }
+        // Also register configured-only features (such as `minecraft:bonus_chest`) not already in `placed`.
+        if let Some(cfg_obj) = bundle["configured"].as_object() {
+            for name in cfg_obj.keys() {
+                if !grower_ids.contains_key(name) {
+                    if let Ok(idx) = c.configured_named(name) {
+                        grower_ids.insert(name.clone(), idx);
+                    }
+                }
+            }
+        }
+        finish(c, &block_tags, OVERWORLD_MIN_Y, OVERWORLD_HEIGHT, Vec::new(), Vec::new(), Vec::new(), grower_ids)
+    }
+
     fn new_live_features(
         palette_names: &[String], defaults: HashMap<String, String>, growers: &[&str],
         biome_names: Option<&[String]>,

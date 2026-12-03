@@ -4,6 +4,7 @@
 //!
 //! Bit-exact with the vanilla server jar; see `tests/golden.rs` and `tools/noise-golden`.
 
+pub mod blending;
 pub mod carver;
 pub mod density;
 pub mod feature;
@@ -19,4 +20,4 @@ pub use noise::{BlendedNoise, NoiseStack, NormalNoise, PerlinNoise, SimplexNoise
 pub use random::{AnyRng, Legacy, Positional, Rng, Xoroshiro};
 pub use density::{ChunkDensity, RouterField, Terrain};
 pub use carver::CarvingMask;
-pub use overworld::{ChunkBlocks, Overworld};
+pub use overworld::{ChunkBlocks, Overworld, WorldPreset};

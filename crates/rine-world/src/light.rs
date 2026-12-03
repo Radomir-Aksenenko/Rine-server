@@ -471,6 +471,18 @@ pub fn update_sky_light_sources(chunk: &mut Chunk, lx: usize, y: i32, lz: usize)
     changed
 }
 
+/// Creates a lightweight block-only shallow snapshot of `c` for off-tick neighbor halo lighting.
+#[inline]
+pub fn light_snapshot(c: &Chunk) -> Chunk {
+    let mut tmp = Chunk::new_for(c.pos, c.dim);
+    for (dst, src) in tmp.sections.iter_mut().zip(&c.sections) {
+        dst.blocks = src.blocks.clone();
+        dst.single = src.single;
+        dst.non_air = src.non_air;
+    }
+    tmp
+}
+
 /// Packed light properties (`absorb | (emit << 4) | (occ_faces << 8)`) for a block state.
 /// Mirrors vanilla `LightEngine.hasDifferentLightProperties`.
 #[inline]

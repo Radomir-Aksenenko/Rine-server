@@ -290,9 +290,20 @@ impl EndGenerator {
     }
 
     pub fn generate(&self, pos: ChunkPos) -> Chunk {
+        self.generate_with_beardifier::<rine_worldgen::overworld::NoAdjuster>(pos, None)
+    }
+
+    /// Generates an End chunk with optional Vanilla 26.3 `Beardifier` terrain adaptation
+    /// (`end.json`: `add(squeeze(interpolated(...)), beardifier)`).
+    pub fn generate_with_beardifier<A: rine_worldgen::overworld::DensityAdjuster>(
+        &self,
+        pos: ChunkPos,
+        beardifier: Option<&A>,
+    ) -> Chunk {
         let mut chunk = Chunk::new_for(pos, DimensionId::End);
         let wx0 = pos.x * 16;
         let wz0 = pos.z * 16;
+        let beard_box = beardifier.and_then(|b| b.affected_box());
 
         // 1. Biomes (`TheEndBiomeSource` is uniform per chunk!).
         let biome = self.biome_for_chunk(pos.x, pos.z);
@@ -308,8 +319,8 @@ impl EndGenerator {
             }
         }
 
-        // Fast skip for pure-void chunks between main island and outer islands.
-        let any_possible_land = islands_grid.iter().any(|&v| v > -0.82);
+        // Fast skip for pure-void chunks between main island and outer islands (unless beardifier affects this chunk).
+        let any_possible_land = islands_grid.iter().any(|&v| v > -0.82) || beard_box.is_some();
         if any_possible_land {
             let mut grid = [0.0f32; 9 * (CELLS_Y + 1)];
             let gidx = |cx: usize, cz: usize, cy: usize| (cz * 3 + cx) * (CELLS_Y + 1) + cy;
@@ -352,8 +363,17 @@ impl EndGenerator {
                         let step = (d1 - d0) * 0.25;
                         let mut val = d0;
                         for dy in 0..4usize {
-                            if Self::squeeze(val) > 0.0 {
-                                chunk.set_raw(lx as i32, (cy * 4 + dy) as i32, lz as i32, es);
+                            let yi = (cy * 4 + dy) as i32;
+                            let mut sq = Self::squeeze(val);
+                            if let (Some(b), Some((bx0, by0, bz0, bx1, by1, bz1))) = (beardifier, beard_box) {
+                                let wx = wx0 + lx as i32;
+                                let wz = wz0 + lz as i32;
+                                if wx >= bx0 && wx <= bx1 && wz >= bz0 && wz <= bz1 && yi >= by0 && yi <= by1 {
+                                    sq += b.sample(wx, yi, wz);
+                                }
+                            }
+                            if sq > 0.0 {
+                                chunk.set_raw(lx as i32, yi, lz as i32, es);
                             }
                             val += step;
                         }

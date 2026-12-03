@@ -821,6 +821,8 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
         block_light_above,
         sky_light_sources: [(min_y - 1) as i16; 256],
         sky_sources_version: u64::MAX,
+        blending_data: None,
+        below_zero_retrogen: None,
     };
 
     let height = dim.height() as u64;
@@ -876,6 +878,13 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
                 });
             }
         }
+    }
+
+    if let Some(bd) = decode_blending_data(root.get("blending_data")) {
+        chunk.blending_data = Some(bd);
+    }
+    if let Some(bzr) = decode_below_zero_retrogen(root.get("below_zero_retrogen")) {
+        chunk.below_zero_retrogen = Some(bzr);
     }
 
     let is_light_on = chunk_status.is_or_after(ChunkStatus::Light)
@@ -1534,7 +1543,71 @@ pub fn export_chunk_nbt(chunk: &Chunk) -> Tag {
     if is_light_on {
         root = root.with("isLightOn", Tag::Byte(1));
     }
+    if let Some(bd) = &chunk.blending_data {
+        root = root.with("blending_data", encode_blending_data(bd));
+    }
+    if let Some((target_status, missing_bedrock)) = &chunk.below_zero_retrogen {
+        root = root.with("below_zero_retrogen", encode_below_zero_retrogen(*target_status, missing_bedrock));
+    }
     root
+}
+
+fn decode_blending_data(tag: Option<&Tag>) -> Option<rine_worldgen::blending::BlendingData> {
+    let t = tag?;
+    let min_sec = int_field(t, "min_section")?;
+    let max_sec = int_field(t, "max_section")?;
+    let mut bd = rine_worldgen::blending::BlendingData::new(min_sec, max_sec);
+    if let Some(Tag::List(hs)) = t.get("heights") {
+        let mut parsed = Vec::with_capacity(hs.len());
+        for h in hs {
+            match h {
+                Tag::Double(v) => parsed.push(*v),
+                Tag::Float(v) => parsed.push(f64::from(*v)),
+                Tag::Int(v) => parsed.push(f64::from(*v)),
+                _ => parsed.push(f64::MAX),
+            }
+        }
+        if !parsed.is_empty() {
+            bd.heights = parsed;
+        }
+    }
+    Some(bd)
+}
+
+fn encode_blending_data(bd: &rine_worldgen::blending::BlendingData) -> Tag {
+    let mut t = Tag::compound()
+        .with("min_section", Tag::Int(bd.min_section))
+        .with("max_section", Tag::Int(bd.max_section));
+    if bd.heights.iter().any(|h| h.is_finite() && *h < 1.0e9) {
+        t = t.with("heights", Tag::List(bd.heights.iter().map(|&h| Tag::Double(h)).collect()));
+    }
+    t
+}
+
+fn decode_below_zero_retrogen(tag: Option<&Tag>) -> Option<(ChunkStatus, [u64; 4])> {
+    let t = tag?;
+    let target = t
+        .get_str("target_status")
+        .and_then(ChunkStatus::parse)
+        .unwrap_or(ChunkStatus::Empty);
+    let mut mask = [0u64; 4];
+    if let Some(Tag::LongArray(arr)) = t.get("missing_bedrock") {
+        for (dst, &src) in mask.iter_mut().zip(arr.iter()) {
+            *dst = src as u64;
+        }
+    }
+    Some((target, mask))
+}
+
+fn encode_below_zero_retrogen(target: ChunkStatus, missing_bedrock: &[u64; 4]) -> Tag {
+    let mut t = Tag::compound().with("target_status", Tag::String(target.as_str().into()));
+    if missing_bedrock.iter().any(|&w| w != 0) {
+        t = t.with(
+            "missing_bedrock",
+            Tag::LongArray(missing_bedrock.iter().map(|&w| w as i64).collect()),
+        );
+    }
+    t
 }
 
 #[cfg(test)]
