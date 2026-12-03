@@ -41,6 +41,7 @@ pub struct TreeStates {
     /// Filled by [`TreeStates::finish`].
     slots: Vec<Slot>,
     water: Vec<bool>,
+    water_source: Vec<bool>,
     vine: Vec<bool>,
     base: Vec<String>,
     leaf_distance: Vec<i8>,
@@ -127,6 +128,7 @@ impl TreeStates {
             by_name,
             slots: Vec::new(),
             water: Vec::new(),
+            water_source: Vec::new(),
             vine: Vec::new(),
             base: Vec::new(),
             leaf_distance: Vec::new(),
@@ -182,6 +184,7 @@ impl TreeStates {
             }
         }
         self.water = (0..n).map(|i| matches!(pal.fluid_of()[i], Fluid::Water | Fluid::FlowingWater)).collect();
+        self.water_source = (0..n).map(|i| matches!(pal.fluid_of()[i], Fluid::Water)).collect();
         self.base = pal.states().iter().map(|s| s.split('[').next().unwrap_or(s).to_string()).collect();
         self.vine = self.base.iter().map(|b| b == "minecraft:vine").collect();
     }
@@ -249,6 +252,11 @@ impl TreeStates {
     #[inline]
     pub fn is_water(&self, id: u16) -> bool {
         self.water[id as usize]
+    }
+
+    #[inline]
+    pub fn is_water_source(&self, id: u16) -> bool {
+        self.water_source[id as usize]
     }
 
     #[inline]

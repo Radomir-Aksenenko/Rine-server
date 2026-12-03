@@ -375,7 +375,7 @@ pub fn try_place_leaf(tree: &TreeFeature, ctx: &mut Ctx, pos: Pos) -> bool {
     let persistent = ctx.env.states.is_persistent(cur);
     if !persistent && ctx.valid_tree_pos(pos) {
         let mut state = ctx.prov(&tree.foliage_provider, pos);
-        if let Some(w) = ctx.env.states.with_waterlogged(state, ctx.is_water_at(pos)) {
+        if let Some(w) = ctx.env.states.with_waterlogged(state, ctx.is_water_source_at(pos)) {
             state = w;
         }
         ctx.set_foliage(pos, state);

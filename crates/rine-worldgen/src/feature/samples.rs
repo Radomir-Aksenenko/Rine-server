@@ -350,3 +350,53 @@ fn templates_generate_fossil_and_well_with_archaeology_data() {
     assert_eq!(dec.place_grower("minecraft:fossil_coal", &mut empty, &mut WorldgenRng::new(0), (8, 40, 8)), Some(false));
     assert!(empty.take_log().is_empty());
 }
+
+#[test]
+fn tree_placement_updates_final_heightmaps_blocking_overlap() {
+    let terrain = [
+        "minecraft:air".into(),
+        "minecraft:grass_block[snowy=false]".into(),
+        "minecraft:dirt".into(),
+    ];
+    let dec = Decorator::new_growers(&terrain, HashMap::new(), &["minecraft:oak"]).unwrap();
+    let world = Overworld::new(0);
+    let mut chunks: [ChunkBlocks; 9] = std::array::from_fn(|_| {
+        let mut blocks = vec![0u16; 384 * 256];
+        for z in 0..16 {
+            for x in 0..16 {
+                blocks[((63 + 64) * 16 + z) * 16 + x] = 1; // grass_block at y=63
+            }
+        }
+        ChunkBlocks {
+            min_y: -64,
+            height: 384,
+            palette: Vec::new(),
+            blocks,
+            biome_palette: Vec::new(),
+            biomes: vec![0; 4 * 4 * 96],
+        }
+    });
+    let wg: [WgHeights; 9] = std::array::from_fn(|_| [vec![64; 256], vec![64; 256]]);
+    let mut region = Region::new(dec.tags(), &[], &world, -64, 384, 0, 0, &mut chunks, &wg, Vec::new());
+
+    assert_eq!(region.height_of(heightmap::Kind::OceanFloor, 8, 8), 64);
+    assert_eq!(region.height_of(heightmap::Kind::OceanFloor, 9, 8), 64);
+
+    let mut rng = WorldgenRng::new(42);
+    assert_eq!(dec.place_grower("minecraft:oak", &mut region, &mut rng, (8, 64, 8)), Some(true));
+
+    // Trunk at (8, 64.., 8) raises all 4 final heightmaps (including MOTION_BLOCKING_NO_LEAVES).
+    assert!(region.height_of(heightmap::Kind::OceanFloor, 8, 8) >= 68);
+    assert!(region.height_of(heightmap::Kind::MotionBlockingNoLeaves, 8, 8) >= 68);
+    // Canopy at (9, 64.., 8) raises OCEAN_FLOOR / WORLD_SURFACE / MOTION_BLOCKING above the leaves
+    // so subsequent trees using heightmap(OCEAN_FLOOR) + would_survive(sapling) cannot grow through it,
+    // while MOTION_BLOCKING_NO_LEAVES stays at ground level (y=64).
+    let leaf_top = region.height_of(heightmap::Kind::OceanFloor, 9, 8);
+    assert!(leaf_top >= 68, "OCEAN_FLOOR must include canopy leaves, got {leaf_top}");
+    assert_eq!(region.height_of(heightmap::Kind::WorldSurface, 9, 8), leaf_top);
+    assert_eq!(region.height_of(heightmap::Kind::MotionBlocking, 9, 8), leaf_top);
+    assert_eq!(region.height_of(heightmap::Kind::MotionBlockingNoLeaves, 9, 8), 64);
+    // Block directly below `leaf_top` is leaves, not dirt/grass -> sapling `would_survive` fails there.
+    let top_blk = dec.palette()[region.get_block(9, leaf_top - 1, 8) as usize].as_str();
+    assert!(top_blk.starts_with("minecraft:oak_leaves"), "expected leaves below OCEAN_FLOOR, got {top_blk}");
+}

@@ -632,6 +632,11 @@ impl<'a> Region<'a> {
     }
 
     #[inline]
+    pub(crate) fn has_primed_heights(&self) -> bool {
+        self.biomes.is_some() && self.heights.is_some()
+    }
+
+    #[inline]
     pub fn bounds_xz(&self) -> (i32, i32, i32, i32) {
         (
             (self.cx - 1) * 16,

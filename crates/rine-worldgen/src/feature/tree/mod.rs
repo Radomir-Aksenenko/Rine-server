@@ -307,14 +307,20 @@ impl<'a, 'r> Ctx<'a, 'r> {
         self.env.states.is_water(self.id(p))
     }
 
+    /// `level.isFluidAtPosition(pos, f -> f.isSourceOfType(Fluids.WATER))`.
+    #[inline]
+    pub fn is_water_source_at(&self, p: Pos) -> bool {
+        self.env.states.is_water_source(self.id(p))
+    }
+
     /// `WorldGenRegion.setBlock` on the decoration region (writes only inside the writable 3x3 chunks and the
-    /// build height). The caller adds the position to its set first.
+    /// build height, updating final heightmaps as vanilla does). The caller adds the position to its set first.
     #[inline]
     pub fn set(&mut self, p: Pos, id: u16) {
         if !self.region.ensure_can_write(p.0, p.1, p.2) || self.region.outside_build_height(p.1) {
             return;
         }
-        self.region.set_block_in_section(p.0, p.1, p.2, id);
+        self.region.set_block(p.0, p.1, p.2, id);
     }
 
     /// `getState` of a provider at `pos` (draws from the RNG as vanilla does).

@@ -336,9 +336,11 @@ fn attached_to_logs(p: f32, provider: &Provider, directions: &[Dir], d: &mut Dec
     }
 }
 
-/// `Heightmap.Types.MOTION_BLOCKING_NO_LEAVES` first-available height at `(x, z)`, from the current blocks:
-/// the highest `blocks_motion_no_leaves` block plus one, or the region bottom when there is none.
+/// `Heightmap.Types.MOTION_BLOCKING_NO_LEAVES` first-available height at `(x, z)`.
 fn motion_blocking_no_leaves(ctx: &Ctx, x: i32, z: i32) -> i32 {
+    if ctx.region.has_primed_heights() {
+        return ctx.region.height_of(crate::feature::heightmap::Kind::MotionBlockingNoLeaves, x, z);
+    }
     let min_y = ctx.region.min_y();
     let top = min_y + ctx.region.height() - 1;
     let mut y = top;
