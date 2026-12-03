@@ -6,9 +6,10 @@
 //! are applied deterministically on the main game thread.
 
 pub mod control;
+pub mod behaviors;
 pub mod fluid;
-pub mod goal_types;
 pub mod goals;
+pub use goals::types as goal_types;
 pub mod misc_ent;
 pub mod mobs;
 pub mod path_type;
@@ -103,6 +104,8 @@ pub struct MobState {
     // Compact variant & per-mob visual/behavioral state (sheep color, biome variant, tame, puff, etc.)
     pub variant: i32,
     pub sound_variant: i32,
+    /// Brown mooshroom fed small-flower effect (`(effect_id, duration_ticks)` for `suspicious_stew`).
+    pub mooshroom_stew: Option<(u8, i32)>,
     pub collar_color: u8,
     pub tamed: bool,
     pub sitting: bool,
@@ -119,9 +122,11 @@ pub struct MobState {
     pub breed_cooldown: i32,
     pub active_effects: Option<Box<crate::potion::MobActiveEffects>>,
     pub merchant: Option<Box<crate::trading::MerchantState>>,
+    pub behavior: behaviors::MobBehavior,
     pub last_lightning_eid: i32,
     pub skeleton_trap: bool,
     pub skeleton_trap_time: u16,
+    pub ticks_frozen: i32,
     pub rng: u64,
     pub move_ctrl: MoveControl,
     pub look_ctrl: LookControl,
@@ -164,6 +169,7 @@ impl MobState {
             "wandering_trader" => Some(Box::new(crate::trading::MerchantState::new_wandering_trader())),
             _ => None,
         };
+        let behavior = behaviors::MobBehavior::for_mob(ty, &mut seed);
         Self {
             ty,
             health: max_health,
@@ -241,9 +247,11 @@ impl MobState {
             breed_cooldown: 0,
             active_effects: None,
             merchant,
+            behavior,
             last_lightning_eid: 0,
             skeleton_trap: false,
             skeleton_trap_time: 0,
+            ticks_frozen: 0,
             rng: seed | 1,
             move_ctrl: MoveControl::default(),
             look_ctrl: LookControl::default(),
@@ -252,6 +260,7 @@ impl MobState {
             goals,
             targets,
             sent_shared_flags: 0,
+            mooshroom_stew: None,
             sent_health: max_health,
             sent_swell_dir: -1,
             sent_climbing: false,
@@ -362,6 +371,7 @@ impl MobState {
                 ^ ((m.data.level as u64) << 24)
                 ^ ((m.data_finalized as u64) << 31);
         }
+        h ^= self.behavior.meta_hash().rotate_left(17);
         h
     }
 
@@ -532,7 +542,8 @@ impl MobState {
             }
             _ => {}
         }
-        (b, wrote)
+        let (b, bw) = self.behavior.write_metadata(b, only_non_default);
+        (b, wrote || bw)
     }
 
     /// Initial spawn metadata differences from vanilla defaults (unframed payload).
@@ -616,6 +627,7 @@ pub struct MobRules {
     pub fall_damage: bool,
     pub fire_damage: bool,
     pub drowning_damage: bool,
+    pub freeze_damage: bool,
     pub mob_griefing: bool,
     pub in_nether: bool,
     pub dim: rine_world::DimensionId,
@@ -627,6 +639,7 @@ impl Default for MobRules {
             fall_damage: true,
             fire_damage: true,
             drowning_damage: true,
+            freeze_damage: true,
             mob_griefing: true,
             in_nether: false,
             dim: rine_world::DimensionId::Overworld,
@@ -663,6 +676,7 @@ pub struct MobTickOut {
     pub villager_work: bool,
     pub trigger_skeleton_trap: bool,
     pub wither_spawn_explode: Option<[f64; 3]>, pub wither_spawn_sound: bool, pub wither_break_blocks: bool, pub wither_side_shots: [Option<([f64; 3], [f64; 3], bool)>; 2], pub bubble_surface_pos: Option<[i32; 3]>,
+    pub drop_item: Option<(&'static str, u8)>, pub set_block: Option<([i32; 3], u16)>, pub grant_player_effect: Option<(usize, u8, i32, u8)>, pub level_event: Option<(i32, [i32; 3], i32)>,
 }
 
 /// Result of `hurt_mob`, handled on the game thread for packets and loot.
@@ -673,6 +687,7 @@ pub struct HurtMobResult {
     pub died: bool,
     pub squirt_ink: bool,
     pub infested_silverfish: u8,
+    pub wake_silverfish: bool,
     pub knock_vel: [f64; 3],
 }
 
@@ -708,7 +723,7 @@ pub fn hurt_mob_with_breach(
     breach_lvl: u8,
 ) -> HurtMobResult {
     if invulnerable || mob.dead || mob.health <= 0.0 {
-        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
+        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel };
     }
     if amount < 0.0 || !amount.is_finite() {
         amount = 0.0;
@@ -717,14 +732,14 @@ pub fn hurt_mob_with_breach(
     let prof = profile(mob.ty);
     // Vanilla `WitherBoss.hurtServer`: immune to drown/wither/wither_skull and while invuln > 0.
     if prof.archetype == MobArchetype::WitherBoss && (matches!(cause, "drown" | "wither" | "wither_skull") || (mob.wither_invuln() > 0 && !crate::combat_data::bypasses_invulnerability(cause))) {
-        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
+        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel };
     }
     let mut took_full = true;
     let effective_dmg;
 
     if mob.hurt_cooldown > 10 && !crate::combat_data::bypasses_invulnerability(cause) {
         if amount <= mob.last_hurt {
-            return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
+            return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel };
         }
         effective_dmg = amount - mob.last_hurt;
         mob.last_hurt = amount;
@@ -760,16 +775,21 @@ pub fn hurt_mob_with_breach(
             final_dmg *= fx.resistance_multiplier();
         }
     }
-    // Vanilla `Armadillo`: rolls up when hurt and reduces incoming damage by 50% while rolled
-    if rine_data::get().entities.list.get(mob.ty as usize).is_some_and(|e| e.name == "armadillo") {
-        if mob.armadillo_state == 2 {
-            final_dmg = (final_dmg - 1.0).max(0.0) * 0.5;
-        } else if attacker_pos.is_some() {
-            mob.armadillo_state = 2;
-        }
+    let hb = mob.behavior.on_hurt(behaviors::HurtBehaviorCtx {
+        damage: final_dmg, health: mob.health, max_health: mob.max_health,
+        in_water: mob.in_water, in_liquid: mob.in_water || mob.in_lava,
+        has_living_attacker: attacker_pos.is_some(),
+        is_environmental_panic: matches!(cause, "in_fire" | "on_fire" | "lava" | "drown"),
+        attacker_uuid: None, rng: &mut mob.rng,
+    });
+    if hb.cancel {
+        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel };
     }
+    final_dmg = (final_dmg - hb.damage_sub).max(0.0) * hb.damage_mult;
+    if let Some((e, d, a)) = hb.grant_self_effect { mob.add_effect(e, d, a); }
+    if let Some(s) = mob.behavior.armadillo_state() { mob.armadillo_state = s; }
     if final_dmg <= 0.0 && amount == 0.0 {
-        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: *vel };
+        return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel };
     }
 
     mob.no_action_time = 0;
@@ -840,7 +860,7 @@ pub fn hurt_mob_with_breach(
         false
     };
 
-    HurtMobResult { applied: true, took_full, died, squirt_ink, infested_silverfish, knock_vel: *vel }
+    HurtMobResult { applied: true, took_full, died, squirt_ink, infested_silverfish, wake_silverfish: hb.wake_silverfish, knock_vel: *vel }
 }
 
 /// Extra sprint/knockback impulse on an already-hurt mob.
@@ -982,7 +1002,10 @@ pub fn tick_mob(
         *removed = true;
         return out;
     }
-    if !mob.persistence_required && !prof.category.is_persistent() {
+    if !mob.persistence_required
+        && !prof.category.is_persistent()
+        && systems::world_events::can_despawn_far_away(mob.ty, mob.persistence_required, mob.tamed, mob.behavior.is_from_bucket(), false)
+    {
         if let Some(d2) = players.nearest_any_player_d2(*pos) {
             let max_d = prof.category.despawn_distance() as f64;
             if d2 > max_d * max_d {
@@ -1243,6 +1266,19 @@ pub fn tick_mob(
         mob.air_supply = (mob.air_supply + 4).min(300);
     }
 
+    // Vanilla `Entity.isInWall` (suffocation) + `LivingEntity.aiStep` (powder snow freezing)
+    if !invulnerable && !mob.dead && fluid::mob_is_suffocating(cache, *pos, width, eye_height) {
+        let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "in_wall", None, None, tick);
+        if hr.took_full && out.hurt_event.is_none() { out.hurt_event = Some("in_wall"); }
+        if hr.died { out.died = true; return out; }
+    }
+    let freeze_dmg = fluid::mob_tick_freezing(cache, *pos, feet_st, eye_height, mob_name, mob.equip.as_deref(), &mut mob.ticks_frozen, mob.fire_ticks > 0, tick, rules.freeze_damage);
+    if freeze_dmg > 0.0 && !invulnerable {
+        let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, freeze_dmg, "freeze", None, None, tick);
+        if hr.took_full && out.hurt_event.is_none() { out.hurt_event = Some("freeze"); }
+        if hr.died { out.died = true; return out; }
+    }
+
     if pos[1] < (MIN_Y - 64) as f64 {
         let hr = hurt_mob(mob, *pos, vel, *on_ground, false, 4.0, "out_of_world", None, None, tick);
         if hr.took_full && out.hurt_event.is_none() {
@@ -1276,23 +1312,8 @@ pub fn tick_mob(
         }
     }
 
-    // 5c. Per-species special vanilla mechanics (Pufferfish, Bee, Witch, Strider, Armadillo, Enderman, Conversions)
+    // 5c. Per-species special vanilla mechanics (Bee sting death, Witch, Strider, Enderman, Conversions)
     match mob_name {
-        "pufferfish" => {
-            if let Some((near_p, d2)) = players.nearest_player(*pos, 3.5, true) {
-                if mob.puff_state < 2 && tick % 20 == 0 {
-                    mob.puff_state += 1;
-                    out.sound = Some(("minecraft:entity.puffer_fish.blow_up", 6, 1.0, 1.0));
-                }
-                if d2 <= 2.25 && mob.puff_state > 0 && tick % 20 == 0 {
-                    out.attack_player = Some((near_p.slot, 1.0 + mob.puff_state as f32, eid, *pos));
-                    out.sound = Some(("minecraft:entity.puffer_fish.sting", 6, 1.0, 1.0));
-                }
-            } else if mob.puff_state > 0 && tick % 40 == 0 {
-                mob.puff_state -= 1;
-                out.sound = Some(("minecraft:entity.puffer_fish.blow_out", 6, 1.0, 1.0));
-            }
-        }
         "bee" => {
             if (mob.bee_flags & 0x04) != 0 {
                 mob.sting_death_ticks -= 1;
@@ -1310,32 +1331,8 @@ pub fn tick_mob(
                 out.sound = Some(("minecraft:entity.witch.drink", 6, 1.0, 1.0));
             }
         }
-        "strider" => {
-            mob.strider_cold = !mob.in_lava;
-        }
-        "armadillo" => {
-            if mob.armadillo_state == 2 && mob.hurt_time == 0 && tick % 80 == 0 {
-                if players.nearest_player(*pos, 7.0, true).is_none() {
-                    mob.armadillo_state = 0;
-                }
-            }
-        }
         "enderman" => {
             mob.enderman_angry = mob.target.is_some();
-        }
-        "piglin" | "piglin_brute" if !rules.in_nether => {
-            mob.zombify_ticks += 1;
-            if mob.zombify_ticks >= 300 {
-                out.convert_to = Some(("zombified_piglin", "minecraft:entity.piglin.converted_to_zombified"));
-                return out;
-            }
-        }
-        "hoglin" if !rules.in_nether => {
-            mob.zombify_ticks += 1;
-            if mob.zombify_ticks >= 300 {
-                out.convert_to = Some(("zoglin", "minecraft:entity.hoglin.converted_to_zoglin"));
-                return out;
-            }
         }
         "zombie" if fluid.eye_in_water => {
             mob.zombify_ticks += 1;
@@ -1348,13 +1345,6 @@ pub fn tick_mob(
             mob.zombify_ticks += 1;
             if mob.zombify_ticks >= 600 {
                 out.convert_to = Some(("zombie", "minecraft:entity.husk.converted_to_zombie"));
-                return out;
-            }
-        }
-        "tadpole" => {
-            mob.zombify_ticks += 1;
-            if mob.zombify_ticks >= 24_000 {
-                out.convert_to = Some(("frog", "minecraft:entity.tadpole.grow_up"));
                 return out;
             }
         }
@@ -1402,6 +1392,44 @@ pub fn tick_mob(
         _ => {}
     }
 
+    // 5d. Deep species-specific behavior state machine (`MobBehavior::tick`)
+    let bout = mob.behavior.tick(&mut behaviors::BehaviorTickCtx {
+        lookup: cache, eid, ty: mob.ty, mob_name, pos, vel, rot,
+        y_head_rot: &mut mob.y_head_rot, y_body_rot: &mut mob.y_body_rot,
+        on_ground, in_water: mob.in_water, in_lava: mob.in_lava,
+        is_baby: mob.is_baby, no_ai: mob.no_ai,
+        health: &mut mob.health, max_health: mob.max_health, air_supply: &mut mob.air_supply,
+        variant: mob.variant, sheared: mob.sheared, tamed: mob.tamed, sitting: mob.sitting,
+        in_love: &mut mob.in_love, age_locked: false, fire_ticks: mob.fire_ticks,
+        hurt_time: mob.hurt_time, last_hurt_by: mob.last_hurt_by, target: &mut mob.target,
+        rng: &mut mob.rng, nav: &mut mob.nav, move_ctrl: &mut mob.move_ctrl, look_ctrl: &mut mob.look_ctrl,
+        players, mobs: mobs_grid, tick, day_time, difficulty,
+        mob_griefing: rules.mob_griefing, in_nether: rules.in_nether, height, width,
+    });
+    if let Some(s) = mob.behavior.armadillo_state() { mob.armadillo_state = s; }
+    if let Some(s) = mob.behavior.pufferfish_state() { mob.puff_state = s; }
+    if let Some(c) = mob.behavior.strider_is_cold() { mob.strider_cold = c; }
+    if mob_name == "bee" { if mob.behavior.bee_has_nectar() { mob.bee_flags |= behaviors::passive::BEE_FLAG_HAS_NECTAR; } else { mob.bee_flags &= !behaviors::passive::BEE_FLAG_HAS_NECTAR; } }
+    if let Some(snd) = bout.sound { out.sound = Some(snd); }
+    if let Some(ev) = bout.entity_event { if out.entity_event.is_none() { out.entity_event = Some(ev); } }
+    if let Some(conv) = bout.convert_to { out.convert_to = Some(conv); return out; }
+    if bout.discard { out.discard = true; return out; }
+    if let Some(alert) = bout.alert_others { out.alert_others = Some(alert); }
+    if let Some((pslot, dmg)) = bout.attack_player { out.attack_player = Some((pslot, dmg, eid, *pos)); }
+    if let Some((target_eid, dmg, up)) = bout.attack_mob { out.attack_mob = Some((target_eid, dmg, up, eid, *pos)); }
+    if let Some((e, d, a)) = bout.grant_self_effect { mob.add_effect(e, d, a); }
+    if bout.drop_item.is_some() { out.drop_item = bout.drop_item; }
+    if bout.set_block.is_some() { out.set_block = bout.set_block; }
+    if bout.grant_player_effect.is_some() { out.grant_player_effect = bout.grant_player_effect; }
+    if bout.level_event.is_some() { out.level_event = bout.level_event; }
+    if let Some((dmg, cause)) = bout.hurt_self {
+        if !invulnerable {
+            let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, dmg, cause, None, None, tick);
+            if hr.took_full && out.hurt_event.is_none() { out.hurt_event = Some(cause); }
+            if hr.died { out.died = true; return out; }
+        }
+    }
+
     // 6. AI Decision & Control step (`Mob.serverAiStep`)
     mob.jumping = false;
     mob.zza = 0.0;
@@ -1415,7 +1443,7 @@ pub fn tick_mob(
     }
     let creaking_frozen = prof.archetype == MobArchetype::Creaking && players.any_looking_at(*pos, 32.0);
     let armadillo_rolled = mob_name == "armadillo" && mob.armadillo_state == 2;
-    if !mob.no_ai && !mob.sitting && !is_trading && !creaking_frozen && !armadillo_rolled && !(prof.archetype == MobArchetype::WitherBoss && mob.wither_invuln() > 0) {
+    if !mob.no_ai && !mob.sitting && !is_trading && !creaking_frozen && !armadillo_rolled && !bout.skip_goals && !(prof.archetype == MobArchetype::WitherBoss && mob.wither_invuln() > 0) {
         mob.nav.avoid_sun = prof.burns_in_sun && is_day && !equip::has_sun_helmet(mob.equip.as_deref());
         let (weapon_dmg_bonus, _, _) = equip::mainhand_attack_bonus(mob.equip.as_deref());
         let (bow_power, _, _) = equip::bow_enchants(mob.equip.as_deref());
@@ -1526,7 +1554,7 @@ pub fn tick_mob(
             } else {
                 1.0
             };
-            let move_speed = prof.movement_speed * baby_speed * land_mult * cold_mult * slow_mult * eff_speed;
+            let move_speed = prof.movement_speed * baby_speed * land_mult * cold_mult * slow_mult * eff_speed * bout.speed_mult.unwrap_or(1.0);
             if prof.archetype == MobArchetype::Guardian {
                 tick_guardian_move_control(mob, eid, tick, *pos, vel, &mut rot[0], move_speed);
             } else {
@@ -1609,7 +1637,9 @@ pub fn tick_mob(
     // 8. Vanilla physics (`LivingEntity.travel`)
     let prev_pos = *pos;
 
-    if prof.archetype == MobArchetype::Shulker {
+    if bout.skip_physics {
+        // Resting/anchored behavior controls position & velocity directly.
+    } else if prof.archetype == MobArchetype::Shulker {
         *vel = [0.0; 3];
     } else if prof.archetype == MobArchetype::AquaticSquid {
         // Exact vanilla `Squid.travel`: only `move(MoverType.SELF, deltaMovement)` (no generic fluid drag).
@@ -1697,12 +1727,7 @@ pub fn tick_mob(
                 fluid::BlockFallKind::PowderSnow => (fall_dist, 0.0_f32, "fall"),
                 fluid::BlockFallKind::HalfFall => (fall_dist * 0.5, 1.0_f32, "fall"),
                 fluid::BlockFallKind::Stalagmite => (fall_dist + 2.5, 2.0_f32, "stalagmite"),
-                fluid::BlockFallKind::Farmland => {
-                    if fluid::should_trample_farmland(fall_dist, width, height, next_f32(&mut mob.rng), rules.mob_griefing) {
-                        out.trample_farmland = Some(effect_pos);
-                    }
-                    (fall_dist, 1.0_f32, "fall")
-                }
+                fluid::BlockFallKind::Farmland => (fall_dist, 1.0_f32, "fall"),
                 fluid::BlockFallKind::Normal => (fall_dist, 1.0_f32, "fall"),
             };
             if dmg_mult > 0.0
@@ -1849,86 +1874,37 @@ pub fn tick_mob(
 
     if flags_dirty || hp_dirty || swell_dirty || climb_dirty || peek_dirty || g_moving_dirty || g_target_dirty || wither_dirty || baby_dirty || dark_dirty || variant_dirty {
         let mut b = out::Meta::new(eid);
-        if flags_dirty {
-            b = b.byte(0, cur_flags);
-            mob.sent_shared_flags = cur_flags;
-        }
-        if hp_dirty {
-            b = b.float(9, cur_hp);
-            mob.sent_health = cur_hp;
-        }
-        if swell_dirty {
-            b = b.varint(16, i32::from(mob.swell_dir));
-            mob.sent_swell_dir = mob.swell_dir;
-        }
-        if climb_dirty {
-            b = b.byte(16, mob.climbing as u8);
-            mob.sent_climbing = mob.climbing;
-        }
-        if peek_dirty {
-            b = b.byte(17, mob.shulker_peek);
-            mob.sent_shulker_peek = mob.shulker_peek;
-        }
-        if g_moving_dirty {
-            b = b.boolean(16, mob.guardian_moving);
-            mob.sent_guardian_moving = mob.guardian_moving;
-        }
-        if g_target_dirty {
-            b = b.varint(17, mob.guardian_attack_target);
-            mob.sent_guardian_attack_target = mob.guardian_attack_target;
-        }
+        if flags_dirty { b = b.byte(0, cur_flags); mob.sent_shared_flags = cur_flags; }
+        if hp_dirty { b = b.float(9, cur_hp); mob.sent_health = cur_hp; }
+        if swell_dirty { b = b.varint(16, i32::from(mob.swell_dir)); mob.sent_swell_dir = mob.swell_dir; }
+        if climb_dirty { b = b.byte(16, mob.climbing as u8); mob.sent_climbing = mob.climbing; }
+        if peek_dirty { b = b.byte(17, mob.shulker_peek); mob.sent_shulker_peek = mob.shulker_peek; }
+        if g_moving_dirty { b = b.boolean(16, mob.guardian_moving); mob.sent_guardian_moving = mob.guardian_moving; }
+        if g_target_dirty { b = b.varint(17, mob.guardian_attack_target); mob.sent_guardian_attack_target = mob.guardian_attack_target; }
         if wither_dirty { if let Some(w) = mob.wither.as_deref_mut() { b = wither::write_dirty_meta(w, b); } }
-        if baby_dirty {
-            b = b.boolean(prof.baby_meta_idx, mob.is_baby);
-            mob.sent_is_baby = mob.is_baby;
-        }
-        if dark_dirty {
-            b = b.varint(18, mob.dark_ticks);
-            mob.sent_dark_ticks = mob.dark_ticks;
-        }
-        if variant_dirty {
-            let (nb, _) = mob.write_variant_metadata(b, false);
-            b = nb;
-            mob.sent_variant_hash = cur_vhash;
-        }
+        if baby_dirty { b = b.boolean(prof.baby_meta_idx, mob.is_baby); mob.sent_is_baby = mob.is_baby; }
+        if dark_dirty { b = b.varint(18, mob.dark_ticks); mob.sent_dark_ticks = mob.dark_ticks; }
+        if variant_dirty { let (nb, _) = mob.write_variant_metadata(b, false); b = nb; mob.sent_variant_hash = cur_vhash; }
         out.meta_frame = Some(out::frame(b.finish()));
     }
-
     if let Some(eq) = mob.equip.as_deref_mut() {
-        if let Some(pkt) = equip::take_dirty_equipment_packet(eid, eq) {
-            out.equip_frame = Some(out::frame(pkt));
-        }
+        if let Some(pkt) = equip::take_dirty_equipment_packet(eid, eq) { out.equip_frame = Some(out::frame(pkt)); }
     }
-
     out
 }
 
 /// Vanilla `Guardian.GuardianMoveControl.tick`: wavy swim impulse and `DATA_ID_MOVING` sync.
-fn tick_guardian_move_control(
-    mob: &mut MobState,
-    eid: i32,
-    tick: u64,
-    pos: [f64; 3],
-    vel: &mut [f64; 3],
-    y_rot: &mut f32,
-    move_speed: f32,
-) {
+fn tick_guardian_move_control(mob: &mut MobState, eid: i32, tick: u64, pos: [f64; 3], vel: &mut [f64; 3], y_rot: &mut f32, move_speed: f32) {
     if mob.move_ctrl.op == control::MoveOp::MoveTo && !mob.nav.is_done() {
         mob.move_ctrl.op = control::MoveOp::Wait;
-        let dx = mob.move_ctrl.wanted_x - pos[0];
-        let dy = mob.move_ctrl.wanted_y - pos[1];
-        let dz = mob.move_ctrl.wanted_z - pos[2];
+        let (dx, dy, dz) = (mob.move_ctrl.wanted_x - pos[0], mob.move_ctrl.wanted_y - pos[1], mob.move_ctrl.wanted_z - pos[2]);
         let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
-        let target_yaw = (dz.atan2(dx).to_degrees() as f32) - 90.0;
-        *y_rot = control::rotlerp(*y_rot, target_yaw, 90.0);
+        *y_rot = control::rotlerp(*y_rot, (dz.atan2(dx).to_degrees() as f32) - 90.0, 90.0);
         mob.y_body_rot = *y_rot;
-        let target_speed = (mob.move_ctrl.speed_modifier as f32) * move_speed;
-        mob.speed += 0.125 * (target_speed - mob.speed);
+        mob.speed += 0.125 * ((mob.move_ctrl.speed_modifier as f32) * move_speed - mob.speed);
         let t = (tick as f64) + (eid as f64);
-        let push = (t * 0.5).sin() * 0.05;
-        let y_push = (t * 0.75).sin() * 0.05;
-        let rad = (*y_rot as f64).to_radians();
-        let (cos, sin) = (rad.cos(), rad.sin());
+        let (push, y_push) = ((t * 0.5).sin() * 0.05, (t * 0.75).sin() * 0.05);
+        let (sin, cos) = (*y_rot as f64).to_radians().sin_cos();
         vel[0] += push * cos;
         vel[1] += y_push * (sin + cos) * 0.25 + (mob.speed as f64) * (dy / len) * 0.1;
         vel[2] += push * sin;
@@ -1940,29 +1916,15 @@ fn tick_guardian_move_control(
 }
 
 /// Applies solved path to a mob's navigation state.
-pub fn apply_path(mob: &mut MobState, pos: [f64; 3], res: Option<PathResult>) {
-    mob.nav.apply_path(res, pos);
-}
-
+pub fn apply_path(mob: &mut MobState, pos: [f64; 3], res: Option<PathResult>) { mob.nav.apply_path(res, pos); }
 /// Vanilla loot drops for all 90 mob types on death.
-pub fn mob_drops(ty: u16, rng: &mut u64) -> Vec<Stack> {
-    drops::mob_drops_full(ty, rng, false, true, 1)
-}
-
+pub fn mob_drops(ty: u16, rng: &mut u64) -> Vec<Stack> { drops::mob_drops_full(ty, rng, false, true, 1) }
 /// Vanilla loot drops with fire/player/slime-size context.
 pub fn mob_drops_ctx(ty: u16, rng: &mut u64, on_fire: bool, killed_by_player: bool, slime_size: u8) -> Vec<Stack> {
     drops::mob_drops_full_with_looting(ty, rng, on_fire, killed_by_player, slime_size, 0)
 }
-
 /// Vanilla loot drops with fire/player/slime-size/looting context.
-pub fn mob_drops_ctx_with_looting(
-    ty: u16,
-    rng: &mut u64,
-    on_fire: bool,
-    killed_by_player: bool,
-    slime_size: u8,
-    looting_lvl: i32,
-) -> Vec<Stack> {
+pub fn mob_drops_ctx_with_looting(ty: u16, rng: &mut u64, on_fire: bool, killed_by_player: bool, slime_size: u8, looting_lvl: i32) -> Vec<Stack> {
     drops::mob_drops_full_with_looting(ty, rng, on_fire, killed_by_player, slime_size, looting_lvl)
 }
 

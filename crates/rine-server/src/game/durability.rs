@@ -115,6 +115,39 @@ pub fn mine_wear(item: u32, block: &str, hardness: f32) -> i32 {
     }
 }
 
+/// Vanilla `Item.canDestroyBlock`: returns `false` in creative mode if `minecraft:tool`
+/// sets `can_destroy_blocks_in_creative: false` (or for default swords/tridents/maces/debug_stick).
+pub fn can_destroy_block_in_creative(s: &Stack) -> bool {
+    use crate::components::item_behavior::ComponentOverride;
+    if s.is_empty() {
+        return true;
+    }
+    if rine_data::get()
+        .items
+        .get(s.item)
+        .is_some_and(|i| i.name == "minecraft:debug_stick")
+    {
+        return false;
+    }
+    match crate::components::specs::tool_override(s.patch.as_deref()) {
+        ComponentOverride::Removed => true,
+        ComponentOverride::Custom(tool) => tool.can_destroy_blocks_in_creative,
+        ComponentOverride::Default => !matches!(family(s.item), Family::Sword | Family::Heavy),
+    }
+}
+
+/// Resolves the custom `minecraft:break_sound` if explicitly patched on `s` (`None` if default or removed).
+pub fn custom_break_sound(s: &Stack) -> Option<String> {
+    use crate::components::item_behavior::ComponentOverride;
+    if s.is_empty() {
+        return None;
+    }
+    match crate::components::specs::break_sound_override(s.patch.as_deref()) {
+        ComponentOverride::Custom(snd) => Some(snd),
+        ComponentOverride::Removed | ComponentOverride::Default => None,
+    }
+}
+
 /// Wear for one melee hit that lands with `item` in hand (default vanilla LUT).
 pub fn attack_wear(item: u32) -> i32 {
     match family(item) {
@@ -139,6 +172,24 @@ pub fn effective_max_damage(s: &Stack) -> i32 {
         return (*n).max(0);
     }
     items::info(s.item).map_or(0, |i| i.max_damage)
+}
+
+/// Vanilla `ItemStack.mineBlock` (`Tool.damagePerBlock`): respects `minecraft:tool`
+/// component override/removal, falling back to `mine_wear`.
+#[inline]
+pub fn stack_mine_wear(s: &Stack, block: &str, hardness: f32) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let c = crate::components::ids();
+    if s.is_component_removed(c.tool) {
+        return 0;
+    }
+    if let Some(tag) = s.component_nbt(c.tool) {
+        let dpb = tag.get_int_or("damage_per_block", 1).max(0);
+        return if hardness != 0.0 { dpb } else { 0 };
+    }
+    mine_wear(s.item, block, hardness)
 }
 
 /// Vanilla `ItemStack.postHurtEnemy` (`Weapon.itemDamagePerAttack`):
@@ -249,11 +300,29 @@ pub fn wear(g: &mut Game, slot: usize, idx: usize, amount: i32) {
     let mut broke = false;
     let mut worn_snapshot = s.clone();
     worn_snapshot.damage = total.min(max) as u16;
+    let custom_break_sound: Option<String> = s
+        .component_nbt(crate::components::ids().break_sound)
+        .and_then(|t| match t {
+            rine_protocol::nbt::Tag::String(n) => Some(n.clone()),
+            rine_protocol::nbt::Tag::Compound(_) => t.get_str("sound_id").map(str::to_string),
+            _ => None,
+        });
+    let p_dim = p.dim;
+    let p_pos = p.pos;
     if total >= max {
         p.inv.slots[idx] = Stack::EMPTY;
         let ev = out::frame(out::entity_event(eid, break_event(idx)));
         p.out.push(ev.clone());
         super::track::send_to_trackers(g, eid, &ev);
+        if let Some(ref snd) = custom_break_sound {
+            if let Some(sid_ev) = rine_data::get().registries.reg("minecraft:sound_event").id_with_default_ns(snd) {
+                let sf = out::frame(out::sound(sid_ev, 7, p_pos[0], p_pos[1], p_pos[2], 0.8, 1.0, now as i64));
+                if let Some(p) = g.player(slot) {
+                    p.out.push(sf.clone());
+                }
+                super::track::send_near_dim(g, p_dim, p_pos, 16.0, Some(slot), &sf);
+            }
+        }
         broke = true;
     } else {
         p.inv.slots[idx].damage = total as u16;
@@ -284,7 +353,7 @@ fn break_event(idx: usize) -> i8 {
 pub fn on_mine(g: &mut Game, slot: usize, block: &str, hardness: f32) {
     let Some(p) = g.player(slot) else { return };
     let idx = 36 + p.held as usize;
-    let n = mine_wear(p.inv.slots[idx].item, block, hardness);
+    let n = stack_mine_wear(&p.inv.slots[idx], block, hardness);
     wear(g, slot, idx, n);
 }
 
@@ -294,6 +363,74 @@ pub fn on_attack(g: &mut Game, slot: usize) {
     let idx = 36 + p.held as usize;
     let n = stack_attack_wear(&p.inv.slots[idx]);
     wear(g, slot, idx, n);
+}
+
+/// Vanilla `ExperienceOrb.repairPlayerItems` (`minecraft:mending` / `REPAIR_WITH_XP`):
+/// randomly selects a damaged equipped item (mainhand, offhand, armor 5..=8) with `mending`,
+/// repairs `min(amount * 2, damage)` durability, recurses with remaining XP, syncs modified
+/// slots, and returns leftover XP for the player.
+pub fn mending_repair_player(g: &mut Game, slot: usize, mut amount: i32) -> i32 {
+    if amount <= 0 {
+        return amount;
+    }
+    let mut synced_mask = 0u8;
+    let mut seed = g
+        .tick
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ WEAR_NONCE.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let Some(p) = g.player(slot) else { return amount };
+    let equip_slots = [36 + p.held as usize, 45, 5, 6, 7, 8];
+    let sid = p.inv.state_id;
+
+    for _ in 0..6 {
+        if amount <= 0 {
+            break;
+        }
+        let mut cands = [0usize; 6];
+        let mut cand_bits = [0u8; 6];
+        let mut n = 0usize;
+        for (bit, &sidx) in equip_slots.iter().enumerate() {
+            let st = &p.inv.slots[sidx];
+            if !st.is_empty()
+                && st.damage > 0
+                && crate::item_use::enchantment_level(st, "mending") > 0
+            {
+                cands[n] = sidx;
+                cand_bits[n] = 1u8 << bit;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let pick = ((seed >> 32) as usize) % n;
+        let sidx = cands[pick];
+        let to_repair_from_xp = amount.saturating_mul(2);
+        if to_repair_from_xp <= 0 {
+            break;
+        }
+        let dmg = p.inv.slots[sidx].damage as i32;
+        let repair = to_repair_from_xp.min(dmg);
+        if repair <= 0 {
+            break;
+        }
+        p.inv.slots[sidx].damage = (dmg - repair) as u16;
+        synced_mask |= cand_bits[pick];
+        let consumed = (repair as i64 * amount as i64 / to_repair_from_xp as i64) as i32;
+        amount -= consumed;
+    }
+
+    if synced_mask != 0 {
+        for (bit, &sidx) in equip_slots.iter().enumerate() {
+            if (synced_mask & (1u8 << bit)) != 0 {
+                let it = p.inv.slots[sidx].clone();
+                p.send(out::container_slot(0, sid, sidx as i16, &it));
+            }
+        }
+        super::track::equipment_changed(g, slot);
+    }
+    amount.max(0)
 }
 
 /// `LivingEntity.doHurtEquipment`: each worn armor piece with `equippable.damage_on_hurt`
@@ -487,5 +624,28 @@ mod tests {
         let mut r = Reader::new(&buf);
         let s = read_creative_stack(&mut r, id("minecraft:iron_pickaxe"), 1).unwrap();
         assert_eq!(s.damage, 9, "damage 50 must clamp to custom max_damage - 1 = 9");
+
+        // Custom minecraft:tool damage_per_block and can_destroy_blocks_in_creative
+        let mut tp = crate::components::ComponentPatch::default();
+        tp.set_nbt(
+            c.tool,
+            Tag::compound()
+                .with("rules", Tag::List(Vec::new()))
+                .with("damage_per_block", Tag::Int(4))
+                .with("can_destroy_blocks_in_creative", Tag::Byte(0)),
+        );
+        let custom_tool = Stack::with_patch(id("minecraft:stick"), 1, 0, Some(tp));
+        assert_eq!(stack_mine_wear(&custom_tool, "minecraft:stone", 1.5), 4);
+        assert_eq!(stack_mine_wear(&custom_tool, "minecraft:short_grass", 0.0), 0);
+        assert!(!can_destroy_block_in_creative(&custom_tool));
+        assert!(!can_destroy_block_in_creative(&Stack::new(id("minecraft:iron_sword"), 1)));
+        assert!(!can_destroy_block_in_creative(&Stack::new(id("minecraft:debug_stick"), 1)));
+        assert!(can_destroy_block_in_creative(&Stack::new(id("minecraft:iron_pickaxe"), 1)));
+
+        // Custom break_sound
+        let mut bp = crate::components::ComponentPatch::default();
+        bp.set_nbt(c.break_sound, Tag::String("minecraft:entity.wolf.howl".into()));
+        let noisy = Stack::with_patch(id("minecraft:iron_pickaxe"), 1, 0, Some(bp));
+        assert_eq!(custom_break_sound(&noisy).as_deref(), Some("minecraft:entity.wolf.howl"));
     }
 }

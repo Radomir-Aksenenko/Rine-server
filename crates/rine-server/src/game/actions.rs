@@ -1361,6 +1361,91 @@ fn load_datapack_loot_table(packs: &[std::path::PathBuf], id: &str) -> Option<cr
     None
 }
 
+/// Handles `S_INTERACT` on Boats, Minecarts, and Cushions (furnace fuel, container open, or mount).
+pub fn interact_vehicle(g: &mut Game, slot: usize, inv_slot: usize, eid: i32, eye: [f64; 3], reach: f64, stack: &Stack) -> bool {
+    use super::entity::ai::misc_ent::UtilityKind;
+    use super::entity::ai::vehicle::MinecartKind;
+    let Some(idx) = g.entities.slot_of(eid) else { return false };
+    let (epos, is_target) = {
+        let e = &g.entities.list[idx];
+        let ok = matches!(e.kind, Kind::Boat(_) | Kind::Minecart(_) | Kind::Utility(UtilityKind::Cushion(_)));
+        (e.pos, ok)
+    };
+    if !is_target { return false; }
+    let d2 = (epos[0] - eye[0]).powi(2) + (epos[1] - eye[1]).powi(2) + (epos[2] - eye[2]).powi(2);
+    if d2 > reach * reach { return true; }
+    let Some((peid, ppos, sneaking)) = g.player(slot).map(|p| (p.eid, p.pos, p.sneaking)) else { return true };
+    match &mut g.entities.list[idx].kind {
+        Kind::Minecart(mc) => match mc.kind {
+            MinecartKind::Furnace => {
+                if mc.add_coal_fuel(epos, ppos, stack.item) {
+                    let pkt = mc.display_meta_frame(eid);
+                    g.consume_one_slot(slot, inv_slot);
+                    track::send_to_trackers(g, eid, &pkt);
+                }
+                return true;
+            }
+            MinecartKind::Chest => {
+                super::containers::open_entity_container(g, slot, eid, 27, rine_protocol::text::Text::key("entity.minecraft.chest_minecart"));
+                return true;
+            }
+            MinecartKind::Hopper => {
+                super::containers::open_entity_container(g, slot, eid, 5, rine_protocol::text::Text::key("entity.minecraft.hopper_minecart"));
+                return true;
+            }
+            _ => {}
+        },
+        Kind::Boat(b) if b.has_chest && sneaking => {
+            super::containers::open_entity_container(g, slot, eid, 27, rine_protocol::text::Text::key("container.chestBoat"));
+            return true;
+        }
+        _ => {}
+    }
+    let players = &g.players;
+    super::entity::ai::systems::effects::mount_entity(&mut g.entities, |id| players.iter().flatten().any(|p| p.eid == id), peid, eid);
+    true
+}
+
+/// Handles `S_ATTACK` on Boats and Minecarts (`VehicleEntity.hurtServer`).
+pub fn attack_vehicle(g: &mut Game, slot: usize, eid: i32) -> bool {
+    let Some(idx) = g.entities.slot_of(eid) else { return false };
+    let (dim, pos, ty, is_vehicle) = {
+        let e = &g.entities.list[idx];
+        if e.removed { return false; }
+        (e.dim, e.pos, e.ty, matches!(e.kind, Kind::Boat(_) | Kind::Minecart(_)))
+    };
+    if !is_vehicle { return false; }
+    let Some((eye, creative, spectator)) = g.player(slot).map(|p| (p.eye(), p.gamemode == 1, p.gamemode == 3)) else { return true };
+    if spectator { return true; }
+    let reach = if creative { 8.0 } else { 6.0 };
+    if (pos[0] - eye[0]).powi(2) + (pos[1] - eye[1]).powi(2) + (pos[2] - eye[2]).powi(2) > reach * reach { return true; }
+    let entity_drops = g.rules.bool("entity_drops");
+    let ent_name = rine_data::get().entities.get(ty as u32).map_or("", |e| e.name.as_str());
+    let out = {
+        let e = &mut g.entities.list[idx];
+        let (mut dmg_acc, mut hdir) = match &e.kind {
+            Kind::Boat(b) => (b.damage, b.hurt_dir.clamp(-1, 1) as i8),
+            Kind::Minecart(mc) => (mc.damage, 1i8),
+            _ => return false,
+        };
+        let res = super::entity::ai::systems::riding::hurt_vehicle(eid, ent_name, &mut dmg_acc, &mut hdir, 4.0, creative, entity_drops);
+        match &mut e.kind {
+            Kind::Boat(b) => { b.damage = dmg_acc; b.hurt_dir = i32::from(hdir); b.hurt_time = 10; }
+            Kind::Minecart(mc) => { mc.damage = dmg_acc; }
+            _ => {}
+        }
+        if res.destroyed { e.removed = true; }
+        res
+    };
+    track::send_to_trackers(g, eid, &out.meta_frame);
+    if out.destroyed {
+        if let Some(st) = out.drop_item {
+            super::entity::spawn_item_in(g, dim, [pos[0], pos[1] + 0.25, pos[2]], [0.0, 0.2, 0.0], st, 10);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

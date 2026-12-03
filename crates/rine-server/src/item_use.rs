@@ -756,9 +756,9 @@ pub enum DebugStickOutcome {
     /// Block has no state properties (`item.minecraft.debug_stick.empty`).
     Empty { block_name: String },
     /// Selected a property on LMB (`item.minecraft.debug_stick.select`, updates `debug_stick_state`).
-    Selected { property: String, value: String },
+    Selected { prop: String, value: String },
     /// Cycled a property value on RMB (`item.minecraft.debug_stick.update`, returns new block state).
-    Updated { new_state: u16, property: String, value: String },
+    Updated { new_state: u16, prop: String, value: String },
 }
 
 /// Vanilla 26.3 `DebugStickItem.handleInteraction` (`cycle = false` for LMB select, `cycle = true` for RMB update).
@@ -785,7 +785,7 @@ pub fn debug_stick_interact(stack: &mut Stack, state: u16, cycle: bool, backward
         };
         let next_val = &p.values[next_vi];
         let new_state = b.with_prop(state, &p.name, next_val).unwrap_or(state);
-        DebugStickOutcome::Updated { new_state, property: p.name.clone(), value: next_val.clone() }
+        DebugStickOutcome::Updated { new_state, prop: p.name.clone(), value: next_val.clone() }
     } else {
         let next_pi = match cur_idx {
             None => if backward { info.props.len() - 1 } else { 0 },
@@ -804,7 +804,7 @@ pub fn debug_stick_interact(stack: &mut Stack, state: u16, cycle: bool, backward
             map.push((info.name.clone(), Tag::String(p.name.clone())));
         }
         stack.set_component_nbt(cid, Tag::Compound(map));
-        DebugStickOutcome::Selected { property: p.name.clone(), value: cur_val }
+        DebugStickOutcome::Selected { prop: p.name.clone(), value: cur_val }
     }
 }
 
@@ -1039,6 +1039,156 @@ pub fn match_end_portal_ring(pos: BlockPos, get: impl Fn(BlockPos) -> u16) -> Op
         }
     }
     None
+}
+
+/// Returns `true` if `item_id` is `minecraft:debug_stick`.
+#[inline]
+pub fn is_debug_stick(item_id: u32) -> bool {
+    static ID: OnceLock<u32> = OnceLock::new();
+    let id = *ID.get_or_init(|| {
+        rine_data::get().registries.reg("minecraft:item").id_with_default_ns("debug_stick").unwrap_or(u32::MAX)
+    });
+    item_id != 0 && item_id == id
+}
+
+/// Vanilla `Tool.canDestroyBlocksInCreative` (`minecraft:tool` component).
+/// Returns `false` if the stack explicitly sets `can_destroy_blocks_in_creative: false`
+/// or is a default non-creative-breaking item (`debug_stick`, swords, trident, mace).
+#[inline]
+pub fn can_destroy_blocks_in_creative(stack: &Stack) -> bool {
+    if stack.is_empty() {
+        return true;
+    }
+    if is_debug_stick(stack.item) {
+        return false;
+    }
+    let c = components::ids();
+    if let Some(tag) = stack.component_nbt(c.tool) {
+        return tag.get_bool_or("can_destroy_blocks_in_creative", true);
+    }
+    true
+}
+
+/// Extracts `minecraft:compostable` override for `UseCtx`:
+/// `-1` = use built-in item table, `-2` = explicitly removed (`!compostable`), `0..=100` = custom percent.
+#[inline]
+pub fn compost_override_for_stack(stack: &Stack) -> i8 {
+    if stack.is_empty() {
+        return -1;
+    }
+    let c = components::ids();
+    if stack.is_component_removed(c.compostable) {
+        return -2;
+    }
+    if let Some(tag) = stack.component_nbt(c.compostable) {
+        let chance = match tag {
+            Tag::Float(v) => *v,
+            Tag::Double(v) => *v as f32,
+            Tag::Compound(_) => match tag.get("chance") {
+                Some(Tag::Float(v)) => *v,
+                Some(Tag::Double(v)) => *v as f32,
+                _ => 0.0,
+            },
+            _ => 0.0,
+        };
+        return (chance.clamp(0.0, 1.0) * 100.0).round() as i8;
+    }
+    -1
+}
+
+/// Extracts `minecraft:block_transformer` override for `UseCtx`:
+/// `-1` = use built-in item table, `-2` = explicitly removed, `0` = shovel, `1` = hoe, `2` = axe.
+#[inline]
+pub fn block_transformer_override_for_stack(stack: &Stack) -> i8 {
+    if stack.is_empty() {
+        return -1;
+    }
+    let c = components::ids();
+    if stack.is_component_removed(c.block_transformer) {
+        return -2;
+    }
+    if let Some(tag) = stack.component_nbt(c.block_transformer) {
+        let s = match tag {
+            Tag::String(s) => s.as_str(),
+            _ => return -1,
+        };
+        return match s.strip_prefix("minecraft:").unwrap_or(s) {
+            "shovel" | "flatten" => 0,
+            "hoe" | "till" => 1,
+            "axe" | "strip" | "scrape" | "wax_off" => 2,
+            _ => -1,
+        };
+    }
+    -1
+}
+
+/// Pure port of `DebugStickItem.handleInteraction` (Vanilla 26.3).
+pub fn debug_stick_step(stack: &mut Stack, state: u16, cycle: bool, sneaking: bool) -> Option<DebugStickOutcome> {
+    let blocks = &rine_data::get().blocks;
+    let info = blocks.block_of(state);
+    let block_key = if info.name.contains(':') {
+        info.name.clone()
+    } else {
+        format!("minecraft:{}", info.name)
+    };
+    if info.props.is_empty() {
+        return Some(DebugStickOutcome::Empty { block_name: block_key });
+    }
+    let c = components::ids();
+    let cur_prop_name: Option<String> = stack
+        .component_nbt(c.debug_stick_state)
+        .and_then(|t| t.get_str(&block_key).map(str::to_string));
+
+    if cycle {
+        let prop_idx = cur_prop_name
+            .as_deref()
+            .and_then(|pn| info.props.iter().position(|p| p.name == pn))
+            .unwrap_or(0);
+        let prop = &info.props[prop_idx];
+        let cur_val = blocks.get_prop(state, &prop.name)?;
+        let val_idx = prop.values.iter().position(|v| v == cur_val).unwrap_or(0);
+        let next_idx = if sneaking {
+            if val_idx == 0 { prop.values.len() - 1 } else { val_idx - 1 }
+        } else {
+            (val_idx + 1) % prop.values.len()
+        };
+        let next_val = &prop.values[next_idx];
+        let new_state = blocks.with_prop(state, &prop.name, next_val)?;
+        Some(DebugStickOutcome::Updated {
+            new_state,
+            prop: prop.name.clone(),
+            value: next_val.clone(),
+        })
+    } else {
+        let next_prop_idx = match cur_prop_name
+            .as_deref()
+            .and_then(|pn| info.props.iter().position(|p| p.name == pn))
+        {
+            Some(i) => {
+                if sneaking {
+                    if i == 0 { info.props.len() - 1 } else { i - 1 }
+                } else {
+                    (i + 1) % info.props.len()
+                }
+            }
+            None => {
+                if sneaking { info.props.len() - 1 } else { 0 }
+            }
+        };
+        let prop = &info.props[next_prop_idx];
+        let mut map = stack
+            .component_nbt(c.debug_stick_state)
+            .cloned()
+            .filter(|t| matches!(t, Tag::Compound(_)))
+            .unwrap_or_else(Tag::compound);
+        map.put(&block_key, Tag::String(prop.name.clone()));
+        stack.set_component_nbt(c.debug_stick_state, map);
+        let cur_val = blocks.get_prop(state, &prop.name).unwrap_or("").to_string();
+        Some(DebugStickOutcome::Selected {
+            prop: prop.name.clone(),
+            value: cur_val,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1340,10 +1490,10 @@ mod tests {
         let stairs = b.parse_state("minecraft:oak_stairs[facing=north,half=bottom,shape=straight]").unwrap();
         let mut stick = Stack::new(items.by_name("debug_stick").unwrap().id, 1);
         let sel = debug_stick_interact(&mut stick, stairs, false, false);
-        assert!(matches!(sel, DebugStickOutcome::Selected { ref property, .. } if property == "facing"));
+        assert!(matches!(sel, DebugStickOutcome::Selected { ref prop, .. } if prop == "facing"));
         let upd = debug_stick_interact(&mut stick, stairs, true, false);
-        let DebugStickOutcome::Updated { new_state, property, value } = upd else { panic!("expected Updated") };
-        assert_eq!(property, "facing");
+        let DebugStickOutcome::Updated { new_state, prop, value } = upd else { panic!("expected Updated") };
+        assert_eq!(prop, "facing");
         assert_ne!(new_state, stairs);
         assert_eq!(b.get_prop(new_state, "facing"), Some(value.as_str()));
         let stone = b.default_state("stone");

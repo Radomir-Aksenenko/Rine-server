@@ -283,7 +283,7 @@ impl StatKey {
     }
 
     /// Parses JSON `(stat_type_id, value_id)` with `:` namespace separator (`ServerStatsCounter.STATS_CODEC`).
-    pub fn from_names(stat_type: &str, value_name: &str) -> Option<Self> {
+    fn from_names(stat_type: &str, value_name: &str) -> Option<Self> {
         let st_type = parse_stat_type(stat_type, ':')?;
         let val_id = parse_stat_value(st_type, value_name, ':')?;
         Some(Self::new(st_type, val_id))
@@ -402,12 +402,12 @@ impl PlayerStats {
 
     /// `ServerPlayer.resetStat(stat)` counter half: sets value to 0 and marks dirty.
     #[inline]
-    pub fn reset(&mut self, key: StatKey) {
+    fn reset(&mut self, key: StatKey) {
         self.set_value(key, 0);
     }
 
     /// `ServerStatsCounter.markAllDirty()`: marks all stored non-zero stats dirty for next `sendStats`.
-    pub fn mark_all_dirty(&mut self) {
+    fn mark_all_dirty(&mut self) {
         for (i, &v) in self.custom.iter().enumerate() {
             if v != 0 {
                 self.custom_dirty |= 1u128 << i;
@@ -416,6 +416,13 @@ impl PlayerStats {
         for &k in self.other.keys() {
             self.other_dirty.insert(k);
         }
+    }
+
+    #[inline]
+    fn write_wire_entry(b: &mut BytesMut, stat_type: u8, value_id: u32, value: i32) {
+        b.w_varint(stat_type as i32);
+        b.w_varint(value_id as i32);
+        b.w_varint(value);
     }
 
     /// `ServerStatsCounter.sendStats(player)` -> `ClientboundAwardStatsPacket` (`C_AWARD_STATS = 3`).
@@ -434,23 +441,18 @@ impl PlayerStats {
                 let id = bits.trailing_zeros();
                 bits &= bits - 1;
                 if (id as usize) < custom::COUNT {
-                    b.w_varint(TYPE_CUSTOM as i32);
-                    b.w_varint(id as i32);
-                    b.w_varint(self.custom[id as usize]);
+                    Self::write_wire_entry(b, TYPE_CUSTOM, id, self.custom[id as usize]);
                 }
             }
             for k in self.other_dirty.drain() {
                 let v = self.other.get(&k).copied().unwrap_or(0);
-                b.w_varint(k.stat_type as i32);
-                b.w_varint(k.value_id as i32);
-                b.w_varint(v);
+                Self::write_wire_entry(b, k.stat_type, k.value_id, v);
             }
         });
         pkt
     }
 
-    /// Serializes to vanilla `stats/<uuid>.json` (`ServerStatsCounter.toJson`).
-    pub fn to_json_string(&self) -> String {
+    fn group_for_json(&self) -> [Map<String, Value>; 9] {
         let mut grouped: [Map<String, Value>; 9] = std::array::from_fn(|_| Map::new());
         for (i, &v) in self.custom.iter().enumerate() {
             if v != 0 {
@@ -464,6 +466,12 @@ impl PlayerStats {
                 }
             }
         }
+        grouped
+    }
+
+    /// Serializes to vanilla `stats/<uuid>.json` (`ServerStatsCounter.toJson`).
+    fn to_json_string(&self) -> String {
+        let grouped = self.group_for_json();
         let mut stats_obj = Map::new();
         for (ty, entries) in grouped.into_iter().enumerate() {
             if !entries.is_empty() {
@@ -476,8 +484,17 @@ impl PlayerStats {
         serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_string())
     }
 
+    #[inline]
+    fn apply_loaded_entry(&mut self, key: StatKey, count: i32) {
+        if key.stat_type == TYPE_CUSTOM && (key.value_id as usize) < custom::COUNT {
+            self.custom[key.value_id as usize] = count;
+        } else {
+            self.other.insert(key, count);
+        }
+    }
+
     /// Parses vanilla `stats/<uuid>.json` (`ServerStatsCounter.parse`).
-    pub fn from_json_str(raw: &str) -> Self {
+    fn from_json_str(raw: &str) -> Self {
         let mut out = Self::default();
         let Ok(Value::Object(root)) = serde_json::from_str::<Value>(raw) else { return out };
         let Some(Value::Object(stats_obj)) = root.get("stats") else { return out };
@@ -488,11 +505,7 @@ impl PlayerStats {
                     continue;
                 };
                 if let Some(key) = StatKey::from_names(ty_name, val_name) {
-                    if key.stat_type == TYPE_CUSTOM && (key.value_id as usize) < custom::COUNT {
-                        out.custom[key.value_id as usize] = count;
-                    } else {
-                        out.other.insert(key, count);
-                    }
+                    out.apply_loaded_entry(key, count);
                 }
             }
         }
@@ -500,7 +513,7 @@ impl PlayerStats {
         out
     }
 
-    pub fn load_from_disk(world_dir: &str, uuid: Uuid) -> Self {
+    fn load_from_disk(world_dir: &str, uuid: Uuid) -> Self {
         let path = file_path(world_dir, uuid);
         match fs::read_to_string(&path) {
             Ok(raw) => Self::from_json_str(&raw),
@@ -540,7 +553,7 @@ fn file_path(world_dir: &str, uuid: Uuid) -> PathBuf {
     Path::new(world_dir).join("stats").join(format!("{uuid}.json"))
 }
 
-pub fn save_json_to_disk(world_dir: &str, uuid: Uuid, json: &str) {
+fn save_json_to_disk(world_dir: &str, uuid: Uuid, json: &str) {
     let path = file_path(world_dir, uuid);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);

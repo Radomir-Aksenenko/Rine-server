@@ -401,6 +401,11 @@ impl State {
     }
 
     #[inline]
+    pub fn border_for(&self, dim: DimensionId) -> &Border {
+        self.border_of(dim)
+    }
+
+    #[inline]
     pub fn border_of_mut(&mut self, dim: DimensionId) -> &mut Border {
         match dim {
             DimensionId::Overworld => &mut self.border,

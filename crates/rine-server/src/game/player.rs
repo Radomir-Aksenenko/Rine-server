@@ -312,6 +312,8 @@ pub struct Player {
     pub entered_nether_pos: Option<[f64; 3]>,
     /// Per-player Play-phase protocol state (cookies, plugin channels, spam throttlers, chat session).
     pub net_session: crate::net::PlaySession,
+    /// Vanilla 26.3 per-player `ServerRecipeBook`.
+    pub recipe_book: crate::components::recipe_book::ServerRecipeBook,
 }
 
 impl Player {
@@ -434,6 +436,7 @@ impl Player {
             won_game: false,
             entered_nether_pos: None,
             net_session,
+            recipe_book: Default::default(),
         }
     }
 

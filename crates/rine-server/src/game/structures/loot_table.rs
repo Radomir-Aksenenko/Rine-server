@@ -387,7 +387,16 @@ fn eval_table(b: &LootBank, table: &LootTable, rng: &mut Legacy, out: &mut Vec<S
 }
 
 /// Roll raw loot stacks for `table_id` with `seed`.
+/// Delegates to the full Vanilla 26.3 loot catalog (`components::loot_catalog::roll_chest_or_vault`,
+/// all 1447 tables including Vault & Trial Spawner) and falls back to the legacy bank if empty.
 pub fn roll_items(table_id: &str, seed: i64) -> Vec<Stack> {
+    let rolled = crate::components::loot_catalog::roll_chest_or_vault(table_id, 0.0, None, seed as u64);
+    if !rolled.is_empty() {
+        return rolled
+            .into_iter()
+            .map(|t| Stack { item: t.item, count: t.count, damage: t.damage, patch: t.patch })
+            .collect();
+    }
     let b = bank();
     let full = if table_id.contains(':') { table_id.to_string() } else { format!("minecraft:{table_id}") };
     let Some(table) = b.tables.get(&full) else {

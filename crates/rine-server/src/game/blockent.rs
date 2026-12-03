@@ -498,6 +498,23 @@ pub fn apply_item_to_placed_block(ch: Option<&mut Chunk>, pos: BlockPos, mut sta
         }
     }
 
+    // Vanilla `RandomizableContainerBlockEntity.applyImplicitComponents`: copy `minecraft:container_loot`.
+    if let Some(loot_tag) = stack.component_nbt(c.container_loot) {
+        if let Some(lt) = loot_tag.get_str("loot_table") {
+            put(&mut be_nbt, "LootTable", Tag::String(lt.to_string()));
+            if let Some(seed) = loot_tag.get("seed").and_then(|t| match t {
+                Tag::Long(v) => Some(*v),
+                Tag::Int(v) => Some(i64::from(*v)),
+                _ => None,
+            }) {
+                if seed != 0 {
+                    put(&mut be_nbt, "LootTableSeed", Tag::Long(seed));
+                }
+            }
+            be_changed = true;
+        }
+    }
+
     if let Some(sz) = container_slot_count(short_block, short_be) {
         if let Some(items) = stack.container_items(sz) {
             if short_be == "shelf" {

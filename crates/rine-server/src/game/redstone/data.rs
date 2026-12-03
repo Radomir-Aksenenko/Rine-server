@@ -357,6 +357,7 @@ pub enum K {
     SculkShrieker,
     Skull,
     Shelf,
+    TestBlock,
 }
 
 /// `PushReaction`: Normal is vanilla `PUSH_PULL`, PushOnly is `PUSH`,
@@ -671,6 +672,9 @@ fn kind_of(n: &str) -> K {
     }
     if n.ends_with("_shelf") {
         return K::Shelf;
+    }
+    if n == "test_block" {
+        return K::TestBlock;
     }
     if (n.ends_with("_skull") || n.ends_with("_head")) && n != "piston_head" {
         return K::Skull;

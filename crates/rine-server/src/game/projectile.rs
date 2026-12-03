@@ -123,35 +123,54 @@ pub enum LoyaltyStep {
     DropAndRemove { item: Option<crate::stack::Stack> },
 }
 
-static ARROW_META_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ARROW_META: OnceLock<RwLock<AHashMap<i32, ArrowMeta>>> = OnceLock::new();
-static HAS_PENDING_EFFECTS: AtomicBool = AtomicBool::new(false);
-static PENDING_EFFECTS: OnceLock<Mutex<Vec<PendingArrowEffect>>> = OnceLock::new();
-static HAS_FF_TEAMS: AtomicBool = AtomicBool::new(false);
-static PLAYER_TEAMS: OnceLock<RwLock<Vec<(i32, usize, u32, bool)>>> = OnceLock::new();
-static LIGHTNING_ROD_BLOCKS: OnceLock<[u16; 8]> = OnceLock::new();
-
-#[inline]
-fn arrow_meta_map() -> &'static RwLock<AHashMap<i32, ArrowMeta>> {
-    ARROW_META.get_or_init(|| RwLock::new(AHashMap::new()))
+struct Sideband {
+    arrow_meta_count: AtomicUsize,
+    arrow_meta: RwLock<AHashMap<i32, ArrowMeta>>,
+    has_pending_effects: AtomicBool,
+    pending_effects: Mutex<Vec<PendingArrowEffect>>,
+    has_ff_teams: AtomicBool,
+    player_teams: RwLock<Vec<(i32, usize, u32, bool)>>,
 }
 
-#[inline]
-fn pending_effects_buf() -> &'static Mutex<Vec<PendingArrowEffect>> {
-    PENDING_EFFECTS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-#[inline]
-fn push_pending_effect(fx: PendingArrowEffect) {
-    if let Ok(mut q) = pending_effects_buf().lock() {
-        q.push(fx);
-        HAS_PENDING_EFFECTS.store(true, Ordering::Release);
+impl Sideband {
+    fn new() -> Self {
+        Self {
+            arrow_meta_count: AtomicUsize::new(0),
+            arrow_meta: RwLock::new(AHashMap::new()),
+            has_pending_effects: AtomicBool::new(false),
+            pending_effects: Mutex::new(Vec::new()),
+            has_ff_teams: AtomicBool::new(false),
+            player_teams: RwLock::new(Vec::new()),
+        }
     }
 }
 
+#[cfg(not(test))]
 #[inline]
-fn player_teams_buf() -> &'static RwLock<Vec<(i32, usize, u32, bool)>> {
-    PLAYER_TEAMS.get_or_init(|| RwLock::new(Vec::new()))
+fn with_sideband<R>(f: impl FnOnce(&Sideband) -> R) -> R {
+    static SIDEBAND: OnceLock<Sideband> = OnceLock::new();
+    f(SIDEBAND.get_or_init(Sideband::new))
+}
+
+#[cfg(test)]
+#[inline]
+fn with_sideband<R>(f: impl FnOnce(&Sideband) -> R) -> R {
+    thread_local! {
+        static SIDEBAND: Sideband = Sideband::new();
+    }
+    SIDEBAND.with(f)
+}
+
+static LIGHTNING_ROD_BLOCKS: OnceLock<[u16; 8]> = OnceLock::new();
+
+#[inline]
+fn push_pending_effect(fx: PendingArrowEffect) {
+    with_sideband(|s| {
+        if let Ok(mut q) = s.pending_effects.lock() {
+            q.push(fx);
+            s.has_pending_effects.store(true, Ordering::Release);
+        }
+    });
 }
 
 /// Vanilla 26.3 `#minecraft:lightning_rods` (`tags/block/lightning_rods.json`, all 8 copper variants).
@@ -184,118 +203,137 @@ fn is_lightning_rod_block(block_id: u16) -> bool {
 /// Used for `LivingEntity.applyItemBlocking` shield-bypass checks (`AbstractArrow.getPierceLevel() > 0`).
 #[inline]
 pub fn arrow_pierce_level(eid: i32) -> u8 {
-    if ARROW_META_COUNT.load(Ordering::Acquire) == 0 {
-        return 0;
-    }
-    arrow_meta_map()
-        .read()
-        .ok()
-        .and_then(|m| m.get(&eid).map(|meta| meta.piercing))
-        .unwrap_or(0)
+    with_sideband(|s| {
+        if s.arrow_meta_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        s.arrow_meta
+            .read()
+            .ok()
+            .and_then(|m| m.get(&eid).map(|meta| meta.piercing))
+            .unwrap_or(0)
+    })
 }
 
 /// Registers enchantment/trident metadata for a freshly spawned arrow/trident entity.
 pub fn register_arrow_meta(eid: i32, meta: ArrowMeta) {
-    if let Ok(mut map) = arrow_meta_map().write() {
-        map.insert(eid, meta);
-        ARROW_META_COUNT.store(map.len(), Ordering::Release);
-    }
+    with_sideband(|s| {
+        if let Ok(mut map) = s.arrow_meta.write() {
+            map.insert(eid, meta);
+            s.arrow_meta_count.store(map.len(), Ordering::Release);
+        }
+    });
 }
 
 /// Returns true when at least one active arrow/trident carries side-band enchantment metadata.
 #[inline]
 pub fn has_arrow_meta() -> bool {
-    ARROW_META_COUNT.load(Ordering::Acquire) > 0
+    with_sideband(|s| s.arrow_meta_count.load(Ordering::Acquire) > 0)
 }
 
 /// Drains main-thread enchantment effects queued by parallel `step_arrow` (zero-alloc/lock-free when empty).
 pub fn drain_pending_effects() -> Vec<PendingArrowEffect> {
-    if !HAS_PENDING_EFFECTS.load(Ordering::Acquire) {
-        return Vec::new();
-    }
-    if let Ok(mut q) = pending_effects_buf().lock() {
-        HAS_PENDING_EFFECTS.store(false, Ordering::Release);
-        if q.is_empty() {
+    with_sideband(|s| {
+        if !s.has_pending_effects.load(Ordering::Acquire) {
             return Vec::new();
         }
-        std::mem::take(&mut *q)
-    } else {
-        Vec::new()
-    }
+        if let Ok(mut q) = s.pending_effects.lock() {
+            s.has_pending_effects.store(false, Ordering::Release);
+            if q.is_empty() {
+                return Vec::new();
+            }
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        }
+    })
 }
 
 /// Removes side-band metadata for arrow entities that no longer exist.
 pub fn prune_arrow_meta(keep: impl Fn(i32) -> bool) {
-    if ARROW_META_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    if let Ok(mut map) = arrow_meta_map().write() {
-        map.retain(|&eid, _| keep(eid));
-        ARROW_META_COUNT.store(map.len(), Ordering::Release);
-    }
+    with_sideband(|s| {
+        if s.arrow_meta_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Ok(mut map) = s.arrow_meta.write() {
+            map.retain(|&eid, _| keep(eid));
+            s.arrow_meta_count.store(map.len(), Ordering::Release);
+        }
+    });
 }
 
 /// Returns all arrow eids currently registered with `loyalty > 0`.
 pub fn loyalty_trident_eids() -> Vec<i32> {
-    if ARROW_META_COUNT.load(Ordering::Acquire) == 0 {
-        return Vec::new();
-    }
-    arrow_meta_map()
-        .read()
-        .map(|m| m.iter().filter_map(|(&eid, meta)| (meta.loyalty > 0).then_some(eid)).collect())
-        .unwrap_or_default()
+    with_sideband(|s| {
+        if s.arrow_meta_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        s.arrow_meta
+            .read()
+            .map(|m| m.iter().filter_map(|(&eid, meta)| (meta.loyalty > 0).then_some(eid)).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// Fast-path clear of the team friendly-fire table (zero locks/allocs when already empty).
 #[inline]
 pub fn clear_player_teams() {
-    if HAS_FF_TEAMS.swap(false, Ordering::Release) {
-        if let Ok(mut buf) = player_teams_buf().write() {
-            buf.clear();
+    with_sideband(|s| {
+        if s.has_ff_teams.swap(false, Ordering::Release) {
+            if let Ok(mut buf) = s.player_teams.write() {
+                buf.clear();
+            }
         }
-    }
+    });
 }
 
 /// Syncs online players' `(eid, slot, team_id, friendly_fire)` for `Team.friendlyFire` checks in `step_arrow`,
 /// reusing the existing `Vec` buffer without per-tick heap allocations.
 pub fn sync_player_teams(entries: impl Iterator<Item = (i32, usize, u32, bool)>) {
-    let Ok(mut buf) = player_teams_buf().write() else { return };
-    buf.clear();
-    let mut any_disabled = false;
-    for e in entries {
-        if !e.3 {
-            any_disabled = true;
-        }
-        buf.push(e);
-    }
-    if !any_disabled {
+    with_sideband(|s| {
+        let Ok(mut buf) = s.player_teams.write() else { return };
         buf.clear();
-        HAS_FF_TEAMS.store(false, Ordering::Release);
-    } else {
-        HAS_FF_TEAMS.store(true, Ordering::Release);
-    }
+        let mut any_disabled = false;
+        for e in entries {
+            if !e.3 {
+                any_disabled = true;
+            }
+            buf.push(e);
+        }
+        if !any_disabled {
+            buf.clear();
+            s.has_ff_teams.store(false, Ordering::Release);
+        } else {
+            s.has_ff_teams.store(true, Ordering::Release);
+        }
+    });
 }
 
 /// Vanilla `Player.canHarmPlayer` check for projectiles (`owner_eid` shooting player `victim_slot`).
 #[inline]
 pub fn can_proj_harm_player(owner_eid: i32, victim_slot: usize) -> bool {
-    if owner_eid == 0 || !HAS_FF_TEAMS.load(Ordering::Acquire) {
+    if owner_eid == 0 {
         return true;
     }
-    let Ok(buf) = player_teams_buf().read() else { return true };
-    let Some(&(_, _, a_tid, a_ff)) = buf.iter().find(|&&(eid, _, _, _)| eid == owner_eid) else {
-        return true;
-    };
-    if a_ff {
-        return true;
-    }
-    let Some(&(v_eid, _, v_tid, _)) = buf.iter().find(|&&(_, slot, _, _)| slot == victim_slot) else {
-        return true;
-    };
-    if v_eid == owner_eid {
-        return true;
-    }
-    a_tid != v_tid
+    with_sideband(|s| {
+        if !s.has_ff_teams.load(Ordering::Acquire) {
+            return true;
+        }
+        let Ok(buf) = s.player_teams.read() else { return true };
+        let Some(&(_, _, a_tid, a_ff)) = buf.iter().find(|&&(eid, _, _, _)| eid == owner_eid) else {
+            return true;
+        };
+        if a_ff {
+            return true;
+        }
+        let Some(&(v_eid, _, v_tid, _)) = buf.iter().find(|&&(_, slot, _, _)| slot == victim_slot) else {
+            return true;
+        };
+        if v_eid == owner_eid {
+            return true;
+        }
+        a_tid != v_tid
+    })
 }
 
 /// Advances one tick of `ThrownTrident.tick` Loyalty return steering.
@@ -309,63 +347,65 @@ pub fn step_loyalty_trident(
     owner_eye: Option<[f64; 3]>,
     owner_alive: bool,
 ) -> LoyaltyStep {
-    if ARROW_META_COUNT.load(Ordering::Acquire) == 0 {
-        return LoyaltyStep::NotReturning;
-    }
-    let Ok(mut map) = arrow_meta_map().write() else {
-        return LoyaltyStep::NotReturning;
-    };
-    let Some(meta) = map.get_mut(&eid) else {
-        return LoyaltyStep::NotReturning;
-    };
-    if meta.loyalty == 0 {
-        return LoyaltyStep::NotReturning;
-    }
-    if *in_ground && in_ground_time > 4 {
-        meta.dealt_damage = true;
-    }
-    if !meta.dealt_damage && !meta.returning {
-        return LoyaltyStep::NotReturning;
-    }
-    let Some(target) = owner_eye.filter(|_| owner_alive) else {
-        let item = meta.trident_item.take();
-        map.remove(&eid);
-        ARROW_META_COUNT.store(map.len(), Ordering::Release);
-        return LoyaltyStep::DropAndRemove { item };
-    };
-    meta.returning = true;
-    *in_ground = false;
-    let dx = target[0] - pos[0];
-    let dy = target[1] - pos[1];
-    let dz = target[2] - pos[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    let first_tick = !meta.return_sound_played;
-    meta.return_sound_played = true;
+    with_sideband(|s| {
+        if s.arrow_meta_count.load(Ordering::Acquire) == 0 {
+            return LoyaltyStep::NotReturning;
+        }
+        let Ok(mut map) = s.arrow_meta.write() else {
+            return LoyaltyStep::NotReturning;
+        };
+        let Some(meta) = map.get_mut(&eid) else {
+            return LoyaltyStep::NotReturning;
+        };
+        if meta.loyalty == 0 {
+            return LoyaltyStep::NotReturning;
+        }
+        if *in_ground && in_ground_time > 4 {
+            meta.dealt_damage = true;
+        }
+        if !meta.dealt_damage && !meta.returning {
+            return LoyaltyStep::NotReturning;
+        }
+        let Some(target) = owner_eye.filter(|_| owner_alive) else {
+            let item = meta.trident_item.take();
+            map.remove(&eid);
+            s.arrow_meta_count.store(map.len(), Ordering::Release);
+            return LoyaltyStep::DropAndRemove { item };
+        };
+        meta.returning = true;
+        *in_ground = false;
+        let dx = target[0] - pos[0];
+        let dy = target[1] - pos[1];
+        let dz = target[2] - pos[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let first_tick = !meta.return_sound_played;
+        meta.return_sound_played = true;
 
-    let l = meta.loyalty as f64;
-    pos[1] += dy * 0.015 * l;
-    let accel = 0.05 * l;
-    if dist > 1e-6 {
-        vel[0] = vel[0] * 0.95 + (dx / dist) * accel;
-        vel[1] = vel[1] * 0.95 + (dy / dist) * accel;
-        vel[2] = vel[2] * 0.95 + (dz / dist) * accel;
-    }
-    pos[0] += vel[0];
-    pos[1] += vel[1];
-    pos[2] += vel[2];
+        let l = meta.loyalty as f64;
+        pos[1] += dy * 0.015 * l;
+        let accel = 0.05 * l;
+        if dist > 1e-6 {
+            vel[0] = vel[0] * 0.95 + (dx / dist) * accel;
+            vel[1] = vel[1] * 0.95 + (dy / dist) * accel;
+            vel[2] = vel[2] * 0.95 + (dz / dist) * accel;
+        }
+        pos[0] += vel[0];
+        pos[1] += vel[1];
+        pos[2] += vel[2];
 
-    let ndx = target[0] - pos[0];
-    let ndy = target[1] - pos[1];
-    let ndz = target[2] - pos[2];
-    let arrived = ndx * ndx + ndy * ndy + ndz * ndz <= 2.25;
-    if arrived {
-        let item = meta.trident_item.take();
-        map.remove(&eid);
-        ARROW_META_COUNT.store(map.len(), Ordering::Release);
-        LoyaltyStep::Returning { first_tick, arrived: true, pickup_item: item }
-    } else {
-        LoyaltyStep::Returning { first_tick, arrived: false, pickup_item: None }
-    }
+        let ndx = target[0] - pos[0];
+        let ndy = target[1] - pos[1];
+        let ndz = target[2] - pos[2];
+        let arrived = ndx * ndx + ndy * ndy + ndz * ndz <= 2.25;
+        if arrived {
+            let item = meta.trident_item.take();
+            map.remove(&eid);
+            s.arrow_meta_count.store(map.len(), Ordering::Release);
+            LoyaltyStep::Returning { first_tick, arrived: true, pickup_item: item }
+        } else {
+            LoyaltyStep::Returning { first_tick, arrived: false, pickup_item: None }
+        }
+    })
 }
 
 /// Projectile kind for `Kind::Throwable`.
@@ -776,17 +816,19 @@ pub fn step_arrow(
     raycast_mob: impl Fn([f64; 3], [f64; 3], f64, i32) -> Option<(usize, f64)>,
 ) -> ArrowStepOut {
     let blocks = &rine_data::get().blocks;
-    let has_meta = ARROW_META_COUNT.load(Ordering::Acquire) > 0;
+    let has_meta = has_arrow_meta();
     let (mut is_loyalty, mut is_returning, mut trident_dealt, mut piercing_lvl) = (false, false, false, 0u8);
     if has_meta {
-        if let Ok(map) = arrow_meta_map().read() {
-            if let Some(m) = map.get(&eid) {
-                is_loyalty = m.loyalty > 0;
-                is_returning = m.returning;
-                trident_dealt = m.dealt_damage;
-                piercing_lvl = m.piercing;
+        with_sideband(|s| {
+            if let Ok(map) = s.arrow_meta.read() {
+                if let Some(m) = map.get(&eid) {
+                    is_loyalty = m.loyalty > 0;
+                    is_returning = m.returning;
+                    trident_dealt = m.dealt_damage;
+                    piercing_lvl = m.piercing;
+                }
             }
-        }
+        });
     }
     if is_returning {
         // Returning Loyalty trident (`noPhysics = true`): steered on the main thread by `step_loyalty_trident`.
@@ -803,11 +845,13 @@ pub fn step_arrow(
             *in_ground_time += 1;
             if is_loyalty {
                 if *in_ground_time > 4 {
-                    if let Ok(mut map) = arrow_meta_map().write() {
-                        if let Some(m) = map.get_mut(&eid) {
-                            m.dealt_damage = true;
+                    with_sideband(|s| {
+                        if let Ok(mut map) = s.arrow_meta.write() {
+                            if let Some(m) = map.get_mut(&eid) {
+                                m.dealt_damage = true;
+                            }
                         }
-                    }
+                    });
                 }
             } else if *in_ground_time >= 1200 {
                 *removed = true;
@@ -831,20 +875,22 @@ pub fn step_arrow(
 
     // Filter out already-pierced entities for `Piercing` arrows (`AbstractArrow.piercingIgnoreEntityIds`).
     if piercing_lvl > 0 && (best_player.is_some() || best_mob.is_some()) {
-        if let Ok(map) = arrow_meta_map().read() {
-            if let Some(m) = map.get(&eid) {
-                if let Some((ps, _)) = best_player {
-                    if m.pierced_players.contains(&ps) {
-                        best_player = None;
+        with_sideband(|s| {
+            if let Ok(map) = s.arrow_meta.read() {
+                if let Some(m) = map.get(&eid) {
+                    if let Some((ps, _)) = best_player {
+                        if m.pierced_players.contains(&ps) {
+                            best_player = None;
+                        }
                     }
-                }
-                if let Some((mi, _)) = best_mob {
-                    if m.pierced_mobs.contains(&mi) {
-                        best_mob = None;
+                    if let Some((mi, _)) = best_mob {
+                        if m.pierced_mobs.contains(&mi) {
+                            best_mob = None;
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     if best_player.is_some() || best_mob.is_some() {
@@ -879,57 +925,59 @@ pub fn step_arrow(
 
         let mut keep_flying = false;
         if has_meta {
-            if let Ok(mut map) = arrow_meta_map().write() {
-                if let Some(m) = map.get_mut(&eid) {
-                    if kind == ArrowKind::Trident {
-                        m.dealt_damage = true;
-                    }
-                    if m.piercing > 0 {
-                        if hit_player_first {
-                            if let Some((ps, _)) = best_player {
-                                m.pierced_players.push(ps);
+            with_sideband(|s| {
+                if let Ok(mut map) = s.arrow_meta.write() {
+                    if let Some(m) = map.get_mut(&eid) {
+                        if kind == ArrowKind::Trident {
+                            m.dealt_damage = true;
+                        }
+                        if m.piercing > 0 {
+                            if hit_player_first {
+                                if let Some((ps, _)) = best_player {
+                                    m.pierced_players.push(ps);
+                                }
+                            } else if let Some((mi, _)) = best_mob {
+                                m.pierced_mobs.push(mi);
                             }
-                        } else if let Some((mi, _)) = best_mob {
-                            m.pierced_mobs.push(mi);
+                            let total_pierced = m.pierced_players.len() + m.pierced_mobs.len();
+                            if total_pierced <= m.piercing as usize {
+                                keep_flying = true;
+                            }
                         }
-                        let total_pierced = m.pierced_players.len() + m.pierced_mobs.len();
-                        if total_pierced <= m.piercing as usize {
-                            keep_flying = true;
-                        }
-                    }
-                    if m.punch > 0 || m.flame || m.impaling > 0 || m.channeling {
-                        if hit_player_first {
-                            if let Some((ps, pt)) = best_player {
-                                let hp = [start[0] + v[0] * pt, start[1] + v[1] * pt, start[2] + v[2] * pt];
-                                push_pending_effect(PendingArrowEffect::HitPlayer {
+                        if m.punch > 0 || m.flame || m.impaling > 0 || m.channeling {
+                            if hit_player_first {
+                                if let Some((ps, pt)) = best_player {
+                                    let hp = [start[0] + v[0] * pt, start[1] + v[1] * pt, start[2] + v[2] * pt];
+                                    push_pending_effect(PendingArrowEffect::HitPlayer {
+                                        arrow_eid: eid,
+                                        owner_eid,
+                                        slot: ps,
+                                        vel: v,
+                                        pos: hp,
+                                        punch: m.punch,
+                                        flame: m.flame,
+                                        channeling: m.channeling,
+                                    });
+                                }
+                            } else if let Some((mi, mt)) = best_mob {
+                                let hp = [start[0] + v[0] * mt, start[1] + v[1] * mt, start[2] + v[2] * mt];
+                                push_pending_effect(PendingArrowEffect::HitMob {
                                     arrow_eid: eid,
                                     owner_eid,
-                                    slot: ps,
+                                    ent_idx: mi,
                                     vel: v,
                                     pos: hp,
+                                    base_damage: final_dmg,
                                     punch: m.punch,
                                     flame: m.flame,
+                                    impaling: m.impaling,
                                     channeling: m.channeling,
                                 });
                             }
-                        } else if let Some((mi, mt)) = best_mob {
-                            let hp = [start[0] + v[0] * mt, start[1] + v[1] * mt, start[2] + v[2] * mt];
-                            push_pending_effect(PendingArrowEffect::HitMob {
-                                arrow_eid: eid,
-                                owner_eid,
-                                ent_idx: mi,
-                                vel: v,
-                                pos: hp,
-                                base_damage: final_dmg,
-                                punch: m.punch,
-                                flame: m.flame,
-                                impaling: m.impaling,
-                                channeling: m.channeling,
-                            });
                         }
                     }
                 }
-            }
+            });
         }
 
         if kind == ArrowKind::Trident {
@@ -961,22 +1009,24 @@ pub fn step_arrow(
         let cleared_crit = *crit;
         *crit = false;
         if has_meta {
-            if let Ok(mut map) = arrow_meta_map().write() {
-                if let Some(m) = map.get_mut(&eid) {
-                    m.piercing = 0;
-                    m.pierced_players.clear();
-                    m.pierced_mobs.clear();
-                    if kind == ArrowKind::Trident && m.channeling {
-                        let bst = get_block(bpos[0], bpos[1], bpos[2]);
-                        if is_lightning_rod_block(blocks.state(bst).block) {
-                            push_pending_effect(PendingArrowEffect::ChannelingBlock {
-                                owner_eid,
-                                pos: [bpos[0] as f64 + 0.5, bpos[1] as f64 + 1.0, bpos[2] as f64 + 0.5],
-                            });
+            with_sideband(|s| {
+                if let Ok(mut map) = s.arrow_meta.write() {
+                    if let Some(m) = map.get_mut(&eid) {
+                        m.piercing = 0;
+                        m.pierced_players.clear();
+                        m.pierced_mobs.clear();
+                        if kind == ArrowKind::Trident && m.channeling {
+                            let bst = get_block(bpos[0], bpos[1], bpos[2]);
+                            if is_lightning_rod_block(blocks.state(bst).block) {
+                                push_pending_effect(PendingArrowEffect::ChannelingBlock {
+                                    owner_eid,
+                                    pos: [bpos[0] as f64 + 0.5, bpos[1] as f64 + 1.0, bpos[2] as f64 + 0.5],
+                                });
+                            }
                         }
                     }
                 }
-            }
+            });
         }
         return ArrowStepOut::HitBlock { pos: *pos, cleared_crit };
     }
@@ -1155,6 +1205,25 @@ pub fn step_hurting_proj(
     None
 }
 
+/// Clips a projectile motion segment `(from -> to)` against the dimension's world border,
+/// matching Vanilla `WorldBorder.isWithinBounds` for Ender Pearls and projectiles.
+#[inline]
+pub fn clip_projectile_to_border(from: [f64; 3], to: [f64; 3], border: (f64, f64, f64, f64)) -> Option<[f64; 3]> {
+    rine_world::border::BorderBounds::from_tuple(border).clip_projectile_segment(from, to)
+}
+
+/// Vanilla `ShulkerBullet` axial-step wrapper delegating to `systems::riding::proj_ext::ShulkerBulletFlight`.
+#[inline]
+pub fn step_shulker_bullet_axial(
+    flight: &mut crate::game::entity::ai::systems::riding::proj_ext::ShulkerBulletFlight,
+    pos: [f64; 3],
+    vel: &mut [f64; 3],
+    target: Option<([f64; 3], f64)>,
+    is_air: impl FnMut(i32, i32, i32) -> bool,
+) {
+    flight.step_velocity(pos, vel, target, is_air);
+}
+
 /// Advances one special projectile (`ShulkerBullet`, `EvokerFangs`, `FireworkRocket`, `EyeOfEnder`, `FishingBobber`).
 #[allow(clippy::too_many_arguments)]
 pub fn step_special_proj(
@@ -1238,7 +1307,7 @@ pub fn step_special_proj(
             }
             SpecialProjOut::None
         }
-        SpecialProjKind::FireworkRocket { lifetime, shot_at_angle, attached_player, attached_eid: _, explosions } => {
+        SpecialProjKind::FireworkRocket { lifetime, shot_at_angle, attached_player, attached_eid, explosions } => {
             if let Some(pslot) = *attached_player {
                 if let Some(ppos) = target_pos_lookup(Some(pslot), None) {
                     *pos = ppos;
@@ -1254,6 +1323,24 @@ pub fn step_special_proj(
                     };
                 }
                 return SpecialProjOut::FireworkBoost { slot: pslot };
+            }
+            if let Some(aeid) = *attached_eid {
+                if aeid > 0 {
+                    if let Some(mpos) = target_pos_lookup(None, Some(aeid)) {
+                        *pos = mpos;
+                    }
+                    if age >= *lifetime as i32 {
+                        *removed = true;
+                        return SpecialProjOut::FireworkExplode {
+                            eid,
+                            pos: *pos,
+                            owner_eid,
+                            attached_player: None,
+                            explosions: *explosions,
+                        };
+                    }
+                    return SpecialProjOut::None;
+                }
             }
             if !*shot_at_angle {
                 vel[0] *= 1.15;

@@ -12,12 +12,123 @@ use std::path::{Path, PathBuf};
 const VANILLA: &str = "vanilla";
 const LEGACY_STATE_FILE: &str = "rine_datapacks.json";
 
+/// Vanilla 26.3 server data pack format (`SharedConstants.DATA_PACK_FORMAT` = 121.0).
+pub const DATA_PACK_FORMAT: (i32, i32) = (121, 0);
+
+/// Built-in experimental feature packs (`BuiltInPackSource` / `FeatureFlags` in 26.3).
+pub const FEATURE_PACKS: &[(&str, &str, &str)] = &[
+    ("trade_rebalance", "dataPack.trade_rebalance.name", "dataPack.trade_rebalance.description"),
+    ("redstone_experiments", "dataPack.redstone_experiments.name", "dataPack.redstone_experiments.description"),
+    ("minecart_improvements", "dataPack.minecart_improvements.name", "dataPack.minecart_improvements.description"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackCompatibility {
+    Compatible,
+    TooOld,
+    TooNew,
+}
+
+/// `ResourceFilterSection` block pattern (`namespace` and/or `path` regex/glob).
+#[derive(Clone, Debug)]
+pub struct FilterPattern {
+    pub namespace: Option<String>,
+    pub path: Option<String>,
+}
+
+impl FilterPattern {
+    /// Matches a resource `(namespace, path)` against this filter rule.
+    pub fn matches(&self, ns: &str, path: &str) -> bool {
+        let ns_ok = self.namespace.as_deref().is_none_or(|p| simple_pattern_match(p, ns));
+        let path_ok = self.path.as_deref().is_none_or(|p| simple_pattern_match(p, path));
+        ns_ok && path_ok
+    }
+}
+
+/// Lightweight matcher supporting exact strings, `.*`, `^`/`$` anchors, and `*` wildcards
+/// used by Vanilla `ResourceFilterSection` (`Pattern.compile`).
+fn simple_pattern_match(pat: &str, text: &str) -> bool {
+    if pat.is_empty() || pat == ".*" {
+        return true;
+    }
+    let anchored_start = pat.starts_with('^');
+    let anchored_end = pat.ends_with('$');
+    let core = pat.trim_start_matches('^').trim_end_matches('$');
+    // Convert `.*` to `*` wildcard for zero-dependency matching.
+    let norm = core.replace(".*", "*");
+    if anchored_start && anchored_end {
+        wildcard_eq(&norm, text)
+    } else if anchored_start {
+        wildcard_eq(&format!("{norm}*"), text)
+    } else if anchored_end {
+        wildcard_eq(&format!("*{norm}"), text)
+    } else if norm.contains('*') {
+        wildcard_eq(&format!("*{norm}*"), text)
+    } else {
+        text.contains(&norm)
+    }
+}
+
+fn wildcard_eq(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// `OverlayMetadataSection.OverlayEntry`.
+#[derive(Clone, Debug)]
+pub struct OverlayEntry {
+    pub directory: String,
+    pub min_format: (i32, i32),
+    pub max_format: (i32, i32),
+}
+
+impl OverlayEntry {
+    pub fn applies_to(&self, fmt: (i32, i32)) -> bool {
+        fmt >= self.min_format && fmt <= self.max_format
+    }
+}
+
+/// Parsed `pack.mcmeta` sections (`pack`, `overlays`, `filter`, `features`).
+#[derive(Clone, Debug)]
+pub struct PackMeta {
+    pub desc: Text,
+    pub min_format: (i32, i32),
+    pub max_format: (i32, i32),
+    pub compatibility: PackCompatibility,
+    pub overlays: Vec<OverlayEntry>,
+    pub filters: Vec<FilterPattern>,
+    pub features: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct Pack {
     pub id: String,
     pub title: Text,
     pub desc: Text,
     pub built_in: bool,
+    pub compatibility: PackCompatibility,
+    pub feature_pack: bool,
 }
 
 struct State {
@@ -91,24 +202,131 @@ pub fn encode_selection_tag(world_dir: &str, sel: &[Pack]) -> Tag {
         .with("Disabled", Tag::List(disabled.into_iter().map(Tag::String).collect()))
 }
 
-fn parse_mcmeta_description(text: &str) -> Option<Text> {
+fn parse_format_pair(v: &serde_json::Value, default_minor: i32) -> Option<(i32, i32)> {
+    if let Some(n) = v.as_i64() {
+        return Some((n as i32, default_minor));
+    }
+    if let Some(arr) = v.as_array() {
+        let major = arr.first()?.as_i64()? as i32;
+        let minor = arr.get(1).and_then(|x| x.as_i64()).unwrap_or(default_minor as i64) as i32;
+        return Some((major, minor));
+    }
+    None
+}
+
+fn parse_format_range(obj: &serde_json::Value) -> ((i32, i32), (i32, i32)) {
+    // 26.3 format: `min_format` / `max_format` (int or `[major, minor]`).
+    if obj.get("min_format").is_some() || obj.get("max_format").is_some() {
+        let lo = obj.get("min_format").and_then(|v| parse_format_pair(v, 0)).unwrap_or((0, 0));
+        let hi = obj.get("max_format").and_then(|v| parse_format_pair(v, i32::MAX)).unwrap_or((i32::MAX, i32::MAX));
+        return (lo, hi);
+    }
+    // Legacy `supported_formats`: int, `[min, max]`, or `{min_inclusive, max_inclusive}`.
+    if let Some(sf) = obj.get("supported_formats") {
+        if let Some(n) = sf.as_i64() {
+            return ((n as i32, 0), (n as i32, i32::MAX));
+        }
+        if let Some(arr) = sf.as_array() {
+            if let (Some(a), Some(b)) = (arr.first().and_then(|v| v.as_i64()), arr.get(1).and_then(|v| v.as_i64())) {
+                return ((a as i32, 0), (b as i32, i32::MAX));
+            }
+        }
+        if let Some(m) = sf.as_object() {
+            if let (Some(a), Some(b)) = (
+                m.get("min_inclusive").and_then(|v| v.as_i64()),
+                m.get("max_inclusive").and_then(|v| v.as_i64()),
+            ) {
+                return ((a as i32, 0), (b as i32, i32::MAX));
+            }
+        }
+    }
+    // Single `pack_format` integer.
+    if let Some(pf) = obj.get("pack_format").and_then(|v| v.as_i64()) {
+        return ((pf as i32, 0), (pf as i32, i32::MAX));
+    }
+    (DATA_PACK_FORMAT, (DATA_PACK_FORMAT.0, i32::MAX))
+}
+
+fn check_compat(min_f: (i32, i32), max_f: (i32, i32)) -> PackCompatibility {
+    if DATA_PACK_FORMAT < min_f {
+        PackCompatibility::TooNew
+    } else if DATA_PACK_FORMAT > max_f {
+        PackCompatibility::TooOld
+    } else {
+        PackCompatibility::Compatible
+    }
+}
+
+/// Parses `pack.mcmeta` (`PackMetadataSection`, `OverlayMetadataSection`, `ResourceFilterSection`, `FeatureFlagsMetadataSection`).
+pub fn parse_mcmeta(text: &str) -> Option<PackMeta> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    let desc = v.get("pack")?.get("description")?;
-    Some(json_text(desc))
+    let pack_sec = v.get("pack")?;
+    let desc = json_text(pack_sec.get("description")?);
+    let (min_format, max_format) = parse_format_range(pack_sec);
+    let compatibility = check_compat(min_format, max_format);
+
+    let mut overlays = Vec::new();
+    if let Some(entries) = v.get("overlays").and_then(|o| o.get("entries")).and_then(|e| e.as_array()) {
+        for e in entries {
+            let Some(dir) = e.get("directory").and_then(|d| d.as_str()) else { continue };
+            if dir.is_empty() || dir.contains("..") || dir.contains('/') || dir.contains('\\') {
+                continue;
+            }
+            let (omin, omax) = if let Some(fmts) = e.get("formats") {
+                if let Some(n) = fmts.as_i64() {
+                    ((n as i32, 0), (n as i32, i32::MAX))
+                } else if let Some(a) = fmts.as_array() {
+                    let lo = a.first().and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                    let hi = a.get(1).and_then(|x| x.as_i64()).unwrap_or(lo as i64) as i32;
+                    ((lo, 0), (hi, i32::MAX))
+                } else if let Some(m) = fmts.as_object() {
+                    let lo = m.get("min_inclusive").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                    let hi = m.get("max_inclusive").and_then(|x| x.as_i64()).unwrap_or(i32::MAX as i64) as i32;
+                    ((lo, 0), (hi, i32::MAX))
+                } else {
+                    parse_format_range(e)
+                }
+            } else {
+                parse_format_range(e)
+            };
+            overlays.push(OverlayEntry { directory: dir.to_string(), min_format: omin, max_format: omax });
+        }
+    }
+
+    let mut filters = Vec::new();
+    if let Some(blocks) = v.get("filter").and_then(|f| f.get("block")).and_then(|b| b.as_array()) {
+        for b in blocks {
+            let namespace = b.get("namespace").and_then(|x| x.as_str()).map(str::to_string);
+            let path = b.get("path").and_then(|x| x.as_str()).map(str::to_string);
+            if namespace.is_some() || path.is_some() {
+                filters.push(FilterPattern { namespace, path });
+            }
+        }
+    }
+
+    let features = v
+        .get("features")
+        .and_then(|f| f.get("enabled"))
+        .and_then(|e| e.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+
+    Some(PackMeta { desc, min_format, max_format, compatibility, overlays, filters, features })
 }
 
-/// `PackDetector` for folders: a directory with a readable `pack.mcmeta`.
-fn read_description_dir(dir: &Path) -> Option<Text> {
-    let text = std::fs::read_to_string(dir.join("pack.mcmeta")).ok()?;
-    parse_mcmeta_description(&text)
-}
-
-/// `PackDetector` for `.zip` archives (`FilePackResources`): reads root `pack.mcmeta`.
-fn read_description_zip(zip_path: &Path) -> Option<Text> {
-    let bytes = std::fs::read(zip_path).ok()?;
-    let raw = read_zip_entry(&bytes, "pack.mcmeta")?;
-    let text = std::str::from_utf8(&raw).ok()?;
-    parse_mcmeta_description(text)
+/// Reads `PackMeta` from a folder or `.zip` archive pack.
+pub fn read_pack_meta(path: &Path) -> Option<PackMeta> {
+    if path.is_dir() {
+        let text = std::fs::read_to_string(path.join("pack.mcmeta")).ok()?;
+        parse_mcmeta(&text)
+    } else if is_zip_path(path) {
+        let bytes = std::fs::read(path).ok()?;
+        let raw = read_zip_entry(&bytes, "pack.mcmeta")?;
+        let text = std::str::from_utf8(&raw).ok()?;
+        parse_mcmeta(text)
+    } else {
+        None
+    }
 }
 
 /// Minimal zero-dependency ZIP reader supporting Stored (0) and Deflate (8) entries
@@ -216,27 +434,39 @@ fn is_zip_path(p: &Path) -> bool {
     p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
-/// `PackRepository.discoverAvailable`, sorted by id (folders and `.zip` archives).
+/// `PackRepository.discoverAvailable`, sorted by id (built-in vanilla + feature packs, folders, and `.zip` archives).
 pub fn available(world_dir: &str) -> Vec<Pack> {
     let mut v = vec![Pack {
         id: VANILLA.into(),
         title: Text::key("dataPack.vanilla.name"),
         desc: Text::key("dataPack.vanilla.description"),
         built_in: true,
+        compatibility: PackCompatibility::Compatible,
+        feature_pack: false,
     }];
+    for &(id, title_key, desc_key) in FEATURE_PACKS {
+        v.push(Pack {
+            id: id.into(),
+            title: Text::key(title_key),
+            desc: Text::key(desc_key),
+            built_in: true,
+            compatibility: PackCompatibility::Compatible,
+            feature_pack: true,
+        });
+    }
     if let Ok(rd) = std::fs::read_dir(datapacks_dir(world_dir)) {
         for e in rd.flatten() {
             let path = e.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-            let desc = if path.is_dir() {
-                read_description_dir(&path)
-            } else if is_zip_path(&path) {
-                read_description_zip(&path)
-            } else {
-                None
-            };
-            let Some(desc) = desc else { continue };
-            v.push(Pack { id: format!("file/{name}"), title: Text::plain(name), desc, built_in: false });
+            let Some(meta) = read_pack_meta(&path) else { continue };
+            v.push(Pack {
+                id: format!("file/{name}"),
+                title: Text::plain(name),
+                desc: meta.desc,
+                built_in: false,
+                compatibility: meta.compatibility,
+                feature_pack: false,
+            });
         }
     }
     v.sort_by(|a, b| a.id.cmp(&b.id));
@@ -244,6 +474,7 @@ pub fn available(world_dir: &str) -> Vec<Pack> {
 }
 
 /// `PackRepository.getSelectedPacks`: enabled packs in load order.
+/// Feature packs are NOT auto-enabled unless explicitly listed in `Enabled`.
 pub fn selected(world_dir: &str, data_packs: Option<&Tag>) -> Vec<Pack> {
     let st = load(world_dir, data_packs);
     let av = available(world_dir);
@@ -254,7 +485,7 @@ pub fn selected(world_dir: &str, data_packs: Option<&Tag>) -> Vec<Pack> {
         }
     }
     for p in &av {
-        if !order.contains(&p.id.as_str()) && !st.disabled.contains(&p.id) {
+        if !p.feature_pack && !order.contains(&p.id.as_str()) && !st.disabled.contains(&p.id) {
             order.push(&p.id);
         }
     }
@@ -272,8 +503,19 @@ pub fn enabled_dirs(world_dir: &str, data_packs: Option<&Tag>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Iterates UTF-8 files under `data/` of a folder or `.zip` pack, yielding `(relative_after_data, text)`.
+/// Iterates UTF-8 files under `data/` (plus any active format-matching `overlays/<dir>/data/`)
+/// of a folder or `.zip` pack, yielding `(relative_after_data, text)`.
 pub fn for_each_data_text(pack_path: &Path, mut f: impl FnMut(&str, String)) {
+    let active_overlays: Vec<String> = read_pack_meta(pack_path)
+        .map(|m| {
+            m.overlays
+                .into_iter()
+                .filter(|ov| ov.applies_to(DATA_PACK_FORMAT))
+                .map(|ov| ov.directory)
+                .collect()
+        })
+        .unwrap_or_default();
+
     if pack_path.is_dir() {
         fn walk_dir(root: &Path, dir: &Path, f: &mut dyn FnMut(&str, String)) {
             let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -292,8 +534,15 @@ pub fn for_each_data_text(pack_path: &Path, mut f: impl FnMut(&str, String)) {
         }
         let data_dir = pack_path.join("data");
         walk_dir(&data_dir, &data_dir, &mut f);
+        for ov in &active_overlays {
+            let ov_data = pack_path.join(ov).join("data");
+            if ov_data.is_dir() {
+                walk_dir(&ov_data, &ov_data, &mut f);
+            }
+        }
     } else if is_zip_path(pack_path) {
         let Ok(bytes) = std::fs::read(pack_path) else { return };
+        // Pass 1: root `data/`
         for_each_zip_entry(&bytes, |name, data| {
             if let Some(rel) = name.strip_prefix("data/") {
                 if let Ok(text) = std::str::from_utf8(data) {
@@ -302,6 +551,18 @@ pub fn for_each_data_text(pack_path: &Path, mut f: impl FnMut(&str, String)) {
             }
             true
         });
+        // Pass 2: active overlays in declaration order (later overlays override root & earlier overlays)
+        for ov in &active_overlays {
+            let prefix = format!("{ov}/data/");
+            for_each_zip_entry(&bytes, |name, data| {
+                if let Some(rel) = name.strip_prefix(&prefix) {
+                    if let Ok(text) = std::str::from_utf8(data) {
+                        f(rel, text.to_string());
+                    }
+                }
+                true
+            });
+        }
     }
 }
 
@@ -418,8 +679,44 @@ mod tests {
         let dp_tag = encode_selection_tag(&dir_str, &only_vanilla);
         let (enabled, disabled) = state_from_nbt(&dp_tag).expect("state_from_nbt");
         assert_eq!(enabled, vec!["vanilla".to_string()]);
-        assert_eq!(disabled, vec!["file/my_zip.zip".to_string()]);
+        assert_eq!(disabled, vec!["file/my_zip.zip".to_string(), "minecart_improvements".to_string(), "redstone_experiments".to_string(), "trade_rebalance".to_string()]);
         assert!(enabled_dirs(&dir_str, Some(&dp_tag)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcmeta_formats_overlays_filters_and_feature_packs() {
+        let m_ok = parse_mcmeta(r#"{"pack":{"description":"ok","min_format":121,"max_format":[121,5]},"overlays":{"entries":[{"directory":"ov26","formats":[120,122]},{"directory":"ov_old","formats":[40,50]}]},"filter":{"block":[{"namespace":"minecraft","path":"recipes/.*"}]},"features":{"enabled":["minecraft:trade_rebalance"]}}"#).unwrap();
+        assert_eq!(m_ok.compatibility, PackCompatibility::Compatible);
+        assert_eq!(m_ok.overlays.len(), 2);
+        assert!(m_ok.overlays[0].applies_to(DATA_PACK_FORMAT));
+        assert!(!m_ok.overlays[1].applies_to(DATA_PACK_FORMAT));
+        assert_eq!(m_ok.filters.len(), 1);
+        assert!(m_ok.filters[0].matches("minecraft", "recipes/oak_planks.json"));
+        assert!(!m_ok.filters[0].matches("custom", "recipes/oak_planks.json"));
+        assert_eq!(m_ok.features, vec!["minecraft:trade_rebalance".to_string()]);
+
+        let m_old = parse_mcmeta(r#"{"pack":{"description":"old","pack_format":48}}"#).unwrap();
+        assert_eq!(m_old.compatibility, PackCompatibility::TooOld);
+        let m_new = parse_mcmeta(r#"{"pack":{"description":"new","min_format":200,"max_format":205}}"#).unwrap();
+        assert_eq!(m_new.compatibility, PackCompatibility::TooNew);
+
+        // Overlay overrides root data/ in folder packs
+        let dir = std::env::temp_dir().join(format!("rine-packs-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pdir = dir.join("ovpack");
+        std::fs::create_dir_all(pdir.join("data/demo/function")).unwrap();
+        std::fs::create_dir_all(pdir.join("ov26/data/demo/function")).unwrap();
+        std::fs::write(pdir.join("pack.mcmeta"), r#"{"pack":{"description":"ov","min_format":121,"max_format":121},"overlays":{"entries":[{"directory":"ov26","min_format":121,"max_format":121}]}}"#).unwrap();
+        std::fs::write(pdir.join("data/demo/function/a.mcfunction"), "return 1\n").unwrap();
+        std::fs::write(pdir.join("ov26/data/demo/function/a.mcfunction"), "return 2\n").unwrap();
+        let mut last = String::new();
+        for_each_data_text(&pdir, |rel, text| {
+            if rel == "demo/function/a.mcfunction" {
+                last = text;
+            }
+        });
+        assert_eq!(last, "return 2\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

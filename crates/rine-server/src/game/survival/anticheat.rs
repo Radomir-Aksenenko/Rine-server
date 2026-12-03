@@ -3,17 +3,58 @@
 //! `Levitation` & `NetherTravel` advancement tracking (`ServerPlayer.tick`),
 //! and vehicle distance `custom_stat` tracking.
 
+#[path = "mechanics.rs"]
+pub mod mechanics;
+
 use super::combat_fx::entity_has_effect;
 use super::core::climbable;
 use crate::game::{out, Game};
 use crate::out::set_camera;
 use rine_protocol::text::Text;
+use rine_protocol::Writer;
 use std::cell::RefCell;
 
 const MAX_FLYING_TICKS: u32 = 80;
 const MOVED_WRONGLY_SQ: f64 = 0.0625;
 const NORMAL_SPEED_BUDGET: f64 = 100.0;
 const ELYTRA_SPEED_BUDGET: f64 = 300.0;
+
+/// Vanilla 26.3 `net.minecraft.world.entity.player.Input` (`S_PLAYER_INPUT` flags byte).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerInput {
+    pub forward: bool,
+    pub backward: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub shift: bool,
+    pub sprint: bool,
+}
+
+impl PlayerInput {
+    #[inline]
+    pub const fn from_flags(flags: u8) -> Self {
+        Self {
+            forward: (flags & 0x01) != 0,
+            backward: (flags & 0x02) != 0,
+            left: (flags & 0x04) != 0,
+            right: (flags & 0x08) != 0,
+            jump: (flags & 0x10) != 0,
+            shift: (flags & 0x20) != 0,
+            sprint: (flags & 0x40) != 0,
+        }
+    }
+
+    #[inline]
+    pub fn forward_impulse(self) -> f32 {
+        (self.forward as i32 - self.backward as i32) as f32
+    }
+
+    #[inline]
+    pub fn left_impulse(self) -> f32 {
+        (self.left as i32 - self.right as i32) as f32
+    }
+}
 
 #[derive(Default)]
 struct AnticheatSlot {
@@ -25,6 +66,12 @@ struct AnticheatSlot {
     above_ground_ticks: u32,
     camera_eid: Option<i32>,
     levitation_start: Option<([f64; 3], u64)>,
+    last_input: PlayerInput,
+    last_vehicle_eid: Option<i32>,
+    vehicle_first_good: Option<[f64; 3]>,
+    vehicle_last_good: Option<[f64; 3]>,
+    client_vehicle_is_floating: bool,
+    above_ground_vehicle_ticks: u32,
 }
 
 thread_local! {
@@ -362,6 +409,29 @@ pub fn validate_player_move(g: &mut Game, slot: usize, target: [f64; 3], on_grou
         return false;
     };
 
+    // 0. WorldBorder physical collision (`WorldBorder.getCollisionShape` / `Entity.collide`):
+    // prevent non-Spectator players inside the border from crossing outside.
+    if gm != 3 {
+        let now = g.tick;
+        let border = &g.cs.world.border;
+        if border.is_within_bounds(start[0], start[2], hw, now)
+            && !border.is_within_bounds(target[0], target[2], hw, now)
+        {
+            let (min_x, max_x, min_z, max_z) = border.bounds_at(now);
+            let lo_x = min_x + hw;
+            let hi_x = (max_x - hw - 1.0E-5).max(lo_x);
+            let lo_z = min_z + hw;
+            let hi_z = (max_z - hw - 1.0E-5).max(lo_z);
+            let cx = target[0].clamp(lo_x, hi_x);
+            let cz = target[2].clamp(lo_z, hi_z);
+            if let Some(p) = g.player(slot) {
+                p.teleport(cx, start[1], cz, yaw, pitch);
+            }
+            on_server_teleport(slot, eid, [cx, start[1], cz]);
+            return false;
+        }
+    }
+
     // 1. Packet-budget speed check (`ServerGamePacketListenerImpl.handlePlayerPositionChange`)
     let (first_good, delta_packets) = with_slot(slot, eid, |s| {
         s.received_move_packets = s.received_move_packets.saturating_add(1);
@@ -373,8 +443,14 @@ pub fn validate_player_move(g: &mut Game, slot: usize, target: [f64; 3], on_grou
         (fg, dp.max(1))
     });
 
-    // Vanilla checks speed for Survival/Adventure (and non-Spectator non-flying Creative when not teleporting).
-    let check_speed = gm != 3 && !(gm == 1 && may_fly);
+    // Vanilla checks speed for Survival/Adventure (and non-Spectator non-flying Creative when not teleporting),
+    // gated by `GameRules.PLAYER_MOVEMENT_CHECK` and `GameRules.ELYTRA_MOVEMENT_CHECK`.
+    let move_check_enabled = g.rules.bool("player_movement_check");
+    let elytra_check_enabled = g.rules.bool("elytra_movement_check");
+    let check_speed = gm != 3
+        && !(gm == 1 && may_fly)
+        && move_check_enabled
+        && (!fall_flying || elytra_check_enabled);
     if check_speed {
         let xd = target[0] - first_good[0];
         let yd = target[1] - first_good[1];
@@ -394,7 +470,7 @@ pub fn validate_player_move(g: &mut Game, slot: usize, target: [f64; 3], on_grou
 
     // 2. Wall-clip / `moved wrongly!` check (Survival & Adventure, outside post-impulse grace)
     let in_grace = super::current_impulse_impact_pos(slot, eid).is_some();
-    if (gm == 0 || gm == 2) && !sleeping && !in_grace && moved_wrongly_into_wall(g.dim_world(dim), start, target, hw, h) {
+    if move_check_enabled && (gm == 0 || gm == 2) && !sleeping && !in_grace && moved_wrongly_into_wall(g.dim_world(dim), start, target, hw, h) {
         tracing::warn!("{name} moved wrongly!");
         if let Some(p) = g.player(slot) {
             p.teleport(start[0], start[1], start[2], yaw, pitch);
@@ -510,7 +586,11 @@ pub(crate) fn tick_player_anticheat_and_motion(g: &mut Game, slot: usize) {
     if kick_flying {
         super::super::cmd::commands::players::disconnect(g, slot, &Text::key("multiplayer.disconnect.flying"));
         clear_slot(slot);
+        return;
     }
+
+    // 4. Vehicle floating anticheat (`ServerGamePacketListenerImpl.tick`: `aboveGroundVehicleTickCount`)
+    tick_vehicle_anticheat(g, slot);
 }
 
 /// Awards the appropriate vanilla 26.3 vehicle travel `custom_stat` (`*_ONE_CM`) when riding.
@@ -752,6 +832,332 @@ pub(crate) fn tick_enchanted_arrows(g: &mut Game) {
     super::super::projectile::prune_arrow_meta(|eid| g.entities.slot_of(eid).is_some_and(|i| !g.entities.list[i].removed));
 }
 
+// -------------------------------------------------- Vehicle Control & Anticheat (L44)
+
+/// Encodes `ClientboundMoveVehiclePacket` (`C_MOVE_VEHICLE = 58`).
+pub fn encode_move_vehicle(pos: [f64; 3], yaw: f32, pitch: f32) -> bytes::BytesMut {
+    let mut b = bytes::BytesMut::with_capacity(36);
+    b.w_varint(rine_protocol::ids::play::C_MOVE_VEHICLE);
+    b.w_f64(pos[0]);
+    b.w_f64(pos[1]);
+    b.w_f64(pos[2]);
+    b.w_f32(yaw);
+    b.w_f32(pitch);
+    b
+}
+
+/// Encodes `ClientboundSetPassengersPacket` (`C_SET_PASSENGERS = 109`).
+fn encode_set_passengers(vehicle_eid: i32, passengers: &[i32]) -> bytes::BytesMut {
+    let mut b = bytes::BytesMut::with_capacity(16 + passengers.len() * 5);
+    b.w_varint(rine_protocol::ids::play::C_SET_PASSENGERS);
+    b.w_varint(vehicle_eid);
+    b.w_varint(passengers.len() as i32);
+    for &peid in passengers {
+        b.w_varint(peid);
+    }
+    b
+}
+
+/// Returns the vehicle entity ID ridden by `player_eid` (if any) and whether `player_eid` is the
+/// controlling (first) passenger.
+pub fn ridden_vehicle_of(g: &Game, player_eid: i32) -> Option<(i32, bool)> {
+    for (&veh_eid, ps) in &g.entities.passengers {
+        if let Some(idx) = ps.iter().position(|&id| id == player_eid) {
+            return Some((veh_eid, idx == 0));
+        }
+    }
+    None
+}
+
+/// Last decoded `S_PLAYER_INPUT` for `slot`.
+pub fn last_player_input(slot: usize, eid: i32) -> PlayerInput {
+    AC_STATE.with(|m| {
+        m.borrow()
+            .get(slot)
+            .and_then(|o| o.as_ref())
+            .filter(|s| s.eid == eid)
+            .map(|s| s.last_input)
+            .unwrap_or_default()
+    })
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.handlePlayerInput`:
+/// decodes all 7 input bits (`forward/backward/left/right/jump/shift/sprint`), updates sneaking/pose,
+/// dismounts the ridden vehicle on `shift` (emitting `C_SET_PASSENGERS` + `GameEvent::EntityDismount`),
+/// and stores client steering input for vehicle/mount control.
+pub fn handle_player_input(g: &mut Game, slot: usize, flags: u8) -> PlayerInput {
+    let input = PlayerInput::from_flags(flags);
+    let Some((peid, dim, ppos)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.eid, p.dim, p.pos)) else {
+        return input;
+    };
+    with_slot(slot, peid, |s| {
+        s.last_input = input;
+    });
+
+    if let Some(p) = g.player(slot) {
+        if p.sneaking != input.shift {
+            p.sneaking = input.shift;
+            if p.sneaking && !p.swimming && !p.fall_flying && p.pose == super::super::player::POSE_STANDING {
+                p.pose = super::super::player::POSE_CROUCHING;
+            } else if !p.sneaking && p.pose == super::super::player::POSE_CROUCHING {
+                p.pose = super::super::player::POSE_STANDING;
+            }
+            super::super::track::flags_changed(g, slot);
+        }
+    }
+
+    // Shift dismounts any ridden vehicle (`Player.rideTick` -> `wantsToStopRiding` -> `stopRiding`)
+    if input.shift {
+        if let Some((veh_eid, _)) = ridden_vehicle_of(g, peid) {
+            let remaining = if let Some(ps) = g.entities.passengers.get_mut(&veh_eid) {
+                ps.retain(|&id| id != peid);
+                let rem = ps.clone();
+                if ps.is_empty() {
+                    g.entities.passengers.remove(&veh_eid);
+                }
+                rem
+            } else {
+                Vec::new()
+            };
+            let pkt = out::frame(encode_set_passengers(veh_eid, &remaining));
+            if let Some(p) = g.player(slot) {
+                p.out.push(pkt.clone());
+            }
+            super::super::track::send_to_trackers(g, veh_eid, &pkt);
+            with_slot(slot, peid, |s| {
+                s.last_vehicle_eid = None;
+                s.client_vehicle_is_floating = false;
+                s.above_ground_vehicle_ticks = 0;
+            });
+            let ctx = super::super::blocks::sculk::EventContext::from_player(g, slot, None);
+            super::super::blocks::sculk::emit_game_event(g, dim, super::super::blocks::sculk::GameEvent::EntityDismount, ppos, ctx);
+        }
+    }
+    input
+}
+
+/// Outcome of `ServerGamePacketListenerImpl.handleMoveVehicle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleMoveResult {
+    Accepted,
+    Ignored,
+    RejectedSnappedBack,
+    DisconnectedInvalid,
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.handleMoveVehicle`:
+/// - Rejects NaN/Inf with disconnect `multiplayer.disconnect.invalid_vehicle_movement`.
+/// - Clamps coordinates to `[-3e7, 3e7]` horizontal, `[-2e7, 2e7]` vertical.
+/// - Enforces speed budget (`movedDist - expectedDist <= 100.0`) and solid block AABB collision
+///   (`moved wrongly!`), snapping back with `C_MOVE_VEHICLE` on violation.
+/// - Updates `client_vehicle_is_floating` for `aboveGroundVehicleTickCount` anticheat and awards
+///   vehicle travel distance custom stats (`boat_one_cm`, `horse_one_cm`, etc.).
+pub fn validate_and_move_vehicle(
+    g: &mut Game,
+    slot: usize,
+    target: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+) -> VehicleMoveResult {
+    if !target[0].is_finite() || !target[1].is_finite() || !target[2].is_finite() || !yaw.is_finite() || !pitch.is_finite() {
+        super::super::cmd::commands::players::disconnect(
+            g,
+            slot,
+            &Text::key("multiplayer.disconnect.invalid_vehicle_movement"),
+        );
+        return VehicleMoveResult::DisconnectedInvalid;
+    }
+    let Some((peid, pdim, allow_flight)) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.eid, p.dim, g.shared.config.allow_flight))
+    else {
+        return VehicleMoveResult::Ignored;
+    };
+    let Some((veh_eid, is_controller)) = ridden_vehicle_of(g, peid) else {
+        return VehicleMoveResult::Ignored;
+    };
+    if !is_controller {
+        return VehicleMoveResult::Ignored;
+    }
+    let Some(vi) = g.entities.slot_of(veh_eid) else {
+        return VehicleMoveResult::Ignored;
+    };
+    if g.entities.list[vi].removed || g.entities.list[vi].dim != pdim {
+        return VehicleMoveResult::Ignored;
+    }
+
+    let old_pos = g.entities.list[vi].pos;
+    let old_vel = g.entities.list[vi].vel;
+    let (vw, vh) = g.entities.list[vi].size();
+    let tx = target[0].clamp(-3.0E7, 3.0E7);
+    let ty = target[1].clamp(-2.0E7, 2.0E7);
+    let tz = target[2].clamp(-3.0E7, 3.0E7);
+    let clamped = [tx, ty, tz];
+
+    let (first_good, last_good) = with_slot(slot, peid, |s| {
+        if s.last_vehicle_eid != Some(veh_eid) {
+            s.last_vehicle_eid = Some(veh_eid);
+            s.vehicle_first_good = Some(old_pos);
+            s.vehicle_last_good = Some(old_pos);
+            s.client_vehicle_is_floating = false;
+            s.above_ground_vehicle_ticks = 0;
+        }
+        (
+            s.vehicle_first_good.unwrap_or(old_pos),
+            s.vehicle_last_good.unwrap_or(old_pos),
+        )
+    });
+
+    let dx_first = tx - first_good[0];
+    let dy_first = ty - first_good[1];
+    let dz_first = tz - first_good[2];
+    let moved_dist = dx_first * dx_first + dy_first * dy_first + dz_first * dz_first;
+    let expected_dist = old_vel[0] * old_vel[0] + old_vel[1] * old_vel[1] + old_vel[2] * old_vel[2];
+
+    let snap_back = |g: &mut Game| {
+        if let Some(p) = g.player(slot) {
+            p.send(encode_move_vehicle(old_pos, yaw, pitch));
+        }
+    };
+
+    if moved_dist - expected_dist > NORMAL_SPEED_BUDGET {
+        snap_back(g);
+        return VehicleMoveResult::RejectedSnappedBack;
+    }
+
+    // Check target AABB for solid-block collision (`moved wrongly!`)
+    let hw = (vw as f64) * 0.5;
+    let h = vh as f64;
+    let old_box_collides = aabb_intersects_solid(
+        g.dim_world(pdim),
+        [old_pos[0] - hw, old_pos[1], old_pos[2] - hw],
+        [old_pos[0] + hw, old_pos[1] + h, old_pos[2] + hw],
+    );
+    let new_box_collides = aabb_intersects_solid(
+        g.dim_world(pdim),
+        [tx - hw, ty, tz - hw],
+        [tx + hw, ty + h, tz + hw],
+    );
+    if new_box_collides && !old_box_collides {
+        snap_back(g);
+        return VehicleMoveResult::RejectedSnappedBack;
+    }
+
+    let step_dx = tx - last_good[0];
+    let step_dy = ty - last_good[1];
+    let step_dz = tz - last_good[2];
+    let horiz_dist = (step_dx * step_dx + step_dz * step_dz).sqrt();
+
+    // Update vehicle & controlling player position
+    g.entities.list[vi].pos = clamped;
+    g.entities.list[vi].rot = [yaw, pitch];
+    g.entities.list[vi].vel = [step_dx, step_dy, step_dz];
+    if let Some(p) = g.player(slot) {
+        p.pos = clamped;
+    }
+
+    // Check floating status (`clientVehicleIsFloating`)
+    let grounded = aabb_intersects_solid(
+        g.dim_world(pdim),
+        [tx - hw, ty - 0.2, tz - hw],
+        [tx + hw, ty + 0.05, tz + hw],
+    ) || {
+        let st = g.dim_world(pdim).get_block(tx.floor() as i32, ty.floor() as i32, tz.floor() as i32);
+        let below = g.dim_world(pdim).get_block(tx.floor() as i32, (ty - 0.5).floor() as i32, tz.floor() as i32);
+        let b = &rine_data::get().blocks;
+        b.has(st, rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA)
+            || b.has(below, rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA)
+    };
+    let floating = !allow_flight && step_dy >= -0.03125 && !grounded && !g.entities.list[vi].no_gravity;
+    // Vanilla `ServerGamePacketListenerImpl.java:582-586`: update `vehicle_last_good` per packet;
+    // `vehicle_first_good` resets once per tick in `tick_vehicle_anticheat` so multi-packet bursts
+    // cannot bypass `NORMAL_SPEED_BUDGET`.
+    with_slot(slot, peid, |s| {
+        s.vehicle_last_good = Some(clamped);
+        s.client_vehicle_is_floating = floating;
+        if !floating {
+            s.above_ground_vehicle_ticks = 0;
+        }
+    });
+
+    if horiz_dist > 0.0 {
+        award_vehicle_travel_stat(g, slot, veh_eid, horiz_dist);
+    }
+    VehicleMoveResult::Accepted
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.tick` vehicle anchor reset & floating anticheat
+/// (`vehicleFirstGood*`/`vehicleLastGood*` reset once per tick, `aboveGroundVehicleTickCount`).
+pub fn tick_vehicle_anticheat(g: &mut Game, slot: usize) {
+    let Some(peid) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else {
+        return;
+    };
+    let Some((veh_eid, is_controller)) = ridden_vehicle_of(g, peid) else {
+        with_slot(slot, peid, |s| {
+            s.last_vehicle_eid = None;
+            s.vehicle_first_good = None;
+            s.vehicle_last_good = None;
+            s.client_vehicle_is_floating = false;
+            s.above_ground_vehicle_ticks = 0;
+        });
+        return;
+    };
+    if !is_controller {
+        return;
+    }
+    let Some((veh_pos, no_grav)) = g.entities.get(veh_eid).map(|e| (e.pos, e.no_gravity)) else {
+        return;
+    };
+    // Reset per-tick speed-budget anchor (`ServerGamePacketListenerImpl.java:413-415`)
+    with_slot(slot, peid, |s| {
+        s.last_vehicle_eid = Some(veh_eid);
+        s.vehicle_first_good = Some(veh_pos);
+        s.vehicle_last_good = Some(veh_pos);
+    });
+    if g.shared.config.allow_flight || no_grav {
+        return;
+    }
+    let kick = with_slot(slot, peid, |s| {
+        if s.last_vehicle_eid == Some(veh_eid) && s.client_vehicle_is_floating {
+            s.above_ground_vehicle_ticks += 1;
+            s.above_ground_vehicle_ticks > MAX_FLYING_TICKS
+        } else {
+            s.above_ground_vehicle_ticks = 0;
+            false
+        }
+    });
+    if kick {
+        super::super::cmd::commands::players::disconnect(g, slot, &Text::key("multiplayer.disconnect.flying"));
+        clear_slot(slot);
+    }
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.handlePaddleBoat`:
+/// validates controlling passenger of a boat and broadcasts paddle booleans (metadata indices 11 & 12).
+pub fn handle_paddle_boat(g: &mut Game, slot: usize, left: bool, right: bool) -> bool {
+    let Some(peid) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else {
+        return false;
+    };
+    let Some((veh_eid, is_controller)) = ridden_vehicle_of(g, peid) else {
+        return false;
+    };
+    if !is_controller {
+        return false;
+    }
+    let is_boat = g
+        .entities
+        .get(veh_eid)
+        .is_some_and(|e| matches!(e.kind, super::super::entity::Kind::Boat(_)));
+    if !is_boat {
+        return false;
+    }
+    let f = out::frame(out::Meta::new(veh_eid).boolean(11, left).boolean(12, right).finish());
+    super::super::track::send_to_trackers(g, veh_eid, &f);
+    true
+}
+
 #[cfg(test)]
 mod anticheat_and_camera_tests {
     use super::*;
@@ -808,11 +1214,12 @@ mod anticheat_and_camera_tests {
                 );
             }
         }
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
-        let (_in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
+        let (in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
+        let pname = format!("ac_{tag}");
         let _ = shared.new_players.send(NewPlayer {
-            uuid: offline_uuid("ac_tester"),
-            name: "ac_tester".to_string(),
+            uuid: offline_uuid(&pname),
+            name: pname,
             properties: Vec::new(),
             info: ClientInfo { view_distance: 2, ..Default::default() },
             addr: "127.0.0.1:1".parse().unwrap(),
@@ -822,6 +1229,7 @@ mod anticheat_and_camera_tests {
             backlog: Arc::new(AtomicUsize::new(0)),
             saved: None,
         });
+        std::mem::forget((rx, in_tx));
         g.do_tick();
         let slot = g.players.iter().position(Option::is_some).unwrap();
         {
@@ -998,6 +1406,87 @@ mod anticheat_and_camera_tests {
         interact::use_item_on(&mut g, slot, 0, BlockPos::new(4, 63, 4), 1, (0.5, 1.0, 0.5), 1);
         let used_stone = g.players[slot].as_ref().unwrap().stats.get(crate::stats::StatKey::used(stone_item));
         assert_eq!(used_stone, 1, "placing a block must increment StatKey::used(stone)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vehicle_input_move_anticheat_paddle_and_dismount() {
+        let (mut g, slot, dir) = make_ac_game("veh_ctrl");
+        let peid = g.players[slot].as_ref().unwrap().eid;
+        let boat_ty = rine_data::get().entities.id("oak_boat").unwrap() as u16;
+        let beid = g.alloc_eid();
+        g.entities.spawn(entity::Ent::new(
+            beid,
+            uuid::Uuid::new_v4(),
+            boat_ty,
+            entity::Kind::Boat(entity::ai::vehicle::BoatState::new(false)),
+            [4.5, 64.0, 4.5],
+            [0.0; 3],
+        ));
+        g.entities.passengers.insert(beid, vec![peid]);
+
+        // 1. Valid vehicle move accepted & awards BOAT_ONE_CM
+        let res = validate_and_move_vehicle(&mut g, slot, [5.5, 64.0, 4.5], 90.0, 0.0);
+        assert_eq!(res, VehicleMoveResult::Accepted);
+        assert_eq!(
+            g.players[slot].as_ref().unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::BOAT_ONE_CM)),
+            100
+        );
+
+        // 2. Multi-packet burst within same tick exceeds NORMAL_SPEED_BUDGET (100.0 = 10 blocks)
+        assert_eq!(validate_and_move_vehicle(&mut g, slot, [10.5, 64.0, 4.5], 90.0, 0.0), VehicleMoveResult::Accepted);
+        assert_eq!(
+            validate_and_move_vehicle(&mut g, slot, [16.5, 64.0, 4.5], 90.0, 0.0),
+            VehicleMoveResult::RejectedSnappedBack
+        );
+        // After a tick resets `vehicle_first_good`, normal movement resumes
+        tick_vehicle_anticheat(&mut g, slot);
+        assert_eq!(validate_and_move_vehicle(&mut g, slot, [11.5, 64.0, 4.5], 90.0, 0.0), VehicleMoveResult::Accepted);
+
+        // 2b. Single huge speed violation (>10 blocks/tick) snapped back
+        let res_fast = validate_and_move_vehicle(&mut g, slot, [30.0, 64.0, 4.5], 90.0, 0.0);
+        assert_eq!(res_fast, VehicleMoveResult::RejectedSnappedBack);
+
+        // 3. Paddle boat broadcasts metadata
+        assert!(handle_paddle_boat(&mut g, slot, true, false));
+
+        // 4. S_PLAYER_INPUT with forward + shift dismounts vehicle
+        let inp = handle_player_input(&mut g, slot, 0x01 | 0x20);
+        assert!(inp.forward && inp.shift);
+        assert_eq!(ridden_vehicle_of(&g, peid), None, "shift input must dismount vehicle");
+
+        // 5. Floating vehicle >80 ticks triggers flying disconnect
+        g.entities.passengers.insert(beid, vec![peid]);
+        for _ in 0..82 {
+            if g.players[slot].is_none() {
+                break;
+            }
+            let _ = validate_and_move_vehicle(&mut g, slot, [5.5, 72.0, 4.5], 90.0, 0.0);
+            tick_vehicle_anticheat(&mut g, slot);
+        }
+        assert!(
+            g.players[slot].is_none() || g.players[slot].as_ref().unwrap().kick.is_some(),
+            "floating vehicle > 80 ticks must disconnect player"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_stats_sends_dirty_and_reset_zero() {
+        let (mut g, slot, dir) = make_ac_game("req_stats");
+        let key = crate::stats::StatKey::custom(crate::stats::custom::BELL_RING);
+        g.award_custom_stat(slot, crate::stats::custom::BELL_RING, 3);
+        let pkt1 = g.player(slot).unwrap().stats.encode_dirty_packet();
+        assert!(!pkt1.is_empty());
+        // After reset_stat, dirty packet must re-send value 0
+        g.reset_stat(slot, key);
+        assert_eq!(g.player(slot).unwrap().stats.get(key), 0);
+        let pkt2 = g.player(slot).unwrap().stats.encode_dirty_packet();
+        let mut r = rine_protocol::Reader::new(&pkt2);
+        let pid = r.varint().unwrap();
+        assert_eq!(pid, rine_protocol::ids::play::C_AWARD_STATS);
+        let cnt = r.varint().unwrap();
+        assert!(cnt >= 1, "reset_stat must mark entry dirty and send 0 in C_AWARD_STATS");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

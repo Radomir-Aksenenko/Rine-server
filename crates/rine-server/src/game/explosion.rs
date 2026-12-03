@@ -352,6 +352,14 @@ pub fn process_pending(g: &mut Game) {
     if g.pending_blasts.is_empty() {
         return;
     }
+    if !g.shared.config.explosion_tick_budget {
+        while !g.pending_blasts.is_empty() {
+            let n = BLAST_CHUNK.min(g.pending_blasts.len());
+            let batch: Vec<[f64; 3]> = g.pending_blasts.drain(..n).collect();
+            explode_batch(g, batch, 4.0);
+        }
+        return;
+    }
     let left = TICK_GOAL.saturating_sub(g.tick_started.elapsed() + TAIL_RESERVE).max(MIN_BUDGET);
     let start = std::time::Instant::now();
     while !g.pending_blasts.is_empty() {
@@ -1321,4 +1329,265 @@ mod tests {
         assert!(hp_after < hp_before, "explosion must damage nearby zombie ({hp_before} -> {hp_after})");
         assert_eq!(g.player(1).unwrap().health, 20.0, "friendlyFire=false must protect teammate Bob from Alice's blast");
     }
+
+    #[test]
+    fn wind_charge_triggers_blocks_and_sends_explode_packet() {
+        rine_data::init();
+        let mut g = crate::game::redstone::game_tests::setup("wind_charge");
+        let dim = rine_world::DimensionId::Overworld;
+        let b = &rine_data::get().blocks;
+        let c = crate::game::redstone::game_tests::origin(&g).offset(0, 2, 0);
+        let lever_pos = c.offset(1, 0, 0);
+        let door_lo = c.offset(-1, 0, 0);
+        let door_hi = c.offset(-1, 1, 0);
+        let bulb_pos = c.offset(0, 0, 1);
+        let btn_pos = c.offset(0, 0, -1);
+
+        g.world.set_block(c, 0);
+        g.world.set_block(lever_pos, b.default_state("lever"));
+        g.world.set_block(door_lo, b.parse_state("minecraft:oak_door[half=lower,open=false,powered=false]").unwrap());
+        g.world.set_block(door_hi, b.parse_state("minecraft:oak_door[half=upper,open=false,powered=false]").unwrap());
+        g.world.set_block(bulb_pos, b.parse_state("minecraft:copper_bulb[lit=false,powered=false]").unwrap());
+        g.world.set_block(btn_pos, b.default_state("oak_button"));
+
+        let triggered = explode_wind_charge(
+            &mut g,
+            dim,
+            [c.x as f64 + 0.5, c.y as f64 + 0.5, c.z as f64 + 0.5],
+            1.2,
+            1.22,
+            0,
+            false,
+        );
+        assert!(triggered >= 4, "expected lever, door, copper bulb, and button triggered, got {triggered}");
+        assert_eq!(b.get_prop(g.world.get_block(lever_pos.x, lever_pos.y, lever_pos.z), "powered"), Some("true"));
+        assert_eq!(b.get_prop(g.world.get_block(door_lo.x, door_lo.y, door_lo.z), "open"), Some("true"));
+        assert_eq!(b.get_prop(g.world.get_block(bulb_pos.x, bulb_pos.y, bulb_pos.z), "lit"), Some("true"));
+        assert_eq!(b.get_prop(g.world.get_block(btn_pos.x, btn_pos.y, btn_pos.z), "powered"), Some("true"));
+    }
+}
+
+/// Vanilla `AbstractWindCharge.explode` + `ServerExplosion` (`ExplosionInteraction.TRIGGER`):
+/// - Ray-marches blocks in `radius`, triggering doors, trapdoors, fence gates, buttons, levers,
+///   copper bulbs, bells, candles/candle cakes, chorus flowers, and decorated pots.
+/// - Applies knockback to nearby players & entities respecting `explosion_knockback_resistance`,
+///   and records `current_impulse_impact_pos` on affected players for wind-charge fall immunity.
+/// - Sends `ClientboundExplodePacket` with `gust_emitter_small`/`gust_emitter_large` and
+///   `entity.wind_charge.wind_burst` / `entity.breeze.wind_burst` sound.
+/// - Emits `GameEvent::Explode`.
+/// Precomputed O(1) LUT of `#minecraft:blocks_wind_charge_explosions` indexed by block ID.
+fn wind_charge_blocking_blocks() -> &'static [bool] {
+    static LUT: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let d = rine_data::get();
+        let mut v = vec![false; d.blocks.blocks.len()];
+        for b in &d.blocks.blocks {
+            if d.registries.tag_contains("minecraft:block", "minecraft:blocks_wind_charge_explosions", &b.name) {
+                v[b.id as usize] = true;
+            }
+        }
+        v
+    })
+}
+
+/// Returns the number of triggered blocks.
+pub fn explode_wind_charge(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    center: [f64; 3],
+    radius: f32,
+    knockback_mult: f64,
+    _source_eid: i32,
+    is_breeze: bool,
+) -> usize {
+    use super::blocks::props::{getb, setb, Pr};
+    use super::redstone::data::{self as rs_data, K};
+
+    // 1. Collect unique blocks touched by the explosion rays (respecting `#blocks_wind_charge_explosions`)
+    let mut hit_blocks: Vec<(BlockPos, u16)> = Vec::new();
+    let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (center[0].to_bits() ^ center[2].to_bits());
+    {
+        let w = g.dim_world(dim);
+        let blocks = &rine_data::get().blocks;
+        let blocking = wind_charge_blocking_blocks();
+        blast_cells(
+            center,
+            radius,
+            seed,
+            |x, y, z| w.get_block(x, y, z),
+            |st| {
+                if blocks.is_air(st) {
+                    return BlockProps { air: true, resistance: 0.0, breakable: false };
+                }
+                let blk_id = blocks.state(st).block as usize;
+                // `#minecraft:blocks_wind_charge_explosions`: blocks that block wind charge rays
+                if blocking.get(blk_id).copied().unwrap_or(false) {
+                    return BlockProps { air: false, resistance: 3600000.0, breakable: false };
+                }
+                BlockProps { air: false, resistance: 0.0, breakable: true }
+            },
+            &mut hit_blocks,
+        );
+    }
+
+    // 2. Apply `onExplosionHit` for `ExplosionInteraction.TRIGGER`
+    let mut triggered_count = 0usize;
+    let b = &rine_data::get().blocks;
+    for (pos, _orig) in hit_blocks {
+        let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+        if b.is_air(st) {
+            continue;
+        }
+        let short = b.block_of(st).name.strip_prefix("minecraft:").unwrap_or("");
+        match rs_data::kind(st) {
+            K::Lever => {
+                super::redstone::with_engine_dim(g, dim, None, |rs, l| {
+                    super::redstone::engine::lever_pull(rs, l, pos, st);
+                });
+                triggered_count += 1;
+            }
+            K::Button(_) => {
+                if !rs_data::on(st, rs_data::P::Powered) {
+                    super::redstone::with_engine_dim(g, dim, None, |rs, l| {
+                        super::redstone::engine::button_press(rs, l, pos, st);
+                    });
+                    triggered_count += 1;
+                }
+            }
+            K::Door { iron: false } => {
+                if b.get_prop(st, "half") == Some("lower") && !rs_data::on(st, rs_data::P::Powered) {
+                    super::redstone::use_block_dim(g, dim, pos, 0);
+                    triggered_count += 1;
+                }
+            }
+            K::Trapdoor { iron: false } | K::FenceGate => {
+                if !rs_data::on(st, rs_data::P::Powered) {
+                    super::redstone::use_block_dim(g, dim, pos, 0);
+                    triggered_count += 1;
+                }
+            }
+            K::CopperBulb => {
+                let ns = setb(st, Pr::Lit, !getb(st, Pr::Lit));
+                g.dim_world_mut(dim).set_block(pos, ns);
+                let snd = if getb(ns, Pr::Lit) { "minecraft:block.copper_bulb.turn_on" } else { "minecraft:block.copper_bulb.turn_off" };
+                let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+                super::track::sound_near_dim(g, dim, snd, 4, at, 1.0, 1.0, None);
+                super::blocks::sculk::emit_block_event(g, dim, super::blocks::sculk::GameEvent::BlockChange, pos, super::blocks::sculk::EventContext::from_block(ns));
+                triggered_count += 1;
+            }
+            K::Bell => {
+                super::redstone::with_engine_dim(g, dim, None, |rs, l| {
+                    let _ = rs;
+                    let _ = super::blocks::uses::bell_projectile_hit(l, st, pos, rs_data::NORTH, 0.5);
+                });
+                triggered_count += 1;
+            }
+            _ => {
+                if (short.ends_with("candle") || short.ends_with("candle_cake")) && getb(st, Pr::Lit) {
+                    let ns = setb(st, Pr::Lit, false);
+                    g.dim_world_mut(dim).set_block(pos, ns);
+                    let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+                    super::track::sound_near_dim(g, dim, "minecraft:block.candle.extinguish", 4, at, 1.0, 1.0, None);
+                    super::blocks::sculk::emit_block_event(g, dim, super::blocks::sculk::GameEvent::BlockChange, pos, super::blocks::sculk::EventContext::from_block(ns));
+                    triggered_count += 1;
+                } else if short == "chorus_flower" {
+                    g.dim_world_mut(dim).set_block(pos, 0);
+                    let item = b.state(st).item;
+                    if item != 0 {
+                        entity::spawn_item_in(g, dim, [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5], [0.0, 0.1, 0.0], Stack::new(item, 1), 10);
+                    }
+                    triggered_count += 1;
+                } else if short == "decorated_pot" {
+                    super::redstone::decorated_pot_projectile_hit_dim(g, dim, pos);
+                    triggered_count += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Knockback players & entities + ClientboundExplodePacket
+    let double_r = f64::from(radius) * 2.0;
+    let d = rine_data::get();
+    let particle_id = d
+        .registries
+        .find("minecraft:particle_type")
+        .and_then(|r| r.id(if radius >= EMITTER_MIN_POWER { "minecraft:gust_emitter_large" } else { "minecraft:gust_emitter_small" }))
+        .unwrap_or(0);
+    let sound_name = if is_breeze {
+        "minecraft:entity.breeze.wind_burst"
+    } else {
+        "minecraft:entity.wind_charge.wind_burst"
+    };
+    let sound_id = d
+        .registries
+        .find("minecraft:sound_event")
+        .and_then(|r| r.id(sound_name))
+        .unwrap_or(0);
+    let plain_pkt = out::frame(out::explode(center[0], center[1], center[2], radius, 0, None, particle_id, sound_id));
+
+    let mut knocked_players: Vec<(usize, [f64; 3])> = Vec::new();
+    for (slot, p_opt) in g.players.iter().enumerate() {
+        let Some(p) = p_opt else { continue };
+        if p.dim != dim || p.dead {
+            continue;
+        }
+        let dx = p.pos[0] - center[0];
+        let dy = (p.pos[1] + super::player::pose_eye_height(p.pose)) - center[1];
+        let dz = p.pos[2] - center[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if dist <= PACKET_RANGE {
+            if dist < double_r && p.gamemode != 3 {
+                let len = dist.max(1e-4);
+                let impact = (1.0 - dist / double_r).max(0.0);
+                let kb_res = g
+                    .cs
+                    .effect
+                    .attr_value(p.eid, super::cmd::commands::effect::ATTR_EXPLOSION_KNOCKBACK_RES)
+                    .clamp(0.0, 1.0);
+                let scale = impact * knockback_mult * (1.0 - kb_res);
+                knocked_players.push((slot, [dx / len * scale, (dy / len * scale).max(0.5 * impact * knockback_mult), dz / len * scale]));
+            } else {
+                knocked_players.push((slot, [0.0; 3]));
+            }
+        }
+    }
+    for (slot, kv) in knocked_players {
+        let has_kb = kv[0] != 0.0 || kv[1] != 0.0 || kv[2] != 0.0;
+        if let Some(p) = g.player(slot) {
+            if has_kb {
+                p.vel[0] += kv[0];
+                p.vel[1] += kv[1];
+                p.vel[2] += kv[2];
+                p.out.push(out::frame(out::explode(center[0], center[1], center[2], radius, 0, Some((kv[0], kv[1], kv[2])), particle_id, sound_id)));
+            } else {
+                p.out.push(plain_pkt.clone());
+            }
+        }
+        if has_kb {
+            if let Some((peid, ppos)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.eid, p.pos)) {
+                super::survival::set_ignore_fall_damage_from_current_impulse(slot, peid, true, ppos, true);
+            }
+        }
+    }
+
+    // Knockback nearby entities in dimension
+    for e in &mut g.entities.list {
+        if e.removed || e.dim != dim {
+            continue;
+        }
+        let dx = e.pos[0] - center[0];
+        let dy = (e.pos[1] + 0.5) - center[1];
+        let dz = e.pos[2] - center[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if dist < double_r {
+            let len = dist.max(0.2);
+            let falloff = (1.0 - dist / double_r).max(0.0);
+            e.vel[0] += dx / len * 0.6 * knockback_mult * falloff;
+            e.vel[1] += (dy / len * 0.6 * knockback_mult * falloff).max(0.45);
+            e.vel[2] += dz / len * 0.6 * knockback_mult * falloff;
+        }
+    }
+
+    super::blocks::sculk::emit_game_event(g, dim, super::blocks::sculk::GameEvent::Explode, center, Default::default());
+    triggered_count
 }

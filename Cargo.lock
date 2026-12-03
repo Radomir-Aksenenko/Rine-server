@@ -1215,10 +1215,13 @@ dependencies = [
 name = "rine-plugin"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "crossbeam-channel",
  "jni",
  "parking_lot",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

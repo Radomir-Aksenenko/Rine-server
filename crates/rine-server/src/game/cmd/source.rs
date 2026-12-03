@@ -16,6 +16,8 @@ pub enum Output {
     Rcon,
     /// A command block at a position.
     CommandBlock([i32; 3]),
+    /// A command block minecart (`MinecartCommandBlock`), by entity id.
+    CommandMinecart(i32),
     /// `CommandSource.NULL` (functions, `execute as` targets keep the
     /// original output instead).
     Null,
@@ -144,6 +146,29 @@ impl Source {
             text_name,
             display: Arc::new(display),
             entity: None,
+            silent: false,
+            anchor_eyes: false,
+            callback: None,
+        }
+    }
+
+    /// Command block minecart source (`MinecartCommandBase.createCommandSourceStack`):
+    /// entity position/rotation/dimension, level 2.
+    pub fn command_minecart(eid: i32, pos: [f64; 3], rot: [f32; 2], dim: &'static str, name: &str, display: Text) -> Source {
+        let text_name = if name == "@" {
+            CB_DEFAULT_NAME.get_or_init(|| Arc::from("@")).clone()
+        } else {
+            Arc::from(name)
+        };
+        Source {
+            output: Output::CommandMinecart(eid),
+            pos,
+            rot,
+            dim,
+            level: 2,
+            text_name,
+            display: Arc::new(display),
+            entity: Some(eid),
             silent: false,
             anchor_eyes: false,
             callback: None,

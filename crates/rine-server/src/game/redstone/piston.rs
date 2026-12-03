@@ -123,6 +123,7 @@ pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: 
         set_block(rs, l, pos, extended, fl::ALL | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
         let pitch = l.rand() * 0.25 + 0.6;
         l.sound("block.piston.extend", pos, 0.5, pitch, CAT_BLOCKS, false);
+        l.game_event(crate::game::blocks::sculk::GameEvent::BlockActivate, pos, extended);
     } else {
         let front = rel(pos, dir);
         if rs.moving.contains_key(&front) {
@@ -159,6 +160,7 @@ pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: 
         }
         let pitch = l.rand() * 0.15 + 0.6;
         l.sound("block.piston.contract", pos, 0.5, pitch, CAT_BLOCKS, false);
+        l.game_event(crate::game::blocks::sculk::GameEvent::BlockDeactivate, pos, st);
     }
     true
 }

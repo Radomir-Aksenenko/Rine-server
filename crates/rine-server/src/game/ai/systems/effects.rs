@@ -22,89 +22,51 @@ pub use super::EffectHost;
 /// Collected side effects from parallel entity ticking, drained deterministically on main thread.
 #[derive(Default)]
 pub struct EntityFx {
-    pub explode: Vec<[f64; 3]>,
-    pub mob_explode: Vec<[f64; 3]>,
-    pub land: Vec<(BlockPos, u16, rine_world::DimensionId)>,
-    pub path_reqs: Vec<super::super::pathfind::PathRequest>,
-    pub mob_attacks_player: Vec<(usize, f32, i32, [f64; 3])>,
-    pub mob_attacks_mob: Vec<(i32, f32, f32, i32, [f64; 3])>,
-    pub shots: Vec<(i32, ProjectileShot)>,
-    pub eat_blocks: Vec<(i32, [i32; 3], u8)>,
-    pub trample_eggs: Vec<[i32; 3]>,
-    pub trample_farmland: Vec<[i32; 3]>,
-    pub melt_powder_snow: Vec<[i32; 3]>,
-    pub lay_eggs: Vec<[f64; 3]>,
-    pub summon_golems: Vec<[f64; 3]>,
-    pub place_snow: Vec<[i32; 3]>,
-    pub alert_others: Vec<(i32, [f64; 3], u64, MobTarget)>,
+    pub explode: Vec<[f64; 3]>, pub mob_explode: Vec<[f64; 3]>, pub land: Vec<(i32, BlockPos, u16, rine_world::DimensionId, f32)>,
+    pub path_reqs: Vec<super::super::pathfind::PathRequest>, pub mob_attacks_player: Vec<(usize, f32, i32, [f64; 3])>,
+    pub mob_attacks_mob: Vec<(i32, f32, f32, i32, [f64; 3])>, pub shots: Vec<(i32, ProjectileShot)>,
+    pub eat_blocks: Vec<(i32, [i32; 3], u8)>, pub trample_eggs: Vec<[i32; 3]>, pub trample_farmland: Vec<[i32; 3]>,
+    pub melt_powder_snow: Vec<[i32; 3]>, pub lay_eggs: Vec<[f64; 3]>, pub summon_golems: Vec<[f64; 3]>,
+    pub place_snow: Vec<[i32; 3]>, pub alert_others: Vec<(i32, [f64; 3], u64, MobTarget)>,
     pub arrow_hits_player: Vec<(usize, f32, ArrowKind, i32, i32, [f64; 3])>,
     pub arrow_hits_mob: Vec<(usize, f32, ArrowKind, i32, i32, [f64; 3], [f64; 3])>,
     pub arrow_block_hits: Vec<(rine_world::DimensionId, BlockPos, u8, [f64; 3])>,
-    pub throwable_hits: Vec<ThrowableHit>,
-    pub hurting_hits: Vec<HurtingProjHit>,
-    pub special_outs: Vec<SpecialProjOut>,
-    pub utility_outs: Vec<UtilityTickOut>,
-    pub cloud_pulses: Vec<crate::potion::AreaCloudPulse>,
-    pub infested_spawns: Vec<([f64; 3], u64, u8)>,
-    pub hopper_carts: Vec<(i32, [f64; 3])>,
-    pub eject_vehicles: Vec<i32>,
-    pub deaths: Vec<(i32, u16, [f64; 3], u64, bool, bool, u8)>,
-    pub poofs: Vec<i32>,
-    pub hurt_events: Vec<(i32, &'static str)>,
-    pub meta_frames: Vec<(i32, bytes::Bytes)>,
+    pub throwable_hits: Vec<ThrowableHit>, pub hurting_hits: Vec<HurtingProjHit>,
+    pub special_outs: Vec<SpecialProjOut>, pub utility_outs: Vec<UtilityTickOut>,
+    pub cloud_pulses: Vec<crate::potion::AreaCloudPulse>, pub infested_spawns: Vec<([f64; 3], u64, u8)>,
+    pub hopper_carts: Vec<(i32, [f64; 3])>, pub eject_vehicles: Vec<i32>,
+    pub deaths: Vec<(i32, u16, [f64; 3], u64, bool, bool, u8)>, pub poofs: Vec<i32>,
+    pub hurt_events: Vec<(i32, &'static str)>, pub meta_frames: Vec<(i32, bytes::Bytes)>,
     pub sounds: Vec<(&'static str, i32, [f64; 3], f32, f32)>,
-    /// Destroyed container/bundle item entities whose contents spill (`ItemUtils.onContainerDestroyed`).
-    pub destroyed_containers: Vec<([f64; 3], Stack)>,
-    /// Mob conversions `(eid, target_type_name, sound)` (Piglin->ZombifiedPiglin, Hoglin->Zoglin, Zombie->Drowned, Tadpole->Frog).
-    pub conversions: Vec<(i32, &'static str, &'static str)>,
-    /// Elder Guardian `Mining Fatigue` aura ticks `(eid, pos, silent)`.
-    pub elder_effects: Vec<(i32, [f64; 3], bool)>,
-    pub discards: Vec<i32>,
-    pub villager_works: Vec<(i32, [f64; 3])>,
-    pub skeleton_traps: Vec<i32>,
-    pub wither_spawn_explodes: Vec<([f64; 3], bool)>, pub wither_break_blocks: Vec<[f64; 3]>, pub bubble_surface_particles: Vec<(rine_world::DimensionId, [i32; 3])>,
+    pub destroyed_containers: Vec<([f64; 3], Stack)>, pub conversions: Vec<(i32, &'static str, &'static str)>,
+    pub elder_effects: Vec<(i32, [f64; 3], bool)>, pub discards: Vec<i32>,
+    pub villager_works: Vec<(i32, [f64; 3])>, pub skeleton_traps: Vec<i32>,
+    pub wither_spawn_explodes: Vec<([f64; 3], bool)>, pub wither_break_blocks: Vec<[f64; 3]>,
+    pub bubble_surface_particles: Vec<(rine_world::DimensionId, [i32; 3])>,
+    pub mob_drop_items: Vec<(rine_world::DimensionId, [f64; 3], &'static str, u8)>,
+    pub mob_set_blocks: Vec<(rine_world::DimensionId, [i32; 3], u16)>,
+    pub mob_player_effects: Vec<(usize, u8, i32, u8)>,
+    pub mob_level_events: Vec<(rine_world::DimensionId, i32, [i32; 3], i32)>,
 }
 
 impl EntityFx {
     pub fn merge(mut self, b: Self) -> Self {
-        self.explode.extend(b.explode);
-        self.mob_explode.extend(b.mob_explode);
-        self.land.extend(b.land);
-        self.path_reqs.extend(b.path_reqs);
-        self.mob_attacks_player.extend(b.mob_attacks_player);
-        self.mob_attacks_mob.extend(b.mob_attacks_mob);
-        self.shots.extend(b.shots);
-        self.eat_blocks.extend(b.eat_blocks);
-        self.trample_eggs.extend(b.trample_eggs);
-        self.trample_farmland.extend(b.trample_farmland);
-        self.melt_powder_snow.extend(b.melt_powder_snow);
-        self.lay_eggs.extend(b.lay_eggs);
-        self.summon_golems.extend(b.summon_golems);
-        self.place_snow.extend(b.place_snow);
-        self.alert_others.extend(b.alert_others);
-        self.arrow_hits_player.extend(b.arrow_hits_player);
-        self.arrow_hits_mob.extend(b.arrow_hits_mob);
-        self.arrow_block_hits.extend(b.arrow_block_hits);
-        self.throwable_hits.extend(b.throwable_hits);
-        self.hurting_hits.extend(b.hurting_hits);
-        self.special_outs.extend(b.special_outs);
-        self.utility_outs.extend(b.utility_outs);
-        self.cloud_pulses.extend(b.cloud_pulses);
-        self.infested_spawns.extend(b.infested_spawns);
-        self.hopper_carts.extend(b.hopper_carts);
-        self.eject_vehicles.extend(b.eject_vehicles);
-        self.deaths.extend(b.deaths);
-        self.poofs.extend(b.poofs);
-        self.hurt_events.extend(b.hurt_events);
-        self.meta_frames.extend(b.meta_frames);
-        self.sounds.extend(b.sounds);
-        self.destroyed_containers.extend(b.destroyed_containers);
-        self.conversions.extend(b.conversions);
-        self.elder_effects.extend(b.elder_effects);
-        self.discards.extend(b.discards);
-        self.villager_works.extend(b.villager_works);
-        self.skeleton_traps.extend(b.skeleton_traps);
-        self.wither_spawn_explodes.extend(b.wither_spawn_explodes); self.wither_break_blocks.extend(b.wither_break_blocks); self.bubble_surface_particles.extend(b.bubble_surface_particles);
+        self.explode.extend(b.explode); self.mob_explode.extend(b.mob_explode); self.land.extend(b.land);
+        self.path_reqs.extend(b.path_reqs); self.mob_attacks_player.extend(b.mob_attacks_player); self.mob_attacks_mob.extend(b.mob_attacks_mob);
+        self.shots.extend(b.shots); self.eat_blocks.extend(b.eat_blocks); self.trample_eggs.extend(b.trample_eggs);
+        self.trample_farmland.extend(b.trample_farmland); self.melt_powder_snow.extend(b.melt_powder_snow); self.lay_eggs.extend(b.lay_eggs);
+        self.summon_golems.extend(b.summon_golems); self.place_snow.extend(b.place_snow); self.alert_others.extend(b.alert_others);
+        self.arrow_hits_player.extend(b.arrow_hits_player); self.arrow_hits_mob.extend(b.arrow_hits_mob); self.arrow_block_hits.extend(b.arrow_block_hits);
+        self.throwable_hits.extend(b.throwable_hits); self.hurting_hits.extend(b.hurting_hits); self.special_outs.extend(b.special_outs);
+        self.utility_outs.extend(b.utility_outs); self.cloud_pulses.extend(b.cloud_pulses); self.infested_spawns.extend(b.infested_spawns);
+        self.hopper_carts.extend(b.hopper_carts); self.eject_vehicles.extend(b.eject_vehicles); self.deaths.extend(b.deaths);
+        self.poofs.extend(b.poofs); self.hurt_events.extend(b.hurt_events); self.meta_frames.extend(b.meta_frames);
+        self.sounds.extend(b.sounds); self.destroyed_containers.extend(b.destroyed_containers); self.conversions.extend(b.conversions);
+        self.elder_effects.extend(b.elder_effects); self.discards.extend(b.discards); self.villager_works.extend(b.villager_works);
+        self.skeleton_traps.extend(b.skeleton_traps); self.wither_spawn_explodes.extend(b.wither_spawn_explodes);
+        self.wither_break_blocks.extend(b.wither_break_blocks); self.bubble_surface_particles.extend(b.bubble_surface_particles);
+        self.mob_drop_items.extend(b.mob_drop_items); self.mob_set_blocks.extend(b.mob_set_blocks);
+        self.mob_player_effects.extend(b.mob_player_effects); self.mob_level_events.extend(b.mob_level_events);
         self
     }
 
@@ -150,6 +112,10 @@ impl EntityFx {
         if out.poof { self.poofs.push(eid); }
         if !silent { if let Some((s, c, v, p)) = out.sound { self.sounds.push((s, c, pos, v, p)); } }
         if let Some(bp) = out.bubble_surface_pos { self.bubble_surface_particles.push((dim, bp)); }
+        if let Some((iname, cnt)) = out.drop_item { self.mob_drop_items.push((dim, pos, iname, cnt)); }
+        if let Some((bp, st)) = out.set_block { self.mob_set_blocks.push((dim, bp, st)); }
+        if let Some(eff) = out.grant_player_effect { self.mob_player_effects.push(eff); }
+        if let Some((ev, bp, data)) = out.level_event { self.mob_level_events.push((dim, ev, bp, data)); }
     }
     pub fn push_boat_tick_out(&mut self, eid: i32, bout: super::super::vehicle::BoatTickOut) {
         if let Some(bt) = bout.bubble_time_changed {
@@ -167,21 +133,12 @@ impl EntityFx {
 /// Maps compact splash/arrow effect codes to `(effect_id, base_duration_ticks)`.
 pub fn splash_effect_spec(effect_code: u8) -> Option<(&'static str, i32)> {
     Some(match effect_code {
-        1 => ("minecraft:speed", 3600),
-        2 => ("minecraft:slowness", 1800),
-        5 => ("minecraft:strength", 3600),
-        8 => ("minecraft:jump_boost", 3600),
-        10 => ("minecraft:regeneration", 900),
-        12 => ("minecraft:fire_resistance", 3600),
-        13 => ("minecraft:water_breathing", 3600),
-        14 => ("minecraft:invisibility", 3600),
-        16 => ("minecraft:night_vision", 3600),
-        17 => ("minecraft:hunger", 140),
-        18 => ("minecraft:weakness", 1800),
-        19 => ("minecraft:poison", 900),
-        20 => ("minecraft:wither", 200),
-        25 => ("minecraft:levitation", 200),
-        28 => ("minecraft:slow_falling", 1800),
+        1 => ("minecraft:speed", 3600), 2 => ("minecraft:slowness", 1800), 4 => ("minecraft:mining_fatigue", 6000),
+        5 => ("minecraft:strength", 3600), 8 => ("minecraft:jump_boost", 3600), 10 => ("minecraft:regeneration", 900),
+        12 => ("minecraft:fire_resistance", 3600), 13 => ("minecraft:water_breathing", 3600), 14 => ("minecraft:invisibility", 3600),
+        15 => ("minecraft:blindness", 400), 16 => ("minecraft:night_vision", 3600), 17 => ("minecraft:hunger", 140),
+        18 => ("minecraft:weakness", 1800), 19 => ("minecraft:poison", 900), 20 => ("minecraft:wither", 200),
+        25 => ("minecraft:levitation", 200), 28 => ("minecraft:slow_falling", 1800), 30 => ("minecraft:dolphins_grace", 100),
         _ => return None,
     })
 }
@@ -721,6 +678,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             h.apply_splash_effect_player(pslot, 2, 0.33); // Slowness 30s
         } else if shooter_name == "bogged" {
             h.apply_splash_effect_player(pslot, 19, 0.09); // Poison 4s
+        } else if shooter_name == "parched" {
+            h.apply_splash_effect_player(pslot, 18, 0.33); // Weakness 30s
         }
         super::potion_fx::apply_arrow_effects_player(h, pslot, kind, arrow_eid, owner_eid, pos);
         h.sound_near(if kind == ArrowKind::Trident { "minecraft:item.trident.hit" } else { "minecraft:entity.arrow.hit_player" }, 0, pos, 1.0, 1.2);
@@ -753,6 +712,14 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     }
     for (dim, bpos, face, pos) in fx.arrow_block_hits {
         h.on_projectile_block_hit(dim, bpos, face, pos, true);
+        if h.rule_bool("projectiles_can_break_blocks") {
+            let st = h.world_block_in(dim, bpos.x, bpos.y, bpos.z);
+            let bn = rine_data::get().blocks.block_of(st).name.as_str();
+            if bn == "minecraft:chorus_flower" || bn == "minecraft:pointed_dripstone" {
+                h.set_block_in(dim, bpos, 0);
+                h.send_level_event_chunk_in(dim, 2001, bpos, st as i32);
+            }
+        }
         h.sound_near_dim(dim, "minecraft:entity.arrow.hit", 0, pos, 1.0, 1.2);
     }
 
@@ -792,8 +759,10 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             ThrowableKind::EnderPearl => {
                 let Some(owner_slot) = h.player_slot_of(hit.owner_eid) else { continue };
                 let Some((pre_pos, yaw, pitch)) = h.player_pose_if_alive(owner_slot) else { continue };
-                h.teleport_player(owner_slot, hit.old_pos, yaw, pitch);
-                h.sound_near("minecraft:entity.player.teleport", 7, hit.old_pos, 1.0, 1.0);
+                let dim = h.entities().get(hit.eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
+                let dst = crate::game::projectile::clip_projectile_to_border(pre_pos, hit.old_pos, h.border_bounds(dim)).unwrap_or(hit.old_pos);
+                h.teleport_player(owner_slot, dst, yaw, pitch);
+                h.sound_near("minecraft:entity.player.teleport", 7, dst, 1.0, 1.0);
                 if rand_f64(hit.seed) < 0.05 && h.rule_bool("spawn_mobs") && h.difficulty() > 0 && endermite_ty != 0 {
                     h.spawn_mob_at(endermite_ty, pre_pos);
                 }
@@ -937,7 +906,6 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     h.damage_player_from_proj_ex(pslot, 1.0, "wind_charge", hit.owner_eid, hit.eid, hit.hit_pos);
                 }
                 if let Some(midx) = hit.hit_mob {
-                    // Vanilla `WitherBoss.hurtServer`: powered Wither deflects WindCharge.
                     let deflected = h.entities().list.get(midx).is_some_and(|e| {
                         matches!(&e.kind, Kind::Mob(m) if profile(e.ty).archetype == MobArchetype::WitherBoss && super::super::wither::WitherState::is_powered(m.health, m.max_health))
                     });
@@ -945,37 +913,41 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                         hurt_mob_by_idx(h, midx, 1.0, "wind_charge", hit.owner_eid, Some(hit.hit_pos));
                     }
                 }
-                let radius = if hit.kind == HurtingProjKind::BreezeWindCharge { 3.0 } else { 1.2 };
-                let knock_scale = if hit.kind == HurtingProjKind::BreezeWindCharge { 0.6 } else { 1.22 };
-                let mut pushed_eids = Vec::new();
-                spatial_grid.for_each_in_radius(hit.hit_pos, radius * 2.0, u64::MAX, 0, |s, _| pushed_eids.push((s.eid, s.pos)));
-                for (eid, mpos) in pushed_eids {
-                    if let Some(si) = h.entities().slot_of(eid) {
-                        let (dx, dy, dz) = (mpos[0] - hit.hit_pos[0], mpos[1] - hit.hit_pos[1] + 0.5, mpos[2] - hit.hit_pos[2]);
-                        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.2);
-                        let falloff = (1.0 - (len / (radius * 2.0))).max(0.0);
-                        let e = &mut h.entities_mut().list[si];
-                        e.vel[0] += dx / len * 0.6 * knock_scale * falloff;
-                        e.vel[1] += (dy / len * 0.6 * knock_scale * falloff).max(0.45);
-                        e.vel[2] += dz / len * 0.6 * knock_scale * falloff;
-                    }
-                }
-                // Push players (including shooter, enabling vanilla wind-charge jumping)
-                let p_rad = radius * 2.0;
-                for pslot in 0..h.player_count() {
-                    if let Some((ppos, _, _)) = h.player_pose_if_alive(pslot) {
-                        let (dx, dy, dz) = (ppos[0] - hit.hit_pos[0], ppos[1] + 0.5 - hit.hit_pos[1], ppos[2] - hit.hit_pos[2]);
-                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                        if dist <= p_rad {
-                            let inv = 1.0 / dist.max(0.1);
-                            let str_k = (1.0 - dist / p_rad) * knock_scale;
-                            let dv = [dx * inv * str_k, (dy * inv * str_k).max(0.58 * str_k.max(0.5)), dz * inv * str_k];
-                            h.knock_player(pslot, dv);
-                            h.on_wind_charge_player_knock(pslot, hit.hit_pos);
+                let is_breeze = hit.kind == HurtingProjKind::BreezeWindCharge;
+                let (radius, knock_scale) = if is_breeze { (3.0_f64, 0.6_f64) } else { (1.2_f64, 1.22_f64) };
+                let dim = h.entities().get(hit.eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
+                if !h.explode_wind_charge_in(dim, hit.hit_pos, radius as f32, knock_scale as f32, hit.owner_eid, is_breeze) {
+                    if let Some(bp) = hit.hit_block {
+                        let st = h.world_block_in(dim, bp[0], bp[1], bp[2]);
+                        if let Some((nst, _)) = super::riding::proj_ext::apply_wind_charge_to_block_state(st) {
+                            if nst != st { h.set_block_in(dim, BlockPos::new(bp[0], bp[1], bp[2]), nst); }
                         }
                     }
+                    let mut pushed = Vec::new();
+                    spatial_grid.for_each_in_radius(hit.hit_pos, radius * 2.0, u64::MAX, 0, |s, _| pushed.push((s.eid, s.pos)));
+                    for (eid, mpos) in pushed {
+                        if let Some(si) = h.entities().slot_of(eid) {
+                            let (dx, dy, dz) = (mpos[0] - hit.hit_pos[0], mpos[1] - hit.hit_pos[1] + 0.5, mpos[2] - hit.hit_pos[2]);
+                            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(0.2);
+                            let f = (1.0 - (len / (radius * 2.0))).max(0.0) * 0.6 * knock_scale;
+                            let e = &mut h.entities_mut().list[si];
+                            e.vel[0] += dx / len * f; e.vel[1] += (dy / len * f).max(0.45); e.vel[2] += dz / len * f;
+                        }
+                    }
+                    for pslot in 0..h.player_count() {
+                        if let Some((ppos, _, _)) = h.player_pose_if_alive(pslot) {
+                            let (dx, dy, dz) = (ppos[0] - hit.hit_pos[0], ppos[1] + 0.5 - hit.hit_pos[1], ppos[2] - hit.hit_pos[2]);
+                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            if dist <= radius * 2.0 {
+                                let inv = 1.0 / dist.max(0.1);
+                                let k = (1.0 - dist / (radius * 2.0)) * knock_scale;
+                                h.knock_player(pslot, [dx * inv * k, (dy * inv * k).max(0.58 * k.max(0.5)), dz * inv * k]);
+                                h.on_wind_charge_player_knock(pslot, hit.hit_pos);
+                            }
+                        }
+                    }
+                    h.sound_near("minecraft:entity.wind_charge.wind_burst", 7, hit.hit_pos, 1.0, 1.0);
                 }
-                h.sound_near("minecraft:entity.wind_charge.wind_burst", 7, hit.hit_pos, 1.0, 1.0);
             }
         }
     }
@@ -1038,17 +1010,12 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                         h.damage_player(slot, base_dmg, "fireworks");
                     }
                     for pslot in 0..h.player_count() {
-                        if attached_player == Some(pslot) {
-                            continue;
-                        }
+                        if attached_player == Some(pslot) { continue; }
                         if let Some(ppos) = h.player_pos_if_vulnerable(pslot) {
                             let d2 = dist_sq(ppos, pos);
-                            if d2 <= 25.0 {
-                                let dist = d2.sqrt();
-                                let dmg = base_dmg * ((5.0 - dist) / 5.0).max(0.0).sqrt() as f32;
-                                if dmg > 0.0 {
-                                    h.damage_player(pslot, dmg, "fireworks");
-                                }
+                            if d2 <= 25.0 && super::riding::proj_ext::firework_has_line_of_sight(pos, ppos, 1.8, |x, y, z| !rine_data::get().blocks.is_air(h.world_block(x, y, z))) {
+                                let dmg = base_dmg * ((5.0 - d2.sqrt()) / 5.0).max(0.0).sqrt() as f32;
+                                if dmg > 0.0 { h.damage_player(pslot, dmg, "fireworks"); }
                             }
                         }
                     }
@@ -1056,12 +1023,9 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     spatial_grid.for_each_in_radius(pos, 5.0, u64::MAX, 0, |s, _| victims.push((s.eid, s.pos)));
                     for (veid, mpos) in victims {
                         let d2 = dist_sq(mpos, pos);
-                        if d2 <= 25.0 {
-                            let dist = d2.sqrt();
-                            let dmg = base_dmg * ((5.0 - dist) / 5.0).max(0.0).sqrt() as f32;
-                            if dmg > 0.0 {
-                                hurt_mob_by_eid(h, veid, dmg, "fireworks", Some(owner_eid), Some(pos));
-                            }
+                        if d2 <= 25.0 && super::riding::proj_ext::firework_has_line_of_sight(pos, mpos, 1.5, |x, y, z| !rine_data::get().blocks.is_air(h.world_block(x, y, z))) {
+                            let dmg = base_dmg * ((5.0 - d2.sqrt()) / 5.0).max(0.0).sqrt() as f32;
+                            if dmg > 0.0 { hurt_mob_by_eid(h, veid, dmg, "fireworks", Some(owner_eid), Some(pos)); }
                         }
                     }
                 }
@@ -1126,7 +1090,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                                         h.entities_mut().list[si].removed = true;
                                     }
                                     let ne = h.spawn_mob_in_dim(dim, zt, mpos);
-                                    let diff = super::finalize::DifficultyInstance::new(diff_lvl, h.day_time(), h.tick_now() as i64);
+                                    let inh = h.chunk_inhabited_time(dim, mpos[0].floor() as i32, mpos[2].floor() as i32);
+                                    let diff = super::finalize::DifficultyInstance::new(diff_lvl, h.day_time(), inh);
                                     if let Some(ni) = h.entities().slot_of(ne) {
                                         if let Kind::Mob(nm) = &mut h.entities_mut().list[ni].kind {
                                             let _ = super::finalize::finalize_mob_spawn(nm, 0, diff, false, 0);
@@ -1141,7 +1106,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                                         h.entities_mut().list[si].removed = true;
                                     }
                                     let ne = h.spawn_mob_in_dim(dim, wt, mpos);
-                                    let diff = super::finalize::DifficultyInstance::new(diff_lvl, h.day_time(), h.tick_now() as i64);
+                                    let inh = h.chunk_inhabited_time(dim, mpos[0].floor() as i32, mpos[2].floor() as i32);
+                                    let diff = super::finalize::DifficultyInstance::new(diff_lvl, h.day_time(), inh);
                                     if let Some(ni) = h.entities().slot_of(ne) {
                                         if let Kind::Mob(nm) = &mut h.entities_mut().list[ni].kind {
                                             let _ = super::finalize::finalize_mob_spawn(nm, 0, diff, false, 0);
@@ -1221,9 +1187,31 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                     }
                 }
             }
-            UtilityTickOut::OminousSpawnItem { pos } => {
-                if let Some(it) = rine_data::get().items.by_name("emerald") {
-                    h.spawn_item_at(pos, [0.0, 0.15, 0.0], Stack::new(it.id, 1), 10);
+            UtilityTickOut::OminousAboutToSpawn { pos } => {
+                h.sound_near("minecraft:block.trial_spawner.about_to_spawn_item", 7, pos, 1.0, 1.0);
+            }
+            UtilityTickOut::OminousSpawnItem { eid, pos, as_projectile } => {
+                let st = h.entities().get(eid).and_then(|e| match &e.kind {
+                    Kind::Utility(UtilityKind::OminousItemSpawner { state, .. }) if !state.item.is_empty() => Some(state.item.clone()),
+                    _ => None,
+                });
+                if let Some(item) = st {
+                    let iname = rine_data::get().items.get(item.item).map_or("", |i| i.name.strip_prefix("minecraft:").unwrap_or(&i.name));
+                    if as_projectile {
+                        match iname {
+                            "arrow" | "tipped_arrow" => spawn_arrow_ent(h, 0, pos, [0.0, -0.35, 0.0], 2.0, 0, false, ArrowKind::Normal),
+                            "spectral_arrow" => spawn_arrow_ent(h, 0, pos, [0.0, -0.35, 0.0], 2.0, 0, false, ArrowKind::Spectral),
+                            "wind_charge" => spawn_hurting_ent(h, 0, pos, [0.0, -0.5, 0.0], HurtingProjKind::WindCharge),
+                            "fire_charge" => spawn_hurting_ent(h, 0, pos, [0.0, -0.35, 0.0], HurtingProjKind::SmallFireball),
+                            "snowball" => spawn_throwable_ent(h, 0, pos, [0.0, -0.35, 0.0], ThrowableKind::Snowball),
+                            "egg" => spawn_throwable_ent(h, 0, pos, [0.0, -0.35, 0.0], ThrowableKind::Egg),
+                            "experience_bottle" => spawn_throwable_ent(h, 0, pos, [0.0, -0.35, 0.0], ThrowableKind::ExperienceBottle),
+                            _ => h.spawn_item_at(pos, [0.0, 0.15, 0.0], item, 10),
+                        }
+                    } else {
+                        h.spawn_item_at(pos, [0.0, 0.15, 0.0], item, 10);
+                    }
+                    h.sound_near("minecraft:block.trial_spawner.spawn_item", 7, pos, 1.0, 1.0);
                 }
             }
             UtilityTickOut::FrameDetached { eid, check_coexist_only } => {
@@ -1325,47 +1313,41 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     }
 
     // HopperMinecart sucking items through full blocks (`MinecartHopper.suckInItems`)
-    if !fx.hopper_carts.is_empty() {
-        for (_cart_eid, cpos) in fx.hopper_carts {
-            for e in &mut h.entities_mut().list {
-                if e.removed {
-                    continue;
+    for (cart_eid, cpos) in fx.hopper_carts {
+        let mut found: Option<(usize, Stack)> = None;
+        for (idx, e) in h.entities().list.iter().enumerate() {
+            if !e.removed && (e.pos[0] - cpos[0]).abs() <= 0.75 && (e.pos[2] - cpos[2]).abs() <= 0.75 && e.pos[1] >= cpos[1] - 0.5 && e.pos[1] <= cpos[1] + 1.5 {
+                if let Kind::Item { stack, .. } = &e.kind {
+                    if !stack.is_empty() { found = Some((idx, stack.clone())); break; }
                 }
-                if matches!(e.kind, Kind::Item { .. })
-                    && (e.pos[0] - cpos[0]).abs() <= 0.75
-                    && (e.pos[2] - cpos[2]).abs() <= 0.75
-                    && e.pos[1] >= cpos[1] - 0.5
-                    && e.pos[1] <= cpos[1] + 1.5
-                {
-                    e.removed = true;
-                    break;
-                }
+            }
+        }
+        if let Some((idx, st)) = found {
+            let rem = h.insert_vehicle_container_item(cart_eid, st);
+            if let Some(e) = h.entities_mut().list.get_mut(idx) {
+                if rem.is_empty() { e.removed = true; } else if let Kind::Item { stack, .. } = &mut e.kind { *stack = rem; }
             }
         }
     }
 
     // Activator rail ejections & vehicle passenger position sync
-    for veid in fx.eject_vehicles {
-        eject_all_passengers(h.entities_mut(), veid);
-    }
+    for veid in fx.eject_vehicles { eject_all_passengers(h.entities_mut(), veid); }
     sync_vehicle_passengers(h, spatial_grid);
 
     // Falling blocks land
-    for (bp, st, dim) in fx.land {
+    for (eid, bp, st, dim, fall_dist) in fx.land {
+        let seed = h.tick_now() ^ ((bp.x as u64).wrapping_mul(341873128712)) ^ ((bp.z as u64).wrapping_mul(132897987541));
+        if h.land_falling_block_in(eid, dim, bp, st, fall_dist, seed) { continue; }
         let cur = h.world_block_in(dim, bp.x, bp.y, bp.z);
         let b = &rine_data::get().blocks;
         if crate::game::blocks::falling::breaks_on_landing(st) {
             h.send_level_event_chunk_in(dim, 2001, bp, st as i32);
-            continue;
-        }
-        if b.is_air(cur) || b.has(cur, rine_data::blocks::flag::REPLACEABLE) {
+        } else if b.is_air(cur) || b.has(cur, rine_data::blocks::flag::REPLACEABLE) {
             h.set_block_in(dim, bp, st);
             if let Some(solid) = crate::game::blocks::falling::solidify_after_land(st, cur, |p| h.world_block_in(dim, p.x, p.y, p.z), bp) {
                 h.set_block_in(dim, bp, solid);
             }
-            if let Some(ev) = crate::game::blocks::falling::land_event(st) {
-                h.send_level_event_chunk_in(dim, ev, bp, 0);
-            }
+            if let Some(ev) = crate::game::blocks::falling::land_event(st) { h.send_level_event_chunk_in(dim, ev, bp, 0); }
         } else {
             let item = b.state(st).item;
             h.spawn_item_in(dim, [bp.x as f64 + 0.5, bp.y as f64 + 0.5, bp.z as f64 + 0.5], [0.0, 0.1, 0.0], Stack::new(item, 1), 10);
@@ -1398,7 +1380,8 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
         };
         if let Some((pos, rot, is_baby, equip)) = info {
             let ne = h.spawn_mob_at(new_ty as u16, pos);
-            let diff = super::finalize::DifficultyInstance::new(h.difficulty(), 0, 0);
+            let inh = h.chunk_inhabited_time(rine_world::DimensionId::Overworld, pos[0].floor() as i32, pos[2].floor() as i32);
+            let diff = super::finalize::DifficultyInstance::new(h.difficulty(), h.day_time(), inh);
             if let Some(ni) = h.entities().slot_of(ne) {
                 h.entities_mut().list[ni].rot = rot;
                 if let Kind::Mob(nm) = &mut h.entities_mut().list[ni].kind {
@@ -1431,8 +1414,37 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
         villager_work_step(h, eid, pos);
     }
 
+    for (dim, pos, iname, cnt) in fx.mob_drop_items {
+        if let Some(it) = rine_data::get().items.by_name(iname) { h.spawn_item_in(dim, [pos[0], pos[1] + 0.5, pos[2]], [0.0, 0.15, 0.0], Stack::new(it.id, i32::from(cnt.max(1))), 10); }
+    }
+    for (dim, bp, st) in fx.mob_set_blocks { h.set_block_in(dim, BlockPos::new(bp[0], bp[1], bp[2]), st); }
+    for (pslot, code, dur, amp) in fx.mob_player_effects {
+        if let Some((eid_str, _)) = splash_effect_spec(code) { h.apply_effect_player(pslot, eid_str, dur, i32::from(amp), false, true, true); }
+    }
+    for (dim, ev, bp, data) in fx.mob_level_events { h.send_level_event_chunk_in(dim, ev, BlockPos::new(bp[0], bp[1], bp[2]), data); }
+
     for horse_eid in fx.skeleton_traps {
         trigger_skeleton_trap(h, horse_eid);
+    }
+
+    let forgive_dead = h.rule_bool("forgive_dead_players");
+    let universal_anger = h.rule_bool("universal_anger");
+    if forgive_dead || universal_anger {
+        let pcount = h.player_count();
+        let mut pinfo: [(bool, Option<([f64; 3], rine_world::DimensionId)>); 64] = [(false, None); 64];
+        let n = pcount.min(64);
+        for (slot, dst) in pinfo.iter_mut().enumerate().take(n) {
+            let alive = h.player_pose_if_alive(slot).is_some();
+            let vuln = [rine_world::DimensionId::Overworld, rine_world::DimensionId::Nether, rine_world::DimensionId::End]
+                .into_iter()
+                .find_map(|d| h.player_pos_in_dim_if_vulnerable(slot, d).map(|p| (p, d)));
+            *dst = (alive, vuln);
+        }
+        super::brain::anger::apply_live_neutral_gamerules(
+            h.entities_mut(), forgive_dead, universal_anger,
+            |s| pinfo.get(s).is_some_and(|x| x.0),
+            |mpos, dim| (0..n).filter_map(|s| pinfo[s].1.filter(|&(_, d)| d == dim).map(|(p, _)| (s, dist_sq(mpos, p)))).filter(|&(_, d2)| d2 <= 256.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(s, _)| s),
+        );
     }
 
     h.process_blasts(pending_blasts);
@@ -1510,7 +1522,8 @@ fn trigger_skeleton_trap<H: EffectHost>(h: &mut H, horse_eid: i32) {
     h.entities_mut().extra.push((horse_eid, out::frame(out::Meta::new(horse_eid).byte(18, 0x02).finish())));
     h.spawn_lightning_bolt(dim, pos, true);
 
-    let diff = super::finalize::DifficultyInstance::new(h.difficulty(), h.day_time(), h.tick_now() as i64);
+    let inh = h.chunk_inhabited_time(dim, pos[0].floor() as i32, pos[2].floor() as i32);
+    let diff = super::finalize::DifficultyInstance::new(h.difficulty(), h.day_time(), inh);
     let ents = &rine_data::get().entities;
     let Some(skel_ty) = ents.id("skeleton").map(|v| v as u16) else { return };
     let Some(horse_ty) = ents.id("skeleton_horse").map(|v| v as u16) else { return };
@@ -1864,20 +1877,13 @@ fn emit_squid_ink_fx<H: EffectHost>(h: &mut H, eid: i32, ty: u16, pos: [f64; 3])
 
 /// Mounts `rider_eid` onto `vehicle_eid`, broadcasting `ClientboundSetPassengersPacket`.
 pub fn mount_entity(entities: &mut Entities, is_player: impl Fn(i32) -> bool, rider_eid: i32, vehicle_eid: i32) -> bool {
-    if rider_eid == vehicle_eid {
-        return false;
-    }
-    if entities.slot_of(vehicle_eid).is_none() && !is_player(vehicle_eid) {
+    if rider_eid == vehicle_eid || (entities.slot_of(vehicle_eid).is_none() && !is_player(vehicle_eid)) {
         return false;
     }
     dismount_entity(entities, rider_eid);
-    if let Some(si) = entities.slot_of(rider_eid) {
-        entities.list[si].vehicle_eid = vehicle_eid;
-    }
+    if let Some(si) = entities.slot_of(rider_eid) { entities.list[si].vehicle_eid = vehicle_eid; }
     let list = entities.passengers.entry(vehicle_eid).or_default();
-    if !list.contains(&rider_eid) {
-        list.push(rider_eid);
-    }
+    if !list.contains(&rider_eid) { list.push(rider_eid); }
     let pkt = out::frame(set_passengers_packet(vehicle_eid, list));
     entities.extra.push((vehicle_eid, pkt));
     true
@@ -1891,23 +1897,14 @@ pub fn dismount_entity(entities: &mut Entities, rider_eid: i32) -> bool {
         entities.list[si].vehicle_eid = 0;
     }
     if prev_v == 0 {
-        for (&v, ps) in &entities.passengers {
-            if ps.contains(&rider_eid) {
-                prev_v = v;
-                break;
-            }
-        }
+        prev_v = entities.passengers.iter().find(|(_, ps)| ps.contains(&rider_eid)).map_or(0, |(&v, _)| v);
     }
-    if prev_v == 0 {
-        return false;
-    }
+    if prev_v == 0 { return false; }
     if let Some(list) = entities.passengers.get_mut(&prev_v) {
         list.retain(|&p| p != rider_eid);
         let pkt = out::frame(set_passengers_packet(prev_v, list));
         entities.extra.push((prev_v, pkt));
-        if list.is_empty() {
-            entities.passengers.remove(&prev_v);
-        }
+        if list.is_empty() { entities.passengers.remove(&prev_v); }
     }
     true
 }
@@ -1915,9 +1912,7 @@ pub fn dismount_entity(entities: &mut Entities, rider_eid: i32) -> bool {
 fn eject_all_passengers(entities: &mut Entities, vehicle_eid: i32) {
     if let Some(ps) = entities.passengers.remove(&vehicle_eid) {
         for pid in ps {
-            if let Some(si) = entities.slot_of(pid) {
-                entities.list[si].vehicle_eid = 0;
-            }
+            if let Some(si) = entities.slot_of(pid) { entities.list[si].vehicle_eid = 0; }
         }
         entities.extra.push((vehicle_eid, out::frame(set_passengers_packet(vehicle_eid, &[]))));
     }
@@ -1942,7 +1937,9 @@ fn sync_vehicle_passengers<H: EffectHost>(h: &mut H, spatial_grid: &MobSpatialGr
             }
             if let Some((snap, _)) = spatial_grid.nearest_matching(e.pos, 1.0, u64::MAX, 0, e.eid, None) {
                 if let Some(ent) = ents.list.get(snap.ent_idx as usize) {
-                    if !ent.removed && ent.vehicle_eid == 0 {
+                    let cur = ents.passengers.get(&e.eid).map_or(0, Vec::len);
+                    let (vw, rw) = (e.size().0, ent.size().0);
+                    if !ent.removed && ent.vehicle_eid == 0 && super::riding::can_add_passenger_by_ty(e.ty, vw, matches!(e.kind, Kind::Boat(b) if b.has_chest), rw, false, cur) {
                         mounts.push((snap.eid, e.eid));
                     }
                 }
@@ -1958,27 +1955,28 @@ fn sync_vehicle_passengers<H: EffectHost>(h: &mut H, spatial_grid: &MobSpatialGr
     }
     let keys: Vec<i32> = h.entities().passengers.keys().copied().collect();
     for veid in keys {
-        let vpos = if let Some(e) = h.entities().get(veid) {
+        let (vpos, vyaw, vty, has_chest) = if let Some(e) = h.entities().get(veid) {
             if e.removed {
                 eject_all_passengers(h.entities_mut(), veid);
                 continue;
             }
-            e.pos
+            (e.pos, e.rot[0], e.ty, matches!(e.kind, Kind::Boat(b) if b.has_chest))
         } else if let Some(ps) = h.player_slot_of(veid) {
-            h.player_pose_if_alive(ps).map_or([0.0; 3], |(p, _, _)| p)
+            h.player_pose_if_alive(ps).map_or(([0.0; 3], 0.0, u16::MAX, false), |(p, y, _)| (p, y, u16::MAX, false))
         } else {
             eject_all_passengers(h.entities_mut(), veid);
             continue;
         };
         let Some(ps) = h.entities().passengers.get(&veid).cloned() else { continue };
+        let total = ps.len();
         for (idx, pid) in ps.iter().copied().enumerate() {
             if let Some(si) = h.entities().slot_of(pid) {
-                let removed = h.entities().list[si].removed;
-                if removed {
+                if h.entities().list[si].removed {
                     dismount_entity(h.entities_mut(), pid);
                 } else {
+                    let off = super::riding::passenger_seat_offset_by_ty(vty, vyaw, idx, total, has_chest);
                     let re: &mut Ent = &mut h.entities_mut().list[si];
-                    re.pos = [vpos[0] + (idx as f64) * 0.2, vpos[1] + 0.35, vpos[2]];
+                    re.pos = [vpos[0] + off[0], vpos[1] + off[1], vpos[2] + off[2]];
                     re.vel = [0.0; 3];
                     re.on_ground = true;
                 }
@@ -1987,11 +1985,11 @@ fn sync_vehicle_passengers<H: EffectHost>(h: &mut H, spatial_grid: &MobSpatialGr
     }
 }
 
-/// Encodes `ClientboundSetPassengersPacket` (`GameProtocols.java:275`, ID 109).
+/// Encodes `ClientboundSetPassengersPacket` (`GameProtocols.java:275`).
 fn set_passengers_packet(vehicle_eid: i32, passengers: &[i32]) -> bytes::BytesMut {
     use rine_protocol::Writer;
     let mut w = bytes::BytesMut::with_capacity(16 + passengers.len() * 5);
-    w.w_varint(109); w.w_varint(vehicle_eid); w.w_varint(passengers.len() as i32);
+    w.w_varint(rine_protocol::ids::play::C_SET_PASSENGERS); w.w_varint(vehicle_eid); w.w_varint(passengers.len() as i32);
     for &p in passengers { w.w_varint(p); }
     w
 }

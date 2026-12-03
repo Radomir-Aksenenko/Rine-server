@@ -21,10 +21,8 @@ mod core;
 pub(crate) mod combat_fx;
 #[path = "survival/anticheat.rs"]
 pub(crate) mod anticheat;
-
 pub use anticheat::{set_spectator_camera, validate_player_move};
 pub use combat_fx::check_elytra_wall_impact;
-
 use core::{
     can_player_freeze, climbable, eat_ticks, env_tick, find_arrow_slot, find_crossbow_ammo,
     food_of, raycast_any, survival_lut, LandKind, Probe,
@@ -90,6 +88,10 @@ struct PlayerSurvival {
     current_impulse_from_explosion: bool,
     /// Previous tick horizontal speed for `LivingEntity.handleFallFlyingCollisions`.
     prev_horiz_speed: f64,
+    /// Last block position for `Frost Walker` / `Soul Speed` location-changed triggers.
+    last_block_pos: Option<[i32; 3]>,
+    /// Currently active `Soul Speed` level (0 = inactive).
+    soul_speed_active: u8,
     criteria_cache: super::cmd::commands::scoreboard::PlayerCriteriaCache,
 }
 
@@ -114,6 +116,8 @@ impl PlayerSurvival {
             current_impulse_grace: 0,
             current_impulse_from_explosion: false,
             prev_horiz_speed: 0.0,
+            last_block_pos: None,
+            soul_speed_active: 0,
             criteria_cache: super::cmd::commands::scoreboard::PlayerCriteriaCache::default(),
         }
     }
@@ -136,6 +140,8 @@ impl PlayerSurvival {
         self.current_impulse_grace = 0;
         self.current_impulse_from_explosion = false;
         self.prev_horiz_speed = 0.0;
+        self.last_block_pos = None;
+        self.soul_speed_active = 0;
     }
 }
 
@@ -393,6 +399,8 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
             }
             super::durability::wear(g, slot, inv_slot, wear.max(1));
             g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
+            let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+            super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::ProjectileShoot, eye, ev_ctx);
             g.check_shot_crossbow_advancements(slot, &stack);
             super::track::equipment_changed(g, slot);
             return;
@@ -487,15 +495,22 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
         return;
     }
 
-    // Eye of Ender (`EnderEyeItem.use`)
+    // Eye of Ender (`EnderEyeItem.use`): locates nearest stronghold in current dimension; refuses if none.
     if ukind == Uk::EnderEye {
-        if !creative { shrink_slot(p, inv_slot); }
-        let angle = (g.world_seed as u64 % 360) as f64 * std::f64::consts::PI / 180.0;
-        let (tx, tz) = ((angle.cos() * 1536.0) as i32, (angle.sin() * 1536.0) as i32);
+        let Some((tx, tz)) = g
+            .dim_world(pdim)
+            .locate_structure_2d(pos, "stronghold")
+        else {
+            return;
+        };
+        if !creative { if let Some(p) = g.player(slot) { shrink_slot(p, inv_slot); } }
         let survive = super::entity::rand_f64(seed) < 0.8;
-        super::entity_data::spawn_eye_of_ender(&mut g.entities, &mut g.next_eid, eid, [pos[0], pos[1] + 0.9, pos[2]], tx, tz, survive);
+        let eye_eid = super::entity_data::spawn_eye_of_ender(&mut g.entities, &mut g.next_eid, eid, [pos[0], pos[1] + 0.9, pos[2]], tx, tz, survive);
+        if let Some(ei) = g.entities.slot_of(eye_eid) {
+            g.entities.list[ei].dim = pdim;
+        }
         let sp = 0.33 + super::entity::rand_f64(seed ^ 7) as f32 * 0.17;
-        super::track::sound_near(g, "minecraft:entity.ender_eye.launch", SOUND_NEUTRAL, pos, 1.0, sp, None);
+        super::track::sound_near_dim(g, pdim, "minecraft:entity.ender_eye.launch", SOUND_NEUTRAL, pos, 1.0, sp, None);
         let ddx = tx as f64 - pos[0];
         let ddz = tz as f64 - pos[2];
         g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
@@ -555,15 +570,19 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
         set_living_flags(g, slot, f);
         g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
         super::track::sound_near(g, sound, 2, eye, vol, 1.0, None);
+        let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+        super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::InstrumentPlay, pos, ev_ctx);
         return;
     }
 
     // Glass Bottle water fill (`BottleItem.use`)
     if ukind == Uk::GlassBottle {
-        if let Some((_, _, st)) = raycast_any(&g.world, eye, yaw, pitch, if creative { 5.0 } else { 4.5 }) {
+        if let Some((bp, _, st)) = raycast_any(&g.world, eye, yaw, pitch, if creative { 5.0 } else { 4.5 }) {
             if rine_data::get().blocks.has(st, rine_data::blocks::flag::WATER) {
                 g.give_or_drop_slot(slot, inv_slot, crate::item_use::water_potion_stack());
                 super::track::sound_near(g, "minecraft:item.bottle.fill", SOUND_NEUTRAL, eye, 1.0, 1.0, None);
+                let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, Some(st));
+                super::blocks::sculk::emit_block_event(g, pdim, super::blocks::sculk::GameEvent::FluidPickup, bp, ev_ctx);
             }
         }
         return;
@@ -583,6 +602,8 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
                 if let Some(p) = g.player(slot) { shrink_slot(p, inv_slot); }
                 super::track::equipment_changed(g, slot);
             }
+            let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+            super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::EntityPlace, spawn_pos, ev_ctx);
         }
         return;
     }
@@ -636,15 +657,26 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
     };
     if let Some(ticks) = can_consume_ticks {
         if ticks == 0 {
+            let is_drink = matches!(ukind, Uk::DrinkPotion | Uk::OminousBottle)
+                || crate::combat_data::consume(stack.item).is_some_and(|c| c.is_drink);
             let def_food = food_of(stack.item).map(|f| crate::components::item_behavior::FoodSpec {
                 nutrition: f.nutrition,
                 saturation: f.saturation,
                 can_always_eat: f.always,
             });
             super::item_behavior::finish_consume_stack(g, slot, inv_slot, stack.item, def_food);
+            let ev = if is_drink {
+                super::blocks::sculk::GameEvent::Drink
+            } else {
+                super::blocks::sculk::GameEvent::Eat
+            };
+            let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+            super::blocks::sculk::emit_game_event(g, pdim, ev, pos, ev_ctx);
         } else {
             let f = begin_use(slot, eid, ActiveUse { kind: UseKind::Consume, inv_slot, item: stack.item, off_hand, start: now, ticks });
             set_living_flags(g, slot, f);
+            let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+            super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::ItemInteractStart, pos, ev_ctx);
         }
         return;
     }
@@ -685,6 +717,8 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
             if !drop_old.is_empty() { super::entity::drop_from_player(g, slot, drop_old, false); }
             super::track::sound_near(g, &eq_sound, SOUND_PLAYERS, eye, 1.0, 1.0, None);
             super::track::equipment_changed(g, slot);
+            let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+            super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::Equip, pos, ev_ctx);
         }
         return;
     }
@@ -804,6 +838,8 @@ pub fn release_use_item(g: &mut Game, slot: usize) {
             super::track::equipment_changed(g, slot);
         }
         super::track::sound_near(g, "minecraft:item.trident.throw", SOUND_PLAYERS, eye, 1.0, 1.0, None);
+        let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+        super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::ProjectileShoot, pos, ev_ctx);
         return;
     }
 
@@ -876,6 +912,8 @@ pub fn release_use_item(g: &mut Game, slot: usize) {
         super::durability::wear(g, slot, u.inv_slot, 1);
         let snd_pitch = 1.0 / (super::entity::rand_f64(seed) as f32 * 0.4 + 1.2) + power * 0.5;
         super::track::sound_near(g, "minecraft:entity.arrow.shoot", SOUND_PLAYERS, eye, 1.0, snd_pitch, None);
+        let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+        super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::ProjectileShoot, eye, ev_ctx);
     }
 }
 
@@ -1223,6 +1261,10 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
             super::durability::wear(g, slot, crate::item_use::SLOT_CHEST, 1);
         }
     }
+    if g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.fall_flying && p.fall_flying_ticks > 0 && p.fall_flying_ticks % 10 == 0) {
+        let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+        super::blocks::sculk::emit_game_event(g, dim, super::blocks::sculk::GameEvent::ElytraGlide, pos, ev_ctx);
+    }
     if flags_dirty {
         if g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.spin_attack_ticks == 0 && st.using.is_none()) {
             set_living_flags(g, slot, 0);
@@ -1338,6 +1380,122 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
                 eid,
                 super::cmd::commands::effect::Effect::new("minecraft:water_breathing", 200, 0, false, false, true),
             );
+        }
+    }
+
+    // Vanilla `frost_walker.json` (`ReplaceDisk`) & `soul_speed.json` (`location_changed` + `tick`).
+    {
+        static BOOT_ENCH_LUT: OnceLock<(u16, u16, u16, u16)> = OnceLock::new();
+        let &(water_src, frosted_ice, soul_sand_blk, soul_soil_blk) = BOOT_ENCH_LUT.get_or_init(|| {
+            let b = &rine_data::get().blocks;
+            (
+                b.default_state("water"),
+                b.default_state("frosted_ice"),
+                b.block("soul_sand").map_or(u16::MAX, |bi| bi.id as u16),
+                b.block("soul_soil").map_or(u16::MAX, |bi| bi.id as u16),
+            )
+        });
+        let (boots_frost, boots_soul, flying_now) = g
+            .players
+            .get(slot)
+            .and_then(|o| o.as_ref())
+            .map_or((0u8, 0u8, false), |p| {
+                let b = &p.inv.slots[crate::item_use::SLOT_FEET];
+                (
+                    crate::item_use::enchantment_level(b, "frost_walker"),
+                    crate::item_use::enchantment_level(b, "soul_speed"),
+                    p.flying,
+                )
+            });
+        let bpos = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+        let block_changed = st.last_block_pos != Some(bpos);
+        st.last_block_pos = Some(bpos);
+
+        // Frost Walker: freeze water[level=0] disk at y-1 when on ground and block changed.
+        if block_changed && on_ground && !flying_now && boots_frost > 0 && frosted_ice != 0 {
+            let r = (2 + boots_frost as i32).min(16);
+            let r2 = r * r;
+            let by = bpos[1] - 1;
+            let blocks = &rine_data::get().blocks;
+            let mut to_freeze: Vec<rine_protocol::BlockPos> = Vec::new();
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    if dx * dx + dz * dz > r2 {
+                        continue;
+                    }
+                    let (x, z) = (bpos[0] + dx, bpos[2] + dz);
+                    let w = g.dim_world(dim);
+                    if w.get_block(x, by, z) == water_src && blocks.is_air(w.get_block(x, by + 1, z)) {
+                        to_freeze.push(rine_protocol::BlockPos::new(x, by, z));
+                    }
+                }
+            }
+            for fp in to_freeze {
+                g.dim_world_mut(dim).set_block(fp, frosted_ice);
+                let delay = 60 + ((g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (fp.x as u64) ^ ((fp.z as u64) << 16)) % 61) as u64;
+                let fi_blk = blocks.state(frosted_ice).block;
+                let due = g.tick + delay;
+                g.dim_world_mut(dim).redstone.schedule_at(fp, fi_blk, due, 0);
+                super::blocks::sculk::emit_block_event(g, dim, super::blocks::sculk::GameEvent::BlockPlace, fp, super::blocks::sculk::EventContext::from_block(frosted_ice));
+            }
+        }
+
+        // Soul Speed: movement_speed + movement_efficiency modifiers, 4% boot wear on new soul block, soul particles.
+        let under_st = g.dim_world(dim).get_block(bpos[0], (pos[1] - 0.500001).floor() as i32, bpos[2]);
+        let under_blk = rine_data::get().blocks.state(under_st).block;
+        let on_soul = under_blk == soul_sand_blk || under_blk == soul_soil_blk;
+        let want_soul = if boots_soul > 0 && !flying_now && (on_soul || (st.soul_speed_active > 0 && !on_ground)) {
+            boots_soul
+        } else {
+            0
+        };
+        if want_soul != st.soul_speed_active {
+            st.soul_speed_active = want_soul;
+            let spd_val = (want_soul > 0).then(|| 0.0405 + (want_soul as f64 - 1.0) * 0.0105);
+            let eff_val = (want_soul > 0).then_some(1.0);
+            if let Some(af) = g.cs.effect.set_transient_attr_mod(
+                eid,
+                super::cmd::commands::effect::ATTR_MOVEMENT_SPEED,
+                "minecraft:enchantment.soul_speed",
+                spd_val,
+                0,
+            ) {
+                if let Some(p) = g.player(slot) { p.out.push(af.clone()); }
+                super::track::send_to_trackers(g, eid, &af);
+            }
+            if let Some(af) = g.cs.effect.set_transient_attr_mod(
+                eid,
+                super::cmd::commands::effect::ATTR_WATER_MOVEMENT_EFFICIENCY + 1,
+                "minecraft:enchantment.soul_speed",
+                eff_val,
+                0,
+            ) {
+                if let Some(p) = g.player(slot) { p.out.push(af.clone()); }
+                super::track::send_to_trackers(g, eid, &af);
+            }
+        }
+        if block_changed && on_ground && on_soul && boots_soul > 0 && !flying_now {
+            let sseed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64) ^ (bpos[0] as u64) ^ ((bpos[2] as u64) << 24);
+            if super::entity::rand_f64(sseed) < 0.04 {
+                super::durability::wear(g, slot, crate::item_use::SLOT_FEET, 1);
+            }
+        }
+        if on_ground && on_soul && boots_soul > 0 && !flying_now && g.tick % 5 == 0 {
+            let horiz_sq = st.last_pos.map_or(0.0, |pr| {
+                let (dx, dz) = (pos[0] - pr[0], pos[2] - pr[2]);
+                dx * dx + dz * dz
+            });
+            if horiz_sq > 1e-10 {
+                let sseed = g.tick.wrapping_mul(0x517C_C1B7_2722_0A95) ^ (eid as u64);
+                if let Some(pid) = rine_data::get().registries.id("minecraft:particle_type", "soul") {
+                    let pf = out::frame(out::level_particles(pid, false, [pos[0], pos[1] + 0.1, pos[2]], [0.2, 0.0, 0.2], 0.1, 1));
+                    super::track::send_near_dim(g, dim, pos, 32.0, None, &pf);
+                }
+                if super::entity::rand_f64(sseed) < 0.35 {
+                    let pitch = 0.6 + (super::entity::rand_f64(sseed ^ 17) as f32) * 0.4;
+                    super::track::sound_near_dim(g, dim, "minecraft:particle.soul_escape", SOUND_PLAYERS, pos, 0.6, pitch, None);
+                }
+            }
         }
     }
 
@@ -1529,7 +1687,15 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
             Some(("campfire", 2.0))
         } else if probe.feet_campfire {
             Some(("campfire", 1.0))
-        } else if on_ground && !sneaking && probe.below_magma {
+        } else if on_ground
+            && !sneaking
+            && probe.below_magma
+            && !g
+                .players
+                .get(slot)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|p| crate::item_use::enchantment_level(&p.inv.slots[crate::item_use::SLOT_FEET], "frost_walker") > 0)
+        {
             Some(("hot_floor", 1.0))
         } else if probe.feet_cactus {
             Some(("cactus", 1.0))
@@ -1627,12 +1793,24 @@ pub fn can_eat(p: &super::player::Player) -> bool {
 fn complete_meal(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
     let Some(e) = st.using.take() else { return };
     set_living_flags(g, slot, 0);
+    let ukind = crate::item_use::kind(e.item);
+    let is_drink = matches!(ukind, crate::item_use::ItemUseKind::DrinkPotion | crate::item_use::ItemUseKind::OminousBottle)
+        || crate::combat_data::consume(e.item).is_some_and(|c| c.is_drink);
     let def_food = food_of(e.item).map(|f| crate::components::item_behavior::FoodSpec {
         nutrition: f.nutrition,
         saturation: f.saturation,
         can_always_eat: f.always,
     });
     super::item_behavior::finish_consume_stack(g, slot, e.inv_slot, e.item, def_food);
+    if let Some((pdim, ppos)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.pos)) {
+        let ev = if is_drink {
+            super::blocks::sculk::GameEvent::Drink
+        } else {
+            super::blocks::sculk::GameEvent::Eat
+        };
+        let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+        super::blocks::sculk::emit_game_event(g, pdim, ev, ppos, ev_ctx);
+    }
 }
 
 /// `Player.canCriticalAttack` terrain part (Overworld wrapper for backwards compatibility).
@@ -1695,6 +1873,10 @@ fn land(g: &mut Game, slot: usize, dim: rine_world::DimensionId, fall: f64, pos:
         LandKind::Slime => {
             if !sneaking {
                 cause_fall(g, slot, fall, 0.0);
+                if fall > 0.0 {
+                    let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, Some(state));
+                    super::blocks::sculk::emit_game_event(g, dim, super::blocks::sculk::GameEvent::Bounce, pos, ev_ctx);
+                }
             }
         }
         LandKind::Honey => {
@@ -1750,6 +1932,7 @@ fn land(g: &mut Game, slot: usize, dim: rine_world::DimensionId, fall: f64, pos:
         }
         LandKind::Normal => {
             cause_fall(g, slot, fall, 1.0);
+            anticheat::mechanics::apply_player_bounciness_on_land(g, slot, fall, 0.0, sneaking);
         }
     }
 }

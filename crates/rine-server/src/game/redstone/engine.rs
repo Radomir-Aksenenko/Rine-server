@@ -110,6 +110,18 @@ pub trait Lvl {
     }
     /// Called when `SculkShriekerBlock.tick` finishes its 90-tick `SHRIEKING` state.
     fn on_shrieker_end(&mut self, _p: BlockPos) {}
+    /// Emit a Vanilla `GameEvent` at block `pos` with affected `state` (no-op in pure unit tests).
+    fn game_event(&mut self, _event: crate::game::blocks::sculk::GameEvent, _pos: BlockPos, _state: u16) {}
+    /// `TestBlock.ownSignal` (15 when START mode & powered, else 0).
+    fn test_block_signal(&self, _pos: BlockPos) -> u8 {
+        0
+    }
+    /// `TestBlock.neighborChanged` (non-START mode rising/falling edge).
+    fn test_block_neighbor_changed(&mut self, _pos: BlockPos, _has_signal: bool) {}
+    /// `TestBlock.tick` (`TestBlockEntity.reset`).
+    fn test_block_tick(&mut self, _pos: BlockPos) -> bool {
+        false
+    }
     /// Whether any `AbstractArrow` intersects the block at `pos` (`ButtonBlock.checkPressed`).
     fn has_arrow_in(&self, _pos: BlockPos) -> bool {
         false
@@ -118,6 +130,8 @@ pub trait Lvl {
     fn note_block_sound(&self, _pos: BlockPos) -> Option<String> {
         None
     }
+    /// Awards a custom player statistic to the acting player, if any (`Player.awardStat`).
+    fn award_custom_stat(&mut self, _stat: u32) {}
     /// Comparator reading of a single `ItemFrame` at `p` facing `dir` (`ComparatorBlock.getItemFrame`).
     fn item_frame_signal(&self, _p: BlockPos, _dir: u8) -> Option<u8> {
         None
@@ -316,6 +330,10 @@ pub struct Rs {
     /// Due ticks in unloaded chunks, by chunk; they run when it loads again
     /// (vanilla keeps them in the chunk's tick container).
     parked: AHashMap<(i32, i32), Vec<Tick>>,
+    /// Vanilla `FeatureFlags.REDSTONE_EXPERIMENTS` toggle (default `false` in 26.3).
+    pub experimental_redstone: bool,
+    /// Reusable buffers for `ExperimentalRedstoneWireEvaluator`.
+    experimental_eval: super::experimental::ExperimentalWireEvaluator,
 }
 
 impl Default for Rs {
@@ -343,6 +361,8 @@ impl Default for Rs {
             scratch: Default::default(),
             rng: Default::default(),
             parked: AHashMap::new(),
+            experimental_redstone: false,
+            experimental_eval: Default::default(),
         }
     }
 }
@@ -1030,6 +1050,7 @@ pub fn block_signal<L: Lvl>(rs: &Rs, l: &L, st: u16, pos: BlockPos, dir: u8) -> 
             }
         }
         K::Lever | K::Button(_) | K::Lectern | K::TripwireHook | K::DetectorRail | K::LightningRod => pw(on(st, P::Powered)),
+        K::TestBlock => l.test_block_signal(pos),
         K::Plate { .. } | K::Weighted(_) => plate_signal(st),
         K::Torch => pw(on(st, P::Lit) && dir != UP),
         K::WallTorch => pw(on(st, P::Lit) && get(st, P::Facing) != dir),
@@ -1317,6 +1338,10 @@ pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
             }
         }
         K::Hopper => hopper_check(rs, l, st, pos),
+        K::TestBlock => {
+            let sig = has_neighbor_signal(rs, l, pos);
+            l.test_block_neighbor_changed(pos, sig);
+        }
         K::Dispenser | K::Dropper => {
             let sig = has_neighbor_signal(rs, l, pos) || has_neighbor_signal(rs, l, rel(pos, UP));
             let trig = on(st, P::Triggered);
@@ -1468,6 +1493,11 @@ fn tick_block<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
             if on(st, P::Shrieking) {
                 set_block(rs, l, pos, setb(st, P::Shrieking, false), fl::ALL, UPDATE_LIMIT);
                 l.on_shrieker_end(pos);
+            }
+        }
+        K::TestBlock => {
+            if l.test_block_tick(pos) {
+                update_neighbors_at(rs, l, pos, block(st));
             }
         }
         _ => {}
@@ -1987,8 +2017,61 @@ fn wire_target<L: Lvl>(rs: &mut Rs, l: &L, pos: BlockPos) -> u8 {
     bs.max(w.saturating_sub(1))
 }
 
-/// `DefaultRedstoneWireEvaluator.updatePowerStrength`.
+struct EngineWireHost<'a, L: Lvl> {
+    rs: &'a mut Rs,
+    l: &'a mut L,
+}
+
+impl<L: Lvl> super::experimental::WireEvalHost for EngineWireHost<'_, L> {
+    fn get_block(&self, pos: BlockPos) -> u16 {
+        self.l.get(pos)
+    }
+    fn is_wire(&self, state: u16) -> bool {
+        block(state) == t().ids.wire
+    }
+    fn wire_power(&self, state: u16) -> u8 {
+        get(state, P::Power)
+    }
+    fn is_wire_connected(&self, state: u16, dir: u8) -> bool {
+        if dir == DOWN {
+            true
+        } else if dir == UP {
+            false
+        } else {
+            get(state, side_prop(dir)) != SIDE_NONE
+        }
+    }
+    fn is_conductor(&self, state: u16, _pos: BlockPos) -> bool {
+        conductor(state)
+    }
+    fn block_signal(&mut self, pos: BlockPos) -> u8 {
+        self.rs.wire_signals = false;
+        let s = best_neighbor_signal(self.rs, self.l, pos);
+        self.rs.wire_signals = true;
+        s
+    }
+    fn set_wire_power(&mut self, pos: BlockPos, state: u16, power: u8, _skip_wire_shape: bool) {
+        set_block(self.rs, self.l, pos, set(state, P::Power, power), fl::CLIENTS, UPDATE_LIMIT);
+    }
+    fn notify_neighbor(&mut self, pos: BlockPos) {
+        let wire = t().ids.wire;
+        neighbor_changed_at(self.rs, self.l, pos, wire);
+    }
+    fn rand_orientation_index(&mut self) -> u8 {
+        (self.l.rand() * 48.0) as u8 % 48
+    }
+}
+
+/// `DefaultRedstoneWireEvaluator.updatePowerStrength` or `ExperimentalRedstoneWireEvaluator`
+/// when `rs.experimental_redstone` is enabled (`FeatureFlags.REDSTONE_EXPERIMENTS`).
 fn wire_update_power<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
+    if rs.experimental_redstone {
+        let mut eval = std::mem::take(&mut rs.experimental_eval);
+        let mut host = EngineWireHost { rs, l };
+        eval.update_power_strength(&mut host, pos, None, false);
+        host.rs.experimental_eval = eval;
+        return;
+    }
     let target = wire_target(rs, l, pos);
     if get(st, P::Power) == target {
         return;
@@ -2291,7 +2374,17 @@ pub fn lever_pull<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     let ns = setb(st, P::Powered, !on(st, P::Powered));
     set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
     attached_update_neighbours(rs, l, pos, ns);
-    l.sound("block.lever.click", pos, 0.3, if on(ns, P::Powered) { 0.6 } else { 0.5 }, CAT_BLOCKS, false);
+    let powered = on(ns, P::Powered);
+    l.sound("block.lever.click", pos, 0.3, if powered { 0.6 } else { 0.5 }, CAT_BLOCKS, false);
+    l.game_event(
+        if powered {
+            crate::game::blocks::sculk::GameEvent::BlockActivate
+        } else {
+            crate::game::blocks::sculk::GameEvent::BlockDeactivate
+        },
+        pos,
+        ns,
+    );
 }
 
 /// Whether a button block is wooden (`BlockSetType.canButtonBeActivatedByArrows`).
@@ -2306,9 +2399,19 @@ pub fn button_check_pressed<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u
     let should_press = button_can_arrow(st) && l.has_arrow_in(pos);
     let was_pressed = on(st, P::Powered);
     if should_press != was_pressed {
-        set_block(rs, l, pos, setb(st, P::Powered, should_press), fl::ALL, UPDATE_LIMIT);
+        let ns = setb(st, P::Powered, should_press);
+        set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
         attached_update_neighbours(rs, l, pos, st);
         button_sound(l, st, pos, should_press);
+        l.game_event(
+            if should_press {
+                crate::game::blocks::sculk::GameEvent::BlockActivate
+            } else {
+                crate::game::blocks::sculk::GameEvent::BlockDeactivate
+            },
+            pos,
+            ns,
+        );
     }
     if should_press {
         schedule(rs, l, pos, block(st), ticks as u32, prio::NORMAL);
@@ -2349,10 +2452,12 @@ pub fn target_projectile_hit<L: Lvl>(
 /// `ButtonBlock.press`.
 pub fn button_press<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     let K::Button(ticks) = kind(st) else { return };
-    set_block(rs, l, pos, setb(st, P::Powered, true), fl::ALL, UPDATE_LIMIT);
+    let ns = setb(st, P::Powered, true);
+    set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
     attached_update_neighbours(rs, l, pos, st);
     schedule(rs, l, pos, block(st), ticks as u32, prio::NORMAL);
     button_sound(l, st, pos, true);
+    l.game_event(crate::game::blocks::sculk::GameEvent::BlockActivate, pos, ns);
 }
 
 fn set_prefix(st: u16) -> &'static str {
@@ -2386,6 +2491,15 @@ fn door_sound<L: Lvl>(l: &mut L, st: u16, pos: BlockPos, open: bool, skip_actor:
     };
     let pitch = l.rand() * 0.1 + 0.9;
     l.sound(&name, pos, 1.0, pitch, CAT_BLOCKS, skip_actor);
+    l.game_event(
+        if open {
+            crate::game::blocks::sculk::GameEvent::BlockOpen
+        } else {
+            crate::game::blocks::sculk::GameEvent::BlockClose
+        },
+        pos,
+        st,
+    );
 }
 
 fn plate_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
@@ -2436,6 +2550,15 @@ fn plate_check<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16, old: u8) 
     if was != is {
         let name = format!("block.{}_pressure_plate.click_{}", set_prefix(st), if is { "on" } else { "off" });
         l.sound(&name, pos, 1.0, 1.0, CAT_BLOCKS, false);
+        l.game_event(
+            if is {
+                crate::game::blocks::sculk::GameEvent::BlockActivate
+            } else {
+                crate::game::blocks::sculk::GameEvent::BlockDeactivate
+            },
+            pos,
+            st,
+        );
     }
     if is {
         let delay = if matches!(kind(st), K::Weighted(_)) { 10 } else { 20 };
@@ -2458,6 +2581,7 @@ fn prime<L: Lvl>(l: &mut L, pos: BlockPos) -> bool {
         return false;
     }
     l.prime_tnt(pos);
+    l.game_event(crate::game::blocks::sculk::GameEvent::PrimeFuse, pos, 0);
     true
 }
 
@@ -2469,6 +2593,7 @@ fn copper_bulb_flip<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
             ns = setb(ns, P::Lit, !on(ns, P::Lit));
             let name = if on(ns, P::Lit) { "block.copper_bulb.turn_on" } else { "block.copper_bulb.turn_off" };
             l.sound(name, pos, 1.0, 1.0, CAT_BLOCKS, false);
+            l.game_event(crate::game::blocks::sculk::GameEvent::BlockChange, pos, ns);
         }
         set_block(rs, l, pos, setb(ns, P::Powered, sig), fl::ALL, UPDATE_LIMIT);
     }
@@ -2588,6 +2713,7 @@ fn play_note<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     let above_head = matches!(ins, "zombie" | "skeleton" | "creeper" | "dragon" | "wither_skeleton" | "piglin" | "custom_head");
     if above_head || is_air(l.get(rel(pos, UP))) {
         queue_block_event(rs, pos, block(st), 0, 0);
+        l.game_event(crate::game::blocks::sculk::GameEvent::NoteBlockPlay, pos, st);
     }
 }
 
@@ -2755,6 +2881,7 @@ pub fn use_block<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16, look: u
             let ns = set(st, P::Note, (get(st, P::Note) + 1) % 25);
             set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
             play_note(rs, l, ns, pos);
+            l.award_custom_stat(crate::stats::custom::TUNE_NOTEBLOCK);
             true
         }
         K::Door { iron: false } => {

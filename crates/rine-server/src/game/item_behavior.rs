@@ -618,6 +618,1042 @@ pub fn finish_consume_stack(
     }
 }
 
+// ------------------------------------------------------------------ Wave 1 DataComponent runtime
+
+/// Vanilla `DebugStickItem.handleInteraction` (`DataComponents.DEBUG_STICK_STATE`).
+/// `cycle = false` (LMB): selects next/previous block property and updates `minecraft:debug_stick_state`.
+/// `cycle = true` (RMB): cycles selected property value (backward when sneaking) without neighbor updates.
+pub fn debug_stick_interact(
+    g: &mut Game,
+    slot: usize,
+    pos: rine_protocol::BlockPos,
+    cycle: bool,
+    inv_slot: usize,
+) -> bool {
+    use crate::components::{ids, specs};
+    use rine_protocol::text::Text;
+
+    let Some((dim, gm, op, sneaking, stack)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+        (p.dim, p.gamemode, p.op, p.sneaking, p.inv.slots[inv_slot].clone())
+    }) else {
+        return false;
+    };
+    if stack.is_empty() {
+        return false;
+    }
+    let is_debug_stick = rine_data::get()
+        .items
+        .get(stack.item)
+        .is_some_and(|i| i.name == "minecraft:debug_stick");
+    if !is_debug_stick {
+        return false;
+    }
+    // Vanilla `Player.canUseGameMasterBlocks()`: creative mode + operator permission.
+    if gm != 1 || !op {
+        return false;
+    }
+    if stack.is_component_removed(ids().debug_stick_state) {
+        return false;
+    }
+
+    let state = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    let blocks = &rine_data::get().blocks;
+    let bi = blocks.block_of(state);
+    if bi.props.is_empty() {
+        if let Some(p) = g.player(slot) {
+            let msg = Text::tr("item.minecraft.debug_stick.empty", vec![Text::plain(&bi.name)]);
+            p.send(out::system_chat(&msg, true));
+        }
+        return false;
+    }
+
+    let cur_prop = specs::debug_stick_selected_prop(stack.patch.as_deref(), &bi.name);
+    let cur_idx = cur_prop
+        .as_deref()
+        .and_then(|name| bi.props.iter().position(|pr| pr.name == name));
+
+    if cycle {
+        let p_idx = cur_idx.unwrap_or(0);
+        let prop = &bi.props[p_idx];
+        let cur_val = blocks.get_prop(state, &prop.name).unwrap_or("");
+        let v_idx = prop.values.iter().position(|v| v == cur_val).unwrap_or(0);
+        let next_v_idx = if sneaking {
+            if v_idx == 0 { prop.values.len() - 1 } else { v_idx - 1 }
+        } else {
+            (v_idx + 1) % prop.values.len()
+        };
+        let next_val = &prop.values[next_v_idx];
+        let new_state = blocks.with_prop(state, &prop.name, next_val).unwrap_or(state);
+        // Vanilla `Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE`: set block state without neighbor updates.
+        g.dim_world_mut(dim).set_block(pos, new_state);
+        if let Some(p) = g.player(slot) {
+            let msg = Text::tr(
+                "item.minecraft.debug_stick.update",
+                vec![Text::plain(&prop.name), Text::plain(next_val)],
+            );
+            p.send(out::system_chat(&msg, true));
+        }
+        true
+    } else {
+        let next_p_idx = match cur_idx {
+            Some(i) => {
+                if sneaking {
+                    if i == 0 { bi.props.len() - 1 } else { i - 1 }
+                } else {
+                    (i + 1) % bi.props.len()
+                }
+            }
+            None => {
+                if sneaking { bi.props.len() - 1 } else { 0 }
+            }
+        };
+        let prop = &bi.props[next_p_idx];
+        let cur_val = blocks.get_prop(state, &prop.name).unwrap_or("");
+        let new_tag = specs::debug_stick_state_with(stack.patch.as_deref(), &bi.name, &prop.name);
+        if let Some(p) = g.player(slot) {
+            p.inv.slots[inv_slot].set_component_nbt(ids().debug_stick_state, new_tag);
+            let sid = p.inv.state_id;
+            let updated = p.inv.slots[inv_slot].clone();
+            p.send(out::container_slot(0, sid, inv_slot as i16, &updated));
+            let msg = Text::tr(
+                "item.minecraft.debug_stick.select",
+                vec![Text::plain(&prop.name), Text::plain(cur_val)],
+            );
+            p.send(out::system_chat(&msg, true));
+        }
+        true
+    }
+}
+
+/// Vanilla 26.3 `DataComponents.BLOCK_TRANSFORMER` runtime for custom-patched items
+/// (e.g. stick with `minecraft:block_transformer="minecraft:axe"`/`hoe`/`shovel`).
+/// Returns `Some(true)` if transformed, `Some(false)` if transformer was explicitly removed,
+/// or `None` to fall back to default `blocks::tools`.
+pub fn try_custom_block_transformer(
+    g: &mut Game,
+    slot: usize,
+    pos: rine_protocol::BlockPos,
+    face: u8,
+    inv_slot: usize,
+) -> Option<bool> {
+    use crate::components::specs::block_transformer_override;
+    let (dim, stack) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.dim, p.inv.slots[inv_slot].clone()))?;
+    let transformer = match block_transformer_override(stack.patch.as_deref()) {
+        ComponentOverride::Default => return None,
+        ComponentOverride::Removed => return Some(false),
+        ComponentOverride::Custom(id) => id,
+    };
+    let blocks = &rine_data::get().blocks;
+    let state = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    let bname = blocks.block_of(state).name.as_str();
+    let short_name = bname.strip_prefix("minecraft:").unwrap_or(bname);
+    let above_st = g.dim_world(dim).get_block(pos.x, pos.y + 1, pos.z);
+    let air_above = blocks.has(above_st, rine_data::blocks::flag::AIR);
+
+    let (new_state, sound, drop_roots, level_ev): (u16, &'static str, bool, Option<i32>) =
+        match transformer.as_str() {
+            "minecraft:shovel" => {
+                if face == 0 || !air_above {
+                    return Some(false);
+                }
+                let ok = matches!(
+                    short_name,
+                    "grass_block" | "dirt" | "podzol" | "coarse_dirt" | "mycelium" | "rooted_dirt"
+                );
+                if !ok {
+                    return Some(false);
+                }
+                (blocks.default_state("minecraft:dirt_path"), "minecraft:item.shovel.flatten", false, None)
+            }
+            "minecraft:hoe" => {
+                if short_name == "rooted_dirt" {
+                    (blocks.default_state("minecraft:dirt"), "minecraft:item.hoe.till", true, None)
+                } else {
+                    if face == 0 || !air_above {
+                        return Some(false);
+                    }
+                    let target = match short_name {
+                        "grass_block" | "dirt" | "dirt_path" => "minecraft:farmland",
+                        "coarse_dirt" => "minecraft:dirt",
+                        _ => return Some(false),
+                    };
+                    (blocks.default_state(target), "minecraft:item.hoe.till", false, None)
+                }
+            }
+            "minecraft:axe" => {
+                let stripped = format!("minecraft:stripped_{short_name}");
+                if let Some(base_st) = blocks.by_name.get(&stripped).map(|&id| blocks.blocks[id as usize].default_state as u16) {
+                    let final_st = blocks
+                        .get_prop(state, "axis")
+                        .and_then(|ax| blocks.with_prop(base_st, "axis", ax))
+                        .unwrap_or(base_st);
+                    (final_st, "minecraft:item.axe.strip", false, None)
+                } else if let Some(unwaxed) = short_name.strip_prefix("waxed_") {
+                    let full = format!("minecraft:{unwaxed}");
+                    let Some(&id) = blocks.by_name.get(&full) else {
+                        return Some(false);
+                    };
+                    let mut st = blocks.blocks[id as usize].default_state as u16;
+                    for pr in &blocks.block_of(state).props {
+                        if let Some(v) = blocks.get_prop(state, &pr.name) {
+                            st = blocks.with_prop(st, &pr.name, v).unwrap_or(st);
+                        }
+                    }
+                    (st, "minecraft:item.axe.wax_off", false, Some(3004))
+                } else {
+                    return Some(false);
+                }
+            }
+            _ => return Some(false),
+        };
+
+    if new_state == 0 {
+        return Some(false);
+    }
+    g.dim_world_mut(dim).set_block(pos, new_state);
+    super::redstone::placed_dim(g, dim, pos);
+    let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+    super::track::sound_near_dim(g, dim, sound, 4, at, 1.0, 1.0, None);
+    if let Some(ev_id) = level_ev {
+        let f = out::frame(out::level_event(ev_id, pos, 0));
+        g.send_chunk_viewers_dim(dim, rine_world::ChunkPos::new(pos.x >> 4, pos.z >> 4), &f);
+    }
+    if drop_roots {
+        if let Some(hr) = super::items::id("hanging_roots") {
+            entity::spawn_item_in(g, dim, [at[0], at[1] + 0.6, at[2]], [0.0, 0.1, 0.0], Stack::new(hr, 1), 10);
+        }
+    }
+    super::durability::wear(g, slot, inv_slot, 1);
+    Some(true)
+}
+
+/// Vanilla 26.3 `DataComponents.COMPOSTABLE` runtime on a composter block.
+/// Returns `Some(true)` if custom `compostable` consumed the item, `Some(false)` if explicitly
+/// removed/ineligible, or `None` to fall back to default `blocks::uses` composter table.
+pub fn try_custom_compost(
+    g: &mut Game,
+    slot: usize,
+    pos: rine_protocol::BlockPos,
+    inv_slot: usize,
+) -> Option<bool> {
+    use crate::components::specs::compostable_spec_override;
+    let (dim, gm, stack) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.dim, p.gamemode, p.inv.slots[inv_slot].clone()))?;
+    let spec = match compostable_spec_override(stack.patch.as_deref()) {
+        ComponentOverride::Default => return None,
+        ComponentOverride::Removed => return Some(false),
+        ComponentOverride::Custom(s) => s,
+    };
+    let blocks = &rine_data::get().blocks;
+    let state = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    if blocks.block_of(state).name != "minecraft:composter" {
+        return None;
+    }
+    let level: u8 = blocks
+        .get_prop(state, "level")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if level >= 8 {
+        return Some(false);
+    }
+    if level < 7 {
+        let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((pos.x as u64) << 16)
+            ^ ((pos.z as u64) << 32)
+            ^ (level as u64);
+        let r = entity::rand_f64(seed) as f32;
+        let add = spec.resolve_layers(level, r);
+        let new_level = (i32::from(level) + add).clamp(0, 7) as u8;
+        let changed = new_level != level;
+        if changed {
+            let ns = blocks
+                .with_prop(state, "level", &new_level.to_string())
+                .unwrap_or(state);
+            g.dim_world_mut(dim).set_block(pos, ns);
+            super::redstone::container_changed(g.dim_world_mut(dim), pos);
+            if new_level == 7 && dim == rine_world::DimensionId::Overworld {
+                super::redstone::schedule_tick(g, pos, 20, 0);
+            }
+        }
+        let f = out::frame(out::level_event(1500, pos, i32::from(changed)));
+        g.send_chunk_viewers_dim(dim, rine_world::ChunkPos::new(pos.x >> 4, pos.z >> 4), &f);
+        g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
+        if gm != 1 {
+            if let Some(p) = g.player(slot) {
+                let sl = &mut p.inv.slots[inv_slot];
+                sl.count -= 1;
+                if sl.count <= 0 {
+                    *sl = Stack::EMPTY;
+                }
+                let sid = p.inv.state_id;
+                let it = p.inv.slots[inv_slot].clone();
+                p.send(out::container_slot(0, sid, inv_slot as i16, &it));
+            }
+            super::track::equipment_changed(g, slot);
+        }
+    }
+    Some(true)
+}
+
+/// Collects all custom `minecraft:attribute_modifiers` entries active across a player's
+/// 6 equipment slots (`head`, `chest`, `legs`, `feet`, `mainhand`, `offhand`).
+/// Returns `(attribute_name, modifier_id, amount, operation_u8)`.
+pub fn collect_custom_attribute_modifiers(
+    armor: &[Stack; 4],
+    mainhand: &Stack,
+    offhand: &Stack,
+) -> Vec<(String, String, f64, u8)> {
+    use crate::components::specs::attribute_modifiers_override;
+    let slots: [(&str, &Stack); 6] = [
+        ("head", &armor[0]),
+        ("chest", &armor[1]),
+        ("legs", &armor[2]),
+        ("feet", &armor[3]),
+        ("mainhand", mainhand),
+        ("offhand", offhand),
+    ];
+    let mut out = Vec::new();
+    for (slot_name, st) in slots {
+        if st.is_empty() || st.patch.is_none() {
+            continue;
+        }
+        if let ComponentOverride::Custom(list) = attribute_modifiers_override(st.patch.as_deref()) {
+            for e in list {
+                if e.matches_slot(slot_name) {
+                    out.push((e.attribute, e.id, e.amount, e.operation as u8));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Applies custom `minecraft:attribute_modifiers` from the player's equipped items to `g.cs.effect`
+/// and sends `C_UPDATE_ATTRIBUTES` for any changed attribute.
+pub fn sync_custom_attribute_modifiers(g: &mut Game, slot: usize) {
+    use super::cmd::commands::effect;
+    use std::sync::{Mutex, OnceLock};
+    const PREFIX: &str = "rine:item_attr/";
+    static APPLIED: OnceLock<Mutex<ahash::AHashMap<i32, Vec<(usize, String)>>>> = OnceLock::new();
+
+    let Some((eid, armor, main, off)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+        (
+            p.eid,
+            [p.inv.slots[5].clone(), p.inv.slots[6].clone(), p.inv.slots[7].clone(), p.inv.slots[8].clone()],
+            p.inv.hotbar(p.held).clone(),
+            p.inv.slots[45].clone(),
+        )
+    }) else {
+        return;
+    };
+    let active = collect_custom_attribute_modifiers(&armor, &main, &off);
+    let mut dirty_attrs = Vec::new();
+    let prev = APPLIED
+        .get_or_init(|| Mutex::new(ahash::AHashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&eid))
+        .unwrap_or_default();
+    for (aidx, scoped_id) in prev {
+        if g.cs.effect.set_transient_mod(eid, aidx, &scoped_id, None, 0) && !dirty_attrs.contains(&aidx) {
+            dirty_attrs.push(aidx);
+        }
+    }
+    fn attr_index_of(short: &str) -> Option<usize> {
+        const NAMES: [&str; 40] = [
+            "max_health", "knockback_resistance", "movement_speed", "armor", "armor_toughness",
+            "max_absorption", "step_height", "scale", "gravity", "safe_fall_distance",
+            "fall_damage_multiplier", "jump_strength", "entity_interaction_range", "oxygen_bonus",
+            "burning_time", "explosion_knockback_resistance", "water_movement_efficiency",
+            "movement_efficiency", "attack_knockback", "camera_distance", "waypoint_transmit_range",
+            "bounciness", "air_drag_modifier", "friction_modifier", "name_tag_distance",
+            "below_name_distance", "attack_damage", "attack_speed", "luck", "block_interaction_range",
+            "block_break_speed", "submerged_mining_speed", "sneaking_speed", "mining_efficiency",
+            "sweeping_damage_ratio", "waypoint_receive_range", "flying_speed", "follow_range",
+            "spawn_reinforcements", "tempt_range",
+        ];
+        NAMES.iter().position(|&n| n == short)
+    }
+    let mut next_applied = Vec::with_capacity(active.len());
+    for (attr, id, amount, op) in active {
+        let short = attr.strip_prefix("minecraft:").unwrap_or(&attr);
+        if let Some(aidx) = attr_index_of(short) {
+            let scoped_id = format!("{PREFIX}{id}");
+            if g.cs.effect.set_transient_mod(eid, aidx, &scoped_id, Some(amount), op) && !dirty_attrs.contains(&aidx) {
+                dirty_attrs.push(aidx);
+            }
+            next_applied.push((aidx, scoped_id));
+        }
+    }
+    if !next_applied.is_empty() {
+        if let Ok(mut m) = APPLIED.get_or_init(|| Mutex::new(ahash::AHashMap::new())).lock() {
+            m.insert(eid, next_applied);
+        }
+    }
+    for aidx in dirty_attrs {
+        effect::sync_attr(g, eid, aidx);
+    }
+}
+
+/// Vanilla `Player.cannotAttackWithItem` (`minecraft:minimum_attack_charge`).
+pub fn cannot_attack_with_held(g: &Game, slot: usize, stack: &Stack, tolerance: i32) -> bool {
+    let Some(p) = g.players.get(slot).and_then(|o| o.as_ref()) else {
+        return false;
+    };
+    let spd = g
+        .cs
+        .effect
+        .attr_value(p.eid, super::cmd::commands::effect::ATTR_ATTACK_SPEED);
+    let delay = if spd > 0.0 { (20.0 / spd) as f32 } else { 5.0 };
+    crate::components::specs::cannot_attack_with_stack(
+        stack.item,
+        stack.patch.as_deref(),
+        p.attack_ticks as i32,
+        delay,
+        tolerance,
+    )
+}
+
+/// Vanilla `ItemStack.getDamageSource` (`minecraft:damage_type`).
+#[inline]
+pub fn effective_attack_damage_type(stack: &Stack) -> Option<String> {
+    crate::components::specs::weapon_damage_type(stack.item, stack.patch.as_deref())
+}
+
+/// Vanilla `EnderMan.isLookingAtMe` disguise check (`carved_pumpkin` in head slot).
+#[inline]
+pub fn is_enderman_disguise(helmet: &Stack) -> bool {
+    if helmet.is_empty() {
+        return false;
+    }
+    rine_data::get()
+        .items
+        .get(helmet.item)
+        .is_some_and(|i| i.name == "minecraft:carved_pumpkin")
+}
+
+/// Vanilla `LivingEntity.getVisibilityPercent` helmet factor (`minecraft:mob_visibility` + mob heads).
+#[inline]
+pub fn mob_visibility_factor(helmet: &Stack, targeting_mob: &str) -> f32 {
+    if helmet.is_empty() {
+        return 1.0;
+    }
+    crate::components::specs::effective_mob_visibility(helmet.item, helmet.patch.as_deref(), targeting_mob)
+}
+
+// ------------------------------------------------------------------ Wave 4: Enchantments, Potions, Equipment & Special Items
+
+/// Vanilla `frost_walker.json` (`ReplaceDisk`): freezes still water at `y - 1` into `frosted_ice[age=0]`
+/// in radius `min(16, 2 + level)` when player is on ground and not riding a vehicle.
+pub fn frost_walker_tick(g: &mut Game, slot: usize) -> usize {
+    static IDS: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
+    let Some((eid, dim, pos, lvl)) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| {
+        if !p.on_ground || p.inv.slots[8].is_empty() { return None; }
+        let lvl = crate::item_use::enchantment_level(&p.inv.slots[8], "frost_walker") as i32;
+        (lvl > 0).then_some((p.eid, p.dim, p.pos, lvl))
+    }) else {
+        return 0;
+    };
+    if g.entities.passengers.values().any(|ps| ps.contains(&eid)) { return 0; }
+    let blocks = &rine_data::get().blocks;
+    let &(still_water, frosted_ice) = IDS.get_or_init(|| {
+        let w = blocks.default_state("minecraft:water");
+        (blocks.with_prop(w, "level", "0").unwrap_or(w), blocks.default_state("minecraft:frosted_ice"))
+    });
+    if frosted_ice == 0 { return 0; }
+    let radius = (2 + lvl).min(16);
+    let r_sq = radius * radius;
+    let (cx, cy, cz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+    let mut frozen = 0usize;
+    let mut seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((cx as u64) << 16) ^ (cz as u64);
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            if dx * dx + dz * dz > r_sq { continue; }
+            let (bx, bz) = (cx + dx, cz + dz);
+            if !g.dim_world(dim).is_loaded(bx, bz) { continue; }
+            let below = g.dim_world(dim).get_block(bx, cy - 1, bz);
+            let above = g.dim_world(dim).get_block(bx, cy, bz);
+            if below != still_water || !blocks.has(above, rine_data::blocks::flag::AIR) { continue; }
+            let bp = rine_protocol::BlockPos::new(bx, cy - 1, bz);
+            g.dim_world_mut(dim).set_block(bp, frosted_ice);
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let melt_delay = 60 + ((seed >> 32) % 61) as u32;
+            if dim == rine_world::DimensionId::Overworld { super::redstone::schedule_tick(g, bp, melt_delay, 0); }
+            frozen += 1;
+        }
+    }
+    frozen
+}
+
+/// Vanilla `frost_walker.json` (`damage_immunity` for `#minecraft:burn_from_stepping` / `magma_block`).
+#[inline]
+pub fn frost_walker_immune_to_magma(boots: &Stack) -> bool {
+    !boots.is_empty() && crate::item_use::enchantment_level(boots, "frost_walker") > 0
+}
+
+/// Vanilla `soul_speed.json` (`LivingEntity.tryAddSoulSpeed`):
+/// applies `0.0405 + 0.0105 * (lvl - 1)` to `movement_speed` and `+1.0` to `movement_efficiency`
+/// on `soul_sand`/`soul_soil`, with 4% durability wear per moved block and soul particles/sound.
+pub fn soul_speed_tick(g: &mut Game, slot: usize, moved_block: bool) -> bool {
+    use super::cmd::commands::effect;
+    const MOD_ID: &str = "minecraft:enchantment.soul_speed";
+    const ATTR_MOVEMENT_EFFICIENCY: usize = 17;
+    static SOUL_IDS: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
+    let Some((eid, dim, pos, on_ground, flying, lvl)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+        let lvl = if p.inv.slots[8].is_empty() { 0 } else { crate::item_use::enchantment_level(&p.inv.slots[8], "soul_speed") as i32 };
+        (p.eid, p.dim, p.pos, p.on_ground, p.flying, lvl)
+    }) else {
+        return false;
+    };
+    let riding = g.entities.passengers.values().any(|ps| ps.contains(&eid));
+    let blocks = &rine_data::get().blocks;
+    let &(soul_sand, soul_soil) = SOUL_IDS.get_or_init(|| {
+        (blocks.block("minecraft:soul_sand").map_or(u16::MAX, |b| b.id as u16), blocks.block("minecraft:soul_soil").map_or(u16::MAX, |b| b.id as u16))
+    });
+    let (bx, by, bz) = (pos[0].floor() as i32, (pos[1] - 0.500001).floor() as i32, pos[2].floor() as i32);
+    let on_soul = g.dim_world(dim).is_loaded(bx, bz) && {
+        let bid = blocks.state(g.dim_world(dim).get_block(bx, by, bz)).block;
+        bid == soul_sand || bid == soul_soil
+    };
+    let active = lvl > 0 && !flying && !riding && on_soul;
+    let should_clear = lvl == 0 || flying || riding || (on_ground && !on_soul);
+    if active {
+        let bonus = 0.0405 + 0.0105 * (lvl - 1) as f64;
+        let d1 = g.cs.effect.set_transient_mod(eid, effect::ATTR_MOVEMENT_SPEED, MOD_ID, Some(bonus), 0);
+        let d2 = g.cs.effect.set_transient_mod(eid, ATTR_MOVEMENT_EFFICIENCY, MOD_ID, Some(1.0), 0);
+        if d1 { effect::sync_attr(g, eid, effect::ATTR_MOVEMENT_SPEED); }
+        if d2 { effect::sync_attr(g, eid, ATTR_MOVEMENT_EFFICIENCY); }
+        if moved_block && on_ground {
+            let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
+            if entity::rand_f64(seed) < 0.04 { super::durability::wear(g, slot, 8, 1); }
+            if g.tick % 5 == 0 && entity::rand_f64(seed ^ 0x5555) < 0.35 {
+                super::track::sound_near_dim(g, dim, "minecraft:particle.soul_escape", super::survival::SOUND_PLAYERS, pos, 0.6, 0.8, None);
+            }
+        }
+        true
+    } else {
+        if should_clear {
+            let d1 = g.cs.effect.set_transient_mod(eid, effect::ATTR_MOVEMENT_SPEED, MOD_ID, None, 0);
+            let d2 = g.cs.effect.set_transient_mod(eid, ATTR_MOVEMENT_EFFICIENCY, MOD_ID, None, 0);
+            if d1 { effect::sync_attr(g, eid, effect::ATTR_MOVEMENT_SPEED); }
+            if d2 { effect::sync_attr(g, eid, ATTR_MOVEMENT_EFFICIENCY); }
+        }
+        false
+    }
+}
+
+/// Vanilla `Arrow.setEffectsFromItem`: extracts scaled status effects from a `tipped_arrow`
+/// (applying `potion_duration_scale`, default `0.125` = 1/8 duration, plus custom effects).
+pub fn tipped_arrow_effects(stack: &Stack) -> Vec<crate::components::potion::ResolvedEffect> {
+    if stack.is_empty() {
+        return Vec::new();
+    }
+    let (contents, scale) = stack.potion_contents();
+    let eff_scale = if stack.component_nbt(crate::components::ids().potion_duration_scale).is_some() {
+        scale
+    } else if rine_data::get().items.get(stack.item).is_some_and(|i| i.name == "minecraft:tipped_arrow") {
+        0.125
+    } else {
+        scale
+    };
+    let mut out = Vec::new();
+    contents.collect_scaled(eff_scale, &mut out);
+    out
+}
+
+/// Vanilla `KnowledgeBookItem.use`: reads `minecraft:recipes`, consumes 1 book in survival/adventure,
+/// validates recipe keys against `recipe_book::catalog()`, unlocks them in `book`, awards `ITEM_USED`,
+/// and returns the `C_RECIPE_BOOK_ADD` packet to send to the player.
+pub fn use_knowledge_book(
+    g: &mut Game,
+    slot: usize,
+    inv_slot: usize,
+    book: &mut crate::components::recipe_book::ServerRecipeBook,
+) -> Option<bytes::BytesMut> {
+    let (gm, stack) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.gamemode, p.inv.slots[inv_slot].clone()))?;
+    if stack.is_empty()
+        || !rine_data::get()
+            .items
+            .get(stack.item)
+            .is_some_and(|i| i.name == "minecraft:knowledge_book")
+    {
+        return None;
+    }
+    let keys = crate::components::specs::recipes_component(stack.patch.as_deref());
+    if gm != 1 {
+        if let Some(p) = g.player(slot) {
+            let sl = &mut p.inv.slots[inv_slot];
+            sl.count -= 1;
+            if sl.count <= 0 {
+                *sl = Stack::EMPTY;
+            }
+            let sid = p.inv.state_id;
+            let it = p.inv.slots[inv_slot].clone();
+            p.send(out::container_slot(0, sid, inv_slot as i16, &it));
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let cat = crate::components::recipe_book::catalog();
+    for k in &keys {
+        if cat.id_of(k).is_none() {
+            return None;
+        }
+    }
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let (_, pkt) = book.award_recipe_keys(&key_refs, true);
+    g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
+    pkt
+}
+
+/// Vanilla `Wolf.actuallyHurt` (`wolf_armor` absorbs non-bypassing damage, takes `ceil(damage)` wear up to 64).
+/// Returns `(remaining_hp_damage, crack_level_0_to_3, armor_broke)`.
+pub fn wolf_armor_absorb_damage(armor: &mut Stack, damage: f32, bypasses_armor: bool) -> (f32, u8, bool) {
+    if armor.is_empty() || bypasses_armor || damage <= 0.0 {
+        return (damage, 0, false);
+    }
+    let max_d = super::durability::effective_max_damage(armor).max(64);
+    let wear = damage.ceil() as i32;
+    let next = armor.damage as i32 + wear;
+    if next >= max_d {
+        *armor = Stack::EMPTY;
+        return (0.0, 3, true);
+    }
+    armor.damage = next as u16;
+    let rem_frac = (max_d - next) as f32 / max_d as f32;
+    let crack = if rem_frac < 0.25 { 3 } else if rem_frac < 0.5 { 2 } else if rem_frac < 0.75 { 1 } else { 0 };
+    (0.0, crack, false)
+}
+
+/// Vanilla `Wolf.mobInteract`: repairs `wolf_armor` by 8 durability using 1 `armadillo_scute`.
+#[inline]
+pub fn wolf_armor_repair_scute(armor: &mut Stack) -> bool {
+    if armor.is_empty() || armor.damage == 0 {
+        return false;
+    }
+    armor.damage = armor.damage.saturating_sub(8);
+    true
+}
+
+/// Vanilla armor defense points for `horse_armor` and 26.3 `nautilus_armor`.
+#[inline]
+pub fn mount_armor_defense(stack: &Stack) -> f32 {
+    let Some(info) = rine_data::get().items.get(stack.item) else {
+        return 0.0;
+    };
+    let short = info.name.strip_prefix("minecraft:").unwrap_or(info.name.as_str());
+    match short {
+        "leather_horse_armor" => 3.0,
+        "copper_horse_armor" | "copper_nautilus_armor" => 4.0,
+        "iron_horse_armor" | "iron_nautilus_armor" => 5.0,
+        "golden_horse_armor" | "golden_nautilus_armor" => 7.0,
+        "diamond_horse_armor" | "diamond_nautilus_armor" => 11.0,
+        "netherite_horse_armor" | "netherite_nautilus_armor" => 19.0,
+        _ => 0.0,
+    }
+}
+
+/// Vanilla 26.3 `Items.*_HARNESS` check for `happy_ghast`.
+#[inline]
+pub fn harness_color(item_id: u32) -> Option<&'static str> {
+    let name = rine_data::get().items.get(item_id)?.name.as_str();
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    let prefix = short.strip_suffix("_harness")?;
+    crate::components::DYE_COLORS.iter().copied().find(|&c| c == prefix)
+}
+
+/// Vanilla `Leashable.tickLeash`: returns `(pull_delta_vel, leash_snapped)`.
+/// Breaks at distance > 10.0 blocks; applies elastic pull above 6.0 blocks.
+#[inline]
+pub fn leash_tension_step(holder_pos: [f64; 3], mob_pos: [f64; 3]) -> ([f64; 3], bool) {
+    let dx = holder_pos[0] - mob_pos[0];
+    let dy = holder_pos[1] - mob_pos[1];
+    let dz = holder_pos[2] - mob_pos[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist > 10.0 {
+        return ([0.0; 3], true);
+    }
+    if dist > 6.0 {
+        let f = (dist - 6.0) / dist;
+        let scale = 0.08 * f;
+        return ([dx * scale, dy * scale, dz * scale], false);
+    }
+    ([0.0; 3], false)
+}
+
+/// Vanilla `Saddleable` / `EntityTypeTags.CAN_EQUIP_SADDLE`.
+#[inline]
+pub fn can_saddle_mob(mob_short: &str, is_baby: bool) -> bool {
+    !is_baby
+        && matches!(
+            mob_short,
+            "pig" | "strider" | "horse" | "donkey" | "mule" | "camel" | "nautilus" | "zombie_nautilus" | "skeleton_horse" | "zombie_horse"
+        )
+}
+
+/// Vanilla `NameTagItem.interactLivingEntity`: applies `custom_name` from a renamed `name_tag`
+/// to a mob and sets `persistence_required = true`.
+pub fn apply_name_tag(stack: &Stack) -> Option<rine_protocol::nbt::Tag> {
+    let is_tag = rine_data::get()
+        .items
+        .get(stack.item)
+        .is_some_and(|i| i.name == "minecraft:name_tag");
+    if !is_tag {
+        return None;
+    }
+    stack.component_nbt(crate::components::ids().custom_name).cloned()
+}
+
+/// Vanilla `FoodOnAStickItem.use`: returns `Some((durability_wear, fishing_rod_id))` when
+/// using `carrot_on_a_stick` on a `pig` (wear 7) or `warped_fungus_on_a_stick` on a `strider` (wear 1).
+#[inline]
+pub fn food_on_a_stick_boost(item_id: u32, mount_short: &str) -> Option<(i32, u32)> {
+    let name = rine_data::get().items.get(item_id)?.name.as_str();
+    let wear = match (name, mount_short) {
+        ("minecraft:carrot_on_a_stick", "pig") => 7,
+        ("minecraft:warped_fungus_on_a_stick", "strider") => 1,
+        _ => return None,
+    };
+    let rod = super::items::id("fishing_rod").unwrap_or(0);
+    Some((wear, rod))
+}
+
+/// Vanilla 26.3 flower -> `SuspiciousStewEffects` mapping for brown mooshroom feeding (`MushroomCow.mobInteract`).
+pub fn flower_suspicious_stew_effect(item_id: u32) -> Option<(&'static str, i32)> {
+    let name = rine_data::get().items.get(item_id)?.name.as_str();
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    Some(match short {
+        "dandelion" | "golden_dandelion" | "blue_orchid" => ("minecraft:saturation", 7),
+        "poppy" | "torchflower" => ("minecraft:night_vision", 100),
+        "allium" => ("minecraft:fire_resistance", 60),
+        "azure_bluet" | "open_eyeblossom" => ("minecraft:blindness", 220),
+        "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" => ("minecraft:weakness", 140),
+        "oxeye_daisy" => ("minecraft:regeneration", 140),
+        "cornflower" => ("minecraft:jump_boost", 100),
+        "lily_of_the_valley" => ("minecraft:poison", 220),
+        "wither_rose" => ("minecraft:wither", 140),
+        "closed_eyeblossom" => ("minecraft:nausea", 140),
+        _ => return None,
+    })
+}
+
+/// Builds a `suspicious_stew` stack carrying `minecraft:suspicious_stew_effects`.
+pub fn make_suspicious_stew(effect_id: &str, duration_ticks: i32) -> Stack {
+    use rine_protocol::nbt::Tag;
+    let Some(stew_id) = super::items::id("suspicious_stew") else {
+        return Stack::EMPTY;
+    };
+    let mut s = Stack::new(stew_id, 1);
+    s.set_component_nbt(
+        crate::components::ids().suspicious_stew_effects,
+        Tag::List(vec![Tag::compound()
+            .with("id", Tag::String(effect_id.to_string()))
+            .with("duration", Tag::Int(duration_ticks))]),
+    );
+    s
+}
+
+/// Vanilla `FlintAndSteelItem.useOn` / `FireChargeItem.useOn` for campfires, candles, and candle cakes.
+pub fn try_ignite_lightable_block(
+    g: &mut Game,
+    dim: rine_world::DimensionId,
+    pos: rine_protocol::BlockPos,
+    is_fire_charge: bool,
+) -> bool {
+    let blocks = &rine_data::get().blocks;
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    let bname = blocks.block_of(st).name.as_str();
+    let short = bname.strip_prefix("minecraft:").unwrap_or(bname);
+    let is_lightable = short == "campfire"
+        || short == "soul_campfire"
+        || short.ends_with("candle")
+        || short.ends_with("candle_cake");
+    if !is_lightable || blocks.get_prop(st, "lit") != Some("false") || blocks.get_prop(st, "waterlogged") == Some("true") {
+        return false;
+    }
+    let Some(lit) = blocks.with_prop(st, "lit", "true") else {
+        return false;
+    };
+    g.dim_world_mut(dim).set_block(pos, lit);
+    let snd = if is_fire_charge { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" };
+    super::track::sound_near_dim(
+        g,
+        dim,
+        snd,
+        4,
+        [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5],
+        1.0,
+        1.0,
+        None,
+    );
+    true
+}
+
+/// Vanilla `ShearsItem` block interactions: pumpkin carving, full beehive/bee_nest honeycomb harvest,
+/// and `GrowingPlantHeadBlock` tip cropping (`kelp`, `weeping_vines`, `twisting_vines`, `cave_vines`).
+pub fn try_shear_block(
+    g: &mut Game,
+    slot: usize,
+    pos: rine_protocol::BlockPos,
+    face: u8,
+    inv_slot: usize,
+) -> bool {
+    let Some((dim, stack)) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.dim, p.inv.slots[inv_slot].clone()))
+    else {
+        return false;
+    };
+    if stack.is_empty() || !rine_data::get().items.get(stack.item).is_some_and(|i| i.name == "minecraft:shears") {
+        return false;
+    }
+    let blocks = &rine_data::get().blocks;
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    let bname = blocks.block_of(st).name.as_str();
+    let short = bname.strip_prefix("minecraft:").unwrap_or(bname);
+    let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+
+    if short == "pumpkin" {
+        let facing = match face {
+            2 => "north",
+            3 => "south",
+            4 => "west",
+            5 => "east",
+            _ => "north",
+        };
+        let carved = blocks
+            .with_prop(blocks.default_state("minecraft:carved_pumpkin"), "facing", facing)
+            .unwrap_or_else(|| blocks.default_state("minecraft:carved_pumpkin"));
+        g.dim_world_mut(dim).set_block(pos, carved);
+        if let Some(seeds) = super::items::id("pumpkin_seeds") {
+            entity::spawn_item_in(g, dim, [at[0], at[1] + 0.6, at[2]], [0.0, 0.1, 0.0], Stack::new(seeds, 4), 10);
+        }
+        super::track::sound_near_dim(g, dim, "minecraft:block.pumpkin.carve", 4, at, 1.0, 1.0, None);
+        super::durability::wear(g, slot, inv_slot, 1);
+        return true;
+    }
+    if (short == "beehive" || short == "bee_nest") && blocks.get_prop(st, "honey_level") == Some("5") {
+        if let Some(empty_hive) = blocks.with_prop(st, "honey_level", "0") {
+            g.dim_world_mut(dim).set_block(pos, empty_hive);
+            if let Some(comb) = super::items::id("honeycomb") {
+                entity::spawn_item_in(g, dim, [at[0], at[1] + 0.6, at[2]], [0.0, 0.1, 0.0], Stack::new(comb, 3), 10);
+            }
+            super::track::sound_near_dim(g, dim, "minecraft:block.beehive.shear", 4, at, 1.0, 1.0, None);
+            super::durability::wear(g, slot, inv_slot, 1);
+            return true;
+        }
+    }
+    if matches!(short, "kelp" | "weeping_vines" | "twisting_vines" | "cave_vines") {
+        if blocks.get_prop(st, "age") != Some("25") {
+            if let Some(capped) = blocks.with_prop(st, "age", "25") {
+                g.dim_world_mut(dim).set_block(pos, capped);
+                super::track::sound_near_dim(g, dim, "minecraft:block.growing_plant.crop", 4, at, 1.0, 1.0, None);
+                super::durability::wear(g, slot, inv_slot, 1);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Vanilla `BoneMealItem` extended cases: tall flowers, rooted_dirt, mangrove_leaves,
+/// moss_block, pink_petals/wildflowers/leaf_litter, and underwater seagrass (`growWaterPlant`).
+pub fn try_bonemeal_extended(
+    g: &mut Game,
+    slot: usize,
+    pos: rine_protocol::BlockPos,
+    inv_slot: usize,
+) -> bool {
+    let Some((dim, gm, stack)) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.dim, p.gamemode, p.inv.slots[inv_slot].clone()))
+    else {
+        return false;
+    };
+    if stack.is_empty() || !rine_data::get().items.get(stack.item).is_some_and(|i| i.name == "minecraft:bone_meal") {
+        return false;
+    }
+    let blocks = &rine_data::get().blocks;
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    let bname = blocks.block_of(st).name.as_str();
+    let short = bname.strip_prefix("minecraft:").unwrap_or(bname);
+    let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+
+    let mut applied = false;
+    if matches!(short, "sunflower" | "lilac" | "rose_bush" | "peony") {
+        if let Some(item_id) = super::items::id(short) {
+            entity::spawn_item_in(g, dim, at, [0.0, 0.1, 0.0], Stack::new(item_id, 1), 10);
+            applied = true;
+        }
+    } else if short == "rooted_dirt" {
+        let below = pos.offset(0, -1, 0);
+        if blocks.has(g.dim_world(dim).get_block(below.x, below.y, below.z), rine_data::blocks::flag::AIR) {
+            let hr = blocks.default_state("minecraft:hanging_roots");
+            if hr != 0 {
+                g.dim_world_mut(dim).set_block(below, hr);
+                applied = true;
+            }
+        }
+    } else if short == "mangrove_leaves" {
+        let below = pos.offset(0, -1, 0);
+        if blocks.has(g.dim_world(dim).get_block(below.x, below.y, below.z), rine_data::blocks::flag::AIR) {
+            let prop = blocks
+                .with_prop(blocks.default_state("minecraft:mangrove_propagule"), "hanging", "true")
+                .unwrap_or_else(|| blocks.default_state("minecraft:mangrove_propagule"));
+            if prop != 0 {
+                g.dim_world_mut(dim).set_block(below, prop);
+                applied = true;
+            }
+        }
+    } else if matches!(short, "pink_petals" | "wildflowers") {
+        let cur: u8 = blocks.get_prop(st, "flower_amount").and_then(|s| s.parse().ok()).unwrap_or(1);
+        if cur < 4 {
+            if let Some(ns) = blocks.with_prop(st, "flower_amount", &(cur + 1).to_string()) {
+                g.dim_world_mut(dim).set_block(pos, ns);
+                applied = true;
+            }
+        } else if let Some(item_id) = super::items::id(short) {
+            entity::spawn_item_in(g, dim, at, [0.0, 0.1, 0.0], Stack::new(item_id, 1), 10);
+            applied = true;
+        }
+    } else if short == "moss_block" {
+        let moss = blocks.default_state("minecraft:moss_block");
+        let carpet = blocks.default_state("minecraft:moss_carpet");
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let p = pos.offset(dx, 0, dz);
+                let s = g.dim_world(dim).get_block(p.x, p.y, p.z);
+                let sn = blocks.block_of(s).name.as_str();
+                if matches!(sn, "minecraft:stone" | "minecraft:dirt" | "minecraft:grass_block" | "minecraft:deepslate") {
+                    g.dim_world_mut(dim).set_block(p, moss);
+                    applied = true;
+                }
+                let up = p.offset(0, 1, 0);
+                if (dx != 0 || dz != 0)
+                    && blocks.has(g.dim_world(dim).get_block(up.x, up.y, up.z), rine_data::blocks::flag::AIR)
+                    && carpet != 0
+                {
+                    g.dim_world_mut(dim).set_block(up, carpet);
+                    applied = true;
+                }
+            }
+        }
+    } else {
+        // `BoneMealItem.growWaterPlant`: underwater seagrass growth when clicking solid underwater block.
+        let above = pos.offset(0, 1, 0);
+        let ast = g.dim_world(dim).get_block(above.x, above.y, above.z);
+        if blocks.block_of(ast).name == "minecraft:water" && blocks.get_prop(ast, "level") == Some("0") {
+            let sg = blocks.default_state("minecraft:seagrass");
+            if sg != 0 {
+                g.dim_world_mut(dim).set_block(above, sg);
+                applied = true;
+            }
+        }
+    }
+
+    if applied {
+        let ev = out::frame(out::level_event(1505, pos, 15));
+        g.send_chunk_viewers_dim(dim, rine_world::ChunkPos::new(pos.x >> 4, pos.z >> 4), &ev);
+        if gm != 1 {
+            if let Some(p) = g.player(slot) {
+                let sl = &mut p.inv.slots[inv_slot];
+                sl.count -= 1;
+                if sl.count <= 0 {
+                    *sl = Stack::EMPTY;
+                }
+                let sid = p.inv.state_id;
+                let it = p.inv.slots[inv_slot].clone();
+                p.send(out::container_slot(0, sid, inv_slot as i16, &it));
+            }
+        }
+    }
+    applied
+}
+
+/// Vanilla `WrittenBookItem.resolveBookComponents` + `WrittenBookContent` limits
+/// (title <= 32 chars, <= 100 pages; resolves `{"selector":"@p"}` / `@s` on open and marks `resolved: true`).
+pub fn resolve_written_book(stack: &mut Stack, player_name: &str) -> bool {
+    use rine_protocol::nbt::Tag;
+    let cid = crate::components::ids().written_book_content;
+    let Some(tag) = stack.component_nbt(cid).cloned() else {
+        return false;
+    };
+    if tag.get_bool_or("resolved", false) {
+        return false;
+    }
+    let mut next = tag.clone();
+    if let Some(Tag::List(pages)) = tag.get("pages") {
+        let mut resolved_pages = Vec::with_capacity(pages.len().min(100));
+        for page in pages.iter().take(100) {
+            let resolve_str = |s: &str| -> String {
+                if s.contains("\"selector\"") && (s.contains("\"@p\"") || s.contains("\"@s\"")) {
+                    format!("{{\"text\":\"{player_name}\"}}")
+                } else {
+                    s.to_string()
+                }
+            };
+            let new_page = match page {
+                Tag::String(s) => Tag::String(resolve_str(s)),
+                Tag::Compound(_) => {
+                    let mut c = page.clone();
+                    if let Some(raw) = page.get_str("raw") {
+                        c.put("raw", Tag::String(resolve_str(raw)));
+                    }
+                    c
+                }
+                other => other.clone(),
+            };
+            resolved_pages.push(new_page);
+        }
+        next.put("pages", Tag::List(resolved_pages));
+    }
+    next.put("resolved", Tag::bool(true));
+    stack.set_component_nbt(cid, next);
+    true
+}
+
+/// Validates Vanilla `WrittenBookContent` title (<= 32 chars) and page count (<= 100).
+#[inline]
+pub fn validate_written_book_limits(title: &str, page_count: usize) -> bool {
+    title.chars().count() <= 32 && page_count <= 100
+}
+
+/// Vanilla `EyeOfEnder.signalTo`: returns `survive_after_death` (80% drop item, 20% shatter).
+#[inline]
+pub fn ender_eye_survives_after_death(seed: u64) -> bool {
+    (entity::rand_f64(seed) * 5.0) as i32 > 0
+}
+
+/// Vanilla `EyeOfEnder.signalTo` initial horizontal direction vector toward `stronghold_xz`.
+#[inline]
+pub fn ender_eye_direction(from: [f64; 3], stronghold_xz: [f64; 2]) -> [f64; 3] {
+    let dx = stronghold_xz[0] - from[0];
+    let dz = stronghold_xz[1] - from[2];
+    let dist = (dx * dx + dz * dz).sqrt();
+    if dist <= 1e-6 {
+        [0.0, 0.1, 0.0]
+    } else {
+        let step = dist.min(12.0) / dist;
+        [dx * step * 0.04, 0.15, dz * step * 0.04]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,5 +1732,251 @@ mod tests {
         assert!(active.iter().any(|e| e.id == "minecraft:saturation" && e.dur == 7));
         assert!(active.iter().any(|e| e.id == "minecraft:night_vision" && e.dur == 100));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_game(tag: &str) -> (Game, i32, [i32; 3]) {
+        let mut g = crate::game::redstone::game_tests::setup(tag);
+        let (_in_tx, in_rx) = crossbeam_channel::unbounded();
+        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let np = crate::net::NewPlayer {
+            name: "Tester".into(), uuid: uuid::Uuid::new_v4(), properties: Vec::new(), info: crate::net::ClientInfo::default(),
+            inbound: in_rx, outbound: out_tx, alive: Arc::new(AtomicBool::new(true)), backlog: Arc::new(AtomicUsize::new(0)),
+            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)), saved: None,
+        };
+        let eid = g.alloc_eid();
+        let px = g.spawn[0].floor() + 0.5;
+        let pz = g.spawn[2].floor() + 0.5;
+        let mut p = crate::game::player::Player::new(np, 0, eid, [px, 64.0, pz], 0, 8);
+        p.on_ground = true;
+        g.by_eid.insert(eid, 0);
+        g.players.push(Some(p));
+        (g, eid, [px.floor() as i32, 64, pz.floor() as i32])
+    }
+
+    #[test]
+    fn wave1_and_wave3_components_and_containers_runtime() {
+        let (mut g, eid, org) = make_test_game("wave13");
+        let c = crate::components::ids();
+        let items = &rine_data::get().items;
+        let blocks = &rine_data::get().blocks;
+        let bp = rine_protocol::BlockPos::new(org[0] + 2, org[1], org[2] + 2);
+
+        // 1. DebugStickItem (creative + op selects and cycles oak_stairs properties)
+        let stairs = blocks.default_state("minecraft:oak_stairs");
+        g.world.set_block(bp, stairs);
+        if let Some(p) = g.player(0) {
+            p.gamemode = 1;
+            p.op = true;
+            p.inv.slots[36] = Stack::new(items.by_name("debug_stick").unwrap().id, 1);
+        }
+        assert!(debug_stick_interact(&mut g, 0, bp, false, 36));
+        let selected = crate::components::specs::debug_stick_selected_prop(
+            g.player(0).unwrap().inv.slots[36].patch.as_deref(),
+            "minecraft:oak_stairs",
+        );
+        assert!(selected.is_some());
+        let before_st = g.world.get_block(bp.x, bp.y, bp.z);
+        assert!(debug_stick_interact(&mut g, 0, bp, true, 36));
+        assert_ne!(g.world.get_block(bp.x, bp.y, bp.z), before_st);
+
+        // 2. Custom block_transformer on stick (axe strips oak_log)
+        g.world.set_block(bp, blocks.default_state("minecraft:oak_log"));
+        let mut axe_stick = Stack::new(items.by_name("stick").unwrap().id, 1);
+        axe_stick.set_component_nbt(c.block_transformer, Tag::String("minecraft:axe".into()));
+        g.player(0).unwrap().inv.slots[36] = axe_stick;
+        assert_eq!(try_custom_block_transformer(&mut g, 0, bp, 1, 36), Some(true));
+        assert_eq!(blocks.block_of(g.world.get_block(bp.x, bp.y, bp.z)).name, "minecraft:stripped_oak_log");
+
+        // 3. Custom compostable on stick raises composter by 2 layers
+        g.world.set_block(bp, blocks.default_state("minecraft:composter"));
+        let mut comp_stick = Stack::new(items.by_name("stick").unwrap().id, 2);
+        comp_stick.set_component_nbt(c.compostable, Tag::compound().with("layers", Tag::Int(2)));
+        g.player(0).unwrap().gamemode = 0;
+        g.player(0).unwrap().inv.slots[36] = comp_stick;
+        assert_eq!(try_custom_compost(&mut g, 0, bp, 36), Some(true));
+        assert_eq!(blocks.get_prop(g.world.get_block(bp.x, bp.y, bp.z), "level"), Some("2"));
+
+        // 4. Custom attribute_modifiers synced to g.cs.effect
+        let mut dmg_stick = Stack::new(items.by_name("stick").unwrap().id, 1);
+        dmg_stick.set_component_nbt(
+            c.attribute_modifiers,
+            Tag::List(vec![Tag::compound()
+                .with("type", Tag::String("minecraft:attack_damage".into()))
+                .with("id", Tag::String("custom:big_stick".into()))
+                .with("amount", Tag::Double(9.0))
+                .with("operation", Tag::String("add_value".into()))
+                .with("slot", Tag::String("mainhand".into()))]),
+        );
+        g.player(0).unwrap().inv.slots[36] = dmg_stick;
+        sync_custom_attribute_modifiers(&mut g, 0);
+        let dmg_val = g.cs.effect.attr_value(eid, crate::game::cmd::commands::effect::ATTR_ATTACK_DAMAGE);
+        assert!((dmg_val - 10.0).abs() < 1e-6, "base 1 + custom 9 = 10, got {dmg_val}");
+
+        // 5. minimum_attack_charge + damage_type
+        let mut mac_stick = Stack::new(items.by_name("stick").unwrap().id, 1);
+        mac_stick.set_component_nbt(c.minimum_attack_charge, Tag::Float(1.0));
+        mac_stick.set_component_nbt(c.damage_type, Tag::String("minecraft:magic".into()));
+        g.player(0).unwrap().attack_ticks = 1;
+        assert!(cannot_attack_with_held(&g, 0, &mac_stick, 0));
+        assert_eq!(effective_attack_damage_type(&mac_stick).as_deref(), Some("magic"));
+
+        // 6. Mending repairs damaged equipped pickaxe (2 durability per 1 XP)
+        let mut pick = Stack::damaged(items.by_name("diamond_pickaxe").unwrap().id, 1, 10);
+        pick.set_component_nbt(c.enchantments, Tag::compound().with("minecraft:mending", Tag::Int(1)));
+        g.player(0).unwrap().inv.slots[36] = pick;
+        let left_xp = crate::game::durability::mending_repair_player(&mut g, 0, 7);
+        assert_eq!(g.player(0).unwrap().inv.slots[36].damage, 0);
+        assert_eq!(left_xp, 2, "10 durability consumes 5 XP, leaving 2 XP");
+
+        // 7. Mount inventory & entity container (chest_minecart) & S_PLACE_RECIPE
+        let mount_win = crate::game::containers::open_mount_inventory(&mut g, 0, 999, 5, crate::game::containers::MountInvKind::Horse);
+        assert!(mount_win.is_some());
+        let cart_win = crate::game::containers::open_entity_container(
+            &mut g,
+            0,
+            1000,
+            27,
+            rine_protocol::text::Text::key("entity.minecraft.chest_minecart"),
+        );
+        assert!(cart_win.is_some());
+
+        // 8. Sitting cat blocks chest
+        let cat_ty = rine_data::get().entities.id("cat").unwrap() as u16;
+        let chest_bp = rine_protocol::BlockPos::new(org[0] + 4, org[1], org[2] + 4);
+        g.world.set_block(chest_bp, blocks.default_state("minecraft:chest"));
+        g.world.set_block(chest_bp.offset(0, 1, 0), blocks.default_state("minecraft:air"));
+        assert!(!crate::game::blockinv::chest_blocked(&g, rine_world::DimensionId::Overworld, chest_bp));
+        let cat_eid = crate::game::entity::spawn_mob_in(
+            &mut g,
+            rine_world::DimensionId::Overworld,
+            cat_ty,
+            [chest_bp.x as f64 + 0.5, (chest_bp.y + 1) as f64, chest_bp.z as f64 + 0.5],
+        );
+        if let Some(si) = g.entities.slot_of(cat_eid) {
+            if let entity::Kind::Mob(ref mut m) = g.entities.list[si].kind {
+                m.sitting = true;
+            }
+        }
+        assert!(crate::game::blockinv::chest_blocked(&g, rine_world::DimensionId::Overworld, chest_bp));
+
+        // 9. Equippable dispenser equips helmet onto player in front
+        let disp_bp = rine_protocol::BlockPos::new(org[0], org[1], org[2] + 1);
+        let helm = Stack::new(items.by_name("diamond_helmet").unwrap().id, 1);
+        g.player(0).unwrap().pos = [org[0] as f64 + 0.5, org[1] as f64, org[2] as f64 + 0.5];
+        g.player(0).unwrap().inv.slots[5] = Stack::EMPTY;
+        assert!(crate::game::blockinv::try_dispense_equipment(
+            &mut g,
+            rine_world::DimensionId::Overworld,
+            disp_bp,
+            [0, 0, -1],
+            &helm,
+        ));
+        assert_eq!(g.player(0).unwrap().inv.slots[5].item, helm.item);
+    }
+
+    #[test]
+    fn wave4_enchantments_potions_equipment_and_special_items() {
+        let (mut g, eid, org) = make_test_game("wave4");
+        let c = crate::components::ids();
+        let items = &rine_data::get().items;
+        let blocks = &rine_data::get().blocks;
+
+        // 1. Frost Walker freezes still water into frosted_ice & grants magma immunity
+        let water_bp = rine_protocol::BlockPos::new(org[0] + 1, org[1] - 1, org[2]);
+        let above_bp = rine_protocol::BlockPos::new(org[0] + 1, org[1], org[2]);
+        g.world.set_block(water_bp, blocks.default_state("minecraft:water"));
+        g.world.set_block(above_bp, blocks.default_state("minecraft:air"));
+        let mut fw_boots = Stack::new(items.by_name("diamond_boots").unwrap().id, 1);
+        fw_boots.set_component_nbt(c.enchantments, Tag::compound().with("minecraft:frost_walker", Tag::Int(2)));
+        g.player(0).unwrap().inv.slots[8] = fw_boots.clone();
+        assert!(frost_walker_immune_to_magma(&fw_boots));
+        assert!(frost_walker_tick(&mut g, 0) >= 1);
+        assert_eq!(blocks.block_of(g.world.get_block(water_bp.x, water_bp.y, water_bp.z)).name, "minecraft:frosted_ice");
+
+        // 2. Soul Speed boosts speed on soul_sand
+        g.world.set_block(rine_protocol::BlockPos::new(org[0], org[1] - 1, org[2]), blocks.default_state("minecraft:soul_sand"));
+        let mut ss_boots = Stack::new(items.by_name("diamond_boots").unwrap().id, 1);
+        ss_boots.set_component_nbt(c.enchantments, Tag::compound().with("minecraft:soul_speed", Tag::Int(3)));
+        g.player(0).unwrap().inv.slots[8] = ss_boots;
+        assert!(soul_speed_tick(&mut g, 0, true));
+        let spd = g.cs.effect.attr_value(eid, crate::game::cmd::commands::effect::ATTR_MOVEMENT_SPEED);
+        assert!(spd > 0.15, "soul_speed III must boost movement_speed above 0.15, got {spd}");
+
+        // 3. Tipped arrow 1/8 duration scaling
+        let mut ta = Stack::new(items.by_name("tipped_arrow").unwrap().id, 1);
+        ta.set_component_nbt(c.potion_contents, Tag::compound().with("potion", Tag::String("minecraft:poison".into())));
+        let ta_fx = tipped_arrow_effects(&ta);
+        assert_eq!(ta_fx.len(), 1);
+        assert_eq!(ta_fx[0].duration, 900 / 8);
+
+        // 4. KnowledgeBookItem unlocks recipes and consumes book
+        let mut kbook = Stack::new(items.by_name("knowledge_book").unwrap().id, 1);
+        kbook.set_component_nbt(c.recipes, Tag::List(vec![Tag::String("minecraft:chest".into())]));
+        g.player(0).unwrap().inv.slots[36] = kbook;
+        let mut rbook = crate::components::recipe_book::ServerRecipeBook::default();
+        assert!(use_knowledge_book(&mut g, 0, 36, &mut rbook).is_some());
+        assert!(rbook.contains(crate::components::recipe_book::catalog().id_of("minecraft:chest").unwrap()));
+        assert!(g.player(0).unwrap().inv.slots[36].is_empty());
+
+        // 5. Wolf armor, mount armor, harness, leash, saddle, name tag, food on a stick, suspicious stew
+        let mut wa = Stack::new(items.by_name("wolf_armor").unwrap().id, 1);
+        let (rem, _crack, broke) = wolf_armor_absorb_damage(&mut wa, 10.0, false);
+        assert_eq!(rem, 0.0);
+        assert!(!broke);
+        assert_eq!(wa.damage, 10);
+        assert!(wolf_armor_repair_scute(&mut wa));
+        assert_eq!(wa.damage, 2);
+
+        assert_eq!(mount_armor_defense(&Stack::new(items.by_name("diamond_horse_armor").unwrap().id, 1)), 11.0);
+        assert_eq!(mount_armor_defense(&Stack::new(items.by_name("netherite_horse_armor").unwrap().id, 1)), 19.0);
+        assert_eq!(harness_color(items.by_name("red_harness").unwrap().id), Some("red"));
+        assert!(leash_tension_step([0.0, 0.0, 0.0], [12.0, 0.0, 0.0]).1);
+        assert!(can_saddle_mob("pig", false) && !can_saddle_mob("pig", true));
+        let mut nt = Stack::new(items.by_name("name_tag").unwrap().id, 1);
+        nt.set_component_nbt(c.custom_name, Tag::String("Bessie".into()));
+        assert!(apply_name_tag(&nt).is_some());
+        assert_eq!(food_on_a_stick_boost(items.by_name("carrot_on_a_stick").unwrap().id, "pig").map(|x| x.0), Some(7));
+        assert_eq!(flower_suspicious_stew_effect(items.by_name("dandelion").unwrap().id), Some(("minecraft:saturation", 7)));
+        assert_eq!(flower_suspicious_stew_effect(items.by_name("golden_dandelion").unwrap().id), Some(("minecraft:saturation", 7)));
+        assert!(!make_suspicious_stew("minecraft:saturation", 7).is_empty());
+
+        // 6. Ignite unlit campfire, shear pumpkin/beehive/kelp, bonemeal tall flower, written book resolve, ender eye
+        let bp = rine_protocol::BlockPos::new(org[0] + 5, org[1], org[2] + 5);
+        let unlit_camp = blocks.with_prop(blocks.default_state("minecraft:campfire"), "lit", "false").unwrap();
+        g.world.set_block(bp, unlit_camp);
+        assert!(try_ignite_lightable_block(&mut g, rine_world::DimensionId::Overworld, bp, false));
+        assert_eq!(blocks.get_prop(g.world.get_block(bp.x, bp.y, bp.z), "lit"), Some("true"));
+
+        g.world.set_block(bp, blocks.default_state("minecraft:pumpkin"));
+        g.player(0).unwrap().inv.slots[36] = Stack::new(items.by_name("shears").unwrap().id, 1);
+        assert!(try_shear_block(&mut g, 0, bp, 2, 36));
+        assert_eq!(blocks.block_of(g.world.get_block(bp.x, bp.y, bp.z)).name, "minecraft:carved_pumpkin");
+
+        g.world.set_block(bp, blocks.default_state("minecraft:sunflower"));
+        g.player(0).unwrap().inv.slots[36] = Stack::new(items.by_name("bone_meal").unwrap().id, 2);
+        assert!(try_bonemeal_extended(&mut g, 0, bp, 36));
+        assert_eq!(g.player(0).unwrap().inv.slots[36].count, 1);
+        g.world.set_block(bp, blocks.default_state("minecraft:leaf_litter"));
+        assert!(!try_bonemeal_extended(&mut g, 0, bp, 36));
+
+        let mut wb = Stack::new(items.by_name("written_book").unwrap().id, 1);
+        wb.set_component_nbt(
+            c.written_book_content,
+            Tag::compound()
+                .with("title", Tag::compound().with("raw", Tag::String("Test".into())))
+                .with("author", Tag::String("Tester".into()))
+                .with("pages", Tag::List(vec![Tag::compound().with("raw", Tag::String("{\"selector\":\"@p\"}".into()))])),
+        );
+        assert!(resolve_written_book(&mut wb, "Alice"));
+        assert!(validate_written_book_limits("Short Title", 10));
+        assert!(!validate_written_book_limits("This title is definitely longer than thirty two characters", 1));
+
+        let mut surv = 0;
+        for s in 1..=1000u64 {
+            if ender_eye_survives_after_death(s * 7919) {
+                surv += 1;
+            }
+        }
+        assert!((740..=860).contains(&surv), "ender_eye should survive ~80% of throws, got {surv}/1000");
     }
 }

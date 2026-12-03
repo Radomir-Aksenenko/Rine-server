@@ -618,6 +618,276 @@ pub fn compostable_override(patch: Option<&ComponentPatch>) -> ComponentOverride
     }
 }
 
+/// Vanilla 26.3 `Compostable(ResolvableInt layers)`: either a constant layer count
+/// or a `minecraft:context_int_provider` reference (`compostable/low`, `low_medium`,
+/// `medium`, `medium_high`, `always_add_one`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompostableSpec {
+    Constant(i32),
+    Provider(String),
+}
+
+impl CompostableSpec {
+    /// Resolves how many layers to add to a composter at `fill_level` (0..7).
+    /// `rng_unit` must be in `[0.0, 1.0)`. Matches `ComposterBlock.addLayer` +
+    /// `vanilla-data/generated/data/minecraft/context_int_provider/compostable/*.json`.
+    pub fn resolve_layers(&self, fill_level: u8, rng_unit: f32) -> i32 {
+        match self {
+            Self::Constant(n) => (*n).max(0),
+            Self::Provider(key) => {
+                let short = key.strip_prefix("minecraft:").unwrap_or(key.as_str());
+                let chance: u8 = match short {
+                    "compostable/always_add_one" => 100,
+                    "compostable/medium_high" => 85,
+                    "compostable/medium" => 65,
+                    "compostable/low_medium" => 50,
+                    "compostable/low" => 30,
+                    _ => return 0,
+                };
+                if fill_level == 0 || chance >= 100 || rng_unit * 100.0 < f32::from(chance) {
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+    }
+}
+
+/// Full `minecraft:compostable` override supporting both constant integers and `ContextIntProvider` keys.
+pub fn compostable_spec_override(patch: Option<&ComponentPatch>) -> ComponentOverride<CompostableSpec> {
+    let Some(p) = patch else { return ComponentOverride::Default };
+    let cid = ids().compostable;
+    if p.is_removed(cid) {
+        return ComponentOverride::Removed;
+    }
+    let Some(tag) = p.get_nbt(cid) else { return ComponentOverride::Default };
+    let val = match tag {
+        Tag::Compound(_) => match tag.get("layers") {
+            Some(v) => v,
+            None => return ComponentOverride::Default,
+        },
+        other => other,
+    };
+    match val {
+        Tag::String(s) => ComponentOverride::Custom(CompostableSpec::Provider(ensure_ns(s))),
+        _ => match val.as_int() {
+            Some(v) => ComponentOverride::Custom(CompostableSpec::Constant(v.max(0))),
+            None => ComponentOverride::Default,
+        },
+    }
+}
+
+/// `minecraft:block_transformer` override (`DataComponents.BLOCK_TRANSFORMER`).
+pub fn block_transformer_override(patch: Option<&ComponentPatch>) -> ComponentOverride<String> {
+    let Some(p) = patch else { return ComponentOverride::Default };
+    let cid = ids().block_transformer;
+    if p.is_removed(cid) {
+        return ComponentOverride::Removed;
+    }
+    match p.get_nbt(cid) {
+        Some(Tag::String(s)) => ComponentOverride::Custom(ensure_ns(s)),
+        _ => ComponentOverride::Default,
+    }
+}
+
+/// Resolves the effective `minecraft:block_transformer` id (`"minecraft:axe"`, `"minecraft:hoe"`,
+/// `"minecraft:shovel"`, or custom) for `(item_id, patch)`.
+pub fn effective_block_transformer(item_id: u32, patch: Option<&ComponentPatch>) -> Option<String> {
+    match block_transformer_override(patch) {
+        ComponentOverride::Removed => None,
+        ComponentOverride::Custom(s) => Some(s),
+        ComponentOverride::Default => {
+            let name = rine_data::get().items.get(item_id).map(|i| i.name.as_str())?;
+            if name.ends_with("_axe") {
+                Some("minecraft:axe".to_string())
+            } else if name.ends_with("_hoe") {
+                Some("minecraft:hoe".to_string())
+            } else if name.ends_with("_shovel") {
+                Some("minecraft:shovel".to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `minecraft:damage_type` override (`DataComponents.DAMAGE_TYPE`).
+pub fn damage_type_override(patch: Option<&ComponentPatch>) -> ComponentOverride<String> {
+    let Some(p) = patch else { return ComponentOverride::Default };
+    let cid = ids().damage_type;
+    if p.is_removed(cid) {
+        return ComponentOverride::Removed;
+    }
+    match p.get_nbt(cid) {
+        Some(Tag::String(s)) => ComponentOverride::Custom(ensure_ns(s)),
+        _ => ComponentOverride::Default,
+    }
+}
+
+/// Vanilla `ItemStack.getDamageSource`: returns short damage type id override if set
+/// (e.g. `"spear"` for vanilla spears or custom `minecraft:damage_type`), or `None` for default attacker damage.
+pub fn weapon_damage_type(item_id: u32, patch: Option<&ComponentPatch>) -> Option<String> {
+    match damage_type_override(patch) {
+        ComponentOverride::Removed => None,
+        ComponentOverride::Custom(s) => Some(s.strip_prefix("minecraft:").unwrap_or(&s).to_string()),
+        ComponentOverride::Default => {
+            let name = rine_data::get().items.get(item_id).map(|i| i.name.as_str())?;
+            if name.ends_with("_spear") {
+                Some("spear".to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Vanilla `ItemStack.canBeHurtBy` (`DataComponents.DAMAGE_RESISTANT`):
+/// returns `true` when the item resists `cause`, respecting custom overrides, removals,
+/// and default fire resistance on netherite items (`Item.Properties.fireResistant`).
+pub fn stack_resists_damage(item_id: u32, patch: Option<&ComponentPatch>, cause: &str) -> bool {
+    if let Some(p) = patch {
+        let cid = ids().damage_resistant;
+        if p.is_removed(cid) {
+            return false;
+        }
+        if p.get_nbt(cid).is_some() {
+            return damage_resistant_matches(Some(p), cause);
+        }
+    }
+    let Some(name) = rine_data::get().items.get(item_id).map(|i| i.name.as_str()) else {
+        return false;
+    };
+    let default_fire_resistant = name.contains("netherite_")
+        || matches!(
+            name,
+            "minecraft:ancient_debris"
+                | "minecraft:nether_star"
+                | "minecraft:netherite_block"
+        );
+    if default_fire_resistant {
+        DamageTypeMatcher::Tag("minecraft:is_fire".to_string()).matches(cause)
+    } else {
+        false
+    }
+}
+
+/// Vanilla `DataComponents.ADDITIONAL_TRADE_COST` (`0` if absent/removed).
+#[inline]
+pub fn additional_trade_cost(patch: Option<&ComponentPatch>) -> i32 {
+    let Some(p) = patch else { return 0 };
+    let cid = ids().additional_trade_cost;
+    if p.is_removed(cid) {
+        return 0;
+    }
+    p.get_nbt(cid).and_then(Tag::as_int).unwrap_or(0)
+}
+
+/// Vanilla `DataComponents.CONTAINER_LOOT` (`SeededContainerLoot`: `(loot_table, seed)`).
+pub fn container_loot_override(patch: Option<&ComponentPatch>) -> Option<(String, i64)> {
+    let p = patch?;
+    let cid = ids().container_loot;
+    if p.is_removed(cid) {
+        return None;
+    }
+    let tag = p.get_nbt(cid)?;
+    let table = tag.get_str("loot_table")?;
+    let seed = tag.get("seed").and_then(Tag::as_long).unwrap_or(0);
+    Some((ensure_ns(table), seed))
+}
+
+/// Vanilla `DataComponents.RECIPES` (`List<ResourceKey<Recipe<?>>>`).
+pub fn recipes_component(patch: Option<&ComponentPatch>) -> Vec<String> {
+    let Some(p) = patch else { return Vec::new() };
+    let cid = ids().recipes;
+    if p.is_removed(cid) {
+        return Vec::new();
+    }
+    let Some(Tag::List(list)) = p.get_nbt(cid) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(Tag::as_str)
+        .map(ensure_ns)
+        .collect()
+}
+
+/// Reads the currently selected block property name from `minecraft:debug_stick_state`.
+pub fn debug_stick_selected_prop(patch: Option<&ComponentPatch>, block_name: &str) -> Option<String> {
+    let p = patch?;
+    let cid = ids().debug_stick_state;
+    if p.is_removed(cid) {
+        return None;
+    }
+    let tag = p.get_nbt(cid)?;
+    let full = ensure_ns(block_name);
+    tag.get_str(&full)
+        .or_else(|| tag.get_str(block_name.strip_prefix("minecraft:").unwrap_or(block_name)))
+        .map(str::to_string)
+}
+
+/// Returns an updated `minecraft:debug_stick_state` compound tag with `block_name -> prop_name`.
+pub fn debug_stick_state_with(patch: Option<&ComponentPatch>, block_name: &str, prop_name: &str) -> Tag {
+    let cid = ids().debug_stick_state;
+    let mut tag = patch
+        .and_then(|p| if p.is_removed(cid) { None } else { p.get_nbt(cid).cloned() })
+        .filter(|t| matches!(t, Tag::Compound(_)))
+        .unwrap_or_else(Tag::compound);
+    tag.put(ensure_ns(block_name).as_str(), Tag::String(prop_name.to_string()));
+    tag
+}
+
+/// Vanilla `Player.cannotAttackWithItem` check using `minecraft:minimum_attack_charge`
+/// (with default `1.0` for 26.3 spears unless overridden/removed).
+#[inline]
+pub fn cannot_attack_with_stack(
+    item_id: u32,
+    patch: Option<&ComponentPatch>,
+    attack_ticks: i32,
+    attack_delay: f32,
+    tolerance: i32,
+) -> bool {
+    let required = match minimum_attack_charge_override(patch) {
+        ComponentOverride::Removed => 0.0,
+        ComponentOverride::Custom(v) => v,
+        ComponentOverride::Default => {
+            if rine_data::get().items.get(item_id).is_some_and(|i| i.name.ends_with("_spear")) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    };
+    if required <= 0.0 || attack_delay <= 0.0 {
+        return false;
+    }
+    let optimistic = (attack_ticks + tolerance) as f32 / attack_delay;
+    optimistic < required
+}
+
+/// Vanilla `LivingEntity.getVisibilityPercent` helmet factor (`DataComponents.MOB_VISIBILITY`
+/// plus default 0.5x disguise for matching vanilla mob heads).
+pub fn effective_mob_visibility(item_id: u32, patch: Option<&ComponentPatch>, targeting_entity: &str) -> f32 {
+    match mob_visibility_override(patch, targeting_entity) {
+        ComponentOverride::Removed => 1.0,
+        ComponentOverride::Custom(v) => v,
+        ComponentOverride::Default => {
+            let Some(item_name) = rine_data::get().items.get(item_id).map(|i| i.name.as_str()) else {
+                return 1.0;
+            };
+            let mob = targeting_entity.strip_prefix("minecraft:").unwrap_or(targeting_entity);
+            let matches = matches!(
+                (item_name, mob),
+                ("minecraft:skeleton_skull", "skeleton")
+                    | ("minecraft:zombie_head", "zombie")
+                    | ("minecraft:piglin_head", "piglin")
+                    | ("minecraft:creeper_head", "creeper")
+            );
+            if matches { 0.5 } else { 1.0 }
+        }
+    }
+}
+
 /// `minecraft:break_sound` override (`Option<String>`).
 pub fn break_sound_override(patch: Option<&ComponentPatch>) -> ComponentOverride<String> {
     let Some(p) = patch else { return ComponentOverride::Default };

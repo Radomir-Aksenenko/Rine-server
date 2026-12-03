@@ -208,9 +208,12 @@ pub fn book_page_count(stack: &Stack) -> i32 {
     0
 }
 
-/// Vanilla `WrittenBookContent.resolveForItem` (marks `resolved = true` when unresolved).
-/// Returns `true` if the stack was modified.
-pub fn resolve_written_book(stack: &mut Stack) -> bool {
+/// Vanilla `WrittenBookContent.resolveForItem` with optional page component resolver callback.
+/// Marks `resolved = true` when unresolved and resolves JSON text components (`selector`/`score`/`nbt`).
+pub fn resolve_written_book_with<F>(stack: &mut Stack, mut resolve_page: F) -> bool
+where
+    F: FnMut(&str) -> String,
+{
     if stack.is_empty() {
         return false;
     }
@@ -222,24 +225,55 @@ pub fn resolve_written_book(stack: &mut Stack) -> bool {
         return false;
     }
     let mut updated = tag.into_owned();
+    if let Some(Tag::List(pages)) = updated.get("pages").cloned() {
+        let resolved_pages: Vec<Tag> = pages
+            .into_iter()
+            .map(|p| match p {
+                Tag::String(s) => Tag::String(resolve_page(&s)),
+                Tag::Compound(_) => {
+                    if let Some(raw) = p.get_str("raw") {
+                        let mut c2 = p.clone();
+                        blockent::put(&mut c2, "raw", Tag::String(resolve_page(raw)));
+                        c2
+                    } else {
+                        p
+                    }
+                }
+                other => other,
+            })
+            .collect();
+        blockent::put(&mut updated, "pages", Tag::List(resolved_pages));
+    }
     blockent::put(&mut updated, "resolved", Tag::Byte(1));
     stack.set_component_nbt(c.written_book_content, updated);
     true
 }
 
+/// Vanilla `WrittenBookContent.resolveForItem` (marks `resolved = true` when unresolved).
+/// Returns `true` if the stack was modified.
+pub fn resolve_written_book(stack: &mut Stack) -> bool {
+    resolve_written_book_with(stack, |s| s.to_string())
+}
+
 /// Vanilla `ServerGamePacketListenerImpl.updateBookContents`: updates `writable_book_content` pages.
+/// Enforces vanilla limits (`<= 100` pages, `<= 1024` chars per page).
 pub fn update_writable_book(stack: &Stack, pages: &[String]) -> Option<Stack> {
     if !has_writable_book_content(stack) {
         return None;
     }
     let c = components::ids();
-    let page_tags: Vec<Tag> = pages.iter().take(MAX_EDIT_PAGES).map(|p| Tag::String(p.clone())).collect();
+    let page_tags: Vec<Tag> = pages
+        .iter()
+        .take(MAX_EDIT_PAGES)
+        .map(|p| Tag::String(p.chars().take(1024).collect()))
+        .collect();
     let mut next = stack.clone();
     next.set_component_nbt(c.writable_book_content, Tag::compound().with("pages", Tag::List(page_tags)));
     Some(next)
 }
 
 /// Vanilla `ServerGamePacketListenerImpl.signBook`: transmutes `writable_book` into `written_book`.
+/// Enforces vanilla title length (`<= 32` chars) and page limits (`<= 100` pages, `<= 1024` chars).
 pub fn sign_writable_book(stack: &Stack, title: &str, author: &str, pages: &[String]) -> Option<Stack> {
     if !has_writable_book_content(stack) {
         return None;
@@ -248,6 +282,7 @@ pub fn sign_writable_book(stack: &Stack, title: &str, author: &str, pages: &[Str
     if written_id == u32::MAX {
         return None;
     }
+    let clean_title: String = title.chars().take(32).collect();
     let c = components::ids();
     let mut next = stack.clone();
     next.item = written_id;
@@ -259,9 +294,13 @@ pub fn sign_writable_book(stack: &Stack, title: &str, author: &str, pages: &[Str
             next.patch = None;
         }
     }
-    let page_tags: Vec<Tag> = pages.iter().take(MAX_EDIT_PAGES).map(|p| Tag::String(p.clone())).collect();
+    let page_tags: Vec<Tag> = pages
+        .iter()
+        .take(MAX_EDIT_PAGES)
+        .map(|p| Tag::String(p.chars().take(1024).collect()))
+        .collect();
     let content = Tag::compound()
-        .with("title", Tag::String(title.to_string()))
+        .with("title", Tag::String(clean_title))
         .with("author", Tag::String(author.to_string()))
         .with("generation", Tag::Int(0))
         .with("pages", Tag::List(page_tags))

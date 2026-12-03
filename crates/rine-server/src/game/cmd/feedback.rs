@@ -117,6 +117,7 @@ fn accepts_success(g: &Game, out: &Output) -> bool {
         Output::Player(_) => g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK),
         Output::Console | Output::Rcon => true,
         Output::CommandBlock(pos) => g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK) && super::cmdblock::tracks_output(g, *pos),
+        Output::CommandMinecart(eid) => g.rules.bool_at(super::rules::IDX_SEND_COMMAND_FEEDBACK) && super::cmdblock::minecart_tracks_output(g, *eid),
         Output::Null => false,
     }
 }
@@ -125,6 +126,7 @@ fn accepts_failure(g: &Game, out: &Output) -> bool {
     match out {
         Output::Player(_) | Output::Console | Output::Rcon => true,
         Output::CommandBlock(pos) => super::cmdblock::tracks_output(g, *pos),
+        Output::CommandMinecart(eid) => super::cmdblock::minecart_tracks_output(g, *eid),
         Output::Null => false,
     }
 }
@@ -135,6 +137,7 @@ fn informs_admins(g: &Game, out: &Output) -> bool {
         Output::Console => g.shared.config.broadcast_console_to_ops,
         Output::Rcon => g.shared.config.broadcast_rcon_to_ops,
         Output::CommandBlock(pos) => g.rules.bool_at(super::rules::IDX_COMMAND_BLOCK_OUTPUT) && super::cmdblock::tracks_output(g, *pos),
+        Output::CommandMinecart(eid) => g.rules.bool_at(super::rules::IDX_COMMAND_BLOCK_OUTPUT) && super::cmdblock::minecart_tracks_output(g, *eid),
         Output::Null => false,
     }
 }
@@ -157,6 +160,7 @@ pub fn output_message(g: &mut Game, out: &Output, t: &Text) {
             g.rcon_buf.push_str(&super::render_plain(t));
         }
         Output::CommandBlock(pos) => super::cmdblock::set_last_output(g, *pos, t),
+        Output::CommandMinecart(eid) => super::cmdblock::set_minecart_last_output(g, *eid, t),
         Output::Null => {}
     }
 }

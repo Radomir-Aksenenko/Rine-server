@@ -218,14 +218,17 @@ pub struct Config {
     /// Chunks generated before keep their terrain; `false` restores the legacy
     /// generator.
     pub vanilla_vegetation: bool,
+    /// Optional non-vanilla blast budgeting: when `true`, large TNT chains spill across ticks
+    /// to keep 20 TPS; default `false` resolves all explosions in the same tick like vanilla 26.3.
+    pub explosion_tick_budget: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             bind: "0.0.0.0:25565".into(),
-            motd: "Rine: сервер нового поколения".into(),
-            max_players: 10000,
+            motd: "A Minecraft Server".into(),
+            max_players: 20,
             online_mode: true,
             encrypt_offline: false,
             enforce_secure_profile: true,
@@ -240,7 +243,7 @@ impl Default for Config {
             hide_online_players: false,
             rate_limit: 0,
             view_distance: 10,
-            simulation_distance: 8,
+            simulation_distance: 10,
             compression_threshold: 256,
             seed: 0x5EED_2026,
             world_dir: "world".into(),
@@ -306,6 +309,7 @@ impl Default for Config {
             management_server_tls_keystore_password: String::new(),
             management_server_allowed_origins: String::new(),
             vanilla_vegetation: true,
+            explosion_tick_budget: false,
         }
     }
 }
@@ -442,12 +446,13 @@ impl Config {
     }
 
     /// Vanilla `DedicatedServerProperties` default values when loading `server.properties`.
+    /// Note: Vanilla 26.3 `DedicatedServerProperties.java` defaults `white-list` to `true`.
     fn vanilla_properties_defaults() -> Self {
         Self {
             motd: "A Minecraft Server".into(),
             max_players: 20,
             simulation_distance: 10,
-            white_list: false,
+            white_list: true,
             ..Self::default()
         }
     }
@@ -558,38 +563,47 @@ impl Config {
             .unwrap_or(25565)
     }
 
+    /// Vanilla 26.3 [`rine_data::flags::FeatureFlagSet`] derived from
+    /// `initial_enabled_packs` minus `initial_disabled_packs`. Always includes `VANILLA`.
+    pub fn enabled_feature_set(&self) -> rine_data::flags::FeatureFlagSet {
+        use rine_data::flags::{FeatureFlagSet, FeatureFlags};
+        let reg = FeatureFlags::registry();
+        let enabled_norm: Vec<String> = self
+            .initial_enabled_packs
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        let disabled_norm: Vec<String> = self
+            .initial_disabled_packs
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        let enabled = reg.from_names(enabled_norm.iter().map(String::as_str), |_| {});
+        let disabled = reg.from_names(disabled_norm.iter().map(String::as_str), |_| {});
+        FeatureFlagSet::of(FeatureFlags::VANILLA).join(enabled.subtract(disabled))
+    }
+
     /// Vanilla 26.3 enabled feature flags (`FeatureFlags.REGISTRY`), derived from
     /// `initial_enabled_packs` minus `initial_disabled_packs`. Always includes `"minecraft:vanilla"`.
     pub fn enabled_features(&self) -> Vec<String> {
-        const KNOWN_EXPERIMENTS: &[&str] = &[
-            "trade_rebalance",
-            "redstone_experiments",
-            "minecart_improvements",
-        ];
-        let mut features = vec!["minecraft:vanilla".to_string()];
-        let is_disabled = |raw: &str, canonical: &str| {
+        use rine_data::flags::FeatureFlags;
+        let mut features: Vec<String> = FeatureFlags::wire_names(self.enabled_feature_set())
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let is_disabled = |raw: &str| {
+            let short = raw.strip_prefix("minecraft:").unwrap_or(raw);
             self.initial_disabled_packs.iter().any(|d| {
                 let d = d.trim();
                 d.eq_ignore_ascii_case(raw)
-                    || d.eq_ignore_ascii_case(canonical)
-                    || d.strip_prefix("minecraft:").is_some_and(|s| s.eq_ignore_ascii_case(raw))
+                    || d.eq_ignore_ascii_case(short)
+                    || d.strip_prefix("minecraft:").is_some_and(|s| s.eq_ignore_ascii_case(short))
             })
         };
         for pack in &self.initial_enabled_packs {
             let trimmed = pack.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("vanilla") || trimmed.eq_ignore_ascii_case("minecraft:vanilla") {
-                continue;
-            }
-            let short = trimmed.strip_prefix("minecraft:").unwrap_or(trimmed);
-            let canonical = if KNOWN_EXPERIMENTS.iter().any(|&k| k.eq_ignore_ascii_case(short)) {
-                format!("minecraft:{}", short.to_ascii_lowercase())
-            } else if trimmed.contains(':') {
-                trimmed.to_string()
-            } else {
-                continue;
-            };
-            if !is_disabled(short, &canonical) && !features.iter().any(|f| f == &canonical) {
-                features.push(canonical);
+            if trimmed.contains(':') && !is_disabled(trimmed) && !features.iter().any(|f| f == trimmed) {
+                features.push(trimmed.to_string());
             }
         }
         features
@@ -890,9 +904,35 @@ initial-disabled-packs=trade_rebalance
             cfg.enabled_features(),
             vec![
                 "minecraft:vanilla",
-                "minecraft:minecart_improvements",
                 "minecraft:trade_rebalance",
+                "minecraft:minecart_improvements",
             ]
         );
+        let set = cfg.enabled_feature_set();
+        assert!(set.contains(rine_data::flags::FeatureFlags::VANILLA));
+        assert!(set.contains(rine_data::flags::FeatureFlags::TRADE_REBALANCE));
+        assert!(set.contains(rine_data::flags::FeatureFlags::MINECART_IMPROVEMENTS));
+        assert!(!set.contains(rine_data::flags::FeatureFlags::REDSTONE_EXPERIMENTS));
+    }
+
+    #[test]
+    fn vanilla_26_3_config_defaults_match_dedicated_server_properties() {
+        let def = Config::default();
+        assert_eq!(def.motd, "A Minecraft Server");
+        assert_eq!(def.max_players, 20);
+        assert_eq!(def.simulation_distance, 10);
+        assert_eq!(def.spawn_protection, 16);
+        assert_eq!(def.pause_when_empty_seconds, 60);
+        assert_eq!(def.status_heartbeat_interval, 0);
+
+        // Fresh server.properties with no keys uses DedicatedServerProperties defaults (white-list=true)
+        let props_empty = Config::from_server_properties_str("");
+        assert_eq!(props_empty.motd, "A Minecraft Server");
+        assert_eq!(props_empty.max_players, 20);
+        assert_eq!(props_empty.simulation_distance, 10);
+        assert!(props_empty.white_list);
+
+        let props_off = Config::from_server_properties_str("white-list=false\n");
+        assert!(!props_off.white_list);
     }
 }

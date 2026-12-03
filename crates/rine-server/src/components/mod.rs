@@ -6,10 +6,13 @@
 //! received from a creative client round-trips over the network losslessly).
 
 pub mod crafting;
+pub mod enchant_data;
 pub mod item_behavior;
+pub mod loot_catalog;
 pub mod loot_cond;
 pub mod loot_eval;
 pub mod potion;
+pub mod recipe_book;
 pub mod specs;
 pub mod stats;
 pub mod variants;

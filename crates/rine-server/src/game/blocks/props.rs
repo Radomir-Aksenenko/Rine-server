@@ -75,6 +75,8 @@ pub enum Pr {
     Instrument,
     Delay,
     Locked,
+    Bloom,
+    CanSummon,
 }
 
 const NAMES: &[&str] = &[
@@ -144,9 +146,11 @@ const NAMES: &[&str] = &[
     "instrument",
     "delay",
     "locked",
+    "bloom",
+    "can_summon",
 ];
 
-const NPR: usize = 66;
+const NPR: usize = 68;
 const MAXV: usize = 32;
 
 struct Ph {

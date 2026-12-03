@@ -34,6 +34,7 @@ pub mod creaking_heart;
 pub mod crops;
 pub mod decorated_pot;
 pub mod dig;
+pub mod dispenser;
 pub mod dripleaf;
 pub mod falling;
 pub mod grass;
@@ -58,13 +59,16 @@ pub mod shape;
 pub mod shelf;
 pub mod signs;
 pub mod snow;
+pub mod spawner_be;
 pub mod sulfur;
+pub mod test_block;
 pub mod tools;
 pub mod uses;
 pub mod sponge;
 pub mod sapling;
 pub mod scaffolding;
 pub mod sculk;
+pub mod sculk_catalyst;
 pub mod bonemeal;
 mod feature_growth;
 pub mod growth;
@@ -166,6 +170,8 @@ pub struct State {
     pub creaking_hearts: creaking_heart::Tracker,
     /// Tracked `BeehiveBlockEntity` positions across loaded chunks.
     pub beehives: beehive::Tracker,
+    /// Tracked `SculkCatalystBlockEntity` positions and active `SculkSpreader` cursors.
+    pub sculk_catalysts: sculk_catalyst::Tracker,
 }
 
 impl Default for State {
@@ -181,6 +187,7 @@ impl Default for State {
             bells: Default::default(),
             creaking_hearts: Default::default(),
             beehives: Default::default(),
+            sculk_catalysts: Default::default(),
         }
     }
 }
@@ -208,6 +215,10 @@ pub struct UseCtx {
     pub other: u32,
     /// The clicked sign's block entity, read by the caller (empty otherwise).
     pub sign: signs::SignSnap,
+    /// `minecraft:compostable` override: `-1` = default LUT, `-2` = removed, `0..=100` = custom %.
+    pub compost_override: i8,
+    /// `minecraft:block_transformer` override: `-1` = default LUT, `-2` = removed, `0` = shovel, `1` = hoe, `2` = axe.
+    pub transformer_override: i8,
 }
 
 /// `InteractionResult` of a use.
@@ -420,6 +431,8 @@ pub enum Beh {
     Scaffolding,
     /// `CreakingHeartBlock` (pale oak log axis frame, awake/dormant/uprooted).
     CreakingHeart,
+    /// `SculkCatalystBlock` (`bloom` pulse clear tick).
+    SculkCatalyst,
 }
 
 struct Table {
@@ -526,6 +539,9 @@ fn classify(n: &str) -> Beh {
         return b;
     }
     if let Some(b) = creaking_heart::classify(n) {
+        return b;
+    }
+    if let Some(b) = sculk_catalyst::classify(n) {
         return b;
     }
     Beh::None
@@ -773,6 +789,18 @@ pub fn tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
         Beh::BubbleColumn => bubble::bubble_tick(rs, l, st, pos),
         Beh::Scaffolding => scaffolding::tick(rs, l, st, pos),
         Beh::CreakingHeart => creaking_heart::tick(rs, l, st, pos),
+        Beh::SculkCatalyst => {
+            if sculk_catalyst::is_blooming(st) {
+                super::redstone::engine::set_block(
+                    rs,
+                    l,
+                    pos,
+                    sculk_catalyst::with_bloom(st, false),
+                    super::redstone::engine::fl::ALL,
+                    super::redstone::engine::UPDATE_LIMIT,
+                );
+            }
+        }
         _ => misc::tick(rs, l, st, pos),
     }
 }

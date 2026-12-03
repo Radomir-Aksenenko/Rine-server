@@ -16,11 +16,17 @@ use rine_world::DimensionId;
 use std::sync::OnceLock;
 
 pub mod decoration;
+pub mod display;
 pub use decoration::{
     aabb_intersects, dir_2d, dir_step, has_block_collision, is_diode_block, painting_variant_id_by_name,
     painting_variant_info, painting_variant_name, ArmorStandHurtOut, ArmorStandPose, ArmorStandState, HangingSnap,
     PaintingState, AS_FLAG_MARKER, AS_FLAG_NO_BASEPLATE, AS_FLAG_SHOW_ARMS, AS_FLAG_SMALL, AS_SLOT_CHEST,
     AS_SLOT_FEET, AS_SLOT_HEAD, AS_SLOT_LEGS, AS_SLOT_MAINHAND, AS_SLOT_OFFHAND,
+};
+#[allow(unused_imports)]
+pub use display::{
+    CushionState, DisplayCommon, DisplayVariant, FallingBlockConfig, InteractionState, MannequinState,
+    OminousSpawnerState, OminousTickEvent,
 };
 
 #[inline]
@@ -626,11 +632,17 @@ pub enum UtilityKind {
     ArmorStand(Box<ArmorStandState>),
     ItemFrame(Box<ItemFrameState>),
     Painting(Box<PaintingState>),
-    HangingStatic, // leash_knot, cushion
+    LeashKnot([i32; 3]),
+    Cushion(Box<CushionState>),
+    HangingStatic, // legacy alias kept for compatibility
     OminousItemSpawner {
         spawn_after: i32,
+        state: Box<OminousSpawnerState>,
     },
-    DisplayOrMarker, // block_display, item_display, text_display, interaction, marker, mannequin
+    Display(Box<DisplayVariant>),
+    Interaction(Box<InteractionState>),
+    Mannequin(Box<MannequinState>),
+    DisplayOrMarker, // marker (untracked server-only)
 }
 
 pub fn classify_utility(name: &str) -> Option<UtilityKind> {
@@ -641,11 +653,18 @@ pub fn classify_utility(name: &str) -> Option<UtilityKind> {
         "item_frame" => Some(UtilityKind::ItemFrame(Box::new(ItemFrameState::new(false)))),
         "glow_item_frame" => Some(UtilityKind::ItemFrame(Box::new(ItemFrameState::new(true)))),
         "painting" => Some(UtilityKind::Painting(Box::new(PaintingState::new()))),
-        "leash_knot" | "cushion" => Some(UtilityKind::HangingStatic),
-        "ominous_item_spawner" => Some(UtilityKind::OminousItemSpawner { spawn_after: 60 }),
-        "block_display" | "item_display" | "text_display" | "interaction" | "marker" | "mannequin" => {
-            Some(UtilityKind::DisplayOrMarker)
-        }
+        "leash_knot" => Some(UtilityKind::LeashKnot([0, 0, 0])),
+        "cushion" => Some(UtilityKind::Cushion(Box::new(CushionState::default()))),
+        "ominous_item_spawner" => Some(UtilityKind::OminousItemSpawner {
+            spawn_after: 60,
+            state: Box::new(OminousSpawnerState::default()),
+        }),
+        "block_display" => Some(UtilityKind::Display(Box::new(DisplayVariant::new_block()))),
+        "item_display" => Some(UtilityKind::Display(Box::new(DisplayVariant::new_item()))),
+        "text_display" => Some(UtilityKind::Display(Box::new(DisplayVariant::new_text()))),
+        "interaction" => Some(UtilityKind::Interaction(Box::new(InteractionState::default()))),
+        "mannequin" => Some(UtilityKind::Mannequin(Box::new(MannequinState::default()))),
+        "marker" => Some(UtilityKind::DisplayOrMarker),
         _ => None,
     }
 }
@@ -691,7 +710,8 @@ pub enum UtilityTickOut {
         visual_only: bool,
         seed: u64,
     },
-    OminousSpawnItem { pos: [f64; 3] },
+    OminousSpawnItem { eid: i32, pos: [f64; 3], as_projectile: bool },
+    OminousAboutToSpawn { pos: [f64; 3] },
     FrameDetached { eid: i32, check_coexist_only: bool },
     PaintingDetached { eid: i32, check_coexist_only: bool },
     BubbleSurface { dim: DimensionId, pos: [i32; 3] },
@@ -797,14 +817,33 @@ pub fn step_utility(
                 UtilityTickOut::None
             }
         }
-        UtilityKind::OminousItemSpawner { spawn_after } => {
-            if age >= *spawn_after {
-                *removed = true;
-                return UtilityTickOut::OminousSpawnItem { pos: *pos };
+        UtilityKind::OminousItemSpawner { spawn_after, state } => {
+            if state.spawn_item_after_ticks <= 0 {
+                state.spawn_item_after_ticks = i64::from(*spawn_after);
             }
-            UtilityTickOut::None
+            match state.tick(i64::from(age)) {
+                OminousTickEvent::AboutToSpawnSound => UtilityTickOut::OminousAboutToSpawn { pos: *pos },
+                OminousTickEvent::SpawnProjectile => {
+                    *removed = true;
+                    UtilityTickOut::OminousSpawnItem { eid, pos: *pos, as_projectile: true }
+                }
+                OminousTickEvent::SpawnItem => {
+                    *removed = true;
+                    UtilityTickOut::OminousSpawnItem { eid, pos: *pos, as_projectile: false }
+                }
+                OminousTickEvent::None if i64::from(age) >= state.spawn_item_after_ticks => {
+                    *removed = true;
+                    UtilityTickOut::None
+                }
+                OminousTickEvent::None => UtilityTickOut::None,
+            }
         }
         UtilityKind::EndCrystal { .. }
+        | UtilityKind::LeashKnot(_)
+        | UtilityKind::Cushion(_)
+        | UtilityKind::Display(_)
+        | UtilityKind::Interaction(_)
+        | UtilityKind::Mannequin(_)
         | UtilityKind::HangingStatic
         | UtilityKind::DisplayOrMarker => UtilityTickOut::None,
     }

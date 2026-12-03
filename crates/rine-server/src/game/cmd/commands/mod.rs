@@ -1,30 +1,19 @@
 //! Executors, one module per vanilla command class
 //! (`net/minecraft/server/commands/*.java`).
 
-pub mod blocks;
-pub mod bossbar;
-pub mod chat;
-pub mod data;
-pub mod datapack;
-pub mod effect;
-pub mod entities;
-pub mod execute;
-pub mod experience;
-pub mod function;
-pub mod gamemode;
-pub mod gamerule;
-pub mod itemcmd;
-pub mod items;
+pub mod core;
+pub mod entity_ops;
+pub mod flow;
+pub mod item_ops;
 pub mod misc;
 pub mod players;
-pub mod random;
-pub mod rine;
 pub mod scoreboard;
-pub mod sound;
-pub mod stopwatch;
-pub mod summon;
-pub mod teleport;
 pub mod world;
+
+pub use core::{bossbar, chat, effect, experience, gamemode, gamerule, random, rine, sound, stopwatch};
+pub use entity_ops::{entities, summon, teleport};
+pub use flow::{blocks, datapack, execute, function};
+pub use item_ops::{data, itemcmd, items};
 
 use crate::game::cmd::Commands;
 use crate::game::Game;
@@ -89,8 +78,14 @@ pub struct States {
     pub postfx: ahash::AHashMap<uuid::Uuid, Vec<String>>,
     pub waypoint: ahash::AHashMap<uuid::Uuid, WaypointIcon>,
     pub profiling: misc::profiling::State,
+    pub recipes: misc::advancement::RecipeState,
+    pub gametest: misc::gametest::State,
+    pub dev: misc::dev::State,
+    pub dialog: misc::dialog::DialogState,
     /// Reloaded datapack loot predicates (`data/<ns>/predicate/*.json`).
     pub predicates: ahash::AHashMap<String, crate::components::loot_cond::CompiledCondition>,
+    /// Unified off-tick datapack store (8 reloadable registries, 51 dynamic registries, 34 tag registries).
+    pub datapack: crate::game::cmd::datapack_store::DatapackStore,
 }
 
 /// Change a player's game mode (state, abilities, tab list), no message.
@@ -132,10 +127,56 @@ pub fn on_rule_changed(g: &mut Game, name: &str) {
     }
 }
 
-/// Executor for plugin commands (routed to the JVM host).
+/// Executor for plugin commands (checks permission/op level, passes typed
+/// `CommandSender` for Player/Console/CommandBlock/Rcon, and returns 0/1).
 pub fn plugin_command(x: &mut crate::game::cmd::Ctx) -> CmdResult<i32> {
     let line = x.c.input.to_string();
-    let name = x.src.text_name.to_string();
-    crate::game::plugins::check(x.g, rine_plugin::SyncKind::Command, rine_plugin::Event::Command { name, line });
-    Ok(1)
+    let root_word = line
+        .trim_start_matches('/')
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    let sender = match &x.src.output {
+        crate::game::cmd::source::Output::Player(eid) => {
+            let uuid = x
+                .g
+                .by_eid
+                .get(eid)
+                .and_then(|&s| x.g.players.get(s))
+                .and_then(|o| o.as_ref())
+                .map(|p| p.uuid.to_string())
+                .unwrap_or_default();
+            rine_plugin::CommandSender::Player {
+                name: x.src.text_name.to_string(),
+                uuid,
+                op_level: x.src.level,
+            }
+        }
+        crate::game::cmd::source::Output::CommandBlock(pos) => {
+            rine_plugin::CommandSender::CommandBlock { pos: *pos }
+        }
+        crate::game::cmd::source::Output::Rcon => rine_plugin::CommandSender::Rcon,
+        _ => rine_plugin::CommandSender::Console,
+    };
+    if let Some(host) = &x.g.plugins {
+        if let Some(spec) = host.command_spec(root_word) {
+            if sender.op_level() < spec.min_op_level {
+                return Err(rine_command::CmdError::key("commands.help.failed"));
+            }
+            if let Some(perm) = &spec.permission {
+                let is_op = sender.op_level() >= 2;
+                if !host.has_permission(sender.name(), is_op, perm) {
+                    return Err(rine_command::CmdError::key("commands.help.failed"));
+                }
+            }
+        }
+    }
+    let name = sender.name().to_string();
+    let cancelled = crate::game::plugins::check(
+        x.g,
+        rine_plugin::SyncKind::Command,
+        rine_plugin::Event::Command { name, line: line.clone() },
+    );
+    crate::game::plugins::post(x.g, rine_plugin::Event::CommandFrom { sender, line });
+    Ok(if cancelled { 0 } else { 1 })
 }

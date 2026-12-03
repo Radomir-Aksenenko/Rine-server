@@ -349,6 +349,9 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Health", Tag::Float(mob.health));
             put(&mut c, "HurtTime", Tag::Short(mob.hurt_time as i16));
             put(&mut c, "DeathTime", Tag::Short(mob.death_time as i16));
+            if mob.ticks_frozen > 0 {
+                put(&mut c, "TicksFrozen", Tag::Int(mob.ticks_frozen));
+            }
             put(&mut c, "PersistenceRequired", Tag::bool(mob.persistence_required));
             put(&mut c, "LeftHanded", Tag::bool(mob.left_handed));
             if mob.no_ai {
@@ -461,8 +464,8 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Value", Tag::Int(*value));
             put(&mut c, "Count", Tag::Int(*count as i32));
         }
-        Kind::Minecart(mc) if mc.kind == super::entity::ai::vehicle::MinecartKind::Tnt => {
-            put(&mut c, "fuse", Tag::Int(mc.fuse));
+        Kind::Minecart(mc) => {
+            mc.save_nbt(&mut c);
         }
         Kind::AreaEffectCloud(cloud) => {
             cloud.save_nbt(&mut c, e.age);
@@ -482,6 +485,11 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             }
             put(&mut c, "ShowBottom", Tag::Byte(i8::from(*show_bottom)));
         }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Interaction(i)) => i.save_nbt(&mut c),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Cushion(cs)) => cs.save_nbt(&mut c),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::OminousItemSpawner { state, .. }) => state.save_nbt(&mut c),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Display(d)) => d.save_nbt(&mut c),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Mannequin(m)) => m.save_nbt(&mut c),
         Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
             put(&mut c, "dangerous", Tag::bool(*dangerous));
         }
@@ -489,7 +497,6 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
         | Kind::HurtingProj { .. }
         | Kind::SpecialProj { .. }
         | Kind::Boat(_)
-        | Kind::Minecart(_)
         | Kind::Utility(_)
         | Kind::Other { .. } => {}
     }
@@ -548,6 +555,9 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
     e.no_gravity = t.get_bool_or("NoGravity", false);
     m.glowing = t.get_bool_or("Glowing", false);
     m.ticks_frozen = t.get_int_or("TicksFrozen", 0);
+    if let Kind::Mob(mob) = &mut e.kind {
+        mob.ticks_frozen = m.ticks_frozen.clamp(0, 140);
+    }
     m.visual_fire = t.get_bool_or("HasVisualFire", false);
     m.data = t.get_compound("data").filter(|d| !d.entries().is_empty()).cloned();
     m.tags.clear();
@@ -741,9 +751,9 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
             *value = t.get_int_or("Value", 1).max(0);
             *count = t.get_int_or("Count", 1).clamp(1, u16::MAX as i32) as u16;
         }
-        Kind::Minecart(mc) if mc.kind == super::entity::ai::vehicle::MinecartKind::Tnt => {
-            own = &["fuse"];
-            mc.fuse = t.get_int_or("fuse", -1);
+        Kind::Minecart(mc) => {
+            own = &["DisplayOffset", "PushX", "PushZ", "Fuel", "fuse", "explosion_power", "explosion_speed_factor", "Enabled"];
+            mc.load_nbt(t);
         }
         Kind::AreaEffectCloud(cloud) => {
             own = &[
@@ -801,6 +811,11 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
                 _ => None,
             });
         }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Display(d)) => d.load_nbt(t),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Interaction(i)) => i.load_nbt(t),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Mannequin(m)) => m.load_nbt(t),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Cushion(cs)) => cs.load_nbt(t),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::OminousItemSpawner { state, .. }) => state.load_nbt(t),
         Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
             own = &["dangerous"];
             *dangerous = t.get_bool_or("dangerous", false);
@@ -808,7 +823,6 @@ pub fn load(e: &mut Ent, m: &mut EntMeta, t: &Tag) {
         Kind::HurtingProj { .. }
         | Kind::SpecialProj { .. }
         | Kind::Boat(_)
-        | Kind::Minecart(_)
         | Kind::Utility(_)
         | Kind::Other { .. } => {}
     }
@@ -917,6 +931,77 @@ pub fn save_with_id(e: &Ent, meta: Option<&EntMeta>) -> Tag {
     tag
 }
 
+/// Recursive `Entity.save` including nested `"Passengers"` compounds (`Entity.saveAsPassenger`).
+pub fn save_with_passengers(
+    ents: &Entities,
+    ent_meta: &AHashMap<i32, EntMeta>,
+    e: &Ent,
+    depth: u8,
+) -> Tag {
+    let mut tag = save_with_id(e, ent_meta.get(&e.eid));
+    if depth < 16 {
+        if let Some(plist) = ents.passengers.get(&e.eid) {
+            let mut children = Vec::new();
+            for &peid in plist {
+                if let Some(child) = ents.get(peid) {
+                    if !child.removed && child.info().save {
+                        children.push(save_with_passengers(ents, ent_meta, child, depth + 1));
+                    }
+                }
+            }
+            if !children.is_empty() {
+                tag.put("Passengers", Tag::List(children));
+            }
+        }
+    }
+    tag
+}
+
+fn spawn_entity_recursive(
+    ents: &mut Entities,
+    next_eid: &mut i32,
+    ent_meta: &mut AHashMap<i32, EntMeta>,
+    live_uuids: &mut AHashSet<uuid::Uuid>,
+    dim: rine_world::DimensionId,
+    tag: &Tag,
+    depth: u8,
+) -> Option<i32> {
+    if let Some(u) = tag.get("UUID").and_then(uuid_from_tag) {
+        if !live_uuids.insert(u) {
+            return None;
+        }
+    }
+    let (mut e, meta) = decode_saved_entity(tag, next_eid)?;
+    e.dim = dim;
+    let eid = e.eid;
+    live_uuids.insert(e.uuid);
+    ents.spawn(e);
+    ent_meta.insert(eid, meta);
+    if depth < 16 {
+        for ptag in tag.get_list("Passengers") {
+            if let Some(child_eid) = spawn_entity_recursive(ents, next_eid, ent_meta, live_uuids, dim, ptag, depth + 1) {
+                if let Some(ci) = ents.slot_of(child_eid) {
+                    ents.list[ci].vehicle_eid = eid;
+                }
+                ents.passengers.entry(eid).or_default().push(child_eid);
+            }
+        }
+    }
+    Some(eid)
+}
+
+fn collect_passenger_eids_recursive(ents: &Entities, root_eid: i32, out: &mut Vec<i32>, depth: u8) {
+    if depth >= 16 {
+        return;
+    }
+    if let Some(plist) = ents.passengers.get(&root_eid) {
+        for &peid in plist {
+            out.push(peid);
+            collect_passenger_eids_recursive(ents, peid, out, depth + 1);
+        }
+    }
+}
+
 /// Decodes one entity compound from an Anvil `entities/*.mca` chunk (`EntityType.loadEntityRecursive`).
 pub fn decode_saved_entity(tag: &Tag, next_eid: &mut i32) -> Option<(Ent, EntMeta)> {
     let id_str = tag.get_str("id")?;
@@ -988,18 +1073,7 @@ pub fn spawn_loaded_entities_in(
     let mut live_uuids: AHashSet<uuid::Uuid> = ents.list.iter().filter(|e| !e.removed).map(|e| e.uuid).collect();
     for (_cp, tags) in loaded {
         for tag in &tags {
-            if let Some(u) = tag.get("UUID").and_then(uuid_from_tag) {
-                if !live_uuids.insert(u) {
-                    continue;
-                }
-            }
-            if let Some((mut e, meta)) = decode_saved_entity(tag, next_eid) {
-                e.dim = dim;
-                let eid = e.eid;
-                live_uuids.insert(e.uuid);
-                ents.spawn(e);
-                ent_meta.insert(eid, meta);
-            }
+            let _ = spawn_entity_recursive(ents, next_eid, ent_meta, &mut live_uuids, dim, tag, 0);
         }
     }
 }
@@ -1025,12 +1099,12 @@ pub fn snapshot_chunk_entities_in(
         return Vec::new();
     }
     for e in &ents.list {
-        if e.removed || e.dim != dim || !e.info().save {
+        if e.removed || e.dim != dim || !e.info().save || e.vehicle_eid != 0 {
             continue;
         }
         let cp = e.chunk();
         if let Some(bucket) = by_chunk.get_mut(&cp) {
-            bucket.push(save_with_id(e, ent_meta.get(&e.eid)));
+            bucket.push(save_with_passengers(ents, ent_meta, e, 0));
         }
     }
     by_chunk.into_iter().collect()
@@ -1056,17 +1130,25 @@ pub fn unload_chunk_entities_in(
         return Vec::new();
     }
     let mut by_chunk: AHashMap<ChunkPos, Vec<Tag>> = unloaded.iter().copied().map(|cp| (cp, Vec::new())).collect();
-    for e in &mut ents.list {
-        if e.removed || e.dim != dim {
+    let mut to_remove: Vec<i32> = Vec::new();
+    for e in &ents.list {
+        if e.removed || e.dim != dim || e.vehicle_eid != 0 {
             continue;
         }
         let cp = e.chunk();
         if let Some(bucket) = by_chunk.get_mut(&cp) {
             if e.info().save {
-                bucket.push(save_with_id(e, ent_meta.get(&e.eid)));
+                bucket.push(save_with_passengers(ents, ent_meta, e, 0));
             }
-            e.removed = true;
+            to_remove.push(e.eid);
+            collect_passenger_eids_recursive(ents, e.eid, &mut to_remove, 0);
         }
+    }
+    for eid in to_remove {
+        if let Some(idx) = ents.slot_of(eid) {
+            ents.list[idx].removed = true;
+        }
+        ents.passengers.remove(&eid);
     }
     by_chunk.into_iter().collect()
 }
@@ -1127,6 +1209,24 @@ pub fn spawn_from_egg(
     is_op: bool,
     baby: bool,
 ) -> Option<i32> {
+    spawn_from_egg_with_inhabited(entities, ent_meta, eid, tick, 0, peaceful, ty, pos, stack, is_op, baby)
+}
+
+/// Variant of [`spawn_from_egg`] that forwards the chunk's `inhabited_time` to `DifficultyInstance`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_from_egg_with_inhabited(
+    entities: &mut Entities,
+    ent_meta: &mut AHashMap<i32, EntMeta>,
+    eid: i32,
+    tick: u64,
+    inhabited_time: i64,
+    peaceful: bool,
+    ty: u16,
+    pos: [f64; 3],
+    stack: &Stack,
+    is_op: bool,
+    baby: bool,
+) -> Option<i32> {
     let info = rine_data::get().entities.get(ty as u32)?;
     if !info.peaceful && peaceful {
         return None;
@@ -1178,7 +1278,7 @@ pub fn spawn_from_egg(
     if has_tag {
         load(&mut e, &mut meta, &load_tag);
     } else if let Kind::Mob(m) = &mut e.kind {
-        let diff = super::entity::ai::finalize::DifficultyInstance::new(2, tick as i64, 0);
+        let diff = super::entity::ai::finalize::DifficultyInstance::new(2, tick as i64, inhabited_time);
         let _ = super::entity::ai::finalize::finalize_mob_spawn(m, 0, diff, false, 0);
     }
     e.pos = pos;
@@ -1432,6 +1532,12 @@ pub fn spawn_frame_packed(e: &Ent) -> Bytes {
                 super::entity::push_framed(&mut buf, &raw);
             }
         }
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Display(d)) => super::entity::push_framed(&mut buf, &d.encode_spawn_meta(e.eid)),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Interaction(i)) => super::entity::push_framed(&mut buf, &i.encode_spawn_meta(e.eid)),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Mannequin(m)) => super::entity::push_framed(&mut buf, &m.encode_spawn_meta(e.eid)),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Cushion(cs)) => super::entity::push_framed(&mut buf, &cs.encode_spawn_meta(e.eid)),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::OminousItemSpawner { state, .. }) => super::entity::push_framed(&mut buf, &state.encode_spawn_meta(e.eid)),
+        Kind::Minecart(mc) => buf.extend_from_slice(&mc.display_meta_frame(e.eid)),
         Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous: true }, .. } => {
             if e.spawn_meta.is_none() {
                 super::entity::push_framed(&mut buf, &crate::out::Meta::new(e.eid).boolean(8, true).finish());
@@ -1442,7 +1548,6 @@ pub fn spawn_frame_packed(e: &Ent) -> Bytes {
         | Kind::HurtingProj { .. }
         | Kind::SpecialProj { .. }
         | Kind::Boat(_)
-        | Kind::Minecart(_)
         | Kind::Utility(_)
         | Kind::Other { .. } => {}
     }

@@ -2,18 +2,19 @@
 //! and vanilla random-position generators (`LandRandomPos`, `DefaultRandomPos`).
 
 use super::mobs::{
-    next_int, FOOD_ARMADILLO, FOOD_BAMBOO, FOOD_CAMEL, FOOD_CARROT_STICK, FOOD_FISH, FOOD_FLOWER, FOOD_HORSE,
-    FOOD_LLAMA, FOOD_PIG, FOOD_RABBIT, FOOD_RED_MUSHROOM, FOOD_SEAGRASS, FOOD_SEEDS, FOOD_STRIDER, FOOD_WHEAT,
+    next_int, FOOD_ARMADILLO, FOOD_BAMBOO, FOOD_BERRIES, FOOD_CAMEL, FOOD_CARROT_STICK, FOOD_FISH, FOOD_FLOWER,
+    FOOD_HORSE, FOOD_LLAMA, FOOD_PIG, FOOD_RABBIT, FOOD_RABBIT_FOOT, FOOD_RED_MUSHROOM, FOOD_SEAGRASS, FOOD_SEEDS,
+    FOOD_SLIME_BALL, FOOD_SNOWBALL, FOOD_STRIDER, FOOD_TROPICAL_FISH_BUCKET, FOOD_WHEAT, FOOD_WOLF_BEG,
 };
 use super::path_type::{floor_level, get_path_type_static, table, BlockLookup, PathType, PT_NO_COLLISION, PT_WATER};
-use crate::game::player::Player;
+use crate::game::player::{Player, POSE_SLEEPING};
 use ahash::AHashMap;
 use rine_world::{ChunkPos, MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-pub fn tempt_food_mask(item_id: u32) -> u16 {
-    static LUT: OnceLock<Vec<u16>> = OnceLock::new();
+pub fn tempt_food_mask(item_id: u32) -> u32 {
+    static LUT: OnceLock<Vec<u32>> = OnceLock::new();
     let tbl = LUT.get_or_init(|| {
         let items = &rine_data::get().items;
         items
@@ -41,6 +42,13 @@ pub fn tempt_food_mask(item_id: u32) -> u16 {
                 "red_mushroom" => FOOD_RED_MUSHROOM,
                 "spider_eye" => FOOD_ARMADILLO,
                 "cactus" => FOOD_CAMEL,
+                "slime_ball" => FOOD_SLIME_BALL,
+                "rabbit_foot" => FOOD_RABBIT_FOOT,
+                "sweet_berries" | "glow_berries" => FOOD_BERRIES,
+                "tropical_fish_bucket" => FOOD_TROPICAL_FISH_BUCKET,
+                "snowball" => FOOD_SNOWBALL,
+                "bone" | "beef" | "cooked_beef" | "porkchop" | "cooked_porkchop" | "mutton" | "cooked_mutton"
+                | "chicken" | "cooked_chicken" | "rabbit" | "cooked_rabbit" | "rotten_flesh" => FOOD_WOLF_BEG,
                 _ => 0,
             })
             .collect()
@@ -51,6 +59,13 @@ pub fn tempt_food_mask(item_id: u32) -> u16 {
 pub fn turtle_egg_block_id() -> u16 {
     static ID: OnceLock<u16> = OnceLock::new();
     *ID.get_or_init(|| rine_data::get().blocks.block("turtle_egg").map_or(u16::MAX, |b| b.id as u16))
+}
+
+#[inline]
+pub fn is_powder_snow_state(st: u16) -> bool {
+    static ID: OnceLock<u16> = OnceLock::new();
+    let id = *ID.get_or_init(|| rine_data::get().blocks.block("powder_snow").map_or(u16::MAX, |b| b.id as u16));
+    (rine_data::get().blocks.block_of(st).id as u16) == id
 }
 
 pub fn edible_grass_lut(st: u16) -> u8 {
@@ -71,6 +86,204 @@ pub fn edible_grass_lut(st: u16) -> u8 {
             .collect()
     });
     tbl.get(st as usize).copied().unwrap_or(0)
+}
+
+/// Bitflags for fast O(1) mob-environment block classification (zero string comparisons in tick).
+pub const BLK_SNIFFER_DIGGABLE: u16 = 1 << 0;
+pub const BLK_SAND: u16 = 1 << 1;
+pub const BLK_FLOWER: u16 = 1 << 2;
+pub const BLK_BEEHIVE: u16 = 1 << 3;
+pub const BLK_JUKEBOX: u16 = 1 << 4;
+pub const BLK_NOTE_BLOCK: u16 = 1 << 5;
+pub const BLK_SOUL_REPELLENT: u16 = 1 << 6;
+pub const BLK_HOGLIN_REPELLENT: u16 = 1 << 7;
+pub const BLK_BED: u16 = 1 << 8;
+pub const BLK_CAT_SIT: u16 = 1 << 9;
+pub const BLK_SWEET_BERRY_RIPE: u16 = 1 << 10;
+pub const BLK_WOODEN_DOOR: u16 = 1 << 11;
+pub const BLK_RAVAGER_BREAKABLE: u16 = 1 << 12;
+pub const BLK_INFESTED: u16 = 1 << 13;
+pub const BLK_SILVERFISH_HOST: u16 = 1 << 14;
+pub const BLK_ENDERMAN_HOLDABLE: u16 = 1 << 15;
+
+#[inline]
+pub fn mob_block_flags(st: u16) -> u16 {
+    static LUT: OnceLock<Vec<u16>> = OnceLock::new();
+    let tbl = LUT.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        (0..b.states.len())
+            .map(|s| {
+                let s16 = s as u16;
+                let name = b.block_of(s16).name.as_str();
+                let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                let mut f = 0u16;
+                if matches!(
+                    short,
+                    "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "rooted_dirt" | "moss_block"
+                        | "pale_moss_block" | "mud" | "muddy_mangrove_roots"
+                ) {
+                    f |= BLK_SNIFFER_DIGGABLE;
+                }
+                if matches!(short, "sand" | "red_sand" | "suspicious_sand") {
+                    f |= BLK_SAND;
+                }
+                if matches!(
+                    short,
+                    "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip"
+                        | "orange_tulip" | "white_tulip" | "pink_tulip" | "oxeye_daisy" | "cornflower"
+                        | "lily_of_the_valley" | "wither_rose" | "torchflower" | "open_eyeblossom"
+                        | "sunflower" | "lilac" | "rose_bush" | "peony" | "pitcher_plant"
+                        | "pink_petals" | "wildflowers" | "cactus_flower" | "spore_blossom"
+                        | "flowering_azalea" | "flowering_azalea_leaves" | "cherry_leaves" | "chorus_flower"
+                ) {
+                    f |= BLK_FLOWER;
+                }
+                if matches!(short, "beehive" | "bee_nest") {
+                    f |= BLK_BEEHIVE;
+                }
+                if short == "jukebox" {
+                    f |= BLK_JUKEBOX;
+                }
+                if short == "note_block" {
+                    f |= BLK_NOTE_BLOCK;
+                }
+                if matches!(short, "soul_fire" | "soul_torch" | "soul_wall_torch" | "soul_lantern" | "soul_campfire") {
+                    f |= BLK_SOUL_REPELLENT;
+                }
+                if matches!(short, "warped_fungus" | "potted_warped_fungus" | "nether_portal" | "respawn_anchor") {
+                    f |= BLK_HOGLIN_REPELLENT;
+                }
+                if short.ends_with("_bed") {
+                    f |= BLK_BED;
+                }
+                if matches!(short, "chest" | "trapped_chest")
+                    || (short == "furnace" && b.get_prop(s16, "lit") == Some("true"))
+                {
+                    f |= BLK_CAT_SIT;
+                }
+                if short == "sweet_berry_bush" && matches!(b.get_prop(s16, "age"), Some("2" | "3")) {
+                    f |= BLK_SWEET_BERRY_RIPE;
+                }
+                if short.ends_with("_door") && short != "iron_door" && !short.contains("copper_door") {
+                    f |= BLK_WOODEN_DOOR;
+                }
+                if short.ends_with("_leaves")
+                    || matches!(short, "wheat" | "carrots" | "potatoes" | "beetroots" | "melon_stem" | "pumpkin_stem")
+                {
+                    f |= BLK_RAVAGER_BREAKABLE;
+                }
+                if short.starts_with("infested_") {
+                    f |= BLK_INFESTED;
+                }
+                if matches!(
+                    short,
+                    "stone" | "cobblestone" | "stone_bricks" | "mossy_stone_bricks" | "cracked_stone_bricks"
+                        | "chiseled_stone_bricks" | "deepslate"
+                ) {
+                    f |= BLK_SILVERFISH_HOST;
+                }
+                if matches!(
+                    short,
+                    "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "mycelium" | "rooted_dirt"
+                        | "sand" | "red_sand" | "gravel" | "clay" | "pumpkin" | "carved_pumpkin"
+                        | "melon" | "tnt" | "cactus" | "netherrack" | "crimson_nylium" | "warped_nylium"
+                        | "dandelion" | "poppy" | "brown_mushroom" | "red_mushroom"
+                ) {
+                    f |= BLK_ENDERMAN_HOLDABLE;
+                }
+                f
+            })
+            .collect()
+    });
+    tbl.get(st as usize).copied().unwrap_or(0)
+}
+
+/// O(1) lookup for `Rabbit.RaidGardenGoal`: returns `Some((age, next_state))` for `carrots` block states.
+/// `age == 7` is mature; `next_state` is `age - 1` (or `0` air when `age == 0`).
+#[inline]
+pub fn carrot_crop_step(st: u16) -> Option<(u8, u16)> {
+    static LUT: OnceLock<Vec<(u8, u16)>> = OnceLock::new();
+    let tbl = LUT.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        (0..b.states.len())
+            .map(|s| {
+                let s16 = s as u16;
+                let name = b.block_of(s16).name.as_str();
+                let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                if short == "carrots" {
+                    let age: u8 = b.get_prop(s16, "age").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let next = if age == 0 {
+                        0
+                    } else {
+                        let prev = (age - 1).to_string();
+                        b.with_prop(s16, "age", &prev).unwrap_or(0)
+                    };
+                    (age.saturating_add(1), next)
+                } else {
+                    (0, 0)
+                }
+            })
+            .collect()
+    });
+    let (age_p1, next) = tbl.get(st as usize).copied().unwrap_or((0, 0));
+    if age_p1 > 0 { Some((age_p1 - 1, next)) } else { None }
+}
+
+/// O(1) lookup for `Bee.BeeGrowCropGoal`: returns `Some(next_age_state)` if `st` is a growable crop below max age.
+#[inline]
+pub fn grow_crop_next_state(st: u16) -> Option<u16> {
+    static LUT: OnceLock<Vec<u16>> = OnceLock::new();
+    let tbl = LUT.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        (0..b.states.len())
+            .map(|s| {
+                let s16 = s as u16;
+                let name = b.block_of(s16).name.as_str();
+                let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                let max_age: Option<u8> = match short {
+                    "wheat" | "carrots" | "potatoes" | "melon_stem" | "pumpkin_stem" => Some(7),
+                    "beetroots" | "sweet_berry_bush" => Some(3),
+                    "torchflower_crop" => Some(1),
+                    _ => None,
+                };
+                if let Some(mx) = max_age {
+                    if let Some(age) = b.get_prop(s16, "age").and_then(|v| v.parse::<u8>().ok()) {
+                        if age < mx {
+                            let next_s = (age + 1).to_string();
+                            return b.with_prop(s16, "age", &next_s).unwrap_or(0);
+                        }
+                    }
+                }
+                0
+            })
+            .collect()
+    });
+    let next = tbl.get(st as usize).copied().unwrap_or(0);
+    (next != 0).then_some(next)
+}
+
+/// Default block state for `minecraft:frogspawn`.
+#[inline]
+pub fn frogspawn_default_state() -> u16 {
+    static ST: OnceLock<u16> = OnceLock::new();
+    *ST.get_or_init(|| rine_data::get().blocks.default_state("frogspawn"))
+}
+
+/// Block state for `minecraft:turtle_egg[eggs=count]` (`count` clamped `1..=4`).
+#[inline]
+pub fn turtle_egg_state_for_count(count: u8) -> u16 {
+    static STATES: OnceLock<[u16; 4]> = OnceLock::new();
+    let arr = STATES.get_or_init(|| {
+        let b = &rine_data::get().blocks;
+        let base = b.default_state("turtle_egg");
+        [
+            b.with_prop(base, "eggs", "1").unwrap_or(base),
+            b.with_prop(base, "eggs", "2").unwrap_or(base),
+            b.with_prop(base, "eggs", "3").unwrap_or(base),
+            b.with_prop(base, "eggs", "4").unwrap_or(base),
+        ]
+    });
+    arr[(count.clamp(1, 4) - 1) as usize]
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -121,7 +334,7 @@ pub enum SpecialRangedKind {
     EnderDragon,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PlayerSnap {
     pub slot: usize,
     pub eid: i32,
@@ -137,11 +350,42 @@ pub struct PlayerSnap {
     pub dim: rine_world::DimensionId,
     pub wearing_gold: bool,
     pub wearing_pumpkin: bool,
+    /// Active `minecraft:invisibility` status effect (`LivingEntity.getVisibilityPercent`).
+    pub invisible: bool,
+    /// Fraction of 4 armor slots occupied (`0.0..=1.0`, `LivingEntity.getArmorCoverPercentage`).
+    pub armor_cover: f32,
+    /// Worn helmet stack for `minecraft:mob_visibility` / mob head detection scaling.
+    pub head_stack: crate::stack::Stack,
+    pub sprinting: bool,
+    pub sneaking: bool,
+    pub swimming: bool,
+    pub sleeping: bool,
     pub last_hurt_by_eid: Option<i32>,
     pub last_hurt_by_ts: i32,
     pub last_hurt_by_no_retaliate: bool,
     pub last_hurt_target_eid: Option<i32>,
     pub last_hurt_target_ts: i32,
+}
+
+impl PlayerSnap {
+    /// Vanilla `LivingEntity.getVisibilityPercent(Entity)`:
+    /// - Sneaking multiplies by `0.8`.
+    /// - Invisibility multiplies by `0.7 * max(armor_cover, 0.1)` (0.07 without armor, 0.175 with 1 piece, 0.7 with full armor).
+    /// - Wearing a matching mob head or `minecraft:mob_visibility` component multiplies by its factor (`0.5` for mob heads).
+    #[inline]
+    pub fn visibility_percent(&self, viewer_entity_name: &str) -> f64 {
+        let mut pct = 1.0f64;
+        if self.sneaking {
+            pct *= 0.8;
+        }
+        if self.invisible {
+            let cover = (self.armor_cover as f64).max(0.1);
+            pct *= 0.7 * cover;
+        }
+        let head_factor = crate::item_use::mob_visibility_factor(&self.head_stack, viewer_entity_name) as f64;
+        pct *= head_factor;
+        pct
+    }
 }
 
 /// Fast spatial lookup of alive non-spectator players for AI targeting and despawn checks.
@@ -152,6 +396,10 @@ pub struct PlayerIndex {
 
 impl PlayerIndex {
     pub fn from_players(players: &[Option<Player>]) -> Self {
+        Self::from_players_with_invis(players, |_| false)
+    }
+
+    pub fn from_players_with_invis(players: &[Option<Player>], is_invisible: impl Fn(i32) -> bool) -> Self {
         static WEAR_IDS: OnceLock<([u32; 4], u32)> = OnceLock::new();
         let &(gold_ids, pumpkin_id) = WEAR_IDS.get_or_init(|| {
             let it = &rine_data::get().items;
@@ -168,6 +416,7 @@ impl PlayerIndex {
                 let id = p.inv.slots[s].item;
                 id != 0 && gold_ids.contains(&id)
             });
+            let armor_pieces = (5..=8).filter(|&s| !p.inv.slots[s].is_empty()).count() as f32;
             let wearing_pumpkin = pumpkin_id != 0 && head == pumpkin_id;
             list.push(PlayerSnap {
                 slot: p.slot,
@@ -184,6 +433,13 @@ impl PlayerIndex {
                 dim: p.dim,
                 wearing_gold,
                 wearing_pumpkin,
+                invisible: is_invisible(p.eid),
+                armor_cover: armor_pieces / 4.0,
+                head_stack: p.inv.slots[5].clone(),
+                sprinting: p.sprinting,
+                sneaking: p.sneaking,
+                swimming: p.swimming,
+                sleeping: p.pose == POSE_SLEEPING,
                 last_hurt_by_eid: p.last_hurt_by_eid,
                 last_hurt_by_ts: p.last_hurt_by_ts,
                 last_hurt_by_no_retaliate: p.last_hurt_by_no_retaliate,
@@ -204,7 +460,7 @@ impl PlayerIndex {
         Self { list, grid }
     }
 
-    pub fn nearest_tempting(&self, pos: [f64; 3], food_mask: u16, max_dist_sq: f64) -> Option<usize> {
+    pub fn nearest_tempting(&self, pos: [f64; 3], food_mask: u32, max_dist_sq: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         if let Some(grid) = &self.grid {
             let r = (max_dist_sq.sqrt() / 16.0).ceil() as i32 + 1;
@@ -303,7 +559,6 @@ impl PlayerIndex {
         self.list.iter().find(|p| p.slot == slot)
     }
 
-    #[inline]
     /// Visits alive, non-creative/spectator players inside the axis-aligned box around `center`.
     #[inline]
     pub fn for_each_attackable_in_box(&self, center: [f64; 3], half: [f64; 3], mut f: impl FnMut(&PlayerSnap)) {
@@ -326,6 +581,11 @@ impl PlayerIndex {
     #[inline]
     pub fn by_uuid(&self, uuid: Uuid) -> Option<&PlayerSnap> {
         self.list.iter().find(|p| p.uuid == uuid)
+    }
+
+    #[inline]
+    pub fn nearest(&self, pos: [f64; 3], max_dist: f64) -> Option<(&PlayerSnap, f64)> {
+        self.nearest_player(pos, max_dist, true)
     }
 
     pub fn nearest_player(&self, pos: [f64; 3], max_dist: f64, targetable_only: bool) -> Option<(&PlayerSnap, f64)> {
@@ -360,6 +620,23 @@ impl PlayerIndex {
                 if d2 <= max_sq && best.is_none_or(|(_, bd)| d2 < bd) {
                     best = Some((i, d2));
                 }
+            }
+        }
+        best.map(|(i, d2)| (&self.list[i], d2))
+    }
+
+    /// Nearest targetable player within `base_dist * p.visibility_percent(viewer_entity_name)`
+    /// (`TargetingConditions.test` + `LivingEntity.getVisibilityPercent`).
+    pub fn nearest_visible_player(&self, pos: [f64; 3], base_dist: f64, viewer_entity_name: &str) -> Option<(&PlayerSnap, f64)> {
+        let mut best: Option<(usize, f64)> = None;
+        for (i, p) in self.list.iter().enumerate() {
+            if p.gamemode == 3 || p.dead || p.gamemode == 1 {
+                continue;
+            }
+            let eff_dist = (base_dist * p.visibility_percent(viewer_entity_name)).max(2.0);
+            let d2 = dist_sq(pos, p.pos);
+            if d2 <= eff_dist * eff_dist && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((i, d2));
             }
         }
         best.map(|(i, d2)| (&self.list[i], d2))
@@ -426,6 +703,62 @@ impl PlayerIndex {
             }
         }
         false
+    }
+
+    /// Nearest alive non-spectator swimming player within `max_dist` (`Dolphin.DolphinSwimWithPlayerGoal`).
+    pub fn nearest_swimming_player(&self, pos: [f64; 3], max_dist: f64) -> Option<(&PlayerSnap, f64)> {
+        let max_sq = max_dist * max_dist;
+        let mut best: Option<(usize, f64)> = None;
+        for (i, p) in self.list.iter().enumerate() {
+            if p.dead || p.gamemode == 3 || !p.swimming {
+                continue;
+            }
+            let d2 = dist_sq(pos, p.pos);
+            if d2 <= max_sq && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        best.map(|(i, d2)| (&self.list[i], d2))
+    }
+
+    /// True if any non-spectator sprinting player is within `(7.0, 2.0, 7.0)` (`Armadillo.isScaredBy`).
+    pub fn any_scary_to_armadillo(&self, pos: [f64; 3]) -> bool {
+        for p in &self.list {
+            if p.dead || p.gamemode == 3 || !p.sprinting {
+                continue;
+            }
+            if (p.pos[0] - pos[0]).abs() <= 7.0
+                && (p.pos[1] - pos[1]).abs() <= 2.0
+                && (p.pos[2] - pos[2]).abs() <= 7.0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Nearest alive non-spectator player within `max_dist` whose held item matches `food_mask`.
+    pub fn nearest_holding(&self, pos: [f64; 3], food_mask: u32, max_dist: f64) -> Option<(&PlayerSnap, f64)> {
+        let max_sq = max_dist * max_dist;
+        let mut best: Option<(usize, f64)> = None;
+        for (i, p) in self.list.iter().enumerate() {
+            if p.dead || p.gamemode == 3 {
+                continue;
+            }
+            if ((tempt_food_mask(p.held_main) | tempt_food_mask(p.held_off)) & food_mask) == 0 {
+                continue;
+            }
+            let d2 = dist_sq(pos, p.pos);
+            if d2 <= max_sq && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        best.map(|(i, d2)| (&self.list[i], d2))
+    }
+
+    /// Constructs a `PlayerIndex` directly from prebuilt snapshots (for tests and isolated simulation).
+    pub fn from_snaps(list: Vec<PlayerSnap>) -> Self {
+        Self { list, grid: None }
     }
 }
 

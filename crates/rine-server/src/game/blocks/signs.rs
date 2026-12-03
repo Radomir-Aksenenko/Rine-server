@@ -1007,6 +1007,8 @@ mod tests {
             can_eat: false,
             other: 0,
             sign,
+            compost_override: -1,
+            transformer_override: -1,
         }
     }
 

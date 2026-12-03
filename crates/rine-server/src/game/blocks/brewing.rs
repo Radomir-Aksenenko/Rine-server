@@ -179,21 +179,48 @@ fn lut() -> &'static BrewingLut {
         }
 
         let mut potion_mix = [[NO_POTION; NUM_REAGENTS]; NUM_POTIONS];
-        for (in_p, reag, out_p) in POTION_MIXES {
-            if let (Some(in_id), Some(out_id), Some(r_idx)) = (
-                potion::potion_id_from_str(in_p),
-                potion::potion_id_from_str(out_p),
-                REAGENT_NAMES.iter().position(|&n| n == reag),
-            ) {
-                potion_mix[in_id as usize][r_idx] = out_id as u8;
+        let mut container_mixable = [false; NUM_POTIONS];
+
+        // Load all vanilla 26.3 `minecraft:brewing` recipes directly from `rine_data::raw::RECIPES`.
+        let mut loaded_from_json = 0usize;
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(rine_data::raw::RECIPES) {
+            for (_key, val) in map {
+                if val.get("type").and_then(|v| v.as_str()) != Some("minecraft:brewing") {
+                    continue;
+                }
+                let Some(in_item) = val.pointer("/input/item").and_then(|v| v.as_str()) else { continue };
+                let Some(in_pot) = val.pointer("/input/potion_contents/potions").and_then(|v| v.as_str()) else { continue };
+                let Some(reag_item) = val.pointer("/reagent/item").and_then(|v| v.as_str()) else { continue };
+                let Some(out_item) = val.pointer("/output/id").and_then(|v| v.as_str()) else { continue };
+                let Some(out_pot) = val.pointer("/output/components/minecraft:potion_contents/potion").and_then(|v| v.as_str()) else { continue };
+                let in_short = in_pot.strip_prefix("minecraft:").unwrap_or(in_pot);
+                let out_short = out_pot.strip_prefix("minecraft:").unwrap_or(out_pot);
+                let reag_short = reag_item.strip_prefix("minecraft:").unwrap_or(reag_item);
+                let (Some(in_id), Some(out_id)) = (potion::potion_id_from_str(in_short), potion::potion_id_from_str(out_short)) else {
+                    continue;
+                };
+                loaded_from_json += 1;
+                if in_item != out_item {
+                    container_mixable[in_id as usize] = true;
+                } else if let Some(r_idx) = REAGENT_NAMES.iter().position(|&n| n == reag_short) {
+                    potion_mix[in_id as usize][r_idx] = out_id as u8;
+                }
             }
         }
-
-        // All 45 vanilla brewable potions (every registered potion except minecraft:luck)
-        // convert potion -> splash_potion (gunpowder) and splash_potion -> lingering_potion (dragon_breath).
-        let mut container_mixable = [true; NUM_POTIONS];
-        if let Some(luck_id) = potion::potion_id_from_str("luck") {
-            container_mixable[luck_id as usize] = false;
+        if loaded_from_json == 0 {
+            for (in_p, reag, out_p) in POTION_MIXES {
+                if let (Some(in_id), Some(out_id), Some(r_idx)) = (
+                    potion::potion_id_from_str(in_p),
+                    potion::potion_id_from_str(out_p),
+                    REAGENT_NAMES.iter().position(|&n| n == reag),
+                ) {
+                    potion_mix[in_id as usize][r_idx] = out_id as u8;
+                }
+            }
+            container_mixable.fill(true);
+            if let Some(luck_id) = potion::potion_id_from_str("luck") {
+                container_mixable[luck_id as usize] = false;
+            }
         }
 
         BrewingLut {

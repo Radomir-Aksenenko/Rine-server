@@ -99,7 +99,7 @@ pub fn capture(p: &Player, exhaustion: f32, xp: (i32, f32, i32), active_effects:
         dimension: p.dim.key().into(),
         seen_credits: p.seen_credits,
         attributes: Vec::new(),
-        recipe_book: None,
+        recipe_book: Some(recipe_book_to_data(&p.recipe_book)),
         root_vehicle: None,
         shoulder_left: None,
         shoulder_right: None,
@@ -195,6 +195,47 @@ pub fn apply(p: &mut Player, d: &PlayerData) {
         }
     }
     super::containers::set_ender(p.uuid, ender);
+    if let Some(rb) = &d.recipe_book {
+        p.recipe_book = recipe_book_from_data(rb);
+    }
+}
+
+fn recipe_book_to_data(book: &crate::components::recipe_book::ServerRecipeBook) -> crate::playerdata::RecipeBookData {
+    use rine_protocol::nbt::Tag;
+    let tag = book.to_nbt();
+    let list = |k: &str| match tag.get(k) {
+        Some(Tag::List(l)) => l.iter().filter_map(|t| if let Tag::String(s) = t { Some(s.clone()) } else { None }).collect(),
+        _ => Vec::new(),
+    };
+    let flag = |k: &str| matches!(tag.get(k), Some(Tag::Byte(v)) if *v != 0);
+    crate::playerdata::RecipeBookData {
+        recipes: list("recipes"),
+        to_be_displayed: list("toBeDisplayed"),
+        gui_open: flag("isGuiOpen"),
+        filtering_craftable: flag("isFilteringCraftable"),
+        furnace_gui_open: flag("isFurnaceGuiOpen"),
+        furnace_filtering_craftable: flag("isFurnaceFilteringCraftable"),
+        blast_furnace_gui_open: flag("isBlastingFurnaceGuiOpen"),
+        blast_furnace_filtering_craftable: flag("isBlastingFurnaceFilteringCraftable"),
+        smoker_gui_open: flag("isSmokerGuiOpen"),
+        smoker_filtering_craftable: flag("isSmokerFilteringCraftable"),
+    }
+}
+
+fn recipe_book_from_data(d: &crate::playerdata::RecipeBookData) -> crate::components::recipe_book::ServerRecipeBook {
+    use rine_protocol::nbt::Tag;
+    let tag = Tag::compound()
+        .with("recipes", Tag::List(d.recipes.iter().cloned().map(Tag::String).collect()))
+        .with("toBeDisplayed", Tag::List(d.to_be_displayed.iter().cloned().map(Tag::String).collect()))
+        .with("isGuiOpen", Tag::Byte(d.gui_open as i8))
+        .with("isFilteringCraftable", Tag::Byte(d.filtering_craftable as i8))
+        .with("isFurnaceGuiOpen", Tag::Byte(d.furnace_gui_open as i8))
+        .with("isFurnaceFilteringCraftable", Tag::Byte(d.furnace_filtering_craftable as i8))
+        .with("isBlastingFurnaceGuiOpen", Tag::Byte(d.blast_furnace_gui_open as i8))
+        .with("isBlastingFurnaceFilteringCraftable", Tag::Byte(d.blast_furnace_filtering_craftable as i8))
+        .with("isSmokerGuiOpen", Tag::Byte(d.smoker_gui_open as i8))
+        .with("isSmokerFilteringCraftable", Tag::Byte(d.smoker_filtering_craftable as i8));
+    crate::components::recipe_book::ServerRecipeBook::from_nbt(&tag)
 }
 
 /// Saves one player. `exhaustion`, XP and active effects are captured synchronously.
@@ -301,12 +342,16 @@ pub fn apply_world_saved_data(g: &mut Game, world_dir: &str) {
         g.cs.world.border_of_mut(dim).apply_meta(b, now);
     }
     for (dim, tickets) in data.chunk_tickets {
+        g.dim_world_mut(dim).import_persistent_tickets(&tickets);
         let set = g.cs.world.forced.entry(dim).or_default();
         for t in tickets {
             if t.ticket_type == "minecraft:forced" || t.ticket_type == "forced" {
                 set.insert(rine_world::ChunkPos::new(t.chunk_x, t.chunk_z).pack());
             }
         }
+    }
+    for (dim, raids_meta) in data.raids {
+        g.dim_world_mut(dim).apply_raids_meta(&raids_meta);
     }
     if let Some(df) = &data.dragon_fight {
         super::dimension::dragon::apply_meta(&mut g.dragon_fight, df);
@@ -399,18 +444,33 @@ pub fn save_level_data(g: &Game, sync: bool) {
     }
     extras.initialized = true;
     let mut chunk_tickets = std::collections::BTreeMap::new();
-    for (&dim, set) in &g.cs.world.forced {
-        let list: Vec<rine_world::level::ChunkTicketMeta> = set
-            .iter()
-            .map(|&packed| rine_world::level::ChunkTicketMeta {
-                ticket_type: "minecraft:forced".to_string(),
-                chunk_x: packed as u32 as i32,
-                chunk_z: (packed >> 32) as i32,
-                level: 31,
-                ticks_left: 0,
-            })
-            .collect();
-        chunk_tickets.insert(dim, list);
+    for dim in rine_world::DimensionId::ALL {
+        let mut list = g.dim_world(dim).export_persistent_tickets();
+        // `g.cs.world.forced` is authoritative for `/forceload add|remove`; strip stale
+        // `minecraft:forced` entries from `DistanceManager` before appending live forced chunks.
+        list.retain(|t| t.ticket_type != "minecraft:forced" && t.ticket_type != "forced");
+        if let Some(set) = g.cs.world.forced.get(&dim) {
+            for &packed in set {
+                let cx = packed as u32 as i32;
+                let cz = (packed >> 32) as i32;
+                list.push(rine_world::level::ChunkTicketMeta {
+                    ticket_type: "minecraft:forced".to_string(),
+                    chunk_x: cx,
+                    chunk_z: cz,
+                    level: 31,
+                    ticks_left: 0,
+                });
+            }
+        }
+        if !list.is_empty() || g.cs.world.forced.contains_key(&dim) {
+            chunk_tickets.insert(dim, list);
+        }
+    }
+    let mut raids = std::collections::BTreeMap::new();
+    for dim in rine_world::DimensionId::ALL {
+        if let Some(meta) = g.dim_world(dim).snapshot_raids_meta() {
+            raids.insert(dim, meta);
+        }
     }
     let mut borders = std::collections::BTreeMap::new();
     for dim in rine_world::DimensionId::ALL {
@@ -437,6 +497,7 @@ pub fn save_level_data(g: &Game, sync: bool) {
         stopwatches,
         last_map_id,
         wandering_trader,
+        raids,
         ..Default::default()
     };
     if sync {

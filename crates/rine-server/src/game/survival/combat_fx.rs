@@ -18,6 +18,118 @@ pub(crate) fn entity_has_effect(g: &Game, eid: i32, id: &str) -> bool {
     g.cs.effect.active_effects(eid).iter().any(|fx| fx.id == id)
 }
 
+/// Vanilla `DebugStickItem.handleInteraction`: creative + OP (`op_level >= 2`) block-state inspector/editor.
+pub(crate) fn use_debug_stick(
+    g: &mut Game,
+    slot: usize,
+    dim: rine_world::DimensionId,
+    pos: BlockPos,
+    inv_slot: usize,
+    cycle: bool,
+) -> bool {
+    let Some((gm, op_level, sneaking, mut stack, sid)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+        (p.gamemode, g.op_level_of(&p.name), p.sneaking, p.inv.slots[inv_slot].clone(), p.inv.state_id)
+    }) else {
+        return false;
+    };
+    if gm != 1 || op_level < 2 {
+        return false;
+    }
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    let Some(outcome) = crate::item_use::debug_stick_step(&mut stack, st, cycle, sneaking) else {
+        return false;
+    };
+    let msg = match outcome {
+        crate::item_use::DebugStickOutcome::Empty { block_name } => {
+            rine_protocol::text::Text::tr("item.minecraft.debug_stick.empty", vec![rine_protocol::text::Text::plain(block_name)])
+        }
+        crate::item_use::DebugStickOutcome::Selected { prop, value } => {
+            if let Some(p) = g.player(slot) {
+                p.inv.slots[inv_slot] = stack.clone();
+                p.send(out::container_slot(0, sid, inv_slot as i16, &stack));
+            }
+            rine_protocol::text::Text::tr(
+                "item.minecraft.debug_stick.select",
+                vec![rine_protocol::text::Text::plain(prop), rine_protocol::text::Text::plain(value)],
+            )
+        }
+        crate::item_use::DebugStickOutcome::Updated { new_state, prop, value } => {
+            g.dim_world_mut(dim).set_block(pos, new_state);
+            let f = out::frame(out::block_update(pos, new_state));
+            track::send_near_dim(g, dim, [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5], 64.0, None, &f);
+            rine_protocol::text::Text::tr(
+                "item.minecraft.debug_stick.update",
+                vec![rine_protocol::text::Text::plain(prop), rine_protocol::text::Text::plain(value)],
+            )
+        }
+    };
+    if let Some(p) = g.player(slot) {
+        p.send(out::system_chat(&msg, true));
+    }
+    true
+}
+
+/// `ServerPlayer.awardKillScore` + `Player.killedEntity` for a mob killed by a player.
+pub(crate) fn record_player_mob_kill(g: &mut Game, killer_slot: usize, mob_eid: i32, mob_ty: u16) {
+    let Some((kname, keid)) = g.players.get(killer_slot).and_then(|o| o.as_ref()).map(|p| (p.name.clone(), p.eid)) else {
+        return;
+    };
+    let (mob_holder, mob_dim_pos) = g
+        .entities
+        .get(mob_eid)
+        .map(|e| (e.uuid.to_string(), Some((e.dim, e.pos, e.uuid))))
+        .unwrap_or_else(|| (String::new(), None));
+    g.award_stat(killer_slot, crate::stats::StatKey::killed(mob_ty as u32), 1);
+    g.award_custom_stat(killer_slot, crate::stats::custom::MOB_KILLS, 1);
+    super::super::cmd::commands::scoreboard::on_player_kill(g, &kname, keid, &mob_holder, Some(mob_eid), false);
+    if let Some((mdim, mpos, muuid)) = mob_dim_pos {
+        let xp = super::super::entity::ai::mobs::profile(mob_ty).xp_reward;
+        super::super::redstone::on_entity_die_near_catalyst(g, mdim, mpos, xp, Some(killer_slot), Some(mob_ty));
+        let die_ctx = super::super::blocks::sculk::EventContext {
+            source_eid: Some(mob_eid),
+            source_uuid: Some(muuid),
+            ..Default::default()
+        };
+        super::super::blocks::sculk::emit_game_event(g, mdim, super::super::blocks::sculk::GameEvent::EntityDie, mpos, die_ctx);
+    }
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.handleClientCommand(PERFORM_RESPAWN)`.
+pub(crate) fn respawn_player(g: &mut Game, slot: usize) {
+    let Some((dead, won_game, eid)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dead, p.won_game, p.eid)) else { return };
+    if won_game {
+        let (rdim, spawn, spawn_yaw, spawn_pitch) = super::super::sleep::spawn_for_end_exit(g, slot);
+        super::super::dimension::change_dimension(g, slot, rdim, spawn, spawn_yaw, spawn_pitch, super::super::dimension::KEEP_ALL_DATA, false, true);
+        return;
+    }
+    if !dead {
+        return;
+    }
+    let (rdim, spawn, spawn_yaw, spawn_pitch) = super::super::sleep::spawn_for(g, slot);
+    let max_hp = g.cs.effect.attr_value(eid, super::super::cmd::commands::effect::ATTR_MAX_HEALTH) as f32;
+    if let Some(p) = g.player(slot) {
+        p.dead = false;
+        p.health = max_hp;
+        p.absorption = 0.0;
+        p.fire_ticks = 0;
+        p.ticks_frozen = 0;
+        p.swimming = false;
+        p.fall_flying = false;
+        p.fall_flying_ticks = 0;
+        p.spin_attack_ticks = 0;
+        p.pose = super::super::player::POSE_STANDING;
+        p.food = 20;
+        p.saturation = 5.0;
+        p.spawn_invulnerable_time = 60;
+        p.client_loaded = false;
+        p.client_loaded_timeout = 60;
+    }
+    super::super::dimension::change_dimension(g, slot, rdim, spawn, spawn_yaw, spawn_pitch, 0, false, true);
+    if g.cs.world.hardcore {
+        super::super::cmd::commands::gamemode::set_self(g, slot, 3);
+    }
+}
+
 /// Vanilla `SonicBoom.tick`: particle beam, `entity.warden.sonic_boom` sound, `sonic_boom` damage
 /// (bypasses armor, shield, enchantments; respects Resistance; `DamageScaling.ALWAYS`), and
 /// knockback (`2.5` horizontal, `0.5` vertical scaled by `1 - knockback_resistance`).
@@ -1252,7 +1364,7 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
             let res = if deals_dmg {
                 entity::ai::hurt_mob_with_breach(mob, p, &mut v, on_g, invuln, dmg, "spear", Some(slot), Some(apos), now, ench.breach())
             } else {
-                entity::ai::HurtMobResult { applied: true, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, knock_vel: v }
+                entity::ai::HurtMobResult { applied: true, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: v }
             };
             if res.applied && deals_kb {
                 entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.5, yr.sin(), -yr.cos());

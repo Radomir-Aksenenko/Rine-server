@@ -103,15 +103,25 @@ fn retrack(x: &mut Ctx, eid: i32, dim: DimensionId, uuid: Uuid, icon: &Icon) {
     if !x.g.rules.bool_at(IDX_LOCATOR_BAR) {
         return;
     }
-    let pos = select::entity_pos(x.g, eid)
-        .map(|p| [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32])
-        .unwrap_or([0, 0, 0]);
+    let tx_pos = select::entity_pos(x.g, eid).unwrap_or([0.0, 0.0, 0.0]);
+    let pos = [tx_pos[0].floor() as i32, tx_pos[1].floor() as i32, tx_pos[2].floor() as i32];
+    let tx_range = x.g.cs.effect.attr_value_by_name(eid, "minecraft:waypoint_transmit_range").unwrap_or(6.0E7);
     let untrack = packet_for(OP_UNTRACK, uuid, &Icon::default(), pos);
     let track = packet_for(OP_TRACK, uuid, icon, pos);
     for s in 0..x.g.players.len() {
+        let Some((pdim, peid, ppos)) = x.g.players[s].as_ref().map(|p| (p.dim, p.eid, p.pos)) else { continue };
+        if pdim != dim {
+            continue;
+        }
+        let rx_range = x.g.cs.effect.attr_value_by_name(peid, "minecraft:waypoint_receive_range").unwrap_or(6.0E7);
+        let max_range = tx_range.min(rx_range);
+        let dx = ppos[0] - tx_pos[0];
+        let dy = ppos[1] - tx_pos[1];
+        let dz = ppos[2] - tx_pos[2];
+        let in_range = max_range > 0.0 && (dx * dx + dy * dy + dz * dz) <= max_range * max_range;
         if let Some(p) = x.g.players[s].as_mut() {
-            if p.dim == dim {
-                p.send(untrack.clone());
+            p.send(untrack.clone());
+            if in_range {
                 p.send(track.clone());
             }
         }

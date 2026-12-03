@@ -50,6 +50,7 @@ pub(super) fn ensure_ns(s: &str) -> String {
 }
 
 /// Converts a `serde_json::Value` into a canonical `rine_protocol::nbt::Tag`.
+/// Converts a `serde_json::Value` into a `rine_protocol::nbt::Tag`.
 pub fn json_to_tag(v: &Value) -> Tag {
     match v {
         Value::Null => Tag::Byte(0),
@@ -70,6 +71,8 @@ pub fn json_to_tag(v: &Value) -> Tag {
         Value::Object(m) => Tag::Compound(m.iter().map(|(k, val)| (k.clone(), json_to_tag(val))).collect()),
     }
 }
+
+pub use json_to_tag as json_to_nbt;
 
 pub(super) fn tpl_set_nbt(t: &mut ItemTemplate, ty: u32, tag: Tag) {
     if t.item == 0 || t.count <= 0 {
@@ -136,6 +139,11 @@ pub struct LootEvalCtx<'a> {
     pub entity_custom_name: Option<&'a Tag>,
     pub entity_on_fire: bool,
     pub entity_is_baby: bool,
+    pub attacker_entity_type: Option<&'a str>,
+    pub attacker_smelts_loot: bool,
+    pub sheep_color: Option<&'a str>,
+    pub sheep_sheared: Option<bool>,
+    pub origin: Option<[f64; 3]>,
     pub player_profile: Option<(&'a str, [i32; 4])>,
     pub dynamic_drops: &'a [ItemTemplate],
     pub slot_items: &'a [ItemTemplate],
@@ -316,9 +324,13 @@ pub enum CompiledCondition {
         tags: Vec<(String, bool)>,
     },
     EntityProperties {
+        is_attacker: bool,
         on_fire: Option<bool>,
         is_baby: Option<bool>,
         entity_type: Option<String>,
+        sheep_color: Option<String>,
+        sheep_sheared: Option<bool>,
+        requires_smelts_loot: bool,
     },
     LocationCheck {
         biome: Option<String>,
@@ -511,12 +523,39 @@ impl CompiledCondition {
                 Self::DamageSourceProperties { tags }
             }
             "entity_properties" => {
+                let entity_role = o.get("entity").and_then(Value::as_str).unwrap_or("this");
+                let is_attacker = matches!(entity_role, "attacker" | "direct_attacker" | "attacking_player");
                 let pred = o.get("predicate").and_then(Value::as_object);
-                let flags = pred.and_then(|p| p.get("flags")).and_then(Value::as_object);
+                let flags = pred
+                    .and_then(|p| p.get("minecraft:flags").or_else(|| p.get("flags")))
+                    .and_then(Value::as_object);
                 let on_fire = flags.and_then(|f| f.get("is_on_fire")).and_then(Value::as_bool);
                 let is_baby = flags.and_then(|f| f.get("is_baby")).and_then(Value::as_bool);
-                let entity_type = pred.and_then(|p| p.get("type")).and_then(Value::as_str).map(|s| short_id(s).to_string());
-                Self::EntityProperties { on_fire, is_baby, entity_type }
+                let entity_type = pred
+                    .and_then(|p| p.get("minecraft:entity_type").or_else(|| p.get("type")))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let sheep_color = pred
+                    .and_then(|p| p.get("minecraft:components").or_else(|| p.get("components")))
+                    .and_then(|c| c.get("minecraft:sheep/color"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let sheep_sheared = pred
+                    .and_then(|p| p.get("minecraft:type_specific/sheep"))
+                    .and_then(|s| s.get("sheared"))
+                    .and_then(Value::as_bool);
+                let requires_smelts_loot = pred
+                    .and_then(|p| p.get("minecraft:equipment").or_else(|| p.get("equipment")))
+                    .is_some_and(|eq| eq.to_string().contains("smelts_loot"));
+                Self::EntityProperties {
+                    is_attacker,
+                    on_fire,
+                    is_baby,
+                    entity_type,
+                    sheep_color,
+                    sheep_sheared,
+                    requires_smelts_loot,
+                }
             }
             "location_check" => {
                 let pred = o.get("predicate").and_then(Value::as_object);
@@ -633,10 +672,50 @@ impl CompiledCondition {
                     m.matches(cause) == *expected
                 })
             }
-            Self::EntityProperties { on_fire, is_baby, entity_type } => {
-                on_fire.map_or(true, |f| f == ctx.entity_on_fire)
-                    && is_baby.map_or(true, |b| b == ctx.entity_is_baby)
-                    && entity_type.as_deref().map_or(true, |et| ctx.entity_name.map(short_id) == Some(et))
+            Self::EntityProperties {
+                is_attacker,
+                on_fire,
+                is_baby,
+                entity_type,
+                sheep_color,
+                sheep_sheared,
+                requires_smelts_loot,
+            } => {
+                if *requires_smelts_loot && !ctx.attacker_smelts_loot {
+                    return false;
+                }
+                if !is_attacker {
+                    if on_fire.is_some_and(|f| f != ctx.entity_on_fire) {
+                        return false;
+                    }
+                    if is_baby.is_some_and(|b| b != ctx.entity_is_baby) {
+                        return false;
+                    }
+                    if let Some(ref sc) = sheep_color {
+                        if ctx.sheep_color != Some(sc.as_str()) {
+                            return false;
+                        }
+                    }
+                    if let Some(sh) = sheep_sheared {
+                        if ctx.sheep_sheared != Some(*sh) {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(ref et) = entity_type {
+                    let actual = if *is_attacker { ctx.attacker_entity_type } else { ctx.entity_name };
+                    let Some(actual_name) = actual else { return false };
+                    let actual_short = short_id(actual_name);
+                    if let Some(tag) = et.strip_prefix('#') {
+                        let tag_short = short_id(tag);
+                        if !rine_data::get().registries.tag_contains("minecraft:entity_type", tag_short, actual_short) {
+                            return false;
+                        }
+                    } else if short_id(et) != actual_short {
+                        return false;
+                    }
+                }
+                true
             }
             Self::LocationCheck { biome, dimension, y_range } => {
                 biome.as_deref().map_or(true, |b| ctx.biome.map(ensure_ns).as_deref() == Some(b))

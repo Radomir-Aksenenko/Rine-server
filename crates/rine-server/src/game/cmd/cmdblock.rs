@@ -30,6 +30,8 @@ pub enum Mode {
 pub struct State {
     /// Known command block positions (discovered on use, packet, scans).
     known: AHashSet<[i32; 3]>,
+    /// Last activation tick per command block minecart entity id (`ACTIVATION_DELAY = 4`).
+    minecart_last_act: ahash::AHashMap<i32, u64>,
 }
 
 /// Parsed block entity (`BaseCommandBlock` + `CommandBlockEntity`).
@@ -126,6 +128,10 @@ impl Data {
 struct Lut {
     /// Per state id: `0xFF` = not a command block, else `kind(0..3) | (cond << 2) | (dir << 3)`.
     state_info: Vec<u8>,
+    /// Per state id: `true` for powered `minecraft:activator_rail`.
+    powered_activator_rail: Vec<bool>,
+    /// EntityType id for `minecraft:command_block_minecart`.
+    cmd_minecart_ty: u16,
     be_type: u32,
     rule_seq_len: Option<usize>,
 }
@@ -141,13 +147,18 @@ fn lut() -> &'static Lut {
                 kind_by_blk[b.id as usize] = k as u8;
             }
         }
+        let activator_blk = blocks.block("activator_rail").map(|b| b.id);
         let mut state_info = vec![0xFFu8; blocks.states.len()];
+        let mut powered_activator_rail = vec![false; blocks.states.len()];
         for (st_u, sinfo) in blocks.states.iter().enumerate() {
+            let st = st_u as u16;
+            if Some(sinfo.block) == activator_blk.map(|id| id as u16) && blocks.get_prop(st, "powered") == Some("true") {
+                powered_activator_rail[st_u] = true;
+            }
             let k = kind_by_blk[sinfo.block as usize];
             if k == 0xFF {
                 continue;
             }
-            let st = st_u as u16;
             let cond = (blocks.get_prop(st, "conditional") == Some("true")) as u8;
             let dir = match blocks.get_prop(st, "facing") {
                 Some("down") => 0u8,
@@ -160,8 +171,14 @@ fn lut() -> &'static Lut {
             state_info[st_u] = k | (cond << 2) | (dir << 3);
         }
         let be_type = d.registries.find("minecraft:block_entity_type").and_then(|r| r.id("minecraft:command_block")).unwrap_or(0);
+        let cmd_minecart_ty = d
+            .entities
+            .list
+            .iter()
+            .position(|e| e.name == "command_block_minecart")
+            .map_or(u16::MAX, |i| i as u16);
         let rule_seq_len = super::rules::GameRules::index("max_command_sequence_length");
-        Lut { state_info, be_type, rule_seq_len }
+        Lut { state_info, powered_activator_rail, cmd_minecart_ty, be_type, rule_seq_len }
     })
 }
 
@@ -296,7 +313,36 @@ fn local_offset_secs() -> i64 {
 
 #[cfg(not(windows))]
 fn local_offset_secs() -> i64 {
-    0
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        tm_gmtoff: isize,
+        tm_zone: *const u8,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+    // SAFETY: POSIX `localtime_r` writes into our caller-owned `Tm` struct.
+    let ptr = unsafe { localtime_r(&secs, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        0
+    } else {
+        // SAFETY: `localtime_r` returned non-null, initializing `tm`.
+        unsafe { tm.assume_init().tm_gmtoff as i64 }
+    }
 }
 
 /// `level.scheduleTick(pos, block, delay)`: a normal-priority block tick in
@@ -487,12 +533,14 @@ fn register_hooks() {
     });
 }
 
-/// Per-tick work: a periodic scan of loaded chunks for command blocks.
+/// Per-tick work: a periodic scan of loaded chunks for command blocks and
+/// ticking command block minecarts on powered activator rails (`ACTIVATE_TICK_INTERVAL = 4`).
 pub fn tick(g: &mut Game) {
     register_hooks();
     if g.tick % 20 == 0 {
         scan(g);
     }
+    tick_minecarts(g);
 }
 
 /// Find command blocks in loaded chunks; restart automatic / powered
@@ -608,6 +656,213 @@ pub fn handle_set(g: &mut Game, slot: usize, pos: BlockPos, command: &str, mode:
         set_automatic(g, p3, &mut d, true);
     }
     write(g, p3, &d);
+    if !command.is_empty() {
+        if let Some(p) = g.player(slot) {
+            p.msg(&Text::tr("advMode.setCommand.success", vec![Text::plain(command)]));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MinecartCommandBlock (`command_block_minecart`)
+// ---------------------------------------------------------------------------
+
+const MINECART_ACTIVATION_DELAY: u64 = 4;
+
+fn read_minecart(g: &Game, eid: i32) -> Data {
+    g.ent_meta
+        .get(&eid)
+        .and_then(|m| m.extra.as_ref())
+        .map(Data::load)
+        .unwrap_or_default()
+}
+
+fn write_minecart(g: &mut Game, eid: i32, d: &Data) {
+    let meta = g.ent_meta.entry(eid).or_default();
+    let mut tag = meta.extra.take().unwrap_or_else(Tag::compound);
+    if !matches!(tag, Tag::Compound(_)) {
+        tag = Tag::compound();
+    }
+    tag.put("Command", Tag::String(d.command.clone()));
+    tag.put("SuccessCount", Tag::Int(d.success_count));
+    tag.put("TrackOutput", Tag::Byte(d.track_output as i8));
+    tag.put("UpdateLastExecution", Tag::Byte(d.update_last_execution as i8));
+    if d.track_output {
+        if let Some(o) = &d.last_output {
+            tag.put("LastOutput", o.clone());
+        }
+    } else if let Tag::Compound(entries) = &mut tag {
+        entries.retain(|(k, _)| k != "LastOutput");
+    }
+    if d.update_last_execution && d.last_execution != -1 {
+        tag.put("LastExecution", Tag::Long(d.last_execution));
+    }
+    meta.extra = Some(tag);
+}
+
+/// `TrackOutput` of a `command_block_minecart`.
+pub fn minecart_tracks_output(g: &Game, eid: i32) -> bool {
+    read_minecart(g, eid).track_output
+}
+
+/// Updates `LastOutput` on a `command_block_minecart` and syncs entity metadata.
+pub fn set_minecart_last_output(g: &mut Game, eid: i32, t: &Text) {
+    let mut d = read_minecart(g, eid);
+    if !d.track_output {
+        return;
+    }
+    let now = chrono_hms();
+    d.last_output = Some(Text::plain(format!("[{now}] ")).push(t.clone()).to_nbt());
+    write_minecart(g, eid, &d);
+    sync_minecart_metadata(g, eid, &d);
+}
+
+/// Sends `C_SET_ENTITY_DATA` for `MinecartCommandBlock` (`DATA_ID_COMMAND_NAME = 13`,
+/// `DATA_ID_LAST_OUTPUT = 14`) so clients see the current command and output in the GUI.
+pub fn sync_minecart_metadata(g: &mut Game, eid: i32, d: &Data) {
+    let last_out = d
+        .last_output
+        .as_ref()
+        .map(super::select::text_from_tag)
+        .unwrap_or_else(Text::empty);
+    let pkt = rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_ENTITY_DATA, |b| {
+        use rine_protocol::buf::Writer;
+        b.w_varint(eid);
+        // 13: DATA_ID_COMMAND_NAME (EntityDataSerializers.STRING = 4)
+        b.w_u8(13);
+        b.w_varint(4);
+        b.w_str(&d.command);
+        // 14: DATA_ID_LAST_OUTPUT (EntityDataSerializers.COMPONENT = 5)
+        b.w_u8(14);
+        b.w_varint(5);
+        last_out.to_nbt().write_network(b);
+        b.w_u8(0xFF);
+    });
+    g.broadcast.push(crate::out::frame(pkt));
+}
+
+/// `MinecartCommandBlock.activateMinecart`: runs the cart's command on a powered
+/// activator rail with Vanilla's 4-tick cooldown (`ACTIVATION_DELAY = 4`).
+pub fn activate_minecart(g: &mut Game, eid: i32) {
+    let last = g.cs.cmdblock.minecart_last_act.get(&eid).copied().unwrap_or(0);
+    if last > 0 && g.tick.saturating_sub(last) < MINECART_ACTIVATION_DELAY {
+        return;
+    }
+    let Some((pos, rot, dim)) = g.entities.get(eid).filter(|e| !e.removed).map(|e| (e.pos, [e.rot[1], e.rot[0]], e.dim)) else {
+        return;
+    };
+    g.cs.cmdblock.minecart_last_act.insert(eid, g.tick);
+    let mut d = read_minecart(g, eid);
+    let now = g.tick as i64;
+    if now == d.last_execution {
+        return;
+    }
+    if d.command.eq_ignore_ascii_case("Searge") {
+        d.last_output = Some(Text::plain("#itzlipofutzli").to_nbt());
+        d.success_count = 1;
+        write_minecart(g, eid, &d);
+        sync_minecart_metadata(g, eid, &d);
+        return;
+    }
+    d.success_count = 0;
+    if g.shared.config.enable_command_block
+        && g.rules.bool_at(super::rules::IDX_COMMAND_BLOCKS_WORK)
+        && !d.command.is_empty()
+    {
+        d.last_output = None;
+        write_minecart(g, eid, &d);
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let c2 = counter.clone();
+        let cb: super::exec::Callback = Some(std::sync::Arc::new(move |_g: &mut Game, ok, _v| {
+            if ok {
+                c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }));
+        let name = g
+            .ent_meta
+            .get(&eid)
+            .and_then(|m| m.custom_name.clone())
+            .unwrap_or_else(|| d.name());
+        let src = super::source::Source::command_minecart(eid, pos, rot, dim.key(), &super::render_plain(&name), name).with_callback(cb);
+        super::perform(g, src, &d.command);
+        let cur = read_minecart(g, eid);
+        d.last_output = cur.last_output;
+        d.command = cur.command;
+        d.track_output = cur.track_output;
+        d.success_count = counter.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    d.last_execution = if d.update_last_execution { now } else { -1 };
+    write_minecart(g, eid, &d);
+    sync_minecart_metadata(g, eid, &d);
+}
+
+/// Scans live `command_block_minecart` entities sitting on a powered `activator_rail`.
+pub fn tick_minecarts(g: &mut Game) {
+    let l = lut();
+    if l.cmd_minecart_ty == u16::MAX {
+        return;
+    }
+    let mut to_activate: Vec<i32> = Vec::new();
+    for e in &g.entities.list {
+        if e.removed || e.ty != l.cmd_minecart_ty {
+            continue;
+        }
+        let bx = e.pos[0].floor() as i32;
+        let by = e.pos[1].floor() as i32;
+        let bz = e.pos[2].floor() as i32;
+        let st = g.dim_world(e.dim).get_block(bx, by, bz);
+        if l.powered_activator_rail.get(st as usize).copied().unwrap_or(false) {
+            to_activate.push(e.eid);
+        }
+    }
+    for eid in to_activate {
+        activate_minecart(g, eid);
+    }
+}
+
+/// `MinecartCommandBlock.interact`: sends synced metadata so client opens minecart editor.
+pub fn interact_minecart(g: &mut Game, slot: usize, eid: i32) -> bool {
+    let l = lut();
+    if g.entities.get(eid).is_none_or(|e| e.removed || e.ty != l.cmd_minecart_ty) {
+        return false;
+    }
+    let Some(p) = g.players.get(slot).and_then(|p| p.as_ref()) else { return false };
+    if p.gamemode != 1 || g.op_level_of(&p.name) < 2 {
+        return false;
+    }
+    let d = read_minecart(g, eid);
+    sync_minecart_metadata(g, eid, &d);
+    true
+}
+
+/// `ServerGamePacketListenerImpl.handleSetCommandMinecart` (`S_SET_COMMAND_MINECART`).
+pub fn handle_set_minecart(g: &mut Game, slot: usize, eid: i32, command: &str, track_output: bool) {
+    let Some(p) = g.players.get(slot).and_then(|p| p.as_ref()) else { return };
+    let (name, gm) = (p.name.clone(), p.gamemode);
+    if !g.shared.config.enable_command_block {
+        if let Some(p) = g.player(slot) {
+            p.msg(&Text::key("advMode.notEnabled"));
+        }
+        return;
+    }
+    if gm != 1 || g.op_level_of(&name) < 2 {
+        if let Some(p) = g.player(slot) {
+            p.msg(&Text::key("advMode.notAllowed"));
+        }
+        return;
+    }
+    let l = lut();
+    if g.entities.get(eid).is_none_or(|e| e.removed || e.ty != l.cmd_minecart_ty) {
+        return;
+    }
+    let mut d = read_minecart(g, eid);
+    d.command = command.to_string();
+    d.track_output = track_output;
+    if !track_output {
+        d.last_output = None;
+    }
+    write_minecart(g, eid, &d);
+    sync_minecart_metadata(g, eid, &d);
     if !command.is_empty() {
         if let Some(p) = g.player(slot) {
             p.msg(&Text::tr("advMode.setCommand.success", vec![Text::plain(command)]));

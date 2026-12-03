@@ -326,11 +326,58 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
         }
     }
     if item != 0 && item == l.bowl && !mob.is_baby && ent_name == "mooshroom" {
+        if let Some((eff_id, dur)) = mob.mooshroom_stew.take() {
+            let stew_id = crate::game::items::id("suspicious_stew").unwrap_or(0);
+            if stew_id != 0 {
+                let mut st = Stack::new(stew_id, 1);
+                if let Some(eff_name) = rine_data::get().registries.reg("minecraft:mob_effect").name(eff_id as u32) {
+                    st.set_component_nbt(
+                        crate::components::ids().suspicious_stew_effects,
+                        rine_protocol::nbt::Tag::List(vec![rine_protocol::nbt::Tag::compound()
+                            .with("id", rine_protocol::nbt::Tag::String(eff_name.to_string()))
+                            .with("duration", rine_protocol::nbt::Tag::Int(dur))]),
+                    );
+                }
+                out.give_item = Some(st);
+                out.sound = Some("minecraft:entity.mooshroom.suspicious_milk");
+                out.handled = true;
+                return out;
+            }
+        }
         if l.mushroom_stew != 0 {
             out.give_item = Some(Stack::new(l.mushroom_stew, 1));
             out.sound = Some("minecraft:entity.mooshroom.milk");
             out.handled = true;
             return out;
+        }
+    }
+    // Brown mooshroom small-flower feeding (`MushroomCow.mobInteract`): stores stew effect for next bowl milk.
+    if item != 0 && !mob.is_baby && ent_name == "mooshroom" && mob.variant == 1 && mob.mooshroom_stew.is_none() {
+        if let Some(item_name) = rine_data::get().items.get(item).map(|it| it.name.as_str()) {
+            let short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+            let flower_eff: Option<(&str, i32)> = match short {
+                "dandelion" | "blue_orchid" => Some(("saturation", 7)),
+                "poppy" | "torchflower" => Some(("night_vision", 100)),
+                "allium" => Some(("fire_resistance", 80)),
+                "azure_bluet" => Some(("blindness", 160)),
+                "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" => Some(("weakness", 180)),
+                "oxeye_daisy" => Some(("regeneration", 160)),
+                "cornflower" => Some(("jump_boost", 120)),
+                "lily_of_the_valley" => Some(("poison", 240)),
+                "wither_rose" => Some(("wither", 160)),
+                "open_eyeblossom" => Some(("blindness", 220)),
+                "closed_eyeblossom" => Some(("nausea", 140)),
+                _ => None,
+            };
+            if let Some((ename, dur)) = flower_eff {
+                if let Some(eid) = rine_data::get().registries.reg("minecraft:mob_effect").id_with_default_ns(ename) {
+                    mob.mooshroom_stew = Some((eid as u8, dur));
+                    out.consume_one = true;
+                    out.sound = Some("minecraft:entity.mooshroom.eat");
+                    out.handled = true;
+                    return out;
+                }
+            }
         }
     }
 
@@ -390,17 +437,51 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
         return out;
     }
 
-    // 6. Piglin bartering (`Gold Ingot` on adult Piglin)
+    // 6. Piglin bartering (`Gold Ingot` on adult Piglin -> starts Vanilla 120t admire cycle via `PiglinBehavior`)
     if ent_name == "piglin" && !mob.is_baby && item != 0 && item == l.gold_ingot {
-        let pick = l.barter_items[next_int(&mut mob.rng, l.barter_items.len() as i32) as usize];
-        if pick != 0 {
-            let count = 1 + next_int(&mut mob.rng, 4);
-            out.drop_items.push(Stack::new(pick, count));
+        if mob.behavior.piglin_start_admiring_gold() {
+            let eq = mob.equip.get_or_insert_with(|| Box::new(super::equip::MobEquip::default()));
+            eq.set_slot(super::equip::SLOT_OFFHAND, Stack::new(l.gold_ingot, 1));
+            out.sound = Some("minecraft:entity.piglin.admiring_item");
+            out.consume_one = true;
+            out.force_meta_sync = true;
+            out.handled = true;
+            return out;
         }
-        out.sound = Some("minecraft:entity.piglin.admiring_item");
-        out.consume_one = true;
-        out.handled = true;
         return out;
+    }
+
+    // 6b. Copper Golem (`CopperGolem.java:206-268`): empty-hand item retrieval, honeycomb waxing, axe scraping
+    if ent_name == "copper_golem" {
+        if item == 0 {
+            if let Some(eq) = mob.equip.as_deref_mut() {
+                if !eq.slots[super::equip::SLOT_MAINHAND].is_empty() {
+                    let taken = std::mem::replace(&mut eq.slots[super::equip::SLOT_MAINHAND], Stack::EMPTY);
+                    eq.dirty_mask |= 1 << super::equip::SLOT_MAINHAND;
+                    out.give_item = Some(taken);
+                    out.sound = Some("minecraft:entity.copper_golem.item_get");
+                    out.handled = true;
+                    return out;
+                }
+            }
+        } else {
+            let iname = rine_data::get().items.get(item).map_or("", |it| it.name.as_str());
+            let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
+            if short == "honeycomb" {
+                out.consume_one = true;
+                out.sound = Some("minecraft:item.honeycomb.wax_on");
+                out.handled = true;
+                return out;
+            }
+            if short.ends_with("_axe") && mob.variant > 0 {
+                mob.variant -= 1;
+                out.wear_tool = true;
+                out.sound = Some("minecraft:item.axe.scrape");
+                out.force_meta_sync = true;
+                out.handled = true;
+                return out;
+            }
+        }
     }
 
     // 7. Dyeing (`Sheep` wool color; tamed `Wolf` / `Cat` collar color)
@@ -529,7 +610,8 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
     if matches!(ent_name, "villager" | "wandering_trader") {
         if item != 0 {
             let iname = rine_data::get().items.get(item).map_or("", |it| it.name.as_str());
-            if iname == "name_tag" || iname.ends_with("_spawn_egg") {
+            let short = iname.strip_prefix("minecraft:").unwrap_or(iname);
+            if short == "name_tag" || short.ends_with("_spawn_egg") {
                 return out;
             }
         }
@@ -677,7 +759,11 @@ pub fn tick_mob_breeding(
                 let Kind::Mob(mb) = &eb.kind else { continue };
                 (eb.ty, eb.dim, eb.pos, mb.variant, mb.tamed, mb.sitting, mb.collar_color)
             };
-            if ty_a != ty_b || dim_a != dim_b {
+            let name_b = ents.get(ty_b as usize).map_or("", |e| e.name.as_str());
+            let Some(pair_outcome) = super::riding::taming::resolve_breed_pair(name_a, name_b) else {
+                continue;
+            };
+            if dim_a != dim_b {
                 continue;
             }
             if name_a == "wolf" && (!tamed_b || sit_b) {
@@ -712,6 +798,47 @@ pub fn tick_mob_breeding(
             }
             entities.extra.push((eid_a, out::frame(out::entity_event(eid_a, 18))));
             entities.extra.push((eid_b, out::frame(out::entity_event(eid_b, 18))));
+            let child_ty = match pair_outcome {
+                super::riding::taming::SpecialBreedOutcome::TurtleGravid => {
+                    if let Kind::Mob(ma) = &mut entities.list[ia].kind {
+                        ma.behavior.set_turtle_has_egg(true);
+                    }
+                    let xp = 1 + next_int(&mut seed, 7);
+                    entities.spawn_xp_orbs_in(next_eid, dim_a, mid_pos, xp, seed);
+                    break;
+                }
+                super::riding::taming::SpecialBreedOutcome::FrogPregnant => {
+                    if let Kind::Mob(ma) = &mut entities.list[ia].kind {
+                        ma.behavior.set_frog_pregnant(true);
+                    }
+                    let xp = 1 + next_int(&mut seed, 7);
+                    entities.spawn_xp_orbs_in(next_eid, dim_a, mid_pos, xp, seed);
+                    break;
+                }
+                super::riding::taming::SpecialBreedOutcome::SnifferEgg => {
+                    if let Some(egg_it) = rine_data::get().items.by_name("sniffer_egg") {
+                        let ieid = *next_eid;
+                        *next_eid += 1;
+                        let mut ie = Ent::new(
+                            ieid,
+                            Uuid::new_v4(),
+                            crate::game::entity_data::ids().item,
+                            Kind::Item { stack: Stack::new(egg_it.id, 1), pickup_delay: 10, health: 5 },
+                            mid_pos,
+                            [0.0, 0.15, 0.0],
+                        );
+                        ie.dim = dim_a;
+                        entities.spawn(ie);
+                    }
+                    let xp = 1 + next_int(&mut seed, 7);
+                    entities.spawn_xp_orbs_in(next_eid, dim_a, mid_pos, xp, seed);
+                    break;
+                }
+                super::riding::taming::SpecialBreedOutcome::Baby(child_name) if !child_name.is_empty() => {
+                    rine_data::get().entities.id(child_name).map_or(ty_a, |id| id as u16)
+                }
+                _ => ty_a,
+            };
             let child_var = match name_a {
                 "sheep" => i32::from(mix_dye_color((var_a & 0x0F) as u8, (var_b & 0x0F) as u8, &mut seed)),
                 "mooshroom" if var_a == var_b && next_int(&mut seed, 1024) == 0 => 1 - var_a,
@@ -721,7 +848,7 @@ pub fn tick_mob_breeding(
             let inherit_tame = matches!(name_a, "wolf" | "cat") && tamed_a;
             let child_collar = if inherit_tame { mix_dye_color(collar_a, collar_b, &mut seed) } else { 14 };
             babies.push(BabySpawn {
-                ty: ty_a,
+                ty: child_ty,
                 partner_ty: ty_b,
                 dim: dim_a,
                 pos: mid_pos,

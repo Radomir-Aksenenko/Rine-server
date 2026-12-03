@@ -593,7 +593,7 @@ pub fn compute_result(
     let mut result = input.clone();
     let mut enchantments = read_enchantments(&result, l.enchanted_book_id);
     let mut price: i32 = 0;
-    let mut tax: i64 = repair_cost_of(input) as i64 + repair_cost_of(addition) as i64;
+    let tax: i64 = repair_cost_of(input) as i64 + repair_cost_of(addition) as i64;
     let mut naming_cost: i32 = 0;
     let mut repair_item_count_cost: i32 = 0;
     let mut only_renaming = false;

@@ -1,21 +1,39 @@
-//! /dialog show and clear (`DialogCommand`).
-//!
-//! `ClientboundShowDialogPacket` writes a `Holder<Dialog>`: `varint(id + 1)`
-//! for a registry entry (the `minecraft:dialog` synced registry), or
-//! `varint(0)` followed by the dialog as network NBT for an inline value.
+//! /dialog show and clear (`DialogCommand`) plus `ServerboundCustomClickActionPacket`
+//! (`S_CUSTOM_CLICK_ACTION`) handling and datapack custom dialog resolution.
 
 use super::tracker::Tracker;
 use crate::game::cmd::{Commands, Ctx};
+use crate::game::Game;
+use crate::out;
 use rine_command::args::misc::IdOrInline;
 use rine_command::args::Arg;
 use rine_command::{CmdError, CmdResult};
-use rine_protocol::frame::packet;
-use rine_protocol::Writer;
+use rine_protocol::nbt::Tag;
+use uuid::Uuid;
 
-/// `minecraft:show_dialog` in packets.json (26.3).
-const C_SHOW_DIALOG: i32 = 143;
-/// `minecraft:clear_dialog`.
-const C_CLEAR_DIALOG: i32 = 142;
+/// Recorded custom click action from a player clicking a dialog or text component button.
+#[derive(Clone, Debug)]
+pub struct CustomClickRecord {
+    pub player_uuid: Uuid,
+    pub player_name: String,
+    pub action_id: String,
+    pub payload: Option<Tag>,
+    pub tick: u64,
+}
+
+#[derive(Default)]
+pub struct DialogState {
+    pub recent_clicks: Vec<CustomClickRecord>,
+}
+
+impl DialogState {
+    pub fn record(&mut self, rec: CustomClickRecord) {
+        if self.recent_clicks.len() >= 64 {
+            self.recent_clicks.remove(0);
+        }
+        self.recent_clicks.push(rec);
+    }
+}
 
 pub fn register(c: &mut Commands) {
     c.exec("dialog show targets dialog", show);
@@ -28,7 +46,7 @@ fn show(x: &mut Ctx) -> CmdResult<i32> {
         Arg::IdOrInline(v) => v.clone(),
         _ => return Err(super::stub(x)),
     };
-    let body = show_packet(&holder)?;
+    let body = show_packet(x.g, &holder)?;
     let mut t = Tracker::new();
     for slot in slots {
         if let Some(p) = x.g.player(slot) {
@@ -41,7 +59,7 @@ fn show(x: &mut Ctx) -> CmdResult<i32> {
 
 fn clear(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let body = packet(C_CLEAR_DIALOG, |_| {});
+    let body = out::clear_dialog();
     let mut t = Tracker::new();
     for slot in slots {
         if let Some(p) = x.g.player(slot) {
@@ -52,21 +70,62 @@ fn clear(x: &mut Ctx) -> CmdResult<i32> {
     t.send(x, None, "commands.dialog.clear.single", "commands.dialog.clear.multiple", &[])
 }
 
-/// `ClientboundShowDialogPacket` with the holder encoded for the client.
-fn show_packet(holder: &IdOrInline) -> CmdResult<bytes::BytesMut> {
-    let mut err = None;
-    let p = packet(C_SHOW_DIALOG, |b| match holder {
-        IdOrInline::Id(name) => match rine_data::get().registries.id("minecraft:dialog", name) {
-            Some(id) => b.w_varint(id as i32 + 1),
-            None => err = Some(CmdError::key("argument.id.invalid")),
-        },
-        IdOrInline::Inline(tag) => {
-            b.w_varint(0);
-            tag.write_network(b);
+/// `ClientboundShowDialogPacket` resolving static `rine_data`, datapack
+/// `data/<ns>/dialog/*.json` entries, and inline SNBT dialogs.
+fn show_packet(g: &Game, holder: &IdOrInline) -> CmdResult<bytes::BytesMut> {
+    match holder {
+        IdOrInline::Id(name) => {
+            if let Some(tag) = g
+                .cs
+                .datapack
+                .dynamic_registries
+                .get("minecraft:dialog")
+                .and_then(|m| m.get(name))
+            {
+                return Ok(out::show_dialog_inline(tag));
+            }
+            if let Some(id) = rine_data::get().registries.id("minecraft:dialog", name) {
+                return Ok(out::show_dialog_ref(id));
+            }
+            Err(CmdError::key("argument.id.invalid"))
         }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(p),
+        IdOrInline::Inline(tag) => Ok(out::show_dialog_inline(tag)),
     }
+}
+
+/// Handles `ServerboundCustomClickActionPacket` (`S_CUSTOM_CLICK_ACTION`)
+/// from a player in Play phase: logs the action, stores it in `g.cs.dialog`,
+/// and dispatches to plugins / command hooks.
+pub fn handle_custom_click_action(g: &mut Game, slot: usize, action_id: &str, payload: Option<Tag>) {
+    let Some((uuid, name)) = g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.uuid, p.name.clone()))
+    else {
+        return;
+    };
+    tracing::debug!(
+        player = %name,
+        action_id = %action_id,
+        has_payload = payload.is_some(),
+        "custom click action received"
+    );
+    g.cs.dialog.record(CustomClickRecord {
+        player_uuid: uuid,
+        player_name: name.clone(),
+        action_id: action_id.to_string(),
+        payload: payload.clone(),
+        tick: g.tick,
+    });
+    let payload_snbt = payload.as_ref().map(|t| format!("{t:?}"));
+    crate::game::plugins::check(
+        g,
+        rine_plugin::SyncKind::CustomClickAction,
+        rine_plugin::Event::CustomClickAction {
+            name,
+            action_id: action_id.to_string(),
+            payload_snbt,
+        },
+    );
 }

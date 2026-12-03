@@ -14,6 +14,20 @@
 //! - Full 7-bit `PlayerInput` (`S_PLAYER_INPUT`), boat paddles (`S_PADDLE_BOAT`),
 //!   debug subscriptions (`S_DEBUG_SUBSCRIPTION_REQUEST`), and spectator camera state.
 
+use crate::net::packets::{
+    ParsedPlaceRecipe, ParsedRecipeBookChangeSettings, ParsedRecipeBookSeenRecipe,
+    ParsedSetCommandMinecart, ParsedSetTestBlock, ParsedTestInstanceBlockAction,
+    RecipeBookSettings, RecipeBookType, TestInstanceBlockAction,
+};
+use crate::net::services::chat_crypto::{
+    build_player_chat_packet, ChatDecodeError, ProfilePublicKey, SignedMessageBody,
+    SignedMessageChainDecoder, SignedMessageValidator, VerifiedChatMessage, CHAT_TYPE_CHAT,
+};
+pub use crate::net::services::chat_crypto::{
+    LastSeenUpdate, LastSeenValidator, MessageSignature, MessageSignatureCache,
+    RemoteChatSessionData, MESSAGE_SIGNATURE_BYTES,
+};
+use crate::net::services::permissions::PermissionSet;
 use crate::net::session::{CookieSession, PingTracker, PluginChannels, ResourcePackAction};
 use crate::out;
 use ahash::AHashMap;
@@ -21,16 +35,8 @@ use bytes::BytesMut;
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
 use rine_protocol::{ProtoError, Reader};
-use std::collections::VecDeque;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-
-/// Vanilla `LastSeenMessages.LAST_SEEN_MESSAGES_MAX_LENGTH`.
-pub const LAST_SEEN_WINDOW: usize = 20;
-/// Vanilla `MessageSignature.BYTES`.
-pub const MESSAGE_SIGNATURE_BYTES: usize = 256;
-/// Vanilla `MessageSignatureCache.DEFAULT_CAPACITY`.
-pub const SIGNATURE_CACHE_CAPACITY: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Vanilla TickThrottler (`net.minecraft.util.TickThrottler`)
@@ -116,265 +122,6 @@ impl PlayerInput {
             | ((self.jump as u8) << 4)
             | ((self.shift as u8) << 5)
             | ((self.sprint as u8) << 6)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Vanilla LastSeenMessages, LastSeenMessagesValidator, MessageSignatureCache
-// ---------------------------------------------------------------------------
-
-/// Fixed 256-byte chat message signature (`MessageSignature`).
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct MessageSignature(pub [u8; MESSAGE_SIGNATURE_BYTES]);
-
-impl std::fmt::Debug for MessageSignature {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MessageSignature({:02x}{:02x}..)", self.0[0], self.0[1])
-    }
-}
-
-impl MessageSignature {
-    /// Vanilla `MessageSignature.checksum()` = Java `Arrays.hashCode(byte[])`.
-    #[inline]
-    pub fn checksum(&self) -> i32 {
-        let mut h: i32 = 1;
-        for &b in &self.0 {
-            h = h.wrapping_mul(31).wrapping_add(b as i8 as i32);
-        }
-        h
-    }
-}
-
-/// Wire representation of `LastSeenMessages.Update`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LastSeenUpdate {
-    pub offset: i32,
-    /// Fixed 20-bit BitSet in little-endian bit order (`byte[3]`).
-    pub acknowledged: u32,
-    pub checksum: i8,
-}
-
-impl LastSeenUpdate {
-    pub fn read(r: &mut Reader) -> Result<Self, ProtoError> {
-        let offset = r.varint()?;
-        let bits = r.bytes(3)?;
-        let raw = (bits[0] as u32) | ((bits[1] as u32) << 8) | ((bits[2] as u32) << 16);
-        let checksum = r.i8()?;
-        Ok(Self {
-            offset,
-            acknowledged: raw,
-            checksum,
-        })
-    }
-
-    /// Vanilla `LastSeenMessages.computeChecksum` + `Update.verifyChecksum`.
-    pub fn verify_checksum(&self, entries: &[MessageSignature]) -> bool {
-        if self.checksum == 0 {
-            return true;
-        }
-        let mut sum: i32 = 1;
-        for e in entries {
-            sum = sum.wrapping_mul(31).wrapping_add(e.checksum());
-        }
-        let b = sum as i8;
-        let expected = if b == 0 { 1 } else { b };
-        self.checksum == expected
-    }
-}
-
-#[derive(Clone)]
-struct TrackedEntry {
-    signature: MessageSignature,
-    pending: bool,
-}
-
-/// Exact port of vanilla `net.minecraft.network.chat.LastSeenMessagesValidator`.
-pub struct LastSeenValidator {
-    window: usize,
-    tracked: VecDeque<Option<TrackedEntry>>,
-    last_pending: Option<MessageSignature>,
-}
-
-impl Default for LastSeenValidator {
-    fn default() -> Self {
-        Self::new(LAST_SEEN_WINDOW)
-    }
-}
-
-impl LastSeenValidator {
-    pub fn new(window: usize) -> Self {
-        let mut tracked = VecDeque::with_capacity(window + 16);
-        for _ in 0..window {
-            tracked.push_back(None);
-        }
-        Self {
-            window,
-            tracked,
-            last_pending: None,
-        }
-    }
-
-    /// Adds an outbound signed chat signature to the pending tail (`addPending`).
-    pub fn add_pending(&mut self, sig: MessageSignature) {
-        if self.last_pending.as_ref() != Some(&sig) {
-            self.last_pending = Some(sig.clone());
-            self.tracked.push_back(Some(TrackedEntry { signature: sig, pending: true }));
-        }
-    }
-
-    #[inline]
-    pub fn tracked_count(&self) -> usize {
-        self.tracked.len()
-    }
-
-    /// Advances the sliding window by `offset` (`applyOffset`, used by `S_CHAT_ACK`).
-    pub fn apply_offset(&mut self, offset: i32) -> Result<(), &'static str> {
-        let max_offset = self.tracked.len().saturating_sub(self.window);
-        if offset < 0 || (offset as usize) > max_offset {
-            return Err("invalid last seen offset");
-        }
-        for _ in 0..offset {
-            self.tracked.pop_front();
-        }
-        Ok(())
-    }
-
-    /// Validates and applies a `LastSeenMessages.Update` (`applyUpdate`).
-    pub fn apply_update(&mut self, update: LastSeenUpdate) -> Result<Vec<MessageSignature>, &'static str> {
-        self.apply_offset(update.offset)?;
-        // Any bit >= window (bits 20..24) violates BitSet length check in vanilla.
-        if (update.acknowledged >> self.window) != 0 {
-            return Err("last seen bitset exceeds window size");
-        }
-        let mut result = Vec::new();
-        for i in 0..self.window {
-            let acked = ((update.acknowledged >> i) & 1) != 0;
-            let slot = self.tracked.get_mut(i).ok_or("last seen window corrupted")?;
-            if acked {
-                match slot {
-                    Some(entry) => {
-                        entry.pending = false;
-                        result.push(entry.signature.clone());
-                    }
-                    None => return Err("acknowledged unknown or ignored message"),
-                }
-            } else {
-                if let Some(entry) = slot {
-                    if !entry.pending {
-                        return Err("ignored previously acknowledged message");
-                    }
-                }
-                *slot = None;
-            }
-        }
-        if !update.verify_checksum(&result) {
-            return Err("last seen checksum mismatch");
-        }
-        Ok(result)
-    }
-}
-
-/// Exact port of vanilla `net.minecraft.network.chat.MessageSignatureCache` (128 slots).
-pub struct MessageSignatureCache {
-    entries: Vec<Option<MessageSignature>>,
-}
-
-impl Default for MessageSignatureCache {
-    fn default() -> Self {
-        Self::new(SIGNATURE_CACHE_CAPACITY)
-    }
-}
-
-impl MessageSignatureCache {
-    pub fn new(capacity: usize) -> Self {
-        Self { entries: vec![None; capacity] }
-    }
-
-    /// Returns cached index `0..capacity`, or `None` if not cached (`NOT_FOUND = -1`).
-    pub fn pack(&self, sig: &MessageSignature) -> Option<i32> {
-        self.entries
-            .iter()
-            .position(|e| e.as_ref() == Some(sig))
-            .map(|i| i as i32)
-    }
-
-    pub fn unpack(&self, id: i32) -> Option<&MessageSignature> {
-        if id < 0 {
-            return None;
-        }
-        self.entries.get(id as usize).and_then(|e| e.as_ref())
-    }
-
-    /// Pushes `last_seen` + optional `signature` into the front of the cache,
-    /// matching `MessageSignatureCache.push(ArrayDeque)`.
-    pub fn push(&mut self, last_seen: &[MessageSignature], signature: Option<&MessageSignature>) {
-        let mut queue: VecDeque<MessageSignature> = VecDeque::with_capacity(last_seen.len() + 1);
-        for s in last_seen {
-            queue.push_back(s.clone());
-        }
-        if let Some(s) = signature {
-            queue.push_back(s.clone());
-        }
-        let mut seen = ahash::AHashSet::with_capacity(queue.len());
-        for s in &queue {
-            seen.insert(s.clone());
-        }
-        for slot in &mut self.entries {
-            let Some(next) = queue.pop_back() else { break };
-            let prev = slot.replace(next);
-            if let Some(p) = prev {
-                if !seen.contains(&p) {
-                    queue.push_front(p);
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RemoteChatSession (`S_CHAT_SESSION_UPDATE`, `ProfilePublicKey.Data`)
-// ---------------------------------------------------------------------------
-
-/// Parsed `ServerboundChatSessionUpdatePacket` (`RemoteChatSession.Data`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteChatSessionData {
-    pub session_id: Uuid,
-    pub expires_at_ms: i64,
-    pub public_key_der: Vec<u8>,
-    pub key_signature: Vec<u8>,
-}
-
-impl RemoteChatSessionData {
-    pub fn read(r: &mut Reader) -> Result<Self, ProtoError> {
-        let session_id = r.uuid()?;
-        let expires_at_ms = r.i64()?;
-        let public_key_der = r.byte_array(512)?.to_vec();
-        let key_signature = r.byte_array(4096)?.to_vec();
-        Ok(Self {
-            session_id,
-            expires_at_ms,
-            public_key_der,
-            key_signature,
-        })
-    }
-
-    /// Validates that `public_key_der` is a syntactically valid SPKI RSA public key.
-    pub fn has_valid_rsa_key(&self) -> bool {
-        rine_protocol::crypt::is_valid_public_key_der(&self.public_key_der)
-    }
-
-    pub fn is_expired_at(&self, now_ms: i64) -> bool {
-        self.expires_at_ms < now_ms
-    }
-
-    /// Vanilla `ProfilePublicKey.Data.signedPayload(UUID)`:
-    /// big-endian `uuid_msb (8) || uuid_lsb (8) || expires_at_ms (8) || key_der`.
-    pub fn signed_payload(&self, profile_id: Uuid) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24 + self.public_key_der.len());
-        out.extend_from_slice(profile_id.as_bytes());
-        out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
-        out.extend_from_slice(&self.public_key_der);
-        out
     }
 }
 
@@ -489,12 +236,23 @@ pub struct PlaySession {
     last_seen: LastSeenValidator,
     sig_cache: MessageSignatureCache,
     chat_session: Option<RemoteChatSessionData>,
+    chat_chain: Option<SignedMessageChainDecoder>,
+    chat_validator: Option<SignedMessageValidator>,
     last_chat_ts_ms: i64,
     input: PlayerInput,
     boat_paddles: (bool, bool),
     debug_subscriptions: Vec<i32>,
     spectating_entity: Option<i32>,
     custom_chat_completions: Vec<String>,
+    recipe_book_settings: RecipeBookSettings,
+    highlighted_recipes: Vec<i32>,
+    last_placed_recipe: Option<ParsedPlaceRecipe>,
+    riding_jump_power: i32,
+    riding_jumping: bool,
+    mount_inventory_open_requests: u32,
+    last_command_minecart: Option<ParsedSetCommandMinecart>,
+    last_test_block: Option<ParsedSetTestBlock>,
+    last_test_instance_action: Option<ParsedTestInstanceBlockAction>,
 }
 
 impl Default for PlaySession {
@@ -534,12 +292,23 @@ impl PlaySession {
             last_seen: LastSeenValidator::default(),
             sig_cache: MessageSignatureCache::default(),
             chat_session: None,
+            chat_chain: None,
+            chat_validator: None,
             last_chat_ts_ms: i64::MIN,
             input: PlayerInput::default(),
             boat_paddles: (false, false),
             debug_subscriptions: Vec::new(),
             spectating_entity: None,
             custom_chat_completions: Vec::new(),
+            recipe_book_settings: RecipeBookSettings::default(),
+            highlighted_recipes: Vec::new(),
+            last_placed_recipe: None,
+            riding_jump_power: 0,
+            riding_jumping: false,
+            mount_inventory_open_requests: 0,
+            last_command_minecart: None,
+            last_test_block: None,
+            last_test_instance_action: None,
         }
     }
 
@@ -772,6 +541,16 @@ impl PlaySession {
     /// Validates and installs a `RemoteChatSessionData` (`handleChatSessionUpdate`).
     /// Returns `Err(disconnect_key)` on expired/regressed/malformed key.
     pub fn on_chat_session_update(&mut self, data: RemoteChatSessionData) -> Result<(), &'static str> {
+        self.on_chat_session_update_for(Uuid::nil(), data, &[])
+    }
+
+    /// Full Vanilla `handleChatSessionUpdate` with profile UUID & optional trusted Mojang root keys.
+    pub fn on_chat_session_update_for(
+        &mut self,
+        profile_id: Uuid,
+        data: RemoteChatSessionData,
+        trusted_root_keys_der: &[&[u8]],
+    ) -> Result<(), &'static str> {
         if let Some(old) = &self.chat_session {
             if old.expires_at_ms == data.expires_at_ms
                 && old.public_key_der == data.public_key_der
@@ -783,14 +562,75 @@ impl PlaySession {
                 return Err("multiplayer.disconnect.expired_public_key");
             }
         }
-        if !data.has_valid_rsa_key() {
-            return Err("multiplayer.disconnect.invalid_public_key_signature");
-        }
-        if data.is_expired_at(now_epoch_millis()) {
+        let now_ms = now_epoch_millis();
+        let ppk = ProfilePublicKey::create_validated(profile_id, data.clone(), trusted_root_keys_der, now_ms)?;
+        if data.is_expired_at(now_ms) {
             return Err("multiplayer.disconnect.expired_public_key");
         }
+        self.chat_chain = Some(SignedMessageChainDecoder::signed(profile_id, ppk.clone()));
+        self.chat_validator = Some(SignedMessageValidator::key_based(ppk));
         self.chat_session = Some(data);
         Ok(())
+    }
+
+    /// Validates `S_CHAT` `LastSeenMessages` + cryptographic `SignedMessageChain` / `SignedMessageValidator`.
+    pub fn unpack_and_validate_chat(
+        &mut self,
+        sender: Uuid,
+        parsed: &ParsedChatPacket,
+        enforce_secure_profile: bool,
+    ) -> Result<VerifiedChatMessage, ChatDecodeError> {
+        let last_seen = self
+            .validate_chat_message(parsed.timestamp_ms, parsed.signature.as_ref(), parsed.last_seen)
+            .map_err(|_| ChatDecodeError::OutOfOrderChat)?;
+        let body = SignedMessageBody {
+            content: parsed.message.clone(),
+            timestamp_ms: parsed.timestamp_ms,
+            salt: parsed.salt,
+            last_seen,
+        };
+        let now_ms = now_epoch_millis();
+        let chain = self
+            .chat_chain
+            .get_or_insert_with(|| SignedMessageChainDecoder::unsigned(sender));
+        let msg = chain.unpack(parsed.signature.clone(), body, enforce_secure_profile, now_ms)?;
+        if let Some(val) = &mut self.chat_validator {
+            val.update_and_validate(msg, now_ms)
+                .ok_or(ChatDecodeError::InvalidSignature)
+        } else {
+            Ok(msg)
+        }
+    }
+
+    /// Formats a `ClientboundPlayerChatPacket` (`play::C_PLAYER_CHAT`, id 66) for this viewer,
+    /// recording the message signature into this viewer's `LastSeenValidator` and `MessageSignatureCache`.
+    pub fn format_player_chat_for_viewer(
+        &mut self,
+        global_index: i32,
+        msg: &VerifiedChatMessage,
+        viewer_text_filtering: bool,
+        sender_display_name: &Text,
+    ) -> BytesMut {
+        let pkt = build_player_chat_packet(
+            global_index,
+            msg,
+            &self.sig_cache,
+            viewer_text_filtering,
+            CHAT_TYPE_CHAT,
+            sender_display_name,
+            None,
+        );
+        if let Some(sig) = &msg.signature {
+            self.last_seen.add_pending(sig.clone());
+            self.sig_cache.push(&msg.body.last_seen, Some(sig));
+        }
+        pkt
+    }
+
+    /// Returns this player's named Vanilla 26.3 [`PermissionSet`].
+    #[inline]
+    pub fn permissions(&self, op_level: u8, chat_mode: i32) -> PermissionSet {
+        PermissionSet::for_player(op_level, chat_mode)
     }
 
     pub fn chat_session(&self) -> Option<&RemoteChatSessionData> {
@@ -877,6 +717,158 @@ impl PlaySession {
     #[inline]
     pub fn spectating_entity(&self) -> Option<i32> {
         self.spectating_entity
+    }
+
+    // ---- Recipe book (`S_PLACE_RECIPE`, `S_RECIPE_BOOK_CHANGE_SETTINGS`, `S_RECIPE_BOOK_SEEN_RECIPE`) ----
+
+    pub fn on_place_recipe(&mut self, pkt: ParsedPlaceRecipe) {
+        self.highlighted_recipes.retain(|&id| id != pkt.recipe_display_id);
+        self.last_placed_recipe = Some(pkt);
+    }
+
+    pub fn last_placed_recipe(&self) -> Option<ParsedPlaceRecipe> {
+        self.last_placed_recipe
+    }
+
+    pub fn on_recipe_book_change_settings(&mut self, pkt: ParsedRecipeBookChangeSettings) {
+        self.recipe_book_settings
+            .set(pkt.book_type, pkt.is_open, pkt.is_filtering);
+    }
+
+    #[inline]
+    pub fn recipe_book_settings(&self) -> RecipeBookSettings {
+        self.recipe_book_settings
+    }
+
+    pub fn recipe_book_settings_packet(&self) -> BytesMut {
+        crate::net::packets::recipe_book_settings_packet(&self.recipe_book_settings)
+    }
+
+    pub fn mark_recipe_highlighted(&mut self, display_id: i32) {
+        if !self.highlighted_recipes.contains(&display_id) {
+            self.highlighted_recipes.push(display_id);
+        }
+    }
+
+    pub fn on_recipe_book_seen_recipe(&mut self, pkt: ParsedRecipeBookSeenRecipe) -> bool {
+        let before = self.highlighted_recipes.len();
+        self.highlighted_recipes.retain(|&id| id != pkt.recipe_display_id);
+        self.highlighted_recipes.len() != before
+    }
+
+    pub fn is_recipe_highlighted(&self, display_id: i32) -> bool {
+        self.highlighted_recipes.contains(&display_id)
+    }
+
+    // ---- Mount riding jump & open mount inventory (`S_PLAYER_COMMAND` actions 3, 4, 5) ----
+
+    #[inline]
+    pub fn on_riding_jump_start(&mut self, power: i32) {
+        if power > 0 {
+            self.riding_jump_power = power.clamp(0, 100);
+            self.riding_jumping = true;
+        }
+    }
+
+    #[inline]
+    pub fn on_riding_jump_stop(&mut self) {
+        self.riding_jumping = false;
+    }
+
+    #[inline]
+    pub fn riding_jump_power(&self) -> i32 {
+        self.riding_jump_power
+    }
+
+    #[inline]
+    pub fn is_riding_jumping(&self) -> bool {
+        self.riding_jumping
+    }
+
+    #[inline]
+    pub fn on_open_mount_inventory(&mut self) {
+        self.mount_inventory_open_requests = self.mount_inventory_open_requests.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn take_mount_inventory_request(&mut self) -> bool {
+        if self.mount_inventory_open_requests > 0 {
+            self.mount_inventory_open_requests -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    // ---- Command minecart & GameTest block packets (`S_SET_COMMAND_MINECART`, `S_SET_TEST_BLOCK`, `S_TEST_INSTANCE_BLOCK_ACTION`) ----
+
+    /// Vanilla `ServerGamePacketListenerImpl.handleSetCommandMinecart`:
+    /// enforces `canUseGameMasterBlocks()` and returns the exact feedback component.
+    pub fn on_set_command_minecart(
+        &mut self,
+        pkt: ParsedSetCommandMinecart,
+        can_use_gm_blocks: bool,
+        command_blocks_enabled: bool,
+    ) -> Option<Text> {
+        if !can_use_gm_blocks {
+            return Some(Text::key("advMode.notAllowed"));
+        }
+        let cmd = pkt.command.clone();
+        self.last_command_minecart = Some(pkt);
+        if cmd.is_empty() {
+            None
+        } else {
+            let key = if command_blocks_enabled {
+                "advMode.setCommand.success"
+            } else {
+                "advMode.setCommand.disabled"
+            };
+            Some(Text::tr(key, vec![Text::plain(cmd)]))
+        }
+    }
+
+    pub fn last_command_minecart(&self) -> Option<&ParsedSetCommandMinecart> {
+        self.last_command_minecart.as_ref()
+    }
+
+    /// Vanilla `ServerGamePacketListenerImpl.handleSetTestBlock`.
+    pub fn on_set_test_block(&mut self, pkt: ParsedSetTestBlock, can_use_gm_blocks: bool) -> bool {
+        if !can_use_gm_blocks {
+            return false;
+        }
+        self.last_test_block = Some(pkt);
+        true
+    }
+
+    pub fn last_test_block(&self) -> Option<&ParsedSetTestBlock> {
+        self.last_test_block.as_ref()
+    }
+
+    /// Vanilla `ServerGamePacketListenerImpl.handleTestInstanceBlockAction`.
+    /// Returns a `ClientboundTestInstanceBlockStatus` response on `Query`.
+    pub fn on_test_instance_block_action(
+        &mut self,
+        pkt: ParsedTestInstanceBlockAction,
+        can_use_gm_blocks: bool,
+    ) -> Option<BytesMut> {
+        if !can_use_gm_blocks {
+            return None;
+        }
+        let reply = if pkt.action == TestInstanceBlockAction::Query {
+            let status_text = match &pkt.data.test {
+                Some(name) => Text::tr("test_instance_block.description", vec![Text::plain(name.clone())]),
+                None => Text::key("test_instance_block.invalid_test"),
+            };
+            Some(out::test_instance_block_status(&status_text, Some(pkt.data.size)))
+        } else {
+            None
+        };
+        self.last_test_instance_action = Some(pkt);
+        reply
+    }
+
+    pub fn last_test_instance_action(&self) -> Option<&ParsedTestInstanceBlockAction> {
+        self.last_test_instance_action.as_ref()
     }
 }
 
@@ -1016,5 +1008,78 @@ mod tests {
         assert!(ps.is_waiting_for_config());
         assert!(ps.on_configuration_acknowledged().is_ok());
         assert!(!ps.is_waiting_for_config());
+    }
+
+    #[test]
+    fn play_session_handles_recipe_book_riding_jump_mount_inv_and_test_blocks() {
+        let mut ps = PlaySession::default();
+
+        // Recipe book settings + seen + place
+        ps.on_recipe_book_change_settings(ParsedRecipeBookChangeSettings {
+            book_type: RecipeBookType::Furnace,
+            is_open: true,
+            is_filtering: true,
+        });
+        assert!(ps.recipe_book_settings().is_open(RecipeBookType::Furnace));
+        assert!(ps.recipe_book_settings().is_filtering(RecipeBookType::Furnace));
+        ps.mark_recipe_highlighted(12);
+        assert!(ps.is_recipe_highlighted(12));
+        assert!(ps.on_recipe_book_seen_recipe(ParsedRecipeBookSeenRecipe { recipe_display_id: 12 }));
+        assert!(!ps.is_recipe_highlighted(12));
+        ps.on_place_recipe(ParsedPlaceRecipe { container_id: 1, recipe_display_id: 12, use_max_items: true });
+        assert_eq!(ps.last_placed_recipe().unwrap().recipe_display_id, 12);
+
+        // Riding jump & mount inventory
+        ps.on_riding_jump_start(150);
+        assert!(ps.is_riding_jumping());
+        assert_eq!(ps.riding_jump_power(), 100); // clamped 0..=100
+        ps.on_riding_jump_stop();
+        assert!(!ps.is_riding_jumping());
+        ps.on_open_mount_inventory();
+        assert!(ps.take_mount_inventory_request());
+        assert!(!ps.take_mount_inventory_request());
+
+        // Set command minecart permissions & feedback
+        let pkt = ParsedSetCommandMinecart { entity_id: 5, command: "say hi".into(), track_output: true };
+        let denied = ps.on_set_command_minecart(pkt.clone(), false, true);
+        assert!(denied.is_some());
+        assert!(ps.last_command_minecart().is_none());
+        let ok = ps.on_set_command_minecart(pkt, true, true);
+        assert!(ok.is_some());
+        assert_eq!(ps.last_command_minecart().unwrap().command, "say hi");
+
+        // Set test block & test instance block query reply
+        assert!(!ps.on_set_test_block(
+            ParsedSetTestBlock {
+                position: rine_protocol::BlockPos::new(0, 64, 0),
+                mode: crate::net::packets::TestBlockMode::Start,
+                message: "m".into(),
+            },
+            false,
+        ));
+        assert!(ps.on_set_test_block(
+            ParsedSetTestBlock {
+                position: rine_protocol::BlockPos::new(0, 64, 0),
+                mode: crate::net::packets::TestBlockMode::Start,
+                message: "m".into(),
+            },
+            true,
+        ));
+        let reply = ps.on_test_instance_block_action(
+            ParsedTestInstanceBlockAction {
+                pos: rine_protocol::BlockPos::new(1, 64, 1),
+                action: TestInstanceBlockAction::Query,
+                data: crate::net::packets::TestInstanceBlockData {
+                    test: Some("minecraft:always_pass".into()),
+                    size: [3, 3, 3],
+                    rotation: 0,
+                    ignore_entities: false,
+                    status: crate::net::packets::TestInstanceStatus::Cleared,
+                    error_message: None,
+                },
+            },
+            true,
+        );
+        assert!(reply.is_some());
     }
 }

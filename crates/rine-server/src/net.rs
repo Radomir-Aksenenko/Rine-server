@@ -12,6 +12,7 @@ pub mod play_session;
 pub mod proxy;
 pub mod query;
 pub mod rcon;
+pub mod services;
 pub mod session;
 pub mod status;
 pub mod usercache;
@@ -182,11 +183,16 @@ pub struct NetServices {
     snapshot: Arc<PlayerSnapshot>,
     login_tx: crossbeam_channel::Sender<LoginCheck>,
     rcon_tx: crossbeam_channel::Sender<rcon::RconCommand>,
+    rpc_tx: crossbeam_channel::Sender<services::jsonrpc::RpcRequest>,
+    notifications: Arc<parking_lot::Mutex<services::notifications::NotificationManager>>,
     resource_packs: Vec<session::ResourcePackSpec>,
     code_of_conduct: session::CodeOfConductStore,
     server_links: Vec<crate::out::ServerLink>,
     custom_report_details: Vec<(String, String)>,
     config_finish_frame: Bytes,
+    full_config_frames: Arc<std::sync::OnceLock<Vec<Bytes>>>,
+    world_dir: String,
+    compression_threshold: i32,
     pending_logins: Arc<session::PendingLogins>,
     conn_throttler: session::ConnectionThrottler,
     session_opts: parking_lot::RwLock<SessionOptions>,
@@ -196,6 +202,9 @@ pub struct NetServices {
 pub struct NetHandles {
     login_rx: crossbeam_channel::Receiver<LoginCheck>,
     rcon_rx: crossbeam_channel::Receiver<rcon::RconCommand>,
+    rpc_rx: crossbeam_channel::Receiver<services::jsonrpc::RpcRequest>,
+    notifications: Arc<parking_lot::Mutex<services::notifications::NotificationManager>>,
+    text_filter: Option<Arc<services::text_filter::ServerTextFilter>>,
     snapshot: Arc<PlayerSnapshot>,
     server_data_frame: Bytes,
     mojang: Arc<MojangClient>,
@@ -222,7 +231,12 @@ impl NetServices {
         let snapshot = Arc::new(PlayerSnapshot::default());
         let (login_tx, login_rx) = crossbeam_channel::unbounded();
         let (rcon_tx, rcon_rx) = crossbeam_channel::unbounded();
+        let (rpc_tx, rpc_rx) = crossbeam_channel::unbounded();
         let (profile_tx, profile_rx) = crossbeam_channel::unbounded();
+        let notifications = Arc::new(parking_lot::Mutex::new(
+            services::notifications::NotificationManager::new(),
+        ));
+        let text_filter = services::text_filter::ServerTextFilter::from_config(cfg);
         let resource_packs = session::ResourcePackSpec::queue_from_config(cfg);
         let code_of_conduct = session::CodeOfConductStore::load(cfg);
         let server_links = session::build_server_links(cfg);
@@ -237,11 +251,16 @@ impl NetServices {
             snapshot: snapshot.clone(),
             login_tx,
             rcon_tx,
+            rpc_tx,
+            notifications: notifications.clone(),
             resource_packs,
             code_of_conduct,
             server_links,
             custom_report_details,
             config_finish_frame,
+            full_config_frames: Arc::new(std::sync::OnceLock::new()),
+            world_dir: cfg.world_dir.clone(),
+            compression_threshold: cfg.compression_threshold,
             pending_logins: session::PendingLogins::new(),
             conn_throttler: session::ConnectionThrottler::server_default(),
             session_opts: parking_lot::RwLock::new(SessionOptions::default()),
@@ -249,6 +268,9 @@ impl NetServices {
         let handles = NetHandles {
             login_rx,
             rcon_rx,
+            rpc_rx,
+            notifications,
+            text_filter,
             snapshot,
             server_data_frame,
             mojang,
@@ -282,9 +304,10 @@ impl NetServices {
             let bind = format!("{}:{}", cfg.bind_host(), cfg.rcon_port);
             let pass = cfg.rcon_password.clone();
             let tx = self.rcon_tx.clone();
+            let wake_rcon = wake.clone();
             let run = running.clone();
             rt.spawn(async move {
-                if let Err(e) = rcon::listen(bind, pass, tx, wake, run).await {
+                if let Err(e) = rcon::listen(bind, pass, tx, wake_rcon, run).await {
                     tracing::error!("RCON listener failed: {e}");
                 }
             });
@@ -300,9 +323,32 @@ impl NetServices {
                 hide_online_players: cfg.hide_online_players,
             };
             let snap = self.snapshot.clone();
+            let run = running.clone();
             rt.spawn(async move {
-                if let Err(e) = query::listen(qcfg, snap, running).await {
+                if let Err(e) = query::listen(qcfg, snap, run).await {
                     tracing::error!("Query listener failed: {e}");
+                }
+            });
+        }
+        if cfg.management_server_enabled {
+            let host = cfg.management_server_host.clone();
+            let port = cfg.management_server_port;
+            let sec = services::jsonrpc::SecurityConfig::new(
+                cfg.management_server_secret.clone(),
+                &cfg.management_server_allowed_origins,
+                cfg.management_server_tls_enabled,
+                cfg.management_server_tls_keystore.clone(),
+            );
+            let rpc_tx = self.rpc_tx.clone();
+            let notifs = self.notifications.clone();
+            let wake_rpc = wake.clone();
+            let run = running.clone();
+            rt.spawn(async move {
+                match services::jsonrpc::ManagementServer::start(&host, port, sec, rpc_tx, wake_rpc, run).await {
+                    Ok(srv) => {
+                        notifs.lock().register_service(srv.notification_service());
+                    }
+                    Err(e) => tracing::error!("JSON-RPC management server failed: {e}"),
                 }
             });
         }
@@ -325,8 +371,26 @@ impl NetHandles {
     }
 
     #[inline]
+    pub fn try_recv_rpc(&self) -> Option<services::jsonrpc::RpcRequest> {
+        self.rpc_rx.try_recv().ok()
+    }
+
+    #[inline]
     pub fn try_recv_profile(&self) -> Option<ProfileReply> {
         self.profile_rx.try_recv().ok()
+    }
+
+    #[inline]
+    pub fn text_filter(&self) -> Option<&services::text_filter::ServerTextFilter> {
+        self.text_filter.as_deref()
+    }
+
+    pub fn emit_notification(&self, event: services::notifications::ServerNotification) {
+        self.notifications.lock().emit(event);
+    }
+
+    pub fn register_notification_service(&self, svc: Arc<dyn services::notifications::NotificationService>) {
+        self.notifications.lock().register_service(svc);
     }
 
     #[inline]
@@ -384,23 +448,12 @@ fn is_valid_player_name(name: &str) -> bool {
 /// Precomputes `registry_data` + `update_tags` configuration frames once at startup.
 /// (`finish_configuration` is sent separately after optional code-of-conduct / resource-pack tasks.)
 pub fn build_config_frames(threshold: i32) -> Vec<Bytes> {
-    let data = rine_data::get();
-    let mut blob = BytesMut::with_capacity(64 * 1024);
-    for reg in &data.registries.synced {
-        let p = packet(cfg::C_REGISTRY_DATA, |b| {
-            b.w_str(&reg.name);
-            b.w_varint(reg.entries.len() as i32);
-            for e in &reg.entries {
-                b.w_str(e);
-                b.w_bool(false); // data comes from the client's built-in core pack
-            }
-        });
-        blob.extend_from_slice(&encode_frame(&p, threshold).0);
-    }
-    let tags = data.registries.tags_payload();
-    let p = packet(cfg::C_UPDATE_TAGS, |b| b.w_slice(&tags));
-    blob.extend_from_slice(&encode_frame(&p, threshold).0);
-    vec![blob.freeze()]
+    session::build_registry_config_frames(threshold, None, true, &[])
+}
+
+/// Precomputes configuration frames including any datapack registry overrides in `world_dir`.
+pub fn build_config_frames_for_world(threshold: i32, world_dir: &str) -> Vec<Bytes> {
+    session::build_registry_config_frames(threshold, Some(world_dir), true, &[])
 }
 
 fn build_config_start_blob(
@@ -1266,14 +1319,41 @@ async fn run_configuration(
                         has_core = true;
                     }
                 }
-                if !has_core {
-                    c.disconnect_config(&Text::plain("Клиент не знает ванильный пакет данных 26.3").color("red"))
+                // Vanilla `SynchronizeRegistriesTask.handleResponse`: if client lacks
+                // `minecraft:core` 26.3, send full NBT registry data instead of kicking.
+                if !opts.custom_registry_entries.is_empty() {
+                    let custom = opts.custom_registry_entries.clone();
+                    let th = c.threshold();
+                    let wdir = self.world_dir.clone();
+                    let frames = tokio::task::spawn_blocking(move || {
+                        session::build_registry_config_frames(th, Some(&wdir), has_core, &custom)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    for f in &frames {
+                        c.write_raw(f).await?;
+                    }
+                } else if has_core {
+                    for f in &shared.config_frames {
+                        c.write_raw(f).await?;
+                    }
+                } else {
+                    if self.full_config_frames.get().is_none() {
+                        let th = self.compression_threshold;
+                        let wdir = self.world_dir.clone();
+                        let cache = self.full_config_frames.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = cache.get_or_init(|| {
+                                session::build_registry_config_frames(th, Some(&wdir), false, &[])
+                            });
+                        })
                         .await;
-                    return Ok(None);
-                }
-                // Send registries + tags
-                for f in &shared.config_frames {
-                    c.write_raw(f).await?;
+                    }
+                    if let Some(frames) = self.full_config_frames.get() {
+                        for f in frames {
+                            c.write_raw(f).await?;
+                        }
+                    }
                 }
                 stage = self.advance_config_stage(c, &info.locale, ConfigStage::WaitingKnownPacks).await?;
             }

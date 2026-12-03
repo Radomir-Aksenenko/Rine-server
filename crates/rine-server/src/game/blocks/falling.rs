@@ -9,9 +9,9 @@
 //! `FallingBlockEntity.fall` leaves the fluid behind and spawns the entity.
 //! The landing is in `game/entity.rs`, which calls `solidify_after_land`.
 //!
-//! Not modelled: anvil falling damage (`setHurtsEntities`), block entity data
-//! of the falling block, the suspicious block's `checkReset`, and the
-//! fast-motion clip of concrete powder.
+//! Full Vanilla `FallingBlockEntity` landing (`causeFallDamage`, anvil wear,
+//! `TileEntityData` restore, fast-motion concrete-powder water clip, and
+//! `BrushableBlockEntity.checkReset`) is implemented here and invoked on land.
 
 use super::props::{setb, has as has_prop, Pr};
 use super::{block_id, block_of, block_tag, default_state, is_air, Beh, Rng};
@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 const F_FREE: u8 = 1 << 0;
 const F_ANVIL: u8 = 1 << 1;
 const F_WATERLOGGED: u8 = 1 << 2;
+const F_SPELEOTHEM_TIP: u8 = 1 << 3;
 
 struct T {
     /// `FallingBlock.isFree` on fire (`#minecraft:fire`), by block id.
@@ -68,6 +69,11 @@ fn t() -> &'static T {
             }
             if super::props::getb(st, Pr::Waterlogged) {
                 f |= F_WATERLOGGED;
+            }
+            if super::beh(st) == Beh::Speleothem
+                && d.blocks.get_prop(st, "thickness").is_some_and(|v| v == "tip" || v == "tip_merge")
+            {
+                f |= F_SPELEOTHEM_TIP;
             }
             *flag_slot = f;
         }
@@ -172,6 +178,266 @@ pub fn land_event(st: u16) -> Option<i32> {
     }
 }
 
+/// `Fallable.onBrokenAfterFall` level event (`SOUND_ANVIL_BROKEN = 1029`,
+/// `SOUND_POINTED_DRIPSTONE_LAND = 1045`).
+#[inline]
+pub fn broken_after_fall_event(st: u16) -> Option<i32> {
+    if t().flags_state.get(st as usize).copied().unwrap_or(0) & F_ANVIL != 0 {
+        Some(1029)
+    } else if super::beh(st) == Beh::Speleothem {
+        Some(1045)
+    } else {
+        None
+    }
+}
+
+/// Vanilla `FallingBlockEntity.setHurtsEntities` specification for a falling block state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FallDamageSpec {
+    pub per_distance: f32,
+    pub max: i32,
+    pub cause: &'static str,
+    pub is_anvil: bool,
+}
+
+/// Returns the `FallDamageSpec` for anvils (`falling_anvil`, 2.0/blk, max 40) and
+/// stalactite tips (`falling_stalactite`, `SpeleothemBlock.java:216-219`: min 6.0/blk, max 40,
+/// only for `thickness` = `tip` or `tip_merge`).
+#[inline]
+pub fn fall_damage_spec(st: u16) -> Option<FallDamageSpec> {
+    let f = t().flags_state.get(st as usize).copied().unwrap_or(0);
+    if f & F_ANVIL != 0 {
+        Some(FallDamageSpec { per_distance: 2.0, max: 40, cause: "falling_anvil", is_anvil: true })
+    } else if f & F_SPELEOTHEM_TIP != 0 {
+        Some(FallDamageSpec { per_distance: 6.0, max: 40, cause: "falling_stalactite", is_anvil: false })
+    } else {
+        None
+    }
+}
+
+/// Exact Vanilla `FallingBlockEntity.causeFallDamage`:
+/// `fallDistanceInt = ceil(fallDistance - 1.0)`, `damage = min(floor(fallDistanceInt * per_distance), max)`.
+#[inline]
+pub fn compute_fall_damage(spec: FallDamageSpec, fall_distance: f64) -> f32 {
+    let dist_int = (fall_distance - 1.0).ceil() as i32;
+    if dist_int < 0 {
+        return 0.0;
+    }
+    let raw = (dist_int as f32 * spec.per_distance).floor() as i32;
+    raw.min(spec.max).max(0) as f32
+}
+
+/// Exact Vanilla `AnvilBlock.damage(state)`:
+/// `anvil` -> `chipped_anvil` -> `damaged_anvil` -> `None` (destroyed), preserving `facing`.
+pub fn damage_anvil(st: u16) -> Option<u16> {
+    let b = &rine_data::get().blocks;
+    let blk = block_of(st);
+    let anvils = t().anvils;
+    let next_name = if blk == anvils[0] {
+        "chipped_anvil"
+    } else if blk == anvils[1] {
+        "damaged_anvil"
+    } else {
+        return None;
+    };
+    let facing = b.get_prop(st, "facing").unwrap_or("north");
+    let next = b.default_state(next_name);
+    Some(b.with_prop(next, "facing", facing).unwrap_or(next))
+}
+
+/// Exact Vanilla anvil wear probability (`FallingBlockEntity.java:298`):
+/// only when `damage > 0.0F` (`fallDistanceInt > 0`), `rand < 0.05 + fallDistanceInt * 0.05`.
+#[inline]
+pub fn anvil_should_wear(fall_distance: f64, rand_0_to_1: f32) -> bool {
+    let dist_int = (fall_distance - 1.0).ceil() as i32;
+    dist_int > 0 && rand_0_to_1 < 0.05 + dist_int as f32 * 0.05
+}
+
+/// Vanilla `FallingBlockEntity.tick` fast-motion concrete-powder water clip:
+/// when a concrete powder moves fast (`vel_sq > 1.0`), sample along `prev -> next` for water
+/// so it solidifies at the water cell instead of tunneling through thin water.
+pub fn water_clip_step(st: u16, prev: [f64; 3], next: [f64; 3], get: impl Fn(BlockPos) -> u16) -> Option<BlockPos> {
+    if super::beh(st) != Beh::ConcretePowder {
+        return None;
+    }
+    let dx = next[0] - prev[0];
+    let dy = next[1] - prev[1];
+    let dz = next[2] - prev[2];
+    let d2 = dx * dx + dy * dy + dz * dz;
+    if d2 <= 1.0 {
+        return None;
+    }
+    let steps = (d2.sqrt().ceil() as i32).clamp(2, 16);
+    for i in 1..=steps {
+        let f = i as f64 / steps as f64;
+        let bp = BlockPos::new(
+            (prev[0] + dx * f).floor() as i32,
+            (prev[1] + dy * f).floor() as i32,
+            (prev[2] + dz * f).floor() as i32,
+        );
+        if has(get(bp), flag::WATER) {
+            return Some(bp);
+        }
+    }
+    None
+}
+
+/// Full Vanilla `FallingBlockEntity` landing sequence inside `Game`:
+/// 1. Applies `causeFallDamage` for anvils and stalactites to intersecting alive players & mobs.
+/// 2. Rolls `AnvilBlock.damage` wear (`anvil -> chipped -> damaged -> broken`).
+/// 3. Places block (solidifying concrete powder, restoring `TileEntityData`), or breaks & drops
+///    (stalactites always break & drop item on landing; brushable blocks break without drop).
+pub fn land_falling_block_in_game(
+    g: &mut crate::game::Game,
+    dim: rine_world::DimensionId,
+    bp: BlockPos,
+    mut st: u16,
+    fall_distance: f64,
+    be_nbt: Option<rine_protocol::nbt::Tag>,
+    seed: u64,
+) {
+    let mut cancel_drop = breaks_on_landing(st);
+    let mut broken_anvil = false;
+    let is_speleothem = super::beh(st) == Beh::Speleothem;
+
+    // 1. Fall damage to intersecting entities (`FallingBlockEntity.causeFallDamage`)
+    if let Some(spec) = fall_damage_spec(st) {
+        let dmg = compute_fall_damage(spec, fall_distance);
+        if dmg > 0.0 {
+            let emin = [bp.x as f64, bp.y as f64, bp.z as f64];
+            let emax = [bp.x as f64 + 1.0, bp.y as f64 + 1.0, bp.z as f64 + 1.0];
+            let mut hit_players: Vec<usize> = Vec::new();
+            for (slot, p_opt) in g.players.iter().enumerate() {
+                let Some(p) = p_opt else { continue };
+                if p.dim != dim || p.dead || p.gamemode == 1 || p.gamemode == 3 {
+                    continue;
+                }
+                if p.pos[0] + 0.3 > emin[0]
+                    && p.pos[0] - 0.3 < emax[0]
+                    && p.pos[1] + p.height() > emin[1]
+                    && p.pos[1] < emax[1]
+                    && p.pos[2] + 0.3 > emin[2]
+                    && p.pos[2] - 0.3 < emax[2]
+                {
+                    hit_players.push(slot);
+                }
+            }
+            for slot in hit_players {
+                let _ = crate::game::interact::damage(g, slot, dmg, spec.cause);
+            }
+            // Damage intersecting living mobs
+            let mut hit_mobs: Vec<usize> = Vec::new();
+            for (idx, e) in g.entities.list.iter().enumerate() {
+                if e.removed || e.dim != dim {
+                    continue;
+                }
+                if let crate::game::entity::Kind::Mob(m) = &e.kind {
+                    if m.dead {
+                        continue;
+                    }
+                    let info = e.info();
+                    let hw = f64::from(info.width) * 0.5;
+                    let h = f64::from(info.height);
+                    if e.pos[0] + hw > emin[0]
+                        && e.pos[0] - hw < emax[0]
+                        && e.pos[1] + h > emin[1]
+                        && e.pos[1] < emax[1]
+                        && e.pos[2] + hw > emin[2]
+                        && e.pos[2] - hw < emax[2]
+                    {
+                        hit_mobs.push(idx);
+                    }
+                }
+            }
+            let impact_pos = [bp.x as f64 + 0.5, bp.y as f64 + 0.5, bp.z as f64 + 0.5];
+            for idx in hit_mobs {
+                crate::game::entity::ai::systems::effects::hurt_mob_by_idx(
+                    g, idx, dmg, spec.cause, 0, Some(impact_pos),
+                );
+            }
+            // Anvil wear check
+            if spec.is_anvil {
+                let mut rng = Rng::new(seed ^ g.tick);
+                let rf = rng.next_int(10000) as f32 / 10000.0;
+                if anvil_should_wear(fall_distance, rf) {
+                    match damage_anvil(st) {
+                        Some(next_st) => st = next_st,
+                        None => {
+                            cancel_drop = true;
+                            broken_anvil = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cp = rine_world::ChunkPos::new(bp.x >> 4, bp.z >> 4);
+    if cancel_drop {
+        let ev = if broken_anvil { 1029 } else { 2001 };
+        let data = if broken_anvil { 0 } else { st as i32 };
+        let pkt = crate::out::frame(crate::out::level_event(ev, bp, data));
+        g.send_chunk_viewers_dim(dim, cp, &pkt);
+        return;
+    }
+
+    // Falling stalactites / sulfur spikes always shatter on landing and drop their item
+    if is_speleothem {
+        let pkt = crate::out::frame(crate::out::level_event(1045, bp, 0));
+        g.send_chunk_viewers_dim(dim, cp, &pkt);
+        let item = rine_data::get().blocks.state(st).item;
+        if item != 0 {
+            crate::game::entity::spawn_item_in(
+                g,
+                dim,
+                [bp.x as f64 + 0.5, bp.y as f64 + 0.5, bp.z as f64 + 0.5],
+                [0.0, 0.1, 0.0],
+                crate::stack::Stack::new(item, 1),
+                10,
+            );
+        }
+        return;
+    }
+
+    let cur = g.dim_world(dim).get_block(bp.x, bp.y, bp.z);
+    let b = &rine_data::get().blocks;
+    if b.is_air(cur) || b.has(cur, flag::REPLACEABLE) {
+        g.dim_world_mut(dim).set_block(bp, st);
+        if let Some(solid) = solidify_after_land(st, cur, |p| g.dim_world(dim).get_block(p.x, p.y, p.z), bp) {
+            g.dim_world_mut(dim).set_block(bp, solid);
+            st = solid;
+        }
+        // Restore `TileEntityData` onto landed block entity if present
+        if let Some(nbt) = be_nbt {
+            if let Some(tid) = crate::game::blockent::type_of_block(block_of(st) as u32) {
+                if let Some(ch) = g.dim_world_mut(dim).chunks.get_mut(&cp).map(|s| &mut s.chunk) {
+                    crate::game::blockent::upsert_be(ch, bp, tid, Some(nbt));
+                }
+            }
+        }
+        if let Some(ev) = land_event(st) {
+            let pkt = crate::out::frame(crate::out::level_event(ev, bp, 0));
+            g.send_chunk_viewers_dim(dim, cp, &pkt);
+        }
+    } else {
+        if let Some(ev) = broken_after_fall_event(st) {
+            let pkt = crate::out::frame(crate::out::level_event(ev, bp, 0));
+            g.send_chunk_viewers_dim(dim, cp, &pkt);
+        }
+        let item = b.state(st).item;
+        if item != 0 {
+            crate::game::entity::spawn_item_in(
+                g,
+                dim,
+                [bp.x as f64 + 0.5, bp.y as f64 + 0.5, bp.z as f64 + 0.5],
+                [0.0, 0.1, 0.0],
+                crate::stack::Stack::new(item, 1),
+                10,
+            );
+        }
+    }
+}
+
 /// `FallingBlockEntity.isStuckInWater`: concrete powder whose cell is water
 /// stops there. `cell` is the state of the entity's block position.
 pub fn stuck_in_water(st: u16, cell: u16) -> bool {
@@ -255,6 +521,7 @@ pub fn dragon_teleport<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, r
             l.level_event(2015, pos, packed);
             engine::set_block(rs, l, test, st, fl::CLIENTS, UPDATE_LIMIT);
             engine::remove_block(rs, l, pos, false);
+            l.game_event(super::sculk::GameEvent::Teleport, pos, st);
             return;
         }
     }
@@ -442,5 +709,42 @@ mod tests {
             let got_body = if t.flags_state[st as usize] & F_WATERLOGGED != 0 { setb(st, Pr::Waterlogged, false) } else { st };
             assert_eq!(got_body, want_body, "waterlogged body mismatch st={st}");
         }
+    }
+
+    #[test]
+    fn anvil_and_stalactite_damage_wear_and_water_clip() {
+        rine_data::init();
+        let anvil = s("anvil");
+        let spec = fall_damage_spec(anvil).unwrap();
+        assert!(spec.is_anvil);
+        assert_eq!(spec.cause, "falling_anvil");
+        assert_eq!(compute_fall_damage(spec, 1.0), 0.0);
+        assert_eq!(compute_fall_damage(spec, 10.0), 18.0);
+        assert_eq!(compute_fall_damage(spec, 50.0), 40.0);
+
+        let chipped = damage_anvil(anvil).unwrap();
+        assert_eq!(block_of(chipped), block_id("chipped_anvil"));
+        let damaged = damage_anvil(chipped).unwrap();
+        assert_eq!(block_of(damaged), block_id("damaged_anvil"));
+        assert!(damage_anvil(damaged).is_none());
+        assert!(!anvil_should_wear(1.0, 0.01)); // 1-block drop deals 0 damage and must not wear anvil
+        assert!(anvil_should_wear(10.0, 0.49));
+        assert!(!anvil_should_wear(10.0, 0.55));
+
+        let b = &rine_data::get().blocks;
+        let drip_tip = b.parse_state("minecraft:pointed_dripstone[thickness=tip,vertical_direction=down,waterlogged=false]").unwrap();
+        let dspec = fall_damage_spec(drip_tip).unwrap();
+        assert!(!dspec.is_anvil);
+        assert_eq!(dspec.per_distance, 6.0);
+        assert_eq!(compute_fall_damage(dspec, 3.0), 12.0);
+        assert_eq!(dspec.cause, "falling_stalactite");
+        assert_eq!(broken_after_fall_event(drip_tip), Some(1045));
+        let drip_base = b.parse_state("minecraft:pointed_dripstone[thickness=base,vertical_direction=down,waterlogged=false]").unwrap();
+        assert!(fall_damage_spec(drip_base).is_none());
+
+        let mut w = TW::new();
+        w.put(p(0, 62, 0), s("water"));
+        let clipped = water_clip_step(s("red_concrete_powder"), [0.5, 65.0, 0.5], [0.5, 60.0, 0.5], |q| w.get(q));
+        assert_eq!(clipped, Some(p(0, 62, 0)));
     }
 }

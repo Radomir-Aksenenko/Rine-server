@@ -173,10 +173,18 @@ impl MerchantOffer {
         }
     }
 
-    /// Vanilla `MerchantOffer.getModifiedCostCount`.
+    /// Vanilla `MerchantOffer.getModifiedCostCount` (+ 26.3 `minecraft:additional_trade_cost`).
     #[inline]
     pub fn modified_cost_a_count(&self) -> i32 {
-        let base_price = self.cost_a.count;
+        let extra = self
+            .result
+            .component_nbt(components::ids().additional_trade_cost)
+            .and_then(|t| match t {
+                Tag::Int(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let base_price = self.cost_a.count + extra;
         let demand_diff = ((base_price as f32) * (self.demand as f32) * self.price_multiplier).floor() as i32;
         let demand_diff = demand_diff.max(0);
         (base_price + demand_diff + self.special_price_diff).clamp(1, item_max_stack(self.cost_a.item))

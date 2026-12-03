@@ -17,10 +17,14 @@
 mod be_runtime;
 pub mod data;
 pub mod engine;
+pub mod experimental;
 pub mod piston;
 pub mod rails;
 pub mod tripwire;
-pub use be_runtime::decorated_pot_projectile_hit_dim;
+pub use be_runtime::{
+    decorated_pot_projectile_hit_dim, handle_set_test_block, handle_test_instance_block_action,
+    run_test_instance_block, trigger_test_block,
+};
 #[cfg(test)]
 pub(crate) mod game_tests;
 #[cfg(test)]
@@ -165,6 +169,18 @@ pub fn lectern_signal_page_change_dim(g: &mut Game, dim: rine_world::DimensionId
     with_engine_dim(g, dim, None, |rs, l| {
         engine::lectern_signal_page_change(rs, l, pos);
     });
+}
+
+/// Right-click / explosion trigger on a redstone block in an explicit dimension without a player.
+pub fn use_block_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, look: u8) -> bool {
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    if kind(st) == K::None {
+        return false;
+    }
+    process_dim(g, dim);
+    let mut done = false;
+    with_engine_dim(g, dim, None, |rs, l| done = engine::use_block(rs, l, pos, st, look));
+    done
 }
 
 /// Right click on a redstone block (lever, button, repeater, comparator,
@@ -395,6 +411,17 @@ fn process_dim(g: &mut Game, dim: rine_world::DimensionId) {
                             } else if super::blocks::beehive::is_beehive(old) {
                                 game.blocks.beehives.remove(dim, p);
                             }
+                            if super::blocks::sculk_catalyst::is_sculk_catalyst(new) {
+                                let nbt = game
+                                    .dim_world(dim)
+                                    .chunks
+                                    .get(&ChunkPos::new(p.x >> 4, p.z >> 4))
+                                    .and_then(|s| super::blockent::find(&s.chunk, p))
+                                    .and_then(|be| be.nbt.clone());
+                                game.blocks.sculk_catalysts.register(dim, p, nbt.as_ref());
+                            } else if super::blocks::sculk_catalyst::is_sculk_catalyst(old) {
+                                game.blocks.sculk_catalysts.unregister(dim, p);
+                            }
                             if super::blocks::sulfur::is_potent_sulfur(new) {
                                 game.blocks.sulfurs.register(dim, p, gt);
                                 if super::blocks::sulfur::sulfur_state_of(new) == Some(super::blocks::sulfur::SulfurState::Dormant)
@@ -472,6 +499,7 @@ pub fn load_scan(c: &rine_world::Chunk) -> LoadScan {
             || super::blocks::sulfur::is_potent_sulfur(st)
             || super::blocks::creaking_heart::is_creaking_heart(st)
             || super::blocks::beehive::is_beehive(st)
+            || super::blocks::sculk_catalyst::is_sculk_catalyst(st)
     };
     let mut rs_out = Vec::new();
     let mut rods_out = Vec::new();
@@ -574,6 +602,14 @@ fn chunks_loaded_dim(g: &mut Game, dim: rine_world::DimensionId) {
                             game.blocks.creaking_hearts.track(dim, p);
                         } else if super::blocks::beehive::is_beehive(st) {
                             game.blocks.beehives.track(dim, p);
+                        } else if super::blocks::sculk_catalyst::is_sculk_catalyst(st) {
+                            let nbt = game
+                                .dim_world(dim)
+                                .chunks
+                                .get(&ChunkPos::new(p.x >> 4, p.z >> 4))
+                                .and_then(|s| super::blockent::find(&s.chunk, p))
+                                .and_then(|be| be.nbt.clone());
+                            game.blocks.sculk_catalysts.register(dim, p, nbt.as_ref());
                         }
                     }
                 }
@@ -645,7 +681,10 @@ pub fn tick_late(g: &mut Game) {
     be_runtime::tick_cauldron_entities(g);
     be_runtime::tick_creaking_hearts(g);
     be_runtime::tick_beehives(g);
+    be_runtime::tick_sculk_catalysts(g);
 }
+
+pub use be_runtime::on_entity_die_near_catalyst;
 
 /// Vanilla `LightningBolt` block side effects: fire spawning, `LightningRodBlock.onLightningStrike`,
 /// and `clearCopperOnLightningStrike`.
@@ -672,6 +711,15 @@ pub fn on_lightning_strike_blocks(
             crate::game::blocks::copper::clear_on_lightning_strike(rs, l, strike_pos, &mut rng);
         }
     });
+    if initial_strike {
+        crate::game::blocks::sculk::emit_game_event(
+            g,
+            dim,
+            crate::game::blocks::sculk::GameEvent::LightningStrike,
+            pos,
+            crate::game::blocks::sculk::EventContext::default(),
+        );
+    }
 }
 
 /// `SculkSensorBlock.activate` wired through the redstone engine.
@@ -692,6 +740,13 @@ pub fn calibrated_back_signal_dim(g: &Game, dim: rine_world::DimensionId, pos: B
     engine::signal(rs, &view, back_pos, back_dir)
 }
 
+/// Awards `Stats.TARGET_HIT` when a player's projectile hits a target block (`TargetBlock.onProjectileHit`).
+pub fn award_target_hit_for_shooter(g: &mut Game, shooter_eid: i32) {
+    if let Some(&slot) = g.by_eid.get(&shooter_eid) {
+        g.award_custom_stat(slot, crate::stats::custom::TARGET_HIT, 1);
+    }
+}
+
 /// Unified `BlockState.onProjectileHit` dispatcher for `TargetBlock`, `BigDripleafBlock`,
 /// `BellBlock`, and `DecoratedPotBlock`.
 pub fn on_projectile_block_hit_dim(
@@ -703,6 +758,13 @@ pub fn on_projectile_block_hit_dim(
     is_arrow: bool,
 ) -> bool {
     let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    super::blocks::sculk::emit_game_event(
+        g,
+        dim,
+        super::blocks::sculk::GameEvent::ProjectileLand,
+        hit_pos,
+        super::blocks::sculk::EventContext::from_block(st),
+    );
     if kind(st) == K::Target {
         return target_hit_dim(g, dim, pos, face, hit_pos, is_arrow) > 0;
     }
@@ -922,7 +984,7 @@ fn with_engine(g: &mut Game, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut 
     with_engine_dim(g, rine_world::DimensionId::Overworld, actor, f);
 }
 
-fn with_engine_dim(g: &mut Game, dim: rine_world::DimensionId, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut GameLvl)) {
+pub(crate) fn with_engine_dim(g: &mut Game, dim: rine_world::DimensionId, actor: Option<usize>, f: impl FnOnce(&mut Rs, &mut GameLvl)) {
     let mut rs = std::mem::take(&mut g.dim_world_mut(dim).redstone);
     {
         let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -941,7 +1003,7 @@ fn with_engine_dim(g: &mut Game, dim: rine_world::DimensionId, actor: Option<usi
     g.dim_world_mut(dim).redstone.absorb(inner);
 }
 
-struct GameLvl<'a> {
+pub(crate) struct GameLvl<'a> {
     g: &'a mut Game,
     dim: rine_world::DimensionId,
     actor: Option<usize>,
@@ -1316,6 +1378,33 @@ impl Lvl for GameLvl<'_> {
     }
     fn on_shrieker_end(&mut self, p: BlockPos) {
         self.g.blocks.sculk.queue_shrieker_respond(self.dim, p);
+    }
+    fn award_custom_stat(&mut self, stat: u32) {
+        if let Some(slot) = self.actor {
+            self.g.award_custom_stat(slot, stat, 1);
+        }
+    }
+    fn game_event(&mut self, event: super::blocks::sculk::GameEvent, pos: BlockPos, state: u16) {
+        let ctx = match self.actor {
+            Some(slot) => super::blocks::sculk::EventContext::from_player(self.g, slot, (state != 0).then_some(state)),
+            None => {
+                if state != 0 {
+                    super::blocks::sculk::EventContext::from_block(state)
+                } else {
+                    super::blocks::sculk::EventContext::default()
+                }
+            }
+        };
+        super::blocks::sculk::emit_block_event(self.g, self.dim, event, pos, ctx);
+    }
+    fn test_block_signal(&self, pos: BlockPos) -> u8 {
+        be_runtime::test_block_signal(self.g, self.dim, pos)
+    }
+    fn test_block_neighbor_changed(&mut self, pos: BlockPos, has_signal: bool) {
+        be_runtime::test_block_neighbor_changed(self.g, self.dim, pos, has_signal);
+    }
+    fn test_block_tick(&mut self, pos: BlockPos) -> bool {
+        be_runtime::test_block_tick(self.g, self.dim, pos)
     }
 
     fn item_frame_signal(&self, p: BlockPos, dir: u8) -> Option<u8> {

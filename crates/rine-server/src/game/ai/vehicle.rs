@@ -23,6 +23,16 @@ pub enum MinecartKind {
     CommandBlock,
 }
 
+/// Vanilla `AbstractBoat.Status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoatStatus {
+    InWater,
+    UnderWater,
+    UnderFlowingWater,
+    OnLand,
+    InAir,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoatState {
     pub has_chest: bool,
@@ -33,6 +43,16 @@ pub struct BoatState {
     pub above_bubble_column: bool,
     /// Vanilla `AbstractBoat.bubbleColumnDirectionIsDown`.
     pub bubble_drag_down: bool,
+    /// Vanilla `AbstractBoat.status`.
+    pub status: BoatStatus,
+    /// Vanilla `DATA_ID_PADDLE_LEFT` (index 11) & `DATA_ID_PADDLE_RIGHT` (index 12).
+    pub paddle_left: bool,
+    pub paddle_right: bool,
+    /// Vanilla `AbstractBoat.outOfControlTicks`: ejects passengers after 60 ticks underwater.
+    pub out_of_control_ticks: u16,
+    /// Vanilla `VehicleEntity` hurt animation timer (index 8) & wobble direction (index 9).
+    pub hurt_time: i32,
+    pub hurt_dir: i32,
 }
 
 impl BoatState {
@@ -43,7 +63,54 @@ impl BoatState {
             bubble_time: 0,
             above_bubble_column: false,
             bubble_drag_down: false,
+            status: BoatStatus::InAir,
+            paddle_left: false,
+            paddle_right: false,
+            out_of_control_ticks: 0,
+            hurt_time: 0,
+            hurt_dir: 1,
         }
+    }
+
+    /// Updates boat paddle states from `ServerboundPaddleBoatPacket`, returning `true` if changed.
+    #[inline]
+    pub fn set_paddles(&mut self, left: bool, right: bool) -> bool {
+        let changed = self.paddle_left != left || self.paddle_right != right;
+        self.paddle_left = left;
+        self.paddle_right = right;
+        changed
+    }
+
+    /// Encodes `DATA_ID_PADDLE_LEFT` (11) and `DATA_ID_PADDLE_RIGHT` (12).
+    pub fn paddle_meta_frame(&self, eid: i32) -> bytes::Bytes {
+        crate::out::frame(
+            crate::out::Meta::new(eid)
+                .boolean(11, self.paddle_left)
+                .boolean(12, self.paddle_right)
+                .finish(),
+        )
+    }
+
+    /// Vanilla `VehicleEntity.hurtServer`: accumulates damage and returns `(destroyed, meta_frame)`.
+    pub fn apply_hurt(&mut self, eid: i32, amount: f32, creative: bool) -> (bool, bytes::Bytes) {
+        self.hurt_dir = -self.hurt_dir;
+        self.hurt_time = 10;
+        self.damage += amount * 10.0;
+        let destroyed = creative || self.damage > 40.0;
+        let frame = crate::out::frame(
+            crate::out::Meta::new(eid)
+                .varint(8, self.hurt_time)
+                .varint(9, self.hurt_dir)
+                .float(10, self.damage)
+                .finish(),
+        );
+        (destroyed, frame)
+    }
+
+    /// Vanilla `AbstractBoat.checkFallDamage`: boats always reset fall distance (no fall damage).
+    #[inline]
+    pub fn reset_fall_distance(&self, fall_distance: &mut f32) {
+        *fall_distance = 0.0;
     }
 }
 
@@ -54,7 +121,7 @@ pub struct BoatTickOut {
     pub bubble_time_changed: Option<i32>,
     /// `EntityEvent.BOAT_SINK` (71) or `EntityEvent.BOAT_LAUNCH` (72).
     pub entity_event: Option<i8>,
-    /// True when a `drag=true` bubble column sinks the boat and ejects passengers.
+    /// True when a `drag=true` bubble column or 60t underwater sinks the boat and ejects passengers.
     pub eject_passengers: bool,
 }
 
@@ -70,6 +137,18 @@ pub struct MinecartState {
     pub z_push: f64,
     #[allow(dead_code)]
     pub damage: f32,
+    /// Vanilla `MinecartTNT.explosionPowerBase` (default 4.0) & `explosionSpeedFactor` (default 1.0).
+    pub explosion_power_base: f32,
+    pub explosion_speed_factor: f32,
+    /// Tracked fall distance for `MinecartTNT.causeFallDamage` (`>= 3.0` detonates).
+    pub fall_distance: f64,
+    /// Vanilla `AbstractMinecart.DATA_ID_CUSTOM_DISPLAY_BLOCK` (index 11) & `DATA_ID_DISPLAY_OFFSET` (index 12).
+    pub custom_display_block: Option<u16>,
+    pub display_offset: i32,
+    /// Feature-flag toggle for `NewMinecartBehavior` (`minecart_improvements`).
+    pub new_behavior: bool,
+    /// Tracks last broadcast `MinecartFurnace.DATA_ID_FUEL` (index 13).
+    pub has_fuel_sent: bool,
 }
 
 impl MinecartState {
@@ -84,6 +163,119 @@ impl MinecartState {
             x_push: 0.0,
             z_push: 0.0,
             damage: 0.0,
+            explosion_power_base: 4.0,
+            explosion_speed_factor: 1.0,
+            fall_distance: 0.0,
+            custom_display_block: None,
+            display_offset: 6,
+            new_behavior: false,
+            has_fuel_sent: false,
+        }
+    }
+
+    /// Vanilla `MinecartFurnace.addFuel`: coal/charcoal adds 3600 ticks up to 32000 and sets push vector.
+    pub fn add_coal_fuel(&mut self, cart_pos: [f64; 3], player_pos: [f64; 3], item_id: u32) -> bool {
+        if self.kind != MinecartKind::Furnace || self.fuel + 3600 > 32_000 {
+            return false;
+        }
+        static FUEL_IDS: OnceLock<(u32, u32)> = OnceLock::new();
+        let (coal, charcoal) = *FUEL_IDS.get_or_init(|| {
+            let items = &rine_data::get().items;
+            (
+                items.by_name("coal").map_or(0, |i| i.id),
+                items.by_name("charcoal").map_or(0, |i| i.id),
+            )
+        });
+        if item_id == 0 || (item_id != coal && item_id != charcoal) {
+            return false;
+        }
+        self.fuel += 3600;
+        self.x_push = cart_pos[0] - player_pos[0];
+        self.z_push = cart_pos[2] - player_pos[2];
+        true
+    }
+
+    /// Vanilla `MinecartTNT.explode` radius formula: `base + speed_factor * rng * 1.5 * min(sqrt(speed_sqr), 5.0)`.
+    #[inline]
+    pub fn tnt_explosion_radius(&self, speed_sqr: f64, rng_unit: f64) -> f32 {
+        let speed = speed_sqr.max(0.0).sqrt().min(5.0);
+        (self.explosion_power_base as f64 + self.explosion_speed_factor as f64 * rng_unit.clamp(0.0, 1.0) * 1.5 * speed) as f32
+    }
+
+    /// Encodes `AbstractMinecart` custom display block/offset (11, 12) and `MinecartFurnace.DATA_ID_FUEL` (13).
+    pub fn display_meta_frame(&self, eid: i32) -> bytes::Bytes {
+        let mut m = crate::out::Meta::new(eid);
+        if let Some(st) = self.custom_display_block {
+            m = m.typed_varint(11, 15, st as i32);
+        }
+        if self.display_offset != 6 {
+            m = m.varint(12, self.display_offset);
+        }
+        if self.kind == MinecartKind::Furnace {
+            m = m.boolean(13, self.fuel > 0);
+        }
+        crate::out::frame(m.finish())
+    }
+
+    /// Saves Vanilla 26.3 minecart NBT (`Fuel`, `PushX`, `PushZ`, `fuse`, `explosion_power`, `explosion_speed_factor`, `DisplayOffset`).
+    pub fn save_nbt(&self, out: &mut Vec<(String, rine_protocol::nbt::Tag)>) {
+        use rine_protocol::nbt::Tag;
+        if self.display_offset != 6 {
+            out.push(("DisplayOffset".into(), Tag::Int(self.display_offset)));
+        }
+        match self.kind {
+            MinecartKind::Furnace => {
+                out.push(("PushX".into(), Tag::Double(self.x_push)));
+                out.push(("PushZ".into(), Tag::Double(self.z_push)));
+                out.push(("Fuel".into(), Tag::Short(self.fuel.clamp(0, i16::MAX as i32) as i16)));
+            }
+            MinecartKind::Tnt => {
+                out.push(("fuse".into(), Tag::Int(self.fuse)));
+                out.push(("explosion_power".into(), Tag::Float(self.explosion_power_base)));
+                out.push(("explosion_speed_factor".into(), Tag::Float(self.explosion_speed_factor)));
+            }
+            MinecartKind::Hopper => {
+                out.push(("Enabled".into(), Tag::Byte(i8::from(self.enabled))));
+            }
+            _ => {}
+        }
+    }
+
+    /// Loads Vanilla 26.3 minecart NBT fields.
+    pub fn load_nbt(&mut self, root: &rine_protocol::nbt::Tag) {
+        use rine_protocol::nbt::Tag;
+        if let Some(off) = root.get("DisplayOffset").and_then(Tag::as_int) {
+            self.display_offset = off;
+        }
+        match self.kind {
+            MinecartKind::Furnace => {
+                if let Some(px) = root.get("PushX").and_then(Tag::as_double) {
+                    self.x_push = px;
+                }
+                if let Some(pz) = root.get("PushZ").and_then(Tag::as_double) {
+                    self.z_push = pz;
+                }
+                if let Some(f) = root.get("Fuel").and_then(Tag::as_int) {
+                    self.fuel = f.clamp(0, 32_000);
+                }
+            }
+            MinecartKind::Tnt => {
+                if let Some(f) = root.get("fuse").and_then(Tag::as_int) {
+                    self.fuse = f;
+                }
+                if let Some(ep) = root.get("explosion_power").and_then(Tag::as_double) {
+                    self.explosion_power_base = (ep as f32).clamp(0.0, 128.0);
+                }
+                if let Some(sf) = root.get("explosion_speed_factor").and_then(Tag::as_double) {
+                    self.explosion_speed_factor = (sf as f32).clamp(0.0, 128.0);
+                }
+            }
+            MinecartKind::Hopper => {
+                if let Some(en) = root.get("Enabled").and_then(Tag::as_int) {
+                    self.enabled = en != 0;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -193,9 +385,16 @@ const fn rail_exits(shape: u8) -> ([i32; 3], [i32; 3]) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VehicleStepOut {
     pub explode: Option<[f64; 3]>,
+    pub explode_radius: f32,
     pub hopper_suck: bool,
     pub eject_passengers: bool,
     pub bubble_surface_pos: Option<[i32; 3]>,
+    /// Block coordinates of a `detector_rail` currently occupied by this minecart.
+    pub detector_rail_pos: Option<[i32; 3]>,
+    /// True when a `command_block_minecart` passes over a powered `activator_rail`.
+    pub command_block_activated: bool,
+    /// Updated `MinecartFurnace.DATA_ID_FUEL` (index 13) when changed.
+    pub fuel_changed: Option<bool>,
 }
 
 /// Advances one tick of a vanilla `AbstractMinecart` (`OldMinecartBehavior` + TNT/Furnace/Hopper).
@@ -216,7 +415,9 @@ pub fn step_minecart(
     if mc.kind == MinecartKind::Tnt && mc.fuse >= 0 {
         mc.fuse -= 1;
         if mc.fuse == 0 {
+            let spd_sq = vel[0] * vel[0] + vel[2] * vel[2];
             out.explode = Some(*pos);
+            out.explode_radius = mc.tnt_explosion_radius(spd_sq, 0.5);
             return out;
         }
     }
@@ -242,9 +443,14 @@ pub fn step_minecart(
     let prev_pos = *pos;
     let prev_x = pos[0];
     let prev_z = pos[2];
+    let pre_hspd_sq = vel[0] * vel[0] + vel[2] * vel[2];
+    let h_collided;
 
     if rc.kind != 0 {
         mc.on_rails = true;
+        if rc.kind == RAIL_DETECTOR {
+            out.detector_rail_pos = Some([bx, by, bz]);
+        }
         let power_track = rc.kind == RAIL_POWERED && rc.powered;
         let halt_track = rc.kind == RAIL_POWERED && !rc.powered;
 
@@ -254,6 +460,7 @@ pub fn step_minecart(
                 MinecartKind::Tnt if rc.powered && mc.fuse < 0 => mc.fuse = 80,
                 MinecartKind::Hopper => mc.enabled = !rc.powered,
                 MinecartKind::Rideable if rc.powered && has_passenger => out.eject_passengers = true,
+                MinecartKind::CommandBlock if rc.powered => out.command_block_activated = true,
                 _ => {}
             }
         }
@@ -324,13 +531,15 @@ pub fn step_minecart(
         pos[2] = z0 + ddz * prog;
 
         let scale = if has_passenger { 0.75 } else { 1.0 };
-        let max_spd = if fluid.in_water() { 0.2 } else { 0.4 };
+        let base_max = if mc.new_behavior { 0.8 } else { 0.4 };
+        let max_spd = if fluid.in_water() { base_max * 0.5 } else { base_max };
         let mut step_v = [
             (scale * vel[0]).clamp(-max_spd, max_spd),
             0.0,
             (scale * vel[2]).clamp(-max_spd, max_spd),
         ];
-        let _ = crate::game::entity::move_box_cached(cache, pos, &mut step_v, rot[0], 0.98, 0.7, on_ground, 0.0);
+        let (_, hc) = crate::game::entity::move_box_cached(cache, pos, &mut step_v, rot[0], 0.98, 0.7, on_ground, 0.0);
+        h_collided = hc;
 
         let cur_bx = pos[0].floor() as i32;
         let cur_bz = pos[2].floor() as i32;
@@ -386,7 +595,8 @@ pub fn step_minecart(
             vel[1] *= 0.5;
             vel[2] *= 0.5;
         }
-        let _ = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], 0.98, 0.7, on_ground, 0.0);
+        let (_, hc) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], 0.98, 0.7, on_ground, 0.0);
+        h_collided = hc;
         if !*on_ground {
             vel[0] *= 0.95;
             vel[1] *= 0.95;
@@ -394,17 +604,43 @@ pub fn step_minecart(
         }
     }
 
+    // Vanilla `MinecartTNT`: fall distance >= 3.0 or horizontal collision at speed^2 >= 0.01 explodes immediately
+    if !*on_ground && !mc.on_rails && vel[1] < 0.0 {
+        mc.fall_distance += -vel[1];
+    } else if *on_ground || mc.on_rails {
+        if mc.kind == MinecartKind::Tnt && mc.fall_distance >= 3.0 && out.explode.is_none() {
+            let p = mc.fall_distance / 10.0;
+            out.explode = Some(*pos);
+            out.explode_radius = mc.tnt_explosion_radius(p * p, 0.5);
+        }
+        mc.fall_distance = 0.0;
+    }
+    if mc.kind == MinecartKind::Tnt && h_collided && pre_hspd_sq >= 0.01 && out.explode.is_none() {
+        out.explode = Some(*pos);
+        out.explode_radius = mc.tnt_explosion_radius(pre_hspd_sq, 0.5);
+    }
+
     // Vanilla `AbstractMinecart.tick` -> `applyEffectsFromBlocks` (`AbstractMinecart.java:456`).
     let bres = apply_bubble_column_effects(cache, prev_pos, *pos, 0.98, 0.7, BubbleMode::Standard, vel, None);
     out.bubble_surface_pos = bres.above_pos;
 
-    // Furnace minecart coal push
-    if mc.kind == MinecartKind::Furnace && mc.fuel > 0 {
-        mc.fuel -= 1;
-        let p = (mc.x_push * mc.x_push + mc.z_push * mc.z_push).sqrt();
-        if p > 1e-4 {
-            vel[0] += mc.x_push / p * 0.06;
-            vel[2] += mc.z_push / p * 0.06;
+    // Furnace minecart coal push & `DATA_ID_FUEL` transition
+    if mc.kind == MinecartKind::Furnace {
+        if mc.fuel > 0 {
+            mc.fuel -= 1;
+            let p = (mc.x_push * mc.x_push + mc.z_push * mc.z_push).sqrt();
+            if p > 1e-4 {
+                vel[0] += mc.x_push / p * 0.06;
+                vel[2] += mc.z_push / p * 0.06;
+            }
+        } else {
+            mc.x_push = 0.0;
+            mc.z_push = 0.0;
+        }
+        let has_fuel = mc.fuel > 0;
+        if has_fuel != mc.has_fuel_sent {
+            mc.has_fuel_sent = has_fuel;
+            out.fuel_changed = Some(has_fuel);
         }
     }
 
@@ -456,6 +692,7 @@ pub fn step_boat(
 
     if fluid.in_water() {
         if fluid.water_height >= 0.5625 {
+            boat.status = BoatStatus::UnderWater;
             // Vanilla `AbstractBoat.floatBoat` (`Status.UNDER_WATER`): gentle sink without strong
             // surface buoyancy so downward magma bubble columns pull submerged boats under.
             vel[1] = (vel[1] - 0.007) * 0.75;
@@ -463,6 +700,7 @@ pub fn step_boat(
             vel[0] *= 0.45;
             vel[2] *= 0.45;
         } else {
+            boat.status = BoatStatus::InWater;
             let target_y = pos[1] + fluid.water_height;
             let buoyancy = ((target_y - pos[1]) / 0.5625).clamp(0.0, 1.5);
             vel[1] += (buoyancy * 0.06153846 - grav).clamp(-0.04, 0.12);
@@ -472,6 +710,7 @@ pub fn step_boat(
             vel[2] *= 0.9;
         }
     } else if *on_ground {
+        boat.status = BoatStatus::OnLand;
         let below = cache.get_block(pos[0].floor() as i32, (pos[1] - 0.1).floor() as i32, pos[2].floor() as i32);
         let fr = block_friction(rine_data::get().blocks.state(below).block) as f64;
         // On blue ice (0.989) / packed ice (0.98), boats glide at full vanilla super-speed!
@@ -479,9 +718,26 @@ pub fn step_boat(
         vel[1] = (vel[1] - grav) * 0.98;
         vel[2] *= fr;
     } else {
+        boat.status = BoatStatus::InAir;
         vel[0] *= 0.9;
         vel[1] -= grav;
         vel[2] *= 0.9;
+    }
+
+    // Vanilla `AbstractBoat.tick`: 60 ticks underwater ejects passengers.
+    if matches!(boat.status, BoatStatus::UnderWater | BoatStatus::UnderFlowingWater) {
+        boat.out_of_control_ticks = boat.out_of_control_ticks.saturating_add(1);
+        if boat.out_of_control_ticks >= 60 {
+            out.eject_passengers = true;
+        }
+    } else {
+        boat.out_of_control_ticks = 0;
+    }
+    if boat.hurt_time > 0 {
+        boat.hurt_time -= 1;
+    }
+    if boat.damage > 0.0 {
+        boat.damage = (boat.damage - 1.0).max(0.0);
     }
 
     let _ = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], 1.375, 0.5625, on_ground, 0.0);
@@ -854,5 +1110,75 @@ mod tests {
         assert_eq!(launch_out.entity_event, Some(72));
         assert!(!launch_out.eject_passengers);
         assert!((vel2[1] - 0.6).abs() < 1e-6, "soul sand launch must set vy=0.6, got {}", vel2[1]);
+    }
+
+    #[test]
+    fn detector_rail_activator_tnt_fall_furnace_fuel_and_boat_paddles() {
+        rine_data::init();
+        let d = rine_data::get();
+        let mut w = make_flat_world("stone");
+        let det = d.blocks.default_state("minecraft:detector_rail");
+        let act_on = d.blocks.with_prop(d.blocks.default_state("minecraft:activator_rail"), "powered", "true").unwrap();
+        let stone = d.blocks.default_state("minecraft:stone");
+        w.set_block(rine_protocol::BlockPos::new(2, 64, 2), det);
+        w.set_block(rine_protocol::BlockPos::new(4, 64, 2), act_on);
+        w.set_block(rine_protocol::BlockPos::new(10, 64, 2), stone);
+        let mut cache = ChunkBlockCache::new(&w);
+
+        // 1. Detector rail emits block pos
+        let mut mc = MinecartState::new(MinecartKind::Rideable);
+        let mut pos = [2.5, 64.0, 2.5];
+        let mut vel = [0.0; 3];
+        let mut rot = [0.0; 2];
+        let mut og = true;
+        let out = step_minecart(&mut cache, &mut pos, &mut vel, &mut rot, &mut og, false, false, &mut mc);
+        assert_eq!(out.detector_rail_pos, Some([2, 64, 2]));
+
+        // 2. CommandBlock minecart on powered activator rail
+        let mut cmd_mc = MinecartState::new(MinecartKind::CommandBlock);
+        let mut cpos = [4.5, 64.0, 2.5];
+        let mut cvel = [0.0; 3];
+        let cout = step_minecart(&mut cache, &mut cpos, &mut cvel, &mut rot, &mut og, false, false, &mut cmd_mc);
+        assert!(cout.command_block_activated);
+
+        // 3. TNT minecart explodes after falling >= 3.0 blocks
+        let mut tnt_mc = MinecartState::new(MinecartKind::Tnt);
+        let mut tpos = [6.5, 69.0, 2.5];
+        let mut tvel = [0.0; 3];
+        let mut tog = false;
+        let mut exploded = false;
+        for _ in 0..40 {
+            let tout = step_minecart(&mut cache, &mut tpos, &mut tvel, &mut rot, &mut tog, false, false, &mut tnt_mc);
+            if tout.explode.is_some() {
+                assert!(tout.explode_radius >= 4.0);
+                exploded = true;
+                break;
+            }
+        }
+        assert!(exploded, "TNT minecart falling >= 3 blocks must explode");
+
+        // 4. Furnace minecart coal feeding + NBT roundtrip
+        let coal = d.items.by_name("coal").unwrap().id;
+        let mut fmc = MinecartState::new(MinecartKind::Furnace);
+        assert!(fmc.add_coal_fuel([8.5, 64.0, 2.5], [7.5, 64.0, 2.5], coal));
+        assert_eq!(fmc.fuel, 3600);
+        assert!(fmc.x_push > 0.5);
+        let mut nbt = Vec::new();
+        fmc.save_nbt(&mut nbt);
+        let mut fmc2 = MinecartState::new(MinecartKind::Furnace);
+        fmc2.load_nbt(&rine_protocol::nbt::Tag::Compound(nbt));
+        assert_eq!(fmc2.fuel, 3600);
+        assert!((fmc2.x_push - fmc.x_push).abs() < 1e-9);
+
+        // 5. Boat paddles, hurt destruction, fall distance reset
+        let mut boat = BoatState::new(false);
+        assert!(boat.set_paddles(true, false));
+        assert!(!boat.set_paddles(true, false));
+        assert!(!boat.paddle_meta_frame(1).is_empty());
+        let mut fd = 12.5f32;
+        boat.reset_fall_distance(&mut fd);
+        assert_eq!(fd, 0.0);
+        let (dead, _) = boat.apply_hurt(1, 5.0, false);
+        assert!(dead);
     }
 }

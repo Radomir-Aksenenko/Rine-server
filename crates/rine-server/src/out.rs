@@ -314,6 +314,12 @@ impl Meta {
         self.0.w_varint(v);
         self
     }
+    pub fn varlong(mut self, idx: u8, v: i64) -> Self {
+        self.0.w_u8(idx);
+        self.0.w_varint(2);
+        self.0.w_varlong(v);
+        self
+    }
     /// Registry/enum VarInt serializer (e.g. `CAT_VARIANT=21`, `COW_VARIANT=23`,
     /// `WOLF_VARIANT=25`, `FROG_VARIANT=27`, `PIG_VARIANT=28`, `CHICKEN_VARIANT=30`, `ARMADILLO_STATE=36`).
     pub fn typed_varint(mut self, idx: u8, serializer: i32, v: i32) -> Self {

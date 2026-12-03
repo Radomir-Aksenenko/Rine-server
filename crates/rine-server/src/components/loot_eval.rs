@@ -21,58 +21,6 @@ pub enum BonusFormula {
     UniformBonusCount { bonus_multiplier: i32 },
 }
 
-/// Vanilla 26.3 enchantment metadata for `enchant_randomly` and `enchant_with_levels`.
-struct EnchDef {
-    name: &'static str,
-    max_level: i32,
-    weight: u32,
-    is_curse: bool,
-}
-
-const LOOT_ENCHANTS: &[EnchDef] = &[
-    EnchDef { name: "minecraft:protection", max_level: 4, weight: 10, is_curse: false },
-    EnchDef { name: "minecraft:fire_protection", max_level: 4, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:feather_falling", max_level: 4, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:blast_protection", max_level: 4, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:projectile_protection", max_level: 4, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:respiration", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:aqua_affinity", max_level: 1, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:thorns", max_level: 3, weight: 1, is_curse: false },
-    EnchDef { name: "minecraft:depth_strider", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:frost_walker", max_level: 2, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:sharpness", max_level: 5, weight: 10, is_curse: false },
-    EnchDef { name: "minecraft:smite", max_level: 5, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:bane_of_arthropods", max_level: 5, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:knockback", max_level: 2, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:fire_aspect", max_level: 2, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:looting", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:sweeping_edge", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:efficiency", max_level: 5, weight: 10, is_curse: false },
-    EnchDef { name: "minecraft:silk_touch", max_level: 1, weight: 1, is_curse: false },
-    EnchDef { name: "minecraft:unbreaking", max_level: 3, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:fortune", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:power", max_level: 5, weight: 10, is_curse: false },
-    EnchDef { name: "minecraft:punch", max_level: 2, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:flame", max_level: 1, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:infinity", max_level: 1, weight: 1, is_curse: false },
-    EnchDef { name: "minecraft:luck_of_the_sea", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:lure", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:loyalty", max_level: 3, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:impaling", max_level: 5, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:riptide", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:channeling", max_level: 1, weight: 1, is_curse: false },
-    EnchDef { name: "minecraft:multishot", max_level: 1, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:quick_charge", max_level: 3, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:piercing", max_level: 4, weight: 10, is_curse: false },
-    EnchDef { name: "minecraft:mending", max_level: 1, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:density", max_level: 5, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:breach", max_level: 4, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:wind_burst", max_level: 3, weight: 2, is_curse: false },
-    EnchDef { name: "minecraft:lunge", max_level: 3, weight: 5, is_curse: false },
-    EnchDef { name: "minecraft:binding_curse", max_level: 1, weight: 1, is_curse: true },
-    EnchDef { name: "minecraft:vanishing_curse", max_level: 1, weight: 1, is_curse: true },
-];
-
 /// Smelting recipe lookup table built once from `rine_data::raw::RECIPES` for `furnace_smelt`.
 fn smelt_table() -> &'static ahash::AHashMap<u32, u32> {
     static SMELT: OnceLock<ahash::AHashMap<u32, u32>> = OnceLock::new();
@@ -546,18 +494,9 @@ impl CompiledFunction {
                 }
             }
             CompiledOp::EnchantRandomly { options, include_additional_cost } => {
-                let candidates: Vec<&EnchDef> = if options.is_empty() {
-                    LOOT_ENCHANTS.iter().filter(|e| !e.is_curse).collect()
-                } else {
-                    LOOT_ENCHANTS
-                        .iter()
-                        .filter(|e| options.iter().any(|o| short_id(o) == short_id(e.name)))
-                        .collect()
-                };
-                if !candidates.is_empty() {
-                    let pick = candidates[rand_bound(rng, candidates.len() as u32) as usize];
-                    let lvl = 1 + rand_bound(rng, pick.max_level.max(1) as u32) as i32;
-                    apply_enchant_to_item(item, pick.name, lvl, false);
+                let reg = super::enchant_data::registry();
+                if let Some((pick, lvl)) = reg.pick_random_for_item(item.item, options, rng) {
+                    apply_enchant_to_item(item, pick.name(), lvl, false);
                     if *include_additional_cost && ctx.allow_additional_cost {
                         let cost = 2 + rand_bound(rng, (5 + lvl * 10).max(1) as u32) as i32 + 3 * lvl;
                         tpl_set_nbt(item, c.additional_trade_cost, Tag::Int(cost));
@@ -566,42 +505,19 @@ impl CompiledFunction {
             }
             CompiledOp::EnchantWithLevels { levels, options, include_additional_cost } => {
                 let cost = levels.sample_i32(ctx, rng).max(1);
-                let pool: Vec<&EnchDef> = if options.is_empty() {
-                    LOOT_ENCHANTS.iter().filter(|e| !e.is_curse).collect()
-                } else {
-                    LOOT_ENCHANTS
-                        .iter()
-                        .filter(|e| options.iter().any(|o| short_id(o) == short_id(e.name)))
-                        .collect()
-                };
-                if !pool.is_empty() {
-                    let total_w: u32 = pool.iter().map(|e| e.weight).sum();
-                    let mut rem_level = cost;
-                    let mut chosen: Vec<&str> = Vec::new();
-                    loop {
-                        let mut r = rand_bound(rng, total_w.max(1));
-                        let mut pick = pool[0];
-                        for &e in &pool {
-                            if r < e.weight {
-                                pick = e;
-                                break;
-                            }
-                            r = r.saturating_sub(e.weight);
-                        }
-                        if !chosen.contains(&pick.name) {
-                            let scaled = ((rem_level as f32 / 30.0) * pick.max_level as f32).ceil() as i32;
-                            let lvl = scaled.clamp(1, pick.max_level);
-                            apply_enchant_to_item(item, pick.name, lvl, false);
-                            chosen.push(pick.name);
-                        }
-                        if rand_bound(rng, 50) > rem_level as u32 || chosen.len() >= 4 {
-                            break;
-                        }
-                        rem_level /= 2;
-                    }
-                    if *include_additional_cost && ctx.allow_additional_cost {
-                        tpl_set_nbt(item, c.additional_trade_cost, Tag::Int(cost));
-                    }
+                let reg = super::enchant_data::registry();
+                let enchantability = tpl_nbt(item, c.enchantable)
+                    .and_then(|t| match t {
+                        Tag::Compound(_) => t.get("value").and_then(Tag::as_int),
+                        _ => t.as_int(),
+                    })
+                    .unwrap_or_else(|| super::enchant_data::EnchantRegistry::default_enchantability(item.item));
+                let chosen = reg.select_enchantments_with_levels(item.item, cost, enchantability, options, rng);
+                for (def, lvl) in &chosen {
+                    apply_enchant_to_item(item, def.name(), *lvl, false);
+                }
+                if !chosen.is_empty() && *include_additional_cost && ctx.allow_additional_cost {
+                    tpl_set_nbt(item, c.additional_trade_cost, Tag::Int(cost));
                 }
             }
             CompiledOp::SetEnchantments { enchants, add } => {
@@ -899,12 +815,23 @@ impl CompiledFunction {
             CompiledOp::ExplorationMap { decoration } => {
                 if let Some(fmap) = d.registries.id("minecraft:item", "minecraft:filled_map") {
                     item.item = fmap;
+                    static NEXT_EXPLORATION_MAP_ID: std::sync::atomic::AtomicI32 =
+                        std::sync::atomic::AtomicI32::new(1);
+                    let map_id = NEXT_EXPLORATION_MAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (tx, tz) = if let Some(origin) = ctx.origin {
+                        let dx = (rand_bound(rng, 512) as i32 - 256) as f64;
+                        let dz = (rand_bound(rng, 512) as i32 - 256) as f64;
+                        ((origin[0] + dx).round(), (origin[2] + dz).round())
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    tpl_set_nbt(item, c.map_id, Tag::Int(map_id));
                     let decs = Tag::compound().with(
                         "+",
                         Tag::compound()
-                            .with("type", Tag::String(decoration.clone()))
-                            .with("x", Tag::Double(0.0))
-                            .with("z", Tag::Double(0.0))
+                            .with("type", Tag::String(ensure_ns(decoration)))
+                            .with("x", Tag::Double(tx))
+                            .with("z", Tag::Double(tz))
                             .with("rotation", Tag::Float(180.0)),
                     );
                     tpl_set_nbt(item, c.map_decorations, decs);
@@ -985,7 +912,7 @@ impl CompiledEntry {
                 .and_then(|n| rine_data::get().registries.id("minecraft:item", &ensure_ns(n)))
                 .map_or(CompiledEntryKind::Empty, CompiledEntryKind::Item),
             "tag" => {
-                let items = o.get("name").and_then(Value::as_str).map(|n| {
+                let items = o.get("items").or_else(|| o.get("name")).and_then(Value::as_str).map(|n| {
                     let s = format!("#{}", n.trim_start_matches('#'));
                     resolve_item_ids(&Value::String(s))
                 }).unwrap_or_default();

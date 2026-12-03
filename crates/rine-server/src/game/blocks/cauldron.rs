@@ -188,6 +188,7 @@ pub fn use_item_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
             // fillBucket: the cauldron empties, the bucket is filled (ItemOp::Fill)
             set_all(rs, l, pos, t.empty);
             l.sound(sound, pos, 1.0, 1.0, CAT_BLOCKS, false);
+            l.award_custom_stat(crate::stats::custom::USE_CAULDRON);
             Res::Done(UseOut { item: ItemOp::Fill(item), ..UseOut::default() })
         }
         Act::Empty { state, sound, under_water } => {
@@ -199,6 +200,7 @@ pub fn use_item_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
             // takes a water bucket again and only the sound and the item change
             set_all(rs, l, pos, state);
             l.sound(sound, pos, 1.0, 1.0, CAT_BLOCKS, false);
+            l.award_custom_stat(crate::stats::custom::FILL_CAULDRON);
             Res::Done(UseOut { item: ItemOp::Fill(t.bucket), ..UseOut::default() })
         }
     }
@@ -474,6 +476,8 @@ mod tests {
             can_eat: false,
             other: 0,
             sign: Default::default(),
+            compost_override: -1,
+            transformer_override: -1,
         }
     }
 

@@ -150,6 +150,18 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
     super::durability::on_mine(g, slot, &name, b.state(st).hardness);
 }
 
+/// Vanilla `DebugStickItem.handleInteraction`: creative + OP (`op_level >= 2`) block-state inspector/editor.
+pub fn use_debug_stick(
+    g: &mut Game,
+    slot: usize,
+    dim: rine_world::DimensionId,
+    pos: BlockPos,
+    inv_slot: usize,
+    cycle: bool,
+) -> bool {
+    super::survival::combat_fx::use_debug_stick(g, slot, dim, pos, inv_slot, cycle)
+}
+
 pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8, cursor: (f32, f32, f32), seq: i32) {
     let Some((gm, in_reach, in_border, inv_slot, stack, other_empty, dim, yaw, pitch, sneaking)) =
         g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
@@ -180,6 +192,15 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
     }
     let clicked = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     let b = &rine_data::get().blocks;
+
+    // Vanilla `DebugStickItem.useOn`: cycles selected property value without opening block GUIs.
+    if !stack.is_empty() && crate::item_use::is_debug_stick(stack.item) {
+        use_debug_stick(g, slot, dim, pos, inv_slot, true);
+        if let Some(p) = g.player(slot) {
+            p.ack(seq);
+        }
+        return;
+    }
 
     // interacting with blocks (doors, trapdoors, fence gates, TNT + flint)
     if !sneaking || (stack.is_empty() && other_empty) {
@@ -266,6 +287,8 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
         can_eat,
         other: g.player(slot).map(|p| p.inv.slots[if hand == 1 { 36 + p.held as usize } else { 45 }].item).unwrap_or(0),
         sign,
+        compost_override: crate::item_use::compost_override_for_stack(&stack),
+        transformer_override: crate::item_use::block_transformer_override_for_stack(&stack),
     };
     {
         use super::blocks::Res;
@@ -868,6 +891,26 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
     let base_dmg = g.cs.effect.attr_value(aeid, super::cmd::commands::effect::ATTR_ATTACK_DAMAGE) as f32;
     let attr_kb = g.cs.effect.attr_value(aeid, super::cmd::commands::effect::ATTR_ATTACK_KNOCKBACK) as f32;
     let delay = attack_delay_ticks(&g.cs.effect, aeid);
+    // Vanilla `Player.attack`: `minecraft:minimum_attack_charge` cancels attacks below threshold.
+    let pre_scale = ((ticks as f32 + 0.5) / delay).clamp(0.0, 1.0);
+    if let Some(min_charge) = weapon_stack
+        .component_nbt(crate::components::ids().minimum_attack_charge)
+        .and_then(|t| match t {
+            rine_protocol::nbt::Tag::Float(v) => Some(*v),
+            rine_protocol::nbt::Tag::Double(v) => Some(*v as f32),
+            _ => None,
+        })
+    {
+        if pre_scale < min_charge {
+            return;
+        }
+    }
+    let custom_damage_type: Option<String> = weapon_stack
+        .component_nbt(crate::components::ids().damage_type)
+        .and_then(|t| match t {
+            rine_protocol::nbt::Tag::String(s) => Some(s.strip_prefix("minecraft:").unwrap_or(s).to_string()),
+            _ => None,
+        });
     let move_spd = g.cs.effect.attr_value(aeid, super::cmd::commands::effect::ATTR_MOVEMENT_SPEED);
     let sweep_speed_sq = (move_spd * 2.5) * (move_spd * 2.5);
     let crit_allowed = !has_blindness(g, aeid) && !is_passenger(g, aeid);
@@ -934,7 +977,9 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
         if sprint_hit {
             attack_sound_dim(g, adim, KNOCKBACK_SOUND, apos);
         }
-        let attack_cause = if mace_smash { "mace_smash" } else { "player" };
+        let attack_cause = custom_damage_type
+            .as_deref()
+            .unwrap_or(if mace_smash { "mace_smash" } else { "player" });
         if !hurt_ctx(g, ts, dmg, attack_cause, DamageCtx::direct_entity(aeid, apos)) {
             attack_sound_dim(g, adim, NODAMAGE_SOUND, apos);
             return;
@@ -1144,7 +1189,13 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             return;
         }
         let sweep = full && !crit && !sprint_hit && on_ground && sword && vel_sq < sweep_speed_sq;
-        let attack_cause = if mace_smash { "mace_smash" } else { "player_attack" };
+        let attack_cause: &'static str = match custom_damage_type.as_deref().map(|s| s.strip_prefix("minecraft:").unwrap_or(s)) {
+            Some("spear") => "spear", Some("mace_smash") => "mace_smash", Some("player_attack") => "player_attack",
+            Some("magic") => "magic", Some("indirect_magic") => "indirect_magic", Some("wither") => "wither",
+            Some("sonic_boom") => "sonic_boom", Some("thorns") => "thorns", Some("trident") => "trident",
+            Some("generic") => "generic", Some("generic_kill") => "generic_kill", Some("out_of_world") => "out_of_world",
+            _ => if mace_smash { "mace_smash" } else { "player_attack" },
+        };
 
         if let Some(a) = g.player(slot) {
             a.attack_ticks = 0;
@@ -1776,6 +1827,8 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
         }
     }
     if took_full && h > 0.0 {
+        let dmg_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+        super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::EntityDamage, ppos, dmg_ctx);
         let pheight = g.players.get(slot).and_then(|o| o.as_ref()).map_or(1.8, |p| p.height());
         super::survival::combat_fx::try_trigger_player_infested(g, eid, pdim, ppos, pheight, ctx.cause_eid);
         super::track::sound_near_dim(
@@ -1912,9 +1965,16 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
                 entity::spawn_item_in(g, dim, at, vel, s, 40);
             }
             if drop_xp > 0 {
-                g.entities.spawn_xp_orbs_in(&mut g.next_eid, dim, pos, drop_xp, g.tick ^ (eid as u64));
+                let killer_slot = ctx.cause_eid.and_then(|ae| g.by_eid.get(&ae).copied());
+                let player_ty = rine_data::get().entities.id("player").map(|v| v as u16);
+                let consumed = super::redstone::on_entity_die_near_catalyst(g, dim, pos, drop_xp, killer_slot, player_ty);
+                if !consumed {
+                    g.entities.spawn_xp_orbs_in(&mut g.next_eid, dim, pos, drop_xp, g.tick ^ (eid as u64));
+                }
             }
         }
+        let die_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
+        super::blocks::sculk::emit_game_event(g, dim, super::blocks::sculk::GameEvent::EntityDie, pos, die_ctx);
 
         if g.rules.bool("immediate_respawn") {
             respawn(g, slot);
@@ -1925,51 +1985,11 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
 
 /// `ServerPlayer.awardKillScore` + `Player.killedEntity` for a mob killed by a player.
 pub(crate) fn record_player_mob_kill(g: &mut Game, killer_slot: usize, mob_eid: i32, mob_ty: u16) {
-    let Some((kname, keid)) = g.players.get(killer_slot).and_then(|o| o.as_ref()).map(|p| (p.name.clone(), p.eid)) else {
-        return;
-    };
-    let mob_holder = g.entities.get(mob_eid).map(|e| e.uuid.to_string()).unwrap_or_default();
-    g.award_stat(killer_slot, crate::stats::StatKey::killed(mob_ty as u32), 1);
-    g.award_custom_stat(killer_slot, crate::stats::custom::MOB_KILLS, 1);
-    super::cmd::commands::scoreboard::on_player_kill(g, &kname, keid, &mob_holder, Some(mob_eid), false);
+    super::survival::combat_fx::record_player_mob_kill(g, killer_slot, mob_eid, mob_ty);
 }
 
 pub fn respawn(g: &mut Game, slot: usize) {
-    let Some((dead, won_game, eid)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dead, p.won_game, p.eid)) else { return };
-    if won_game {
-        // Vanilla `ServerGamePacketListenerImpl.handleClientCommand(PERFORM_RESPAWN)` after End credits.
-        let (rdim, spawn, spawn_yaw, spawn_pitch) = super::sleep::spawn_for_end_exit(g, slot);
-        super::dimension::change_dimension(g, slot, rdim, spawn, spawn_yaw, spawn_pitch, super::dimension::KEEP_ALL_DATA, false, true);
-        return;
-    }
-    if !dead {
-        return;
-    }
-    let (rdim, spawn, spawn_yaw, spawn_pitch) = super::sleep::spawn_for(g, slot);
-    let max_hp = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_MAX_HEALTH) as f32;
-    if let Some(p) = g.player(slot) {
-        p.dead = false;
-        p.health = max_hp;
-        p.absorption = 0.0;
-        p.fire_ticks = 0;
-        p.ticks_frozen = 0;
-        p.swimming = false;
-        p.fall_flying = false;
-        p.fall_flying_ticks = 0;
-        p.spin_attack_ticks = 0;
-        p.pose = super::player::POSE_STANDING;
-        p.food = 20;
-        p.saturation = 5.0;
-        p.spawn_invulnerable_time = 60;
-        p.client_loaded = false;
-        p.client_loaded_timeout = 60;
-    }
-    super::dimension::change_dimension(g, slot, rdim, spawn, spawn_yaw, spawn_pitch, 0, false, true);
-    // Vanilla `ServerGamePacketListenerImpl.handleClientCommand(PERFORM_RESPAWN)`:
-    // Hardcore death transitions the player to Spectator (preserving `previous_gamemode`).
-    if g.cs.world.hardcore {
-        super::cmd::commands::gamemode::set_self(g, slot, 3);
-    }
+    super::survival::combat_fx::respawn_player(g, slot);
 }
 
 #[cfg(test)]

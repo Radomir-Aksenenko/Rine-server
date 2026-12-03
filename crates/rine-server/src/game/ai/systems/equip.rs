@@ -22,6 +22,7 @@ use crate::stack::Stack;
 use bytes::BytesMut;
 use rine_protocol::nbt::Tag;
 use rine_protocol::Writer;
+use std::sync::OnceLock;
 
 pub const SLOT_MAINHAND: usize = 0;
 pub const SLOT_OFFHAND: usize = 1;
@@ -440,49 +441,179 @@ pub fn collect_equipment_drops(
     }
 }
 
-/// Exact vanilla `Mob.equipItemIfPossible` + `canReplaceCurrentItem`.
+/// Returns `true` if `item_id` is a wearable head item (`carved_pumpkin` or mob skull/head).
+#[inline]
+fn is_wearable_head_item(item_id: u32) -> bool {
+    static LUT: OnceLock<Vec<bool>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let items = &rine_data::get().items;
+        let mut v = vec![false; items.items.len()];
+        for name in [
+            "carved_pumpkin",
+            "skeleton_skull",
+            "wither_skeleton_skull",
+            "zombie_head",
+            "player_head",
+            "creeper_head",
+            "dragon_head",
+            "piglin_head",
+        ] {
+            if let Some(info) = items.by_name(name) {
+                if let Some(slot) = v.get_mut(info.id as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        v
+    });
+    table.get(item_id as usize).copied().unwrap_or(false)
+}
+
+/// Counts total enchantment entries on a stack (`Mob.canReplaceEqualItem`).
+#[inline]
+fn enchantment_count(st: &Stack) -> usize {
+    if st.is_empty() || st.patch.is_none() {
+        return 0;
+    }
+    let c = components::ids();
+    match st.component_nbt(c.enchantments) {
+        Some(Tag::Compound(entries)) => entries.len(),
+        _ => 0,
+    }
+}
+
+/// Exact Vanilla 26.3 `Mob.canReplaceEqualItem`:
+/// prefers more enchantments, then lower damage, then having a `custom_name`.
+#[inline]
+pub fn can_replace_equal_item(candidate: &Stack, current: &Stack) -> bool {
+    let new_ench = enchantment_count(candidate);
+    let cur_ench = enchantment_count(current);
+    if new_ench != cur_ench {
+        return new_ench > cur_ench;
+    }
+    if candidate.damage != current.damage {
+        return candidate.damage < current.damage;
+    }
+    let c = components::ids();
+    candidate.component_nbt(c.custom_name).is_some() && current.component_nbt(c.custom_name).is_none()
+}
+
+/// Preferred weapon check for `Mob.compareWeapons` (`getPreferredWeaponType`).
+#[inline]
+fn is_preferred_weapon_for(mob_ty: u16, item_id: u32) -> bool {
+    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let ents = &rine_data::get().entities.list;
+        ents.iter()
+            .map(|e| match e.name.as_str() {
+                "skeleton" | "stray" | "bogged" | "parched" => 1,
+                "pillager" | "piglin" => 2,
+                "drowned" => 3,
+                _ => 0,
+            })
+            .collect()
+    });
+    let pref = table.get(mob_ty as usize).copied().unwrap_or(0);
+    if pref == 0 {
+        return false;
+    }
+    let ic = item_combat(item_id);
+    match pref {
+        1 => ic.is_bow(),
+        2 => ic.is_crossbow(),
+        3 => ic.is_trident(),
+        _ => false,
+    }
+}
+
+/// Exact vanilla `Mob.equipItemIfPossible` + `canReplaceCurrentItem` + `canReplaceEqualItem`.
 /// Returns `Some(replaced_old_stack)` if `candidate` was equipped (with `replaced_old_stack` possibly empty).
-pub fn try_equip_ground_item(eq: &mut MobEquip, candidate: &Stack) -> Option<Stack> {
+pub fn try_equip_ground_item_for_mob(
+    eq: &mut MobEquip,
+    mob_ty: u16,
+    candidate: &Stack,
+    rng: &mut u64,
+) -> Option<Stack> {
     if !eq.can_pick_up_loot || candidate.is_empty() {
         return None;
     }
     let ic = item_combat(candidate.item);
-    let target_slot = match ic.armor_slot() {
+    let mut target_slot = match ic.armor_slot() {
         5 => SLOT_HEAD,
         6 => SLOT_CHEST,
         7 => SLOT_LEGS,
         8 => SLOT_FEET,
+        _ if is_wearable_head_item(candidate.item) => SLOT_HEAD,
         _ => SLOT_MAINHAND,
     };
-    let cur = &eq.slots[target_slot];
-    let should_replace = if cur.is_empty() {
-        true
-    } else if target_slot == SLOT_MAINHAND {
-        let cur_ic = item_combat(cur.item);
-        let new_dmg = ic.attack_damage_mod();
-        let cur_dmg = cur_ic.attack_damage_mod();
-        if (new_dmg - cur_dmg).abs() > 1e-4 {
-            new_dmg > cur_dmg
-        } else {
-            candidate.damage < cur.damage
-        }
-    } else {
-        let cur_ic = item_combat(cur.item);
-        let new_score = ic.armor() + ic.toughness() * 2.0;
-        let cur_score = cur_ic.armor() + cur_ic.toughness() * 2.0;
-        if (new_score - cur_score).abs() > 1e-4 {
-            new_score > cur_score
-        } else {
-            candidate.damage < cur.damage
-        }
-    };
+    let is_armor_slot = |s: usize| (SLOT_FEET..=SLOT_HEAD).contains(&s);
+    let mut should_replace = can_replace_current_item(mob_ty, candidate, &eq.slots[target_slot], target_slot);
+    // Vanilla `Mob.equipItemIfPossible`: if armor cannot replace worn armor, fall back to empty mainhand.
+    if is_armor_slot(target_slot) && !should_replace {
+        target_slot = SLOT_MAINHAND;
+        should_replace = eq.slots[SLOT_MAINHAND].is_empty();
+    }
     if !should_replace {
         return None;
     }
+    let drop_chance = eq.drop_chances[target_slot];
     let old = std::mem::replace(&mut eq.slots[target_slot], candidate.with_count(1));
     eq.drop_chances[target_slot] = PRESERVED_DROP_CHANCE;
     eq.dirty_mask |= 1u8 << target_slot;
-    Some(old)
+    let dropped = if !old.is_empty() && (next_f32(rng) - 0.1).max(0.0) < drop_chance {
+        old
+    } else {
+        Stack::EMPTY
+    };
+    Some(dropped)
+}
+
+/// Exact Vanilla 26.3 `Mob.canReplaceCurrentItem` (`compareArmor` + `compareWeapons`).
+pub fn can_replace_current_item(mob_ty: u16, candidate: &Stack, current: &Stack, slot: usize) -> bool {
+    if current.is_empty() {
+        return true;
+    }
+    if (SLOT_FEET..=SLOT_HEAD).contains(&slot) {
+        if enchantment_level(current, "binding_curse") > 0 {
+            return false;
+        }
+        let new_ic = item_combat(candidate.item);
+        let cur_ic = item_combat(current.item);
+        let new_def = new_ic.armor();
+        let cur_def = cur_ic.armor();
+        if (new_def - cur_def).abs() > 1e-4 {
+            return new_def > cur_def;
+        }
+        let new_tough = new_ic.toughness();
+        let cur_tough = cur_ic.toughness();
+        if (new_tough - cur_tough).abs() > 1e-4 {
+            return new_tough > cur_tough;
+        }
+        return can_replace_equal_item(candidate, current);
+    }
+    if slot == SLOT_MAINHAND {
+        let cur_pref = is_preferred_weapon_for(mob_ty, current.item);
+        let new_pref = is_preferred_weapon_for(mob_ty, candidate.item);
+        if cur_pref && !new_pref {
+            return false;
+        }
+        if !cur_pref && new_pref {
+            return true;
+        }
+        let new_dmg = item_combat(candidate.item).attack_damage_mod();
+        let cur_dmg = item_combat(current.item).attack_damage_mod();
+        if (new_dmg - cur_dmg).abs() > 1e-4 {
+            return new_dmg > cur_dmg;
+        }
+        return can_replace_equal_item(candidate, current);
+    }
+    false
+}
+
+/// Backwards-compatible convenience wrapper around `try_equip_ground_item_for_mob`.
+pub fn try_equip_ground_item(eq: &mut MobEquip, candidate: &Stack) -> Option<Stack> {
+    let mut rng = 1u64;
+    try_equip_ground_item_for_mob(eq, u16::MAX, candidate, &mut rng)
 }
 
 /// Encodes `MobEquip` into vanilla 26.3 `(equipment_tag, drop_chances_tag)`.
@@ -593,14 +724,21 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
             };
             let equipped = {
                 let crate::game::entity::Kind::Mob(m) = &mut entities.list[mi].kind else { break };
-                let Some(eq) = m.equip.as_deref_mut() else { break };
-                if let Some(old) = try_equip_ground_item(eq, &stack) {
-                    m.persistence_required = true;
-                    let pkt = take_dirty_equipment_packet(meid, eq);
-                    Some((old, pkt))
+                let mob_ty = m.ty;
+                let mut rng = m.rng;
+                let res = if let Some(eq) = m.equip.as_deref_mut() {
+                    if let Some(old) = try_equip_ground_item_for_mob(eq, mob_ty, &stack, &mut rng) {
+                        m.persistence_required = true;
+                        let pkt = take_dirty_equipment_packet(meid, eq);
+                        Some((old, pkt))
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
+                };
+                m.rng = rng;
+                res
             };
             if let Some((old, eq_pkt)) = equipped {
                 entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, 1))));

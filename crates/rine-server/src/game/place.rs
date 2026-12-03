@@ -736,6 +736,13 @@ pub fn prime_tnt_in(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) {
     let at = [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5];
     entity::spawn_tnt_in(g, dim, at, 80);
     super::track::sound_near_dim(g, dim, "minecraft:entity.tnt.primed", 4, at, 1.0, 1.0, None);
+    super::blocks::sculk::emit_block_event(
+        g,
+        dim,
+        super::blocks::sculk::GameEvent::PrimeFuse,
+        pos,
+        super::blocks::sculk::EventContext::default(),
+    );
 }
 
 #[cfg(test)]

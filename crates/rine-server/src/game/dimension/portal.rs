@@ -550,51 +550,242 @@ fn create_portal(w: &mut World, origin: BlockPos, axis_x: bool, border_bounds: (
     pos
 }
 
-/// Computes the Nether Portal destination for an entity at `(from_dim, pos, entry_pos)`.
+/// Vanilla `BlockUtil.FoundRectangle` for a contiguous portal interior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortalRect {
+    pub min_corner: BlockPos,
+    pub axis_x: bool,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Vanilla `BlockUtil.getLargestRectangleAround(origin, axis, 21, Y, 21, pred)` for Nether Portal blocks.
+pub fn find_largest_portal_rect(w: &World, origin: BlockPos, portal_state: u16) -> PortalRect {
+    let pb = pblocks();
+    let axis_x = portal_state != pb.nether_portal_z;
+    let (dx, dz) = if axis_x { (1, 0) } else { (0, 1) };
+    let matches = |x: i32, y: i32, z: i32| w.get_block(x, y, z) == portal_state;
+
+    // Step 1: find horizontal span [neg..=pos] along `axis` at `origin.y` (capped at 21).
+    let mut neg = 0i32;
+    while neg < 21 && matches(origin.x - dx * (neg + 1), origin.y, origin.z - dz * (neg + 1)) {
+        neg += 1;
+    }
+    let mut pos = 0i32;
+    while pos < 21 && matches(origin.x + dx * (pos + 1), origin.y, origin.z + dz * (pos + 1)) {
+        pos += 1;
+    }
+    let span_len = (neg + pos + 1).min(21);
+    let min_x0 = origin.x - dx * neg;
+    let min_z0 = origin.z - dz * neg;
+
+    // Step 2: for each column in span, compute contiguous down & up extents from `origin.y`.
+    let mut down = [0i32; 21];
+    let mut up = [0i32; 21];
+    for i in 0..span_len as usize {
+        let cx = min_x0 + dx * i as i32;
+        let cz = min_z0 + dz * i as i32;
+        let mut d = 0i32;
+        while d < 21 && matches(cx, origin.y - d - 1, cz) {
+            d += 1;
+        }
+        let mut u = 0i32;
+        while u < 21 && matches(cx, origin.y + u + 1, cz) {
+            u += 1;
+        }
+        down[i] = d;
+        up[i] = u;
+    }
+
+    // Step 3: largest rectangle across columns (O(span^2), span <= 21 => <= 231 steps).
+    let mut best_area = 0i32;
+    let mut best = PortalRect { min_corner: origin, axis_x, width: 1, height: 1 };
+    for l in 0..span_len as usize {
+        let mut min_d = down[l];
+        let mut min_u = up[l];
+        for r in l..span_len as usize {
+            min_d = min_d.min(down[r]);
+            min_u = min_u.min(up[r]);
+            let w_rect = (r - l + 1) as i32;
+            let h_rect = (min_d + min_u + 1).min(21);
+            let area = w_rect * h_rect;
+            if area > best_area {
+                best_area = area;
+                best = PortalRect {
+                    min_corner: BlockPos::new(min_x0 + dx * l as i32, origin.y - min_d, min_z0 + dz * l as i32),
+                    axis_x,
+                    width: w_rect,
+                    height: h_rect,
+                };
+            }
+        }
+    }
+    best
+}
+
+/// Vanilla `PortalShape.getRelativePosition(rect, axis, pos, dimensions)`.
+/// Returns `(relative_right in [0,1], relative_up in [0,1], relative_forward)`.
+pub fn get_relative_portal_position(rect: PortalRect, pos: [f64; 3], ent_w: f64, ent_h: f64) -> [f64; 3] {
+    let width = rect.width as f64 - ent_w;
+    let height = rect.height as f64 - ent_h;
+    let (axis_coord, min_axis, fwd_coord, min_fwd) = if rect.axis_x {
+        (pos[0], rect.min_corner.x as f64, pos[2], rect.min_corner.z as f64)
+    } else {
+        (pos[2], rect.min_corner.z as f64, pos[0], rect.min_corner.x as f64)
+    };
+    let rel_right = if width > 0.0 {
+        let start = min_axis + ent_w * 0.5;
+        ((axis_coord - start) / width).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let rel_up = if height > 0.0 {
+        ((pos[1] - rect.min_corner.y as f64) / height).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rel_fwd = fwd_coord - (min_fwd + 0.5);
+    [rel_right, rel_up, rel_fwd]
+}
+
+/// Checks whether an entity AABB centered horizontally at `(x, z)` with feet at `y`
+/// collides with any solid block in `w`.
+fn aabb_collides_world(w: &World, pos: [f64; 3], ent_w: f64, ent_h: f64) -> bool {
+    let hw = ent_w * 0.5 - 1e-4;
+    let min_x = (pos[0] - hw).floor() as i32;
+    let max_x = (pos[0] + hw).floor() as i32;
+    let min_y = (pos[1] + 1e-4).floor() as i32;
+    let max_y = (pos[1] + ent_h - 1e-4).floor() as i32;
+    let min_z = (pos[2] - hw).floor() as i32;
+    let max_z = (pos[2] + hw).floor() as i32;
+    let blocks = &rine_data::get().blocks;
+    for y in min_y..=max_y {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                let st = w.get_block(x, y, z);
+                if !blocks.is_air(st) && !blocks.has(st, rine_data::blocks::flag::NO_COLLISION) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Vanilla `PortalShape.findCollisionFreePosition`: nudges `target` within the allowed
+/// horizontal/vertical envelope (`+-ent_w/2` XZ, `0..+1` Y) to avoid clipping into frame walls.
+pub fn find_collision_free_position(target: [f64; 3], w: &World, ent_w: f64, ent_h: f64) -> [f64; 3] {
+    if ent_w > 4.0 || ent_h > 4.0 || !aabb_collides_world(w, target, ent_w, ent_h) {
+        return target;
+    }
+    let hw = ent_w * 0.5;
+    let mut best: Option<(f64, [f64; 3])> = None;
+    for dy_step in 0..=4 {
+        let dy = dy_step as f64 * 0.25;
+        for dx_step in -4..=4 {
+            let dx = dx_step as f64 * (hw * 0.25);
+            for dz_step in -4..=4 {
+                let dz = dz_step as f64 * (hw * 0.25);
+                let cand = [target[0] + dx, target[1] + dy, target[2] + dz];
+                if !aabb_collides_world(w, cand, ent_w, ent_h) {
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if best.is_none_or(|(bd, _)| d2 < bd) {
+                        best = Some((d2, cand));
+                    }
+                }
+            }
+        }
+    }
+    best.map_or(target, |(_, p)| p)
+}
+
+/// Resolved Nether Portal exit transition (`NetherPortalBlock.createDimensionTransition`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NetherExit {
+    pub target_dim: DimensionId,
+    pub pos: [f64; 3],
+    /// `0.0` if source and exit portals share the same axis, `90.0` if `X <-> Z`.
+    pub yaw_delta: f32,
+    /// True when velocity must be rotated +90° around Y (`[-vz, vy, vx]`).
+    pub rotate_90: bool,
+}
+
+/// Rotates a velocity vector by +90° around Y (`Vec3.yRot(-pi/2)` matching `PositionMoveRotation`).
+#[inline]
+pub fn rotate_velocity_90(vel: [f64; 3]) -> [f64; 3] {
+    [-vel[2], vel[1], vel[0]]
+}
+
+/// Computes the Nether Portal destination for an entity at `(from_dim, pos, entry_pos)` with size `(ent_w, ent_h)`.
+/// Uses `PoiManager` (sees unloaded chunks on disk), preserves relative portal offset & collision-free exit,
+/// rotates yaw & velocity on `X <-> Z` axis change, and places a 300-tick `PORTAL` chunk ticket in `target_dim`.
 fn resolve_nether_destination(
     g: &mut Game,
     from_dim: DimensionId,
     entity_pos: [f64; 3],
     entry_pos: BlockPos,
-) -> (DimensionId, [f64; 3]) {
+    ent_w: f64,
+    ent_h: f64,
+) -> NetherExit {
     let target_dim = if from_dim == DimensionId::Nether {
         DimensionId::Overworld
     } else {
         DimensionId::Nether
     };
     let scale = from_dim.teleportation_scale(target_dim);
-    let border = g.cs.world.border.bounds_at(g.tick);
+    let border = g.cs.world.border_of(target_dim).bounds_at(g.tick);
     let approx_x = (entity_pos[0] * scale).clamp(border.0 + 4.0, border.1 - 4.0).floor() as i32;
     let approx_z = (entity_pos[2] * scale).clamp(border.2 + 4.0, border.3 - 4.0).floor() as i32;
     let approx_y = entity_pos[1].floor() as i32;
     let approx = BlockPos::new(approx_x, approx_y, approx_z);
     let radius = if target_dim == DimensionId::Nether { NETHER_SEARCH_RADIUS } else { OVERWORLD_SEARCH_RADIUS };
 
-    let pb = pblocks();
-    let src_axis_x = g.dim_world(from_dim).get_block(entry_pos.x, entry_pos.y, entry_pos.z) != pb.nether_portal_z;
+    let src_state = g.dim_world(from_dim).get_block(entry_pos.x, entry_pos.y, entry_pos.z);
+    let (src_axis_x, rel_offset) = if is_nether_portal(src_state) {
+        let src_rect = find_largest_portal_rect(g.dim_world(from_dim), entry_pos, src_state);
+        (src_rect.axis_x, get_relative_portal_position(src_rect, entity_pos, ent_w, ent_h))
+    } else {
+        (true, [0.5, 0.0, 0.0])
+    };
     let tick = g.tick;
 
-    // Ensure center chunk in target dimension is loaded before searching.
-    let center_cp = ChunkPos::of_block(approx.x, approx.z);
-    g.dim_world_mut(target_dim).ensure_chunk(center_cp, tick);
+    // 1. Search via Vanilla `PoiManager` across both loaded AND unloaded `poi/r.*.mca` chunks!
+    let mut dest_block = g.dim_world_mut(target_dim).find_closest_portal_poi(approx, radius, border, tick);
+    if dest_block.is_none() {
+        let center_cp = ChunkPos::of_block(approx.x, approx.z);
+        g.dim_world_mut(target_dim).ensure_chunk(center_cp, tick);
+        dest_block = find_closest_portal(g.dim_world(target_dim), approx, radius, border);
+    }
 
-    let dest_block = {
-        let tw = g.dim_world(target_dim);
-        find_closest_portal(tw, approx, radius, border)
-    };
-    let exit = match dest_block {
+    let exit_rect = match dest_block {
         Some(found) => {
-            // Walk down to lowest portal block in this column so player feet stand at the bottom of the portal.
             let tw = g.dim_world(target_dim);
-            let mut y = found.y;
-            while y > target_dim.min_y() && is_nether_portal(tw.get_block(found.x, y - 1, found.z)) {
-                y -= 1;
-            }
-            BlockPos::new(found.x, y, found.z)
+            let dst_state = tw.get_block(found.x, found.y, found.z);
+            find_largest_portal_rect(tw, found, dst_state)
         }
-        None => create_portal(g.dim_world_mut(target_dim), approx, src_axis_x, border, tick),
+        None => {
+            let created = create_portal(g.dim_world_mut(target_dim), approx, src_axis_x, border, tick);
+            PortalRect { min_corner: created, axis_x: src_axis_x, width: 2, height: 3 }
+        }
     };
-    (target_dim, [exit.x as f64 + 0.5, exit.y as f64, exit.z as f64 + 0.5])
+
+    // Place Vanilla 300-tick `TicketType.PORTAL` (radius 3) at the destination portal chunk (`Entity.placePortalTicket`).
+    let exit_cp = ChunkPos::of_block(exit_rect.min_corner.x, exit_rect.min_corner.z);
+    g.dim_world_mut(target_dim).add_portal_ticket(exit_cp);
+
+    // `NetherPortalBlock.createDimensionTransition`: compute exact relative exit position & 90° rotation on axis swap.
+    let rotate_90 = src_axis_x != exit_rect.axis_x;
+    let yaw_delta = if rotate_90 { 90.0 } else { 0.0 };
+    let offset_right = ent_w * 0.5 + (exit_rect.width as f64 - ent_w) * rel_offset[0];
+    let offset_up = (exit_rect.height as f64 - ent_h) * rel_offset[1];
+    let offset_fwd = 0.5 + rel_offset[2];
+    let target_pos = [
+        exit_rect.min_corner.x as f64 + if exit_rect.axis_x { offset_right } else { offset_fwd },
+        exit_rect.min_corner.y as f64 + offset_up,
+        exit_rect.min_corner.z as f64 + if exit_rect.axis_x { offset_fwd } else { offset_right },
+    ];
+    let safe_pos = find_collision_free_position(target_pos, g.dim_world(target_dim), ent_w, ent_h);
+    NetherExit { target_dim, pos: safe_pos, yaw_delta, rotate_90 }
 }
 
 /// Vanilla `TheEndGatewayBlockEntity.isChunkEmpty`: true when every section has zero non-air blocks.
@@ -686,17 +877,39 @@ fn find_tallest_end_block(w: &mut World, around: BlockPos, dist: i32, allow_bedr
     tallest.unwrap_or(around)
 }
 
-/// Computes an End Gateway exit position (`TheEndGatewayBlockEntity.findOrCreateValidTeleportPos`).
+/// Computes an End Gateway exit position (`TheEndGatewayBlockEntity.getPortalPosition` / `findOrCreateValidTeleportPos`),
+/// reading & persisting `TheEndGatewayBlockEntity` NBT (`exit_portal`, `ExactTeleport`, `Age`) and triggering
+/// the 40-tick purple-beam `C_BLOCK_EVENT` (action=1).
 pub(crate) fn resolve_gateway_destination(g: &mut Game, dim: DimensionId, entry_pos: BlockPos) -> [f64; 3] {
+    let tick = g.tick;
+    // Trigger Vanilla 40-tick cooldown + purple beam (`blockEvent(pos, END_GATEWAY, 1, 0)`).
+    let (beam_frame, beam_cp) = super::gateway::trigger_cooldown(g.dim_world_mut(dim), entry_pos);
+    g.send_chunk_viewers_dim(dim, beam_cp, &beam_frame);
+
+    let mut be = super::gateway::read_be(g.dim_world(dim), entry_pos).unwrap_or_default();
+
+    // If the gateway already has a configured/saved `exit_portal`, use it directly (`ExactTeleport` or tallest safe block).
+    if let Some(exit_portal) = be.exit_portal {
+        let w = g.dim_world_mut(dim);
+        w.ensure_chunk(ChunkPos::of_block(exit_portal.x, exit_portal.z), tick);
+        if be.exact_teleport {
+            return [exit_portal.x as f64 + 0.5, exit_portal.y as f64, exit_portal.z as f64 + 0.5];
+        }
+        let stand_floor = find_tallest_end_block(w, BlockPos::new(exit_portal.x, exit_portal.y + 2, exit_portal.z), 5, false, tick);
+        let exit = BlockPos::new(stand_floor.x, stand_floor.y + 1, stand_floor.z);
+        return [exit.x as f64 + 0.5, exit.y as f64, exit.z as f64 + 0.5];
+    }
+
     if dim != DimensionId::End {
         return [entry_pos.x as f64 + 0.5, entry_pos.y as f64 + 2.0, entry_pos.z as f64 + 0.5];
     }
     let dist2 = (entry_pos.x as i64) * (entry_pos.x as i64) + (entry_pos.z as i64) * (entry_pos.z as i64);
-    let tick = g.tick;
     let w = g.dim_world_mut(DimensionId::End);
     if dist2 > 256 * 256 {
-        // Outer gateway -> return to main End spawn platform `(100, 49, 0)`.
+        // Outer gateway without explicit `exit_portal` -> return to main End spawn platform `(100, 49, 0)`.
         create_end_platform(w, END_PLATFORM_ORIGIN, tick);
+        be.exit_portal = Some(END_PLATFORM_ORIGIN);
+        super::gateway::write_be(w, entry_pos, be);
         return [END_PLATFORM_ORIGIN.x as f64 + 0.5, END_PLATFORM_ORIGIN.y as f64, END_PLATFORM_ORIGIN.z as f64 + 0.5];
     }
     // Main island gateway -> project linearly outward to radius 1024 blocks along gateway direction.
@@ -747,6 +960,14 @@ pub(crate) fn resolve_gateway_destination(g: &mut Game, dim: DimensionId, entry_
     let tallest = find_tallest_end_block(w, spawn_base, 16, true, tick);
     let return_gw = BlockPos::new(tallest.x, (tallest.y + 10).min(DimensionId::End.max_y() - 3), tallest.z);
     super::dragon::place_end_gateway_structure(w, return_gw, tick);
+    // Persist linked `exit_portal` on both the return gateway and entry gateway block entities.
+    super::gateway::write_be(
+        w,
+        return_gw,
+        super::gateway::EndGatewayData { age: 0, exit_portal: Some(entry_pos), exact_teleport: false },
+    );
+    be.exit_portal = Some(return_gw);
+    super::gateway::write_be(w, entry_pos, be);
     let stand_floor = find_tallest_end_block(w, BlockPos::new(return_gw.x, return_gw.y + 2, return_gw.z), 5, false, tick);
     let exit = BlockPos::new(stand_floor.x, stand_floor.y + 1, stand_floor.z);
     [exit.x as f64 + 0.5, exit.y as f64, exit.z as f64 + 0.5]
@@ -803,7 +1024,11 @@ pub fn tick(g: &mut Game) {
         if dead || won_game {
             continue;
         }
-        let found = detect_portal(g.dim_world(dim), pos, 0.3, 1.8);
+        let found = {
+            let w = g.dim_world(dim);
+            detect_portal(w, pos, 0.3, 1.8)
+                .filter(|&(kind, entry)| kind != PORTAL_GATEWAY || !w.is_end_gateway_cooling_down(entry))
+        };
         let Some(p) = g.player(slot) else { continue };
         match found {
             Some((kind, entry)) => {
@@ -862,13 +1087,18 @@ pub fn tick(g: &mut Game) {
     for act in actions {
         match act {
             PlayerPortalAction::Nether(slot, entry) => {
-                let Some((dim, pos, yaw, pitch)) = g.player(slot).map(|p| (p.dim, p.pos, p.yaw, p.pitch)) else { continue };
+                let Some((dim, pos, yaw, pitch, vel)) = g.player(slot).map(|p| (p.dim, p.pos, p.yaw, p.pitch, p.vel)) else { continue };
                 // `ServerLevel.isAllowedToEnterPortal`: blocks entering Nether when `allow_entering_nether_using_portals` is false.
                 if dim != DimensionId::Nether && !allow_nether {
                     continue;
                 }
-                let (target_dim, target_pos) = resolve_nether_destination(g, dim, pos, entry);
-                change_dimension(g, slot, target_dim, target_pos, yaw, pitch, KEEP_ALL_DATA, true, false);
+                let exit = resolve_nether_destination(g, dim, pos, entry, 0.6, 1.8);
+                let out_yaw = yaw + exit.yaw_delta;
+                let out_vel = if exit.rotate_90 { rotate_velocity_90(vel) } else { vel };
+                change_dimension(g, slot, exit.target_dim, exit.pos, out_yaw, pitch, KEEP_ALL_DATA, true, false);
+                if let Some(p) = g.player(slot) {
+                    p.vel = out_vel;
+                }
             }
             PlayerPortalAction::EndEnter(slot) => {
                 let tick = g.tick;
@@ -907,6 +1137,9 @@ pub fn tick(g: &mut Game) {
             }
             PlayerPortalAction::Gateway(slot, entry) => {
                 let Some((dim, yaw, pitch)) = g.player(slot).map(|p| (p.dim, p.yaw, p.pitch)) else { continue };
+                if g.dim_world(dim).is_end_gateway_cooling_down(entry) {
+                    continue;
+                }
                 let dst = resolve_gateway_destination(g, dim, entry);
                 if let Some(p) = g.player(slot) {
                     p.fall_distance = 0.0;
@@ -917,8 +1150,11 @@ pub fn tick(g: &mut Game) {
     }
 
     // 2. Non-player entity portal travel (instant transition with 300t cooldown, skipping ender_dragon).
-    let mut ent_moves: Vec<(i32, u8, DimensionId, [f64; 3], [f64; 3], [f32; 2], BlockPos)> = Vec::new();
-    let dragon_ty = rine_data::get().entities.by_name("ender_dragon").map_or(u16::MAX, |e| e.id as u16);
+    let mut ent_moves: Vec<(i32, u8, DimensionId, [f64; 3], [f64; 3], [f32; 2], f64, f64, BlockPos)> = Vec::new();
+    let dragon_ty = {
+        static ID: OnceLock<u16> = OnceLock::new();
+        *ID.get_or_init(|| rine_data::get().entities.by_name("ender_dragon").map_or(u16::MAX, |e| e.id as u16))
+    };
     for i in 0..g.entities.list.len() {
         let e = &mut g.entities.list[i];
         if e.removed || e.ty == dragon_ty || e.vehicle_eid != 0 {
@@ -934,6 +1170,7 @@ pub fn tick(g: &mut Game) {
                 DimensionId::End => &g.extra_worlds[1],
             };
             detect_portal(w, pos, w_size * 0.5, h_size.max(0.25))
+                .filter(|&(kind, entry)| kind != PORTAL_GATEWAY || !w.is_end_gateway_cooling_down(entry))
         };
         match found {
             Some((kind, entry)) => {
@@ -941,7 +1178,7 @@ pub fn tick(g: &mut Game) {
                     e.portal_cooldown = PORTAL_COOLDOWN_TICKS;
                 } else {
                     e.portal_cooldown = PORTAL_COOLDOWN_TICKS;
-                    ent_moves.push((e.eid, kind, dim, pos, e.vel, e.rot, entry));
+                    ent_moves.push((e.eid, kind, dim, pos, e.vel, e.rot, w_size, h_size.max(0.25), entry));
                 }
             }
             None => {
@@ -952,15 +1189,17 @@ pub fn tick(g: &mut Game) {
         }
     }
 
-    for (eid, kind, from_dim, pos, vel, rot, entry) in ent_moves {
+    for (eid, kind, from_dim, pos, vel, rot, ent_w, ent_h, entry) in ent_moves {
         match kind {
             PORTAL_NETHER => {
                 // `ServerLevel.isAllowedToEnterPortal` for non-player entities.
                 if from_dim != DimensionId::Nether && !allow_nether {
                     continue;
                 }
-                let (tdim, tpos) = resolve_nether_destination(g, from_dim, pos, entry);
-                teleport_entity_dimension(g, eid, tdim, tpos, vel, rot);
+                let exit = resolve_nether_destination(g, from_dim, pos, entry, ent_w, ent_h);
+                let out_vel = if exit.rotate_90 { rotate_velocity_90(vel) } else { vel };
+                let out_rot = [rot[0] + exit.yaw_delta, rot[1]];
+                teleport_entity_dimension(g, eid, exit.target_dim, exit.pos, out_vel, out_rot);
             }
             PORTAL_END => {
                 if from_dim == DimensionId::End {
@@ -977,6 +1216,9 @@ pub fn tick(g: &mut Game) {
                 }
             }
             PORTAL_GATEWAY => {
+                if g.dim_world(from_dim).is_end_gateway_cooling_down(entry) {
+                    continue;
+                }
                 let dst = resolve_gateway_destination(g, from_dim, entry);
                 teleport_entity_dimension(g, eid, from_dim, dst, vel, rot);
             }

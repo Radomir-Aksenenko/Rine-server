@@ -38,13 +38,24 @@ pub struct Timer {
     tick: u64,
 }
 
+#[derive(Clone, Copy)]
+pub struct JfrSession {
+    start: Instant,
+    start_tick: u64,
+    start_players: usize,
+    start_chunks: usize,
+    start_entities: usize,
+}
+
 #[derive(Default)]
 pub struct State {
     debug: Option<Timer>,
     perf: Option<Timer>,
+    jfr: Option<JfrSession>,
     pub last_debug_dump: Option<PathBuf>,
     pub last_trace_dump: Option<PathBuf>,
     pub last_perf_zip: Option<PathBuf>,
+    pub last_jfr_dump: Option<PathBuf>,
 }
 
 /// `(seconds, ticks)` since the timer started.
@@ -307,16 +318,72 @@ fn perf_stop(x: &mut Ctx) -> CmdResult<i32> {
     Ok(0)
 }
 
-/// `JfrCommand.startJfr`: JFR is not available in Rine.
-fn jfr_start(_x: &mut Ctx) -> CmdResult<i32> {
-    Err(CmdError::key("commands.jfr.start.failed"))
+/// `JfrCommand.startJfr`: starts Rine's native flight recorder metrics session.
+fn jfr_start(x: &mut Ctx) -> CmdResult<i32> {
+    if x.g.cs.profiling.jfr.is_some() {
+        return Err(CmdError::key("commands.jfr.start.failed"));
+    }
+    let chunks = x.g.dim_world(rine_world::DimensionId::Overworld).chunks.len()
+        + x.g.dim_world(rine_world::DimensionId::Nether).chunks.len()
+        + x.g.dim_world(rine_world::DimensionId::End).chunks.len();
+    x.g.cs.profiling.jfr = Some(JfrSession {
+        start: Instant::now(),
+        start_tick: x.g.tick,
+        start_players: x.g.players.iter().flatten().count(),
+        start_chunks: chunks,
+        start_entities: x.g.entities.list.len(),
+    });
+    x.success(Text::key("commands.jfr.started"), false);
+    Ok(1)
 }
 
-/// `JfrCommand.stopJfr`: with no recording, `JfrProfiler.stop` throws
-/// `IllegalStateException("Not currently profiling")`, which becomes the
-/// dump failure.
-fn jfr_stop(_x: &mut Ctx) -> CmdResult<i32> {
-    Err(CmdError::tr("commands.jfr.dump.failed", vec![lit("Not currently profiling")]))
+/// `JfrCommand.stopJfr`: dumps native flight recorder JSON metrics to
+/// `debug/server-<ts>-<level>.jfr.json` and reports `commands.jfr.stopped`.
+fn jfr_stop(x: &mut Ctx) -> CmdResult<i32> {
+    let Some(sess) = x.g.cs.profiling.jfr.take() else {
+        return Err(CmdError::tr("commands.jfr.dump.failed", vec![lit("Not currently profiling")]));
+    };
+    let secs = (sess.start.elapsed().as_nanos() as f64 / 1e9).max(1e-6);
+    let ticks = x.g.tick.saturating_sub(sess.start_tick);
+    let tps = ticks as f64 / secs;
+    let mspt = if ticks > 0 { (secs * 1000.0) / ticks as f64 } else { 0.0 };
+    let end_chunks = x.g.dim_world(rine_world::DimensionId::Overworld).chunks.len()
+        + x.g.dim_world(rine_world::DimensionId::Nether).chunks.len()
+        + x.g.dim_world(rine_world::DimensionId::End).chunks.len();
+    let end_players = x.g.players.iter().flatten().count();
+    let end_entities = x.g.entities.list.len();
+    let level_name = Path::new(&x.g.shared.config.world_dir)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("world");
+    let dir = debug_dir(x.g);
+    let file_name = format!("server-{}-{}.jfr.json", timestamp_slug(), level_name);
+    let file_path = dir.join(&file_name);
+    let payload = serde_json::json!({
+        "profiler": "rine-native-jfr",
+        "version": rine_protocol::VERSION_NAME,
+        "os": std::env::consts::OS,
+        "duration_secs": secs,
+        "ticks": ticks,
+        "average_tps": tps,
+        "average_mspt": mspt,
+        "players": { "start": sess.start_players, "end": end_players },
+        "loaded_chunks": { "start": sess.start_chunks, "end": end_chunks },
+        "entities": { "start": sess.start_entities, "end": end_entities },
+    });
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| {
+        std::fs::write(&file_path, serde_json::to_string_pretty(&payload).unwrap_or_default())
+    }) {
+        return Err(CmdError::tr("commands.jfr.dump.failed", vec![Text::plain(e.to_string())]));
+    }
+    let display_path = format!("debug/{file_name}");
+    x.g.cs.profiling.last_jfr_dump = Some(file_path);
+    let file_text = Text::plain(display_path.clone())
+        .underlined()
+        .on_click(rine_protocol::text::click_copy(display_path))
+        .on_hover(rine_protocol::text::hover_text(&Text::key("chat.copy.click")));
+    x.success(Text::tr("commands.jfr.stopped", vec![file_text]), false);
+    Ok(1)
 }
 
 #[cfg(test)]

@@ -41,6 +41,18 @@ pub const ROLE_FOX: u64 = 1 << 29;
 pub const ROLE_CHICKEN: u64 = 1 << 30;
 pub const ROLE_SPIDER: u64 = 1 << 31;
 pub const ROLE_GUARDIAN_PREY: u64 = 1 << 32;
+pub const ROLE_ARMADILLO: u64 = 1 << 33;
+pub const ROLE_DOLPHIN: u64 = 1 << 34;
+pub const ROLE_GUARDIAN: u64 = 1 << 35;
+pub const ROLE_ZOGLIN: u64 = 1 << 36;
+pub const ROLE_SCHOOLING_FISH: u64 = 1 << 37;
+pub const ROLE_LLAMA: u64 = 1 << 38;
+pub const ROLE_POLAR_BEAR: u64 = 1 << 39;
+pub const ROLE_WANDERING_TRADER: u64 = 1 << 40;
+pub const ROLE_MAGMA_CUBE: u64 = 1 << 41;
+pub const ROLE_NOT_SCARY_PUFFERFISH: u64 = 1 << 42;
+pub const ROLE_ALLAY: u64 = 1 << 43;
+pub const ROLE_RAIDER: u64 = 1 << 44;
 // Runtime state bits (bits 48..63)
 pub const ROLE_BABY: u64 = 1 << 48;
 pub const ROLE_ADULT: u64 = 1 << 49;
@@ -51,21 +63,27 @@ pub const ROLE_PANICKING: u64 = 1 << 53;
 pub const ROLE_SITTING: u64 = 1 << 54;
 pub const ROLE_LIVING_ANY: u64 = 1 << 63;
 
-pub const FOOD_WHEAT: u16 = 1 << 0;
-pub const FOOD_PIG: u16 = 1 << 1;
-pub const FOOD_SEEDS: u16 = 1 << 2;
-pub const FOOD_RABBIT: u16 = 1 << 3;
-pub const FOOD_HORSE: u16 = 1 << 4;
-pub const FOOD_LLAMA: u16 = 1 << 5;
-pub const FOOD_FISH: u16 = 1 << 6;
-pub const FOOD_FLOWER: u16 = 1 << 7;
-pub const FOOD_SEAGRASS: u16 = 1 << 8;
-pub const FOOD_BAMBOO: u16 = 1 << 9;
-pub const FOOD_STRIDER: u16 = 1 << 10;
-pub const FOOD_CARROT_STICK: u16 = 1 << 11;
-pub const FOOD_RED_MUSHROOM: u16 = 1 << 12;
-pub const FOOD_ARMADILLO: u16 = 1 << 13;
-pub const FOOD_CAMEL: u16 = 1 << 14;
+pub const FOOD_WHEAT: u32 = 1 << 0;
+pub const FOOD_PIG: u32 = 1 << 1;
+pub const FOOD_SEEDS: u32 = 1 << 2;
+pub const FOOD_RABBIT: u32 = 1 << 3;
+pub const FOOD_HORSE: u32 = 1 << 4;
+pub const FOOD_LLAMA: u32 = 1 << 5;
+pub const FOOD_FISH: u32 = 1 << 6;
+pub const FOOD_FLOWER: u32 = 1 << 7;
+pub const FOOD_SEAGRASS: u32 = 1 << 8;
+pub const FOOD_BAMBOO: u32 = 1 << 9;
+pub const FOOD_STRIDER: u32 = 1 << 10;
+pub const FOOD_CARROT_STICK: u32 = 1 << 11;
+pub const FOOD_RED_MUSHROOM: u32 = 1 << 12;
+pub const FOOD_ARMADILLO: u32 = 1 << 13;
+pub const FOOD_CAMEL: u32 = 1 << 14;
+pub const FOOD_SLIME_BALL: u32 = 1 << 15;
+pub const FOOD_RABBIT_FOOT: u32 = 1 << 16;
+pub const FOOD_BERRIES: u32 = 1 << 17;
+pub const FOOD_TROPICAL_FISH_BUCKET: u32 = 1 << 18;
+pub const FOOD_SNOWBALL: u32 = 1 << 19;
+pub const FOOD_WOLF_BEG: u32 = 1 << 20;
 
 /// Vanilla `net.minecraft.world.entity.MobCategory`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -218,7 +236,7 @@ pub struct MobProfile {
     pub uses_age_nbt: bool,
     /// Vanilla `SPEED_MODIFIER_BABY`: `1.5` for Zombie family, `1.2` for Piglin, `1.0` for all other mobs.
     pub baby_speed_mult: f32,
-    pub tempt_food_mask: u16,
+    pub tempt_food_mask: u32,
     pub nav_mode: NavMode,
     pub role_mask: u64,
 }
@@ -406,12 +424,14 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.tempt_food_mask = FOOD_CAMEL;
         }
         "camel_husk" => {
-            p.archetype = MobArchetype::Zombie;
+            // Vanilla 26.3 `CamelHusk` extends `Camel` (rideable undead camel, does not attack players, tempted by rabbit foot).
+            p.archetype = MobArchetype::PassiveAnimal;
             p.max_health = 32.0;
             p.movement_speed = 0.09;
             p.step_height = 1.5;
-            p.attack_damage = 4.0;
+            p.attack_damage = 0.0;
             p.burns_in_sun = false;
+            p.tempt_food_mask = FOOD_RABBIT_FOOT;
         }
         "llama" | "trader_llama" => {
             p.archetype = MobArchetype::Llama;
@@ -485,6 +505,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.attack_damage = 2.0;
             p.safe_fall_dist = 5.0;
             p.follow_range = 32.0;
+            p.tempt_food_mask = FOOD_BERRIES;
         }
         "polar_bear" => {
             p.archetype = MobArchetype::PolarBear;
@@ -503,6 +524,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.safe_fall_dist = 5.0;
             p.can_breathe_underwater = true;
             p.nav_mode = NavMode::Amphibious;
+            p.tempt_food_mask = FOOD_SLIME_BALL;
         }
 
         // ---- NPCs & Golems ----
@@ -599,6 +621,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.fall_immune = true;
             p.nav_mode = NavMode::Fly;
             p.xp_reward = 0;
+            p.tempt_food_mask = FOOD_SNOWBALL;
         }
 
         // ---- Aquatic mobs ----
@@ -622,6 +645,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.can_float = false;
             p.nav_mode = NavMode::Swim;
             p.xp_reward = 0;
+            p.tempt_food_mask = FOOD_SLIME_BALL;
         }
         "squid" | "glow_squid" => {
             p.archetype = MobArchetype::AquaticSquid;
@@ -655,6 +679,7 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.can_breathe_underwater = true;
             p.can_float = false;
             p.nav_mode = NavMode::Amphibious;
+            p.tempt_food_mask = FOOD_TROPICAL_FISH_BUCKET;
         }
         "nautilus" | "zombie_nautilus" => {
             p.archetype = MobArchetype::AquaticSmart;
@@ -775,7 +800,8 @@ fn build_profile(t: &rine_data::entities::EntityType, snbt: Option<&str>) -> Mob
             p.movement_speed = 0.2;
             p.attack_damage = 4.0;
             p.fall_immune = name == "magma_cube";
-            p.armor = if name == "magma_cube" { 12.0 } else { 0.0 };
+            // Vanilla `MagmaCube.setSize`: armor = size * 3 (base default size 2 => 6.0, scaled dynamically by size).
+            p.armor = if name == "magma_cube" { 6.0 } else { 0.0 };
         }
         "witch" => {
             p.archetype = MobArchetype::Witch;
@@ -1030,41 +1056,53 @@ fn compute_role_mask(name: &str, category: MobCategory) -> u64 {
         m |= ROLE_NON_UNDEAD;
     }
     match name {
-        "villager" | "wandering_trader" => m |= ROLE_VILLAGER,
+        "villager" => m |= ROLE_VILLAGER,
+        "wandering_trader" => m |= ROLE_VILLAGER | ROLE_WANDERING_TRADER,
         "iron_golem" => m |= ROLE_IRON_GOLEM,
         "snow_golem" => m |= ROLE_SNOW_GOLEM,
         "cat" | "ocelot" => m |= ROLE_CAT_OCELOT,
         "wolf" => m |= ROLE_WOLF,
         "creeper" => m |= ROLE_CREEPER,
         "endermite" => m |= ROLE_ENDERMITE,
-        "zombie" | "husk" | "drowned" | "zombie_villager" | "camel_husk" => {
+        "zombie" | "husk" | "drowned" | "zombie_villager" => {
             m |= ROLE_ZOMBIE_GROUP;
             if name == "drowned" {
-                m |= ROLE_DROWNED_GUARDIAN;
+                m |= ROLE_DROWNED_GUARDIAN | ROLE_NOT_SCARY_PUFFERFISH;
             }
         }
-        "pillager" | "vindicator" | "evoker" | "illusioner" | "ravager" | "vex" => m |= ROLE_ILLAGER,
+        "camel_husk" => m |= ROLE_PASSIVE_ANIMAL,
+        "pillager" | "vindicator" | "evoker" | "illusioner" | "ravager" => m |= ROLE_ILLAGER | ROLE_RAIDER,
+        "vex" => m |= ROLE_ILLAGER,
         "zombified_piglin" => m |= ROLE_ZOMBIFIED_PIGLIN,
         "piglin" | "piglin_brute" => m |= ROLE_PIGLIN,
         "hoglin" => m |= ROLE_HOGLIN,
+        "zoglin" => m |= ROLE_ZOGLIN,
+        "magma_cube" => m |= ROLE_MAGMA_CUBE,
         "sheep" => m |= ROLE_SHEEP | ROLE_PASSIVE_ANIMAL,
         "rabbit" => m |= ROLE_RABBIT | ROLE_PASSIVE_ANIMAL,
         "skeleton" | "stray" | "bogged" | "wither_skeleton" | "parched" => m |= ROLE_SKELETON_GROUP,
-        "cod" | "salmon" | "tropical_fish" | "pufferfish" | "tadpole" => m |= ROLE_AQUATIC_PREY,
-        "squid" | "glow_squid" => m |= ROLE_AQUATIC_PREY | ROLE_GUARDIAN_PREY,
-        "axolotl" => m |= ROLE_GUARDIAN_PREY,
-        "guardian" | "elder_guardian" => m |= ROLE_DROWNED_GUARDIAN,
+        "cod" | "salmon" | "tropical_fish" => m |= ROLE_AQUATIC_PREY | ROLE_SCHOOLING_FISH | ROLE_NOT_SCARY_PUFFERFISH,
+        "pufferfish" | "tadpole" => m |= ROLE_AQUATIC_PREY | ROLE_NOT_SCARY_PUFFERFISH,
+        "squid" | "glow_squid" => m |= ROLE_AQUATIC_PREY | ROLE_GUARDIAN_PREY | ROLE_NOT_SCARY_PUFFERFISH,
+        "axolotl" => m |= ROLE_GUARDIAN_PREY | ROLE_NOT_SCARY_PUFFERFISH,
+        "dolphin" => m |= ROLE_DOLPHIN | ROLE_NOT_SCARY_PUFFERFISH,
+        "nautilus" | "zombie_nautilus" => m |= ROLE_NOT_SCARY_PUFFERFISH,
+        "guardian" | "elder_guardian" => m |= ROLE_DROWNED_GUARDIAN | ROLE_GUARDIAN | ROLE_NOT_SCARY_PUFFERFISH,
         "shulker" => m |= ROLE_SHULKER,
         "bee" => m |= ROLE_BEE,
+        "allay" => m |= ROLE_ALLAY,
         "silverfish" => m |= ROLE_SILVERFISH,
-        "turtle" => m |= ROLE_TURTLE,
-        "witch" => m |= ROLE_WITCH,
+        "turtle" => m |= ROLE_TURTLE | ROLE_NOT_SCARY_PUFFERFISH,
+        "witch" => m |= ROLE_WITCH | ROLE_RAIDER,
         "blaze" => m |= ROLE_BLAZE,
         "enderman" => m |= ROLE_ENDERMAN,
         "fox" => m |= ROLE_FOX,
         "chicken" => m |= ROLE_CHICKEN | ROLE_PASSIVE_ANIMAL,
         "spider" | "cave_spider" => m |= ROLE_SPIDER,
-        "pig" | "cow" | "mooshroom" | "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "camel" | "goat" | "sniffer" | "armadillo" | "panda" => {
+        "armadillo" => m |= ROLE_ARMADILLO | ROLE_PASSIVE_ANIMAL,
+        "polar_bear" => m |= ROLE_POLAR_BEAR | ROLE_PASSIVE_ANIMAL,
+        "llama" | "trader_llama" => m |= ROLE_LLAMA | ROLE_PASSIVE_ANIMAL,
+        "pig" | "cow" | "mooshroom" | "horse" | "donkey" | "mule" | "camel" | "goat" | "sniffer" | "panda" => {
             m |= ROLE_PASSIVE_ANIMAL;
         }
         _ => {}

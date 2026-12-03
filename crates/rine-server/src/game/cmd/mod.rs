@@ -8,12 +8,14 @@
 
 pub mod cmdblock;
 pub mod commands;
+pub mod datapack_store;
 pub mod exec;
 pub mod feedback;
 pub mod packs;
 pub mod rules;
 pub mod select;
 pub mod source;
+pub mod suggest_bridge;
 
 use crate::game::Game;
 use ahash::AHashMap;
@@ -104,16 +106,36 @@ pub struct Commands {
     execs: Vec<Option<Executor>>,
     mods: Vec<Option<Modifier>>,
     packets: [Option<Bytes>; 5],
-    cache: [AHashMap<Box<str>, Result<Arc<Chain>, CmdError>>; 5],
+    /// Parse cache indexed by `(level.min(4) * 2 + selectors_allowed as usize)` (10 buckets).
+    cache: [AHashMap<Box<str>, Result<Arc<Chain>, CmdError>>; 10],
+    /// Dynamic datapack registries & tags overlay (updated on `/reload`, clears parse cache).
+    dynamic_regs: Option<Arc<rine_command::args::DynamicRegistries>>,
 }
 
 impl Commands {
     pub fn new() -> Self {
         let tree = Arc::new(Tree::vanilla());
         let n = tree.nodes.len();
-        let mut c = Self { tree, execs: vec![None; n], mods: vec![None; n], packets: Default::default(), cache: Default::default() };
+        let mut c = Self {
+            tree,
+            execs: vec![None; n],
+            mods: vec![None; n],
+            packets: Default::default(),
+            cache: Default::default(),
+            dynamic_regs: None,
+        };
         commands::register_all(&mut c);
         c
+    }
+
+    /// Updates dynamic datapack registries/tags for argument validation and invalidates the parse cache.
+    pub fn set_dynamic_registries(&mut self, dyn_regs: Arc<rine_command::args::DynamicRegistries>) {
+        self.dynamic_regs = Some(dyn_regs);
+        self.clear_cache();
+    }
+
+    pub fn dynamic_registries(&self) -> Option<&Arc<rine_command::args::DynamicRegistries>> {
+        self.dynamic_regs.as_ref()
     }
 
     fn node_of(&self, path: &str) -> NodeId {
@@ -169,20 +191,67 @@ impl Commands {
 
     /// Add plugin commands (literal + greedy string).
     pub fn add_plugin_command(&mut self, name: &str) {
-        let mut t = (*self.tree).clone_tree();
-        t.add_plugin_command(name);
+        self.add_plugin_command_full(name, 0, &[], &[]);
+    }
+
+    /// Add a plugin command with permission level, aliases, and subcommands.
+    pub fn add_plugin_command_full(&mut self, name: &str, level: u8, aliases: &[&str], subcommands: &[&str]) {
+        let mut t = (*self.tree).clone();
+        t.add_plugin_command_full(name, level, aliases, subcommands);
         self.tree = Arc::new(t);
         let n = self.tree.nodes.len();
         self.execs.resize(n, None);
         self.mods.resize(n, None);
-        if let Some(id) = self.tree.find(name) {
-            self.execs[id as usize] = Some(Executor::Simple(commands::plugin_command));
+        let paths: Vec<&'static str> = self
+            .tree
+            .nodes
+            .iter()
+            .filter(|nd| nd.executable && (nd.path == name || nd.path.starts_with(&format!("{name} "))))
+            .map(|nd| nd.path)
+            .collect();
+        for p in paths {
+            if let Some(id) = self.tree.find(p) {
+                self.execs[id as usize] = Some(Executor::Simple(commands::plugin_command));
+            }
         }
-        if let Some(id) = self.tree.find(&format!("{name} args")) {
-            self.execs[id as usize] = Some(Executor::Simple(commands::plugin_command));
+        for &alias in aliases {
+            if let Some(id) = self.tree.find(alias) {
+                self.execs[id as usize] = Some(Executor::Simple(commands::plugin_command));
+            }
         }
         self.packets = Default::default();
         self.clear_cache();
+    }
+
+    /// Enables opt-in Vanilla 26.3 integrated-server commands (`/publish`, `/unpublish`).
+    pub fn enable_integrated_commands(&mut self) {
+        let mut t = (*self.tree).clone();
+        t.add_integrated_commands();
+        self.tree = Arc::new(t);
+        let n = self.tree.nodes.len();
+        self.execs.resize(n, None);
+        self.mods.resize(n, None);
+        commands::misc::dev::register_integrated(self);
+        self.packets = Default::default();
+        self.clear_cache();
+    }
+
+    /// Enables opt-in Vanilla 26.3 dev commands (`DEBUG_DEV_COMMANDS` / `DEBUG_CHASE_COMMAND`).
+    pub fn enable_dev_commands(&mut self) {
+        let mut t = (*self.tree).clone();
+        t.add_dev_commands();
+        self.tree = Arc::new(t);
+        let n = self.tree.nodes.len();
+        self.execs.resize(n, None);
+        self.mods.resize(n, None);
+        commands::misc::dev::register_dev(self);
+        self.packets = Default::default();
+        self.clear_cache();
+    }
+
+    /// Runs tab completion over this command tree using `env`.
+    pub fn complete_with(&self, command: &str, env: &rine_command::suggest::SuggestEnv<'_>) -> rine_command::suggest::SuggestOut {
+        rine_command::suggest::complete(&self.tree, command, env)
     }
 
     pub fn clear_cache(&mut self) {
@@ -191,17 +260,27 @@ impl Commands {
         }
     }
 
-    /// Parse with caching (source-independent results, zero allocation on hits).
+    /// Parse with caching (source-independent results, keyed by `(level, selectors_allowed)`).
     pub fn parse(&mut self, input: &str, level: u8) -> Result<Arc<Chain>, CmdError> {
-        let l = level.min(4) as usize;
-        if let Some(r) = self.cache[l].get(input) {
+        self.parse_with_perms(input, level, level >= 2)
+    }
+
+    /// Parse with explicit granular permission flags (`Permissions.COMMANDS_ENTITY_SELECTORS`).
+    pub fn parse_with_perms(&mut self, input: &str, level: u8, selectors: bool) -> Result<Arc<Chain>, CmdError> {
+        let l = level.min(4);
+        let bucket = (l as usize) * 2 + usize::from(selectors);
+        if let Some(r) = self.cache[bucket].get(input) {
             return r.clone();
         }
-        let res = rine_command::parse(&self.tree, input, &ParseEnv::new(l as u8)).into_chain().map(Arc::new);
-        if self.cache[l].len() >= CACHE_MAX {
-            self.cache[l].clear();
+        let mut env = ParseEnv::with_permissions(l, selectors);
+        if let Some(dyn_regs) = &self.dynamic_regs {
+            env = env.with_dynamic(dyn_regs.clone());
         }
-        self.cache[l].insert(Box::from(input), res.clone());
+        let res = rine_command::parse(&self.tree, input, &env).into_chain().map(Arc::new);
+        if self.cache[bucket].len() >= CACHE_MAX {
+            self.cache[bucket].clear();
+        }
+        self.cache[bucket].insert(Box::from(input), res.clone());
         res
     }
 
@@ -214,23 +293,6 @@ impl Commands {
 impl Default for Commands {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-trait CloneTree {
-    fn clone_tree(&self) -> Tree;
-}
-impl CloneTree for Tree {
-    fn clone_tree(&self) -> Tree {
-        let mut t = Tree::vanilla();
-        // re-add plugin commands present in self
-        for &c in &self.nodes[0].children {
-            let n = &self.nodes[c as usize];
-            if t.find(n.path).is_none() {
-                t.add_plugin_command(n.name);
-            }
-        }
-        t
     }
 }
 

@@ -106,6 +106,11 @@ pub struct Game {
     pub world_seed: i64,
     pub(crate) rcon_buf: String,
     net: Option<crate::net::NetHandles>,
+    pub empty_pause: crate::net::services::lifecycle::EmptyServerPause,
+    pub status_heartbeat: crate::net::services::lifecycle::StatusHeartbeatTimer,
+    pub debug_subscribers: crate::net::services::debug::ServerDebugSubscribers,
+    pub global_chat_index: i32,
+    pub enabled_features: rine_data::flags::FeatureFlagSet,
     center_cache: Option<(ChunkPos, i32, Bytes)>,
     stream_batch: Vec<ChunkPos>,
     stream_skipped: Vec<ChunkPos>,
@@ -194,6 +199,11 @@ impl Game {
             world_seed,
             rcon_buf: String::new(),
             net: None,
+            empty_pause: crate::net::services::lifecycle::EmptyServerPause::new(),
+            status_heartbeat: crate::net::services::lifecycle::StatusHeartbeatTimer::new(Instant::now()),
+            debug_subscribers: crate::net::services::debug::ServerDebugSubscribers::new(),
+            global_chat_index: 0,
+            enabled_features: rine_data::flags::FeatureFlags::DEFAULT_FLAGS,
             center_cache: None,
             stream_batch: Vec::new(),
             stream_skipped: Vec::new(),
@@ -270,18 +280,19 @@ impl Game {
     }
 
     fn process_net_requests(&mut self) {
-        let (mut logins, mut rcons, mut profiles) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut logins, mut rcons, mut profiles, mut rpcs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         if let Some(net) = &self.net {
             while let Some(req) = net.try_recv_login() { logins.push(req); }
             while let Some(req) = net.try_recv_rcon() { rcons.push(req); }
             while let Some(rep) = net.try_recv_profile() { profiles.push(rep); }
+            while let Some(req) = net.try_recv_rpc() { rpcs.push(req); }
         }
         for req in logins {
             let ip_str = req.ip.to_string();
             let mut deny = cmd::commands::players::check_login(self, &req.name, req.uuid, &ip_str);
             if deny.is_none()
                 && self.players.iter().flatten().count() >= self.shared.config.max_players as usize
-                && !cmd::commands::players::bypasses_player_limit_in(self, req.uuid)
+                && !(cmd::commands::players::bypasses_player_limit_in(self, req.uuid) || self.is_op(&req.name))
             {
                 deny = Some(Text::key("multiplayer.disconnect.server_full"));
             }
@@ -307,15 +318,33 @@ impl Game {
             let _ = req.reply.send(std::mem::take(&mut self.rcon_buf));
         }
         for rep in profiles {
-            if let Some(prof) = &rep.result {
-                crate::usercache::add(prof.uuid, &prof.name);
-            }
+            if let Some(prof) = &rep.result { crate::usercache::add(prof.uuid, &prof.name); }
             let (target_slot, msg) = cmd::commands::misc::fetch::format_profile_reply(rep);
-            if let Some(slot) = target_slot {
-                if let Some(p) = self.player(slot) { p.msg(&msg); }
-            } else {
-                tracing::info!("{}", cmd::render_plain(&msg));
-            }
+            if let Some(slot) = target_slot { if let Some(p) = self.player(slot) { p.msg(&msg); } }
+            else { tracing::info!("{}", cmd::render_plain(&msg)); }
+        }
+        for req in rpcs {
+            use crate::net::services::{jsonrpc::error_code, notifications::{PlayerRef, ServerStatusInfo}};
+            let m = req.method.strip_prefix("minecraft:").unwrap_or(&req.method);
+            let res = match m {
+                "server/status" => Ok(ServerStatusInfo { started: true, players: self.players.iter().flatten().map(|p| PlayerRef { id: p.uuid, name: p.name.clone() }).collect(), version_name: rine_protocol::VERSION_NAME.into(), protocol: rine_protocol::PROTOCOL_VERSION }.to_json()),
+                "players" => Ok(serde_json::Value::Array(self.players.iter().flatten().map(|p| PlayerRef { id: p.uuid, name: p.name.clone() }.to_json()).collect())),
+                "server/stop" => { self.running.store(false, std::sync::atomic::Ordering::Relaxed); Ok(serde_json::json!(true)) }
+                "server/save" => { dimension::save_all_worlds(self); playerdata::save_all(self, false); Ok(serde_json::json!(true)) }
+                "server/system_message" => {
+                    let msg = req.params.get(0).and_then(|v| v.as_str().or_else(|| v.get("message").and_then(|s| s.as_str()))).or_else(|| req.params.get("message").and_then(|s| s.as_str())).unwrap_or("");
+                    if !msg.is_empty() { self.broadcast_chat(&Text::plain(msg)); }
+                    Ok(serde_json::json!(true))
+                }
+                "serversettings/max_players" => Ok(serde_json::json!(self.shared.config.max_players)),
+                "serversettings/motd" => Ok(serde_json::json!(self.shared.config.motd)),
+                "serversettings/difficulty" => Ok(serde_json::json!(cmd::commands::world::difficulty(self))),
+                "serversettings/spawn_protection_radius" => Ok(serde_json::json!(self.shared.config.spawn_protection)),
+                "serversettings/pause_when_empty_seconds" => Ok(serde_json::json!(self.shared.config.pause_when_empty_seconds)),
+                "serversettings/status_heartbeat_interval" => Ok(serde_json::json!(self.shared.config.status_heartbeat_interval)),
+                _ => Err((error_code::METHOD_NOT_FOUND, format!("Method not found: {}", req.method))),
+            };
+            let _ = req.reply.send(res);
         }
     }
 
@@ -405,7 +434,7 @@ impl Game {
         }
         tracing::info!("saving world...");
         for p in self.players.iter_mut().flatten() {
-            let pk = out::disconnect(&Text::plain("Сервер остановлен"));
+            let pk = out::disconnect(&Text::key("multiplayer.disconnect.server_shutdown"));
             p.send(pk);
             p.flush();
         }
@@ -461,12 +490,23 @@ impl Game {
             joining.push(np);
         }
         if joining.len() == 1 {
-            if let Some(np) = joining.pop() {
-                self.join(np);
-            }
+            if let Some(np) = joining.pop() { self.join(np); }
         } else if joining.len() >= 2 {
             self.join_batch(joining);
         }
+        if self.status_heartbeat.poll(self.shared.config.status_heartbeat_interval, t0) {
+            if let Some(net) = &self.net {
+                use crate::net::services::notifications::{PlayerRef, ServerNotification, ServerStatusInfo};
+                let players = self.players.iter().flatten().map(|p| PlayerRef { id: p.uuid, name: p.name.clone() }).collect();
+                net.emit_notification(ServerNotification::StatusHeartbeat(ServerStatusInfo { started: true, players, version_name: rine_protocol::VERSION_NAME.into(), protocol: rine_protocol::PROTOCOL_VERSION }));
+            }
+        }
+        let ep = self.empty_pause.tick(self.shared.config.pause_when_empty_seconds, self.players.iter().flatten().count(), self.cs.world.tick.sprint_left > 0);
+        if ep.trigger_autosave {
+            tracing::info!("Server empty for {} seconds, pausing", self.shared.config.pause_when_empty_seconds);
+            dimension::save_all_worlds(self); playerdata::save_all(self, false);
+        }
+        if ep.paused { cmd::commands::world::tick_keep_alives(self); self.flush_players(true); return; }
 
         // 3. inbound packets + per-player join/respawn invulnerability & client-loaded timers
         for slot in 0..self.players.len() {
@@ -490,6 +530,7 @@ impl Game {
         // level's scheduled functions (`ServerLevel.tickTime`)
         if runs {
             cmd::commands::function::tick_functions(self);
+            cmd::commands::misc::gametest::tick(self);
             cmd::commands::world::tick(self);
             cmd::commands::function::tick_schedule(self);
             cmd::cmdblock::tick(self);
@@ -848,14 +889,6 @@ impl Game {
         let c = p.chunk();
         p.center = c;
         p.send(out::chunk_center(c.x, c.z));
-        if gm == 0 && saved.is_none() {
-            let starter = [("minecraft:stone_pickaxe", 1), ("minecraft:torch", 32), ("minecraft:bread", 8)];
-            for (n, c) in starter {
-                if let Some(id) = items::id(n) {
-                    p.inv.add(crate::stack::Stack::new(id, c));
-                }
-            }
-        }
         p.send_inventory();
         p.send(out::set_health(p.health, p.food, p.saturation));
         p.op = self.is_op(&p.name);
@@ -864,12 +897,8 @@ impl Game {
         let tree = self.cmds.packet(level);
         p.out.push(tree);
         p.out.push(crate::stonecutter::update_recipes_frame());
-        p.send(
-            out::Meta::new(eid)
-                .humanoid_arm(15, p.info.main_hand.clamp(0, 1))
-                .byte(16, p.info.skin_parts)
-                .finish(),
-        );
+        let (rb_s, rb_a) = p.recipe_book.initial_sync_packets(); p.send(rb_s); p.send(rb_a);
+        p.send(out::Meta::new(eid).humanoid_arm(15, p.info.main_hand.clamp(0, 1)).byte(16, p.info.skin_parts).finish());
 
         // tab list: everyone to the newcomer, newcomer to everyone
         let mut entries = Vec::with_capacity(self.players.len() + 1);
@@ -887,7 +916,6 @@ impl Game {
             o.out.push(me.clone());
             o.out.push(joined.clone());
         }
-        p.send_frame(welcome_frame());
         plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
         if let Some(d) = &saved {
             survival::set_exhaustion(slot, eid, d.exhaustion);
@@ -946,10 +974,8 @@ impl Game {
             b.w_varint(sim_dist);
         })
         .0;
-        let f_welcome = welcome_frame();
         let f_center_spawn = cached_chunk_center(&mut self.center_cache, spawn_chunk, th);
         let f_held0 = out::frame(out::set_held_slot(0));
-        let f_health_default = out::frame(out::set_health(20.0, 20, 5.0));
         let f_tp_default = out::frame(out::player_position(1, spawn[0], spawn[1], spawn[2], 0.0, 0.0));
         let f_view_default = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_RADIUS, th, |b| {
             use rine_protocol::Writer;
@@ -957,7 +983,6 @@ impl Game {
         })
         .0;
         let mut f_abilities_default: Option<(u8, Bytes)> = None;
-        let mut f_starter_inv: Option<Bytes> = None;
 
         let prev_slots: Vec<usize> = self.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|_| i)).collect();
         let mut accepted: Vec<(usize, i32, Option<crate::playerdata::PlayerData>)> = Vec::with_capacity(batch.len());
@@ -965,12 +990,6 @@ impl Game {
         let mut slot_cursor = 0usize;
 
         for mut np in batch {
-            if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &np.addr.ip().to_string()) {
-                tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
-                let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))]));
-                let _ = np.outbound.send(crate::net::Out::Close);
-                continue;
-            }
             let slot = match self.players[slot_cursor..].iter().position(|p| p.is_none()) {
                 Some(rel) => {
                     let s = slot_cursor + rel;
@@ -1077,30 +1096,8 @@ impl Game {
                 p.send_frame(cf);
             }
 
-            if gm == 0 && saved.is_none() {
-                let starter = [("minecraft:stone_pickaxe", 1), ("minecraft:torch", 32), ("minecraft:bread", 8)];
-                for (n, cnt) in starter {
-                    if let Some(id) = items::id(n) {
-                        p.inv.add(crate::stack::Stack::new(id, cnt));
-                    }
-                }
-                let inv_f = match &f_starter_inv {
-                    Some(f) => {
-                        p.inv.state_id = p.inv.state_id.wrapping_add(1) & 0x7FFF;
-                        f.clone()
-                    }
-                    None => {
-                        let f = out::frame(p.inventory_packet());
-                        f_starter_inv = Some(f.clone());
-                        f
-                    }
-                };
-                p.send_frame(inv_f);
-                p.send_frame(f_health_default.clone());
-            } else {
-                p.send_inventory();
-                p.send(out::set_health(p.health, p.food, p.saturation));
-            }
+            p.send_inventory();
+            p.send(out::set_health(p.health, p.food, p.saturation));
 
             p.op = self.is_op(&p.name);
             let level = self.op_level_of(&p.name);
@@ -1108,12 +1105,8 @@ impl Game {
             let tree = self.cmds.packet(level);
             p.out.push(tree);
             p.out.push(crate::stonecutter::update_recipes_frame());
-            p.send(
-                out::Meta::new(eid)
-                    .humanoid_arm(15, p.info.main_hand.clamp(0, 1))
-                    .byte(16, p.info.skin_parts)
-                    .finish(),
-            );
+            let (rb_s, rb_a) = p.recipe_book.initial_sync_packets(); p.send(rb_s); p.send(rb_a);
+            p.send(out::Meta::new(eid).humanoid_arm(15, p.info.main_hand.clamp(0, 1)).byte(16, p.info.skin_parts).finish());
 
             let prev_name = crate::usercache::record_login(p.uuid, &p.name);
             joined_frames.push(out::frame(out::system_chat(&join_message(&p.name, prev_name), false)));
@@ -1170,7 +1163,6 @@ impl Game {
         for (idx, (slot, _, _)) in accepted.iter().enumerate() {
             if let Some(p) = self.players[*slot].as_mut() {
                 p.out.push(all_info.clone());
-                p.out.push(f_welcome.clone());
                 if idx + 1 < joined_frames.len() {
                     p.out.extend(joined_frames[idx + 1..].iter().cloned());
                 }
@@ -1261,6 +1253,7 @@ impl Game {
                 }
             }
         }
+        self.debug_subscribers.remove_player(slot);
         self.sync_player_snapshot();
         sleep::update_status(self);
     }
@@ -1507,7 +1500,7 @@ impl Game {
 }
 
 use dimension::{
-    cached_chunk_center, chunk_batch_finished_frame, chunk_batch_start_frame, game_event_chunks_frame, join_message, welcome_frame,
+    cached_chunk_center, chunk_batch_finished_frame, chunk_batch_start_frame, game_event_chunks_frame, join_message,
 };
 
 impl Game {
@@ -1553,7 +1546,8 @@ impl Game {
     pub fn spawn_from_egg(&mut self, ty: u16, pos: [f64; 3], stack: &crate::stack::Stack, is_op: bool, baby: bool) -> Option<i32> {
         let peaceful = cmd::commands::world::difficulty(self) == 0;
         let eid = self.alloc_eid();
-        entity_data::spawn_from_egg(&mut self.entities, &mut self.ent_meta, eid, self.tick, peaceful, ty, pos, stack, is_op, baby)
+        let inhabited = self.world.chunks.get(&rine_world::ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32)).map_or(0, |s| s.chunk.inhabited_time);
+        entity_data::spawn_from_egg_with_inhabited(&mut self.entities, &mut self.ent_meta, eid, self.tick, inhabited, peaceful, ty, pos, stack, is_op, baby)
     }
 
     fn consume_one_slot(&mut self, slot: usize, inv_slot: usize) {
@@ -1912,14 +1906,18 @@ impl Game {
             actions::interact_armor_stand(self, slot, inv_slot, eid, eye, reach, location, creative);
             return;
         }
-        let Some((target_ty, pos, target_dim, target_alive)) = self.entities.get(eid).and_then(|e| {
+        if actions::interact_vehicle(self, slot, inv_slot, eid, eye, reach, &stack) {
+            return;
+        }
+        let Some((target_ty, pos, target_dim, target_alive, is_armor_stand)) = self.entities.get(eid).and_then(|e| {
             let m = e.mid();
             let d2 = (m[0] - eye[0]).powi(2) + (m[1] - eye[1]).powi(2) + (m[2] - eye[2]).powi(2);
             let alive = match &e.kind {
                 entity::Kind::Mob(mob) => !mob.dead && mob.health > 0.0,
                 _ => false,
             };
-            (d2 <= reach * reach).then_some((e.ty, e.pos, e.dim, alive))
+            let stand = matches!(e.kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ArmorStand(_)));
+            (d2 <= reach * reach).then_some((e.ty, e.pos, e.dim, alive, stand))
         }) else { return };
 
         if let Some(ty) = entity_data::spawn_egg_entity_type(&stack) {
@@ -1928,23 +1926,25 @@ impl Game {
             }
             return;
         }
-        if !target_alive {
-            return;
-        }
-        if item_use::kind(stack.item) == Uk::NameTag {
+        if item_use::kind(stack.item) == Uk::NameTag && (target_alive || is_armor_stand) {
             let Some(cn) = stack.component_nbt(crate::components::ids().custom_name).cloned() else { return };
             let text = cmd::select::text_from_tag(&cn);
+            let plain = text.plain_string();
             if let Some(i) = self.entities.slot_of(eid) {
                 let meta = self.ent_meta.entry(eid).or_default();
                 meta.custom_name = Some(text);
                 if let entity::Kind::Mob(m) = &mut self.entities.list[i].kind {
                     m.persistence_required = true;
+                    m.behavior.vindicator_set_johnny(plain == "Johnny");
                 }
                 let pkt = out::frame(out::Meta::new(eid).opt_text(2, meta.custom_name.as_ref()).finish());
                 self.entities.list[i].spawn_meta = Some(pkt.clone());
                 track::send_to_trackers(self, eid, &pkt);
             }
             self.consume_one_slot(slot, inv_slot);
+            return;
+        }
+        if !target_alive {
             return;
         }
         let ent_name = rine_data::get().entities.get(target_ty as u32).map_or("", |e| e.name.as_str());

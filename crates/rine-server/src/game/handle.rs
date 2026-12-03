@@ -136,34 +136,67 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_CHAT => {
             let parsed = crate::net::play_session::ParsedChatPacket::read(&mut r)?;
-            let Some((is_op, validation_err, spam_exceeded)) = (|| {
+            let enforce_secure = g.shared.config.online_mode && g.shared.config.enforce_secure_profile;
+            let Some((unpacked, spam_exceeded, chat_hidden)) = (|| {
                 let p_name = g.players.get(slot)?.as_ref()?.name.clone();
                 let is_op = g.op_level_of(&p_name) > 0;
                 let p = g.player(slot)?;
                 p.last_action = Instant::now();
-                let val_err = p
-                    .net_session
-                    .validate_chat_message(parsed.timestamp_ms, parsed.signature.as_ref(), parsed.last_seen)
-                    .err();
-                let spam = val_err.is_none() && p.net_session.check_chat_spam(is_op);
-                Some((is_op, val_err, spam))
+                let res = p.net_session.unpack_and_validate_chat(p.uuid, &parsed, enforce_secure);
+                let spam = !matches!(res, Err(e) if e.should_disconnect()) && p.net_session.check_chat_spam(is_op);
+                Some((res, spam, p.info.chat_mode == 2))
             })() else {
                 return Ok(());
             };
-            let _ = is_op;
-            if validation_err.is_some() {
-                super::cmd::commands::players::disconnect(
-                    g,
-                    slot,
-                    &Text::key("multiplayer.disconnect.chat_validation_failed"),
-                );
-                return Ok(());
-            }
+            let mut verified = match unpacked {
+                Ok(v) => v,
+                Err(err) if err.should_disconnect() => {
+                    super::cmd::commands::players::disconnect(g, slot, &Text::key(err.translation_key()));
+                    return Ok(());
+                }
+                Err(err) => {
+                    if spam_exceeded {
+                        super::cmd::commands::players::disconnect(g, slot, &Text::key("disconnect.spam"));
+                        return Ok(());
+                    }
+                    if let Some(p) = g.player(slot) {
+                        p.send(out::system_chat(&Text::key(err.translation_key()).color("red"), false));
+                    }
+                    return Ok(());
+                }
+            };
             if spam_exceeded {
                 super::cmd::commands::players::disconnect(g, slot, &Text::key("disconnect.spam"));
                 return Ok(());
             }
-            chat(g, slot, &parsed.message);
+            if chat_hidden {
+                if let Some(p) = g.player(slot) {
+                    p.send(out::system_chat(&Text::key("chat.disabled.options").color("red"), false));
+                }
+                return Ok(());
+            }
+            let clean: String = verified.body.content.chars().filter(|c| !c.is_control() && *c != '§').collect();
+            if clean.is_empty() {
+                return Ok(());
+            }
+            let sender_name = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()).unwrap_or_default();
+            if super::plugins::check(g, rine_plugin::SyncKind::Chat, rine_plugin::Event::Chat { name: sender_name.clone(), message: clean.clone() }) {
+                return Ok(());
+            }
+            if let Some(tf) = g.net.as_ref().and_then(|n| n.text_filter()) {
+                let ft = tf.filter_message(&verified.body.content);
+                verified.filter_mask = ft.mask().clone();
+            }
+            tracing::info!("<{sender_name}> {clean}");
+            let display_name = super::cmd::feedback::player_display_name(g, slot);
+            g.global_chat_index = g.global_chat_index.wrapping_add(1);
+            let idx = g.global_chat_index;
+            for o in g.players.iter_mut().flatten() {
+                if o.info.chat_mode == 0 {
+                    let pkt = o.net_session.format_player_chat_for_viewer(idx, &verified, o.info.text_filtering, &display_name);
+                    o.send(pkt);
+                }
+            }
         }
         S_CHAT_COMMAND => {
             let cmd = r.string(32767)?;
@@ -228,7 +261,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let data = crate::net::play_session::RemoteChatSessionData::read(&mut r)?;
             let err_key = g
                 .player(slot)
-                .and_then(|p| p.net_session.on_chat_session_update(data).err());
+                .and_then(|p| p.net_session.on_chat_session_update_for(p.uuid, data, &[]).err());
             if let Some(key) = err_key {
                 super::cmd::commands::players::disconnect(g, slot, &Text::key(key));
             }
@@ -313,6 +346,18 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let pos = r.block_pos()?;
             let dir = r.u8()?;
             let seq = r.varint()?;
+            if matches!(action, 0 | 2) {
+                if let Some((dim, protected)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+                    let sp = rine_protocol::BlockPos::new(g.spawn[0].floor() as i32, g.spawn[1].floor() as i32, g.spawn[2].floor() as i32);
+                    (p.dim, crate::net::services::lifecycle::is_under_spawn_protection(p.dim == rine_world::DimensionId::Overworld, !g.ops.is_empty(), g.op_level_of(&p.name) > 0, g.shared.config.spawn_protection, sp, pos))
+                }) {
+                    if protected {
+                        let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+                        if let Some(p) = g.player(slot) { p.send(out::block_update(pos, st)); p.ack_seq = p.ack_seq.max(seq); }
+                        return Ok(());
+                    }
+                }
+            }
             super::interact::player_action(g, slot, action, pos, dir, seq);
         }
         S_USE_ITEM_ON => {
@@ -323,6 +368,16 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let _inside = r.bool()?;
             let _border = r.bool()?;
             let seq = r.varint()?;
+            if let Some((dim, protected)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+                let sp = rine_protocol::BlockPos::new(g.spawn[0].floor() as i32, g.spawn[1].floor() as i32, g.spawn[2].floor() as i32);
+                (p.dim, crate::net::services::lifecycle::is_under_spawn_protection(p.dim == rine_world::DimensionId::Overworld, !g.ops.is_empty(), g.op_level_of(&p.name) > 0, g.shared.config.spawn_protection, sp, pos))
+            }) {
+                if protected {
+                    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+                    if let Some(p) = g.player(slot) { p.send(out::block_update(pos, st)); p.ack_seq = p.ack_seq.max(seq); }
+                    return Ok(());
+                }
+            }
             super::interact::use_item_on(g, slot, hand, pos, face as u8, (cx, cy, cz), seq);
         }
         S_USE_ITEM => {
@@ -398,28 +453,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         S_COMMAND_SUGGESTION => {
             let tx_id = r.varint()?;
             let command = r.string(32500)?;
-            let Some((ppos, level)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.pos, g.op_level_of(&p.name))) else {
-                return Ok(());
-            };
-            let pnames: Vec<&str> = g.players.iter().flatten().map(|p| p.name.as_str()).collect();
-            let teams = g.cs.scoreboard.team_names();
-            let objs = g.cs.scoreboard.objective_names();
-            let bossbars: Vec<&str> = g.cs.bossbar.events.keys().map(String::as_str).collect();
-            let funcs: Vec<&str> = g.cs.function.functions.keys().map(String::as_str).collect();
-            let mut tags: Vec<&str> = g.ent_meta.values().flat_map(|m| m.tags.iter().map(String::as_str)).collect();
-            tags.sort_unstable();
-            tags.dedup();
-            let env = crate::suggest::SuggestEnv {
-                players: &pnames,
-                teams: &teams,
-                objectives: &objs,
-                bossbars: &bossbars,
-                functions: &funcs,
-                tags: &tags,
-                pos: ppos,
-                level,
-            };
-            let res = crate::suggest::complete(&g.cmds.tree, command, &env);
+            let res = super::cmd::suggest_bridge::complete(g, slot, command);
             if let Some(p) = g.player(slot) {
                 p.send(out::command_suggestions(tx_id, res.start, res.length, &res.matches));
             }
@@ -497,7 +531,9 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_ATTACK => {
             let target = r.varint()?;
-            super::interact::attack(g, slot, target);
+            if !super::actions::attack_vehicle(g, slot, target) {
+                super::interact::attack(g, slot, target);
+            }
         }
         S_INTERACT => {
             let target = r.varint()?;
@@ -509,7 +545,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         S_PLAYER_COMMAND => {
             let _eid = r.varint()?;
             let action = r.varint()?;
-            let _data = r.varint()?;
+            let data = r.varint()?;
             if action == super::sleep::ACTION_STOP_SLEEPING {
                 super::sleep::leave_bed(g, slot);
                 return Ok(());
@@ -540,6 +576,9 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                     }
                 }
                 2 => p.sprinting = false,
+                3 => p.net_session.on_riding_jump_start(data),
+                4 => p.net_session.on_riding_jump_stop(),
+                5 => p.net_session.on_open_mount_inventory(),
                 6 => {
                     // `ServerboundPlayerCommandPacket.Action.START_FALL_FLYING`
                     if !p.on_ground && !p.flying && !p.dead && !p.fall_flying && crate::item_use::can_elytra_glide(&p.inv.slots[crate::item_use::SLOT_CHEST]) {
@@ -585,20 +624,16 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_PLAYER_INPUT => {
             let flags = r.u8()?;
-            let Some(p) = g.player(slot) else { return Ok(()) };
-            let (inp, _) = p.net_session.on_player_input(flags);
-            if inp.shift != p.sneaking {
-                p.sneaking = inp.shift;
-                p.pose = p.desired_pose();
-                super::track::flags_changed(g, slot);
+            if let Some(p) = g.player(slot) {
+                let _ = p.net_session.on_player_input(flags);
             }
+            super::survival::anticheat::handle_player_input(g, slot, flags);
         }
         S_MOVE_VEHICLE => {
             // `ServerboundMoveVehiclePacket`: `PositionAndRotation` (3*f64 + 2*f32) + `on_ground: bool`
             let (x, y, z) = (r.f64()?, r.f64()?, r.f64()?);
             let (yaw, pitch) = (r.f32()?, r.f32()?);
             let on_ground = r.bool()?;
-            let Some(p) = g.player(slot) else { return Ok(()) };
             if !(x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite())
                 || x.abs() > 3.0e7
                 || z.abs() > 3.0e7
@@ -610,11 +645,16 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 );
                 return Ok(());
             }
-            p.last_action = Instant::now();
-            p.pos = [x, y, z];
-            p.yaw = yaw;
-            p.pitch = pitch.clamp(-90.0, 90.0);
-            p.on_ground = on_ground;
+            let res = super::survival::anticheat::validate_and_move_vehicle(g, slot, [x, y, z], yaw, pitch);
+            if matches!(res, super::survival::anticheat::VehicleMoveResult::Ignored) {
+                if let Some(p) = g.player(slot) {
+                    p.last_action = Instant::now();
+                    p.pos = [x, y, z];
+                    p.yaw = yaw;
+                    p.pitch = pitch.clamp(-90.0, 90.0);
+                    p.on_ground = on_ground;
+                }
+            }
         }
         S_PADDLE_BOAT => {
             let left = r.bool()?;
@@ -622,6 +662,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             if let Some(p) = g.player(slot) {
                 let _ = p.net_session.on_boat_paddles(left, right);
             }
+            super::survival::anticheat::handle_paddle_boat(g, slot, left, right);
         }
         S_PLAYER_ABILITIES => {
             let f = r.u8()?;
@@ -808,13 +849,20 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             // `ServerCommonPacketListenerImpl.handleCustomClickAction`
             let (action_id, payload) = out::read_custom_click_action(&mut r)?;
             if let Some(p) = g.player(slot) {
-                p.net_session.on_custom_click_action(action_id, payload);
+                p.net_session.on_custom_click_action(action_id.clone(), payload.clone());
             }
+            super::cmd::commands::misc::dialog::handle_custom_click_action(g, slot, &action_id, payload);
         }
         S_DEBUG_SUBSCRIPTION_REQUEST => {
             // `ServerGamePacketListenerImpl.handleDebugSubscriptionRequest` (max 32 entries)
-            if let Some(p) = g.player(slot) {
+            let subs = if let Some(p) = g.player(slot) {
                 p.net_session.on_debug_subscription_request(&mut r)?;
+                Some(p.net_session.debug_subscriptions().to_vec())
+            } else {
+                None
+            };
+            if let Some(subs) = subs {
+                g.debug_subscribers.set_player_subscriptions(slot, &subs);
             }
         }
         S_SPECTATOR_ACTION => {
@@ -1012,6 +1060,71 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 g.sync_player_snapshot();
             }
         }
+        S_PLACE_RECIPE => {
+            let pkt = crate::net::packets::ParsedPlaceRecipe::read(&mut r)?;
+            let mut non_spec = false;
+            if let Some(p) = g.player(slot) {
+                p.last_action = Instant::now();
+                if p.gamemode != 3 {
+                    p.net_session.on_place_recipe(pkt);
+                    non_spec = true;
+                }
+            }
+            if non_spec && pkt.recipe_display_id >= 0 {
+                super::containers::place_recipe(g, slot, pkt.container_id, pkt.recipe_display_id as u32, pkt.use_max_items);
+            }
+        }
+        S_RECIPE_BOOK_CHANGE_SETTINGS => {
+            let pkt = crate::net::packets::ParsedRecipeBookChangeSettings::read(&mut r)?;
+            if let Some(p) = g.player(slot) {
+                p.net_session.on_recipe_book_change_settings(pkt);
+                if let Some(cat) = crate::components::recipe_book::BookCategory::from_wire(pkt.book_type as i32) {
+                    p.recipe_book.set_settings(cat, pkt.is_open, pkt.is_filtering);
+                }
+            }
+        }
+        S_RECIPE_BOOK_SEEN_RECIPE => {
+            let pkt = crate::net::packets::ParsedRecipeBookSeenRecipe::read(&mut r)?;
+            if let Some(p) = g.player(slot) {
+                p.net_session.on_recipe_book_seen_recipe(pkt);
+                if pkt.recipe_display_id >= 0 {
+                    p.recipe_book.mark_seen(pkt.recipe_display_id as u32);
+                }
+            }
+        }
+        S_SET_COMMAND_MINECART => {
+            let pkt = crate::net::packets::ParsedSetCommandMinecart::read(&mut r)?;
+            let can_gm = g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.gamemode == 1 && g.op_level_of(&p.name) >= 2);
+            let enabled = g.shared.config.enable_command_block;
+            super::cmd::cmdblock::handle_set_minecart(g, slot, pkt.entity_id, &pkt.command, pkt.track_output);
+            if let Some(p) = g.player(slot) {
+                if let Some(msg) = p.net_session.on_set_command_minecart(pkt, can_gm, enabled) {
+                    p.send(out::system_chat(&msg, false));
+                }
+            }
+        }
+        S_SET_TEST_BLOCK => {
+            let payload = &data[data.len() - r.remaining()..];
+            let pkt = crate::net::packets::ParsedSetTestBlock::read(&mut r)?;
+            let can_gm = g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.gamemode == 1 && g.op_level_of(&p.name) >= 2);
+            super::cmd::commands::misc::gametest::handle_set_test_block(g, slot, &pkt);
+            if let Some(p) = g.player(slot) {
+                p.net_session.on_set_test_block(pkt, can_gm);
+            }
+            super::redstone::handle_set_test_block(g, slot, payload);
+        }
+        S_TEST_INSTANCE_BLOCK_ACTION => {
+            let payload = &data[data.len() - r.remaining()..];
+            let pkt = crate::net::packets::ParsedTestInstanceBlockAction::read(&mut r)?;
+            let can_gm = g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.gamemode == 1 && g.op_level_of(&p.name) >= 2);
+            super::cmd::commands::misc::gametest::handle_test_instance_block_action(g, slot, &pkt);
+            if let Some(p) = g.player(slot) {
+                if let Some(reply) = p.net_session.on_test_instance_block_action(pkt, can_gm) {
+                    p.send(reply);
+                }
+            }
+            super::redstone::handle_test_instance_block_action(g, slot, payload);
+        }
         S_PING_REQUEST => {
             let t = r.i64()?;
             let Some(p) = g.player(slot) else { return Ok(()) };
@@ -1057,11 +1170,17 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
         let fall_dist = p.fall_distance;
         let dim = p.dim;
         let swimming = p.swimming;
+        let moved_block = (p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32)
+            != (x.floor() as i32, y.floor() as i32, z.floor() as i32);
         p.vel = [dx, dy, dz];
         p.pos = [x, y, z];
         p.on_ground = on_ground;
         // vanilla doCheckFallDamage: the client's move and onGround drive the fall
         super::survival::check_fall(g, slot, dy, on_ground);
+        if on_ground || moved_block {
+            super::item_behavior::frost_walker_tick(g, slot);
+            super::item_behavior::soul_speed_tick(g, slot, moved_block);
+        }
         if !g.blocks.sculk.is_empty(dim) {
             let below = g.dim_world(dim).get_block(x.floor() as i32, (y - 0.2).floor() as i32, z.floor() as i32);
             let ctx = super::blocks::sculk::EventContext::from_player(g, slot, Some(below));
@@ -1096,26 +1215,6 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
     if landed_elytra {
         super::track::flags_changed(g, slot);
     }
-}
-
-fn chat(g: &mut Game, slot: usize, msg: &str) {
-    let Some(p) = g.player(slot) else { return };
-    if p.info.chat_mode == 2 {
-        // Vanilla `ServerGamePacketListenerImpl.tryHandleChat`: ChatVisiblity.HIDDEN
-        p.send(out::system_chat(&Text::key("chat.disabled.options").color("red"), false));
-        return;
-    }
-    let name = p.name.clone();
-    let clean: String = msg.chars().filter(|c| !c.is_control() && *c != '§').collect();
-    if clean.is_empty() {
-        return;
-    }
-    if super::plugins::check(g, rine_plugin::SyncKind::Chat, rine_plugin::Event::Chat { name: name.clone(), message: clean.clone() }) {
-        return;
-    }
-    tracing::info!("<{name}> {clean}");
-    let t = Text::plain("<").color("gray").push(Text::plain(name).color("white")).push(Text::plain("> ").color("gray")).push(Text::plain(clean).color("white"));
-    g.broadcast_chat(&t);
 }
 
 // ---------------------------------------------------------------------------

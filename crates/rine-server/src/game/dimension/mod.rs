@@ -3,7 +3,10 @@
 //! teleportation, portals, and the Ender Dragon fight.
 
 pub mod dragon;
+pub mod gateway;
 pub mod portal;
+#[cfg(test)]
+mod portal_tests;
 #[cfg(test)]
 mod tests;
 
@@ -19,16 +22,25 @@ pub const KEEP_ALL_DATA: u8 = 3;
 /// Level event `SOUND_PORTAL_TRAVEL` (`LevelEvent.SOUND_PORTAL_TRAVEL = 1032`).
 const LEVEL_EVENT_PORTAL_TRAVEL: i32 = 1032;
 
-/// Pre-resolved per-dimension registry ids (`dimension_type` and `world_clock`).
+/// Pre-resolved per-dimension registry ids (`dimension_type`, `world_clock`, and datapack `WorldDimensions`).
 #[derive(Clone, Debug)]
 pub struct DimMeta {
     pub dim_type_ids: [u32; DimensionId::COUNT],
     pub clock_ids: [Vec<u32>; DimensionId::COUNT],
     pub hashed_seed: i64,
+    pub world_dimensions: rine_world::dim::WorldDimensions,
 }
 
 impl DimMeta {
     pub fn new(world_seed: i64) -> Self {
+        Self::with_dimensions(world_seed, rine_world::dim::WorldDimensions::default())
+    }
+
+    pub fn for_world(world_seed: i64, world_dir: &str) -> Self {
+        Self::with_dimensions(world_seed, rine_world::dim::WorldDimensions::load_from_world(std::path::Path::new(world_dir)))
+    }
+
+    fn with_dimensions(world_seed: i64, world_dimensions: rine_world::dim::WorldDimensions) -> Self {
         let regs = &rine_data::get().registries;
         let dim_reg = regs.synced("minecraft:dimension_type");
         let clk_reg = regs.synced("minecraft:world_clock");
@@ -46,7 +58,14 @@ impl DimMeta {
             clock_ids,
             // Vanilla `BiomeManager.obfuscateSeed`: first 8 bytes (LE) of SHA-256(seed.to_le_bytes()).
             hashed_seed: rine_worldgen::overworld::biome::obfuscate_seed(world_seed),
+            world_dimensions,
         }
+    }
+
+    /// Resolves a built-in or custom datapack `<ns>:<dim>` entry from `WorldDimensions`.
+    #[inline]
+    pub fn resolve_dimension(&self, key: &str) -> Option<(&rine_world::dim::LevelStem, &rine_world::dim::DimensionTypeDef)> {
+        self.world_dimensions.get(key)
     }
 
     #[inline]
@@ -373,7 +392,7 @@ pub fn change_dimension(
     }
 }
 
-/// Moves a non-player entity cleanly into `target_dim` at `(pos, vel, rot)`.
+/// Moves a non-player entity (and recursively any passengers) cleanly into `target_dim` at `(pos, vel, rot)`.
 pub fn teleport_entity_dimension(
     g: &mut Game,
     eid: i32,
@@ -384,10 +403,29 @@ pub fn teleport_entity_dimension(
 ) {
     let Some(idx) = g.entities.slot_of(eid) else { return };
     let old_dim = g.entities.list[idx].dim;
+    let mut moved: Vec<i32> = vec![eid];
+    let mut cursor = 0usize;
+    while cursor < moved.len() && moved.len() < 32 {
+        let cur = moved[cursor];
+        cursor += 1;
+        if let Some(plist) = g.entities.passengers.get(&cur) {
+            for &peid in plist {
+                if !moved.contains(&peid) {
+                    moved.push(peid);
+                }
+            }
+        }
+    }
     if old_dim != target_dim {
-        let rm_frame = out::frame(out::remove_entities(&[eid]));
+        let rm_frame = out::frame(out::remove_entities(&moved));
         for p in g.players.iter_mut().flatten() {
-            if p.tracked.remove(&eid) {
+            let mut removed_any = false;
+            for &meid in &moved {
+                if p.tracked.remove(&meid) {
+                    removed_any = true;
+                }
+            }
+            if removed_any {
                 p.out.push(rm_frame.clone());
             }
         }
@@ -395,22 +433,67 @@ pub fn teleport_entity_dimension(
     let cp = ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32);
     let tick = g.tick;
     g.dim_world_mut(target_dim).ensure_chunk(cp, tick);
-    if let Some(e) = g.entities.list.get_mut(idx) {
-        if e.eid == eid && !e.removed {
-            e.dim = target_dim;
-            e.pos = pos;
-            e.sent_pos = pos;
-            e.vel = vel;
-            e.sent_vel = vel;
-            e.rot = rot;
-            e.portal_cooldown = 300;
-            g.entities.fresh.push(eid);
+    for &meid in &moved {
+        if let Some(mi) = g.entities.slot_of(meid) {
+            let e = &mut g.entities.list[mi];
+            if e.eid == meid && !e.removed {
+                e.dim = target_dim;
+                e.pos = pos;
+                e.sent_pos = pos;
+                e.vel = vel;
+                e.sent_vel = vel;
+                e.rot = rot;
+                e.portal_cooldown = 300;
+                g.entities.fresh.push(meid);
+            }
+        }
+        if old_dim != target_dim {
+            let unlink = super::entity::ai::systems::riding::entity_link_frame(meid, 0);
+            g.entities.extra.push((meid, unlink));
+        }
+    }
+    for &meid in &moved {
+        if let Some(plist) = g.entities.passengers.get(&meid) {
+            if !plist.is_empty() {
+                let pkt = out::frame(rine_protocol::frame::packet(
+                    rine_protocol::ids::play::C_SET_PASSENGERS,
+                    |b| {
+                        b.w_varint(meid);
+                        b.w_varint(plist.len() as i32);
+                        for &peid in plist {
+                            b.w_varint(peid);
+                        }
+                    },
+                ));
+                g.entities.extra.push((meid, pkt));
+            }
         }
     }
 }
 
-/// Per-tick dimension systems: portals (Nether, End, End Gateway) and End Dragon Fight.
+/// Per-tick dimension systems: chunk tickets, raids, End Gateway BEs, portals, and End Dragon Fight.
 pub fn tick(g: &mut Game) {
+    let raids_enabled = {
+        static IDX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        match *IDX.get_or_init(|| super::cmd::rules::GameRules::index("raids")) {
+            Some(i) => g.rules.bool_at(i),
+            None => true,
+        }
+    };
+    for dim in DimensionId::ALL {
+        let w = g.dim_world_mut(dim);
+        w.tick_tickets();
+        w.tick_raids(raids_enabled);
+        let mut gw_events: Option<Vec<(bytes::Bytes, ChunkPos)>> = None;
+        gateway::tick_world(w, |frame, cp| {
+            gw_events.get_or_insert_with(Vec::new).push((frame, cp));
+        });
+        if let Some(events) = gw_events {
+            for (frame, cp) in events {
+                g.send_chunk_viewers_dim(dim, cp, &frame);
+            }
+        }
+    }
     portal::tick(g);
     dragon::tick(g);
 }

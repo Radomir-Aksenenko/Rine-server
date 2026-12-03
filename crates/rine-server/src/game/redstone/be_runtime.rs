@@ -1460,3 +1460,435 @@ pub(super) fn piston_push_entities(
         }
     }
 }
+
+struct LiveSpreaderLevel<'a> {
+    g: &'a mut Game,
+    dim: DimensionId,
+}
+
+impl crate::game::blocks::sculk_catalyst::SpreaderLevel for LiveSpreaderLevel<'_> {
+    fn get_block(&self, pos: BlockPos) -> u16 {
+        self.g.dim_world(self.dim).get_block(pos.x, pos.y, pos.z)
+    }
+    fn is_loaded(&self, pos: BlockPos) -> bool {
+        self.g.dim_world(self.dim).is_loaded(pos.x, pos.z)
+    }
+    fn set_block(&mut self, pos: BlockPos, state: u16) {
+        self.g.dim_world_mut(self.dim).set_block(pos, state);
+    }
+    fn play_sound(&mut self, pos: BlockPos, sound: &'static str) {
+        let at = [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5];
+        track::sound_near_dim(self.g, self.dim, sound, engine::CAT_BLOCKS, at, 1.0, 1.0, None);
+    }
+    fn level_event(&mut self, event: i32, pos: BlockPos, data: i32) {
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let pkt = out::frame(out::level_event(event, pos, data));
+        self.g.send_chunk_viewers_dim(self.dim, cp, &pkt);
+    }
+}
+
+/// Vanilla `SculkCatalystBlockEntity.serverTick`: advances all active `SculkSpreader` cursors
+/// and persists updated cursor lists into chunk block entities. Zero cost when idle.
+pub(super) fn tick_sculk_catalysts(g: &mut Game) {
+    use crate::game::blocks::sculk_catalyst;
+    if g.blocks.sculk_catalysts.is_empty() {
+        return;
+    }
+    let active = g.blocks.sculk_catalysts.active_positions();
+    if active.is_empty() {
+        return;
+    }
+    let mut rng = crate::game::blocks::Rng::new(g.blocks.seed ^ g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for (dim, pos) in active {
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        if !g.dim_world(dim).is_loaded(pos.x, pos.z) {
+            continue;
+        }
+        let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+        if !sculk_catalyst::is_sculk_catalyst(st) {
+            g.blocks.sculk_catalysts.unregister(dim, pos);
+            continue;
+        }
+        let Some(mut spreader) = g.blocks.sculk_catalysts.get(dim, pos).cloned() else { continue };
+        {
+            let mut lvl = LiveSpreaderLevel { g, dim };
+            spreader.update_cursors(&mut lvl, pos, &mut rng, true);
+        }
+        let mut nbt = g
+            .dim_world(dim)
+            .chunks
+            .get(&cp)
+            .and_then(|s| blockent::find(&s.chunk, pos))
+            .and_then(|be| be.nbt.clone())
+            .unwrap_or_else(rine_protocol::nbt::Tag::compound);
+        spreader.save_nbt(&mut nbt);
+        if let Some(tid) = blockent::type_of_block(block(st) as u32) {
+            if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) {
+                blockent::upsert_be(ch, pos, tid, Some(nbt));
+            }
+        }
+        if let Some(slot) = g.blocks.sculk_catalysts.get_mut(dim, pos) {
+            *slot = spreader;
+        }
+    }
+}
+
+/// Vanilla `SculkCatalystBlockEntity.CatalystListener.handleGameEvent(ENTITY_DIE)`:
+/// consumes XP from a dying entity within 8 blocks of the nearest catalyst, adds `SculkSpreader`
+/// cursors, blooms the catalyst (8-tick pulse + `sculk_soul` particles + bloom sound), and
+/// awards `minecraft:kill_mob_near_sculk_catalyst` to `killer_slot`. Returns `true` if consumed.
+pub fn on_entity_die_near_catalyst(
+    g: &mut Game,
+    dim: DimensionId,
+    death_pos: [f64; 3],
+    xp: i32,
+    killer_slot: Option<usize>,
+    victim_ty: Option<u16>,
+) -> bool {
+    use crate::game::blocks::sculk_catalyst;
+    if g.blocks.sculk_catalysts.is_empty() {
+        return false;
+    }
+    let Some(cat_pos) = g.blocks.sculk_catalysts.find_nearest(dim, death_pos) else {
+        return false;
+    };
+    let st = g.dim_world(dim).get_block(cat_pos.x, cat_pos.y, cat_pos.z);
+    if !sculk_catalyst::is_sculk_catalyst(st) {
+        g.blocks.sculk_catalysts.unregister(dim, cat_pos);
+        return false;
+    }
+    if xp > 0 {
+        g.blocks.sculk_catalysts.add_charge(dim, cat_pos, death_pos, xp);
+        if let (Some(slot), Some(ty)) = (killer_slot, victim_ty) {
+            let ctx = crate::advancements::predicates::KillCtx { entity_ty: ty, ..Default::default() };
+            let done = g.players.get_mut(slot).and_then(|o| o.as_mut()).map(|p| {
+                p.advancements.on_kill_mob_near_sculk_catalyst(&ctx)
+            });
+            if let Some(done) = done {
+                if !done.is_empty() {
+                    g.finish_advancements(slot, done, true);
+                }
+            }
+        }
+    }
+    // Bloom: set `bloom=true`, schedule 8-tick reset, particles, sound.
+    super::with_engine_dim(g, dim, None, |rs, l| {
+        let cur = engine::Lvl::get(l, cat_pos);
+        if sculk_catalyst::is_sculk_catalyst(cur) {
+            let next = sculk_catalyst::with_bloom(cur, true);
+            engine::set_block(rs, l, cat_pos, next, engine::fl::ALL, engine::UPDATE_LIMIT);
+            engine::schedule(rs, l, cat_pos, block(next), sculk_catalyst::PULSE_TICKS, engine::prio::NORMAL);
+        }
+    });
+    let cp = ChunkPos::new(cat_pos.x >> 4, cat_pos.z >> 4);
+    if let Some(pid) = rine_data::get().registries.find("minecraft:particle_type").and_then(|r| r.id("minecraft:sculk_soul")) {
+        let pkt = out::frame(out::level_particles(
+            pid,
+            false,
+            [cat_pos.x as f64 + 0.5, cat_pos.y as f64 + 1.15, cat_pos.z as f64 + 0.5],
+            [0.2, 0.0, 0.2],
+            0.0,
+            2,
+        ));
+        g.send_chunk_viewers_dim(dim, cp, &pkt);
+    }
+    let mut rng = crate::game::blocks::Rng::new(g.blocks.seed ^ g.tick);
+    let pitch = 0.6 + (rng.next_int(1000) as f32 / 1000.0) * 0.4;
+    let at = [cat_pos.x as f64 + 0.5, cat_pos.y as f64 + 0.5, cat_pos.z as f64 + 0.5];
+    track::sound_near_dim(g, dim, sculk_catalyst::SOUND_CATALYST_BLOOM, engine::CAT_BLOCKS, at, 2.0, pitch, None);
+    true
+}
+
+// ------------------------------------------------------------------ TestBlock & TestInstanceBlock (26.3)
+
+fn read_test_block(g: &Game, dim: DimensionId, pos: BlockPos) -> Option<(u16, crate::game::blocks::test_block::TestBlockData)> {
+    use crate::game::blocks::test_block;
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    let fallback = test_block::mode_of_state(st)?;
+    let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+    let nbt = g
+        .dim_world(dim)
+        .chunks
+        .get(&cp)
+        .and_then(|s| blockent::find(&s.chunk, pos))
+        .and_then(|be| be.nbt.as_ref());
+    Some((st, test_block::TestBlockData::from_nbt(nbt, fallback)))
+}
+
+fn write_test_block(g: &mut Game, dim: DimensionId, pos: BlockPos, data: &crate::game::blocks::test_block::TestBlockData) {
+    let st = data.mode().state_id();
+    let cur = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    if cur != st {
+        g.dim_world_mut(dim).set_block(pos, st);
+    }
+    let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+    let nbt = data.to_nbt();
+    if let Some(tid) = blockent::type_of_block(block(st) as u32) {
+        if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) {
+            blockent::upsert_be(ch, pos, tid, Some(nbt.clone()));
+        }
+        let pkt = out::frame(out::block_entity_data(pos, tid, &nbt));
+        g.send_chunk_viewers_dim(dim, cp, &pkt);
+    }
+}
+
+/// `TestBlock.ownSignal`: 15 when `mode == start` and `powered == true`.
+pub(super) fn test_block_signal(g: &Game, dim: DimensionId, pos: BlockPos) -> u8 {
+    read_test_block(g, dim, pos).map_or(0, |(_, d)| d.own_signal())
+}
+
+/// `TestBlock.neighborChanged`: non-START modes trigger on rising redstone edge.
+pub(super) fn test_block_neighbor_changed(g: &mut Game, dim: DimensionId, pos: BlockPos, has_signal: bool) {
+    use crate::game::blocks::test_block::TestBlockMode;
+    let Some((_, mut data)) = read_test_block(g, dim, pos) else { return };
+    if data.mode() == TestBlockMode::Start {
+        return;
+    }
+    if has_signal && !data.is_powered() {
+        data.set_powered(true);
+        let mode_str = data.mode().as_str();
+        let (_, log_msg) = data.trigger();
+        if let Some(msg) = log_msg {
+            tracing::info!("Test {} (at {}, {}, {}): {}", mode_str, pos.x, pos.y, pos.z, msg);
+        }
+        write_test_block(g, dim, pos, &data);
+    } else if !has_signal && data.is_powered() {
+        data.set_powered(false);
+        write_test_block(g, dim, pos, &data);
+    }
+}
+
+/// `TestBlock.tick` (`TestBlockEntity.reset`). Returns `true` if neighbors must update.
+pub(super) fn test_block_tick(g: &mut Game, dim: DimensionId, pos: BlockPos) -> bool {
+    let Some((_, mut data)) = read_test_block(g, dim, pos) else { return false };
+    let notify = data.reset();
+    write_test_block(g, dim, pos, &data);
+    notify
+}
+
+/// `TestBlockEntity.trigger()` invoked by GameTest or `/test`.
+pub fn trigger_test_block(g: &mut Game, dim: DimensionId, pos: BlockPos) -> bool {
+    let Some((st, mut data)) = read_test_block(g, dim, pos) else { return false };
+    let mode_str = data.mode().as_str();
+    let (pulse, log_msg) = data.trigger();
+    if let Some(msg) = log_msg {
+        tracing::info!("Test {} (at {}, {}, {}): {}", mode_str, pos.x, pos.y, pos.z, msg);
+    }
+    write_test_block(g, dim, pos, &data);
+    if pulse {
+        super::with_engine_dim(g, dim, None, |rs, l| {
+            engine::update_neighbors_at(rs, l, pos, block(st));
+            engine::schedule(rs, l, pos, block(st), 1, engine::prio::NORMAL);
+        });
+    }
+    true
+}
+
+/// `TestBlockEntity.reset()` invoked by GameTest or `/test`.
+pub fn reset_test_block(g: &mut Game, dim: DimensionId, pos: BlockPos) -> bool {
+    let Some((st, mut data)) = read_test_block(g, dim, pos) else { return false };
+    let notify = data.reset();
+    write_test_block(g, dim, pos, &data);
+    if notify {
+        super::with_engine_dim(g, dim, None, |rs, l| {
+            engine::update_neighbors_at(rs, l, pos, block(st));
+        });
+    }
+    true
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.handleSetTestBlock` (`S_SET_TEST_BLOCK = 61`).
+pub fn handle_set_test_block(g: &mut Game, slot: usize, payload: &[u8]) {
+    use crate::game::blocks::test_block::SetTestBlockPacket;
+    let Some((dim, is_op)) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.dim, p.gamemode == 1 && g.op_level_of(&p.name) >= 2))
+    else {
+        return;
+    };
+    if !is_op {
+        return;
+    }
+    let Some(pkt) = SetTestBlockPacket::decode(payload) else { return };
+    if !g.dim_world(dim).is_loaded(pkt.pos.x, pkt.pos.z) {
+        return;
+    }
+    let Some((_, mut data)) = read_test_block(g, dim, pkt.pos) else { return };
+    data.set_mode(pkt.mode);
+    data.set_message(pkt.message);
+    write_test_block(g, dim, pkt.pos, &data);
+}
+
+/// Runs a `TestInstanceBlockEntity` at `(dim, pos)`: triggers all `START` test blocks inside
+/// its structure bounding box and evaluates any `ACCEPT`/`FAIL` test blocks after processing.
+pub fn run_test_instance_block(g: &mut Game, dim: DimensionId, pos: BlockPos) -> rine_protocol::text::Text {
+    use crate::game::blocks::test_block::{self, TestBlockMode, TestInstanceData, TestInstanceStatus};
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    if !test_block::is_test_instance_block(st) {
+        return rine_protocol::text::Text::tr("test_instance_block.error.no_test", vec![
+            rine_protocol::text::Text::plain(pos.x.to_string()),
+            rine_protocol::text::Text::plain(pos.y.to_string()),
+            rine_protocol::text::Text::plain(pos.z.to_string()),
+        ]);
+    }
+    let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+    let mut data = g
+        .dim_world(dim)
+        .chunks
+        .get(&cp)
+        .and_then(|s| blockent::find(&s.chunk, pos))
+        .map(|be| TestInstanceData::from_nbt(be.nbt.as_ref()))
+        .unwrap_or_default();
+    let Some(ref test_name) = data.test else {
+        return rine_protocol::text::Text::tr("test_instance_block.error.no_test", vec![
+            rine_protocol::text::Text::plain(pos.x.to_string()),
+            rine_protocol::text::Text::plain(pos.y.to_string()),
+            rine_protocol::text::Text::plain(pos.z.to_string()),
+        ]);
+    };
+    let test_label = test_name.clone();
+    data.status = TestInstanceStatus::Running;
+    data.error_message = None;
+    data.errors.clear();
+    let (lo, hi) = data.structure_bounds(pos, 0);
+    // Scan structure bounds (clamped to max 48^3 = vanilla structure limit) for TestBlock instances.
+    let mut starts: Vec<BlockPos> = Vec::new();
+    let mut all_tbs: Vec<BlockPos> = Vec::new();
+    let sx = (hi.x - lo.x + 1).clamp(0, 48);
+    let sy = (hi.y - lo.y + 1).clamp(0, 48);
+    let sz = (hi.z - lo.z + 1).clamp(0, 48);
+    for dx in 0..sx {
+        for dy in 0..sy {
+            for dz in 0..sz {
+                let bp = BlockPos::new(lo.x + dx, lo.y + dy, lo.z + dz);
+                if let Some((_, tb)) = read_test_block(g, dim, bp) {
+                    all_tbs.push(bp);
+                    if tb.mode() == TestBlockMode::Start {
+                        starts.push(bp);
+                    }
+                }
+            }
+        }
+    }
+    for bp in &all_tbs {
+        reset_test_block(g, dim, *bp);
+    }
+    for bp in &starts {
+        trigger_test_block(g, dim, *bp);
+    }
+    super::process(g);
+    let mut failed_msg: Option<String> = None;
+    let mut accepted = starts.is_empty();
+    for bp in &all_tbs {
+        if let Some((_, tb)) = read_test_block(g, dim, *bp) {
+            if tb.mode() == TestBlockMode::Fail && tb.has_triggered() {
+                failed_msg = Some(if tb.message().is_empty() { "Test failed".to_string() } else { tb.message().to_string() });
+            } else if tb.mode() == TestBlockMode::Accept && tb.has_triggered() {
+                accepted = true;
+            }
+        }
+    }
+    data.status = TestInstanceStatus::Finished;
+    if let Some(err) = failed_msg {
+        data.error_message = Some(err);
+    } else if !accepted {
+        data.error_message = Some("Test did not reach ACCEPT block".to_string());
+    }
+    let nbt = data.to_nbt();
+    if let Some(tid) = blockent::type_of_block(block(st) as u32) {
+        if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) {
+            blockent::upsert_be(ch, pos, tid, Some(nbt.clone()));
+        }
+        let pkt = out::frame(out::block_entity_data(pos, tid, &nbt));
+        g.send_chunk_viewers_dim(dim, cp, &pkt);
+    }
+    rine_protocol::text::Text::tr("test_instance_block.starting", vec![rine_protocol::text::Text::plain(test_label)])
+}
+
+/// Vanilla `ServerGamePacketListenerImpl.handleTestInstanceBlockAction` (`S_TEST_INSTANCE_BLOCK_ACTION = 65`).
+pub fn handle_test_instance_block_action(g: &mut Game, slot: usize, payload: &[u8]) {
+    use crate::game::blocks::test_block::{self, TestInstanceAction, TestInstanceBlockActionPacket, TestInstanceStatus};
+    let Some((dim, is_op)) = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map(|p| (p.dim, p.gamemode == 1 && g.op_level_of(&p.name) >= 2))
+    else {
+        return;
+    };
+    if !is_op {
+        return;
+    }
+    let Some(pkt) = TestInstanceBlockActionPacket::decode(payload) else { return };
+    if !g.dim_world(dim).is_loaded(pkt.pos.x, pkt.pos.z) {
+        return;
+    }
+    let st = g.dim_world(dim).get_block(pkt.pos.x, pkt.pos.y, pkt.pos.z);
+    if !test_block::is_test_instance_block(st) {
+        return;
+    }
+    let cp = ChunkPos::new(pkt.pos.x >> 4, pkt.pos.z >> 4);
+    let mut data = pkt.data;
+    if matches!(
+        pkt.action,
+        TestInstanceAction::Set | TestInstanceAction::Reset | TestInstanceAction::Save | TestInstanceAction::Export | TestInstanceAction::Run
+    ) {
+        if pkt.action == TestInstanceAction::Reset {
+            data.status = TestInstanceStatus::Cleared;
+            data.error_message = None;
+            data.errors.clear();
+            let (lo, hi) = data.structure_bounds(pkt.pos, 0);
+            let sx = (hi.x - lo.x + 1).clamp(0, 48);
+            let sy = (hi.y - lo.y + 1).clamp(0, 48);
+            let sz = (hi.z - lo.z + 1).clamp(0, 48);
+            for dx in 0..sx {
+                for dy in 0..sy {
+                    for dz in 0..sz {
+                        let bp = BlockPos::new(lo.x + dx, lo.y + dy, lo.z + dz);
+                        reset_test_block(g, dim, bp);
+                    }
+                }
+            }
+        }
+        let nbt = data.to_nbt();
+        if let Some(tid) = blockent::type_of_block(block(st) as u32) {
+            if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) {
+                blockent::upsert_be(ch, pkt.pos, tid, Some(nbt.clone()));
+            }
+            let b_pkt = out::frame(out::block_entity_data(pkt.pos, tid, &nbt));
+            g.send_chunk_viewers_dim(dim, cp, &b_pkt);
+        }
+    }
+    match pkt.action {
+        TestInstanceAction::Init | TestInstanceAction::Query => {
+            let status_txt = match &data.test {
+                Some(t) => rine_protocol::text::Text::plain(t.clone()),
+                None => rine_protocol::text::Text::tr("test_instance_block.invalid_test", vec![]),
+            };
+            let size = (data.size != (0, 0, 0)).then_some(data.size);
+            if let Some(p) = g.player(slot) {
+                p.send(test_block::encode_status_packet(&status_txt, size));
+            }
+        }
+        TestInstanceAction::Run => {
+            let msg = run_test_instance_block(g, dim, pkt.pos);
+            if let Some(p) = g.player(slot) {
+                p.send(out::system_chat(&msg, false));
+            }
+        }
+        TestInstanceAction::Reset => {
+            let test_name = data
+                .test
+                .as_deref()
+                .map(|s| rine_protocol::text::Text::plain(s.to_string()))
+                .unwrap_or_else(|| rine_protocol::text::Text::tr("test_instance_block.invalid_test", vec![]));
+            let msg = rine_protocol::text::Text::tr("test_instance_block.reset_success", vec![test_name]);
+            if let Some(p) = g.player(slot) {
+                p.send(out::system_chat(&msg, false));
+            }
+        }
+        _ => {}
+    }
+}

@@ -72,6 +72,7 @@ struct DropItems {
     bamboo: u32,
     nautilus_shell: u32,
     sulfur: u32,
+    wither_skeleton_skull: u32,
 }
 
 fn drop_items() -> &'static DropItems {
@@ -144,6 +145,7 @@ fn drop_items() -> &'static DropItems {
             bamboo: id("bamboo"),
             nautilus_shell: id("nautilus_shell"),
             sulfur: id("gunpowder"),
+            wither_skeleton_skull: id("wither_skeleton_skull"),
         }
     })
 }
@@ -225,6 +227,9 @@ pub fn mob_drops_full_with_looting(
             push_loot(&mut out, rng, d.bone, b);
             if next_int(rng, 3) == 0 {
                 push_loot(&mut out, rng, d.coal, 1);
+            }
+            if killed_by_player && next_f32(rng) < 0.025 + 0.01 * loot as f32 {
+                push(&mut out, d.wither_skeleton_skull, 1);
             }
         }
         "creeper" => {

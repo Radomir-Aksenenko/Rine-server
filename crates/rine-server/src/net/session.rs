@@ -11,10 +11,15 @@ use crate::config::{Config, ResourcePackEntry};
 use crate::net::status::parse_text_or_plain;
 use crate::out::{KnownLinkType, ServerLink};
 use ahash::{AHashMap, AHashSet};
+use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
+use rine_protocol::frame::{encode_frame, packet};
+use rine_protocol::ids::config as cfg_id;
+use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
+use rine_protocol::Writer;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -818,6 +823,219 @@ impl ConnectionThrottler {
 // Dynamic per-server session options (cookies, payloads, pings, pops, transfer)
 // ---------------------------------------------------------------------------
 
+/// Single packed entry in `ClientboundRegistryDataPacket`
+/// (`RegistrySynchronization.PackedRegistryEntry`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryEntryData {
+    pub id: String,
+    pub data: Option<Tag>,
+}
+
+/// Converts a vanilla registry JSON value into a network NBT [`Tag`],
+/// matching Mojang's `JsonOps` -> `NbtOps` conversion.
+pub fn json_to_nbt(val: &serde_json::Value) -> Tag {
+    match val {
+        serde_json::Value::Null => Tag::Compound(Vec::new()),
+        serde_json::Value::Bool(b) => Tag::Byte(if *b { 1 } else { 0 }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if let Ok(i32_val) = i32::try_from(i) {
+                    Tag::Int(i32_val)
+                } else {
+                    Tag::Long(i)
+                }
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i32_val) = i32::try_from(u) {
+                    Tag::Int(i32_val)
+                } else {
+                    Tag::Long(u as i64)
+                }
+            } else {
+                Tag::Double(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => Tag::String(s.clone()),
+        serde_json::Value::Array(arr) => Tag::List(arr.iter().map(json_to_nbt).collect()),
+        serde_json::Value::Object(map) => {
+            let mut fields = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                if !v.is_null() {
+                    fields.push((k.clone(), json_to_nbt(v)));
+                }
+            }
+            Tag::Compound(fields)
+        }
+    }
+}
+
+/// Encodes `ClientboundRegistryDataPacket` (`config::C_REGISTRY_DATA`, id 7)
+/// with per-entry optional network NBT payloads (`has_data = true/false`).
+pub fn encode_registry_data(registry_name: &str, entries: &[RegistryEntryData]) -> BytesMut {
+    packet(cfg_id::C_REGISTRY_DATA, |b| {
+        b.w_str(registry_name);
+        b.w_varint(entries.len() as i32);
+        for e in entries {
+            b.w_str(&e.id);
+            match &e.data {
+                Some(tag) => {
+                    b.w_bool(true);
+                    tag.write_network(b);
+                }
+                None => b.w_bool(false),
+            }
+        }
+    })
+}
+
+fn find_vanilla_data_root() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from("vanilla-data/generated/data"),
+        PathBuf::from("../../vanilla-data/generated/data"),
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vanilla-data/generated/data")),
+    ];
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+fn load_entry_json_tag(data_root: &Path, reg_path: &str, entry_id: &str) -> Option<Tag> {
+    let (ns, path) = entry_id.split_once(':').unwrap_or(("minecraft", entry_id));
+    let file = data_root.join(ns).join(reg_path).join(format!("{path}.json"));
+    let raw = std::fs::read_to_string(file).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(json_to_nbt(&val))
+}
+
+fn scan_datapack_registry_overrides(
+    world_dir: &str,
+    reg_path: &str,
+) -> BTreeMap<String, Tag> {
+    let mut out = BTreeMap::new();
+    let dp_root = Path::new(world_dir).join("datapacks");
+    let Ok(packs) = std::fs::read_dir(&dp_root) else {
+        return out;
+    };
+    let mut pack_dirs: Vec<PathBuf> = packs
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    pack_dirs.sort();
+    for pack in pack_dirs {
+        let data_dir = pack.join("data");
+        let Ok(namespaces) = std::fs::read_dir(&data_dir) else {
+            continue;
+        };
+        for ns_entry in namespaces.flatten() {
+            let ns_path = ns_entry.path();
+            if !ns_path.is_dir() {
+                continue;
+            }
+            let Some(ns) = ns_entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let reg_dir = ns_path.join(reg_path);
+            if !reg_dir.is_dir() {
+                continue;
+            }
+            collect_json_tags_recursive(&reg_dir, &reg_dir, &ns, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_json_tags_recursive(
+    base: &Path,
+    dir: &Path,
+    ns: &str,
+    out: &mut BTreeMap<String, Tag>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_json_tags_recursive(base, &p, ns, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            let Ok(rel) = p.strip_prefix(base) else { continue };
+            let rel_str = rel.with_extension("").to_string_lossy().replace('\\', "/");
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    out.insert(format!("{ns}:{rel_str}"), json_to_nbt(&val));
+                }
+            }
+        }
+    }
+}
+
+/// Builds `C_REGISTRY_DATA` + `C_UPDATE_TAGS` configuration frames matching
+/// Vanilla `SynchronizeRegistriesTask` and `RegistrySynchronization.packRegistries`:
+/// - When `client_has_core` is `true`: built-in vanilla entries omit NBT (`has_data = false`),
+///   while any datapack-overridden or custom entries include full NBT (`has_data = true`).
+/// - When `client_has_core` is `false` (e.g. client sent empty `select_known_packs`):
+///   EVERY entry in every synced registry is serialized with full NBT (`has_data = true`).
+pub fn build_registry_config_frames(
+    threshold: i32,
+    world_dir: Option<&str>,
+    client_has_core: bool,
+    extra_entries: &[(String, Vec<RegistryEntryData>)],
+) -> Vec<Bytes> {
+    let data = rine_data::get();
+    let vanilla_root = if !client_has_core { find_vanilla_data_root() } else { None };
+    let mut blob = BytesMut::with_capacity(if client_has_core { 64 * 1024 } else { 256 * 1024 });
+
+    for (&reg_name, reg) in rine_data::registry::SYNCED.iter().zip(&data.registries.synced) {
+        let reg_path = reg_name.strip_prefix("minecraft:").unwrap_or(reg_name);
+        let dp_overrides = world_dir
+            .map(|w| scan_datapack_registry_overrides(w, reg_path))
+            .unwrap_or_default();
+
+        let mut entries: Vec<RegistryEntryData> = Vec::with_capacity(reg.entries.len() + dp_overrides.len());
+        let mut seen: AHashSet<String> = AHashSet::with_capacity(reg.entries.len());
+
+        for e in &reg.entries {
+            seen.insert(e.clone());
+            let tag = if let Some(dp_tag) = dp_overrides.get(e) {
+                Some(dp_tag.clone())
+            } else if !client_has_core {
+                vanilla_root
+                    .as_deref()
+                    .and_then(|root| load_entry_json_tag(root, reg_path, e))
+                    .or_else(|| Some(Tag::Compound(Vec::new())))
+            } else {
+                None
+            };
+            entries.push(RegistryEntryData { id: e.clone(), data: tag });
+        }
+
+        // Custom datapack entries not present in vanilla core always serialize with NBT.
+        for (id, tag) in dp_overrides {
+            if seen.insert(id.clone()) {
+                entries.push(RegistryEntryData { id, data: Some(tag) });
+            }
+        }
+        // Programmatic / test custom registry entries.
+        for (target_reg, extra) in extra_entries {
+            if target_reg == reg_name {
+                for item in extra {
+                    if let Some(existing) = entries.iter_mut().find(|e| e.id == item.id) {
+                        existing.data = item.data.clone();
+                    } else {
+                        entries.push(item.clone());
+                    }
+                }
+            }
+        }
+
+        let p = encode_registry_data(reg_name, &entries);
+        blob.extend_from_slice(&encode_frame(&p, threshold).0);
+    }
+
+    let tags = data.registries.tags_payload();
+    let p = packet(cfg_id::C_UPDATE_TAGS, |b| b.w_slice(&tags));
+    blob.extend_from_slice(&encode_frame(&p, threshold).0);
+    vec![blob.freeze()]
+}
+
 /// Optional session hooks attached to `NetServices` for login/configuration
 /// custom queries, cookies, custom plugin payloads, pings, post effects,
 /// dialogs, resource pack pops, chat reset, and config transfers.
@@ -835,6 +1053,7 @@ pub struct SessionOptions {
     pub config_post_effects: Option<Vec<String>>,
     pub config_show_dialogs: Vec<rine_protocol::nbt::Tag>,
     pub config_clear_dialog: bool,
+    pub custom_registry_entries: Vec<(String, Vec<RegistryEntryData>)>,
 }
 
 #[cfg(test)]
@@ -968,5 +1187,35 @@ mod tests {
         assert!(th.allow_unexempt(ip, t0));
         assert!(!th.allow_unexempt(ip, t0), "4th connection in window must be throttled");
         assert!(th.allow_unexempt(ip, t0 + Duration::from_secs(6)), "allowed after window expires");
+    }
+
+    #[test]
+    fn registry_data_serializes_nbt_entries_and_json_conversion() {
+        let j = serde_json::json!({
+            "has_ceiling": false,
+            "min_y": -64,
+            "ambient_light": 0.0,
+            "infiniburn": "#minecraft:infiniburn_overworld",
+            "effects": ["a", "b"]
+        });
+        let tag = json_to_nbt(&j);
+        let pkt = encode_registry_data(
+            "minecraft:dimension_type",
+            &[
+                RegistryEntryData { id: "minecraft:overworld".into(), data: None },
+                RegistryEntryData { id: "mypack:custom_dim".into(), data: Some(tag.clone()) },
+            ],
+        );
+        let mut r = rine_protocol::Reader::new(&pkt);
+        assert_eq!(r.varint().unwrap(), cfg_id::C_REGISTRY_DATA);
+        assert_eq!(r.string(32767).unwrap(), "minecraft:dimension_type");
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.string(32767).unwrap(), "minecraft:overworld");
+        assert!(!r.bool().unwrap());
+        assert_eq!(r.string(32767).unwrap(), "mypack:custom_dim");
+        assert!(r.bool().unwrap());
+        let decoded = rine_protocol::nbt::read::read_network(&mut r).unwrap().expect("nbt tag");
+        assert_eq!(decoded, tag);
+        assert_eq!(r.remaining(), 0);
     }
 }

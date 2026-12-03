@@ -50,7 +50,7 @@ fn test_game(tag: &str) -> (Game, usize, tokio::sync::mpsc::UnboundedReceiver<Ou
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
     let (_in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
     let _ = shared.new_players.send(NewPlayer {
-        uuid: offline_uuid("dimtester"),
+        uuid: offline_uuid(&format!("dimtester-{tag}")),
         name: "dimtester".to_string(),
         properties: Vec::new(),
         info: ClientInfo { view_distance: 2, ..Default::default() },

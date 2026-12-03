@@ -38,7 +38,36 @@ pub(crate) fn setup(tag: &str) -> Game {
     g
 }
 
-fn origin(g: &Game) -> BlockPos {
+pub(crate) fn add_test_player(g: &mut Game, name: &str, pos: [f64; 3]) -> usize {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<crate::net::Out>();
+    let (in_tx, in_rx) = crossbeam_channel::unbounded::<bytes::BytesMut>();
+    let _ = g.shared.new_players.send(crate::net::NewPlayer {
+        uuid: crate::net::offline_uuid(name),
+        name: name.to_string(),
+        properties: Vec::new(),
+        info: crate::net::ClientInfo { view_distance: 2, ..Default::default() },
+        addr: "127.0.0.1:1".parse().unwrap(),
+        inbound: in_rx,
+        outbound: tx,
+        alive: Arc::new(AtomicBool::new(true)),
+        backlog: Arc::new(AtomicUsize::new(0)),
+        saved: None,
+    });
+    // Keep both channels alive across `g.do_tick()` so neither outbound nor inbound disconnects the player.
+    std::mem::forget((rx, in_tx));
+    g.do_tick();
+    let slot = g.players.iter().enumerate().rev().find_map(|(i, o)| o.as_ref().filter(|p| p.name == name).map(|_| i)).unwrap();
+    if let Some(p) = g.player(slot) {
+        p.pos = pos;
+        p.gamemode = 0;
+        p.client_loaded = true;
+        p.client_loaded_timeout = 0;
+        p.spawn_invulnerable_time = 0;
+    }
+    slot
+}
+
+pub(crate) fn origin(g: &Game) -> BlockPos {
     BlockPos::new(g.spawn[0] as i32 - 8, 200, g.spawn[2] as i32 - 8)
 }
 
@@ -659,6 +688,8 @@ fn skull_redstone_power_and_copper_statue_pose_comparator_reanimate() {
         can_eat: false,
         other: 0,
         sign: Default::default(),
+        compost_override: -1,
+        transformer_override: -1,
     };
     for expected in [2u8, 3, 4, 1] {
         let res = super::blocks_use(&mut g, slot, statue_pos, &empty_ctx, super::UseStep::Block);
@@ -716,6 +747,8 @@ fn shelf_single_swap_powered_chain_hotbar_swap_and_comparator() {
         can_eat: false,
         other: 0,
         sign: Default::default(),
+        compost_override: -1,
+        transformer_override: -1,
     };
     let res = super::blocks_use(&mut g, slot, s0, &ctx, super::UseStep::Block);
     assert!(matches!(res, crate::game::blocks::Res::Done(_)));
@@ -773,6 +806,8 @@ fn decorated_pot_insert_comparator_and_projectile_shatter() {
         can_eat: false,
         other: 0,
         sign: Default::default(),
+        compost_override: -1,
+        transformer_override: -1,
     };
     let res = super::blocks_use(&mut g, slot, ppos, &ctx, super::UseStep::Block);
     assert!(matches!(res, crate::game::blocks::Res::Done(_)));
@@ -1001,6 +1036,8 @@ fn scaffolding_extension_and_snow_push_entities_up_and_neighbors_and_buckets() {
         can_eat: false,
         other: 0,
         sign: Default::default(),
+        compost_override: -1,
+        transformer_override: -1,
     };
     let res = super::blocks_use(&mut g, slot, base, &uctx, super::UseStep::Block);
     assert!(matches!(res, crate::game::blocks::Res::Done(_)));
@@ -1085,9 +1122,10 @@ fn creaking_heart_night_awake_spawn_comparator_and_resin_spread() {
     let mut g = setup("creaking_heart");
     let o = origin(&g);
     let hpos = o.offset(0, 2, 0);
-    // Solid floor around the heart (origin is at y=200 in open air) so creaking spawn finds valid ground.
-    for dx in -8..=8 {
-        for dz in -8..=8 {
+    // Solid floor across the full 33x33 creaking spawn search box (`find_creaking_spawn`: -16..=16)
+    // so creaking spawn finds valid ground deterministically.
+    for dx in -16..=16 {
+        for dz in -16..=16 {
             put(&mut g, o.offset(dx, -1, dz), "stone");
         }
     }
@@ -1186,6 +1224,8 @@ fn beehive_tick_nectar_honey_campfire_sedation_and_sapling_nest() {
         can_eat: false,
         other: 0,
         sign: Default::default(),
+        compost_override: -1,
+        transformer_override: -1,
     };
     let bee_ty = rine_data::get().entities.id("minecraft:bee").unwrap() as u16;
     let bees_before = g.entities.list.iter().filter(|e| !e.removed && e.ty == bee_ty).count();
@@ -1297,12 +1337,27 @@ fn piston_moves_entities_slime_bounce_and_honey_carry() {
 #[test]
 fn hopper_ejects_into_and_sucks_from_chest_and_hopper_minecart() {
     let mut g = setup("hopper_minecarts");
-    // Use isolated Y=215 so global blockinv state does not collide with parallel tests
-    let o = BlockPos::new(g.spawn[0] as i32 + 12, 215, g.spawn[2] as i32 + 12);
+    // Use an isolated dedicated chunk so global blockinv state never collides with parallel tests
+    let cp = rine_world::ChunkPos::new(139, 139);
+    let mut ch = rine_world::Chunk::new(cp);
+    ch.finish_bulk();
+    g.world.chunks.insert(
+        cp,
+        crate::game::world::ChunkSlot {
+            chunk: Box::new(ch),
+            frame: None,
+            forget_frame: None,
+            viewers: Vec::new(),
+            idle_since: 0,
+            uid: 1,
+        },
+    );
+    let o = BlockPos::new(cp.x * 16 + 2, 215, cp.z * 16 + 2);
 
-    // 1. Hopper pointing east ejects into chest_minecart sitting at hopper.offset(1, 0, 0)
+    // 1. Hopper pointing east ejects into chest_minecart resting on solid floor at hopper.offset(1, 0, 0)
     let hpos = o.offset(0, 2, 0);
     let cpos = o.offset(1, 2, 0);
+    put(&mut g, cpos.offset(0, -1, 0), "stone");
     put(&mut g, hpos, "hopper[facing=east,enabled=true]");
     ticks(&mut g, 1);
     let stick_id = crate::game::blocks::item_id("stick");
@@ -1318,10 +1373,11 @@ fn hopper_ejects_into_and_sucks_from_chest_and_hopper_minecart() {
         [cpos.x as f64 + 0.5, cpos.y as f64 + 0.1, cpos.z as f64 + 0.5],
     );
     ticks(&mut g, 10);
-    let cm_tag = g.ent_meta.get(&cm_eid).and_then(|m| m.extra.as_ref()).and_then(|t| t.get("Items")).cloned();
-    assert!(cm_tag.is_some(), "hopper must eject stick into adjacent chest_minecart");
-    let decoded = crate::game::blockent::items_from_tag(cm_tag.as_ref().unwrap(), 27);
-    assert!(decoded.iter().any(|st| !st.is_empty() && st.item == stick_id && st.count == 1));
+    let decoded = crate::game::containers::entity_store_items(cm_eid, 27);
+    assert!(
+        decoded.iter().any(|st| !st.is_empty() && st.item == stick_id && st.count == 1),
+        "hopper must eject stick into adjacent chest_minecart"
+    );
 
     // 2. Hopper below a hopper_minecart sucks item down from the minecart
     let hpos2 = o.offset(5, 1, 0);
@@ -1338,13 +1394,200 @@ fn hopper_ejects_into_and_sucks_from_chest_and_hopper_minecart() {
     );
     let mut hm_items = vec![crate::stack::Stack::EMPTY; 5];
     hm_items[0] = crate::stack::Stack::new(coal_id, 1);
-    let mut extra = rine_protocol::nbt::Tag::compound();
-    crate::game::blockent::put(&mut extra, "Items", crate::game::blockent::items_tag(&hm_items));
-    g.ent_meta.entry(hm_eid).or_default().extra = Some(extra);
+    crate::game::containers::set_entity_store_items(hm_eid, hm_items);
     ticks(&mut g, 10);
     let sucked = crate::game::containers::block_items(hpos2).unwrap_or_default();
     assert!(
         sucked.iter().any(|st| !st.is_empty() && st.item == coal_id && st.count == 1),
         "hopper must suck coal from hopper_minecart above"
     );
+    let _ = crate::game::blockinv::snapshot_and_forget_chunk(cp);
+}
+
+#[test]
+fn sculk_catalyst_blooms_consumes_xp_and_spreads_sculk() {
+    let mut g = setup("sculk_cat");
+    let o = origin(&g);
+    let dim = rine_world::DimensionId::Overworld;
+    // Stone platform beneath catalyst for sculk spread
+    for dx in -4..=4 {
+        for dz in -4..=4 {
+            put(&mut g, o.offset(dx, 0, dz), "stone");
+            put(&mut g, o.offset(dx, 1, dz), "air");
+        }
+    }
+    let cat_pos = o.offset(0, 1, 0);
+    put(&mut g, cat_pos, "sculk_catalyst[bloom=false]");
+    ticks(&mut g, 1);
+
+    let die_pos = [o.x as f64 + 1.5, o.y as f64 + 1.0, o.z as f64 + 0.5];
+    let consumed = super::on_entity_die_near_catalyst(&mut g, dim, die_pos, 25, None, None);
+    assert!(consumed, "sculk_catalyst within 8 blocks must consume entity death XP");
+    assert!(
+        crate::game::blocks::props::getb(get_at(&g, cat_pos), crate::game::blocks::props::Pr::Bloom),
+        "catalyst must enter bloom=true state immediately"
+    );
+
+    // Tick 15 times: bloom clears after 8 ticks and cursors spread sculk/sculk_vein
+    ticks(&mut g, 15);
+    assert!(
+        !crate::game::blocks::props::getb(get_at(&g, cat_pos), crate::game::blocks::props::Pr::Bloom),
+        "catalyst bloom must clear after 8 ticks"
+    );
+    let mut sculk_placed = 0usize;
+    for dx in -4..=4 {
+        for dy in 0..=2 {
+            for dz in -4..=4 {
+                let name = rine_data::get().blocks.block_of(get_at(&g, o.offset(dx, dy, dz))).name.as_str();
+                if name == "minecraft:sculk" || name == "minecraft:sculk_vein" {
+                    sculk_placed += 1;
+                }
+            }
+        }
+    }
+    assert!(sculk_placed > 0, "sculk_catalyst cursors must convert stone/place sculk_vein");
+}
+
+#[test]
+fn test_block_and_test_instance_block_runtime() {
+    let mut g = setup("test_blk");
+    let o = origin(&g);
+    let dim = rine_world::DimensionId::Overworld;
+    let start_pos = o.offset(0, 1, 0);
+    let lamp_pos = o.offset(1, 1, 0);
+    put(&mut g, start_pos, "test_block[mode=start]");
+    put(&mut g, lamp_pos, "redstone_lamp[lit=false]");
+    ticks(&mut g, 1);
+
+    // Triggering START mode emits 1-tick signal=15 and lights adjacent lamp
+    assert!(super::trigger_test_block(&mut g, dim, start_pos));
+    ticks(&mut g, 1);
+    assert!(on(get_at(&g, lamp_pos), P::Lit), "START test_block must emit redstone signal 15 on trigger");
+
+    // After pulse expires, lamp turns off (after 4-tick lamp delay)
+    ticks(&mut g, 6);
+    assert!(!on(get_at(&g, lamp_pos), P::Lit), "START test_block 1-tick pulse must expire");
+
+    // TestInstanceBlock run resets/triggers START test_block inside its bounding box
+    let inst_pos = o.offset(0, 0, -1);
+    put(&mut g, inst_pos, "test_instance_block");
+    let mut inst = crate::game::blocks::test_block::TestInstanceData::default();
+    inst.size = (3, 3, 3);
+    inst.test = Some("minecraft:always_pass".to_string());
+    let cp = rine_world::ChunkPos::new(inst_pos.x >> 4, inst_pos.z >> 4);
+    if let Some(tid) = crate::game::blockent::type_of_block(block(get_at(&g, inst_pos)) as u32) {
+        if let Some(cs) = g.world.chunks.get_mut(&cp) {
+            crate::game::blockent::upsert_be(&mut cs.chunk, inst_pos, tid, Some(inst.to_nbt()));
+        }
+    }
+    let msg = super::run_test_instance_block(&mut g, dim, inst_pos);
+    assert!(matches!(msg.content, rine_protocol::text::Content::Translate { .. }));
+}
+
+#[test]
+fn experimental_redstone_evaluator_drives_wire_power() {
+    let mut g = setup("exp_rs");
+    g.world.redstone.experimental_redstone = true;
+    let o = origin(&g);
+    for x in 0..=8 {
+        put(&mut g, o.offset(x, 0, 0), "stone");
+        put(&mut g, o.offset(x, 1, 0), if x == 0 { "redstone_block" } else { "redstone_wire" });
+    }
+    ticks(&mut g, 2);
+    for x in 1..=8 {
+        let pwr = get(get_at(&g, o.offset(x, 1, 0)), P::Power) as i32;
+        assert_eq!(pwr, 16 - x, "experimental evaluator wire power at x={x}");
+    }
+}
+
+#[test]
+fn game_events_trigger_sculk_sensor() {
+    let mut g = setup("sculk_ev");
+    let o = origin(&g);
+    let dim = rine_world::DimensionId::Overworld;
+    let sensor = o.offset(0, 1, 0);
+    let lever = o.offset(2, 1, 0);
+    put(&mut g, o.offset(0, 0, 0), "stone");
+    put(&mut g, o.offset(2, 0, 0), "stone");
+    put(&mut g, sensor, "sculk_sensor");
+    put(&mut g, lever, "lever[face=floor,facing=north,powered=false]");
+    ticks(&mut g, 2);
+
+    // Pull lever via redstone engine -> emits BlockActivate GameEvent -> sensor activates
+    assert!(super::use_block_dim(&mut g, dim, lever, NORTH));
+    ticks(&mut g, 6);
+    let phase = rine_data::get().blocks.get_prop(get_at(&g, sensor), "sculk_sensor_phase");
+    assert_eq!(phase, Some("active"), "sculk_sensor must activate on lever BlockActivate game event");
+}
+
+#[test]
+fn block_and_redstone_custom_stats_are_awarded() {
+    let mut g = setup("blk_stats");
+    let o = origin(&g);
+    let dim = rine_world::DimensionId::Overworld;
+    let slot = add_test_player(&mut g, "StatTester", [o.x as f64 + 0.5, o.y as f64 + 1.0, o.z as f64 + 2.5]);
+    let peid = g.player(slot).unwrap().eid;
+
+    // 1. NoteBlock tune (right click) & play (left click)
+    let note_pos = o.offset(0, 1, 0);
+    put(&mut g, note_pos, "note_block");
+    ticks(&mut g, 1);
+    let note_st = get_at(&g, note_pos);
+    assert!(super::use_block(&mut g, slot, note_pos, note_st));
+    crate::game::blocks::dig::player_action(&mut g, slot, 0, note_pos, NORTH, 1);
+    assert_eq!(g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::TUNE_NOTEBLOCK)), 1);
+    assert_eq!(g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::PLAY_NOTEBLOCK)), 1);
+
+    // 2. Target hit stat
+    super::award_target_hit_for_shooter(&mut g, peid);
+    assert_eq!(g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::TARGET_HIT)), 1);
+
+    // 3. Bell ring + Flower pot + Cauldron fill/use via GameLvl actor (with stone floor below so
+    //    support-checked blocks like `flower_pot` stay intact on neighbor updates)
+    for dx in 0..=3 {
+        put(&mut g, o.offset(dx, 0, 0), "stone");
+    }
+    let bell_pos = o.offset(1, 1, 0);
+    put(&mut g, bell_pos, "bell[attachment=floor,facing=north]");
+    let pot_pos = o.offset(2, 1, 0);
+    put(&mut g, pot_pos, "flower_pot");
+    let caul_pos = o.offset(3, 1, 0);
+    put(&mut g, caul_pos, "cauldron");
+    ticks(&mut g, 1);
+
+    let wb = crate::game::blocks::item_id("water_bucket");
+    let eb = crate::game::blocks::item_id("bucket");
+    let poppy = crate::game::blocks::item_id("poppy");
+    let mut rng = crate::game::blocks::Rng::new(7);
+    super::with_engine_dim(&mut g, dim, Some(slot), |rs, l| {
+        let mut ctx = crate::game::blocks::UseCtx {
+            item: 0,
+            count: 0,
+            damage: 0,
+            main_hand: true,
+            creative: false,
+            sneaking: false,
+            face: NORTH,
+            cursor: (0.5, 0.4, 0.5),
+            yaw: 0.0,
+            pos: [o.x as f64 + 0.5, o.y as f64 + 1.0, o.z as f64 + 2.5],
+            can_eat: false,
+            other: 0,
+            sign: crate::game::blocks::signs::SignSnap::default(),
+            compost_override: -1,
+            transformer_override: -1,
+        };
+        let _ = crate::game::blocks::uses::use_without_item(rs, l, super::engine::Lvl::get(l, bell_pos), bell_pos, &ctx, &mut rng);
+        ctx.item = poppy;
+        ctx.count = 1;
+        let _ = crate::game::blocks::uses::use_item_on(rs, l, super::engine::Lvl::get(l, pot_pos), pot_pos, &ctx, &mut rng);
+        ctx.item = wb;
+        let _ = crate::game::blocks::cauldron::use_item_on(rs, l, super::engine::Lvl::get(l, caul_pos), caul_pos, &ctx, &mut rng);
+        ctx.item = eb;
+        let _ = crate::game::blocks::cauldron::use_item_on(rs, l, super::engine::Lvl::get(l, caul_pos), caul_pos, &ctx, &mut rng);
+    });
+    assert_eq!(g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::BELL_RING)), 1);
+    assert_eq!(g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::POT_FLOWER)), 1);
+    assert_eq!(g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::FILL_CAULDRON)), 1);
+    assert_eq!(g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::USE_CAULDRON)), 1);
 }

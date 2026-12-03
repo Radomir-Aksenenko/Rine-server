@@ -216,6 +216,11 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     for (res_item, ings, n) in &fx.crafted {
         g.check_recipe_crafted_advancements(slot, *res_item, &ings[..(*n as usize)]);
     }
+    for &(res_item, count) in &fx.crafted_counts {
+        if count > 0 {
+            g.award_stat(slot, crate::stats::StatKey::crafted(res_item), count);
+        }
+    }
 
     match lay {
         Lay::Table => {
@@ -229,7 +234,7 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
                 o.grid[1] = if stonecut_input_changed { Stack::EMPTY } else { after.get(1).cloned().unwrap_or(Stack::EMPTY) };
             }
         }
-        Lay::Store { .. } => {
+        Lay::Store { .. } | Lay::Mount { .. } => {
             if after != container {
                 write_src(&mut st, src, &after);
                 notify_viewers(g, &mut st, slot, src);
@@ -240,11 +245,13 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
         }
         Lay::Furnace(_) => {
             let mut pop_xp = 0.0f32;
+            let mut smelted_stat: Option<(u32, i32)> = None;
             if let Src::One(dp @ (fdim, pos)) = src {
                 if let Some(f) = st.furnaces.get_mut(&dp) {
                     if after.len() >= 3 && container.len() >= 3 && after[2].count < container[2].count {
                         pop_xp = f.stored_xp;
                         f.stored_xp = 0.0;
+                        smelted_stat = Some((container[2].item, container[2].count - after[2].count));
                     }
                     f.items.clone_from_slice(&after);
                     f.sent_items = f.items.clone();
@@ -254,6 +261,9 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
                     notify_viewers(g, &mut st, slot, src);
                     super::redstone::container_changed(g.dim_world_mut(fdim), pos);
                 }
+            }
+            if let Some((item_id, cnt)) = smelted_stat {
+                g.award_stat(slot, crate::stats::StatKey::crafted(item_id), cnt);
             }
             if pop_xp > 0.0 {
                 let pinfo = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.pos));
@@ -315,6 +325,10 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     }
     drop(st);
     if stonecut_crafted {
+        if let Some(res) = container.get(1).filter(|s| !s.is_empty()) {
+            let took = (container.first().map_or(0, |s| s.count) - after.first().map_or(0, |s| s.count)).max(1);
+            g.award_stat(slot, crate::stats::StatKey::crafted(res.item), res.count * took);
+        }
         if let Some((sdim, pos)) = stonecut_pos {
             super::track::sound_near_dim(
                 g,
@@ -631,26 +645,44 @@ pub fn open_block(g: &mut Game, slot: usize, pos: BlockPos, state: u16) -> bool 
             blockinv::lid_in(g, ldim, b, before[i], after[i]);
         }
     }
-    if lay == Lay::Anvil {
-        g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_ANVIL, 1);
-    }
-    if lay == Lay::BrewingStand {
-        g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_BREWINGSTAND, 1);
-    }
-    if lay == Lay::Grindstone {
-        g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_GRINDSTONE, 1);
-    }
-    if lay == Lay::Smithing {
-        g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_SMITHING_TABLE, 1);
-    }
-    if lay == Lay::Beacon {
-        g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_BEACON, 1);
-    }
-    if lay == Lay::Loom {
-        g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_LOOM, 1);
-    }
-    if lay == Lay::Cartography {
-        g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_CARTOGRAPHY_TABLE, 1);
+    let block_short = {
+        let name = &rine_data::get().blocks.block_of(state).name;
+        name.strip_prefix("minecraft:").unwrap_or(name)
+    };
+    match lay {
+        Lay::Anvil => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_ANVIL, 1),
+        Lay::BrewingStand => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_BREWINGSTAND, 1),
+        Lay::Grindstone => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_GRINDSTONE, 1),
+        Lay::Smithing => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_SMITHING_TABLE, 1),
+        Lay::Beacon => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_BEACON, 1),
+        Lay::Loom => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_LOOM, 1),
+        Lay::Cartography => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_CARTOGRAPHY_TABLE, 1),
+        Lay::Table => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_CRAFTING_TABLE, 1),
+        Lay::Stonecutter(_) => g.award_custom_stat(slot, crate::stats::custom::INTERACT_WITH_STONECUTTER, 1),
+        Lay::Furnace(_) => {
+            let st_id = match block_short {
+                "blast_furnace" => crate::stats::custom::INTERACT_WITH_BLAST_FURNACE,
+                "smoker" => crate::stats::custom::INTERACT_WITH_SMOKER,
+                _ => crate::stats::custom::INTERACT_WITH_FURNACE,
+            };
+            g.award_custom_stat(slot, st_id, 1);
+        }
+        Lay::Store { .. } => {
+            if let Some(st_id) = match block_short {
+                "ender_chest" => Some(crate::stats::custom::OPEN_ENDERCHEST),
+                "trapped_chest" => Some(crate::stats::custom::TRIGGER_TRAPPED_CHEST),
+                "barrel" => Some(crate::stats::custom::OPEN_BARREL),
+                "hopper" => Some(crate::stats::custom::INSPECT_HOPPER),
+                "dropper" => Some(crate::stats::custom::INSPECT_DROPPER),
+                "dispenser" => Some(crate::stats::custom::INSPECT_DISPENSER),
+                b if b.ends_with("shulker_box") => Some(crate::stats::custom::OPEN_SHULKER_BOX),
+                b if b.ends_with("chest") => Some(crate::stats::custom::OPEN_CHEST),
+                _ => None,
+            } {
+                g.award_custom_stat(slot, st_id, 1);
+            }
+        }
+        _ => {}
     }
     super::redstone::viewers_changed(g.dim_world_mut(dim), pos);
     if let Src::Two(a, b) = src {
@@ -1174,7 +1206,7 @@ fn menu_block_valid(g: &Game, o: &Open) -> bool {
             }
             Src::Virtual(_) | Src::None | Src::Entity(_) => true,
         },
-        Lay::Inv | Lay::Merchant(_) => true,
+        Lay::Inv | Lay::Merchant(_) | Lay::Mount { .. } => true,
     }
 }
 
@@ -2049,6 +2081,15 @@ pub enum Fk {
     Blast,
 }
 
+/// Mount inventory kind (`HorseInventoryMenu` / `NautilusInventoryMenu` / `AbstractMountInventoryMenu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountInvKind {
+    Horse,
+    Llama,
+    Nautilus,
+    HappyGhast,
+}
+
 /// Window layout. Slot numbers are the vanilla ones of each menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lay {
@@ -2059,6 +2100,9 @@ pub enum Lay {
     /// A plain slot container of `n` slots (chest 27, double chest 54,
     /// dispenser / dropper 9, hopper 5); `shulker` rejects shulker boxes.
     Store { n: u8, shulker: bool },
+    /// Mount inventory (`HorseInventoryMenu` / `NautilusInventoryMenu`): slot 0 saddle/harness,
+    /// slot 1 armor/carpet, slots `2..2+columns*3` chest slots, followed by 36 player inv slots.
+    Mount { columns: u8, kind: MountInvKind },
     Furnace(Fk),
     /// Stonecutter (`StonecutterMenu`): slot 0 input, slot 1 result, selected recipe index (`-1` none).
     Stonecutter(i32),
@@ -2092,6 +2136,7 @@ impl Lay {
         match self {
             Lay::Inv | Lay::Table | Lay::Crafter(_) => 46,
             Lay::Store { n, .. } => n as usize + 36,
+            Lay::Mount { columns, .. } => 2 + (columns as usize) * 3 + 36,
             Lay::Furnace(_) | Lay::Merchant(_) | Lay::Anvil | Lay::Grindstone | Lay::Cartography => 39,
             Lay::Smithing | Lay::Loom => 40,
             Lay::Stonecutter(_) | Lay::Enchanting => 38,
@@ -2119,7 +2164,7 @@ impl Lay {
             Lay::Smithing | Lay::Loom => Some(3),
             Lay::Stonecutter(_) => Some(1),
             Lay::Crafter(_) => Some(45),
-            Lay::Store { .. } | Lay::Lectern | Lay::Enchanting | Lay::BrewingStand | Lay::Beacon => None,
+            Lay::Store { .. } | Lay::Mount { .. } | Lay::Lectern | Lay::Enchanting | Lay::BrewingStand | Lay::Beacon => None,
         }
     }
     fn craft(self) -> bool {
@@ -2142,6 +2187,7 @@ impl Lay {
             Lay::Inv => 0,
             Lay::Table | Lay::Crafter(_) => 9,
             Lay::Store { n, .. } => n as usize,
+            Lay::Mount { columns, .. } => 2 + (columns as usize) * 3,
             Lay::Furnace(_) | Lay::Merchant(_) | Lay::Anvil | Lay::Grindstone | Lay::Cartography => 3,
             Lay::Smithing | Lay::Loom => 4,
             Lay::Stonecutter(_) | Lay::Enchanting => 2,
@@ -2155,6 +2201,10 @@ impl Lay {
             Lay::Inv => Some(i),
             Lay::Table => (9..=44).contains(&i).then(|| i + 1),
             Lay::Store { n, .. } => (9..=44).contains(&i).then(|| i - 9 + n as usize),
+            Lay::Mount { columns, .. } => {
+                let n = 2 + (columns as usize) * 3;
+                (9..=44).contains(&i).then(|| i - 9 + n)
+            }
             Lay::Furnace(_) | Lay::Merchant(_) | Lay::Anvil | Lay::Grindstone | Lay::Cartography => (9..=44).contains(&i).then(|| i - 6),
             Lay::Smithing | Lay::Loom => (9..=44).contains(&i).then(|| i - 5),
             Lay::Stonecutter(_) | Lay::Enchanting => (9..=44).contains(&i).then(|| i - 7),
@@ -2170,6 +2220,10 @@ impl Lay {
             Lay::Inv => Some(w),
             Lay::Table => (10..46).contains(&w).then(|| w - 1),
             Lay::Store { n, .. } => (n as usize..n as usize + 36).contains(&w).then(|| w - n as usize + 9),
+            Lay::Mount { columns, .. } => {
+                let n = 2 + (columns as usize) * 3;
+                (n..n + 36).contains(&w).then(|| w - n + 9)
+            }
             Lay::Furnace(_) | Lay::Merchant(_) | Lay::Anvil | Lay::Grindstone | Lay::Cartography => (3..39).contains(&w).then(|| w + 6),
             Lay::Smithing | Lay::Loom => (4..40).contains(&w).then(|| w + 5),
             Lay::Stonecutter(_) | Lay::Enchanting => (2..38).contains(&w).then(|| w + 7),
@@ -2284,6 +2338,9 @@ pub(super) struct State {
     pub(super) changed_buf: Vec<DimPos>,
     /// Ender chest contents per player.
     pub(super) ender: AHashMap<Uuid, Vec<Stack>>,
+    /// Entity container & mount inventories (`chest_minecart`, `hopper_minecart`, `chest_boat`,
+    /// `copper_golem`, `horse`/`donkey`/`mule`/`llama`/`nautilus`/`happy_ghast`) by entity id.
+    pub(super) entity_stores: AHashMap<i32, Vec<Stack>>,
     /// Virtual generic_9x1..9x6 store contents per player slot.
     pub(super) virtual_stores: AHashMap<usize, Vec<Stack>>,
     /// Containers changed since their block entity NBT was last written.
@@ -2517,6 +2574,8 @@ pub struct Fx {
     pub sound: Option<crate::item_use::bundle::BundleSound>,
     /// Crafted `(result_item, non_empty_ingredient_items, count)` for `RecipeCraftedTrigger`.
     pub crafted: Vec<(u32, [u32; 9], u8)>,
+    /// Crafted `(result_item, result_stack_count)` for `Stats.ITEM_CRAFTED`.
+    pub crafted_counts: Vec<(u32, i32)>,
 }
 
 /// Comparator reading of a stored container (vanilla
@@ -2603,9 +2662,18 @@ pub fn jukebox_playing_in(dim: DimensionId, pos: BlockPos) -> bool {
     st.jukeboxes.get(&(dim, pos)).is_some_and(Jukebox::is_playing)
 }
 
+#[cfg(not(test))]
 pub(super) fn lock_state() -> MutexGuard<'static, State> {
     static STATE: OnceLock<Mutex<State>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(State::default())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(super) fn lock_state() -> MutexGuard<'static, State> {
+    thread_local! {
+        static STATE: &'static Mutex<State> = Box::leak(Box::new(Mutex::new(State::default())));
+    }
+    STATE.with(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Players with a store window on the block at `dp` (both halves count
@@ -2649,6 +2717,7 @@ fn container_items(st: &State, lay: Lay, src: Src, grid: &[Stack; 9]) -> Vec<Sta
         Lay::Smithing | Lay::Loom => vec![grid[0].clone(), grid[1].clone(), grid[2].clone(), grid[3].clone()],
         Lay::Beacon => vec![grid[0].clone()],
         Lay::Store { n, .. } => read_src(st, src, n as usize),
+        Lay::Mount { columns, .. } => read_src(st, src, 2 + (columns as usize) * 3),
         Lay::Furnace(_) => match src {
             Src::One(dp) => st.furnaces.get(&dp).map_or_else(|| vec![Stack::EMPTY; 3], |f| f.items.to_vec()),
             _ => vec![Stack::EMPTY; 3],
@@ -2680,8 +2749,9 @@ pub(super) fn read_src(st: &State, src: Src, n: usize) -> Vec<Stack> {
             v
         }
         Src::Ender(u) => st.ender.get(&u).cloned().unwrap_or_else(|| vec![Stack::EMPTY; 27]),
+        Src::Entity(eid) => st.entity_stores.get(&eid).cloned().unwrap_or_else(|| vec![Stack::EMPTY; n]),
         Src::Virtual(pslot) => st.virtual_stores.get(&pslot).cloned().unwrap_or_else(|| vec![Stack::EMPTY; n]),
-        Src::None | Src::Entity(_) => Vec::new(),
+        Src::None => Vec::new(),
     };
     v.resize(n, Stack::EMPTY);
     v
@@ -2704,10 +2774,13 @@ pub(super) fn write_src(st: &mut State, src: Src, items: &[Stack]) {
         Src::Ender(u) => {
             st.ender.insert(u, items.to_vec());
         }
+        Src::Entity(eid) => {
+            st.entity_stores.insert(eid, items.to_vec());
+        }
         Src::Virtual(pslot) => {
             st.virtual_stores.insert(pslot, items.to_vec());
         }
-        Src::None | Src::Entity(_) => {}
+        Src::None => {}
     }
 }
 
@@ -3217,6 +3290,23 @@ fn may_place(lay: Lay, w: usize, item: u32) -> bool {
         Lay::Inv if (5..=8).contains(&w) => armor_slot(item) == Some(w),
         Lay::Furnace(_) if w == 1 => fuel_time(item) > 0 || (item != 0 && item == container_lut().bucket_id),
         Lay::Store { shulker: true, .. } if w < 27 => !is_shulker_box(item),
+        Lay::Mount { kind, .. } if w == 0 => {
+            let n = rine_data::get().items.get(item).map_or("", |i| i.name.as_str());
+            match kind {
+                MountInvKind::Horse | MountInvKind::Nautilus => n == "minecraft:saddle",
+                MountInvKind::HappyGhast => n.ends_with("_harness"),
+                MountInvKind::Llama => false,
+            }
+        }
+        Lay::Mount { kind, .. } if w == 1 => {
+            let n = rine_data::get().items.get(item).map_or("", |i| i.name.as_str());
+            match kind {
+                MountInvKind::Horse => n.ends_with("_horse_armor"),
+                MountInvKind::Llama => n.ends_with("_carpet"),
+                MountInvKind::Nautilus => n.ends_with("_nautilus_armor"),
+                MountInvKind::HappyGhast => false,
+            }
+        }
         Lay::Crafter(mask) if w < crafter::SLOTS => (mask & (1 << w)) == 0,
         Lay::Enchanting if w == 1 => enchanting::is_lapis(item),
         Lay::BrewingStand if w < 3 => brewing::is_potion_input(item),
@@ -3843,6 +3933,25 @@ fn route(lay: Lay, win: &mut [Stack], w: usize, s: &mut Stack) -> bool {
                 mv(lay, win, s, 0, n, false)
             }
         }
+        Lay::Mount { columns, .. } => {
+            let n = 2 + (columns as usize) * 3;
+            if w < n {
+                mv(lay, win, s, n, n + 36, true)
+            } else {
+                // Vanilla `AbstractMountInventoryMenu.quickMoveStack`: try saddle(0), armor(1), then chest(2..n).
+                if may_place(lay, 0, s.item) && win[0].is_empty() && mv(lay, win, s, 0, 1, false) {
+                    return true;
+                }
+                if may_place(lay, 1, s.item) && win[1].is_empty() && mv(lay, win, s, 1, 2, false) {
+                    return true;
+                }
+                if n > 2 {
+                    mv(lay, win, s, 2, n, false)
+                } else {
+                    false
+                }
+            }
+        }
         Lay::Furnace(fk) => {
             if w == 2 {
                 return mv(lay, win, s, 3, 39, true);
@@ -4308,6 +4417,7 @@ fn consume_craft(lay: Lay, win: &mut [Stack], fx: &mut Fx) {
                 }
             }
             fx.crafted.push((win[0].item, ings, n));
+            fx.crafted_counts.push((win[0].item, win[0].count));
         }
     }
     consume(lay, win, fx);
@@ -4418,6 +4528,8 @@ pub fn open_merchant(g: &mut Game, slot: usize, meid: i32) -> bool {
     }
     p.send(crate::trading::encode_merchant_offers(window, &offers_snap, level, xp, show_progress, can_restock));
     st.open.insert(slot, o);
+    drop(st);
+    g.award_custom_stat(slot, crate::stats::custom::TALKED_TO_VILLAGER, 1);
     true
 }
 
@@ -4714,6 +4826,7 @@ fn click_merchant(
     g.check_inventory_advancements(slot);
 
     if !executed_trades.is_empty() {
+        let trade_count = executed_trades.len() as i32;
         let mut total_pop_xp = 0i32;
         let mut leveled_up = false;
         let (offers_snap, level, xp, show_progress, can_restock, meta_pkt, xp_seed) = {
@@ -4761,6 +4874,7 @@ fn click_merchant(
             p.send(crate::trading::encode_merchant_offers(window, &offers_snap, level, xp, show_progress, can_restock));
         }
         let py = g.players.get(slot).and_then(|o| o.as_ref()).map_or(0.0, |p| p.pos[1]);
+        g.award_custom_stat(slot, crate::stats::custom::TRADED_WITH_VILLAGER, trade_count);
         g.check_trade_advancements(slot, py);
     }
 
@@ -6119,6 +6233,303 @@ pub fn set_ender(uuid: Uuid, items: Vec<Stack>) {
     lock_state().ender.insert(uuid, items);
 }
 
+/// Serializes a player's 27-slot ender chest as Vanilla `playerdata/<uuid>.dat` `EnderItems` NBT.
+pub fn ender_items_nbt(uuid: Uuid) -> rine_protocol::nbt::Tag {
+    let items = ender_items(uuid);
+    super::blockent::items_tag(&items)
+}
+
+/// Restores a player's 27-slot ender chest from Vanilla `playerdata/<uuid>.dat` `EnderItems` NBT.
+pub fn load_ender_items_nbt(uuid: Uuid, tag: &rine_protocol::nbt::Tag) {
+    let items = super::blockent::items_from_tag(tag, 27);
+    set_ender(uuid, items);
+}
+
+/// Returns a copy of an entity container/mount inventory (`chest_minecart`, `hopper_minecart`,
+/// `chest_boat`, `copper_golem`, `horse`/`donkey`/`mule`/`llama`/`nautilus`/`happy_ghast`).
+pub fn entity_store_items(eid: i32, default_len: usize) -> Vec<Stack> {
+    lock_state()
+        .entity_stores
+        .get(&eid)
+        .cloned()
+        .unwrap_or_else(|| vec![Stack::EMPTY; default_len])
+}
+
+/// Replaces an entity container/mount inventory (e.g. on entity load from chunk NBT).
+pub fn set_entity_store_items(eid: i32, items: Vec<Stack>) {
+    lock_state().entity_stores.insert(eid, items);
+}
+
+/// Removes and returns an entity's stored items (e.g. when a chest_minecart/chest_boat/mount dies).
+pub fn remove_entity_store(eid: i32) -> Vec<Stack> {
+    lock_state().entity_stores.remove(&eid).unwrap_or_default()
+}
+
+/// Opens a mount inventory (`HorseInventoryMenu` / `NautilusInventoryMenu` / `C_MOUNT_SCREEN_OPEN`,
+/// packet ID 37) for `mount_eid`.
+pub fn open_mount_inventory(
+    g: &mut Game,
+    slot: usize,
+    mount_eid: i32,
+    columns: u8,
+    kind: MountInvKind,
+) -> Option<i32> {
+    let Some((eid, dim, ppos)) = g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.eid, p.dim, p.pos))
+    else {
+        return None;
+    };
+    let n = 2 + (columns as usize) * 3;
+    let mut st = lock_state();
+    sweep(&mut st, g);
+    if st.open.contains_key(&slot) {
+        close_open(g, slot, &mut st, false);
+    }
+    st.next_window = st.next_window % 100 + 1;
+    let window = st.next_window;
+    let lay = Lay::Mount { columns, kind };
+    let src = Src::Entity(mount_eid);
+    st.entity_stores
+        .entry(mount_eid)
+        .or_insert_with(|| vec![Stack::EMPTY; n]);
+    let pos = BlockPos::new(ppos[0].floor() as i32, ppos[1].floor() as i32, ppos[2].floor() as i32);
+    let mut o = Open {
+        eid,
+        window,
+        state_id: 0,
+        lay,
+        dim,
+        pos,
+        src,
+        grid: [Stack::EMPTY; 9],
+        anvil: AnvilState::default(),
+        enchant: EnchantingState::default(),
+        loom: LoomState::default(),
+        last_sound_tick: u64::MAX,
+    };
+    let container = container_items(&st, lay, src, &o.grid);
+    let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
+        return None;
+    };
+    p.send(packet(rine_protocol::ids::play::C_MOUNT_SCREEN_OPEN, |b| {
+        b.w_varint(window);
+        b.w_varint(columns as i32);
+        b.w_i32(mount_eid);
+    }));
+    let win = load(&p.inv, lay, &container);
+    o.state_id = bump(0);
+    for pk in out::container_content_packets(window, o.state_id, &win[..lay.size()], &p.inv.cursor) {
+        p.send(pk);
+    }
+    st.open.insert(slot, o);
+    Some(window)
+}
+
+/// Opens a container menu backed by an entity (`chest_minecart` / `chest_boat` = 27 slots,
+/// `hopper_minecart` = 5 slots, `copper_golem` = 9 slots).
+pub fn open_entity_container(
+    g: &mut Game,
+    slot: usize,
+    entity_eid: i32,
+    size: u8,
+    title: rine_protocol::text::Text,
+) -> Option<i32> {
+    let menu = match size {
+        5 => "minecraft:hopper",
+        9 => "minecraft:generic_9x1",
+        18 => "minecraft:generic_9x2",
+        27 => "minecraft:generic_9x3",
+        36 => "minecraft:generic_9x4",
+        45 => "minecraft:generic_9x5",
+        54 => "minecraft:generic_9x6",
+        _ => return None,
+    };
+    let Some((eid, dim, ppos)) = g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.eid, p.dim, p.pos))
+    else {
+        return None;
+    };
+    let mut st = lock_state();
+    sweep(&mut st, g);
+    if st.open.contains_key(&slot) {
+        close_open(g, slot, &mut st, false);
+    }
+    st.next_window = st.next_window % 100 + 1;
+    let window = st.next_window;
+    let lay = Lay::Store { n: size, shulker: false };
+    let src = Src::Entity(entity_eid);
+    st.entity_stores
+        .entry(entity_eid)
+        .or_insert_with(|| vec![Stack::EMPTY; size as usize]);
+    let menu_id = rine_data::get().registries.id("minecraft:menu", menu).unwrap_or(0) as i32;
+    let pos = BlockPos::new(ppos[0].floor() as i32, ppos[1].floor() as i32, ppos[2].floor() as i32);
+    let mut o = Open {
+        eid,
+        window,
+        state_id: 0,
+        lay,
+        dim,
+        pos,
+        src,
+        grid: [Stack::EMPTY; 9],
+        anvil: AnvilState::default(),
+        enchant: EnchantingState::default(),
+        loom: LoomState::default(),
+        last_sound_tick: u64::MAX,
+    };
+    let container = container_items(&st, lay, src, &o.grid);
+    let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
+        return None;
+    };
+    p.send(packet(C_OPEN_SCREEN, |b| {
+        b.w_varint(window);
+        b.w_varint(menu_id);
+        out::write_text(b, &title);
+    }));
+    let win = load(&p.inv, lay, &container);
+    o.state_id = bump(0);
+    for pk in out::container_content_packets(window, o.state_id, &win[..lay.size()], &p.inv.cursor) {
+        p.send(pk);
+    }
+    st.open.insert(slot, o);
+    Some(window)
+}
+
+fn run_place_recipe_stacks(
+    display_id: u32,
+    grid_w: usize,
+    grid_h: usize,
+    use_max_items: bool,
+    inv_slice: &mut [Stack],
+    grid_slice: &mut [Stack],
+) -> bool {
+    let mut inv_tpl: Vec<crate::components::ItemTemplate> =
+        inv_slice.iter().map(super::loot::stack_to_template).collect();
+    let mut grid_tpl: Vec<crate::components::ItemTemplate> =
+        grid_slice.iter().map(super::loot::stack_to_template).collect();
+    if !crate::components::recipe_book::place_recipe_into_grid(
+        display_id,
+        grid_w,
+        grid_h,
+        use_max_items,
+        &mut inv_tpl,
+        &mut grid_tpl,
+    ) {
+        return false;
+    }
+    for (dst, src) in inv_slice.iter_mut().zip(inv_tpl) {
+        *dst = super::loot::template_to_stack(src);
+    }
+    for (dst, src) in grid_slice.iter_mut().zip(grid_tpl) {
+        *dst = super::loot::template_to_stack(src);
+    }
+    true
+}
+
+/// Handles `ServerboundPlaceRecipePacket` (`S_PLACE_RECIPE`) via Vanilla `ServerPlaceRecipe`:
+/// transfers 1 or max stacks of recipe ingredients from player inventory into the 2x2 inventory
+/// grid (`window == 0`), 3x3 crafting table (`Lay::Table`), or Furnace input slot (`Lay::Furnace`).
+pub fn place_recipe(
+    g: &mut Game,
+    slot: usize,
+    window: i32,
+    display_id: u32,
+    use_max_items: bool,
+) -> bool {
+    if window == 0 {
+        let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
+            return false;
+        };
+        let mut grid = [
+            p.inv.slots[1].clone(),
+            p.inv.slots[2].clone(),
+            p.inv.slots[3].clone(),
+            p.inv.slots[4].clone(),
+        ];
+        if !run_place_recipe_stacks(display_id, 2, 2, use_max_items, &mut p.inv.slots[9..45], &mut grid) {
+            return false;
+        }
+        for i in 0..4 {
+            p.inv.slots[1 + i] = grid[i].clone();
+        }
+        p.inv.slots[0] = craft_result(2, &p.inv.slots[1..5]);
+        p.inv.state_id = bump(p.inv.state_id);
+        let pkt = p.inventory_packet();
+        p.send(pkt);
+        return true;
+    }
+
+    let mut st = lock_state();
+    let Some((lay, src)) = st.open.get(&slot).filter(|o| o.window == window).map(|o| (o.lay, o.src)) else {
+        return false;
+    };
+    match lay {
+        Lay::Table => {
+            let mut grid = st.open.get(&slot).map(|o| o.grid.clone()).unwrap_or([Stack::EMPTY; 9]);
+            let placed = {
+                let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
+                    return false;
+                };
+                run_place_recipe_stacks(display_id, 3, 3, use_max_items, &mut p.inv.slots[9..45], &mut grid)
+            };
+            if !placed {
+                return false;
+            }
+            let Some(o) = st.open.get_mut(&slot) else { return false };
+            o.grid = grid;
+            o.state_id = bump(o.state_id);
+            let sid = o.state_id;
+            let container = o.grid.to_vec();
+            let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
+                return false;
+            };
+            let mut win = load(&p.inv, Lay::Table, &container);
+            win[0] = craft_result(3, &container);
+            for pk in out::container_content_packets(window, sid, &win[..Lay::Table.size()], &p.inv.cursor) {
+                p.send(pk);
+            }
+            true
+        }
+        Lay::Furnace(_) => {
+            let Src::One(dp) = src else { return false };
+            let mut input = [st.furnaces.get(&dp).map_or(Stack::EMPTY, |f| f.items[0].clone())];
+            let placed = {
+                let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
+                    return false;
+                };
+                run_place_recipe_stacks(display_id, 1, 1, use_max_items, &mut p.inv.slots[9..45], &mut input)
+            };
+            if !placed {
+                return false;
+            }
+            if let Some(f) = st.furnaces.get_mut(&dp) {
+                f.items[0] = input[0].clone();
+                f.sent_items[0] = f.items[0].clone();
+            }
+            st.dirty.insert(dp);
+            let container = container_items(&st, lay, src, &[Stack::EMPTY; 9]);
+            let Some(o) = st.open.get_mut(&slot) else { return false };
+            o.state_id = bump(o.state_id);
+            let sid = o.state_id;
+            if let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) {
+                let win = load(&p.inv, lay, &container);
+                for pk in out::container_content_packets(window, sid, &win[..lay.size()], &p.inv.cursor) {
+                    p.send(pk);
+                }
+            }
+            notify_viewers(g, &mut st, slot, src);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Slot contents of the container block at `pos` (`None` when it holds
 /// none), for `/data`, `/item` and `/loot`.
 /// `CrafterBlock.dispenseFrom` + `CrafterBlock.dispenseItem`.
@@ -6502,7 +6913,7 @@ pub fn select_bundle_item(g: &mut Game, slot: usize, slot_id: i32, selected_idx:
                 crate::item_use::bundle::toggle_selected(&mut o.grid[0], selected_idx);
             }
         }
-        Lay::Store { .. } => match o.src {
+        Lay::Store { .. } | Lay::Mount { .. } => match o.src {
             Src::One(pos) => {
                 if let Some(vec) = st.chests.get_mut(&pos) {
                     if let Some(s) = vec.get_mut(ci) {
@@ -6526,6 +6937,13 @@ pub fn select_bundle_item(g: &mut Game, slot: usize, slot_id: i32, selected_idx:
                     }
                 }
             }
+            Src::Entity(eid) => {
+                if let Some(vec) = st.entity_stores.get_mut(&eid) {
+                    if let Some(s) = vec.get_mut(ci) {
+                        crate::item_use::bundle::toggle_selected(s, selected_idx);
+                    }
+                }
+            }
             Src::Virtual(vslot) => {
                 if let Some(vec) = st.virtual_stores.get_mut(&vslot) {
                     if let Some(s) = vec.get_mut(ci) {
@@ -6533,7 +6951,7 @@ pub fn select_bundle_item(g: &mut Game, slot: usize, slot_id: i32, selected_idx:
                     }
                 }
             }
-            Src::None | Src::Entity(_) => {}
+            Src::None => {}
         },
         Lay::Furnace(_) => {
             if let Src::One(pos) = o.src {

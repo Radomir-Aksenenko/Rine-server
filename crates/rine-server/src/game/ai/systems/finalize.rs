@@ -23,17 +23,24 @@ const ARMOR_POPULATION_SLOTS: [usize; 4] = [SLOT_HEAD, SLOT_CHEST, SLOT_LEGS, SL
 pub struct DifficultyInstance {
     pub base: u8,
     pub effective: f32,
+    pub moon_brightness: f32,
 }
 
 impl DifficultyInstance {
+    /// Exact vanilla `DimensionType.MOON_BRIGHTNESS_PER_PHASE` for `day_time`.
+    #[inline]
+    pub fn moon_brightness_for_day_time(day_time: i64) -> f32 {
+        let moon_phase = ((day_time.div_euclid(24_000)).rem_euclid(8)) as usize;
+        MOON_BRIGHTNESS[moon_phase]
+    }
+
     /// Computes exact vanilla regional difficulty from `(difficulty, day_time, chunk_inhabited_time)`.
     #[inline]
     pub fn new(base: u8, day_time: i64, local_time: i64) -> Self {
+        let moon = Self::moon_brightness_for_day_time(day_time);
         if base == 0 {
-            return Self { base: 0, effective: 0.0 };
+            return Self { base: 0, effective: 0.0, moon_brightness: moon };
         }
-        let moon_phase = ((day_time.div_euclid(24_000)).rem_euclid(8)) as usize;
-        let moon = MOON_BRIGHTNESS[moon_phase];
         let is_hard = base == 3;
         let mut scale = 0.75_f32;
         let global_scale = ((day_time as f32 - 72_000.0) / 1_440_000.0).clamp(0.0, 1.0) * 0.25;
@@ -45,7 +52,7 @@ impl DifficultyInstance {
             local_scale *= 0.5;
         }
         scale += local_scale;
-        Self { base, effective: (base as f32) * scale }
+        Self { base, effective: (base as f32) * scale, moon_brightness: moon }
     }
 
     #[inline]
@@ -725,7 +732,20 @@ pub fn finalize_mob_spawn(
             };
         }
         "cat" => {
-            mob.variant = next_int(rng, l.cat_variant_count);
+            // Vanilla `Cat.finalizeSpawn`: during full moon (`moon_brightness > 0.9`), 50% chance to spawn `all_black`.
+            if diff.moon_brightness > 0.9 && next_f32(rng) < 0.5 {
+                let all_black = rine_data::get()
+                    .registries
+                    .synced("minecraft:cat_variant")
+                    .entries
+                    .iter()
+                    .position(|n| n.ends_with("all_black"))
+                    .map(|i| i as i32)
+                    .unwrap_or(10);
+                mob.variant = all_black;
+            } else {
+                mob.variant = next_int(rng, l.cat_variant_count);
+            }
         }
         "parrot" => {
             mob.variant = next_int(rng, 5);

@@ -84,6 +84,28 @@ fn in_view(q: ChunkPos, c: ChunkPos, view: i32, range: i32) -> bool {
     dx <= view && dz <= view && dx <= range && dz <= range
 }
 
+/// Encodes Vanilla pairing packet (`ClientboundSetPassengersPacket`, ID 109) when spawning
+/// an entity that already carries passengers so new viewers see mounted riders immediately.
+#[inline]
+fn spawn_frame_with_pairing(entities: &entity::Entities, e: &entity::Ent) -> Bytes {
+    let base = entity::spawn_frame_packed(e);
+    let Some(passengers) = entities.passengers.get(&e.eid).filter(|ps| !ps.is_empty()) else {
+        return base;
+    };
+    use rine_protocol::Writer;
+    let mut pkt = bytes::BytesMut::with_capacity(16 + passengers.len() * 5);
+    pkt.w_varint(rine_protocol::ids::play::C_SET_PASSENGERS);
+    pkt.w_varint(e.eid);
+    pkt.w_varint(passengers.len() as i32);
+    for &p in passengers {
+        pkt.w_varint(p);
+    }
+    let mut combined = bytes::BytesMut::with_capacity(base.len() + pkt.len() + 5);
+    combined.extend_from_slice(&base);
+    entity::push_framed(&mut combined, &pkt);
+    combined.freeze()
+}
+
 /// Spawn packets for entities created since the last tracker pass, sent to
 /// every player that can see them. Runs between ticks too, so a dropped item
 /// appears when the drop packet is handled instead of up to ten ticks later.
@@ -112,7 +134,7 @@ pub fn spawn_fresh(g: &mut Game) {
             if !in_view(c, p.chunk(), p.view, range) || !p.loaded.contains(&c) {
                 continue;
             }
-            let frame = encoded.get_or_insert_with(|| entity::spawn_frame_packed(e));
+            let frame = encoded.get_or_insert_with(|| spawn_frame_with_pairing(entities, e));
             p.out.push(frame.clone());
             p.tracked.insert(eid);
             p.spawned_tick += 1;
@@ -199,12 +221,12 @@ impl SpawnCache {
         }
     }
 
-    fn get_or_encode(&self, en: &entity::Ent) -> Bytes {
+    fn get_or_encode(&self, entities: &entity::Entities, en: &entity::Ent) -> Bytes {
         let shard = &self.shards[(en.eid as usize) & 63];
         if let Some(cached) = shard.lock().get(&en.eid) {
             return cached.clone();
         }
-        let packed = entity::spawn_frame_packed(en);
+        let packed = spawn_frame_with_pairing(entities, en);
         let mut g = shard.lock();
         g.entry(en.eid).or_insert_with(|| packed.clone()).clone()
     }
@@ -540,7 +562,7 @@ pub fn tick(g: &mut Game) {
                                 if !in_view(ca, c, view, en.track_range()) || !loaded.contains(&ca) {
                                     continue;
                                 }
-                                p.out.push(spawn_cache_ref.get_or_encode(en));
+                                p.out.push(spawn_cache_ref.get_or_encode(ents, en));
                                 p.tracked.insert(e);
                                 p.spawned_tick += 1;
                                 room -= 1;
@@ -692,7 +714,7 @@ pub fn sound_near(g: &mut Game, name: &str, category: i32, at: [f64; 3], volume:
 }
 
 pub fn equipment_changed(g: &mut Game, slot: usize) {
-    let Some((eid, armor_stacks, held_stack)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+    let Some((eid, armor_stacks, held_stack, offhand_stack)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
         (
             p.eid,
             [
@@ -702,6 +724,7 @@ pub fn equipment_changed(g: &mut Game, slot: usize) {
                 p.inv.slots[8].clone(),
             ],
             p.inv.hotbar(p.held),
+            p.inv.slots[45].clone(),
         )
     }) else {
         return;
@@ -715,21 +738,45 @@ pub fn equipment_changed(g: &mut Game, slot: usize) {
             send_to_trackers(g, eid, &f);
         }
     }
-    let dirty = g.cs.effect.update_equipment_mods(
+    let dirty_mask = g.cs.effect.update_equipment_mods(
         eid,
         [&armor_stacks[0], &armor_stacks[1], &armor_stacks[2], &armor_stacks[3]],
         &held_stack,
+        &offhand_stack,
     );
-    for (changed, idx) in dirty {
-        if changed {
-            if let Some(af) = g.cs.effect.attr_frame(eid, idx) {
-                if let Some(p) = g.player(slot) {
-                    p.out.push(af.clone());
-                }
-                send_to_trackers(g, eid, &af);
+    let mut m = dirty_mask;
+    while m != 0 {
+        let idx = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if let Some(af) = g.cs.effect.attr_frame(eid, idx) {
+            if let Some(p) = g.player(slot) {
+                p.out.push(af.clone());
+            }
+            send_to_trackers(g, eid, &af);
+        }
+    }
+    let max_hp_idx = super::cmd::commands::effect::ATTR_MAX_HEALTH;
+    let max_abs_idx = super::cmd::commands::effect::ATTR_MAX_ABSORPTION;
+    if (dirty_mask & ((1u64 << max_hp_idx) | (1u64 << max_abs_idx))) != 0 {
+        let max_hp = g.cs.effect.attr_value(eid, max_hp_idx) as f32;
+        let max_abs = g.cs.effect.attr_value(eid, max_abs_idx) as f32;
+        if let Some(p) = g.player(slot) {
+            let mut clamped = false;
+            if p.health > max_hp {
+                p.health = max_hp;
+                clamped = true;
+            }
+            if p.absorption > max_abs {
+                p.absorption = max_abs;
+                clamped = true;
+            }
+            if clamped {
+                let (h, f, s) = (p.health, p.food, p.saturation);
+                p.send(out::set_health(h, f, s));
             }
         }
     }
+    super::item_behavior::sync_custom_attribute_modifiers(g, slot);
 }
 
 pub fn flags_changed(g: &mut Game, slot: usize) {

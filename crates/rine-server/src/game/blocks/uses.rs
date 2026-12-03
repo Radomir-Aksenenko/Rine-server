@@ -437,6 +437,7 @@ fn bell_use<L: Lvl>(l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx) -> Res {
         return Res::Pass;
     }
     ring(l, st, pos, ctx.face);
+    l.award_custom_stat(crate::stats::custom::BELL_RING);
     Res::swing()
 }
 
@@ -465,10 +466,15 @@ fn ring<L: Lvl>(l: &mut L, st: u16, pos: BlockPos, dir: u8) {
 
 // ------------------------------------------------------------------ composter
 
-/// `ComposterBlock.useItemOn`.
+/// `ComposterBlock.useItemOn` (+ 26.3 `minecraft:compostable` component).
 fn composter_use_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx, rng: &mut Rng) -> Res {
     let level = geti(st, Pr::Level);
-    let Some(chance) = compost_chance(ctx.item).filter(|_| level < COMPOSTER_READY) else {
+    let raw_chance = match ctx.compost_override {
+        -2 => None,
+        c if c >= 0 => Some(c as u8),
+        _ => compost_chance(ctx.item),
+    };
+    let Some(chance) = raw_chance.filter(|_| level < COMPOSTER_READY) else {
         return Res::TryEmptyHand;
     };
     if level >= COMPOSTER_MAX {
@@ -532,6 +538,7 @@ fn pot_use_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &Us
         return Res::swing();
     }
     engine::set_block(rs, l, pos, potted, fl::ALL, UPDATE_LIMIT);
+    l.award_custom_stat(crate::stats::custom::POT_FLOWER);
     shrink_one()
 }
 
@@ -561,6 +568,7 @@ fn cake_use_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &U
     }
     l.sound("block.cake.add_candle", pos, 1.0, 1.0, CAT_BLOCKS, false);
     engine::set_block(rs, l, pos, candle_cake, fl::ALL, UPDATE_LIMIT);
+    l.game_event(super::sculk::GameEvent::BlockChange, pos, candle_cake);
     shrink_one()
 }
 
@@ -570,21 +578,26 @@ fn cake_eat<L: Lvl>(rs: &mut Rs, l: &mut L, cake: u16, pos: BlockPos, ctx: &UseC
     if !ctx.can_eat {
         return Res::Pass;
     }
+    l.game_event(super::sculk::GameEvent::Eat, pos, cake);
     let bites = geti(cake, Pr::Bites);
     if bites < MAX_BITES {
-        engine::set_block(rs, l, pos, seti(cake, Pr::Bites, bites + 1), fl::ALL, UPDATE_LIMIT);
+        let ns = seti(cake, Pr::Bites, bites + 1);
+        engine::set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
     } else {
         engine::remove_block(rs, l, pos, false);
+        l.game_event(super::sculk::GameEvent::BlockDestroy, pos, cake);
     }
     Res::Done(UseOut { food: Some((CAKE_NUTRITION, CAKE_SATURATION)), ..UseOut::default() })
 }
 
 // ------------------------------------------------------------------ candles
 
-/// `AbstractCandleBlock.extinguish` without particles and game events.
+/// `AbstractCandleBlock.extinguish`.
 fn extinguish<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
-    engine::set_block(rs, l, pos, setb(st, Pr::Lit, false), fl::ALL | fl::IMMEDIATE, UPDATE_LIMIT);
+    let ns = setb(st, Pr::Lit, false);
+    engine::set_block(rs, l, pos, ns, fl::ALL | fl::IMMEDIATE, UPDATE_LIMIT);
     l.sound("block.candle.extinguish", pos, 1.0, 1.0, CAT_BLOCKS, false);
+    l.game_event(super::sculk::GameEvent::BlockChange, pos, ns);
 }
 
 /// `CandleBlock.useItemOn`: an empty hand puts out a lit candle (`mayBuild`
@@ -633,8 +646,10 @@ fn anchor_use_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
     let charges = geti(st, Pr::Charges);
     if ctx.item == t().glowstone && charges < 4 {
         // `RespawnAnchorBlock.charge`
-        engine::set_block(rs, l, pos, seti(st, Pr::Charges, charges + 1), fl::ALL, UPDATE_LIMIT);
+        let ns = seti(st, Pr::Charges, charges + 1);
+        engine::set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
         l.sound("block.respawn_anchor.charge", pos, 1.0, 1.0, CAT_BLOCKS, false);
+        l.game_event(super::sculk::GameEvent::BlockChange, pos, ns);
         return shrink_one();
     }
     // glowstone in the offhand will charge it: do not explode with the main hand
@@ -710,6 +725,8 @@ mod tests {
             can_eat: true,
             other: 0,
             sign: Default::default(),
+            compost_override: -1,
+            transformer_override: -1,
         }
     }
 

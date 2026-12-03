@@ -227,10 +227,45 @@ fn chest_partner_live(g: &Game, dim: DimensionId, pos: BlockPos, state: u16) -> 
     (ok && rel(p, pinfo.chest_conn) == pos).then_some((p, ps))
 }
 
-/// `ChestBlock.isChestBlockedAt` (cats are not modelled).
-fn chest_blocked(g: &Game, dim: DimensionId, pos: BlockPos) -> bool {
+/// `ChestBlock.isCatSittingOnChest`: checks AABB `(x, y+1, z)..(x+1, y+2, z+1)` for a sitting cat.
+fn is_cat_sitting_on_chest(g: &Game, dim: DimensionId, pos: BlockPos) -> bool {
+    static CAT_TY: OnceLock<u16> = OnceLock::new();
+    let cat_ty = *CAT_TY.get_or_init(|| {
+        rine_data::get().entities.id("cat").map_or(u16::MAX, |v| v as u16)
+    });
+    if cat_ty == u16::MAX {
+        return false;
+    }
+    let (minx, maxx) = (pos.x as f64, pos.x as f64 + 1.0);
+    let (miny, maxy) = (pos.y as f64 + 1.0, pos.y as f64 + 2.0);
+    let (minz, maxz) = (pos.z as f64, pos.z as f64 + 1.0);
+    for e in &g.entities.list {
+        if e.removed || e.dim != dim {
+            continue;
+        }
+        let Kind::Mob(ref mob) = e.kind else { continue };
+        if mob.ty != cat_ty || !mob.sitting || mob.dead {
+            continue;
+        }
+        let (w, h) = e.size();
+        let hw = w * 0.5;
+        if e.pos[0] + hw > minx
+            && e.pos[0] - hw < maxx
+            && e.pos[1] + h > miny
+            && e.pos[1] < maxy
+            && e.pos[2] + hw > minz
+            && e.pos[2] - hw < maxz
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `ChestBlock.isChestBlockedAt`: solid conductor block above OR a sitting cat on top.
+pub fn chest_blocked(g: &Game, dim: DimensionId, pos: BlockPos) -> bool {
     let above = g.dim_world(dim).get_block(pos.x, pos.y + 1, pos.z);
-    super::redstone::data::conductor(above)
+    super::redstone::data::conductor(above) || is_cat_sitting_on_chest(g, dim, pos)
 }
 
 /// `CustomName` of the block entity at `(dim, pos)`.
@@ -801,8 +836,73 @@ fn container_at(g: &Game, st: &mut State, dim: DimensionId, pos: BlockPos) -> Op
         }
         CKind::BrewingStand => { st.brewing_stands.entry(dp).or_default(); Some(Ct::BrewingStand(dp)) }
         CKind::Jukebox => { st.jukeboxes.entry(dp).or_default(); Some(Ct::Jukebox(dp)) }
-        CKind::None => None,
+        CKind::None => entity_container_at(g, st, dim, pos),
     }
+}
+
+/// Precomputed per-entity-type container capacity (`HopperBlockEntity.getEntityContainer`):
+/// `chest_minecart` / `*_chest_boat` / `*_chest_raft` = 27, `hopper_minecart` = 5, all others = 0.
+fn entity_container_caps() -> &'static [u8] {
+    static CAPS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CAPS.get_or_init(|| {
+        rine_data::get()
+            .entities
+            .list
+            .iter()
+            .map(|info| {
+                let s = info.name.strip_prefix("minecraft:").unwrap_or(info.name.as_str());
+                if s == "chest_minecart" || s.ends_with("_chest_boat") || s.ends_with("_chest_raft") {
+                    27
+                } else if s == "hopper_minecart" {
+                    5
+                } else {
+                    0
+                }
+            })
+            .collect()
+    })
+}
+
+/// Vanilla `HopperBlockEntity.getEntityContainer`: finds a live container entity
+/// (`chest_minecart`, `hopper_minecart`, `*_chest_boat`, `*_chest_raft`)
+/// intersecting the block AABB at `(dim, pos)`.
+fn entity_container_at(g: &Game, st: &mut State, dim: DimensionId, pos: BlockPos) -> Option<Ct> {
+    let (minx, maxx) = (pos.x as f64, pos.x as f64 + 1.0);
+    let (miny, maxy) = (pos.y as f64, pos.y as f64 + 1.0);
+    let (minz, maxz) = (pos.z as f64, pos.z as f64 + 1.0);
+    let caps = entity_container_caps();
+    for e in &g.entities.list {
+        if e.removed || e.dim != dim {
+            continue;
+        }
+        let cap = caps.get(e.ty as usize).copied().unwrap_or(0) as usize;
+        if cap == 0 {
+            continue;
+        }
+        let (w, h) = e.size();
+        let hw = w * 0.5;
+        if e.pos[0] + hw > minx
+            && e.pos[0] - hw < maxx
+            && e.pos[1] + h > miny
+            && e.pos[1] < maxy
+            && e.pos[2] + hw > minz
+            && e.pos[2] - hw < maxz
+        {
+            let entry = st.entity_stores.entry(e.eid).or_insert_with(|| read_minecart_items(g, e.eid, cap));
+            if entry.iter().all(Stack::is_empty)
+                && g.ent_meta.get(&e.eid).and_then(|m| m.extra.as_ref()).and_then(|t| t.get("Items")).is_some()
+            {
+                *entry = read_minecart_items(g, e.eid, cap);
+            }
+            return Some(Ct::Store {
+                src: Src::Entity(e.eid),
+                n: cap,
+                shulker: false,
+                hopper: None,
+            });
+        }
+    }
+    None
 }
 
 /// Copies container slots into `buf` (up to 54 slots) with zero heap allocation.
@@ -840,7 +940,16 @@ fn ct_read<'a>(st: &State, c: Ct, buf: &'a mut [Stack; 54]) -> &'a [Stack] {
             }
             &buf[..n]
         }
-        Ct::Store { src: Src::None | Src::Entity(_) | Src::Virtual(_), .. } => &buf[..0],
+        Ct::Store { src: Src::Entity(eid), n, .. } => {
+            let n = n.min(54);
+            buf[..n].fill(Stack::EMPTY);
+            if let Some(v) = st.entity_stores.get(&eid) {
+                let copy = v.len().min(n);
+                buf[..copy].clone_from_slice(&v[..copy]);
+            }
+            &buf[..n]
+        }
+        Ct::Store { src: Src::None | Src::Virtual(_), .. } => &buf[..0],
         Ct::Furnace(p) => { buf[..3].fill(Stack::EMPTY); if let Some(f) = st.furnaces.get(&p) { buf[..3].clone_from_slice(&f.items); } &buf[..3] }
         Ct::Bookshelf(p) => { buf[..bookshelf::SLOTS].fill(Stack::EMPTY); if let Some(bs) = st.bookshelves.get(&p) { buf[..bookshelf::SLOTS].clone_from_slice(&bs.items); } &buf[..bookshelf::SLOTS] }
         Ct::Crafter(p, _) => { buf[..crafter::SLOTS].fill(Stack::EMPTY); if let Some(cr) = st.crafters.get(&p) { buf[..crafter::SLOTS].clone_from_slice(cr.items()); } &buf[..crafter::SLOTS] }
@@ -977,7 +1086,14 @@ fn mutate_slice(c: Ct, slot: usize, new_stack: Stack, st: &mut State) {
                 }
             }
         }
-        Ct::Store { src: Src::None | Src::Entity(_) | Src::Virtual(_), .. } => {}
+        Ct::Store { src: Src::Entity(eid), .. } => {
+            if let Some(v) = st.entity_stores.get_mut(&eid) {
+                if let Some(s) = v.get_mut(slot) {
+                    *s = new_stack;
+                }
+            }
+        }
+        Ct::Store { src: Src::None | Src::Virtual(_), .. } => {}
         Ct::Furnace(p) => { if let Some(f) = st.furnaces.get_mut(&p) { if slot < 3 { f.items[slot] = new_stack; } } st.dirty.insert(p); }
         Ct::Bookshelf(p) => { if let Some(bs) = st.bookshelves.get_mut(&p) { bs.set_slot(slot, new_stack); } st.dirty.insert(p); }
         Ct::Crafter(p, _) => { if let Some(cr) = st.crafters.get_mut(&p) { cr.set_slot(slot, new_stack); } st.dirty.insert(p); }
@@ -1156,6 +1272,11 @@ fn eject(g: &mut Game, st: &mut State, now: u64, dp: DimPos, f: [i32; 3], _me: C
                     if cur.count <= 0 {
                         *cur = Stack::EMPTY;
                     }
+                }
+            }
+            if let Ct::Store { src: Src::Entity(eid), .. } = target {
+                if let Some(items) = st.entity_stores.get(&eid) {
+                    write_minecart_items(g, eid, items);
                 }
             }
             let (bs, bn) = ct_blocks(target);
@@ -1374,6 +1495,11 @@ fn suck(
                     next = Stack::EMPTY;
                 }
                 mutate_slice(src, slot, next, st);
+                if let Ct::Store { src: Src::Entity(eid), .. } = src {
+                    if let Some(items) = st.entity_stores.get(&eid) {
+                        write_minecart_items(g, eid, items);
+                    }
+                }
                 let (bs, bn) = ct_blocks(src);
                 changed.extend_from_slice(&bs[..bn]);
                 return true;
@@ -1490,6 +1616,7 @@ pub fn dispense_in(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16) {
     let facing = blocks().get_prop(state, "facing").unwrap_or("north");
     let f = dir_of(facing);
     let mut changed: Vec<DimPos> = vec![dp];
+    let mut extra_item: Option<Stack> = None;
     let remaining = if name == "dropper" {
         match container_at(g, &mut st, dim, rel(pos, f)) {
             Some(into) => {
@@ -1512,77 +1639,75 @@ pub fn dispense_in(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16) {
                 r
             }
         }
-    } else if let Some(ty) = super::entity_data::spawn_egg_entity_type(&stack) {
-        // `SpawnEggItemBehavior`: spawn mob in front of the dispenser
-        let at_blk = rel(pos, f);
-        let at = [at_blk.x as f64 + 0.5, at_blk.y as f64, at_blk.z as f64 + 0.5];
-        drop(st);
-        let spawned = g.spawn_from_egg(ty, at, &stack, false, false).map(|eid| {
-            if let Some(si) = g.entities.slot_of(eid) {
-                g.entities.list[si].dim = dim;
-            }
-        }).is_some();
-        let ev = out::frame(out::level_event(if spawned { 1000 } else { 1001 }, pos, 0));
-        g.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &ev);
-        st = lock_state();
-        let mut r = stack;
-        if spawned { r.count -= 1; }
-        r
-    } else if matches!(
-        crate::item_use::kind(stack.item),
-        crate::item_use::ItemUseKind::FireworkRocket
-            | crate::item_use::ItemUseKind::WindCharge
-            | crate::item_use::ItemUseKind::ExperienceBottle
-            | crate::item_use::ItemUseKind::SplashPotion
-            | crate::item_use::ItemUseKind::LingeringPotion
-    ) || crate::combat_data::item(stack.item).is_snowball()
-        || crate::combat_data::item(stack.item).is_egg()
-    {
-        let at = [pos.x as f64 + 0.5 + 0.7 * f[0] as f64, pos.y as f64 + 0.5 + 0.7 * f[1] as f64, pos.z as f64 + 0.5 + 0.7 * f[2] as f64];
-        let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pos.x as u64);
-        let (yaw, pitch) = match f {
-            [0, 1, 0] => (0.0f32, -90.0f32),
-            [0, -1, 0] => (0.0, 90.0),
-            [0, 0, -1] => (180.0, 0.0),
-            [0, 0, 1] => (0.0, 0.0),
-            [-1, 0, 0] => (90.0, 0.0),
-            _ => (-90.0, 0.0),
-        };
-        let uk = crate::item_use::kind(stack.item);
-        drop(st);
-        let prev_len = g.entities.list.len();
-        let ev_id = match uk {
-            crate::item_use::ItemUseKind::FireworkRocket => {
-                let vel = [f[0] as f64 * 0.5, f[1] as f64 * 0.5, f[2] as f64 * 0.5];
-                super::entity_data::spawn_firework_rocket(&mut g.entities, &mut g.next_eid, 0, at, vel, &stack, None, true, seed);
-                1004
-            }
-            crate::item_use::ItemUseKind::WindCharge => {
-                let vel = [f[0] as f64 * 1.5, f[1] as f64 * 1.5, f[2] as f64 * 1.5];
-                super::entity_data::spawn_hurting_proj(&mut g.entities, &mut g.next_eid, super::projectile::HurtingProjKind::WindCharge, 0, at, vel);
-                1051
-            }
-            _ => super::entity_data::dispense_throwable(&mut g.entities, &mut g.next_eid, uk, &stack, at, yaw, pitch, seed),
-        };
-        for e in &mut g.entities.list[prev_len..] {
-            e.dim = dim;
-        }
-        let ev = out::frame(out::level_event(ev_id, pos, 0));
-        g.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &ev);
-        st = lock_state();
-        let mut r = stack;
-        r.count -= 1;
-        r
     } else {
-        // dispenser: items without a special behaviour are dropped
-        drop_one(g, dim, pos, f, stack.clone());
-        let mut r = stack;
-        r.count -= 1;
-        r
+        let dir_id = match f {
+            [0, -1, 0] => super::redstone::data::DOWN,
+            [0, 1, 0] => super::redstone::data::UP,
+            [0, 0, -1] => super::redstone::data::NORTH,
+            [0, 0, 1] => super::redstone::data::SOUTH,
+            [-1, 0, 0] => super::redstone::data::WEST,
+            _ => super::redstone::data::EAST,
+        };
+        let equip_blocked = matches!(
+            crate::components::item_behavior::equippable_override(stack.patch.as_deref()),
+            crate::components::item_behavior::ComponentOverride::Removed
+        ) || matches!(
+            crate::components::item_behavior::equippable_override(stack.patch.as_deref()),
+            crate::components::item_behavior::ComponentOverride::Custom(ref eq) if !eq.dispensable
+        );
+        drop(st);
+        let outcome = if equip_blocked {
+            super::blocks::dispenser::DispenseOutcome::fallback(stack.clone())
+        } else {
+            let tnt_ok = g.rules.bool_at(super::cmd::rules::IDX_TNT_EXPLODES);
+            super::blocks::dispenser::dispense_item(g, dim, pos, dir_id, stack.clone(), tnt_ok)
+        };
+        let rem = if outcome.handled {
+            extra_item = outcome.extra;
+            outcome.remaining
+        } else if is_dispensable_equipment(&stack) {
+            if !try_dispense_equipment(g, dim, pos, f, &stack) {
+                drop_one(g, dim, pos, f, stack.clone());
+            }
+            let mut r = stack;
+            r.count -= 1;
+            r
+        } else {
+            drop_one(g, dim, pos, f, stack.clone());
+            let mut r = stack;
+            r.count -= 1;
+            r
+        };
+        st = lock_state();
+        rem
     };
     let mut v = st.chests.get(&dp).cloned().unwrap_or_default();
     if slot < v.len() {
         v[slot] = if remaining.count > 0 { remaining } else { Stack::EMPTY };
+    }
+    let mut overflow_extra: Option<Stack> = None;
+    if let Some(mut extra) = extra_item {
+        if !extra.is_empty() {
+            let max = extra.effective_max_stack();
+            for s in &mut v {
+                if extra.is_empty() { break; }
+                if !s.is_empty() && s.same_kind(&extra) && s.count < max {
+                    let add = extra.count.min(max - s.count);
+                    s.count += add;
+                    extra.count -= add;
+                }
+            }
+            for s in &mut v {
+                if extra.is_empty() { break; }
+                if s.is_empty() {
+                    *s = std::mem::take(&mut extra);
+                    break;
+                }
+            }
+            if !extra.is_empty() {
+                overflow_extra = Some(extra);
+            }
+        }
     }
     st.chests.insert(dp, v);
     st.dirty.insert(dp);
@@ -1592,9 +1717,104 @@ pub fn dispense_in(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16) {
         containers::refresh_viewers(g, &mut st, p);
     }
     drop(st);
+    if let Some(extra) = overflow_extra {
+        drop_one(g, dim, pos, f, extra);
+    }
     for (cdim, cpos) in changed {
         super::redstone::container_changed(g.dim_world_mut(cdim), cpos);
     }
+}
+
+/// Returns `true` if `stack` has a dispensable `Equippable` component (custom or default).
+pub fn is_dispensable_equipment(stack: &Stack) -> bool {
+    use crate::components::item_behavior::{equippable_override, ComponentOverride};
+    if stack.is_empty() { return false; }
+    match equippable_override(stack.patch.as_deref()) {
+        ComponentOverride::Removed => false,
+        ComponentOverride::Custom(eq) => eq.dispensable,
+        ComponentOverride::Default => matches!(crate::item_use::kind(stack.item), crate::item_use::ItemUseKind::Equippable(_)),
+    }
+}
+
+/// Vanilla `EquipmentDispenseItemBehavior.dispenseEquipment` (`minecraft:equippable.dispensable`).
+pub fn try_dispense_equipment(g: &mut Game, dim: DimensionId, pos: BlockPos, f: [i32; 3], stack: &Stack) -> bool {
+    use crate::components::item_behavior::{equippable_override, ComponentOverride};
+    let (player_slot, mob_slot, sound, custom_spec) = match equippable_override(stack.patch.as_deref()) {
+        ComponentOverride::Removed => return false,
+        ComponentOverride::Custom(eq) => {
+            if !eq.dispensable { return false; }
+            let pslot = eq.allows_player.then_some(eq.player_slot).flatten();
+            let mslot = match eq.slot.as_str() {
+                "mainhand" => Some(0usize), "offhand" => Some(1), "feet" => Some(2),
+                "legs" => Some(3), "chest" => Some(4), "head" => Some(5), _ => None,
+            };
+            (pslot, mslot, eq.sound.clone(), Some(eq))
+        }
+        ComponentOverride::Default => {
+            let crate::item_use::ItemUseKind::Equippable(def) = crate::item_use::kind(stack.item) else { return false };
+            let ps = def.slot as usize;
+            let mslot = match ps { 5 => Some(5usize), 6 => Some(4), 7 => Some(3), 8 => Some(2), 45 => Some(1), _ => None };
+            (Some(ps), mslot, def.sound.to_string(), None)
+        }
+    };
+    let tbp = rel(pos, f);
+    let (minx, maxx, miny, maxy, minz, maxz) = (tbp.x as f64, tbp.x as f64 + 1.0, tbp.y as f64, tbp.y as f64 + 1.0, tbp.z as f64, tbp.z as f64 + 1.0);
+    if let Some(pslot) = player_slot {
+        let hit_player = g.players.iter().enumerate().find_map(|(idx, po)| {
+            let p = po.as_ref()?;
+            (p.dim == dim && p.gamemode != 3 && p.health > 0.0 && p.inv.slots[pslot].is_empty()
+                && p.pos[0] + 0.3 > minx && p.pos[0] - 0.3 < maxx && p.pos[1] + 1.8 > miny
+                && p.pos[1] < maxy && p.pos[2] + 0.3 > minz && p.pos[2] - 0.3 < maxz)
+                .then_some((idx, p.pos))
+        });
+        if let Some((pidx, ppos)) = hit_player {
+            let eq_stack = stack.with_count(1);
+            if let Some(p) = g.player(pidx) {
+                let sid = p.inv.state_id;
+                p.inv.slots[pslot] = eq_stack.clone();
+                p.send(out::container_slot(0, sid, pslot as i16, &eq_stack));
+            }
+            super::track::equipment_changed(g, pidx);
+            super::track::sound_near_dim(g, dim, &sound, super::survival::SOUND_PLAYERS, ppos, 1.0, 1.0, None);
+            g.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::level_event(1000, pos, 0)));
+            return true;
+        }
+    }
+    if let Some(mslot) = mob_slot {
+        let hit_mob = g.entities.list.iter().enumerate().find_map(|(i, e)| {
+            if e.removed || e.dim != dim { return None; }
+            let Kind::Mob(ref mob) = e.kind else { return None };
+            if mob.dead || mob.equip.as_ref().is_some_and(|me| !me.slots[mslot].is_empty()) { return None; }
+            if let Some(ref eq) = custom_spec {
+                let ent_name = rine_data::get().entities.list.get(mob.ty as usize).map_or("", |info| info.name.as_str());
+                if !eq.allows_entity(ent_name) { return None; }
+            }
+            let (w, h) = e.size();
+            let hw = w * 0.5;
+            (e.pos[0] + hw > minx && e.pos[0] - hw < maxx && e.pos[1] + h > miny && e.pos[1] < maxy
+                && e.pos[2] + hw > minz && e.pos[2] - hw < maxz).then_some((i, e.eid, e.pos))
+        });
+        if let Some((eidx, eid, epos)) = hit_mob {
+            let eq_stack = stack.with_count(1);
+            if let Kind::Mob(ref mut mob) = g.entities.list[eidx].kind {
+                let equip = mob.equip.get_or_insert_with(|| Box::new(super::entity::ai::equip::MobEquip::default()));
+                equip.slots[mslot] = eq_stack.clone();
+                equip.drop_chances[mslot] = 2.0;
+                mob.persistence_required = true;
+            }
+            let eq_pkt = rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_EQUIPMENT, |b| {
+                use rine_protocol::Writer;
+                b.w_varint(eid);
+                b.w_u8(mslot as u8);
+                out::write_stack(b, &eq_stack);
+            });
+            g.entities.extra.push((eid, out::frame(eq_pkt)));
+            super::track::sound_near_dim(g, dim, &sound, super::survival::SOUND_NEUTRAL, epos, 1.0, 1.0, None);
+            g.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::level_event(1000, pos, 0)));
+            return true;
+        }
+    }
+    false
 }
 
 /// `DefaultDispenseItemBehavior.spawnItem` position/velocity without sound/smoke.

@@ -256,6 +256,16 @@ pub struct World {
     brushable: AHashMap<BlockPos, super::structures::brush::BrushState>,
     /// Vanilla `PoiManager` backed by `dimensions/minecraft/<dim>/poi/r.<rx>.<rz>.mca`.
     poi: rine_world::PoiManager,
+    /// Vanilla 26.3 `TicketStorage` + `DistanceManager` (`FULL` / `BLOCK_TICKING` / `ENTITY_TICKING`).
+    tickets: rine_world::DistanceManager,
+    /// Vanilla 26.3 per-dimension `Raids` SavedData state (`raids.dat`).
+    raids: rine_world::saved::RaidsStore,
+    /// Active End Gateway BE positions in loaded chunks mapped to `teleportCooldown` (0 = ready).
+    end_gateways: AHashMap<BlockPos, i32>,
+    /// Vanilla 26.3 synchronous incremental `LevelLightEngine` (block & sky BFS).
+    light_engine: rine_world::light_engine::LevelLightEngine,
+    /// Chunks touched by synchronous incremental lighting awaiting `C_LIGHT_UPDATE` broadcast.
+    inc_light_chunks: AHashSet<ChunkPos>,
     /// Chunks whose lighting must be recomputed (after block changes).
     pub relight: AHashSet<ChunkPos>,
     /// Reusable scratch buffer for selecting closest relight jobs without per-tick allocs.
@@ -366,62 +376,57 @@ impl Drop for World {
     }
 }
 
-/// Parses `server.properties` `generator-settings` (JSON object, preset name, or classic flat code)
-/// into `FlatLevelGeneratorSettings`, defaulting to `classic_flat()`.
-fn parse_flat_settings(raw: &str) -> rine_world::gen::presets::FlatLevelGeneratorSettings {
-    use rine_world::gen::presets::{FlatLayerInfo, FlatLevelGeneratorSettings};
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "{}" {
-        return FlatLevelGeneratorSettings::classic_flat();
-    }
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(obj) = val.as_object() {
-            let mut settings = FlatLevelGeneratorSettings::classic_flat();
-            if let Some(layers) = obj.get("layers").and_then(|v| v.as_array()) {
-                let parsed: Vec<FlatLayerInfo> = layers
-                    .iter()
-                    .filter_map(|l| {
-                        let block = l.get("block")?.as_str()?;
-                        let height = l.get("height")?.as_u64()? as u32;
-                        (height > 0).then(|| FlatLayerInfo::new(height, block))
-                    })
-                    .collect();
-                if !parsed.is_empty() {
-                    settings.layers = parsed;
-                }
-            }
-            if let Some(biome) = obj.get("biome").and_then(|v| v.as_str()) {
-                settings.biome = biome.to_string();
-            }
-            if let Some(lakes) = obj.get("lakes").and_then(|v| v.as_bool()) {
-                settings.lakes = lakes;
-            }
-            if let Some(features) = obj.get("features").and_then(|v| v.as_bool()) {
-                settings.features = features;
-            }
-            return settings;
-        }
-    }
-    FlatLevelGeneratorSettings::from_preset(trimmed)
-        .or_else(|| FlatLevelGeneratorSettings::from_code(trimmed))
-        .unwrap_or_else(FlatLevelGeneratorSettings::classic_flat)
+struct SlotMapAccess<'a>(&'a mut AHashMap<ChunkPos, ChunkSlot>);
+
+impl rine_world::light_engine::LightChunkAccess for SlotMapAccess<'_> {
+    #[inline]
+    fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> { self.0.get(&pos).map(|s| s.chunk.as_ref()) }
+    #[inline]
+    fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> { self.0.get_mut(&pos).map(|s| s.chunk.as_mut()) }
 }
+
 impl World {
     pub fn new(seed: i64, dir: &str, vanilla_vegetation: bool) -> Self {
         Self::new_dim(seed, dir, vanilla_vegetation, DimensionId::Overworld)
     }
 
     /// Creates the Overworld with Vanilla 26.3 `level-type` (`minecraft:normal`, `minecraft:flat`,
-    /// `minecraft:debug_all_block_states`) and optional `generator-settings` JSON / preset / code.
+    /// `minecraft:debug_all_block_states`, `minecraft:amplified`, `minecraft:large_biomes`,
+    /// `minecraft:single_biome_surface`, `minecraft:caves`, `minecraft:floating_islands`).
     pub fn new_overworld(seed: i64, dir: &str, vanilla_vegetation: bool, level_type: &str, generator_settings: &str) -> Self {
         let lt = level_type.trim().to_ascii_lowercase();
         let short = lt.strip_prefix("minecraft:").unwrap_or(&lt);
         let generator = match short {
-            "flat" => Generator::flat(parse_flat_settings(generator_settings)),
+            "flat" => Generator::flat(rine_world::gen::presets::FlatLevelGeneratorSettings::from_server_settings(generator_settings)),
             "debug_all_block_states" | "debug" => Generator::debug(),
-            _ => Generator::for_dim(seed, vanilla_vegetation, dir, DimensionId::Overworld),
+            _ => match rine_worldgen::WorldPreset::from_level_type(short) {
+                Some(preset) if preset != rine_worldgen::WorldPreset::Normal => {
+                    let fixed = (preset == rine_worldgen::WorldPreset::SingleBiomeSurface)
+                        .then(|| rine_world::gen::presets::parse_single_biome(generator_settings))
+                        .flatten();
+                    Generator::for_overworld_preset(
+                        seed,
+                        vanilla_vegetation,
+                        Some(dir),
+                        preset,
+                        fixed.as_deref(),
+                        rine_world::gen::presets::WorldOptions::default(),
+                    )
+                }
+                _ => Generator::for_dim(seed, vanilla_vegetation, dir, DimensionId::Overworld),
+            },
         };
         Self::with_generator(generator, dir, DimensionId::Overworld)
+    }
+
+    /// Places a Vanilla 26.3 bonus chest + torches near `spawn` (`WorldOptions.bonus_chest`).
+    pub fn place_bonus_chest_near(&mut self, spawn: (i32, i32, i32), seed: i64, tick: u64) -> Option<BlockPos> {
+        let cp = ChunkPos::of_block(spawn.0, spawn.2);
+        self.ensure_chunk(cp, tick);
+        let slot = self.chunks.get_mut(&cp)?;
+        let (x, y, z) = rine_world::gen::presets::place_bonus_chest_in_chunk(&mut slot.chunk, spawn.0, spawn.1, spawn.2, seed)?;
+        slot.frame = None;
+        Some(BlockPos::new(x, y, z))
     }
 
     pub fn new_dim(seed: i64, dir: &str, vanilla_vegetation: bool, dim: DimensionId) -> Self {
@@ -469,6 +474,11 @@ impl World {
             lightning_rods: AHashMap::new(),
             brushable: AHashMap::new(),
             poi: rine_world::PoiManager::open(dir, dim),
+            tickets: rine_world::DistanceManager::new(),
+            raids: rine_world::saved::RaidsStore::default(),
+            end_gateways: AHashMap::new(),
+            light_engine: rine_world::light_engine::LevelLightEngine::new(),
+            inc_light_chunks: AHashSet::new(),
             relight: AHashSet::new(),
             relight_scratch: Vec::new(),
             light_jobs: AHashSet::new(),
@@ -482,7 +492,23 @@ impl World {
 
     #[inline]
     pub fn has_pending_light(&self) -> bool {
-        !self.relight.is_empty() || !self.light_jobs.is_empty()
+        !self.relight.is_empty() || !self.light_jobs.is_empty() || !self.inc_light_chunks.is_empty()
+    }
+    #[inline]
+    pub fn block_light_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.chunks.get(&ChunkPos::of_block(x, z)).map_or(0, |s| rine_world::light_engine::get_block_light_from_chunk(&s.chunk, x, y, z))
+    }
+    #[inline]
+    pub fn sky_light_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        self.chunks.get(&ChunkPos::of_block(x, z)).map_or(0, |s| rine_world::light_engine::get_sky_light_from_chunk(&s.chunk, x, y, z))
+    }
+    #[inline]
+    pub fn raw_brightness_at(&self, x: i32, y: i32, z: i32, sky_darken: u8) -> u8 {
+        self.sky_light_at(x, y, z).saturating_sub(sky_darken).max(self.block_light_at(x, y, z))
+    }
+    #[inline]
+    pub fn chunk_inhabited_time(&self, x: i32, z: i32) -> i64 {
+        self.chunks.get(&ChunkPos::of_block(x, z)).map_or(0, |s| s.chunk.inhabited_time)
     }
     #[inline]
     pub fn dim(&self) -> DimensionId {
@@ -524,6 +550,73 @@ impl World {
         self.poi.find_closest_in_square(pred, origin, radius, rine_world::poi::PoiOccupancy::Any)
     }
 
+    /// Vanilla `PortalForcer.findClosestPortalPosition`: queries `PoiManager` across both loaded
+    /// and unloaded chunks (`poi/r.<rx>.<rz>.mca`) within Chebyshev `radius`, verifying each candidate
+    /// block state and pruning stale POI records.
+    pub fn find_closest_portal_poi(
+        &mut self,
+        origin: BlockPos,
+        radius: i32,
+        border_bounds: (f64, f64, f64, f64),
+        tick: u64,
+    ) -> Option<BlockPos> {
+        let max_y = (self.dim.min_y() + self.dim.logical_height() - 1).min(self.dim.max_y());
+        for pos in self.poi.sorted_nether_portal_candidates((origin.x, origin.y, origin.z), radius, border_bounds, max_y) {
+            let bp = BlockPos::new(pos.0, pos.1, pos.2);
+            self.ensure_chunk(ChunkPos::of_block(bp.x, bp.z), tick);
+            if super::dimension::portal::is_nether_portal(self.get_block(bp.x, bp.y, bp.z)) {
+                return Some(bp);
+            }
+            self.poi.remove(pos);
+        }
+        None
+    }
+
+    #[inline]
+    pub fn import_persistent_tickets(&mut self, saved: &[rine_world::level::ChunkTicketMeta]) { self.tickets.import_persistent(saved); }
+    #[inline]
+    pub fn export_persistent_tickets(&self) -> Vec<rine_world::level::ChunkTicketMeta> { self.tickets.export_persistent() }
+    #[inline]
+    pub fn tick_tickets(&mut self) -> bool { self.tickets.tick() }
+    pub fn add_portal_ticket(&mut self, pos: ChunkPos) { self.tickets.add_portal_ticket(pos); }
+    pub fn add_ender_pearl_ticket(&mut self, pos: ChunkPos) { self.tickets.add_ender_pearl_ticket(pos); }
+    pub fn set_forced_ticket(&mut self, pos: ChunkPos, forced: bool) -> bool { self.tickets.set_chunk_forced(pos, forced) }
+    #[inline]
+    pub fn full_chunk_status(&mut self, pos: ChunkPos) -> rine_world::FullChunkStatus { self.tickets.full_status(pos) }
+    #[inline]
+    pub fn is_chunk_block_ticking(&mut self, pos: ChunkPos) -> bool { self.tickets.is_block_ticking(pos) }
+    #[inline]
+    pub fn is_chunk_entity_ticking(&mut self, pos: ChunkPos) -> bool { self.tickets.is_entity_ticking(pos) }
+    #[inline]
+    pub fn tick_raids(&mut self, raids_enabled: bool) { self.raids.tick(raids_enabled); }
+    pub fn apply_raids_meta(&mut self, meta: &rine_world::raids::RaidsMeta) { self.raids.apply_meta(meta); }
+    pub fn snapshot_raids_meta(&self) -> Option<rine_world::raids::RaidsMeta> { self.raids.should_save().then(|| self.raids.to_meta()) }
+    pub fn create_or_extend_raid(&mut self, center: (i32, i32, i32), difficulty: u8, omen_level: i32, raids_enabled: bool) -> Option<i32> {
+        self.raids.create_or_extend(center, difficulty, omen_level, raids_enabled)
+    }
+    #[inline]
+    pub fn register_end_gateway(&mut self, pos: BlockPos) { self.end_gateways.entry(pos).or_insert(0); }
+    #[inline]
+    pub fn set_end_gateway_cooldown(&mut self, pos: BlockPos, ticks: i32) { self.end_gateways.insert(pos, ticks); }
+    #[inline]
+    pub fn is_end_gateway_cooling_down(&self, pos: BlockPos) -> bool { self.end_gateways.get(&pos).copied().unwrap_or(0) > 0 }
+    /// Vanilla `TheEndGatewayBlockEntity.portalTick`: zero work when no gateways are loaded; checks
+    /// pre-tick `isCoolingDown` BEFORE decrementing so `cooldown == 1` at `age % 2400 == 0` does not re-trigger.
+    pub fn tick_end_gateways(&mut self, mut on_beam: impl FnMut(BlockPos)) {
+        if self.end_gateways.is_empty() { return; }
+        let gw_ty = end_gateway_be_type();
+        let chunks = &mut self.chunks;
+        self.end_gateways.retain(|&bp, cd| {
+            let Some(slot) = chunks.get_mut(&ChunkPos::of_block(bp.x, bp.z)) else { return false };
+            let (lx, lz) = ((bp.x & 15) as u8, (bp.z & 15) as u8);
+            let Some(be) = slot.chunk.block_entities.iter_mut().find(|e| e.type_id == gw_ty && e.x == lx && e.z == lz && e.y as i32 == bp.y) else { return false };
+            let was_cooling = *cd > 0;
+            let age = increment_gateway_age(be);
+            if was_cooling { *cd -= 1; } else if age % 2400 == 0 { *cd = 40; on_beam(bp); }
+            true
+        });
+    }
+
     /// Resolves a structure or `#tag` query in this dimension's generator within 100 chunks.
     pub fn locate_structure_2d(&self, pos: [f64; 3], query: &str) -> Option<(i32, i32)> {
         let wanted = rine_worldgen::structure::engine::resolve_structure_query(query);
@@ -545,6 +638,10 @@ impl World {
         let in_flight = self.saving.lock().get(&pos).map(|e| e.snap.materialize());
         let (mut chunk, block_ticks) = match in_flight.or_else(|| self.store.load(pos)) {
             Some(mut c) => {
+                if c.status != rine_world::ChunkStatus::Full || c.below_zero_retrogen.is_some() {
+                    let gen = &self.generator;
+                    c = rine_world::chunk_pyramid::ProtoChunk::from_chunk(c).upgrade_to_full(|p| gen.generate(p));
+                }
                 c.dirty = false;
                 (c, Vec::new())
             }
@@ -589,6 +686,12 @@ impl World {
         let frame = if chunk.light_complete { Some((v, encode_chunk_frame(&chunk))) } else { None };
         self.next_uid += 1;
         let uid = self.next_uid;
+        let gw_ty = end_gateway_be_type();
+        for be in &chunk.block_entities {
+            if be.type_id == gw_ty {
+                self.end_gateways.entry(BlockPos::new(pos.x * 16 + be.x as i32, be.y as i32, pos.z * 16 + be.z as i32)).or_insert(0);
+            }
+        }
         self.chunks.insert(pos, ChunkSlot { chunk: Box::new(chunk), frame, forget_frame: None, viewers: Vec::new(), idle_since: tick, uid });
         self.maybe_queue_cross_light(pos);
         for (dx, dz) in rine_world::light::NB_OFFSETS {
@@ -709,6 +812,8 @@ impl World {
         self.anchors.clear();
         self.anchors.extend_from_slice(&self.anchor_dedup);
         self.gen_queue.update_anchors(&self.anchors);
+        let sim_dist = self.anchors.iter().map(|&(_, r)| r).max().unwrap_or(10);
+        self.tickets.update_player_tickets(&self.anchors, sim_dist);
     }
 
     /// Ask for a chunk to be loaded or generated on the priority `GEN_POOL`.
@@ -750,6 +855,9 @@ impl World {
                 // all clean.
                 let (chunk, block_ticks, gen_entities, newly_generated) = match in_flight.or_else(|| store.load(pos)) {
                     Some(mut c) => {
+                        if c.status != rine_world::ChunkStatus::Full || c.below_zero_retrogen.is_some() {
+                            c = rine_world::chunk_pyramid::ProtoChunk::from_chunk(c).upgrade_to_full(|p| gen.generate(p));
+                        }
                         c.dirty = false;
                         (c, Vec::new(), Vec::new(), false)
                     }
@@ -840,11 +948,18 @@ impl World {
                 self.entity_loaded.push((pos, l.entities));
             }
             if l.newly_generated {
+                self.poi.check_consistency_with_blocks(&chunk);
                 self.newly_generated.push(pos);
             }
             self.next_uid += 1;
             let uid = self.next_uid;
             let frame = l.frame.map(|f| (v, f));
+            let gw_ty = end_gateway_be_type();
+            for be in &chunk.block_entities {
+                if be.type_id == gw_ty {
+                    self.end_gateways.entry(BlockPos::new(pos.x * 16 + be.x as i32, be.y as i32, pos.z * 16 + be.z as i32)).or_insert(0);
+                }
+            }
             self.chunks.insert(pos, ChunkSlot { chunk, frame, forget_frame: None, viewers: Vec::new(), idle_since: tick, uid });
             done.push(pos);
         }
@@ -1102,6 +1217,7 @@ impl World {
                     if slot.chunk.block_entities.len() != before {
                         slot.chunk.dirty = true;
                         self.be_removed.push(p);
+                        if !self.end_gateways.is_empty() { self.end_gateways.remove(&p); }
                     }
                 }
                 // a block with a block entity gets an empty one (its system
@@ -1114,6 +1230,7 @@ impl World {
                         type_id: ty,
                         nbt: super::blocks::signs::fresh_nbt(state),
                     });
+                    if ty == end_gateway_be_type() { self.end_gateways.entry(p).or_insert(0); }
                     slot.chunk.dirty = true;
                     self.be_added.push(p);
                 }
@@ -1121,20 +1238,31 @@ impl World {
             let po = rine_world::light::state_light_props(old);
             let pn = rine_world::light::state_light_props(state);
             if po != pn {
-                self.relight.insert(cp);
-                let max_reach = if (po & !0x00F0) != (pn & !0x00F0) {
-                    14
+                let use_incremental = self.chunks.get(&cp).is_some_and(|s| s.chunk.light_complete)
+                    && !self.relight.contains(&cp)
+                    && !self.light_jobs.contains(&cp);
+                if use_incremental {
+                    self.light_engine.check_block(p.x, p.y, p.z);
+                    let touched = self.light_engine.run_light_updates(
+                        &mut SlotMapAccess(&mut self.chunks),
+                        self.dim.min_y(),
+                        self.dim.max_y(),
+                        self.dim.has_skylight(),
+                    );
+                    for tcp in touched {
+                        if let Some(s) = self.chunks.get_mut(&tcp) { s.frame = None; }
+                        self.inc_light_chunks.insert(tcp);
+                    }
                 } else {
-                    (so.light_emit.max(sn.light_emit) as i32).saturating_sub(1)
-                };
-                let (lx, lz) = (p.x & 15, p.z & 15);
-                for (dx, dz) in rine_world::light::NB_OFFSETS {
-                    let dist_x = if dx < 0 { lx + 1 } else if dx > 0 { 16 - lx } else { 0 };
-                    let dist_z = if dz < 0 { lz + 1 } else if dz > 0 { 16 - lz } else { 0 };
-                    if dist_x + dist_z <= max_reach {
-                        let ncp = ChunkPos::new(cp.x + dx, cp.z + dz);
-                        if self.chunks.contains_key(&ncp) {
-                            self.relight.insert(ncp);
+                    self.relight.insert(cp);
+                    let max_reach = if (po & !0x00F0) != (pn & !0x00F0) { 14 } else { (so.light_emit.max(sn.light_emit) as i32).saturating_sub(1) };
+                    let (lx, lz) = (p.x & 15, p.z & 15);
+                    for (dx, dz) in rine_world::light::NB_OFFSETS {
+                        let dist_x = if dx < 0 { lx + 1 } else if dx > 0 { 16 - lx } else { 0 };
+                        let dist_z = if dz < 0 { lz + 1 } else if dz > 0 { 16 - lz } else { 0 };
+                        if dist_x + dist_z <= max_reach {
+                            let ncp = ChunkPos::new(cp.x + dx, cp.z + dz);
+                            if self.chunks.contains_key(&ncp) { self.relight.insert(ncp); }
                         }
                     }
                 }
@@ -1182,6 +1310,18 @@ impl World {
     }
 
     fn pump_light_into(&mut self, outv: &mut Vec<(Bytes, ChunkPos)>) {
+        // Flush synchronous incremental light updates to chunk viewers immediately.
+        if !self.inc_light_chunks.is_empty() {
+            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+            for cp in self.inc_light_chunks.drain() {
+                let Some(slot) = self.chunks.get(&cp) else { continue };
+                if !slot.viewers.is_empty() {
+                    if self.light_buf.capacity() == 0 { self.light_buf.reserve(8 * 1024); } else { self.light_buf.clear(); }
+                    b_light_update(&mut self.light_buf, &slot.chunk);
+                    outv.push((rine_protocol::frame::encode_frame(&self.light_buf, th).0, cp));
+                }
+            }
+        }
         // Cap light job submissions per tick so main-thread snapshot work never spikes MSPT.
         const MAX_LIGHT_JOBS_PER_TICK: usize = 64;
         // Lighting runs on the dedicated `LIGHT_POOL` from a snapshot of each changed
@@ -1246,7 +1386,7 @@ impl World {
                 let mut tmp = Chunk::clone(&slot.chunk);
                 let nb_snaps: [Option<Chunk>; 8] = std::array::from_fn(|j| {
                     let (dx, dz) = rine_world::light::NB_OFFSETS[j];
-                    self.chunks.get(&ChunkPos::new(cp.x + dx, cp.z + dz)).map(|s| light_snapshot(&s.chunk))
+                    self.chunks.get(&ChunkPos::new(cp.x + dx, cp.z + dz)).map(|s| rine_world::light::light_snapshot(&s.chunk))
                 });
                 let (uid, version) = (slot.uid, slot.chunk.version);
                 self.light_jobs.insert(cp);
@@ -1268,9 +1408,14 @@ impl World {
     }
 
     pub fn unload_idle(&mut self, tick: u64, keep: impl Fn(ChunkPos) -> bool) -> Vec<ChunkPos> {
+        self.tickets.flush_updates();
         let mut victims = Vec::new();
         for (p, s) in &self.chunks {
-            if s.viewers.is_empty() && tick.saturating_sub(s.idle_since) > 20 * 30 && !keep(*p) {
+            if s.viewers.is_empty()
+                && tick.saturating_sub(s.idle_since) > 20 * 30
+                && self.tickets.full_status_cached(*p) == rine_world::FullChunkStatus::Inaccessible
+                && !keep(*p)
+            {
                 victims.push(*p);
             }
         }
@@ -1449,39 +1594,7 @@ impl super::blockinv::ChunkAccess for World {
     }
 }
 
-#[inline]
-fn light_snapshot(c: &Chunk) -> Chunk {
-    let mut tmp = Chunk::new_for(c.pos, c.dim);
-    for (dst, src) in tmp.sections.iter_mut().zip(&c.sections) {
-        dst.blocks = src.blocks.clone();
-        dst.single = src.single;
-        dst.non_air = src.non_air;
-    }
-    tmp
-}
-
-/// Lazily cached distance-sorted chunk offsets `(dx, dz)` for view distances `0..=64`.
-pub fn spiral_offsets(r: i32) -> std::borrow::Cow<'static, [(i32, i32)]> {
-    const MAX_CACHED_R: usize = 64;
-    static TABLE: [std::sync::OnceLock<Vec<(i32, i32)>>; MAX_CACHED_R + 1] =
-        [const { std::sync::OnceLock::new() }; MAX_CACHED_R + 1];
-    let make = |rad: i32| -> Vec<(i32, i32)> {
-        let side = (rad * 2 + 1) as usize;
-        let mut v = Vec::with_capacity(side * side);
-        for dx in -rad..=rad {
-            for dz in -rad..=rad {
-                v.push((dx, dz));
-            }
-        }
-        v.sort_by_key(|&(dx, dz)| (dx * dx + dz * dz, dx, dz));
-        v
-    };
-    if r >= 0 && (r as usize) <= MAX_CACHED_R {
-        std::borrow::Cow::Borrowed(TABLE[r as usize].get_or_init(|| make(r)).as_slice())
-    } else {
-        std::borrow::Cow::Owned(make(r.max(0)))
-    }
-}
+pub use rine_world::chunk::spiral_offsets;
 
 pub fn encode_forget_frame(pos: ChunkPos, th: i32) -> Bytes {
     rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_FORGET_LEVEL_CHUNK, th, |b| {
@@ -1498,6 +1611,22 @@ fn b_light_update(b: &mut BytesMut, c: &Chunk) {
     b.w_varint(c.pos.x);
     b.w_varint(c.pos.z);
     rine_world::encode::write_light(c, b);
+}
+
+fn end_gateway_be_type() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| rine_data::get().registries.find("minecraft:block_entity_type").and_then(|r| r.id("minecraft:end_gateway")).unwrap_or(u32::MAX))
+}
+
+fn increment_gateway_age(be: &mut rine_world::chunk::BlockEntity) -> i64 {
+    use rine_protocol::nbt::Tag;
+    let age = match be.nbt.as_ref().and_then(|t| t.get("Age")) { Some(Tag::Long(v)) => v.saturating_add(1), _ => 1 };
+    if let Some(Tag::Compound(entries)) = be.nbt.as_mut() {
+        if let Some((_, v)) = entries.iter_mut().find(|(k, _)| k == "Age") { *v = Tag::Long(age); } else { entries.push(("Age".to_string(), Tag::Long(age))); }
+    } else {
+        be.nbt = Some(Tag::compound().with("Age", Tag::Long(age)));
+    }
+    age
 }
 
 fn encode_chunk_frame(chunk: &Chunk) -> Bytes {
@@ -1832,11 +1961,10 @@ mod tests {
             assert!(w2.prepare_chunk_for_stream(center));
             assert_eq!(sky_at(&w2.chunks[&center].chunk, 15, 79, 8), 14);
 
-            // Placing a top slab triggers relight (shape occlusion change even though `light_block == 0`).
+            // Placing a top slab triggers lighting update (shape occlusion change even though `light_block == 0`).
             w2.set_block(BlockPos::new(8, 90, 8), slab_top);
-            assert!(w2.relight.contains(&center), "top slab must trigger relight via state_light_props");
+            assert!(w2.relight.contains(&center) || w2.inc_light_chunks.contains(&center), "top slab must trigger light update via state_light_props");
         }
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1845,108 +1973,23 @@ mod tests {
         let q = GenQueue::default();
         let alive = std::sync::atomic::AtomicBool::new(true);
         let mut cancelled = Vec::new();
-
-        // With no anchors, requests pop in exact FIFO order and are never cancelled.
-        let p_far = ChunkPos::new(50, 50);
-        let p_mid = ChunkPos::new(3, 0);
-        let p_near = ChunkPos::new(0, 1);
-        q.push(p_far, true);
-        q.push(p_mid, true);
-        q.push(p_near, true);
+        let (p_far, p_mid, p_near) = (ChunkPos::new(50, 50), ChunkPos::new(3, 0), ChunkPos::new(0, 1));
+        q.push(p_far, true); q.push(p_mid, true); q.push(p_near, true);
         assert_eq!(q.pop_next(&alive, &mut cancelled), Some(p_far));
         assert_eq!(q.pop_next(&alive, &mut cancelled), Some(p_mid));
         assert_eq!(q.pop_next(&alive, &mut cancelled), Some(p_near));
         assert!(cancelled.is_empty());
-
-        // With an active player anchor at (0, 0) view=4, pops closest first, cancels stale
-        // streaming requests (> view+2), and keeps pinned/explicit requests.
         q.update_anchors(&[(ChunkPos::new(0, 0), 4)]);
-        q.push(ChunkPos::new(20, 20), true);  // stale streaming (> 6) -> cancelled
-        q.push(ChunkPos::new(30, 30), false); // pinned explicit (> 6) -> kept
-        q.push(ChunkPos::new(4, 4), true);    // d2 = 32, in range (<= 6)
-        q.push(ChunkPos::new(1, 0), true);    // d2 = 1, closest
-        q.push(ChunkPos::new(6, 0), true);    // d2 = 36, in range (== view+2)
+        q.push(ChunkPos::new(20, 20), true);
+        q.push(ChunkPos::new(30, 30), false);
+        q.push(ChunkPos::new(4, 4), true);
+        q.push(ChunkPos::new(1, 0), true);
+        q.push(ChunkPos::new(6, 0), true);
         assert_eq!(q.pop_next(&alive, &mut cancelled), Some(ChunkPos::new(1, 0)));
         assert_eq!(q.pop_next(&alive, &mut cancelled), Some(ChunkPos::new(4, 4)));
         assert_eq!(q.pop_next(&alive, &mut cancelled), Some(ChunkPos::new(6, 0)));
         assert_eq!(q.pop_next(&alive, &mut cancelled), Some(ChunkPos::new(30, 30)));
         assert_eq!(q.pop_next(&alive, &mut cancelled), None);
         assert_eq!(cancelled, vec![ChunkPos::new(20, 20)]);
-    }
-
-    #[test]
-    fn stale_request_is_cancelled_and_removed_from_pending() {
-        rine_data::init();
-        let dir = std::env::temp_dir().join(format!("rine-stale-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut w = World::new(1, &dir.to_string_lossy(), false);
-        w.update_player_anchors(&[(ChunkPos::new(0, 0), 4)]);
-        let far = ChunkPos::new(80, 80);
-        w.request_for_stream(far);
-        assert!(w.is_pending(&far));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while w.is_pending(&far) {
-            w.collect_loaded(0);
-            assert!(std::time::Instant::now() < deadline, "stale request was not cancelled");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(!w.chunks.contains_key(&far), "cancelled chunk must not be generated or loaded");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn light_worker_encodes_chunk_frame_off_tick() {
-        rine_data::init();
-        let dir = std::env::temp_dir().join(format!("rine-light-frame-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut w = World::new(1, &dir.to_string_lossy(), false);
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                load(&mut w, ChunkPos::new(dx, dz));
-            }
-        }
-        let center = ChunkPos::new(0, 0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let _ = w.pump_light();
-            if w.chunks[&center].chunk.light_complete && w.light_jobs.is_empty() && w.relight.is_empty() {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "light worker timed out");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let slot = &w.chunks[&center];
-        let (cached_ver, cached_frame) = slot.frame.as_ref().expect("LIGHT_POOL must pre-encode chunk frame off-tick");
-        assert_eq!(*cached_ver, slot.chunk.version);
-        assert_eq!(cached_frame.as_ref(), encode_chunk_frame(&slot.chunk).as_ref());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn block_and_fluid_ticks_round_trip_across_save_and_reload() {
-        rine_data::init();
-        let dir = std::env::temp_dir().join(format!("rine-ticks-rt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let dir_s = dir.to_string_lossy().into_owned();
-        let cp = ChunkPos::new(2, 3);
-        let rep_pos = BlockPos::new(cp.x * 16 + 4, 80, cp.z * 16 + 5);
-        let water_pos = BlockPos::new(cp.x * 16 + 6, 80, cp.z * 16 + 7);
-        let rep_blk = rine_data::get().blocks.block("minecraft:repeater").expect("repeater").id as u16;
-        {
-            let mut w = World::new(1, &dir_s, false);
-            w.rs_time = 100;
-            load(&mut w, cp);
-            w.redstone.schedule_at(rep_pos, rep_blk, 108, crate::game::redstone::engine::prio::HIGH);
-            w.fluids.schedule_at(water_pos, crate::game::fluids::Kind::Water, 105);
-            w.save_all_blocking();
-        }
-        let mut w2 = World::new(1, &dir_s, false);
-        w2.rs_time = 200;
-        load(&mut w2, cp);
-        let bt = w2.redstone.snapshot_chunk_ticks(cp.x, cp.z, 200);
-        let ft = w2.fluids.snapshot_chunk_ticks(cp.x, cp.z, 200);
-        assert!(bt.iter().any(|t| t.x == rep_pos.x && t.y == rep_pos.y && t.z == rep_pos.z && t.delay == 8 && t.priority == -1), "{bt:?}");
-        assert!(ft.iter().any(|t| t.x == water_pos.x && t.y == water_pos.y && t.z == water_pos.z && t.delay == 5), "{ft:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

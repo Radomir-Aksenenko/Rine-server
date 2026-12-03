@@ -1603,3 +1603,81 @@ async fn play_bounded_inbound_queue_disconnects_unthrottled_flooder() {
     assert_eq!(dr.varint().unwrap(), play::C_DISCONNECT);
     assert_eq!(_np.inbound.len(), INBOUND_CHANNEL_CAP);
 }
+
+#[tokio::test]
+async fn select_known_packs_without_core_sends_full_nbt_registry_data_instead_of_kicking() {
+    let cfg = Config {
+        online_mode: false,
+        compression_threshold: -1,
+        ..Config::default()
+    };
+    let (addr, _sh, svc, new_rx) = start_test_server(cfg, |_| LoginDecision::Allow).await;
+    // Also inject a custom datapack biome to verify custom entry NBT serialization.
+    let custom_nbt = rine_protocol::nbt::Tag::compound()
+        .with("has_precipitation", rine_protocol::nbt::Tag::Byte(1))
+        .with("temperature", rine_protocol::nbt::Tag::Double(0.8));
+    svc.set_session_options(SessionOptions {
+        custom_registry_entries: vec![(
+            "minecraft:worldgen/biome".into(),
+            vec![session::RegistryEntryData {
+                id: "mypack:crystal_forest".into(),
+                data: Some(custom_nbt.clone()),
+            }],
+        )],
+        ..SessionOptions::default()
+    });
+
+    let mut cli = TestClient::connect(addr).await;
+    cli.send(handshake::INTENTION, |b| {
+        b.w_varint(PROTOCOL_VERSION);
+        b.w_str("127.0.0.1");
+        b.w_u16(addr.port());
+        b.w_varint(2);
+    })
+    .await;
+    cli.send(login::S_HELLO, |b| {
+        b.w_str("NoCoreBot");
+        b.w_uuid(Uuid::new_v4());
+    })
+    .await;
+    assert_eq!(Reader::new(&cli.read().await).varint().unwrap(), login::C_FINISHED);
+    cli.send(login::S_ACKNOWLEDGED, |_| {}).await;
+
+    let mut total_nbt_entries = 0usize;
+    let mut saw_custom_biome = false;
+    loop {
+        let pkt = cli.read().await;
+        let mut r = Reader::new(&pkt);
+        match r.varint().unwrap() {
+            cfg::C_SELECT_KNOWN_PACKS => {
+                // Reply with ZERO known packs (client does not have minecraft:core 26.3).
+                cli.send(cfg::S_SELECT_KNOWN_PACKS, |b| b.w_varint(0)).await;
+            }
+            cfg::C_REGISTRY_DATA => {
+                let reg_name = r.string(32767).unwrap().to_string();
+                let count = r.varint().unwrap();
+                for _ in 0..count {
+                    let entry_id = r.string(32767).unwrap().to_string();
+                    let has_data = r.bool().unwrap();
+                    assert!(has_data, "every entry must include NBT when client lacks minecraft:core: {reg_name}/{entry_id}");
+                    let tag = rine_protocol::nbt::read::read_network(&mut r).unwrap().expect("nbt");
+                    total_nbt_entries += 1;
+                    if reg_name == "minecraft:worldgen/biome" && entry_id == "mypack:crystal_forest" {
+                        assert_eq!(tag, custom_nbt);
+                        saw_custom_biome = true;
+                    }
+                }
+            }
+            cfg::C_DISCONNECT => panic!("server must NOT kick client with empty select_known_packs"),
+            cfg::C_FINISH => {
+                cli.send(cfg::S_FINISH, |_| {}).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(total_nbt_entries > 50, "expected full NBT registry entries, got {total_nbt_entries}");
+    assert!(saw_custom_biome, "expected custom datapack biome NBT entry");
+    let np = recv_new_player(&new_rx, "NoCoreBot joined cleanly").await;
+    assert_eq!(np.name, "NoCoreBot");
+}

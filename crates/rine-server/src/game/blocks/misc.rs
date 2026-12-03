@@ -333,6 +333,42 @@ pub fn trample<L: Lvl>(rs: &mut Rs, l: &mut L, _st: u16, pos: BlockPos) {
     turn_to_dirt(rs, l, pos);
 }
 
+/// Vanilla `FarmlandBlock.fallOn` check for both players and non-player living mobs:
+/// `rand < fall_dist - 0.5 && (is_player || mob_griefing) && width * width * height > 0.512`.
+#[allow(clippy::too_many_arguments)]
+pub fn trample_by_entity(
+    g: &mut crate::game::Game,
+    dim: rine_world::DimensionId,
+    pos: BlockPos,
+    fall_dist: f32,
+    width: f32,
+    height: f32,
+    is_player: bool,
+    mob_griefing: bool,
+    seed: u64,
+) -> bool {
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+    if super::beh(st) != Beh::Farmland {
+        return false;
+    }
+    if !(is_player || mob_griefing) {
+        return false;
+    }
+    if width * width * height <= 0.512 {
+        return false;
+    }
+    let mut rng = Rng::new(seed ^ g.tick);
+    let rf = rng.next_int(10000) as f32 / 10000.0;
+    if rf >= fall_dist - 0.5 {
+        return false;
+    }
+    crate::game::redstone::with_engine_dim(g, dim, None, |rs, l| {
+        turn_to_dirt(rs, l, pos);
+        l.game_event(super::sculk::GameEvent::BlockChange, pos, t().dirt_def);
+    });
+    true
+}
+
 fn farmland_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     let moisture = geti(st, Pr::Moisture);
     if !raining_at(l, above(pos)) && !near_water(l, pos) {
@@ -1526,5 +1562,28 @@ mod tests {
         assert!(raining_at(&w, at(0, 66, 0)));
         w.raining = false;
         assert!(!raining_at(&w, at(0, 66, 0)));
+    }
+
+    #[test]
+    fn farmland_trample_by_non_player_mob_respects_mob_griefing_and_volume() {
+        rine_data::init();
+        let mut g = crate::game::redstone::game_tests::setup("farmland_trample");
+        let dim = rine_world::DimensionId::Overworld;
+        let p = crate::game::redstone::game_tests::origin(&g).offset(2, 1, 2);
+        let farm = rine_data::get().blocks.default_state("farmland");
+        let dirt = rine_data::get().blocks.default_state("dirt");
+        g.world.set_block(p, farm);
+
+        // mob_griefing=false prevents non-player trampling
+        assert!(!trample_by_entity(&mut g, dim, p, 3.0, 0.9, 1.4, false, false, 1));
+        assert_eq!(g.world.get_block(p.x, p.y, p.z), farm);
+
+        // small mob (chicken: 0.4^2 * 0.7 = 0.112 <= 0.512) never tramples even with mob_griefing=true
+        assert!(!trample_by_entity(&mut g, dim, p, 3.0, 0.4, 0.7, false, true, 2));
+        assert_eq!(g.world.get_block(p.x, p.y, p.z), farm);
+
+        // large mob (cow: 0.9^2 * 1.4 = 1.134 > 0.512) with fall_dist=3.0 and mob_griefing=true tramples to dirt
+        assert!(trample_by_entity(&mut g, dim, p, 3.0, 0.9, 1.4, false, true, 3));
+        assert_eq!(g.world.get_block(p.x, p.y, p.z), dirt);
     }
 }

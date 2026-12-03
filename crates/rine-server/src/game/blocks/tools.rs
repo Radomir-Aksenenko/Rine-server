@@ -442,6 +442,13 @@ fn transform<L: Lvl>(rs: &mut Rs, l: &mut L, m: &Map, st: u16, pos: BlockPos, fa
     Res::Done(UseOut { item: ItemOp::Damage(1), ..UseOut::default() })
 }
 
+/// Lookup the waxed state of an unwaxed copper block state (`HoneycombItem.WAXABLES`).
+#[inline]
+pub fn wax_target(st: u16) -> Option<u16> {
+    let target = tables().wax.target.get(st as usize).copied().unwrap_or(NONE16);
+    (target != NONE16).then_some(target)
+}
+
 /// `HoneycombItem.useOn`.
 fn wax_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx) -> Res {
     let t = tables();
@@ -540,7 +547,19 @@ fn fire_charge<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &Use
 /// `Pass` for every other item, which falls through to block placement.
 pub fn use_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx, rng: &mut Rng) -> Res {
     let t = tables();
-    let Some(kind) = t.items.get(&ctx.item).copied() else { return Res::Pass };
+    let kind = match ctx.transformer_override {
+        -2 => match t.items.get(&ctx.item).copied() {
+            Some(Kind::Shovel | Kind::Hoe | Kind::Axe) | None => return Res::Pass,
+            Some(other) => other,
+        },
+        0 => Kind::Shovel,
+        1 => Kind::Hoe,
+        2 => Kind::Axe,
+        _ => match t.items.get(&ctx.item).copied() {
+            Some(k) => k,
+            None => return Res::Pass,
+        },
+    };
     match kind {
         // `BlockTransformer.playerHasBlockingItemUseIntent`: main hand, a shield
         // (the only `blocks_attacks` item) in the offhand, not sneaking
@@ -576,7 +595,7 @@ mod tests {
     }
 
     fn held(name: &str, count: i32, face: u8) -> UseCtx {
-        UseCtx { item: item_id(name), count, damage: 0, main_hand: true, creative: false, sneaking: false, face, cursor: (0.5, 0.5, 0.5), yaw: 0.0, pos: [0.0; 3], can_eat: false, other: 0, sign: Default::default() }
+        UseCtx { item: item_id(name), count, damage: 0, main_hand: true, creative: false, sneaking: false, face, cursor: (0.5, 0.5, 0.5), yaw: 0.0, pos: [0.0; 3], can_eat: false, other: 0, sign: Default::default(), compost_override: -1, transformer_override: -1 }
     }
 
     fn run(w: &mut TW, rs: &mut Rs, p: BlockPos, name: &str, face: u8) -> Res {

@@ -538,8 +538,21 @@ mod tests {
         use std::sync::Arc;
 
         let mut g = setup("jukebox-e2e");
-        let o = BlockPos::new(g.spawn[0] as i32 + 12, 200, g.spawn[2] as i32 + 12);
-        let base_cp = ChunkPos::new(o.x >> 4, o.z >> 4);
+        let base_cp = ChunkPos::new(137, 137);
+        let mut ch = rine_world::Chunk::new(base_cp);
+        ch.finish_bulk();
+        g.world.chunks.insert(
+            base_cp,
+            crate::game::world::ChunkSlot {
+                chunk: Box::new(ch),
+                frame: None,
+                forget_frame: None,
+                viewers: Vec::new(),
+                idle_since: 0,
+                uid: 1,
+            },
+        );
+        let o = BlockPos::new(base_cp.x * 16 + 8, 200, base_cp.z * 16 + 8);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (in_tx, in_rx) = crossbeam_channel::unbounded();
         let _ = g.shared.new_players.send(crate::net::NewPlayer {

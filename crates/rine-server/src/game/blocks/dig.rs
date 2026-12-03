@@ -69,17 +69,8 @@ pub(crate) fn player_eye(g: &Game, p: &Player) -> [f64; 3] {
 #[inline]
 pub(crate) fn block_interaction_range(g: &Game, p: &Player) -> f64 {
     let mut r = g.cs.effect.attr_value(p.eid, ATTR_BLOCK_INTERACTION_RANGE);
-    if p.gamemode == 1 {
-        let has_mod = g
-            .cs
-            .effect
-            .attrs
-            .get(&p.eid)
-            .and_then(|v| v.get(ATTR_BLOCK_INTERACTION_RANGE))
-            .is_some_and(|i| i.mods.iter().any(|m| m.id == CREATIVE_BLOCK_RANGE_MOD));
-        if !has_mod {
-            r = (r + 0.5).min(64.0);
-        }
+    if p.gamemode == 1 && !g.cs.effect.has_attr_mod(p.eid, ATTR_BLOCK_INTERACTION_RANGE, CREATIVE_BLOCK_RANGE_MOD) {
+        r = (r + 0.5).min(64.0);
     }
     r
 }
@@ -87,17 +78,8 @@ pub(crate) fn block_interaction_range(g: &Game, p: &Player) -> f64 {
 #[inline]
 pub(crate) fn entity_interaction_range(g: &Game, p: &Player) -> f64 {
     let mut r = g.cs.effect.attr_value(p.eid, ATTR_ENTITY_INTERACTION_RANGE);
-    if p.gamemode == 1 {
-        let has_mod = g
-            .cs
-            .effect
-            .attrs
-            .get(&p.eid)
-            .and_then(|v| v.get(ATTR_ENTITY_INTERACTION_RANGE))
-            .is_some_and(|i| i.mods.iter().any(|m| m.id == CREATIVE_ENTITY_RANGE_MOD));
-        if !has_mod {
-            r = (r + 2.0).min(64.0);
-        }
+    if p.gamemode == 1 && !g.cs.effect.has_attr_mod(p.eid, ATTR_ENTITY_INTERACTION_RANGE, CREATIVE_ENTITY_RANGE_MOD) {
+        r = (r + 2.0).min(64.0);
     }
     r
 }
@@ -144,9 +126,9 @@ pub(crate) fn intersects_player(p: &Player, scale: f64, b: BlockPos) -> bool {
 #[inline]
 pub(crate) fn has_blindness(g: &Game, eid: i32) -> bool {
     g.cs.effect
-        .effects
-        .get(&eid)
-        .is_some_and(|list| list.iter().any(|e| e.id == "minecraft:blindness" || e.id == "blindness"))
+        .active_effects(eid)
+        .iter()
+        .any(|e| e.id == "minecraft:blindness" || e.id == "blindness")
 }
 
 #[inline]
@@ -208,17 +190,15 @@ pub fn player_dig_context(g: &Game, p: &Player) -> crate::game::loot::DigContext
     let eid = p.eid;
     let mut dig_speed_amp: Option<i32> = None;
     let mut mining_fatigue_amp: Option<i32> = None;
-    if let Some(list) = g.cs.effect.effects.get(&eid) {
-        for e in list {
-            match e.kind {
-                EffectKind::Haste | EffectKind::ConduitPower => {
-                    dig_speed_amp = Some(dig_speed_amp.map_or(e.amp, |cur| cur.max(e.amp)));
-                }
-                EffectKind::MiningFatigue => {
-                    mining_fatigue_amp = Some(mining_fatigue_amp.map_or(e.amp, |cur| cur.max(e.amp)));
-                }
-                _ => {}
+    for e in g.cs.effect.active_effects(eid) {
+        match e.kind {
+            EffectKind::Haste | EffectKind::ConduitPower => {
+                dig_speed_amp = Some(dig_speed_amp.map_or(e.amp, |cur| cur.max(e.amp)));
             }
+            EffectKind::MiningFatigue => {
+                mining_fatigue_amp = Some(mining_fatigue_amp.map_or(e.amp, |cur| cur.max(e.amp)));
+            }
+            _ => {}
         }
     }
     let eye = player_eye(g, p);
@@ -237,7 +217,8 @@ pub fn player_dig_context(g: &Game, p: &Player) -> crate::game::loot::DigContext
 #[inline]
 pub fn player_destroy_progress(g: &Game, p: &Player, state: u16) -> f32 {
     let ctx = player_dig_context(g, p);
-    crate::game::loot::destroy_progress_with(state, &ctx)
+    let tool = p.inv.hotbar(p.held);
+    crate::game::loot::destroy_progress_with_tool(state, &ctx, &tool)
 }
 
 /// Breaking stage for everyone within 32 blocks in `dim` except the miner (`-1` clears it).
@@ -262,6 +243,9 @@ pub(crate) fn stop_dig(g: &mut Game, slot: usize, stage: i32) {
 pub(crate) fn start_survival_dig(g: &mut Game, slot: usize, dim: rine_world::DimensionId, pos: BlockPos, dir: u8, tick: u64) {
     let st_before = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     if !rine_data::get().blocks.is_air(st_before) {
+        if crate::game::redstone::data::kind(st_before) == crate::game::redstone::data::K::Note {
+            g.award_custom_stat(slot, crate::stats::custom::PLAY_NOTEBLOCK, 1);
+        }
         crate::game::redstone::attack_block_dim(g, dim, pos, st_before);
     }
     let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
@@ -504,7 +488,18 @@ pub fn player_action(g: &mut Game, slot: usize, action: i32, pos: BlockPos, dir:
                 return;
             }
             if gm == 1 {
-                crate::game::interact::break_block(g, slot, pos, false);
+                let held_stack = g.player(slot).map(|p| p.inv.hotbar(p.held)).unwrap_or(Stack::EMPTY);
+                let inv_slot = g.player(slot).map_or(36, |p| 36 + p.held as usize);
+                if crate::item_use::is_debug_stick(held_stack.item) {
+                    crate::game::interact::use_debug_stick(g, slot, dim, pos, inv_slot, false);
+                } else if !crate::item_use::can_destroy_blocks_in_creative(&held_stack) {
+                    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+                    if let Some(p) = g.player(slot) {
+                        p.send(out::block_update(pos, st));
+                    }
+                } else {
+                    crate::game::interact::break_block(g, slot, pos, false);
+                }
             } else if gm == 0 || (gm == 2 && crate::game::interact::can_adventure_break(g, slot, dim, pos)) {
                 start_survival_dig(g, slot, dim, pos, dir, tick);
             }

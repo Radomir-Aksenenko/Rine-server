@@ -2,6 +2,8 @@
 //! `finalizeSpawn` variants/riders, and player interactions/breeding).
 
 
+pub mod bosses;
+pub mod brain;
 pub mod drops;
 pub mod effects;
 pub mod equip;
@@ -9,8 +11,10 @@ pub mod finalize;
 pub mod fishing;
 pub mod interact_mob;
 pub(crate) mod potion_fx;
+pub mod riding;
 pub mod trading;
 pub mod wither;
+pub mod world_events;
 
 use crate::game::entity::Entities;
 use crate::stack::Stack;
@@ -89,4 +93,25 @@ pub trait EffectHost {
     fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, kind: crate::game::projectile::ArrowKind, dmg: f32);
     fn on_projectile_block_hit(&mut self, dim: rine_world::DimensionId, pos: BlockPos, face: u8, hit_pos: [f64; 3], is_arrow: bool) -> bool;
     fn send_near_dim(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], range: f64, frame: &bytes::Bytes);
+    /// Chunk `inhabited_time` for Vanilla `DifficultyInstance` regional difficulty.
+    #[inline]
+    fn chunk_inhabited_time(&self, _dim: rine_world::DimensionId, _x: i32, _z: i32) -> i64 { 0 }
+    /// World border bounds `(min_x, max_x, min_z, max_z)` for dimension `dim`.
+    #[inline]
+    fn border_bounds(&self, _dim: rine_world::DimensionId) -> (f64, f64, f64, f64) {
+        (-29_999_984.0, 29_999_984.0, -29_999_984.0, 29_999_984.0)
+    }
+    /// Delegates Wind Charge burst to `explosion::explode_wind_charge`; returns `true` if handled.
+    #[inline]
+    fn explode_wind_charge_in(&mut self, _dim: rine_world::DimensionId, _center: [f64; 3], _radius: f32, _kb_mult: f32, _owner_eid: i32, _is_breeze: bool) -> bool {
+        false
+    }
+    /// Delegates falling block landing to `blocks::falling::land_falling_block_in_game`; returns `true` if handled.
+    #[inline]
+    fn land_falling_block_in(&mut self, _eid: i32, _dim: rine_world::DimensionId, _pos: BlockPos, _state: u16, _fall_dist: f32, _seed: u64) -> bool {
+        false
+    }
+    /// Inserts an item sucked by a `hopper_minecart` into its container storage, returning leftover stack.
+    #[inline]
+    fn insert_vehicle_container_item(&mut self, _vehicle_eid: i32, stack: Stack) -> Stack { stack }
 }

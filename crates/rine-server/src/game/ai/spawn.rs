@@ -43,6 +43,12 @@ const SF_POLAR_ALT_ON: u32 = 1 << 18;
 const SF_SAND: u32 = 1 << 19;
 const SF_POWDER_SNOW: u32 = 1 << 20;
 const SF_NETHER_WART: u32 = 1 << 21;
+const SF_NETHER_BRICKS: u32 = 1 << 22;
+
+pub use super::systems::world_events::spawners::{
+    collect_chunk_structure_boxes, moon_brightness, MobSpawnCost, PotentialCalculator, StructureBox,
+    StructureOverrideKind, MOON_BRIGHTNESS_PER_PHASE,
+};
 
 // Precomputed biome tag flags.
 const BF_SURFACE_SLIME: u8 = 1 << 0;
@@ -132,12 +138,27 @@ struct BiomeSpawns {
     totals: [u32; 7],
     creature_prob: f32,
     flags: u8,
+    costs: AHashMap<u16, MobSpawnCost>,
+}
+
+struct StructureOverrideTables {
+    fortress_monsters: Vec<SpawnEntry>,
+    fortress_total: u32,
+    monument_monsters: Vec<SpawnEntry>,
+    monument_total: u32,
+    outpost_monsters: Vec<SpawnEntry>,
+    outpost_total: u32,
+    swamp_hut_monsters: Vec<SpawnEntry>,
+    swamp_hut_monsters_total: u32,
+    swamp_hut_creatures: Vec<SpawnEntry>,
+    swamp_hut_creatures_total: u32,
 }
 
 struct SpawnTables {
     biomes: Vec<BiomeSpawns>,
     block_flags: Vec<u32>,
     entities: Vec<EntitySpawnInfo>,
+    structures: StructureOverrideTables,
 }
 
 #[derive(Deserialize)]
@@ -359,7 +380,23 @@ fn build_tables() -> SpawnTables {
         if regs.tag_contains("minecraft:worldgen/biome", "polar_bears_spawn_on_alternate_blocks", bname) {
             flags |= BF_POLAR_BEAR_ALT;
         }
-        biomes.push(BiomeSpawns { cats, totals, creature_prob, flags });
+        let mut costs: AHashMap<u16, MobSpawnCost> = AHashMap::new();
+        match short {
+            "soul_sand_valley" => {
+                for ename in ["skeleton", "ghast", "enderman", "strider"] {
+                    if let Some(eid) = ents.id(ename) {
+                        costs.insert(eid as u16, MobSpawnCost { charge: 0.7, energy_budget: 0.15 });
+                    }
+                }
+            }
+            "warped_forest" => {
+                if let Some(eid) = ents.id("enderman") {
+                    costs.insert(eid as u16, MobSpawnCost { charge: 1.0, energy_budget: 0.12 });
+                }
+            }
+            _ => {}
+        }
+        biomes.push(BiomeSpawns { cats, totals, creature_prob, flags, costs });
     }
 
     let tb = table();
@@ -384,6 +421,9 @@ fn build_tables() -> SpawnTables {
         }
         if name == "nether_wart_block" {
             f |= SF_NETHER_WART;
+        }
+        if name == "nether_bricks" {
+            f |= SF_NETHER_BRICKS;
         }
         if (pt_flags & PT_LAVA) != 0 {
             f |= SF_LAVA;
@@ -461,8 +501,92 @@ fn build_tables() -> SpawnTables {
         block_flags.push(f);
     }
 
+    let make_entries = |spec: &[(&str, u16, u8, u8)]| -> (Vec<SpawnEntry>, u32) {
+        let mut out = Vec::with_capacity(spec.len());
+        let mut total = 0u32;
+        for &(ename, w, min, max) in spec {
+            if let Some(id) = ents.id(ename) {
+                out.push(SpawnEntry { ty: id as u16, weight: w, min_count: min, max_count: max });
+                total += u32::from(w);
+            }
+        }
+        (out, total)
+    };
+    let (fortress_monsters, fortress_total) = make_entries(&[
+        ("blaze", 10, 2, 3),
+        ("zombified_piglin", 5, 4, 4),
+        ("wither_skeleton", 8, 5, 5),
+        ("skeleton", 2, 5, 5),
+        ("magma_cube", 3, 4, 4),
+    ]);
+    let (monument_monsters, monument_total) = make_entries(&[("guardian", 1, 2, 4)]);
+    let (outpost_monsters, outpost_total) = make_entries(&[("pillager", 1, 1, 1)]);
+    let (swamp_hut_monsters, swamp_hut_monsters_total) = make_entries(&[("witch", 1, 1, 1)]);
+    let (swamp_hut_creatures, swamp_hut_creatures_total) = make_entries(&[("cat", 1, 1, 1)]);
+    let structures = StructureOverrideTables {
+        fortress_monsters,
+        fortress_total,
+        monument_monsters,
+        monument_total,
+        outpost_monsters,
+        outpost_total,
+        swamp_hut_monsters,
+        swamp_hut_monsters_total,
+        swamp_hut_creatures,
+        swamp_hut_creatures_total,
+    };
+
     let entities = ents.list.iter().map(entity_spawn_info).collect();
-    SpawnTables { biomes, block_flags, entities }
+    SpawnTables { biomes, block_flags, entities, structures }
+}
+
+/// Resolves Vanilla 26.3 `NaturalSpawner.mobsAt` structure spawn overrides at `(bx, by, bz)`.
+/// Returns `Some((slice, total_weight))` when a structure override applies (an empty slice means
+/// spawning is explicitly suppressed, e.g. Ancient City, Trial Chambers, or Monument water mobs).
+fn resolve_structure_override<'a>(
+    tbl: &'a SpawnTables,
+    boxes: &[StructureBox],
+    cat: MobCategory,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    below_is_nether_bricks: bool,
+) -> Option<(&'a [SpawnEntry], u32)> {
+    for b in boxes {
+        if !b.contains(bx, by, bz) {
+            continue;
+        }
+        match b.kind {
+            StructureOverrideKind::Fortress => {
+                if cat == MobCategory::Monster && (b.is_piece || below_is_nether_bricks) {
+                    return Some((&tbl.structures.fortress_monsters, tbl.structures.fortress_total));
+                }
+            }
+            StructureOverrideKind::OceanMonument if !b.is_piece => match cat {
+                MobCategory::Monster => return Some((&tbl.structures.monument_monsters, tbl.structures.monument_total)),
+                MobCategory::UndergroundWaterCreature | MobCategory::Axolotls => return Some((&[], 0)),
+                _ => {}
+            },
+            StructureOverrideKind::PillagerOutpost if !b.is_piece => {
+                if cat == MobCategory::Monster {
+                    return Some((&tbl.structures.outpost_monsters, tbl.structures.outpost_total));
+                }
+            }
+            StructureOverrideKind::SwampHut if b.is_piece => match cat {
+                MobCategory::Monster => {
+                    return Some((&tbl.structures.swamp_hut_monsters, tbl.structures.swamp_hut_monsters_total));
+                }
+                MobCategory::Creature => {
+                    return Some((&tbl.structures.swamp_hut_creatures, tbl.structures.swamp_hut_creatures_total));
+                }
+                _ => {}
+            },
+            StructureOverrideKind::AncientCity if !b.is_piece => return Some((&[], 0)),
+            StructureOverrideKind::TrialChambers if b.is_piece => return Some((&[], 0)),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Vanilla `DimensionType` / `ClientLevel.getSkyDarken` integer attenuation (0 noon .. 11 midnight).
@@ -591,6 +715,7 @@ fn check_spawn_rules(
     darken: u8,
     blk_limit: u8,
     has_sky: bool,
+    moon_br: f32,
     world_seed: u64,
     rng: &mut u64,
 ) -> bool {
@@ -616,10 +741,10 @@ fn check_spawn_rules(
         RuleKind::Ghast => next_int(rng, 20) == 0,
         RuleKind::Slime => {
             if (biome_flags & BF_SURFACE_SLIME) != 0 && y > 50 && y < 70 {
-                // Vanilla swamp slime chance depends on moon phase (0.0..1.0, avg ~0.5); light <= rng(8).
+                // Exact Vanilla 26.3 `Slime.checkSlimeSpawnRules`: moon_brightness (0.0 new moon .. 1.0 full moon).
                 let (sky, blk) = chunk_light(chunk, lx, y, lz);
                 let raw = blk.max(sky.saturating_sub(darken));
-                if next_f32(rng) < 0.5 && i32::from(raw) <= next_int(rng, 8) {
+                if next_f32(rng) < 0.5 && next_f32(rng) < moon_br && i32::from(raw) <= next_int(rng, 8) {
                     return true;
                 }
             }
@@ -854,6 +979,7 @@ pub fn spawn_chunk_gen_mobs(
                             0,
                             if dim == rine_world::DimensionId::Nether { 7 } else { 0 },
                             dim == rine_world::DimensionId::Overworld,
+                            1.0,
                             world_seed as u64,
                             &mut rule_rng,
                         )
@@ -906,7 +1032,6 @@ pub fn tick_spawner(g: &mut Game) {
     let tbl = tables();
     let world_spawn = g.spawn;
     let world_seed = g.world_seed as u64;
-    let diff_inst = super::finalize::DifficultyInstance::new(diff_level, g.day_time, g.tick as i64);
 
     for dim in [rine_world::DimensionId::Overworld, rine_world::DimensionId::Nether, rine_world::DimensionId::End] {
         let mut player_positions: [(f64, f64, f64); 64] = [(0.0, 0.0, 0.0); 64];
@@ -1021,8 +1146,46 @@ pub fn tick_spawner(g: &mut Game) {
         let has_sky = dim == rine_world::DimensionId::Overworld;
         let blk_limit = if dim == rine_world::DimensionId::Nether { 7 } else { 0 };
         let darken = if has_sky { sky_darken(g.day_time) } else { 15 };
+        let moon_br = moon_brightness(g.day_time);
         let mut rng = (g.tick.wrapping_add(1).wrapping_add(dim as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
         let _ = next_u64(&mut rng);
+
+        // Build PotentialCalculator charges (`soul_sand_valley`, `warped_forest`) once per dimension tick.
+        let mut potential = PotentialCalculator::default();
+        if dim == rine_world::DimensionId::Nether {
+            let world_ref = g.dim_world(dim);
+            for e in &g.entities.list {
+                if e.removed || e.dim != dim {
+                    continue;
+                }
+                let Kind::Mob(m) = &e.kind else { continue };
+                if m.persistence_required {
+                    continue;
+                }
+                let bx = e.pos[0].floor() as i32;
+                let by = e.pos[1].floor() as i32;
+                let bz = e.pos[2].floor() as i32;
+                if let Some(cslot) = world_ref.chunks.get(&ChunkPos::of_block(bx, bz)) {
+                    let bid = cslot.chunk.biome_at(bx & 15, by, bz & 15) as usize;
+                    if let Some(cost) = tbl.biomes.get(bid).and_then(|b| b.costs.get(&e.ty)) {
+                        potential.add_charge([bx, by, bz], cost.charge);
+                    }
+                }
+            }
+        }
+
+        // Collect structure spawn-override bounding boxes across loaded chunks once per dimension tick.
+        let mut struct_boxes: Vec<StructureBox> = Vec::new();
+        {
+            let world_ref = g.dim_world(dim);
+            for &cp in &spawn_chunks {
+                if let Some(slot) = world_ref.chunks.get(&cp) {
+                    if !slot.chunk.structures.starts.is_empty() {
+                        collect_chunk_structure_boxes(&slot.chunk, &mut struct_boxes);
+                    }
+                }
+            }
+        }
 
         let mut to_spawn = std::mem::take(&mut g.entities.spawn_pending);
         to_spawn.clear();
@@ -1094,7 +1257,8 @@ pub fn tick_spawner(g: &mut Game) {
                 let max_y = chunk.max_y();
                 let lx = next_int(&mut rng, 16);
                 let lz = next_int(&mut rng, 16);
-                let top_empty_y = (chunk.world_surface[lx as usize + (lz as usize) * 16] as i32 + min_y).clamp(min_y + 1, max_y);
+                // Vanilla `NaturalSpawner.getRandomPosWithin`: `getHeight(WORLD_SURFACE) + 1`.
+                let top_empty_y = (chunk.world_surface[lx as usize + (lz as usize) * 16] as i32 + min_y + 1).clamp(min_y + 1, max_y);
                 let y = min_y + next_int(&mut rng, (top_empty_y - min_y + 1).max(1));
                 if !(min_y + 1..max_y - 1).contains(&y) {
                     continue;
@@ -1185,10 +1349,20 @@ pub fn tick_spawner(g: &mut Game) {
                         let clz = (gz & 15) as usize;
                         let biome_id = c.biome_at(clx as i32, y, clz as i32) as usize;
                         let b_spawns = tbl.biomes.get(biome_id).unwrap_or(&tbl.biomes[0]);
+                        let below_is_nether_bricks = y > min_y
+                            && (tbl.block_flags.get(c.get(clx as i32, y - 1, clz as i32) as usize).copied().unwrap_or(0)
+                                & SF_NETHER_BRICKS)
+                                != 0;
+                        let (spawn_list, spawn_total): (&[SpawnEntry], u32) = if !struct_boxes.is_empty() {
+                            resolve_structure_override(tbl, &struct_boxes, cat, gx, y, gz, below_is_nether_bricks)
+                                .unwrap_or((&b_spawns.cats[ci][..], b_spawns.totals[ci]))
+                        } else {
+                            (&b_spawns.cats[ci][..], b_spawns.totals[ci])
+                        };
 
                         let entry = match current {
                             Some(e) => {
-                                if !b_spawns.cats[ci].iter().any(|x| x.ty == e.ty) {
+                                if !spawn_list.iter().any(|x| x.ty == e.ty) {
                                     continue;
                                 }
                                 e
@@ -1200,13 +1374,11 @@ pub fn tick_spawner(g: &mut Game) {
                                 {
                                     break;
                                 }
-                                let list = &b_spawns.cats[ci];
-                                let tw = b_spawns.totals[ci];
-                                if list.is_empty() || tw == 0 {
+                                if spawn_list.is_empty() || spawn_total == 0 {
                                     break;
                                 }
-                                let pick = next_int(&mut rng, tw as i32);
-                                let Some(e) = pick_entry(list, tw, pick) else { break };
+                                let pick = next_int(&mut rng, spawn_total as i32);
+                                let Some(e) = pick_entry(spawn_list, spawn_total, pick) else { break };
                                 current = Some(e);
                                 max_in_group =
                                     e.min_count as i32 + next_int(&mut rng, (i32::from(e.max_count) - i32::from(e.min_count) + 1).max(1));
@@ -1218,10 +1390,15 @@ pub fn tick_spawner(g: &mut Game) {
                         if !einfo.can_summon {
                             continue;
                         }
+                        if let Some(cost) = b_spawns.costs.get(&entry.ty) {
+                            if potential.get_potential_energy_change([gx, y, gz], cost.charge) > cost.energy_budget {
+                                continue;
+                            }
+                        }
                         if !is_placement_ok(tbl, einfo.placement, c, clx, y, clz) {
                             continue;
                         }
-                        if !check_spawn_rules(tbl, einfo.rule, c, tcx, tcz, clx, y, clz, b_spawns.flags, darken, blk_limit, has_sky, world_seed, &mut rng) {
+                        if !check_spawn_rules(tbl, einfo.rule, c, tcx, tcz, clx, y, clz, b_spawns.flags, darken, blk_limit, has_sky, moon_br, world_seed, &mut rng) {
                             continue;
                         }
                         let no_col = no_block_collision(
@@ -1248,6 +1425,9 @@ pub fn tick_spawner(g: &mut Game) {
 
                         let yaw = (next_f64(&mut rng) * 360.0) as f32;
                         to_spawn.push((entry.ty, [px, py, pz], yaw));
+                        if let Some(cost) = b_spawns.costs.get(&entry.ty) {
+                            potential.add_charge([gx, y, gz], cost.charge);
+                        }
                         cluster_size += 1;
                         group_size += 1;
                         added_cat[ci] += 1;
@@ -1275,11 +1455,12 @@ pub fn tick_spawner(g: &mut Game) {
             let bx = pos[0].floor() as i32;
             let by = pos[1].floor() as i32;
             let bz = pos[2].floor() as i32;
-            let biome_id = g
+            let (biome_id, chunk_inhabited) = g
                 .dim_world(dim)
                 .chunks
                 .get(&ChunkPos::of_block(bx, bz))
-                .map_or(0, |s| s.chunk.biome_at(bx & 15, by, bz & 15));
+                .map_or((0u8, 0i64), |s| (s.chunk.biome_at(bx & 15, by, bz & 15), s.chunk.inhabited_time));
+            let chunk_diff = super::finalize::DifficultyInstance::new(diff_level, g.day_time, chunk_inhabited);
             let eid = spawn_mob_in(g, dim, ty, pos);
             let mut extra_mount = None;
             if let Some(i) = g.entities.slot_of(eid) {
@@ -1291,7 +1472,7 @@ pub fn tick_spawner(g: &mut Game) {
                     m.y_body_rot = yaw;
                     m.sent_rot[0] = yaw;
                     m.sent_head_rot = yaw;
-                    extra_mount = super::finalize::finalize_mob_spawn(m, biome_id, diff_inst, true, spawn_idx as i32);
+                    extra_mount = super::finalize::finalize_mob_spawn(m, biome_id, chunk_diff, true, spawn_idx as i32);
                 }
             }
             if let Some(mount) = extra_mount {
@@ -1322,7 +1503,7 @@ pub fn tick_spawner(g: &mut Game) {
                         cm.y_body_rot = yaw;
                         cm.sent_rot[0] = yaw;
                         cm.sent_head_rot = yaw;
-                        let _ = super::finalize::finalize_mob_spawn(cm, biome_id, diff_inst, false, 0);
+                        let _ = super::finalize::finalize_mob_spawn(cm, biome_id, chunk_diff, false, 0);
                         if mount.force_baby {
                             cm.is_baby = true;
                             cm.baby_age = -24_000;
@@ -1386,12 +1567,12 @@ mod tests {
 
         let mut rng = 777u64;
         // GlowSquid REJECTED in surface river (y=60, sunlit)
-        assert!(!check_spawn_rules(tbl, tbl.entities[gs_ty].rule, &c, 0, 0, 8, 60, 8, 0, 0, 0, true, 0, &mut rng));
+        assert!(!check_spawn_rules(tbl, tbl.entities[gs_ty].rule, &c, 0, 0, 8, 60, 8, 0, 0, 0, true, 1.0, 0, &mut rng));
         // GlowSquid ALLOWED in deep dark cave water (y=20, rawBrightness == 0)
-        assert!(check_spawn_rules(tbl, tbl.entities[gs_ty].rule, &c, 0, 0, 8, 20, 8, 0, 0, 0, true, 0, &mut rng));
+        assert!(check_spawn_rules(tbl, tbl.entities[gs_ty].rule, &c, 0, 0, 8, 20, 8, 0, 0, 0, true, 1.0, 0, &mut rng));
         // Regular Squid ALLOWED in surface river (y=60) and REJECTED at y=20
-        assert!(check_spawn_rules(tbl, tbl.entities[sq_ty].rule, &c, 0, 0, 8, 60, 8, 0, 0, 0, true, 0, &mut rng));
-        assert!(!check_spawn_rules(tbl, tbl.entities[sq_ty].rule, &c, 0, 0, 8, 20, 8, 0, 0, 0, true, 0, &mut rng));
+        assert!(check_spawn_rules(tbl, tbl.entities[sq_ty].rule, &c, 0, 0, 8, 60, 8, 0, 0, 0, true, 1.0, 0, &mut rng));
+        assert!(!check_spawn_rules(tbl, tbl.entities[sq_ty].rule, &c, 0, 0, 8, 20, 8, 0, 0, 0, true, 1.0, 0, &mut rng));
     }
 
     #[test]
@@ -1544,9 +1725,9 @@ mod tests {
         ch.finish_bulk();
         let piglin_ty = d.entities.id("piglin").unwrap() as usize;
         let mut rng = 42u64;
-        assert!(check_spawn_rules(tbl, tbl.entities[piglin_ty].rule, &ch, 0, 0, 8, 65, 8, 0, 0, 7, false, 0, &mut rng));
+        assert!(check_spawn_rules(tbl, tbl.entities[piglin_ty].rule, &ch, 0, 0, 8, 65, 8, 0, 0, 7, false, 1.0, 0, &mut rng));
         assert!(
-            !check_spawn_rules(tbl, tbl.entities[piglin_ty].rule, &ch, 0, 0, 9, 65, 8, 0, 0, 7, false, 0, &mut rng),
+            !check_spawn_rules(tbl, tbl.entities[piglin_ty].rule, &ch, 0, 0, 9, 65, 8, 0, 0, 7, false, 1.0, 0, &mut rng),
             "Piglin must reject nether_wart_block"
         );
 
@@ -1556,6 +1737,73 @@ mod tests {
         let end_b = biome_reg.id("minecraft:the_end").unwrap() as usize;
         assert!(!tbl.biomes[nw].cats[MobCategory::Monster as usize].is_empty(), "nether_wastes must have monster spawns");
         assert!(!tbl.biomes[end_b].cats[MobCategory::Monster as usize].is_empty(), "the_end must have enderman spawns");
+    }
+
+    #[test]
+    fn swamp_slime_moon_phase_potential_calculator_and_structure_overrides() {
+        rine_data::init();
+        let d = rine_data::get();
+        let tbl = tables();
+
+        // 1. Moon brightness phase table: phase 0 (day 0) = 1.0 (full), phase 4 (day 4) = 0.0 (new moon)
+        assert!((moon_brightness(18_000) - 1.0).abs() < 1e-6);
+        assert!((moon_brightness(4 * 24_000 + 18_000) - 0.0).abs() < 1e-6);
+
+        let mut swamp_chunk = Chunk::new(ChunkPos::new(10, 10));
+        let grass = d.blocks.default_state("grass_block");
+        for x in 0..16 {
+            for z in 0..16 {
+                swamp_chunk.set_raw(x, 60, z, grass);
+            }
+        }
+        swamp_chunk.finish_bulk();
+        rine_world::light::light_chunk(&mut swamp_chunk);
+
+        let slime_ty = d.entities.id("slime").unwrap() as usize;
+        let mut rng_new = 999u64;
+        let mut spawns_new_moon = 0;
+        let mut rng_full = 999u64;
+        let mut spawns_full_moon = 0;
+        for _ in 0..200 {
+            if check_spawn_rules(tbl, tbl.entities[slime_ty].rule, &swamp_chunk, 10, 10, 8, 61, 8, BF_SURFACE_SLIME, 11, 0, true, 0.0, 12345, &mut rng_new) {
+                spawns_new_moon += 1;
+            }
+            if check_spawn_rules(tbl, tbl.entities[slime_ty].rule, &swamp_chunk, 10, 10, 8, 61, 8, BF_SURFACE_SLIME, 11, 0, true, 1.0, 12345, &mut rng_full) {
+                spawns_full_moon += 1;
+            }
+        }
+        assert_eq!(spawns_new_moon, 0, "swamp slimes must NEVER spawn during new moon (brightness 0.0)");
+        assert!(spawns_full_moon > 20, "swamp slimes must spawn during full moon (brightness 1.0), got {spawns_full_moon}");
+
+        // 2. PotentialCalculator in soul_sand_valley (charge 0.7, energy_budget 0.15)
+        let biome_reg = d.registries.find("minecraft:worldgen/biome").unwrap();
+        let ssv = biome_reg.id("minecraft:soul_sand_valley").unwrap() as usize;
+        let skel_ty = d.entities.id("skeleton").unwrap() as u16;
+        let cost = tbl.biomes[ssv].costs.get(&skel_ty).expect("soul_sand_valley skeleton MobSpawnCost");
+        assert!((cost.charge - 0.7).abs() < 1e-6 && (cost.energy_budget - 0.15).abs() < 1e-6);
+        let mut pot = PotentialCalculator::default();
+        assert!(pot.get_potential_energy_change([0, 64, 0], cost.charge) <= cost.energy_budget);
+        pot.add_charge([0, 64, 0], cost.charge);
+        // 2 blocks away: (0.7 / 2.0) * 0.7 = 0.245 > 0.15 -> blocked!
+        assert!(pot.get_potential_energy_change([2, 64, 0], cost.charge) > cost.energy_budget);
+        // 10 blocks away: (0.7 / 10.0) * 0.7 = 0.049 <= 0.15 -> allowed!
+        assert!(pot.get_potential_energy_change([10, 64, 0], cost.charge) <= cost.energy_budget);
+
+        // 3. StructureSpawnOverride (Fortress, Monument, AncientCity)
+        let boxes = vec![
+            StructureBox { kind: StructureOverrideKind::Fortress, bb: [0, 40, 0, 32, 80, 32], is_piece: true },
+            StructureBox { kind: StructureOverrideKind::OceanMonument, bb: [100, 30, 100, 158, 62, 158], is_piece: false },
+            StructureBox { kind: StructureOverrideKind::AncientCity, bb: [-50, -55, -50, -10, -20, -10], is_piece: false },
+        ];
+        let blaze_ty = d.entities.id("blaze").unwrap() as u16;
+        let ws_ty = d.entities.id("wither_skeleton").unwrap() as u16;
+        let guard_ty = d.entities.id("guardian").unwrap() as u16;
+        let (f_list, f_tot) = resolve_structure_override(tbl, &boxes, MobCategory::Monster, 10, 50, 10, false).expect("fortress override");
+        assert!(f_tot > 0 && f_list.iter().any(|e| e.ty == blaze_ty) && f_list.iter().any(|e| e.ty == ws_ty));
+        let (m_list, m_tot) = resolve_structure_override(tbl, &boxes, MobCategory::Monster, 120, 45, 120, false).expect("monument override");
+        assert!(m_tot > 0 && m_list.iter().any(|e| e.ty == guard_ty));
+        let (ac_list, ac_tot) = resolve_structure_override(tbl, &boxes, MobCategory::Monster, -30, -40, -30, false).expect("ancient city override");
+        assert!(ac_list.is_empty() && ac_tot == 0, "Ancient City must suppress all natural spawns");
     }
 
     #[test]

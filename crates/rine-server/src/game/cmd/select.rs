@@ -30,6 +30,19 @@ pub fn pose(g: &Game, src: &Source) -> SourcePose {
     SourcePose { pos: src.pos, rot: src.rot, anchor_pos }
 }
 
+/// Collects distinct scoreboard tags present on entities/players for tab-completion.
+pub fn all_entity_tags(g: &Game) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in g.ent_meta.values() {
+        for t in &m.tags {
+            if !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Dimension of a player or entity (defaults to Overworld if missing).
 pub fn entity_dim(g: &Game, eid: i32) -> rine_world::DimensionId {
     if let Some(&slot) = g.by_eid.get(&eid) {
@@ -128,7 +141,7 @@ fn type_name_matches(ty: &str, id: &str) -> bool {
 fn type_matches(g: &Game, eid: i32, id: &str) -> bool {
     let ty = super::feedback::entity_type_id(g, eid);
     if let Some(tag) = id.strip_prefix('#') {
-        return entity_tag_contains(tag, ty);
+        return g.cs.datapack.tag_contains("minecraft:entity_type", tag, ty);
     }
     type_name_matches(ty, id)
 }
@@ -254,7 +267,9 @@ pub fn tag_to_json(t: &Tag) -> serde_json::Value {
     }
 }
 
-/// Evaluates a Vanilla 26.3 `LootItemCondition` against live `Game` state at `(dim, pos, entity)`.
+/// Evaluates a Vanilla 26.3 `LootItemCondition` against live `Game` state at `(dim, pos, entity)`,
+/// including full `LootEvalCtx` (tool, block entity NBT, entity scores, custom name, player profile)
+/// and recursive `reference` predicates loaded from datapacks.
 pub fn eval_predicate(
     g: &Game,
     dim: rine_world::DimensionId,
@@ -262,6 +277,27 @@ pub fn eval_predicate(
     eid: Option<i32>,
     cond: &crate::components::loot_cond::CompiledCondition,
 ) -> bool {
+    eval_predicate_depth(g, dim, pos, eid, cond, 0)
+}
+
+fn eval_predicate_depth(
+    g: &Game,
+    dim: rine_world::DimensionId,
+    pos: [f64; 3],
+    eid: Option<i32>,
+    cond: &crate::components::loot_cond::CompiledCondition,
+    depth: usize,
+) -> bool {
+    use crate::components::loot_cond::CompiledCondition;
+    if depth >= 32 {
+        return false;
+    }
+    match cond {
+        CompiledCondition::AllOf(terms) => return terms.iter().all(|c| eval_predicate_depth(g, dim, pos, eid, c, depth + 1)),
+        CompiledCondition::AnyOf(terms) => return terms.iter().any(|c| eval_predicate_depth(g, dim, pos, eid, c, depth + 1)),
+        CompiledCondition::Inverted(inner) => return !eval_predicate_depth(g, dim, pos, eid, inner, depth + 1),
+        _ => {}
+    }
     let bp = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
     let w = g.dim_world(dim);
     let block_state = w.chunks.get(&rine_world::ChunkPos::of_block(bp[0], bp[2])).map(|s| s.chunk.get(bp[0] & 15, bp[1], bp[2] & 15));
@@ -269,37 +305,69 @@ pub fn eval_predicate(
         let bid = s.chunk.biome_at(bp[0] & 15, bp[1], bp[2] & 15);
         rine_data::get().registries.synced("minecraft:worldgen/biome").name(u32::from(bid))
     });
+    let block_entity_nbt = super::commands::data::block_entity_nbt_in(g, dim, bp);
     let mut entity_name: Option<String> = None;
+    let mut entity_custom_name: Option<Tag> = None;
     let mut entity_on_fire = false;
     let mut entity_is_baby = false;
+    let mut tool_tpl: Option<crate::components::ItemTemplate> = None;
+    let mut player_prof_owned: Option<(String, [i32; 4])> = None;
+    let mut score_pairs: Vec<(String, i32)> = Vec::new();
     if let Some(id) = eid {
+        let holder = scoreboard_name(g, id);
+        for obj in g.cs.scoreboard.objective_names() {
+            if let Some(v) = super::commands::scoreboard::score(g, &holder, obj) {
+                score_pairs.push((obj.to_string(), v));
+            }
+        }
         if let Some(&slot) = g.by_eid.get(&id) {
             if let Some(p) = g.players.get(slot).and_then(|p| p.as_ref()) {
                 entity_name = Some("minecraft:player".to_string());
                 entity_on_fire = p.fire_ticks > 0;
+                let held = p.inv.hotbar(p.held);
+                if !held.is_empty() {
+                    tool_tpl = Some(crate::game::loot::stack_to_template(&held));
+                }
+                let b = p.uuid.as_u128();
+                player_prof_owned = Some((p.name.clone(), [(b >> 96) as i32, (b >> 64) as i32, (b >> 32) as i32, b as i32]));
             }
-        } else if let Some(e) = g.entities.list.iter().find(|e| !e.removed && e.eid == id) {
+        } else if let Some(e) = g.entities.get(id).filter(|e| !e.removed) {
             entity_name = rine_data::get().entities.list.get(e.ty as usize).map(|info| format!("minecraft:{}", info.name));
-            entity_on_fire = g.ent_meta.get(&id).is_some_and(|m| m.fire > 0);
+            if let Some(meta) = g.ent_meta.get(&id) {
+                entity_on_fire = meta.fire > 0;
+                entity_custom_name = meta.custom_name.as_ref().map(Text::to_nbt);
+            }
             if let crate::game::entity::Kind::Mob(m) = &e.kind {
                 entity_is_baby = m.baby_age < 0;
+                if let Some(eq) = m.equip.as_deref() {
+                    if !eq.slots[0].is_empty() {
+                        tool_tpl = Some(crate::game::loot::stack_to_template(&eq.slots[0]));
+                    }
+                }
             }
         }
     }
+    let score_refs: Vec<(&str, i32)> = score_pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let player_profile = player_prof_owned.as_ref().map(|(n, u)| (n.as_str(), *u));
     let ctx = crate::components::loot_cond::LootEvalCtx {
+        tool: tool_tpl.as_ref(),
         block_state,
+        block_entity_nbt: block_entity_nbt.as_ref(),
         time_of_day: g.day_time,
         is_raining: g.cs.world.weather.is_raining(),
         is_thundering: g.cs.world.weather.is_thundering(),
         biome: biome_name,
         dimension: Some(dim.key()),
         pos: Some(bp),
+        entity_scores: &score_refs,
         entity_name: entity_name.as_deref(),
+        entity_custom_name: entity_custom_name.as_ref(),
         entity_on_fire,
         entity_is_baby,
+        player_profile,
         ..Default::default()
     };
-    let mut rng = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (bp[0] as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (bp[2] as u64);
+    let mut rng = g.cs.random.next_world_u32(g.world_seed, g.tick) as u64 ^ (bp[0] as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (bp[2] as u64);
     cond.eval(&ctx, &mut rng)
 }
 
@@ -365,7 +433,13 @@ fn sel_pos(sel: &EntitySelector, src: &Source) -> [f64; 3] {
     [sel.x.unwrap_or(src.pos[0]), sel.y.unwrap_or(src.pos[1]), sel.z.unwrap_or(src.pos[2])]
 }
 
-fn sort_keyed_and_limit(v: Vec<i32>, sort: Sort, limit: usize, mut dist2: impl FnMut(i32) -> f64) -> Vec<i32> {
+fn sort_keyed_and_limit(
+    v: Vec<i32>,
+    sort: Sort,
+    limit: usize,
+    mut dist2: impl FnMut(i32) -> f64,
+    mut next_rand: impl FnMut() -> u32,
+) -> Vec<i32> {
     if limit == 0 || v.is_empty() {
         return Vec::new();
     }
@@ -395,9 +469,9 @@ fn sort_keyed_and_limit(v: Vec<i32>, sort: Sort, limit: usize, mut dist2: impl F
             }
             Sort::Random => {
                 let mut out = v;
-                // Fisher-Yates with the server RNG
+                // Fisher-Yates using the level/world RNG (no thread_local RNG).
                 for i in (1..out.len()).rev() {
-                    let j = (crate::game::cmd::commands::random::next_u32() as usize) % (i + 1);
+                    let j = (next_rand() as usize) % (i + 1);
                     out.swap(i, j);
                 }
                 out.truncate(limit);
@@ -412,10 +486,16 @@ fn sort_keyed_and_limit(v: Vec<i32>, sort: Sort, limit: usize, mut dist2: impl F
 
 fn sort_and_limit(g: &Game, sel: &EntitySelector, pos: [f64; 3], v: Vec<i32>) -> Vec<i32> {
     let limit = sel.max_results.max(0) as usize;
-    sort_keyed_and_limit(v, sel.sort, limit, |e| {
-        let p = entity_pos(g, e).unwrap_or(pos);
-        (p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2) + (p[2] - pos[2]).powi(2)
-    })
+    sort_keyed_and_limit(
+        v,
+        sel.sort,
+        limit,
+        |e| {
+            let p = entity_pos(g, e).unwrap_or(pos);
+            (p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2) + (p[2] - pos[2]).powi(2)
+        },
+        || g.cs.random.next_world_u32(g.world_seed, g.tick),
+    )
 }
 
 /// Candidate entity ids (non-players) that can match a bounded selector.
@@ -836,8 +916,93 @@ fn resolve_raw(g: &Game, src: &Source, fields: &[(String, Tag)], entity: Option<
     if get("nbt").is_some() {
         return super::commands::data::resolve_nbt_component(g, src, fields, entity, depth);
     }
-    // object / unknown content: pass through unchanged
+    // `ObjectContents.resolve`: resolve `player` profile from online players / user cache
+    // and resolve optional `fallback` component recursively.
+    if get("object").is_some() || get("player").is_some() || get("sprite").is_some() {
+        let mut out_fields: Vec<(String, Tag)> = Vec::with_capacity(fields.len());
+        for (k, v) in fields {
+            if k == "player" {
+                out_fields.push((k.clone(), resolve_player_profile_tag(g, v)));
+            } else if k == "fallback" {
+                let resolved_fb = resolve_text(g, src, &text_from_tag(v), entity, depth)?;
+                out_fields.push((k.clone(), resolved_fb.to_nbt()));
+            } else {
+                out_fields.push((k.clone(), v.clone()));
+            }
+        }
+        return Ok(Text { content: Content::Raw(out_fields), ..Text::empty() });
+    }
+    // unknown content: pass through unchanged
     Ok(Text { content: Content::Raw(fields.to_vec()), ..Text::empty() })
+}
+
+/// Resolves a `ResolvableProfile` NBT tag (string name or `{name, id, properties}`)
+/// against online players and the server profile cache (`PlayerSprite` / `ObjectContents`).
+fn resolve_player_profile_tag(g: &Game, tag: &Tag) -> Tag {
+    let uuid_ints = |u: uuid::Uuid| -> Tag {
+        let b = u.as_u128();
+        Tag::IntArray(vec![(b >> 96) as i32, (b >> 64) as i32, (b >> 32) as i32, b as i32])
+    };
+    let lookup_name = match tag {
+        Tag::String(s) => Some(s.as_str()),
+        Tag::Compound(_) => match tag.get("name") {
+            Some(Tag::String(s)) => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let lookup_uuid = match tag {
+        Tag::Compound(_) => match tag.get("id") {
+            Some(Tag::IntArray(a)) if a.len() == 4 => {
+                let u = ((a[0] as u32 as u128) << 96)
+                    | ((a[1] as u32 as u128) << 64)
+                    | ((a[2] as u32 as u128) << 32)
+                    | (a[3] as u32 as u128);
+                Some(uuid::Uuid::from_u128(u))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    // 1. Check online players (have full UUID + skin properties)
+    let online = lookup_name
+        .and_then(|n| g.find_player(n).and_then(|s| g.players[s].as_ref()))
+        .or_else(|| lookup_uuid.and_then(|u| g.players.iter().flatten().find(|p| p.uuid == u)));
+    if let Some(p) = online {
+        let mut comp = Tag::compound()
+            .with("name", Tag::String(p.name.clone()))
+            .with("id", uuid_ints(p.uuid));
+        if !p.props.is_empty() {
+            let props: Vec<Tag> = p
+                .props
+                .iter()
+                .map(|(name, value, signature)| {
+                    let mut c = Tag::compound()
+                        .with("name", Tag::String(name.clone()))
+                        .with("value", Tag::String(value.clone()));
+                    if let Some(sig) = signature {
+                        c = c.with("signature", Tag::String(sig.clone()));
+                    }
+                    c
+                })
+                .collect();
+            comp = comp.with("properties", Tag::List(props));
+        }
+        return comp;
+    }
+    // 2. Check cached offline profiles (`usercache.json`)
+    if let Some(name) = lookup_name {
+        if let Some((resolved_name, uuid)) = super::commands::players::cached_profile(g, name) {
+            let mut comp = match tag {
+                Tag::Compound(_) => tag.clone(),
+                _ => Tag::compound(),
+            };
+            comp.put("name", Tag::String(resolved_name));
+            comp.put("id", uuid_ints(uuid));
+            return comp;
+        }
+    }
+    tag.clone()
 }
 
 /// `EntitySelectorParser.createRotationPredicate` (bounds pre-wrapped).
@@ -875,10 +1040,17 @@ mod tests {
             40 => 4.0,
             _ => 25.0,
         };
-        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Nearest, 1, dist), vec![20]);
-        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Nearest, 3, dist), vec![20, 40, 10]);
-        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Furthest, 1, dist), vec![50]);
-        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Arbitrary, 0, dist), Vec::<i32>::new());
-        assert_eq!(sort_keyed_and_limit(ids, Sort::Arbitrary, 2, dist), vec![10, 20]);
+        let mut rng_state = 1u32;
+        let mut rng = || {
+            rng_state = rng_state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rng_state
+        };
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Nearest, 1, dist, &mut rng), vec![20]);
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Nearest, 3, dist, &mut rng), vec![20, 40, 10]);
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Furthest, 1, dist, &mut rng), vec![50]);
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Arbitrary, 0, dist, &mut rng), Vec::<i32>::new());
+        assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Arbitrary, 2, dist, &mut rng), vec![10, 20]);
+        let rand_res = sort_keyed_and_limit(ids, Sort::Random, 3, dist, &mut rng);
+        assert_eq!(rand_res.len(), 3);
     }
 }

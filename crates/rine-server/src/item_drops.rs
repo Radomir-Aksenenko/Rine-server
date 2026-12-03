@@ -230,6 +230,56 @@ pub fn apply_item_drag(vel: &mut [f64; 3], on_ground: bool, ground_friction: f64
     }
 }
 
+/// Vanilla `DamageResistant.isResistantTo` (`minecraft:damage_resistant` component).
+/// Checks explicit `damage_resistant` component override/removal, falling back to
+/// built-in fireproof netherite items for fire/lava damage types.
+#[inline]
+pub fn stack_is_damage_resistant(stack: &crate::stack::Stack, damage_type: &str) -> bool {
+    let c = crate::components::ids();
+    if stack.is_component_removed(c.damage_resistant) {
+        return false;
+    }
+    if let Some(tag) = stack.component_nbt(c.damage_resistant) {
+        let types_tag = tag
+            .get_str("types")
+            .or_else(|| match tag {
+                rine_protocol::nbt::Tag::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        let tag_name = types_tag.strip_prefix('#').unwrap_or(types_tag);
+        let tag_short = tag_name.strip_prefix("minecraft:").unwrap_or(tag_name);
+        let dt_short = damage_type.strip_prefix("minecraft:").unwrap_or(damage_type);
+        if tag_short.is_empty() {
+            return false;
+        }
+        return rine_data::get().registries.tag_contains("minecraft:damage_type", tag_short, dt_short);
+    }
+    let dt_short = damage_type.strip_prefix("minecraft:").unwrap_or(damage_type);
+    if is_fire_resistant(stack.item) {
+        return rine_data::get().registries.tag_contains("minecraft:damage_type", "is_fire", dt_short);
+    }
+    false
+}
+
+/// Vanilla `ItemEntity` hazard damage per tick (`CactusBlock`, `Entity.lavaHurt`, `BaseFireBlock`),
+/// honoring `minecraft:damage_resistant`.
+#[inline]
+pub fn stack_hazard_damage(stack: &crate::stack::Stack, in_lava: bool, in_cactus: bool, in_fire: bool, in_soul_fire: bool) -> (i16, bool) {
+    let mut dmg = if in_cactus && !stack_is_damage_resistant(stack, "cactus") { 1 } else { 0 };
+    let mut lava_hurt = false;
+    if in_lava && !stack_is_damage_resistant(stack, "lava") {
+        dmg += 4;
+        lava_hurt = true;
+    }
+    if in_soul_fire && !stack_is_damage_resistant(stack, "in_fire") {
+        dmg += 2;
+    } else if in_fire && !stack_is_damage_resistant(stack, "in_fire") {
+        dmg += 1;
+    }
+    (dmg, lava_hurt)
+}
+
 /// Vanilla `ItemEntity` hazard damage per tick (`CactusBlock`, `Entity.lavaHurt`, `BaseFireBlock`).
 /// Returns `(damage, lava_hurt)`. Fire-resistant items ignore lava/fire, but still take cactus damage.
 #[inline]

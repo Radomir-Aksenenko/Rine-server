@@ -1061,6 +1061,61 @@ pub fn sample_block_hazards<L: BlockLookup>(
     out
 }
 
+/// Vanilla `Entity.isInWall`: true when eye-level `width * 0.8` box intersects a suffocating block.
+#[inline]
+pub fn mob_is_suffocating<L: BlockLookup>(cache: &mut L, pos: [f64; 3], width: f64, eye_height: f32) -> bool {
+    let eye_y = (pos[1] + eye_height as f64).floor() as i32;
+    let hw = width * 0.4;
+    let (sx0, sx1) = ((pos[0] - hw).floor() as i32, (pos[0] + hw).floor() as i32);
+    let (sz0, sz1) = ((pos[2] - hw).floor() as i32, (pos[2] + hw).floor() as i32);
+    for x in sx0..=sx1 {
+        for z in sz0..=sz1 {
+            if crate::game::survival::is_suffocating(cache.get_block(x, eye_y, z)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Vanilla `LivingEntity.aiStep` powder-snow freeze tick for mobs. Returns freeze damage if due.
+#[inline]
+pub fn mob_tick_freezing<L: BlockLookup>(
+    cache: &mut L,
+    pos: [f64; 3],
+    feet_st: u16,
+    eye_height: f32,
+    mob_name: &str,
+    equip: Option<&super::systems::equip::MobEquip>,
+    ticks_frozen: &mut i32,
+    on_fire: bool,
+    tick: u64,
+    freeze_damage_rule: bool,
+) -> f32 {
+    static POWDER_SNOW_BLK: OnceLock<u32> = OnceLock::new();
+    let ps_blk = *POWDER_SNOW_BLK.get_or_init(|| {
+        rine_data::get().blocks.block("minecraft:powder_snow").map_or(u32::MAX, |b| b.id)
+    });
+    let blocks = &rine_data::get().blocks;
+    let bx = pos[0].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    let in_powder = blocks.block_of(feet_st).id == ps_blk
+        || blocks.block_of(cache.get_block(bx, (pos[1] + eye_height as f64).floor() as i32, bz)).id == ps_blk;
+    let immune_type = matches!(mob_name, "stray" | "polar_bear" | "snow_golem" | "wither");
+    let leather_worn = equip.is_some_and(|eq| {
+        eq.slots[2..6].iter().any(|s| {
+            !s.is_empty()
+                && rine_data::get().items.get(s.item).is_some_and(|i| i.name.starts_with("minecraft:leather_"))
+        })
+    });
+    crate::game::survival::freeze_tick(ticks_frozen, in_powder, !immune_type && !leather_worn, on_fire);
+    if *ticks_frozen >= 140 && (tick % 40) == 0 && freeze_damage_rule {
+        if matches!(mob_name, "blaze" | "magma_cube" | "strider") { 5.0 } else { 1.0 }
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
