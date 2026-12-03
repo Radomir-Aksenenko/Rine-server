@@ -195,6 +195,13 @@ pub fn capture_for_game(g: &Game, p: &Player) -> PlayerData {
 pub fn apply_attributes(g: &mut Game, eid: i32, d: &PlayerData) {
     use rine_protocol::nbt::Tag;
     g.cs.effect.restore_attributes(eid, &d.attributes);
+    if let Some(&slot) = g.by_eid.get(&eid) {
+        if let Some(frame) = g.cs.effect.all_synced_attrs_frame(eid) {
+            if let Some(p) = g.player(slot) {
+                p.out.push(frame);
+            }
+        }
+    }
     if d.shoulder_left.is_some()
         || d.shoulder_right.is_some()
         || d.last_explosion_impact_pos.is_some()

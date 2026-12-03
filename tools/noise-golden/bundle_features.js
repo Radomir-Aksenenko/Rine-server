@@ -23,11 +23,12 @@ const BIOMES_TXT = path.join(REPO, 'crates', 'rine-worldgen', 'assets', 'worldge
 const OUT = path.join(REPO, 'crates', 'rine-worldgen', 'assets', 'worldgen', 'features.json');
 
 const read = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+// Include ALL vanilla 26.3 biomes (Overworld, Nether, End, The Void) so Decorator works for every dimension & preset.
 const biomeNames = fs
-    .readFileSync(BIOMES_TXT, 'utf8')
-    .split('\n')
-    .filter((l) => l.startsWith('B '))
-    .map((l) => l.split(' ')[1]);
+    .readdirSync(path.join(DATA, 'biome'))
+    .filter((f) => f.endsWith('.json'))
+    .sort()
+    .map((f) => 'minecraft:' + f.replace(/\.json$/, ''));
 
 const biomes = {};
 const placed = {};
@@ -138,10 +139,9 @@ const BLOCK_FEATURES = [
 ];
 for (const name of BLOCK_FEATURES) visitConfigured('minecraft:' + name);
 visitPlaced('minecraft:grass_bonemeal');
-for (const name of ['crimson_forest', 'warped_forest']) {
-    const biome = read(path.join(DATA, 'biome', name + '.json'));
-    biome.features.flat().forEach(visitPlaced);
-}
+// FlatLevelGeneratorSettings lakes list (MiscOverworldPlacements.LAKE_LAVA_UNDERGROUND / LAKE_LAVA_SURFACE).
+visitPlaced('minecraft:lake_lava_underground');
+visitPlaced('minecraft:lake_lava_surface');
 
 const flowerTag = new Set(read(path.join(VANILLA_GENERATED, 'data', 'minecraft', 'tags', 'worldgen',
     'feature', 'can_spawn_from_bone_meal.json')).values);
@@ -276,6 +276,9 @@ collectNames(placed);
     'minecraft:pale_hanging_moss', 'minecraft:mangrove_roots', 'minecraft:muddy_mangrove_roots',
     'minecraft:mangrove_propagule', 'minecraft:moss_carpet', 'minecraft:podzol', 'minecraft:dirt',
     'minecraft:pale_moss_carpet', 'minecraft:leaf_litter',
+    'minecraft:iron_bars', 'minecraft:chorus_plant', 'minecraft:chorus_flower',
+    'minecraft:end_gateway', 'minecraft:end_portal', 'minecraft:wall_torch', 'minecraft:torch',
+    'minecraft:chest', 'minecraft:weeping_vines', 'minecraft:twisting_vines',
 ].forEach((n) => blockNames.add(n));
 const blockProps = {};
 for (const name of [...blockNames].sort()) {

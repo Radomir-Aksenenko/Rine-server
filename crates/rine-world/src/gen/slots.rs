@@ -19,7 +19,16 @@ pub struct DiskSlots {
 
 impl DiskSlots {
     pub fn open(world_dir: &str) -> Self {
-        let root = PathBuf::from(world_dir).join("worldgen");
+        Self::open_dim(world_dir, crate::dim::DimensionId::Overworld)
+    }
+
+    /// Opens the decoration frontier store for `dim` (`<world_dir>/worldgen` for Overworld,
+    /// `<world_dir>/<dim.storage_subpath()>/worldgen` for Nether/End).
+    pub fn open_dim(world_dir: &str, dim: crate::dim::DimensionId) -> Self {
+        let root = match dim {
+            crate::dim::DimensionId::Overworld => PathBuf::from(world_dir).join("worldgen"),
+            _ => PathBuf::from(world_dir).join(dim.storage_subpath()).join("worldgen"),
+        };
         let _ = std::fs::create_dir_all(&root);
         Self { root: root.clone(), pool: RegionPool::new(root, "rwg", SLOT_REGION_MAGIC) }
     }

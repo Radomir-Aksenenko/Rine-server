@@ -265,20 +265,33 @@ impl DimensionTypeDef {
 
     /// Parses a Vanilla 26.3 `dimension_type` JSON file.
     pub fn from_json(key: String, json: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        Self::from_value(key, &v)
+    }
+
+    pub fn from_value(key: String, v: &serde_json::Value) -> Option<Self> {
+        let obj = v.as_object()?;
         let mut def = Self::builtin(DimensionId::Overworld);
         def.key = key;
-        if let Some(v) = json_bool(json, "has_skylight") { def.has_skylight = v; }
-        if let Some(v) = json_bool(json, "has_ceiling") { def.has_ceiling = v; }
-        if let Some(v) = json_f64(json, "coordinate_scale") { def.coordinate_scale = v.clamp(1e-5, 30_000_000.0); }
-        if let Some(v) = json_i32(json, "min_y") { def.min_y = v; }
-        if let Some(v) = json_i32(json, "height") { def.height = v.clamp(16, 4064); }
-        if let Some(v) = json_i32(json, "logical_height") { def.logical_height = v.clamp(0, def.height); }
-        if let Some(v) = json_f64(json, "ambient_light") { def.ambient_light = v as f32; }
-        if let Some(v) = json_str(json, "infiniburn") { def.infiniburn = v; }
-        if let Some(v) = json_str(json, "default_clock") { def.default_clock = Some(v); }
-        if let Some(v) = json_bool(json, "ultrawarm") { def.water_evaporates = v; }
-        if let Some(v) = json_bool(json, "bed_works") { def.bed_works = v; }
-        if let Some(v) = json_bool(json, "respawn_anchor_works") { def.respawn_anchor_works = v; }
+        if let Some(b) = obj.get("has_skylight").and_then(|x| x.as_bool()) { def.has_skylight = b; }
+        if let Some(b) = obj.get("has_ceiling").and_then(|x| x.as_bool()) { def.has_ceiling = b; }
+        if let Some(n) = obj.get("coordinate_scale").and_then(|x| x.as_f64()) { def.coordinate_scale = n.clamp(1e-5, 30_000_000.0); }
+        if let Some(n) = obj.get("min_y").and_then(|x| x.as_i64()) { def.min_y = n as i32; }
+        if let Some(n) = obj.get("height").and_then(|x| x.as_i64()) { def.height = (n as i32).clamp(16, 4064); }
+        if let Some(n) = obj.get("logical_height").and_then(|x| x.as_i64()) { def.logical_height = (n as i32).clamp(0, def.height); }
+        if let Some(n) = obj.get("ambient_light").and_then(|x| x.as_f64()) { def.ambient_light = n as f32; }
+        if let Some(s) = obj.get("infiniburn").and_then(|x| x.as_str()) { def.infiniburn = s.to_string(); }
+        if let Some(s) = obj.get("default_clock").and_then(|x| x.as_str()) { def.default_clock = Some(s.to_string()); }
+        if let Some(b) = obj.get("ultrawarm").and_then(|x| x.as_bool()) { def.water_evaporates = b; }
+        if let Some(b) = obj.get("bed_works").and_then(|x| x.as_bool()) { def.bed_works = b; }
+        if let Some(b) = obj.get("respawn_anchor_works").and_then(|x| x.as_bool()) { def.respawn_anchor_works = b; }
+        if let Some(attrs) = obj.get("attributes").and_then(|x| x.as_object()) {
+            if let Some(b) = attrs.get("minecraft:gameplay/water_evaporates").and_then(|x| x.as_bool()) { def.water_evaporates = b; }
+            if let Some(b) = attrs.get("minecraft:gameplay/respawn_anchor_works").and_then(|x| x.as_bool()) { def.respawn_anchor_works = b; }
+            if let Some(s) = attrs.get("minecraft:gameplay/bed_rule").and_then(|x| x.as_str()) {
+                def.bed_works = !matches!(s, "explode" | "never");
+            }
+        }
         Some(def)
     }
 }
@@ -296,15 +309,43 @@ pub struct LevelStem {
     pub generator_settings: String,
     /// Optional fixed biome id for `minecraft:fixed` biome source.
     pub fixed_biome: Option<String>,
+    /// Raw dimension JSON text when loaded from a datapack (lossless input to `rine_worldgen::datapack::parse_generator_spec`).
+    pub raw_json: Option<String>,
 }
 
 impl LevelStem {
     pub fn from_json(key: String, json: &str) -> Option<Self> {
-        let dimension_type = json_str(json, "type")?;
-        let generator_type = json_section_str(json, "generator", "type").unwrap_or_else(|| "minecraft:noise".into());
-        let generator_settings = json_section_str(json, "generator", "settings").unwrap_or_else(|| "minecraft:overworld".into());
-        let fixed_biome = json_str(json, "biome");
-        Some(Self { key, dimension_type, generator_type, generator_settings, fixed_biome })
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        Self::from_value(key, &v)
+    }
+
+    pub fn from_value(key: String, v: &serde_json::Value) -> Option<Self> {
+        let dimension_type = v.get("type").and_then(|x| x.as_str())?.to_string();
+        let gen = v.get("generator");
+        let generator_type = gen
+            .and_then(|g| g.get("type"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("minecraft:noise")
+            .to_string();
+        let generator_settings = gen
+            .and_then(|g| g.get("settings"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("minecraft:overworld")
+            .to_string();
+        let fixed_biome = gen
+            .and_then(|g| g.get("biome_source"))
+            .and_then(|bs| bs.get("biome"))
+            .and_then(|x| x.as_str())
+            .or_else(|| gen.and_then(|g| g.get("biome")).and_then(|x| x.as_str()))
+            .map(ToOwned::to_owned);
+        Some(Self {
+            key,
+            dimension_type,
+            generator_type,
+            generator_settings,
+            fixed_biome,
+            raw_json: Some(v.to_string()),
+        })
     }
 
     /// Vanilla 26.3 storage directory under `<world_dir>`: `dimensions/<ns>/<path>`.
@@ -340,6 +381,7 @@ impl Default for WorldDimensions {
                         DimensionId::End => "minecraft:end".into(),
                     },
                     fixed_biome: None,
+                    raw_json: None,
                 },
             );
         }
@@ -348,41 +390,27 @@ impl Default for WorldDimensions {
 }
 
 impl WorldDimensions {
-    /// Loads built-in dimensions and scans `<world_dir>/datapacks/*/data/<ns>/{dimension_type,dimension}/*.json`.
+    /// Loads built-in dimensions and scans `<world_dir>/datapacks` (both folders and `.zip` packs)
+    /// for `data/<ns>/{dimension_type,dimension}/*.json`.
     pub fn load_from_world(world_dir: &std::path::Path) -> Self {
+        let overlay = rine_worldgen::datapack::WorldgenOverlay::load_from_world(world_dir);
+        Self::from_overlay(&overlay)
+    }
+
+    /// Builds `WorldDimensions` by layering `overlay` (`dimension_type` and `dimension`) onto built-ins.
+    pub fn from_overlay(overlay: &rine_worldgen::datapack::WorldgenOverlay) -> Self {
         let mut reg = Self::default();
-        let dp_root = world_dir.join("datapacks");
-        let Ok(packs) = std::fs::read_dir(&dp_root) else { return reg };
-        for pack in packs.flatten() {
-            let data_dir = pack.path().join("data");
-            let Ok(namespaces) = std::fs::read_dir(&data_dir) else { continue };
-            for ns_ent in namespaces.flatten() {
-                let Some(ns) = ns_ent.file_name().to_str().map(ToOwned::to_owned) else { continue };
-                reg.load_json_folder(&ns_ent.path().join("dimension_type"), &ns, true);
-                reg.load_json_folder(&ns_ent.path().join("dimension"), &ns, false);
+        for (key, val) in &overlay.dimension_type {
+            if let Some(def) = DimensionTypeDef::from_value(key.clone(), val) {
+                reg.types.insert(key.clone(), def);
+            }
+        }
+        for (key, val) in &overlay.dimension {
+            if let Some(stem) = LevelStem::from_value(key.clone(), val) {
+                reg.stems.insert(key.clone(), stem);
             }
         }
         reg
-    }
-
-    fn load_json_folder(&mut self, dir: &std::path::Path, ns: &str, is_type: bool) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        for ent in entries.flatten() {
-            let path = ent.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem_name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let key = format!("{ns}:{stem_name}");
-            if is_type {
-                if let Some(def) = DimensionTypeDef::from_json(key.clone(), &text) {
-                    self.types.insert(key, def);
-                }
-            } else if let Some(stem) = LevelStem::from_json(key.clone(), &text) {
-                self.stems.insert(key, stem);
-            }
-        }
     }
 
     pub fn register_type(&mut self, def: DimensionTypeDef) {
@@ -409,43 +437,6 @@ impl WorldDimensions {
             .map(String::as_str)
             .collect()
     }
-}
-
-fn json_find_key<'a>(src: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let pos = src.find(&needle)?;
-    let rest = &src[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    Some(rest[colon + 1..].trim_start())
-}
-
-fn json_str(src: &str, key: &str) -> Option<String> {
-    let rest = json_find_key(src, key)?;
-    let inner = rest.strip_prefix('"')?;
-    let end = inner.find('"')?;
-    Some(inner[..end].to_string())
-}
-
-fn json_section_str(src: &str, section: &str, key: &str) -> Option<String> {
-    let rest = json_find_key(src, section)?;
-    json_str(rest, key)
-}
-
-fn json_bool(src: &str, key: &str) -> Option<bool> {
-    let rest = json_find_key(src, key)?;
-    if rest.starts_with("true") { Some(true) } else if rest.starts_with("false") { Some(false) } else { None }
-}
-
-fn json_i32(src: &str, key: &str) -> Option<i32> {
-    let rest = json_find_key(src, key)?;
-    let end = rest.find(|c: char| !c.is_ascii_digit() && c != '-').unwrap_or(rest.len());
-    rest[..end].parse().ok()
-}
-
-fn json_f64(src: &str, key: &str) -> Option<f64> {
-    let rest = json_find_key(src, key)?;
-    let end = rest.find(|c: char| !c.is_ascii_digit() && !matches!(c, '-' | '.' | 'e' | 'E' | '+')).unwrap_or(rest.len());
-    rest[..end].parse().ok()
 }
 
 #[cfg(test)]

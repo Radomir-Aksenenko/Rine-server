@@ -19,17 +19,14 @@ function walk(dir, out = []) {
 }
 
 const files = [];
-// Top-level density functions (shift_x, shift_z, y, zero) and the whole overworld folder.
-for (const f of fs.readdirSync(path.join(SRC, 'density_function'))) {
-    const p = path.join(SRC, 'density_function', f);
-    if (f.endsWith('.json')) files.push(p);
-}
-files.push(...walk(path.join(SRC, 'density_function', 'overworld')));
+// Bundle ALL vanilla 26.3 density functions (overworld, amplified, large_biomes, nether, end, top-level),
+// noises (including nether/temperature, nether/vegetation), noise_settings (all 7 presets/dimensions),
+// material_rules (overworld, overworld_caves, overworld_floating_islands, nether, end, bedrock_floor/roof),
+// and material_conditions.
+files.push(...walk(path.join(SRC, 'density_function')));
 files.push(...walk(path.join(SRC, 'noise')));
-files.push(path.join(SRC, 'noise_settings', 'overworld.json'));
-// Surface rules (overworld material rule tree, bedrock floor/roof) and the named conditions they reference.
-files.push(path.join(SRC, 'material_rule', 'overworld.json'), path.join(SRC, 'material_rule', 'bedrock_floor.json'), path.join(SRC, 'material_rule', 'bedrock_roof.json'));
-files.push(...walk(path.join(SRC, 'material_rule', 'overworld')));
+files.push(...walk(path.join(SRC, 'noise_settings')));
+files.push(...walk(path.join(SRC, 'material_rule')));
 files.push(...walk(path.join(SRC, 'material_condition')));
 
 // Only the generated subtrees are replaced; hand-maintained files under assets/ (worldgen/) stay.

@@ -15,9 +15,13 @@ use serde_json::Value;
 use std::io::Read;
 use std::sync::OnceLock;
 
-/// Precompiled registry of all 1447 Vanilla 26.3 loot tables.
+/// Precompiled registry of all 1447 Vanilla 26.3 loot tables, with O(1) zero-allocation
+/// lookup indices for block (`minecraft:blocks/*`) and entity (`minecraft:entities/*`) tables.
 pub struct LootCatalog {
-    tables: AHashMap<String, CompiledTable>,
+    tables: Vec<CompiledTable>,
+    by_name: AHashMap<String, usize>,
+    block_idx: Vec<Option<usize>>,
+    entity_idx: Vec<Option<usize>>,
 }
 
 static CATALOG: OnceLock<LootCatalog> = OnceLock::new();
@@ -33,11 +37,31 @@ impl LootCatalog {
         let _ = dec.read_to_end(&mut raw);
         let map: serde_json::Map<String, Value> =
             serde_json::from_slice(&raw).unwrap_or_default();
-        let mut tables = AHashMap::with_capacity(map.len());
+        let mut tables = Vec::with_capacity(map.len());
+        let mut by_name = AHashMap::with_capacity(map.len());
         for (k, v) in &map {
-            tables.insert(ensure_ns(k), CompiledTable::parse(v));
+            let idx = tables.len();
+            tables.push(CompiledTable::parse(v));
+            by_name.insert(ensure_ns(k), idx);
         }
-        Self { tables }
+        let data = rine_data::get();
+        let mut block_idx = vec![None; data.blocks.blocks.len()];
+        for b in &data.blocks.blocks {
+            let short = b.name.strip_prefix("minecraft:").unwrap_or(&b.name);
+            let key = format!("minecraft:blocks/{short}");
+            if let Some(&ti) = by_name.get(&key) {
+                block_idx[b.id as usize] = Some(ti);
+            }
+        }
+        let mut entity_idx = vec![None; data.entities.list.len()];
+        for (eid, et) in data.entities.list.iter().enumerate() {
+            let short = et.name.strip_prefix("minecraft:").unwrap_or(&et.name);
+            let key = format!("minecraft:entities/{short}");
+            if let Some(&ti) = by_name.get(&key) {
+                entity_idx[eid] = Some(ti);
+            }
+        }
+        Self { tables, by_name, block_idx, entity_idx }
     }
 
     #[inline]
@@ -47,8 +71,24 @@ impl LootCatalog {
 
     #[inline]
     pub fn get(&self, id: &str) -> Option<&CompiledTable> {
-        let key = ensure_ns(id);
-        self.tables.get(&key)
+        if let Some(&idx) = self.by_name.get(id) {
+            return self.tables.get(idx);
+        }
+        if !id.contains(':') {
+            let key = ensure_ns(id);
+            return self.by_name.get(&key).and_then(|&idx| self.tables.get(idx));
+        }
+        None
+    }
+
+    #[inline]
+    pub fn block_table(&self, block_id: usize) -> Option<&CompiledTable> {
+        self.block_idx.get(block_id).copied().flatten().and_then(|i| self.tables.get(i))
+    }
+
+    #[inline]
+    pub fn entity_table(&self, entity_id: usize) -> Option<&CompiledTable> {
+        self.entity_idx.get(entity_id).copied().flatten().and_then(|i| self.tables.get(i))
     }
 
     #[inline]
@@ -72,6 +112,59 @@ impl LootCatalog {
         out.retain(|t| t.item != 0 && t.count > 0);
         out
     }
+
+    /// Hot-path O(1) zero-string block drop evaluation using the unified Vanilla 26.3 loot engine.
+    pub fn roll_block_templates(
+        &self,
+        block_id: usize,
+        ctx: &LootEvalCtx<'_>,
+        rng: &mut u64,
+        out: &mut Vec<ItemTemplate>,
+    ) {
+        out.clear();
+        let Some(table) = self.block_table(block_id) else {
+            return;
+        };
+        let lookup = |sub: &str| self.get(sub);
+        table.roll(ctx, rng, &lookup, out);
+        out.retain(|t| t.item != 0 && t.count > 0);
+    }
+
+    /// Hot-path O(1) zero-string entity drop evaluation using the unified Vanilla 26.3 loot engine.
+    pub fn roll_entity_templates(
+        &self,
+        entity_id: usize,
+        ctx: &LootEvalCtx<'_>,
+        rng: &mut u64,
+        out: &mut Vec<ItemTemplate>,
+    ) {
+        out.clear();
+        let Some(table) = self.entity_table(entity_id) else {
+            return;
+        };
+        let lookup = |sub: &str| self.get(sub);
+        table.roll(ctx, rng, &lookup, out);
+        out.retain(|t| t.item != 0 && t.count > 0);
+    }
+}
+
+/// Rolls `minecraft:gameplay/fishing` (`fish`, `junk`, `treasure` sub-tables with `luck`,
+/// `fishing_in_open_water`, biome check for jungle bamboo/cocoa, and tool enchantments).
+pub fn roll_fishing(
+    luck: f32,
+    in_open_water: bool,
+    biome: Option<&str>,
+    tool: Option<&ItemTemplate>,
+    rng: &mut u64,
+) -> Vec<ItemTemplate> {
+    let ctx = LootEvalCtx {
+        luck,
+        fishing_in_open_water: Some(in_open_water),
+        biome,
+        tool,
+        ..LootEvalCtx::default()
+    };
+    catalog().roll_templates("minecraft:gameplay/fishing", &ctx, rng)
 }
 
 /// Rolls a chest, TrialSpawner, Vault, or ominous Vault loot table with luck and origin.

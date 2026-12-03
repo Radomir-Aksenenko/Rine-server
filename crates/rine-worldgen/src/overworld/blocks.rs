@@ -38,13 +38,25 @@ impl Interner {
         interner
     }
 
-    /// Interns the default state of block `id` (`minecraft:stone`, ...).
+    /// Interns the default state of block `id` (`minecraft:stone`, ...) or a canonical block state string.
+    /// Falls back to `rine-data` for any vanilla block not in `block_states.txt` (custom datapack rules).
     pub fn get(&mut self, id: &str) -> Blk {
-        let state = self
-            .defaults
-            .get(id)
-            .unwrap_or_else(|| panic!("no default state for {id}"))
-            .clone();
+        let state = if let Some(s) = self.defaults.get(id) {
+            s.clone()
+        } else if id.contains('[') {
+            id.to_string()
+        } else {
+            let norm = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
+            if let Some(s) = self.defaults.get(&norm) {
+                s.clone()
+            } else {
+                let b = &rine_data::init().blocks;
+                let st = b.parse_state(&norm).unwrap_or_else(|| b.default_state(&norm));
+                let formatted = b.format_state(st);
+                self.defaults.insert(norm, formatted.clone());
+                formatted
+            }
+        };
         if let Some(&i) = self.index.get(&state) {
             return Blk(i);
         }
@@ -54,6 +66,36 @@ impl Interner {
         self.fluid.push(is_fluid);
         self.index.insert(state, i);
         Blk(i)
+    }
+
+    /// Interns either a plain block id string (`"minecraft:stone"`) or a `BlockState` JSON object
+    /// (`{"Name": "minecraft:oak_log", "Properties": {"axis": "x"}}`).
+    pub fn get_json(&mut self, v: &serde_json::Value) -> Result<Blk, String> {
+        if let Some(s) = v.as_str() {
+            return Ok(self.get(s));
+        }
+        let name = v
+            .get("Name")
+            .or_else(|| v.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("block state missing Name: {v}"))?;
+        let Some(props) = v.get("Properties").or_else(|| v.get("properties")).and_then(serde_json::Value::as_object) else {
+            return Ok(self.get(name));
+        };
+        if props.is_empty() {
+            return Ok(self.get(name));
+        }
+        let b = &rine_data::init().blocks;
+        let mut st = b.default_state(name);
+        for (k, val) in props {
+            if let Some(vs) = val.as_str() {
+                if let Some(next) = b.with_prop(st, k, vs) {
+                    st = next;
+                }
+            }
+        }
+        let formatted = b.format_state(st);
+        Ok(self.get(&formatted))
     }
 
     pub fn name(&self, b: Blk) -> &str {

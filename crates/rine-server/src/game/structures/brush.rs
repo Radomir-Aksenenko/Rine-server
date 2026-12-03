@@ -279,7 +279,7 @@ pub fn on_use_tick(g: &mut Game, slot: usize, inv_slot: usize, elapsed: u64) -> 
 
     let l = lut();
     if blk == l.suspicious_sand_block || blk == l.suspicious_gravel_block {
-        if brush_block(g, dim, pos, state, face) {
+        if brush_block(g, dim, pos, state, face, Some(slot)) {
             crate::game::durability::wear(g, slot, inv_slot, 1);
         }
     }
@@ -289,7 +289,14 @@ pub fn on_use_tick(g: &mut Game, slot: usize, inv_slot: usize, elapsed: u64) -> 
 /// Vanilla `BrushableBlockEntity.brush`: advances brushing progress, unpacks `LootTable` on first
 /// brush, updates `dusted` blockstate & block entity sync packet, and completes at 10 brushes.
 /// Returns `true` when brushing completes and the brush should take 1 durability damage.
-pub fn brush_block(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16, face: u8) -> bool {
+pub fn brush_block(
+    g: &mut Game,
+    dim: DimensionId,
+    pos: BlockPos,
+    state: u16,
+    face: u8,
+    player_slot: Option<usize>,
+) -> bool {
     let blk = rine_data::get().blocks.state(state).block;
     let Some(turns_into_state) = turns_into(blk) else {
         return false;
@@ -307,13 +314,13 @@ pub fn brush_block(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16, fa
     }
     bs.cooldown_until = game_time.saturating_add(BRUSH_COOLDOWN_TICKS);
 
-    unpack_loot_table(g, dim, pos);
+    unpack_loot_table(g, player_slot, dim, pos);
 
     let prev_stage = completion_state(bs.brush_count);
     bs.brush_count = bs.brush_count.saturating_add(1);
 
     if bs.brush_count >= REQUIRED_BRUSHES_TO_BREAK {
-        drop_content(g, dim, pos, bs.hit_direction);
+        drop_content(g, player_slot, dim, pos, bs.hit_direction);
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
         let ev = out::frame(out::level_event(LEVEL_EVENT_BRUSH_COMPLETE, pos, state as i32));
         g.send_chunk_viewers_dim(dim, cp, &ev);
@@ -371,7 +378,7 @@ pub fn check_reset(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16) ->
 }
 
 /// Vanilla `BrushableBlockEntity.unpackLootTable`.
-fn unpack_loot_table(g: &mut Game, dim: DimensionId, pos: BlockPos) {
+fn unpack_loot_table(g: &mut Game, player_slot: Option<usize>, dim: DimensionId, pos: BlockPos) {
     let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
     let table_and_seed = g.dim_world(dim).chunks.get(&cp).and_then(|s| blockent::find(&s.chunk, pos)).and_then(|be| {
         let nbt = be.nbt.as_ref()?;
@@ -392,7 +399,11 @@ fn unpack_loot_table(g: &mut Game, dim: DimensionId, pos: BlockPos) {
             ^ (pos.x as i64).wrapping_mul(341_873_128_712)
             ^ (pos.z as i64).wrapping_mul(132_897_987_541)
     };
-    let rolled = loot_table::roll_items(&table_id, effective_seed).into_iter().next();
+    let luck = player_slot
+        .and_then(|s| g.players.get(s).and_then(|o| o.as_ref()).map(|p| p.eid))
+        .map_or(0.0, |eid| g.cs.effect.attr_value(eid, crate::game::cmd::commands::core::effect::ATTR_LUCK) as f32);
+    let origin = Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]);
+    let rolled = loot_table::roll_items_with_luck_origin(&table_id, luck, origin, effective_seed).into_iter().next();
 
     if let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&cp) {
         if let Some(be) = blockent::find_mut(&mut slot.chunk, pos) {
@@ -406,11 +417,14 @@ fn unpack_loot_table(g: &mut Game, dim: DimensionId, pos: BlockPos) {
             slot.chunk.dirty = true;
         }
     }
+    if let Some(ps) = player_slot {
+        g.check_player_generates_container_loot_advancements(ps, &table_id);
+    }
 }
 
 /// Vanilla `BrushableBlockEntity.dropContent`: spawns the stored item in the brushed face's adjacent block.
-fn drop_content(g: &mut Game, dim: DimensionId, pos: BlockPos, hit_direction: Option<u8>) {
-    unpack_loot_table(g, dim, pos);
+fn drop_content(g: &mut Game, player_slot: Option<usize>, dim: DimensionId, pos: BlockPos, hit_direction: Option<u8>) {
+    unpack_loot_table(g, player_slot, dim, pos);
     let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
     let item = g
         .dim_world(dim)
@@ -688,14 +702,14 @@ mod tests {
         for i in 0..4u64 {
             g.tick = 100 + i * 10;
             let st = g.world.get_block(target.x, target.y, target.z);
-            assert!(!brush_block(&mut g, DimensionId::Overworld, target, st, 1));
+            assert!(!brush_block(&mut g, DimensionId::Overworld, target, st, 1, None));
         }
         let st_mid = g.world.get_block(target.x, target.y, target.z);
         assert_eq!(d.blocks.get_prop(st_mid, "dusted"), Some("2"));
 
         // 10-tick cooldown blocks brushing at tick 135 (< 140)
         g.tick = 135;
-        assert!(!brush_block(&mut g, DimensionId::Overworld, target, st_mid, 1));
+        assert!(!brush_block(&mut g, DimensionId::Overworld, target, st_mid, 1, None));
         assert_eq!(g.world.brush_state(target).unwrap().brush_count, 4);
 
         // Reset was refreshed to 135 + 40 = 175. At tick 174, no retraction yet, reschedule = true

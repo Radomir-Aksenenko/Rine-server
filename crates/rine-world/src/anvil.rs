@@ -12,9 +12,6 @@
 use crate::chunk::{full_sky_arc, BlockEntity, Chunk, ChunkPos, ChunkStatus, ChunkStructures, SavedTick, Section};
 use crate::dim::DimensionId;
 use ahash::AHashMap;
-use flate2::read::{GzDecoder, ZlibDecoder};
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use parking_lot::{Mutex, RwLock};
 use rine_data::blocks::flag;
 use rine_protocol::nbt::read::read_named_with;
@@ -24,9 +21,18 @@ use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[path = "saved/anvil_codec.rs"]
+mod anvil_codec;
+pub use anvil_codec::RegionCompression;
+use anvil_codec::{compress_anvil, decompress_anvil};
+#[cfg(test)]
+use anvil_codec::{LZ4_BLOCK_MAGIC, LZ4_METHOD_LZ4, LZ4_METHOD_RAW, VER_GZIP, VER_LZ4, VER_NONE, VER_ZLIB};
+#[cfg(test)]
+use flate2::{write::ZlibEncoder, Compression};
 
 /// Vanilla 26.3 `DataVersion` (`DetectedVersion.java`).
 pub const DATA_VERSION_26_3: i32 = 5023;
@@ -36,19 +42,8 @@ const HEADER_SECTORS: usize = 2;
 const HEADER_BYTES: usize = HEADER_SECTORS * SECTOR;
 const MAX_OPEN_REGIONS: usize = 64;
 const MAX_COMPRESSED_CHUNK: usize = 32 * 1024 * 1024;
-const MAX_UNCOMPRESSED_NBT: usize = 16 * 1024 * 1024;
 const HEIGHTMAP_LONGS: usize = 37;
-
-const VER_GZIP: u8 = 1;
-const VER_ZLIB: u8 = 2;
-const VER_NONE: u8 = 3;
-const VER_LZ4: u8 = 4;
 const EXTERNAL_FLAG: u8 = 0x80;
-
-const LZ4_BLOCK_MAGIC: &[u8; 8] = b"LZ4Block";
-const LZ4_METHOD_RAW: u8 = 0x10;
-const LZ4_METHOD_LZ4: u8 = 0x20;
-const LZ4_HEADER_BYTES: usize = 21;
 
 struct AnvilLut {
     plains_biome: u8,
@@ -264,22 +259,26 @@ impl AnvilRegionFile {
         }
     }
 
-    fn write_chunk_nbt(&mut self, pos: ChunkPos, nbt_bytes: &[u8], comp: &mut Vec<u8>) -> std::io::Result<()> {
+    fn write_chunk_nbt(
+        &mut self,
+        pos: ChunkPos,
+        nbt_bytes: &[u8],
+        comp: &mut Vec<u8>,
+        compression: RegionCompression,
+        sync_writes: bool,
+    ) -> std::io::Result<()> {
         if !self.writable {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "region opened read-only"));
         }
         comp.clear();
         comp.resize(5, 0);
-        {
-            let mut enc = ZlibEncoder::new(&mut *comp, Compression::fast());
-            enc.write_all(nbt_bytes)?;
-            enc.finish()?;
-        }
+        compress_anvil(compression, nbt_bytes, comp)?;
+        let ver_byte = compression.version_byte();
         let total_len = comp.len();
         let stream_len = total_len - 5;
         let declared_len = (stream_len + 1) as u32;
         comp[..4].copy_from_slice(&declared_len.to_be_bytes());
-        comp[4] = VER_ZLIB;
+        comp[4] = ver_byte;
 
         let slot = region_slot(pos);
         let old_loc = self.offsets[slot];
@@ -297,7 +296,7 @@ impl AnvilRegionFile {
             new_off = self.alloc_sectors(need);
             let mut stub = [0u8; SECTOR];
             stub[..4].copy_from_slice(&1u32.to_be_bytes());
-            stub[4] = VER_ZLIB | EXTERNAL_FLAG;
+            stub[4] = ver_byte | EXTERNAL_FLAG;
             self.file.seek(SeekFrom::Start(new_off as u64 * SECTOR as u64))?;
             self.file.write_all(&stub)?;
         } else {
@@ -317,6 +316,9 @@ impl AnvilRegionFile {
         self.file.write_all(&new_loc.to_be_bytes())?;
         self.file.seek(SeekFrom::Start((4096 + slot * 4) as u64))?;
         self.file.write_all(&ts.to_be_bytes())?;
+        if sync_writes {
+            self.file.sync_data()?;
+        }
 
         self.used[new_off..new_off + need].fill(true);
         if new_off == self.free_hint {
@@ -388,73 +390,6 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> Option<usize> {
     Some(read_total)
 }
 
-fn decompress_anvil(ver: u8, src: &[u8], dst: &mut Vec<u8>) -> bool {
-    match ver {
-        VER_GZIP => {
-            let mut dec = GzDecoder::new(src).take(MAX_UNCOMPRESSED_NBT as u64 + 1);
-            dec.read_to_end(dst).is_ok() && dst.len() <= MAX_UNCOMPRESSED_NBT
-        }
-        VER_ZLIB => {
-            let mut dec = ZlibDecoder::new(src).take(MAX_UNCOMPRESSED_NBT as u64 + 1);
-            dec.read_to_end(dst).is_ok() && dst.len() <= MAX_UNCOMPRESSED_NBT
-        }
-        VER_NONE => {
-            if src.len() > MAX_UNCOMPRESSED_NBT {
-                return false;
-            }
-            dst.extend_from_slice(src);
-            true
-        }
-        VER_LZ4 => decompress_lz4_java(src, dst),
-        _ => false,
-    }
-}
-
-/// Decompresses `net.jpountz.lz4.LZ4BlockInputStream` frames.
-fn decompress_lz4_java(src: &[u8], dst: &mut Vec<u8>) -> bool {
-    let mut cur = 0usize;
-    while cur < src.len() {
-        if cur + LZ4_HEADER_BYTES > src.len() || &src[cur..cur + 8] != LZ4_BLOCK_MAGIC {
-            return false;
-        }
-        let token = src[cur + 8];
-        let method = token & 0xF0;
-        let comp_len = u32::from_le_bytes([src[cur + 9], src[cur + 10], src[cur + 11], src[cur + 12]]) as usize;
-        let decomp_len = u32::from_le_bytes([src[cur + 13], src[cur + 14], src[cur + 15], src[cur + 16]]) as usize;
-        cur += LZ4_HEADER_BYTES;
-        if decomp_len == 0 && comp_len == 0 {
-            break;
-        }
-        if cur.checked_add(comp_len).is_none_or(|e| e > src.len()) {
-            return false;
-        }
-        if dst.len().checked_add(decomp_len).is_none_or(|e| e > MAX_UNCOMPRESSED_NBT) {
-            return false;
-        }
-        match method {
-            LZ4_METHOD_RAW => {
-                if comp_len != decomp_len {
-                    return false;
-                }
-                dst.extend_from_slice(&src[cur..cur + comp_len]);
-            }
-            LZ4_METHOD_LZ4 => {
-                let old_len = dst.len();
-                dst.resize(old_len + decomp_len, 0);
-                let Ok(n) = lz4_flex::block::decompress_into(&src[cur..cur + comp_len], &mut dst[old_len..]) else {
-                    return false;
-                };
-                if n != decomp_len {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        cur += comp_len;
-    }
-    !dst.is_empty()
-}
-
 struct CachedAnvilRegion {
     file: Mutex<AnvilRegionFile>,
     last_touch: AtomicU64,
@@ -472,9 +407,37 @@ pub struct AnvilStore {
     dirs: Vec<PathBuf>,
     regions: RwLock<AHashMap<(i32, i32), Option<Arc<CachedAnvilRegion>>>>,
     clock: AtomicU64,
+    compression: AtomicU8,
+    sync_writes: AtomicBool,
 }
 
 impl AnvilStore {
+    fn new_store(dim: DimensionId, dirs: Vec<PathBuf>) -> Self {
+        Self {
+            dim,
+            dirs,
+            regions: RwLock::new(AHashMap::new()),
+            clock: AtomicU64::new(0),
+            compression: AtomicU8::new(RegionCompression::Deflate.version_byte()),
+            sync_writes: AtomicBool::new(false),
+        }
+    }
+
+    /// Configures `region-file-compression` and `sync-chunk-writes` (`DedicatedServerProperties`).
+    pub fn set_io_options(&self, compression: RegionCompression, sync_writes: bool) {
+        self.compression.store(compression.version_byte(), Ordering::Relaxed);
+        self.sync_writes.store(sync_writes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn compression(&self) -> RegionCompression {
+        RegionCompression::from_u8(self.compression.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn sync_writes(&self) -> bool {
+        self.sync_writes.load(Ordering::Relaxed)
+    }
     /// Opens Anvil overworld region directories under `world_dir`.
     /// Checks vanilla 26.3 (`dimensions/minecraft/overworld/region`) first, then `region`.
     pub fn open(world_dir: &str) -> Self {
@@ -490,7 +453,7 @@ impl AnvilStore {
             Some(legacy) => dirs.push(base.join(legacy).join("region")),
             None => dirs.push(base.join("region")),
         }
-        Self { dim, dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+        Self::new_store(dim, dirs)
     }
 
     /// Opens Anvil overworld entity region directories under `world_dir`.
@@ -507,7 +470,7 @@ impl AnvilStore {
             Some(legacy) => dirs.push(base.join(legacy).join("entities")),
             None => dirs.push(base.join("entities")),
         }
-        Self { dim, dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+        Self::new_store(dim, dirs)
     }
 
     /// Opens Anvil overworld POI region directories (`poi/r.<rx>.<rz>.mca`).
@@ -523,12 +486,12 @@ impl AnvilStore {
             Some(legacy) => dirs.push(base.join(legacy).join("poi")),
             None => dirs.push(base.join("poi")),
         }
-        Self { dim, dirs, regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+        Self::new_store(dim, dirs)
     }
 
     /// Opens a single `.mca` region directory directly.
     pub fn open_region_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dim: DimensionId::Overworld, dirs: vec![dir.into()], regions: RwLock::new(AHashMap::new()), clock: AtomicU64::new(0) }
+        Self::new_store(DimensionId::Overworld, vec![dir.into()])
     }
 
     fn resolve_existing_path(&self, (rx, rz): (i32, i32)) -> Option<PathBuf> {
@@ -636,7 +599,7 @@ impl AnvilStore {
             tag.write_named(&mut sc.raw, "");
             let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             rf.last_touch.store(touch, Ordering::Relaxed);
-            rf.file.lock().write_chunk_nbt(chunk.pos, &sc.raw, &mut sc.comp)
+            rf.file.lock().write_chunk_nbt(chunk.pos, &sc.raw, &mut sc.comp, self.compression(), self.sync_writes())
         })
     }
 
@@ -669,7 +632,7 @@ impl AnvilStore {
             tag.write_named(&mut sc.raw, "");
             let touch = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             rf.last_touch.store(touch, Ordering::Relaxed);
-            rf.file.lock().write_chunk_nbt(pos, &sc.raw, &mut sc.comp)
+            rf.file.lock().write_chunk_nbt(pos, &sc.raw, &mut sc.comp, self.compression(), self.sync_writes())
         })
     }
 

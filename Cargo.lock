@@ -1262,11 +1262,14 @@ dependencies = [
  "rine-protocol",
  "rine-world",
  "rine-worldgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -1297,6 +1300,7 @@ dependencies = [
  "rine-data",
  "rine-protocol",
  "rine-worldgen",
+ "serde_json",
 ]
 
 [[package]]

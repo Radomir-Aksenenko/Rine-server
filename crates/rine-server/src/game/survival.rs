@@ -540,13 +540,15 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
                 g.dim_world(b.dim).chunks.get(&rine_world::ChunkPos::new(bx >> 4, bz >> 4))
                     .map_or(0, |c| c.chunk.biome_at(bx & 15, by, bz & 15))
             });
-            let (dmg, caught_item) = super::entity::ai::systems::fishing::retrieve_bobber(g, slot, pos, pdim, owner_luck, beid, biome_id, seed);
+            let (dmg, caught_stack, hooked_ty) = super::entity::ai::systems::fishing::retrieve_bobber(g, slot, pos, pdim, owner_luck, beid, biome_id, seed);
             if dmg > 0 {
                 super::durability::wear(g, slot, inv_slot, dmg);
             }
-            if let Some(citem) = caught_item {
+            if let Some(cstack) = caught_stack {
                 g.award_custom_stat(slot, crate::stats::custom::FISH_CAUGHT, 1);
-                g.check_fishing_advancements(slot, stack.item, citem);
+                g.check_fishing_ctx_advancements(slot, &stack, &cstack, hooked_ty);
+            } else if hooked_ty.is_some() {
+                g.check_fishing_ctx_advancements(slot, &stack, &Stack::EMPTY, hooked_ty);
             }
             super::track::sound_near(g, "minecraft:entity.fishing_bobber.retrieve", SOUND_NEUTRAL, pos, 1.0, sp, None);
         } else {

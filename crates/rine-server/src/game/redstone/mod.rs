@@ -23,7 +23,7 @@ pub mod rails;
 pub mod tripwire;
 pub use be_runtime::{
     decorated_pot_projectile_hit_dim, handle_set_test_block, handle_test_instance_block_action,
-    on_beehive_broken, run_test_instance_block, trigger_test_block,
+    run_test_instance_block, trigger_test_block,
 };
 #[cfg(test)]
 pub(crate) mod game_tests;
@@ -792,6 +792,36 @@ pub fn on_lightning_strike_blocks(
             pos,
             crate::game::blocks::sculk::EventContext::default(),
         );
+        // Vanilla `LightningBolt.tick`: `CriteriaTriggers.LIGHTNING_STRIKE.trigger(player, this, bystanders)`.
+        if !visual_only {
+            let lightning_ty = rine_data::get().entities.id("lightning_bolt").unwrap_or(0) as u16;
+            let mut bystanders: Vec<u16> = Vec::new();
+            for e in &g.entities.list {
+                if !e.removed
+                    && e.dim == dim
+                    && matches!(e.kind, crate::game::entity::Kind::Mob(ref m) if !m.dead)
+                    && (e.pos[0] - pos[0]).abs() <= 15.0
+                    && e.pos[1] >= pos[1] - 15.0
+                    && e.pos[1] <= pos[1] + 21.0
+                    && (e.pos[2] - pos[2]).abs() <= 15.0
+                {
+                    bystanders.push(e.ty);
+                }
+            }
+            for slot in 0..g.players.len() {
+                let in_range = g.players[slot].as_ref().is_some_and(|p| {
+                    p.dim == dim && {
+                        let dx = p.pos[0] - pos[0];
+                        let dy = p.pos[1] - pos[1];
+                        let dz = p.pos[2] - pos[2];
+                        dx * dx + dy * dy + dz * dz <= 256.0 * 256.0
+                    }
+                });
+                if in_range {
+                    g.check_lightning_strike_advancements(slot, lightning_ty, &bystanders);
+                }
+            }
+        }
     }
 }
 
@@ -1356,6 +1386,18 @@ impl Lvl for GameLvl<'_> {
 
     fn loaded(&self, p: BlockPos) -> bool {
         (self.dim.min_y()..=self.dim.max_y()).contains(&p.y) && self.chunk(chunk_of(p)).is_some()
+    }
+
+    fn block_ticking(&self, p: BlockPos) -> bool {
+        (self.dim.min_y()..=self.dim.max_y()).contains(&p.y)
+            && self.g.dim_world(self.dim).is_chunk_block_ticking_cached(chunk_of(p))
+    }
+
+    fn be_ticking(&self, p: BlockPos) -> bool {
+        let w = self.g.dim_world(self.dim);
+        !w.is_dimension_idle_frozen()
+            && (self.dim.min_y()..=self.dim.max_y()).contains(&p.y)
+            && w.is_chunk_block_ticking_cached(chunk_of(p))
     }
 
     fn raw_set(&mut self, p: BlockPos, st: u16) -> u16 {

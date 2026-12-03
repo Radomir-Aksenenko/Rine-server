@@ -409,6 +409,43 @@ where
     run_push_and_cramming_with_teams_and_climbable(list, players, sim_chunks, scratch, max_cramming, team_of, |_, _| false)
 }
 
+/// Full vanilla `LivingEntity.pushEntities` pass with per-dimension `EntityTicking` predicate.
+pub fn run_push_and_cramming_ticking<'a, C, T>(
+    list: &mut [Ent],
+    players: &[Option<Player>],
+    scratch: &'a mut PushScratch,
+    max_cramming: i32,
+    is_mob_climbable: C,
+    is_entity_ticking: T,
+) -> &'a [(usize, f32)]
+where
+    C: Fn(rine_world::DimensionId, [f64; 3]) -> bool,
+    T: Fn(rine_world::DimensionId, ChunkPos) -> bool,
+{
+    TEAM_COLL_CACHE.with(|c| {
+        let cache = c.borrow();
+        let active = !cache.by_name.is_empty() || !cache.by_uuid.is_empty();
+        run_push_and_cramming_inner(
+            list,
+            players,
+            scratch,
+            max_cramming,
+            |name, uuid| {
+                if !active {
+                    return None;
+                }
+                if let Some(u) = uuid {
+                    cache.by_uuid.get(&u).copied()
+                } else {
+                    cache.by_name.get(name).copied()
+                }
+            },
+            is_mob_climbable,
+            is_entity_ticking,
+        )
+    })
+}
+
 /// Core parallel push & cramming pass with explicit team and climbable-block callbacks.
 pub fn run_push_and_cramming_with_teams_and_climbable<'a, F, C>(
     list: &mut [Ent],
@@ -423,6 +460,25 @@ where
     F: Fn(&str, Option<uuid::Uuid>) -> Option<(u32, u8)>,
     C: Fn(rine_world::DimensionId, [f64; 3]) -> bool,
 {
+    run_push_and_cramming_inner(list, players, scratch, max_cramming, team_of, is_mob_climbable, |_, cp| {
+        sim_chunks.is_none_or(|sc| sc.contains(&cp))
+    })
+}
+
+fn run_push_and_cramming_inner<'a, F, C, T>(
+    list: &mut [Ent],
+    players: &[Option<Player>],
+    scratch: &'a mut PushScratch,
+    max_cramming: i32,
+    team_of: F,
+    is_mob_climbable: C,
+    is_entity_ticking: T,
+) -> &'a [(usize, f32)]
+where
+    F: Fn(&str, Option<uuid::Uuid>) -> Option<(u32, u8)>,
+    C: Fn(rine_world::DimensionId, [f64; 3]) -> bool,
+    T: Fn(rine_world::DimensionId, ChunkPos) -> bool,
+{
     scratch.snaps.clear();
     scratch.cell_map.clear();
     scratch.cell_coords.clear();
@@ -435,10 +491,8 @@ where
         if e.removed || e.vehicle_eid != 0 {
             continue;
         }
-        if let Some(sc) = sim_chunks {
-            if !sc.contains(&e.chunk()) {
-                continue;
-            }
+        if !is_entity_ticking(e.dim, e.chunk()) {
+            continue;
         }
         let Kind::Mob(m) = &e.kind else { continue };
         if m.dead || is_mob_climbable(e.dim, e.pos) {
@@ -463,10 +517,8 @@ where
         if !matches!(e.kind, Kind::Boat(_) | Kind::Minecart(_)) {
             continue;
         }
-        if let Some(sc) = sim_chunks {
-            if !sc.contains(&e.chunk()) {
-                continue;
-            }
+        if !is_entity_ticking(e.dim, e.chunk()) {
+            continue;
         }
         let (w, h) = e.size();
         let (tid, rule) = team_of("", Some(e.uuid)).unwrap_or((NO_TEAM, 0));

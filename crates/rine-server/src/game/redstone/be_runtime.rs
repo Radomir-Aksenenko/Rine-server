@@ -28,6 +28,11 @@ fn nbt_to_uuid(t: &rine_protocol::nbt::Tag) -> Option<uuid::Uuid> {
 }
 
 #[inline]
+fn be_ticking(w: &crate::game::world::World, pos: BlockPos) -> bool {
+    !w.is_dimension_idle_frozen() && w.is_chunk_block_ticking_cached(ChunkPos::new(pos.x >> 4, pos.z >> 4))
+}
+
+#[inline]
 fn sky_open_at(w: &crate::game::world::World, dim: DimensionId, pos: BlockPos) -> bool {
     let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
     let Some(sc) = w.chunks.get(&cp) else { return false };
@@ -326,7 +331,7 @@ pub(super) fn tick_conduits(g: &mut Game) {
     let keys = g.blocks.conduits.keys();
     let mut to_remove = Vec::new();
     for (dim, pos) in keys {
-        if !g.dim_world(dim).is_loaded(pos.x, pos.z) {
+        if !be_ticking(g.dim_world(dim), pos) {
             continue;
         }
         let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
@@ -490,7 +495,7 @@ pub(super) fn tick_potent_sulfurs(g: &mut Game) {
     let keys = g.blocks.sulfurs.keys();
     let mut to_remove = Vec::new();
     for (dim, pos) in keys {
-        if !g.dim_world(dim).is_loaded(pos.x, pos.z) {
+        if !be_ticking(g.dim_world(dim), pos) {
             continue;
         }
         let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
@@ -628,7 +633,7 @@ pub(super) fn tick_bells(g: &mut Game) {
     let keys = g.blocks.bells.keys();
     let mut to_remove = Vec::new();
     for (dim, pos) in keys {
-        if !g.dim_world(dim).is_loaded(pos.x, pos.z) {
+        if !be_ticking(g.dim_world(dim), pos) {
             continue;
         }
         if super::data::kind(g.dim_world(dim).get_block(pos.x, pos.y, pos.z)) != super::data::K::Bell {
@@ -948,7 +953,7 @@ pub(super) fn tick_creaking_hearts(g: &mut Game) {
     let mut to_remove = Vec::new();
 
     for (dim, pos) in keys {
-        if !g.dim_world(dim).is_loaded(pos.x, pos.z) {
+        if !be_ticking(g.dim_world(dim), pos) {
             continue;
         }
         let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
@@ -1237,7 +1242,7 @@ pub(super) fn tick_beehives(g: &mut Game) {
     let bee_ty = rine_data::get().entities.id("minecraft:bee").map(|v| v as u16);
     let mut to_remove = Vec::new();
     for (dim, pos) in keys {
-        if !g.dim_world(dim).is_loaded(pos.x, pos.z) { continue; }
+        if !be_ticking(g.dim_world(dim), pos) { continue; }
         let mut st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
         if !beehive::is_beehive(st) { to_remove.push((dim, pos)); continue; }
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
@@ -1634,7 +1639,7 @@ pub(super) fn tick_sculk_catalysts(g: &mut Game) {
     let mut rng = crate::game::blocks::Rng::new(g.blocks.seed ^ g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     for (dim, pos) in active {
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-        if !g.dim_world(dim).is_loaded(pos.x, pos.z) { continue; }
+        if !be_ticking(g.dim_world(dim), pos) { continue; }
         let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
         if !sculk_catalyst::is_sculk_catalyst(st) { g.blocks.sculk_catalysts.unregister(dim, pos); continue; }
         let Some(mut spreader) = g.blocks.sculk_catalysts.get(dim, pos).cloned() else { continue };

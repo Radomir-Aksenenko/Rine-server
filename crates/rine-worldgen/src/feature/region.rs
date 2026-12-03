@@ -615,6 +615,27 @@ impl<'a> Region<'a> {
         self.height
     }
 
+    /// `WorldGenerationContext.getMinGenY()`: clamped noise min Y (equals `min_y` for flat/live).
+    #[inline]
+    pub fn min_gen_y(&self) -> i32 {
+        self.biomes.as_ref().map_or(self.min_y, |b| b.overworld.noise_min_y())
+    }
+
+    /// `WorldGenerationContext.getGenDepth()`: clamped noise height (falls back to `height` for flat worlds where `noise_height == 0`).
+    #[inline]
+    pub fn gen_depth(&self) -> i32 {
+        self.biomes.as_ref().map_or(self.height, |b| {
+            let nh = b.overworld.noise_height();
+            if nh > 0 { nh } else { self.height }
+        })
+    }
+
+    /// `WorldGenerationContext.seaLevel()`.
+    #[inline]
+    pub fn sea_level(&self) -> i32 {
+        self.biomes.as_ref().map_or(63, |b| b.overworld.sea_level())
+    }
+
     #[inline]
     pub fn max_y(&self) -> i32 {
         self.min_y + self.height - 1

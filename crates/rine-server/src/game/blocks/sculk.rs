@@ -1138,6 +1138,33 @@ fn dist_vec3(a: [f64; 3], b: [f64; 3]) -> f32 {
 /// Vanilla `ServerLevel.gameEvent` -> `GameEventDispatcher.post`.
 /// Records vibrations for AI hooks (Warden/Allay) and delivers to sculk listeners.
 pub fn emit_game_event(g: &mut Game, dim: DimensionId, event: GameEvent, pos: [f64; 3], ctx: EventContext) {
+    // Live Allay & Parrot listeners for JukeboxPlay / JukeboxStopPlay / NoteBlockPlay.
+    if matches!(event, GameEvent::JukeboxPlay | GameEvent::JukeboxStopPlay | GameEvent::NoteBlockPlay) {
+        let bp = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+        let ents = &rine_data::get().entities.list;
+        for e in &mut g.entities.list {
+            if e.removed || e.dim != dim {
+                continue;
+            }
+            let crate::game::entity::Kind::Mob(m) = &mut e.kind else { continue };
+            if m.dead {
+                continue;
+            }
+            let name = ents.get(e.ty as usize).map_or("", |t| t.name.as_str());
+            let dx = e.pos[0] - pos[0];
+            let dy = e.pos[1] - pos[1];
+            let dz = e.pos[2] - pos[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            match (name, event) {
+                ("allay", GameEvent::JukeboxPlay) if d2 <= 64.0 * 64.0 => m.behavior.allay_set_jukebox(bp, true),
+                ("allay", GameEvent::JukeboxStopPlay) if d2 <= 64.0 * 64.0 => m.behavior.allay_set_jukebox(bp, false),
+                ("allay", GameEvent::NoteBlockPlay) if d2 <= 16.0 * 16.0 => m.behavior.allay_set_noteblock(bp),
+                ("parrot", GameEvent::JukeboxPlay) if d2 <= 3.5 * 3.5 => m.behavior.parrot_set_jukebox(bp, true),
+                ("parrot", GameEvent::JukeboxStopPlay) if d2 <= 16.0 * 16.0 => m.behavior.parrot_set_jukebox(bp, false),
+                _ => {}
+            }
+        }
+    }
     if event_has_tag(event, EV_TAG_VIBRATIONS) && !ctx.is_spectator && !ctx.affected_state.is_some_and(is_dampening_state) {
         let rv = RecentVibration {
             tick: g.tick, dim, event, pos,

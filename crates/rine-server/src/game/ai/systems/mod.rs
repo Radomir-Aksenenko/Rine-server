@@ -132,6 +132,12 @@ pub trait EffectHost {
     #[inline]
     fn on_cured_zombie_villager(&mut self, _starter: Option<Uuid>, _zombie_ty: u16, _villager_ty: u16) {}
     #[inline]
+    fn on_allay_drop_item_on_block(&mut self, _dim: rine_world::DimensionId, _liked_player: Uuid, _nb_pos: [i32; 3], _stack: &Stack) {}
+    #[inline]
+    fn on_player_arrow_kill_mob(&mut self, _owner_eid: i32, _arrow_eid: i32, _victim_ty: u16, _victim_pos: [f64; 3]) {}
+    #[inline]
+    fn try_copper_golem_sort(&mut self, _eid: i32, _dim: rine_world::DimensionId, _pos: [f64; 3]) {}
+    #[inline]
     fn has_player_effect(&self, _slot: usize, _effect_id: &str) -> bool { false }
     #[inline]
     fn get_player_effect_amp(&self, _slot: usize, _effect_id: &str) -> Option<u8> { None }

@@ -84,8 +84,10 @@ impl SecurityConfig {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .collect();
-        let effective_password = if tls_keystore_password.is_empty() {
-            std::env::var("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD").unwrap_or_default()
+        // Vanilla `JsonRpcSslContextProvider`: env var takes precedence over `server.properties`.
+        let env_pw = std::env::var("MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD").unwrap_or_default();
+        let effective_password = if !env_pw.is_empty() {
+            env_pw
         } else {
             tls_keystore_password
         };
@@ -1069,6 +1071,72 @@ pub struct ManagementServer {
     recent_notifications: Arc<Mutex<Vec<String>>>,
 }
 
+/// Builds a `tokio_rustls::TlsAcceptor` from a PEM bundle (`.pem`/`.crt`+key) or PKCS#12 (`.p12`/`.pfx`) keystore.
+/// Matches Vanilla `JsonRpcSslContextProvider.createFrom(keystorePath, password)`.
+fn build_tls_acceptor(security: &SecurityConfig) -> std::io::Result<tokio_rustls::TlsAcceptor> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+    let path = Path::new(security.tls_keystore());
+    let raw = std::fs::read(path)?;
+    let pem_bytes = if raw.starts_with(b"-----BEGIN") {
+        raw
+    } else {
+        // Binary DER / PKCS#12 keystore: extract PEM cert chain + private key using `openssl pkcs12`.
+        let mut child = std::process::Command::new("openssl")
+            .args(["pkcs12", "-in"])
+            .arg(path)
+            .args(["-nodes", "-passin", "stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("PKCS#12 keystore '{}' requires OpenSSL or a PEM bundle: {e}", security.tls_keystore()),
+                )
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = writeln!(stdin, "{}", security.tls_keystore_password());
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("failed to unlock PKCS#12 keystore '{}': {}", security.tls_keystore(), err.trim()),
+            ));
+        }
+        output.stdout
+    };
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem_bytes)
+        .filter_map(Result::ok)
+        .collect();
+    if certs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("no X.509 certificate found in TLS keystore '{}'", security.tls_keystore()),
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_slice(&pem_bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("no valid private key found in TLS keystore '{}': {e}", security.tls_keystore()),
+        )
+    })?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("TLS protocol config error: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("TLS certificate/key mismatch: {e}")))?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
+}
+
 impl ManagementServer {
     /// Binds and starts the JSON-RPC WebSocket server on `host:port`.
     pub async fn start(
@@ -1083,13 +1151,16 @@ impl ManagementServer {
             tracing::error!("Management server TLS configuration invalid: {msg}");
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg));
         }
-        if security.tls_enabled() && !security.tls_keystore().is_empty() {
+        let tls_acceptor = if security.tls_enabled() {
+            let acceptor = build_tls_acceptor(&security)?;
             tracing::info!(
-                "Management server TLS keystore validated at '{}' (password configured={}; plain WS listener active unless external TLS terminator wraps socket)",
+                "Management server TLS enabled (rustls) using keystore '{}'",
                 security.tls_keystore(),
-                !security.tls_keystore_password().is_empty()
             );
-        }
+            Some(acceptor)
+        } else {
+            None
+        };
         let listener = TcpListener::bind((host, port)).await?;
         let bound_port = listener.local_addr()?.port();
         let (notify_tx, _) = broadcast::channel(256);
@@ -1100,7 +1171,10 @@ impl ManagementServer {
             running: running.clone(),
             recent_notifications: Arc::new(Mutex::new(Vec::new())),
         });
-        tracing::info!("Json-RPC Management connection listening on {host}:{bound_port}");
+        tracing::info!(
+            "Json-RPC Management connection listening on {host}:{bound_port} (tls={})",
+            tls_acceptor.is_some()
+        );
 
         let sec = srv.security.clone();
         tokio::spawn(async move {
@@ -1116,8 +1190,20 @@ impl ManagementServer {
                 let wake = wake.clone();
                 let notify_rx = notify_tx.subscribe();
                 let run = running.clone();
+                let tls = tls_acceptor.clone();
                 tokio::spawn(async move {
-                    let _ = handle_ws_client(stream, sec, rpc_tx, wake, notify_rx, run).await;
+                    if let Some(acceptor) = tls {
+                        match acceptor.accept(stream).await {
+                            Ok(tls_stream) => {
+                                let _ = handle_ws_client(tls_stream, sec, rpc_tx, wake, notify_rx, run).await;
+                            }
+                            Err(e) => {
+                                tracing::debug!("Management server TLS handshake failed: {e}");
+                            }
+                        }
+                    } else {
+                        let _ = handle_ws_client(stream, sec, rpc_tx, wake, notify_rx, run).await;
+                    }
                 });
             }
         });
@@ -1157,7 +1243,7 @@ fn compute_ws_accept(client_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
-async fn write_http_unauthorized(stream: &mut TcpStream, reason: &str) -> std::io::Result<()> {
+async fn write_http_unauthorized<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S, reason: &str) -> std::io::Result<()> {
     let body = format!("{{\"error\":\"Unauthorized\",\"message\":\"{reason}\"}}");
     let resp = format!(
         "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1168,8 +1254,8 @@ async fn write_http_unauthorized(stream: &mut TcpStream, reason: &str) -> std::i
     stream.shutdown().await
 }
 
-async fn handle_ws_client(
-    mut stream: TcpStream,
+async fn handle_ws_client<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
     security: Arc<SecurityConfig>,
     rpc_tx: crossbeam_channel::Sender<RpcRequest>,
     wake: crossbeam_channel::Sender<()>,
@@ -1366,8 +1452,8 @@ async fn dispatch_jsonrpc(
     })
 }
 
-async fn read_exact_buffered(
-    stream: &mut TcpStream,
+async fn read_exact_buffered<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
     leftover: &mut Vec<u8>,
     out: &mut [u8],
 ) -> std::io::Result<bool> {
@@ -1388,8 +1474,8 @@ async fn read_exact_buffered(
     Ok(true)
 }
 
-async fn read_ws_frame(
-    stream: &mut TcpStream,
+async fn read_ws_frame<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
     leftover: &mut Vec<u8>,
 ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut hdr = [0u8; 2];
@@ -1435,7 +1521,7 @@ async fn read_ws_frame(
     Ok(Some((opcode, payload)))
 }
 
-async fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+async fn write_ws_frame<S: tokio::io::AsyncWrite + Unpin>(stream: &mut S, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
     let mut frame = Vec::with_capacity(payload.len() + 10);
     frame.push(0x80 | (opcode & 0x0F));
     if payload.len() < 126 {

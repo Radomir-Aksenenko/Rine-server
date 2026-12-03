@@ -32,6 +32,8 @@ pub struct MobInteractOutcome {
     pub mount_mob: bool,
     pub leash_toggle: bool,
     pub duplicate_mob: bool,
+    /// Equipment stack sheared off the mob (`CriteriaTriggers.PLAYER_SHEARED_EQUIPMENT`).
+    pub sheared_equipment: Option<Stack>,
 }
 
 struct InteractLut {
@@ -487,6 +489,7 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
             }
             if item == l.shears {
                 if let Some(dropped) = mob.behavior.copper_golem_shear_antenna() {
+                    out.sheared_equipment = Some(dropped.clone());
                     out.drop_items.push(dropped);
                     out.wear_tool = true;
                     out.sound = Some("minecraft:entity.copper_golem.shear");
@@ -501,6 +504,7 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
     if ent_name == "sulfur_cube" {
         if item == l.shears {
             if let Some(dropped) = mob.behavior.sulfur_cube_shear() {
+                out.sheared_equipment = Some(dropped.clone());
                 out.drop_items.push(dropped);
                 out.wear_tool = true;
                 out.sound = Some("minecraft:entity.sheep.shear");
@@ -672,13 +676,22 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
                 out.handled = true;
                 return out;
             }
-            if item == l.shears && mob.behavior.happy_ghast_harness().is_some() {
-                mob.behavior.happy_ghast_set_harness(None);
-                out.wear_tool = true;
-                out.sound = Some("minecraft:entity.sheep.shear");
-                out.force_meta_sync = true;
-                out.handled = true;
-                return out;
+            if item == l.shears {
+                if let Some(ci) = mob.behavior.happy_ghast_harness() {
+                    mob.behavior.happy_ghast_set_harness(None);
+                    const COLORS: [&str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"];
+                    let hname = format!("{}_harness", COLORS.get(ci as usize).copied().unwrap_or("white"));
+                    if let Some(hid) = rine_data::get().items.by_name(&hname).map(|i| i.id) {
+                        let st = Stack::new(hid, 1);
+                        out.sheared_equipment = Some(st.clone());
+                        out.drop_items.push(st);
+                    }
+                    out.wear_tool = true;
+                    out.sound = Some("minecraft:entity.sheep.shear");
+                    out.force_meta_sync = true;
+                    out.handled = true;
+                    return out;
+                }
             }
         }
         if ent_name == "pig" && short == "carrot_on_a_stick" && mob.behavior.pig_is_saddled() && mob.behavior.pig_boost(&mut mob.rng) {
@@ -789,6 +802,7 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
                         let max_d = wa.max_damage.max(64);
                         let mut st = Stack::new(wa.id, 1);
                         st.damage = (max_d - rem).max(0) as u16;
+                        out.sheared_equipment = Some(st.clone());
                         out.drop_items.push(st);
                     }
                     out.wear_tool = true;
@@ -913,9 +927,28 @@ pub fn interact_mob(mob: &mut MobState, ent_name: &str, player_uuid: Uuid, stack
         return out;
     }
 
+    // 8c. Panda lying on back (`Panda.mobInteract`): right-click stands panda up.
+    if ent_name == "panda" && mob.behavior.panda_stand_up_from_back() {
+        out.force_meta_sync = true;
+        out.handled = true;
+        return out;
+    }
+
     // 9. Breeding & Baby Growth Acceleration (`Animal.mobInteract`)
+    // Block feeding/breeding Armadillo while scared (`Armadillo.mobInteract`), and restrict Sniffer food to `torchflower_seeds` only.
+    if ent_name == "armadillo" && mob.armadillo_state != 0 {
+        return out;
+    }
     let want_food = animal_food_mask(ent_name);
-    if want_food != 0 && (fmask & want_food) != 0 {
+    let food_ok = if ent_name == "sniffer" {
+        item != 0 && rine_data::get().items.get(item).is_some_and(|i| {
+            let s = i.name.strip_prefix("minecraft:").unwrap_or(&i.name);
+            s == "torchflower_seeds"
+        })
+    } else {
+        want_food != 0 && (fmask & want_food) != 0
+    };
+    if food_ok {
         let can_breed_tame = !matches!(ent_name, "wolf" | "cat") || mob.tamed;
         if mob.is_baby && mob.baby_age < 0 {
             // Exact `AgeableMob.getSpeedUpSecondsWhenFeeding`: speed up remaining growth by 10%

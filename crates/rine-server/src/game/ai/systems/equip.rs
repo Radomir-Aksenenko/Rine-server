@@ -663,9 +663,10 @@ pub fn equip_from_nbt(root: &Tag) -> Option<Box<MobEquip>> {
 
 /// Vanilla `Mob.aiStep` ground item pickup (`CanPickUpLoot`, `ITEM_PICKUP_REACH = (1, 0, 1)`).
 /// Fast-paths in O(N) with zero heap allocations when no pickup-ready items or eligible mobs exist.
-pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_eid: &mut i32, mob_griefing: bool) {
+pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_eid: &mut i32, mob_griefing: bool) -> Vec<(i32, Stack, u16)> {
+    let mut picked_events: Vec<(i32, Stack, u16)> = Vec::new();
     if !mob_griefing {
-        return;
+        return picked_events;
     }
     let mut item_slots: [usize; 64] = [0; 64];
     let mut n_items = 0usize;
@@ -686,7 +687,7 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
             crate::game::entity::Kind::Mob(m) if !m.dead && !m.no_ai => {
                 let mname = ents_list.get(m.ty as usize).map_or("", |et| et.name.as_str());
                 if m.equip.as_deref().is_some_and(|eq| eq.can_pick_up_loot)
-                    || matches!(mname, "piglin" | "allay" | "sulfur_cube")
+                    || matches!(mname, "piglin" | "allay" | "sulfur_cube" | "villager")
                 {
                     any_mob = true;
                 }
@@ -695,13 +696,13 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
         }
     }
     if n_items == 0 || !any_mob {
-        return;
+        return picked_events;
     }
 
     let mut dropped_old: Vec<(rine_world::DimensionId, [f64; 3], Stack)> = Vec::new();
     let len = entities.list.len();
     for mi in 0..len {
-        let (meid, mpos, mdim, mw, mh, mname) = {
+        let (meid, mty, mpos, mdim, mw, mh, mname) = {
             let e = &entities.list[mi];
             if e.removed {
                 continue;
@@ -712,12 +713,12 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
             }
             let mname = ents_list.get(m.ty as usize).map_or("", |et| et.name.as_str());
             if !m.equip.as_deref().is_some_and(|eq| eq.can_pick_up_loot)
-                && !matches!(mname, "piglin" | "allay" | "sulfur_cube")
+                && !matches!(mname, "piglin" | "allay" | "sulfur_cube" | "villager")
             {
                 continue;
             }
             let (w, h) = e.size();
-            (e.eid, e.pos, e.dim, w, h, mname)
+            (e.eid, e.ty, e.pos, e.dim, w, h, mname)
         };
         let hw = mw * 0.5 + 1.0;
         for &ii in &item_slots[..n_items] {
@@ -748,6 +749,7 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
                     }
                 };
                 if let Some(pkt_opt) = started {
+                    picked_events.push((ieid, stack.with_count(1), mty));
                     entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, 1))));
                     if let Some(pkt) = pkt_opt {
                         entities.extra.push((meid, out::frame(pkt)));
@@ -766,10 +768,28 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
                     m.behavior.sulfur_cube_swallow_item(&stack)
                 };
                 if swallowed {
+                    picked_events.push((ieid, stack.with_count(1), mty));
                     entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, 1))));
                     let ie = &mut entities.list[ii];
                     if let crate::game::entity::Kind::Item { stack: s, .. } = &mut ie.kind {
                         if s.count > 1 { *s = s.with_count(s.count - 1); } else { ie.removed = true; }
+                    }
+                    break;
+                }
+                continue;
+            }
+            // Villager picks up bread, carrots, potatoes, beetroots, wheat, seeds into 8-slot inventory (`Villager.pickUpItem`).
+            if mname == "villager" {
+                let taken = {
+                    let crate::game::entity::Kind::Mob(m) = &mut entities.list[mi].kind else { break };
+                    m.behavior.villager_try_pickup_food(&stack)
+                };
+                if taken > 0 {
+                    picked_events.push((ieid, stack.with_count(taken), mty));
+                    entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, taken))));
+                    let ie = &mut entities.list[ii];
+                    if let crate::game::entity::Kind::Item { stack: s, .. } = &mut ie.kind {
+                        if s.count > taken { *s = s.with_count(s.count - taken); } else { ie.removed = true; }
                     }
                     break;
                 }
@@ -782,6 +802,7 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
                     m.behavior.allay_try_pickup_item(stack.item, stack.count.clamp(0, 64) as u8)
                 };
                 if taken > 0 {
+                    picked_events.push((ieid, stack.with_count(i32::from(taken)), mty));
                     entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, i32::from(taken)))));
                     let ie = &mut entities.list[ii];
                     if let crate::game::entity::Kind::Item { stack: s, .. } = &mut ie.kind {
@@ -810,6 +831,7 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
                 res
             };
             if let Some((old, eq_pkt)) = equipped {
+                picked_events.push((ieid, stack.with_count(1), mty));
                 entities.extra.push((ieid, out::frame(out::take_item(ieid, meid, 1))));
                 if let Some(pkt) = eq_pkt {
                     entities.extra.push((meid, out::frame(pkt)));
@@ -846,6 +868,7 @@ pub fn tick_mob_item_pickup(entities: &mut crate::game::entity::Entities, next_e
         e.dim = dim;
         entities.spawn(e);
     }
+    picked_events
 }
 
 // ============================================================================

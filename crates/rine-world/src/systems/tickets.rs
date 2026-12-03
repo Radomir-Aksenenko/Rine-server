@@ -250,6 +250,8 @@ pub struct DistanceManager {
     player_anchors: Vec<(ChunkPos, i32)>,
     last_sim_distance: i32,
     dirty: bool,
+    ever_had_tickets: bool,
+    revision: u64,
     /// Reusable bucket queue for O(N) Dial's-algorithm Chebyshev propagation (levels 0..=MAX_LEVEL).
     buckets: Vec<Vec<ChunkPos>>,
 }
@@ -264,6 +266,8 @@ impl DistanceManager {
             player_anchors: Vec::new(),
             last_sim_distance: 0,
             dirty: false,
+            ever_had_tickets: false,
+            revision: 0,
             buckets: (0..=ChunkLevel::MAX_LEVEL as usize).map(|_| Vec::new()).collect(),
         }
     }
@@ -283,6 +287,7 @@ impl DistanceManager {
 
     /// Adds or refreshes `ticket` at `pos` (`TicketStorage.addTicket`).
     pub fn add_ticket(&mut self, pos: ChunkPos, ticket: Ticket) -> bool {
+        self.ever_had_tickets = true;
         let list = self.tickets.entry(pos).or_default();
         for existing in list.iter_mut() {
             if existing.kind == ticket.kind && existing.level == ticket.level {
@@ -359,6 +364,9 @@ impl DistanceManager {
         self.player_anchors.clear();
         self.player_anchors.extend_from_slice(anchors);
         self.last_sim_distance = sim_dist;
+        if !anchors.is_empty() {
+            self.ever_had_tickets = true;
+        }
         for &(center, view) in anchors {
             let load_level = (ChunkLevel::FULL_CHUNK_LEVEL - view.clamp(2, 32)).max(0);
             let sim_level = (ChunkLevel::FULL_CHUNK_LEVEL - sim_dist).max(0);
@@ -468,6 +476,36 @@ impl DistanceManager {
         self.loading_level(pos) <= ChunkLevel::FULL_CHUNK_LEVEL
     }
 
+    /// True if `pos` is `BlockTicking` or `EntityTicking` using already-flushed levels.
+    #[inline]
+    pub fn is_block_ticking_cached(&self, pos: ChunkPos) -> bool {
+        self.full_status_cached(pos).is_or_after(FullChunkStatus::BlockTicking)
+    }
+
+    /// True if `pos` is `EntityTicking` using already-flushed levels.
+    #[inline]
+    pub fn is_entity_ticking_cached(&self, pos: ChunkPos) -> bool {
+        self.full_status_cached(pos) == FullChunkStatus::EntityTicking
+    }
+
+    /// True if any ticket has ever been added to this dimension's `DistanceManager`.
+    #[inline]
+    pub fn ever_had_tickets(&self) -> bool {
+        self.ever_had_tickets
+    }
+
+    /// True if at least one ticket is currently active in this `DistanceManager`.
+    #[inline]
+    pub fn has_any_tickets(&self) -> bool {
+        !self.tickets.is_empty()
+    }
+
+    /// Monotonic counter incremented whenever propagated chunk levels change.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// True if `pos` is `BlockTicking` or `EntityTicking`.
     #[inline]
     pub fn is_block_ticking(&mut self, pos: ChunkPos) -> bool {
@@ -541,6 +579,7 @@ impl DistanceManager {
 
     fn recompute(&mut self) {
         self.dirty = false;
+        self.revision = self.revision.wrapping_add(1);
         let max_load = ChunkLevel::FULL_CHUNK_LEVEL;
         let max_sim = ChunkLevel::BLOCK_TICKING_LEVEL;
         propagate_levels(&self.tickets, &mut self.loading_levels, &mut self.buckets, false, max_load);

@@ -35,13 +35,14 @@ pub enum Survival {
     SugarCane,
     Carpet,
     MossyCarpet,
+    SoulFire,
     Tagged(usize),
 }
 
 /// Survival class of a block name, `None` for blocks the port does not classify.
 pub fn kind_of_name(name: &str) -> Option<Survival> {
     Some(match name {
-        "minecraft:tuff" | "minecraft:sculk_catalyst" => Survival::Unconditional,
+        "minecraft:tuff" | "minecraft:sculk_catalyst" | "minecraft:basalt" => Survival::Unconditional,
         "minecraft:poppy" | "minecraft:dandelion" | "minecraft:short_grass" | "minecraft:fern"
         | "minecraft:allium" | "minecraft:azure_bluet" | "minecraft:blue_orchid" | "minecraft:cornflower"
         | "minecraft:lily_of_the_valley" | "minecraft:oxeye_daisy" | "minecraft:red_tulip" | "minecraft:pink_tulip"
@@ -57,7 +58,8 @@ pub fn kind_of_name(name: &str) -> Option<Survival> {
         "minecraft:seagrass" => Survival::Seagrass,
         "minecraft:tall_seagrass" => Survival::TallSeagrass,
         "minecraft:brown_mushroom" | "minecraft:red_mushroom" => Survival::Mushroom,
-        "minecraft:leaf_litter" => Survival::SturdyGround,
+        "minecraft:leaf_litter" | "minecraft:fire" => Survival::SturdyGround,
+        "minecraft:soul_fire" => Survival::SoulFire,
         "minecraft:melon" | "minecraft:pumpkin" => Survival::Unconditional,
         "minecraft:lily_pad" => Survival::LilyPad,
         "minecraft:spore_blossom" => Survival::SporeBlossom,
@@ -141,6 +143,9 @@ pub struct VegTable {
     cactus_support: Option<u16>,
     sugar_cane_support: Option<u16>,
     sugar_cane_adjacent: Option<u16>,
+    soul_fire_base_tag: Option<u16>,
+    soul_sand_block: Option<u16>,
+    soul_soil_block: Option<u16>,
     pub(crate) moss_carpet: Option<super::moss_carpet::Carpet>,
 }
 
@@ -166,6 +171,9 @@ impl VegTable {
             cactus_support: tag("minecraft:supports_cactus").ok(),
             sugar_cane_support: tag("minecraft:supports_sugar_cane").ok(),
             sugar_cane_adjacent: tag("minecraft:supports_sugar_cane_adjacently").ok(),
+            soul_fire_base_tag: tag("minecraft:soul_fire_base_blocks").ok(),
+            soul_sand_block: pal.block_id("minecraft:soul_sand"),
+            soul_soil_block: pal.block_id("minecraft:soul_soil"),
             ..VegTable::default()
         };
 
@@ -332,6 +340,15 @@ pub fn can_survive(region: &Region, s: u16, x: i32, y: i32, z: i32) -> bool {
         }
         Survival::Carpet => !tags.is_air(below()),
         Survival::MossyCarpet => v.moss_carpet.as_ref().is_some_and(|carpet| carpet.can_survive(tags, s, below())),
+        Survival::SoulFire => {
+            let b = below();
+            if let Some(tag) = v.soul_fire_base_tag {
+                tags.has(b, tag)
+            } else {
+                let bid = tags.block_of(b);
+                v.soul_sand_block == Some(bid) || v.soul_soil_block == Some(bid)
+            }
+        }
         Survival::Tagged(i) => has(below(), v.extra_tags[i]),
     }
 }

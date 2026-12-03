@@ -105,17 +105,19 @@ impl Ent {
     pub fn track_range(&self) -> i32 {
         self.info().track_range
     }
-    /// `(width, height)` of the bounding box (vanilla baby and slime size scaling).
+    /// `(width, height)` of the bounding box (vanilla baby, slime, and `minecraft:scale` attribute scaling).
     pub fn size(&self) -> (f64, f64) {
         let t = self.info();
         if let Kind::Mob(m) = &self.kind {
+            let sc = m.scale() as f64;
             if ai::mobs::profile(self.ty).archetype == ai::mobs::MobArchetype::Slime && m.slime_size > 0 {
-                let s = 0.5202 * (m.slime_size as f64);
+                let s = 0.5202 * (m.slime_size as f64) * sc;
                 return (s, s);
             }
             if m.is_baby {
-                return (t.width as f64 * 0.5, t.height as f64 * 0.5);
+                return (t.width as f64 * 0.5 * sc, t.height as f64 * 0.5 * sc);
             }
+            return (t.width as f64 * sc, t.height as f64 * sc);
         }
         if let Kind::Utility(ai::misc_ent::UtilityKind::ArmorStand(s)) = &self.kind { return s.dimensions(); }
         (t.width as f64, t.height as f64)
@@ -130,81 +132,44 @@ impl Ent {
     }
 }
 
-/// Reusable scratch for O(P + C) chunk-near-players collection across ticks and spawner.
+#[path = "entity_grid.rs"]
+mod entity_grid;
+pub(super) use entity_grid::{collect_chunks_near_players, MacroGridScratch};
+
+/// Encapsulated per-entity advancement context (thrown-item attribution and piercing arrow kills).
 #[derive(Default)]
-pub(super) struct MacroGridScratch {
-    pub(super) player_chunks: AHashSet<ChunkPos>,
-    pub(super) pc_vec: Vec<ChunkPos>,
-    seen: AHashSet<ChunkPos>,
-    map: AHashMap<(i32, i32), u32>,
-    counts: Vec<u32>,
-    starts: Vec<u32>,
-    cursors: Vec<u32>,
-    items: Vec<ChunkPos>,
+pub struct EntityAdvTracker {
+    item_throwers: AHashMap<i32, (u16, i32)>,
+    arrow_kills: AHashMap<i32, Vec<u16>>,
 }
 
-/// Collects loaded chunks within Chebyshev `radius` of any player chunk in `sc.pc_vec` in O(P + C).
-pub(super) fn collect_chunks_near_players(
-    world: &super::world::World,
-    radius: i32,
-    sc: &mut MacroGridScratch,
-    mut emit: impl FnMut(ChunkPos),
-) {
-    let pc_vec = &sc.pc_vec;
-    if pc_vec.is_empty() {
-        return;
+impl EntityAdvTracker {
+    #[inline]
+    pub fn record_item_thrower(&mut self, item_eid: i32, thrower_ty: u16, thrower_eid: i32) {
+        self.item_throwers.insert(item_eid, (thrower_ty, thrower_eid));
     }
-    let side = (2 * radius + 1).max(1) as usize;
-    let area = pc_vec.len().saturating_mul(side.saturating_mul(side));
-    if pc_vec.len() <= 16 && world.chunks.len() <= area {
-        for &cp in world.chunks.keys() {
-            if pc_vec.iter().any(|p| (p.x - cp.x).abs() <= radius && (p.z - cp.z).abs() <= radius) { emit(cp); }
-        }
-        return;
+
+    #[inline]
+    pub fn item_thrower(&self, item_eid: i32) -> Option<(u16, i32)> {
+        self.item_throwers.get(&item_eid).copied()
     }
-    if area < world.chunks.len() {
-        let single = pc_vec.len() == 1;
-        if !single {
-            sc.seen.clear();
-            let need = area.saturating_sub(sc.seen.capacity());
-            if need > 0 { sc.seen.reserve(need); }
-        }
-        for &pc in pc_vec {
-            for dx in -radius..=radius { for dz in -radius..=radius {
-                let q = ChunkPos::new(pc.x + dx, pc.z + dz);
-                if world.chunks.contains_key(&q) && (single || sc.seen.insert(q)) { emit(q); }
-            }}
-        }
-        return;
+
+    #[inline]
+    pub fn remove_item_thrower(&mut self, item_eid: i32) {
+        self.item_throwers.remove(&item_eid);
     }
-    // Coarse 2D CSR grid guarantees O(P + C) even for thousands of spread players
-    let shift = ((radius as u32).max(1) + 1).next_power_of_two().trailing_zeros();
-    sc.map.clear(); sc.counts.clear();
-    for &pc in pc_vec {
-        let k = (pc.x >> shift, pc.z >> shift);
-        let cid = *sc.map.entry(k).or_insert_with(|| { let id = sc.counts.len() as u32; sc.counts.push(0); id });
-        sc.counts[cid as usize] += 1;
+
+    #[inline]
+    pub fn record_arrow_kill(&mut self, arrow_eid: i32, victim_ty: u16) -> Vec<u16> {
+        let entry = self.arrow_kills.entry(arrow_eid).or_default();
+        entry.push(victim_ty);
+        entry.clone()
     }
-    sc.starts.clear(); sc.starts.reserve(sc.counts.len() + 1);
-    let mut sum = 0u32;
-    sc.starts.push(0);
-    for &c in &sc.counts { sum += c; sc.starts.push(sum); }
-    sc.cursors.clear(); sc.cursors.extend_from_slice(&sc.starts[..sc.counts.len()]);
-    sc.items.resize(sum as usize, ChunkPos::new(0, 0));
-    for &pc in pc_vec {
-        let cid = sc.map[&(pc.x >> shift, pc.z >> shift)] as usize;
-        let dst = &mut sc.cursors[cid];
-        sc.items[*dst as usize] = pc;
-        *dst += 1;
-    }
-    for &cp in world.chunks.keys() {
-        let (bx, bz) = (cp.x >> shift, cp.z >> shift);
-        'hit: for dx in -1..=1 { for dz in -1..=1 {
-            let Some(&cid) = sc.map.get(&(bx + dx, bz + dz)) else { continue };
-            for p in &sc.items[sc.starts[cid as usize] as usize..sc.starts[cid as usize + 1] as usize] {
-                if (p.x - cp.x).abs() <= radius && (p.z - cp.z).abs() <= radius { emit(cp); break 'hit; }
-            }
-        }}
+
+    #[inline]
+    pub fn on_removed(&mut self, eid: i32) {
+        self.item_throwers.remove(&eid);
+        self.arrow_kills.remove(&eid);
     }
 }
 
@@ -236,8 +201,6 @@ pub struct Entities {
     /// Reusable scratch buffers for wakes, push/cramming, tracking, and chunk filters.
     wakes_scratch: AHashSet<[i32; 3]>,
     push_scratch: ai::push::PushScratch,
-    near_scratch: MacroGridScratch,
-    sim_chunks_scratch: AHashSet<ChunkPos>,
     pub(super) spawn_near_scratch: MacroGridScratch,
     pub(super) spawn_chunks: Vec<ChunkPos>,
     pub(super) spawn_pending: Vec<(u16, [f64; 3], f32)>,
@@ -260,6 +223,8 @@ pub struct Entities {
     pub world_events: ai::systems::world_events::WorldEventsState,
     /// Active entity leashes and fence knots across all dimensions.
     pub leashes: ai::systems::riding::leash::LeashManager,
+    /// Per-entity advancement metadata (thrown items & piercing arrow kills).
+    pub adv: EntityAdvTracker,
 }
 
 impl Entities {
@@ -303,6 +268,7 @@ impl Entities {
                 else if matches!(e.kind, Kind::Utility(ai::misc_ent::UtilityKind::Painting(_))) { self.item_frames.unregister_painting(); }
                 self.passengers.remove(&e.eid);
                 self.custom_potions.remove(&e.eid);
+                self.adv.on_removed(e.eid);
                 ai::spawn::on_mob_removed(&mut self.mob_counts, &e);
                 self.removed.push(e.eid);
                 self.slot[e.eid as usize] = NO_SLOT;
@@ -556,6 +522,47 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn try_enter_beehive(&mut self, dim: rine_world::DimensionId, pos: BlockPos, has_nectar: bool) -> bool { super::redstone::be_runtime::beehive_add_occupant(self, dim, pos, super::blocks::beehive::BeeOccupant::with_nectar(has_nectar, 0)) }
     #[inline] fn activate_command_block_minecart(&mut self, eid: i32) { super::cmd::cmdblock::activate_minecart(self, eid); }
     #[inline] fn on_cured_zombie_villager(&mut self, starter: Option<Uuid>, zombie_ty: u16, villager_ty: u16) { if let Some(u) = starter { if let Some(s) = self.players.iter().position(|o| o.as_ref().is_some_and(|p| p.uuid == u)) { self.check_cured_zombie_villager_advancements(s, zombie_ty, villager_ty); } } }
+    #[inline] fn on_allay_drop_item_on_block(&mut self, dim: rine_world::DimensionId, liked_player: Uuid, nb_pos: [i32; 3], stack: &Stack) {
+        if let Some(slot) = self.players.iter().position(|o| o.as_ref().is_some_and(|p| p.uuid == liked_player)) {
+            let (st, biome_id) = {
+                let w = self.dim_world(dim);
+                (w.get_block(nb_pos[0], nb_pos[1], nb_pos[2]), w.biome_at(nb_pos[0], nb_pos[1], nb_pos[2]) as u16)
+            };
+            self.check_allay_drop_item_on_block_advancements(slot, st, stack, false, biome_id);
+        }
+    }
+    #[inline] fn on_player_arrow_kill_mob(&mut self, owner_eid: i32, arrow_eid: i32, victim_ty: u16, victim_pos: [f64; 3]) {
+        let Some(&slot) = self.by_eid.get(&owner_eid) else { return };
+        let Some((ppos, weapon)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+            let main = p.inv.slots[36 + p.held as usize].clone();
+            let wep = if !main.is_empty() { main } else { p.inv.slots[45].clone() };
+            (p.pos, wep)
+        }) else { return };
+        let victims = self.entities.adv.record_arrow_kill(arrow_eid, victim_ty);
+        let wep_ref = (!weapon.is_empty()).then_some(&weapon);
+        self.check_killed_by_arrow_advancements(slot, &victims, wep_ref);
+        let arrow_ty = self.entities.get(arrow_eid).map(|e| e.ty);
+        let kctx = crate::advancements::KillCtx {
+            entity_ty: victim_ty,
+            direct_entity_ty: arrow_ty,
+            is_projectile: true,
+            is_fire: false,
+            is_explosion: false,
+            attacker_pos: ppos,
+            target_pos: victim_pos,
+        };
+        self.check_kill_ctx_advancements(slot, victim_ty, &kctx);
+    }
+    #[inline] fn try_copper_golem_sort(&mut self, eid: i32, dim: rine_world::DimensionId, pos: [f64; 3]) {
+        let w = match dim {
+            rine_world::DimensionId::Overworld => &mut self.world,
+            rine_world::DimensionId::Nether => &mut self.extra_worlds[0],
+            rine_world::DimensionId::End => &mut self.extra_worlds[1],
+        };
+        if super::containers::copper_golem_sort_near(w, &mut self.entities, eid, dim, pos) {
+            super::track::sound_near_dim(self, dim, "minecraft:entity.copper_golem.item_drop", 6, pos, 1.0, 1.0, None);
+        }
+    }
     #[inline] fn has_player_effect(&self, slot: usize, effect_id: &str) -> bool { self.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| self.cs.effect.active_effects(p.eid).iter().any(|ef| ef.id == effect_id)) }
     #[inline] fn get_player_effect_amp(&self, slot: usize, effect_id: &str) -> Option<u8> { let eid = self.players.get(slot)?.as_ref()?.eid; self.cs.effect.active_effects(eid).iter().find(|ef| ef.id == effect_id).map(|ef| ef.amp.clamp(0, 255) as u8) }
     #[inline] fn get_player_effect_rem(&self, slot: usize, effect_id: &str) -> Option<(i32, i32)> { let eid = self.players.get(slot)?.as_ref()?.eid; self.cs.effect.active_effects(eid).iter().find(|ef| ef.id == effect_id).map(|ef| (ef.amp, ef.dur)) }
@@ -584,9 +591,16 @@ pub fn handle_paddle_boat(g: &mut Game, slot: usize, left: bool, right: bool) {
 pub fn drop_from_player(g: &mut Game, slot: usize, stack: Stack, thrown: bool) {
     if stack.is_empty() { return; }
     let (item_id, item_count) = (stack.item, stack.count);
-    let Some((dim, eye, yaw, pitch)) = g.player(slot).map(|p| (p.dim, p.eye(), p.yaw, p.pitch)) else { return };
+    let Some((peid, dim, eye, yaw, pitch)) = g.player(slot).map(|p| (p.eid, p.dim, p.eye(), p.yaw, p.pitch)) else { return };
     let (at, vel) = crate::item_drops::player_drop_pos_vel(eye, yaw, pitch, false);
-    spawn_item_in(g, dim, at, vel, stack, 40);
+    let eid = g.alloc_eid();
+    let mut e = Ent::new(eid, Uuid::new_v4(), super::entity_data::ids().item, Kind::Item { stack, pickup_delay: 40, health: 5 }, at, vel);
+    e.dim = dim;
+    e.rot[0] = (crate::item_drops::next_f64() * 360.0) as f32;
+    g.entities.spawn(e);
+    if let Some(pty) = rine_data::get().entities.id("player").map(|v| v as u16) {
+        g.entities.adv.record_item_thrower(eid, pty, peid);
+    }
     g.award_stat(slot, crate::stats::StatKey::dropped(item_id), item_count);
     if thrown { g.award_custom_stat(slot, crate::stats::custom::DROP, 1); }
 }
@@ -1006,6 +1020,8 @@ pub(super) fn push_framed(dst: &mut BytesMut, payload: &[u8]) {
 
 /// Vanilla `ServerLevel.tick`: entity simulation + AI + pickups.
 pub fn tick(g: &mut Game) {
+    g.sync_world_anchors();
+    for dim in rine_world::DimensionId::ALL { g.dim_world_mut(dim).flush_tickets(); }
     let mut pt = Instant::now();
     let mut pf: Vec<(&'static str, f64)> = Vec::new();
     // Blocks changed since the last entity tick. A sleeping TNT wakes when the
@@ -1019,43 +1035,23 @@ pub fn tick(g: &mut Game) {
     }
     pf.push(("wake", lap_ms(&mut pt)));
 
-    // ---- O(P + C) simulation chunk set (used for both pushing and physics)
-    let sim_r = g.shared.config.simulation_distance as i32 + 2;
-    let mut near_sc = std::mem::take(&mut g.entities.near_scratch);
-    let mut sim_chunks = std::mem::take(&mut g.entities.sim_chunks_scratch);
-    sim_chunks.clear();
-    for dim in rine_world::DimensionId::ALL {
-        near_sc.player_chunks.clear();
-        near_sc.pc_vec.clear();
-        for p in g.players.iter().flatten() {
-            if p.dim == dim {
-                let pc = p.chunk();
-                if near_sc.player_chunks.insert(pc) {
-                    near_sc.pc_vec.push(pc);
-                }
-            }
-        }
-        if !near_sc.pc_vec.is_empty() {
-            collect_chunks_near_players(g.dim_world(dim), sim_r, &mut near_sc, |cp| {
-                sim_chunks.insert(cp);
-            });
-        }
-    }
-
-    // ---- parallel mob-mob pushing and max_entity_cramming
+    // ---- parallel mob-mob pushing and max_entity_cramming (EntityTicking chunks only)
     if g.entities.mob_total > 0 {
         let max_cramming = g.rules.int("max_entity_cramming");
         let mut push_scratch = std::mem::take(&mut g.entities.push_scratch);
         let (w_ow, w_ex) = (&g.world, &g.extra_worlds);
-        let cram_hits = ai::push::run_push_and_cramming_full(
+        let cram_hits = ai::push::run_push_and_cramming_ticking(
             &mut g.entities.list,
             &g.players,
-            Some(&sim_chunks),
             &mut push_scratch,
             max_cramming,
             |dim, pos| {
                 let w = match dim { rine_world::DimensionId::Overworld => w_ow, rine_world::DimensionId::Nether => &w_ex[0], rine_world::DimensionId::End => &w_ex[1] };
                 ai::push::is_climbable_block(rine_data::get().blocks.state(w.get_block(pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32)).block)
+            },
+            |dim, cp| {
+                let w = match dim { rine_world::DimensionId::Overworld => w_ow, rine_world::DimensionId::Nether => &w_ex[0], rine_world::DimensionId::End => &w_ex[1] };
+                !w.is_dimension_idle_frozen() && w.is_chunk_entity_ticking_cached(cp)
             },
         );
         for &(ent_idx, dmg) in cram_hits {
@@ -1094,7 +1090,8 @@ pub fn tick(g: &mut Game) {
         for (i, e) in g.entities.list.iter().enumerate() {
             if !e.removed {
                 if let Kind::Minecart(mc) = e.kind {
-                    if sim_chunks.contains(&e.chunk()) {
+                    let w = g.dim_world(e.dim);
+                    if !w.is_dimension_idle_frozen() && w.is_chunk_entity_ticking_cached(e.chunk()) {
                         snaps.push(ai::vehicle::CartSnap {
                             ent_idx: i,
                             pos: e.pos,
@@ -1137,6 +1134,7 @@ pub fn tick(g: &mut Game) {
         in_nether: false,
         dim: rine_world::DimensionId::Overworld,
         raining: g.cs.world.weather.is_raining() || g.cs.world.weather.raining,
+        is_thundering: g.cs.world.weather.thundering,
         has_rider: false,
     };
     let ent_meta = &g.ent_meta;
@@ -1177,8 +1175,9 @@ pub fn tick(g: &mut Game) {
                     return;
                 }
                 let c = e.chunk();
-                if !sim_chunks.contains(&c) || !worlds[e.dim.index()].chunks.contains_key(&c) {
-                    return; // frozen outside simulation distance or unloaded chunk
+                let w_dim = worlds[e.dim.index()];
+                if w_dim.is_dimension_idle_frozen() || !w_dim.is_chunk_entity_ticking_cached(c) {
+                    return; // Vanilla `ServerLevel`: entities only tick in `FullChunkStatus::EntityTicking` (`level <= 31`)
                 }
                 let cache = &mut caches[e.dim.index()];
                 // ItemEntity.tick: Age -32768 never ages (and never despawns)
@@ -1554,8 +1553,18 @@ pub fn tick(g: &mut Game) {
     };
 
     g.entities.wakes_scratch = wakes;
-    g.entities.near_scratch = near_sc;
-    g.entities.sim_chunks_scratch = sim_chunks;
+
+    // Vanilla `ThrownEnderpearl.tick`: keep a 40-tick radius-2 (`ENDER_PEARL`) ticket on active ender pearls.
+    for e in &g.entities.list {
+        if !e.removed && matches!(e.kind, Kind::Throwable { kind: super::projectile::ThrowableKind::EnderPearl, .. }) {
+            let w = match e.dim {
+                rine_world::DimensionId::Overworld => &mut g.world,
+                rine_world::DimensionId::Nether => &mut g.extra_worlds[0],
+                rine_world::DimensionId::End => &mut g.extra_worlds[1],
+            };
+            w.add_ender_pearl_ticket(e.chunk());
+        }
+    }
 
     pf.push(("physics", lap_ms(&mut pt)));
 
@@ -1864,7 +1873,8 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
         let collector = p.eid;
         let inv = p.inventory_packet();
         p.send(inv);
-        if let (_, Some(pkt)) = p.recipe_book.unlock_for_item(picked_item) { p.send(pkt); }
+        let (unlocked_recipes, pkt) = p.recipe_book.unlock_for_item(picked_item);
+        if let Some(pkt) = pkt { p.send(pkt); }
         g.award_stat(slot, crate::stats::StatKey::picked_up(picked_item), got);
         let f = out::frame(out::take_item(eid, collector, got));
         g.entities.extra.push((eid, f.clone()));
@@ -1882,6 +1892,22 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
                 taken.remove(&eid);
             } else {
                 e.removed = true;
+            }
+        }
+        if !unlocked_recipes.is_empty() {
+            let rcat = crate::components::recipe_book::catalog();
+            for rid in unlocked_recipes {
+                if let Some(entry) = rcat.get(rid) {
+                    g.check_recipe_unlocked_advancements(slot, entry.key());
+                }
+            }
+        }
+        if let Some((thrower_ty, thrower_eid)) = g.entities.adv.item_thrower(eid) {
+            if thrower_eid != collector {
+                g.check_thrown_item_picked_up_by_player_advancements(slot, &stack.with_count(got), thrower_ty);
+            }
+            if left == 0 {
+                g.entities.adv.remove_item_thrower(eid);
             }
         }
         super::track::equipment_changed(g, slot);
@@ -1958,42 +1984,16 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
             super::track::sound_near(g, "minecraft:entity.player.levelup", 7, ppos, vol * 0.75, 1.0, None);
         }
     }
-    ai::equip::tick_mob_item_pickup(&mut g.entities, &mut g.next_eid, g.rules.bool("mob_griefing"));
+    let mob_pickups = ai::equip::tick_mob_item_pickup(&mut g.entities, &mut g.next_eid, g.rules.bool("mob_griefing"));
+    for (ieid, picked_stack, mob_ty) in mob_pickups {
+        if let Some((_, thrower_eid)) = g.entities.adv.item_thrower(ieid) {
+            if let Some(&owner_slot) = g.by_eid.get(&thrower_eid) {
+                g.check_thrown_item_picked_up_by_entity_advancements(owner_slot, &picked_stack, mob_ty);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    impl Ent {
-        fn count(&self) -> i32 {
-            match &self.kind { Kind::Item { stack, .. } => stack.count, _ => 0 }
-        }
-    }
-    fn item(eid: i32, kind_item: u32, count: i32, damage: u16, x: f64) -> Ent {
-        Ent::new(eid, Uuid::nil(), 0, Kind::Item { stack: Stack::damaged(kind_item, count, damage), pickup_delay: 0, health: 5 }, [x, 0.0, 0.0], [0.0; 3])
-    }
-
-    #[test]
-    fn merge_only_when_the_total_fits_and_wear_matches() {
-        rine_data::init();
-        let cobble = crate::game::items::id("minecraft:cobblestone").unwrap();
-        let mut ents = Entities::default();
-        ents.list = vec![
-            item(1, cobble, 40, 0, 0.0),
-            item(2, cobble, 20, 0, 0.2), // 40 + 20 fits: absorbed into eid 1
-            item(3, cobble, 30, 0, 0.1), // 60 + 30 does not fit
-            item(4, cobble, 5, 1, 0.1),  // different wear: no merge
-        ];
-        let mut cells = Vec::new();
-        fill_item_cells(&mut cells, &ents.list);
-        let idx = ItemIndex { cells: &cells };
-        let mut scratch = Vec::new();
-        merge_items(&mut ents, &idx, &mut scratch, true);
-        assert_eq!(ents.list[0].count(), 60);
-        assert!(ents.list[1].removed);
-        assert_eq!(ents.list[2].count(), 30);
-        assert!(!ents.list[2].removed);
-        assert_eq!(ents.list[3].count(), 5);
-        assert!(ents.extra.iter().any(|(eid, _)| *eid == 1));
-    }
-}
+#[path = "entity_tests.rs"]
+mod tests;

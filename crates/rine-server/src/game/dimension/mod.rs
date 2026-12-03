@@ -654,7 +654,6 @@ pub fn tick(g: &mut Game) {
     };
     for dim in DimensionId::ALL {
         let w = g.dim_world_mut(dim);
-        w.tick_tickets();
         w.tick_raids(raids_enabled);
         let mut gw_events: Option<Vec<(bytes::Bytes, ChunkPos)>> = None;
         gateway::tick_world(w, |frame, cp| {
@@ -667,7 +666,9 @@ pub fn tick(g: &mut Game) {
         }
     }
     portal::tick(g);
-    dragon::tick(g);
+    if !g.dim_world(DimensionId::End).is_dimension_idle_frozen() {
+        dragon::tick(g);
+    }
 }
 
 /// Polls finished chunk loads, entity spawns, and cross-chunk lighting across all 3 dimensions.

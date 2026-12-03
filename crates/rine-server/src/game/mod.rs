@@ -116,6 +116,10 @@ pub struct Game {
     stream_skipped: Vec<ChunkPos>,
     anchor_scratch: [Vec<(ChunkPos, i32)>; 3],
     watchdog: Option<Arc<crate::net::watchdog::WatchdogHeartbeat>>,
+    /// Vanilla `MinecraftServerStatistics` (`enable-jmx-monitoring`): last 100 tick durations in ns.
+    pub tick_times_ns: [i64; 100],
+    tick_times_idx: usize,
+    pub jmx_monitoring_enabled: bool,
 }
 
 impl Game {
@@ -129,10 +133,26 @@ impl Game {
         let level_meta = rine_world::level::LevelMeta::load(&cfg.world_dir);
         let world_seed = level_meta.as_ref().and_then(|m| m.seed).unwrap_or(cfg.seed);
         let wopts = rine_world::gen::presets::WorldOptions { generate_structures: cfg.generate_structures, bonus_chest: cfg.bonus_chest };
-        let world = World::new_overworld_with_options(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, &cfg.level_type, &cfg.generator_settings, wopts);
-        let nether = World::new_dim_with_options(world_seed, &cfg.world_dir, false, rine_world::DimensionId::Nether, wopts);
-        let the_end = World::new_dim_with_options(world_seed, &cfg.world_dir, false, rine_world::DimensionId::End, wopts);
-        let dim_meta = dimension::DimMeta::new(world_seed);
+        let region_comp = rine_world::anvil::RegionCompression::from_option_name(&cfg.region_file_compression).unwrap_or_else(|| {
+            tracing::error!("Unknown region-file-compression '{}'; defaulting to 'deflate'", cfg.region_file_compression);
+            rine_world::anvil::RegionCompression::Deflate
+        });
+        let dp_overlay = rine_worldgen::datapack::WorldgenOverlay::load_from_world(std::path::Path::new(&cfg.world_dir));
+        let overlay = (!dp_overlay.is_empty()).then(|| Arc::new(dp_overlay));
+        let mut world = World::new_overworld_with_overlay(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, &cfg.level_type, &cfg.generator_settings, wopts, overlay.clone());
+        let mut nether = World::new_dim_with_overlay(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, rine_world::DimensionId::Nether, wopts, overlay.clone());
+        let mut the_end = World::new_dim_with_overlay(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, rine_world::DimensionId::End, wopts, overlay);
+        world.apply_server_io_config(region_comp, cfg.sync_chunk_writes, cfg.max_chained_neighbor_updates);
+        nether.apply_server_io_config(region_comp, cfg.sync_chunk_writes, cfg.max_chained_neighbor_updates);
+        the_end.apply_server_io_config(region_comp, cfg.sync_chunk_writes, cfg.max_chained_neighbor_updates);
+        let jmx_monitoring_enabled = cfg.enable_jmx_monitoring;
+        if jmx_monitoring_enabled {
+            tracing::info!("JMX monitoring enabled (tickTimes[100] & averageTickTime metrics active)");
+        }
+        if !cfg.use_native_transport {
+            tracing::info!("use-native-transport=false noted (Tokio always uses native OS reactor)");
+        }
+        let dim_meta = dimension::DimMeta::for_world(world_seed, &cfg.world_dir);
         let dragon_fight = dimension::dragon::DragonFight::new(world_seed);
         let (sx, sy, sz) = level_meta.as_ref().and_then(|m| m.spawn).unwrap_or_else(|| world.find_spawn());
         let day_time = level_meta.as_ref().and_then(|m| m.day_time).unwrap_or(1000);
@@ -211,6 +231,9 @@ impl Game {
             stream_skipped: Vec::new(),
             anchor_scratch: [Vec::new(), Vec::new(), Vec::new()],
             watchdog: None,
+            tick_times_ns: [0; 100],
+            tick_times_idx: 0,
+            jmx_monitoring_enabled,
         };
         g.cs.world.difficulty = Some(cfg_difficulty);
         g.cs.world.hardcore = cfg_hardcore;
@@ -546,7 +569,11 @@ impl Game {
             cmd::commands::world::disable_locator_bar(self);
         }
 
-        // 4a. Vanilla `ServerLevel.tick` order: scheduled/sculk/fluid/random ticks & block events before entities/BEs.
+        // 4a. Vanilla `ServerLevel.tick` order: sync player tickets/levels before ticking blocks, fluids, random ticks & block events.
+        self.sync_world_anchors();
+        for dim in rine_world::DimensionId::ALL {
+            self.dim_world_mut(dim).tick_tickets_and_activity(runs);
+        }
         if runs {
             redstone::tick_scheduled(self);
             blocks::sculk::tick(self);
@@ -602,8 +629,10 @@ impl Game {
             cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
         }
 
-        // 9. debug MSPT telemetry + disconnects + flush
+        // 9. debug MSPT telemetry + JMX tickTimes ring + disconnects + flush
         let tick_ns = t0.elapsed().as_nanos() as i64;
+        self.tick_times_ns[self.tick_times_idx] = tick_ns;
+        self.tick_times_idx = (self.tick_times_idx + 1) % self.tick_times_ns.len();
         for (slot, frame) in self.debug_subscribers.sample_tick_frames(tick_ns, 0, 0, tick_ns) {
             if let Some(p) = self.player(slot) { p.out.push(frame); }
         }
@@ -1259,14 +1288,17 @@ impl Game {
         sleep::update_status(self);
     }
 
-    fn sync_world_anchors(&mut self) {
+    pub(super) fn sync_world_anchors(&mut self) {
         let spec_gen = self.rules.bool_at(cmd::rules::IDX_SPECTATORS_GENERATE_CHUNKS);
+        let server_view = self.shared.config.view_distance as i32;
         for v in &mut self.anchor_scratch { v.clear(); }
         for p in self.players.iter().flatten() {
             if p.gamemode == 3 && !spec_gen {
                 continue;
             }
-            self.anchor_scratch[p.dim.index()].push((p.chunk(), p.view));
+            // Vanilla `DistanceManager`: server-side loading tickets use server `view_distance`,
+            // independent of a client's smaller requested render distance.
+            self.anchor_scratch[p.dim.index()].push((p.chunk(), p.view.max(server_view)));
         }
         self.world.update_player_anchors(&self.anchor_scratch[0]);
         self.extra_worlds[0].update_player_anchors(&self.anchor_scratch[1]);
@@ -1842,49 +1874,6 @@ impl Game {
         }
     }
 
-    /// Vanilla `CarvedPumpkinBlock.trySpawnGolem` & `WitherSkullBlock.checkSpawn`.
-    pub fn try_spawn_golem_at(&mut self, pos: rine_protocol::BlockPos, placed: u16) {
-        self.try_spawn_golem_at_dim(rine_world::DimensionId::Overworld, pos, placed);
-    }
-
-    pub fn try_spawn_golem_at_dim(&mut self, dim: rine_world::DimensionId, pos: rine_protocol::BlockPos, placed: u16) {
-        use crate::item_use::GolemSpawn as Gs;
-        let Some(m) = crate::item_use::match_golem_pattern(pos, placed, |bp| self.dim_world(dim).get_block(bp.x, bp.y, bp.z)) else { return };
-        if matches!(m, Gs::Wither { .. }) && (self.cs.world.difficulty == Some(0) || pos.y < dim.min_y()) { return; }
-        let (ent_name, blocks, spawn_pos, chest, wither_yaw) = match m {
-            Gs::SnowGolem { blocks, spawn_pos } => ("snow_golem", blocks, spawn_pos, None, None),
-            Gs::IronGolem { blocks, spawn_pos } => ("iron_golem", blocks, spawn_pos, None, None),
-            Gs::CopperGolem { blocks, spawn_pos, chest_pos, chest_state } => ("copper_golem", blocks, spawn_pos, Some((chest_pos, chest_state)), None),
-            Gs::Wither { blocks, spawn_pos, forwards_x } => ("wither", blocks, spawn_pos, None, Some(if forwards_x { 0.0_f32 } else { 90.0_f32 })),
-        };
-        let is_wither = wither_yaw.is_some();
-        for &bp in &blocks {
-            let old = self.dim_world(dim).get_block(bp.x, bp.y, bp.z);
-            self.dim_world_mut(dim).set_block(bp, 0);
-            let f = out::frame(out::level_event(2001, bp, old as i32));
-            self.send_chunk_viewers_dim(dim, ChunkPos::new(bp.x >> 4, bp.z >> 4), &f);
-        }
-        if let Some((cp, cst)) = chest { self.dim_world_mut(dim).set_block(cp, cst); }
-        let Some(ty) = rine_data::get().entities.id(ent_name) else { return };
-        let y_off = if is_wither { 0.55 } else { 0.05 };
-        let yaw = wither_yaw.unwrap_or(0.0);
-        let spawn_xyz = [spawn_pos.x as f64 + 0.5, spawn_pos.y as f64 + y_off, spawn_pos.z as f64 + 0.5];
-        let id = self.spawn_placed_entity_in(dim, ty as u16, spawn_xyz, yaw, 0);
-        if is_wither {
-            if let Some(i) = self.entities.slot_of(id) {
-                if let entity::Kind::Mob(ref mut mob) = self.entities.list[i].kind {
-                    mob.y_body_rot = yaw;
-                    mob.wither_make_invulnerable();
-                }
-            }
-        }
-        for bp in blocks {
-            redstone::placed_dim(self, dim, bp);
-        }
-        let radius = if is_wither { 50.0 } else { 5.0 };
-        self.check_summoned_entity_advancements(dim, spawn_xyz, radius, ty as u16);
-    }
-
     pub fn interact_entity(&mut self, slot: usize, eid: i32, hand: i32, location: [f64; 3]) {
         use crate::item_use::{self, ItemUseKind as Uk};
         let Some((inv_slot, stack, eye, creative, spectator, is_op, player_uuid)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
@@ -1973,10 +1962,20 @@ impl Game {
             }
         }
         if let Some(snd) = res.sound { track::sound_near_dim(self, target_dim, snd, 7, pos, 1.0, 1.0, None); }
+        let given_bucket = res.give_item.as_ref().filter(|st| {
+            rine_data::get().items.get(st.item).is_some_and(|i| i.name.ends_with("_bucket"))
+        }).cloned();
         if let Some(give) = res.give_item { self.give_or_drop_slot(slot, inv_slot, give); }
         else if res.wear_amount > 0 { durability::wear(self, slot, inv_slot, res.wear_amount); }
         else if res.wear_tool { durability::wear(self, slot, inv_slot, 1); }
         else if res.consume_one { self.consume_one_slot(slot, inv_slot); }
+        self.check_player_interacted_with_entity_advancements(slot, &stack, target_ty);
+        if let Some(eq_stack) = &res.sheared_equipment {
+            self.check_player_sheared_equipment_advancements(slot, eq_stack, target_ty);
+        }
+        if let Some(bstack) = &given_bucket {
+            self.check_bucket_stack_advancements(slot, bstack);
+        }
         if res.entity_event == Some(7) { self.check_tame_animal_advancements(slot, target_ty, mob_variant); }
     }
 }

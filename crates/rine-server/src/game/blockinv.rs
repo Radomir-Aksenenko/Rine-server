@@ -1190,7 +1190,7 @@ pub(super) fn tick_hoppers(g: &mut Game, st: &mut State, changed: &mut Vec<DimPo
     for idx in 0..n_hoppers {
         let dp @ (dim, pos) = st.hopper_order[idx];
         let w = g.dim_world(dim);
-        if !w.is_loaded(pos.x, pos.z) {
+        if w.is_dimension_idle_frozen() || !w.is_chunk_block_ticking_cached(ChunkPos::of_block(pos.x, pos.z)) {
             continue;
         }
         let state = w.get_block(pos.x, pos.y, pos.z);

@@ -355,8 +355,14 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
                         c_ymin = *anchor;
                     }
                     Cond::Not(inner) => {
-                        if let Cond::YAbove { anchor, multiplier: 0, add_stone_depth: false } = conds[*inner as usize] {
-                            c_ymax = anchor.saturating_sub(1);
+                        match conds[*inner as usize] {
+                            Cond::YAbove { anchor, multiplier: 0, add_stone_depth: false } => {
+                                c_ymax = anchor.saturating_sub(1);
+                            }
+                            Cond::VerticalGradient { true_at, false_at, .. } if true_at < false_at => {
+                                c_ymin = true_at.saturating_add(1);
+                            }
+                            _ => {}
                         }
                     }
                     Cond::AbovePreliminary => c_prelim = true,
@@ -451,8 +457,8 @@ pub fn compute_rule_meta(rules: &[Rule], conds: &[Cond]) -> Vec<RuleMeta> {
     memo.into_iter().map(|m| m.expect("computed")).collect()
 }
 
-pub struct RuleCompiler<'a> {
-    pub builder: &'a mut Builder,
+pub struct RuleCompiler<'a, 'b> {
+    pub builder: &'a mut Builder<'b>,
     pub interner: &'a mut Interner,
     pub biomes: &'a [String],
     pub root_random: Positional,
@@ -470,9 +476,9 @@ fn strip(name: &str) -> RuleResult<&str> {
         .ok_or_else(|| format!("expected a minecraft: id, got {name}"))
 }
 
-impl<'a> RuleCompiler<'a> {
+impl<'a, 'b> RuleCompiler<'a, 'b> {
     pub fn new(
-        builder: &'a mut Builder,
+        builder: &'a mut Builder<'b>,
         interner: &'a mut Interner,
         biomes: &'a [String],
         root_random: Positional,
@@ -500,12 +506,9 @@ impl<'a> RuleCompiler<'a> {
         rng.fork_positional()
     }
 
-    fn biome_index(&self, name: &str) -> RuleResult<u16> {
-        self.biomes
-            .iter()
-            .position(|b| b == name)
-            .map(|i| i as u16)
-            .ok_or_else(|| format!("biome {name} is not in the overworld parameter list"))
+    fn biome_index(&self, name: &str) -> Option<u16> {
+        let norm = crate::datapack::normalize_id(name);
+        self.biomes.iter().position(|b| b == &norm).map(|i| i as u16)
     }
 
     fn push_rule(&mut self, rule: Rule) -> u32 {
@@ -518,23 +521,27 @@ impl<'a> RuleCompiler<'a> {
         (self.conds.len() - 1) as u32
     }
 
-    /// A `MaterialRule` value: an inline object or a `minecraft:` reference to a rule file.
+    /// A `MaterialRule` value: an inline object or a `<ns>:<path>` reference to a rule file.
     pub fn rule(&mut self, v: &Value) -> RuleResult<u32> {
         if let Some(name) = v.as_str() {
-            if let Some(&id) = self.named_rules.get(name) {
+            let key = crate::datapack::normalize_id(name);
+            if let Some(&id) = self.named_rules.get(&key) {
                 return Ok(id);
             }
-            let rel = format!("material_rule/{}.json", strip(name)?);
-            let json: Value = serde_json::from_str(bundled(&rel)?).map_err(|e| format!("{rel}: {e}"))?;
+            let json: Value = if let Some(ov) = self.builder.overlay().and_then(|o| o.material_rule.get(&key)) {
+                ov.clone()
+            } else {
+                let rel = format!("material_rule/{}.json", strip(&key)?);
+                serde_json::from_str(bundled(&rel)?).map_err(|e| format!("{rel}: {e}"))?
+            };
             let id = self.rule(&json)?;
-            self.named_rules.insert(name.to_string(), id);
+            self.named_rules.insert(key, id);
             return Ok(id);
         }
         let kind = v["type"].as_str().ok_or_else(|| format!("rule without type: {v}"))?;
         match kind {
             "minecraft:block" => {
-                let id = v["result_state"].as_str().ok_or("result_state")?;
-                let blk = self.interner.get(id);
+                let blk = self.interner.get_json(&v["result_state"])?;
                 Ok(self.push_rule(Rule::Block(blk)))
             }
             "minecraft:bandlands" => Ok(self.push_rule(Rule::Bandlands)),
@@ -551,9 +558,9 @@ impl<'a> RuleCompiler<'a> {
                 Ok(self.push_rule(Rule::Condition { cond, then }))
             }
             "minecraft:ore_vein" => {
-                let ore = self.interner.get(v["ore_block"].as_str().ok_or("ore_block")?);
-                let raw_ore = self.interner.get(v["raw_ore_block"].as_str().ok_or("raw_ore_block")?);
-                let filler = self.interner.get(v["filler_block"].as_str().ok_or("filler_block")?);
+                let ore = self.interner.get_json(&v["ore_block"])?;
+                let raw_ore = self.interner.get_json(&v["raw_ore_block"])?;
+                let filler = self.interner.get_json(&v["filler_block"])?;
                 let raw_ore_chance = v["raw_ore_chance"].as_f64().ok_or("raw_ore_chance")? as f32;
                 let density = self.builder.df(&v["density"])?;
                 let richness = self.builder.df(&v["richness"])?;
@@ -582,16 +589,21 @@ impl<'a> RuleCompiler<'a> {
         }
     }
 
-    /// A `MaterialCondition` value: an inline object or a `minecraft:` reference.
+    /// A `MaterialCondition` value: an inline object or a `<ns>:<path>` reference.
     pub fn condition(&mut self, v: &Value) -> RuleResult<u32> {
         if let Some(name) = v.as_str() {
-            if let Some(&id) = self.named_conds.get(name) {
+            let key = crate::datapack::normalize_id(name);
+            if let Some(&id) = self.named_conds.get(&key) {
                 return Ok(id);
             }
-            let rel = format!("material_condition/{}.json", strip(name)?);
-            let json: Value = serde_json::from_str(bundled(&rel)?).map_err(|e| format!("{rel}: {e}"))?;
+            let json: Value = if let Some(ov) = self.builder.overlay().and_then(|o| o.material_condition.get(&key)) {
+                ov.clone()
+            } else {
+                let rel = format!("material_condition/{}.json", strip(&key)?);
+                serde_json::from_str(bundled(&rel)?).map_err(|e| format!("{rel}: {e}"))?
+            };
             let id = self.condition(&json)?;
-            self.named_conds.insert(name.to_string(), id);
+            self.named_conds.insert(key, id);
             return Ok(id);
         }
         let kind = v["type"].as_str().ok_or_else(|| format!("condition without type: {v}"))?;
@@ -608,7 +620,9 @@ impl<'a> RuleCompiler<'a> {
                 };
                 let mut ids = Vec::new();
                 for name in list {
-                    ids.push(self.biome_index(name)?);
+                    if let Some(idx) = self.biome_index(name) {
+                        ids.push(idx);
+                    }
                 }
                 Cond::Biome(BiomeSet::from_ids(ids))
             }

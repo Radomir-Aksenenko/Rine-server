@@ -50,7 +50,7 @@ impl Geode {
         let blocks = &cfg["blocks"];
         let mut provider = |key| {
             state_provider::parse(
-                provider_value(c.bundle, &blocks[key]),
+                provider_value(c.bundle, c.overlay, &blocks[key]),
                 &c.tag_names,
                 &mut c.pal,
             )

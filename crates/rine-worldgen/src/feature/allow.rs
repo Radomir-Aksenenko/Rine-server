@@ -86,7 +86,7 @@ impl Rule<'_> {
     /// A block state provider as `state_provider::parse` reads it: simple states, `weighted`,
     /// `randomized_int` over a simple source, and `rule_based` with ported predicates.
     fn state_provider(&self, v: &Value) -> bool {
-        let v = if self.expanded { provider_value(self.bundle, v) } else { v };
+        let v = if self.expanded { provider_value(self.bundle, None, v) } else { v };
         let Some(ty) = v.get("type").and_then(Value::as_str) else { return true };
         match ty {
             "minecraft:weighted" => true,
@@ -106,7 +106,7 @@ impl Rule<'_> {
     /// A `simple_block` provider: every block it can answer with is in the ported vegetation set, and the
     /// predicates of its `rule_based` parts are ported.
     fn simple_block_provider(&self, v: &Value) -> bool {
-        let v = if self.expanded { provider_value(self.bundle, v) } else { v };
+        let v = if self.expanded { provider_value(self.bundle, None, v) } else { v };
         if self.expanded && (v["type"] == "minecraft:random_block" && v["blocks"] == "#minecraft:corals"
             || v["type"] == "minecraft:rotated" && v["state"]["type"] == "minecraft:random_block"
                 && v["state"]["blocks"] == "#minecraft:wall_corals") {

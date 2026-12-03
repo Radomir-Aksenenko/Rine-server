@@ -1,12 +1,15 @@
 //! Overworld biomes: the parameter list (from the datagen report), per-biome temperature, the
 //! `BiomeManager` zoom (fiddled) lookup, and `Biome.getTemperature` with its noises.
 
+use crate::datapack::{normalize_id, BiomeSourceSpec, WorldgenOverlay};
 use crate::noise::SimplexNoise;
 use crate::overworld::climate::{quantize, ParameterList, Space, Target};
 use crate::overworld::sha256;
 use crate::random::{Legacy, Rng};
 
 const BUNDLE: &str = include_str!("../../assets/worldgen/overworld_biomes.txt");
+const NETHER_BUNDLE: &str = include_str!("../../assets/worldgen/nether_biomes.txt");
+const ALL_BIOMES_BUNDLE: &str = include_str!("../../assets/worldgen/all_biomes.txt");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemperatureModifier {
@@ -14,16 +17,31 @@ pub enum TemperatureModifier {
     Frozen,
 }
 
+/// Active Vanilla 26.3 `BiomeSource` strategy.
+#[derive(Clone, Debug)]
+pub enum BiomeSourceKind {
+    MultiNoise,
+    /// `TheEndBiomeSource`: central island <= 4096 chunks^2 -> biome 0 (`the_end`), else `erosion` thresholds.
+    TheEnd,
+    /// `FixedBiomeSource`: constant biome index everywhere.
+    Fixed(u16),
+    /// `CheckerboardColumnBiomeSource`: 2D checkerboard over `biomes`.
+    Checkerboard(CheckerboardColumnBiomeSource),
+}
+
 pub struct Biomes {
     pub names: Vec<String>,
     pub base_temperature: Vec<f32>,
     pub(crate) precipitation: Vec<bool>,
     pub modifier: Vec<TemperatureModifier>,
+    /// Per-biome configured carver names (without `minecraft:` prefix when vanilla).
+    pub carver_lists: Vec<Vec<String>>,
     /// Max `(y - snow_level)` where `temperature >= 0.15` for all `(x, z)`, or `i32::MIN` if cold/frozen.
     freeze_dy_threshold: Vec<i32>,
     pub list: ParameterList,
     /// Quantized parameter points in list order, with biome index (for tests).
     pub points: Vec<(Space, u16)>,
+    source_kind: BiomeSourceKind,
     /// `BiomeManager.obfuscateSeed(seed)` for the level seed.
     zoom_seed: i64,
     temp_noise: Simplex2,
@@ -55,32 +73,100 @@ fn simplex_discard(seed: i64) -> (Legacy, SimplexNoise) {
     (rng, noise)
 }
 
+#[inline]
+fn end_biome_from_erosion(height_value: f64) -> u16 {
+    if height_value > 0.25 {
+        1 // minecraft:end_highlands
+    } else if height_value >= -0.0625 {
+        2 // minecraft:end_midlands
+    } else if height_value < -0.21875 {
+        3 // minecraft:small_end_islands
+    } else {
+        4 // minecraft:end_barrens
+    }
+}
+
 fn parse_f32(s: &str) -> f32 {
     s.parse::<f32>().expect("bundled float")
 }
 
+struct BiomeMeta {
+    temperature: f32,
+    modifier: TemperatureModifier,
+    precipitation: bool,
+    carvers: Vec<String>,
+}
+
+fn all_vanilla_biomes_meta() -> &'static std::collections::HashMap<String, BiomeMeta> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<String, BiomeMeta>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = std::collections::HashMap::new();
+        for line in ALL_BIOMES_BUNDLE.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let mut parts = line.split(' ');
+            let Some(name) = parts.next() else { continue };
+            let temp = parts.next().map(parse_f32).unwrap_or(0.5);
+            let modifier = match parts.next().unwrap_or("none") {
+                "frozen" => TemperatureModifier::Frozen,
+                _ => TemperatureModifier::None,
+            };
+            let precipitation = parts.next().unwrap_or("true") == "true";
+            let carvers_raw = parts.next().unwrap_or("");
+            let carvers = carvers_raw
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            m.insert(name.to_string(), BiomeMeta { temperature: temp, modifier, precipitation, carvers });
+        }
+        m
+    })
+}
+
+fn lookup_biome_meta(name: &str, overlay: Option<&WorldgenOverlay>) -> BiomeMeta {
+    let key = normalize_id(name);
+    if let Some(v) = overlay.and_then(|o| o.biome.get(&key)) {
+        let temperature = v.get("temperature").and_then(serde_json::Value::as_f64).unwrap_or(0.5) as f32;
+        let modifier = match v.get("temperature_modifier").and_then(serde_json::Value::as_str) {
+            Some("frozen") => TemperatureModifier::Frozen,
+            _ => TemperatureModifier::None,
+        };
+        let precipitation = v.get("has_precipitation").and_then(serde_json::Value::as_bool).unwrap_or(true);
+        let carvers = match v.get("carvers") {
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|s| s.strip_prefix("minecraft:").unwrap_or(s).to_string())
+                .collect(),
+            Some(serde_json::Value::String(s)) => vec![s.strip_prefix("minecraft:").unwrap_or(s).to_string()],
+            _ => Vec::new(),
+        };
+        return BiomeMeta { temperature, modifier, precipitation, carvers };
+    }
+    if let Some(m) = all_vanilla_biomes_meta().get(&key) {
+        return BiomeMeta {
+            temperature: m.temperature,
+            modifier: m.modifier,
+            precipitation: m.precipitation,
+            carvers: m.carvers.clone(),
+        };
+    }
+    BiomeMeta {
+        temperature: 0.5,
+        modifier: TemperatureModifier::None,
+        precipitation: true,
+        carvers: Vec::new(),
+    }
+}
+
 impl Biomes {
-    pub fn overworld(seed: i64) -> Self {
+    fn from_bundle(seed: i64, bundle_text: &str, overlay: Option<&WorldgenOverlay>) -> Self {
         let mut names = Vec::new();
-        let mut base_temperature = Vec::new();
-        let mut precipitation = Vec::new();
-        let mut modifier = Vec::new();
         let mut points: Vec<(Space, u16)> = Vec::new();
-        for line in BUNDLE.lines() {
+        for line in bundle_text.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.first() {
                 Some(&"B") => {
                     names.push(f[1].to_string());
-                    base_temperature.push(parse_f32(f[2]));
-                    precipitation.push(!matches!(f[1],
-                        "minecraft:desert" | "minecraft:badlands" | "minecraft:eroded_badlands"
-                        | "minecraft:wooded_badlands" | "minecraft:savanna" | "minecraft:savanna_plateau"
-                        | "minecraft:windswept_savanna"));
-                    modifier.push(match f[3] {
-                        "none" => TemperatureModifier::None,
-                        "frozen" => TemperatureModifier::Frozen,
-                        other => panic!("unknown temperature modifier {other}"),
-                    });
                 }
                 Some(&"P") => {
                     let idx: u16 = f[1].parse().expect("biome index");
@@ -98,8 +184,33 @@ impl Biomes {
                 _ => {}
             }
         }
-        let list = ParameterList::new(&points);
-        let points_copy = points.clone();
+        Self::assemble(seed, names, points, BiomeSourceKind::MultiNoise, overlay)
+    }
+
+    fn assemble(
+        seed: i64,
+        names: Vec<String>,
+        points: Vec<(Space, u16)>,
+        source_kind: BiomeSourceKind,
+        overlay: Option<&WorldgenOverlay>,
+    ) -> Self {
+        let mut base_temperature = Vec::with_capacity(names.len());
+        let mut precipitation = Vec::with_capacity(names.len());
+        let mut modifier = Vec::with_capacity(names.len());
+        let mut carver_lists = Vec::with_capacity(names.len());
+        for name in &names {
+            let m = lookup_biome_meta(name, overlay);
+            base_temperature.push(m.temperature);
+            precipitation.push(m.precipitation);
+            modifier.push(m.modifier);
+            carver_lists.push(m.carvers);
+        }
+        let dummy_points = if points.is_empty() {
+            vec![([(0, 0); 7], 0u16)]
+        } else {
+            points.clone()
+        };
+        let list = ParameterList::new(&dummy_points);
 
         let zoom_seed = obfuscate_seed(seed);
         let (_, temp_noise) = simplex_discard(1234);
@@ -135,13 +246,87 @@ impl Biomes {
             base_temperature,
             precipitation,
             modifier,
+            carver_lists,
             freeze_dy_threshold,
             list,
-            points: points_copy,
+            points,
+            source_kind,
             zoom_seed,
             temp_noise: Simplex2(temp_noise),
             frozen,
             info_noise: Simplex2(info_noise),
+        }
+    }
+
+    pub fn overworld(seed: i64) -> Self {
+        Self::from_bundle(seed, BUNDLE, None)
+    }
+
+    pub fn nether(seed: i64) -> Self {
+        Self::from_bundle(seed, NETHER_BUNDLE, None)
+    }
+
+    pub fn the_end(seed: i64) -> Self {
+        Self::the_end_with_overlay(seed, None)
+    }
+
+    pub fn the_end_with_overlay(seed: i64, overlay: Option<&WorldgenOverlay>) -> Self {
+        let names = vec![
+            "minecraft:the_end".to_string(),
+            "minecraft:end_highlands".to_string(),
+            "minecraft:end_midlands".to_string(),
+            "minecraft:small_end_islands".to_string(),
+            "minecraft:end_barrens".to_string(),
+        ];
+        Self::assemble(seed, names, Vec::new(), BiomeSourceKind::TheEnd, overlay)
+    }
+
+    pub fn fixed(seed: i64, biome_name: &str, overlay: Option<&WorldgenOverlay>) -> Self {
+        let key = normalize_id(biome_name);
+        Self::assemble(seed, vec![key], Vec::new(), BiomeSourceKind::Fixed(0), overlay)
+    }
+
+    pub fn from_spec(seed: i64, spec: &BiomeSourceSpec, overlay: Option<&WorldgenOverlay>) -> Result<Self, String> {
+        match spec {
+            BiomeSourceSpec::Overworld => Ok(Self::from_bundle(seed, BUNDLE, overlay)),
+            BiomeSourceSpec::Nether => Ok(Self::from_bundle(seed, NETHER_BUNDLE, overlay)),
+            BiomeSourceSpec::TheEnd => Ok(Self::the_end_with_overlay(seed, overlay)),
+            BiomeSourceSpec::Fixed(b) => Ok(Self::fixed(seed, b, overlay)),
+            BiomeSourceSpec::Checkerboard { biomes, scale } => {
+                let mut names = Vec::new();
+                let mut indices = Vec::with_capacity(biomes.len());
+                for b in biomes {
+                    let key = normalize_id(b);
+                    let idx = match names.iter().position(|n| n == &key) {
+                        Some(i) => i as u16,
+                        None => {
+                            let i = names.len() as u16;
+                            names.push(key);
+                            i
+                        }
+                    };
+                    indices.push(idx);
+                }
+                let cb = CheckerboardColumnBiomeSource::new(indices, *scale)?;
+                Ok(Self::assemble(seed, names, Vec::new(), BiomeSourceKind::Checkerboard(cb), overlay))
+            }
+            BiomeSourceSpec::MultiNoise(entries) => {
+                let mut names = Vec::new();
+                let mut points = Vec::with_capacity(entries.len());
+                for e in entries {
+                    let key = normalize_id(&e.biome);
+                    let idx = match names.iter().position(|n| n == &key) {
+                        Some(i) => i as u16,
+                        None => {
+                            let i = names.len() as u16;
+                            names.push(key);
+                            i
+                        }
+                    };
+                    points.push((e.space, idx));
+                }
+                Ok(Self::assemble(seed, names, points, BiomeSourceKind::MultiNoise, overlay))
+            }
         }
     }
 
@@ -161,6 +346,143 @@ impl Biomes {
     /// `Climate.RTree` lookup of a quantized target: biome index.
     pub fn noise_biome(&self, target: &Target) -> u16 {
         self.list.find(target)
+    }
+
+    /// Samples a non-MultiNoise `BiomeSource` (`Fixed`, `Checkerboard`, `TheEnd`) for a single quart.
+    /// Returns `None` for `MultiNoise` so the caller evaluates all 6 climate channels.
+    #[inline]
+    pub(crate) fn sample_non_multi_noise_point(
+        &self,
+        qx: i32,
+        qy: i32,
+        qz: i32,
+        sample_erosion: impl FnOnce(i32, i32, i32) -> f32,
+    ) -> Option<u16> {
+        match &self.source_kind {
+            BiomeSourceKind::Fixed(b) => Some(*b),
+            BiomeSourceKind::Checkerboard(cb) => Some(cb.get_noise_biome(qx, qy, qz)),
+            BiomeSourceKind::TheEnd => {
+                let cx = qx >> 2;
+                let cz = qz >> 2;
+                if (cx as i64) * (cx as i64) + (cz as i64) * (cz as i64) <= 4096 {
+                    Some(0)
+                } else {
+                    let h = sample_erosion((cx * 2 + 1) * 8, qy << 2, (cz * 2 + 1) * 8) as f64;
+                    Some(end_biome_from_erosion(h))
+                }
+            }
+            BiomeSourceKind::MultiNoise => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fixed_biome(&self) -> Option<u16> {
+        match self.source_kind {
+            BiomeSourceKind::Fixed(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Samples a non-MultiNoise `BiomeSource` for an entire `4 x qy_count x 4` chunk quart grid.
+    /// Returns `None` for `MultiNoise`, `Some(Ok(uniform_biome))` when uniform, or `Some(Err(grid))` when varying.
+    pub(crate) fn sample_non_multi_noise_chunk(
+        &self,
+        gx: i32,
+        gz: i32,
+        min_y: i32,
+        qy_count: i32,
+        erosion_y_free: bool,
+        mut sample_erosion: impl FnMut(i32, i32, i32, &mut [f32]),
+    ) -> Option<Result<u16, Vec<u16>>> {
+        let qy_usize = qy_count as usize;
+        let size = 16 * qy_usize;
+        match &self.source_kind {
+            BiomeSourceKind::Fixed(b) => Some(Ok(*b)),
+            BiomeSourceKind::TheEnd => {
+                let cxl = gx as i64;
+                let czl = gz as i64;
+                if cxl * cxl + czl * czl <= 4096 {
+                    return Some(Ok(0));
+                }
+                let wx = (gx * 2 + 1) * 8;
+                let wz = (gz * 2 + 1) * 8;
+                if erosion_y_free {
+                    let mut single = [0f32; 1];
+                    sample_erosion(wx, min_y, wz, &mut single);
+                    return Some(Ok(end_biome_from_erosion(single[0] as f64)));
+                }
+                let mut col = vec![0f32; qy_usize];
+                sample_erosion(wx, min_y, wz, &mut col);
+                let mut out = vec![0u16; size];
+                for lz in 0..4 {
+                    for lx in 0..4 {
+                        let base = (lx + lz * 4) * qy_usize;
+                        for ly in 0..qy_usize {
+                            out[base + ly] = end_biome_from_erosion(col[ly] as f64);
+                        }
+                    }
+                }
+                Some(Err(out))
+            }
+            BiomeSourceKind::Checkerboard(cb) => {
+                let mut out = vec![0u16; size];
+                for lz in 0..4 {
+                    let qz = gz * 4 + lz;
+                    for lx in 0..4 {
+                        let qx = gx * 4 + lx;
+                        let b = cb.get_noise_biome(qx, 0, qz);
+                        let base = (lx + lz * 4) as usize * qy_usize;
+                        out[base..base + qy_usize].fill(b);
+                    }
+                }
+                Some(Err(out))
+            }
+            BiomeSourceKind::MultiNoise => None,
+        }
+    }
+
+    /// Samples a non-MultiNoise `BiomeSource` over a 2D `sx x sz` quart grid at `qy`.
+    pub(crate) fn sample_non_multi_noise_2d_grid(
+        &self,
+        qx0: i32,
+        qy: i32,
+        qz0: i32,
+        sx: i32,
+        sz: i32,
+        mut sample_erosion: impl FnMut(i32, i32, i32) -> f32,
+    ) -> Option<Vec<u16>> {
+        let n = (sx * sz) as usize;
+        match &self.source_kind {
+            BiomeSourceKind::Fixed(b) => Some(vec![*b; n]),
+            BiomeSourceKind::Checkerboard(cb) => {
+                let mut out = vec![0u16; n];
+                for z in 0..sz {
+                    for x in 0..sx {
+                        out[(x + z * sx) as usize] = cb.get_noise_biome(qx0 + x, qy, qz0 + z);
+                    }
+                }
+                Some(out)
+            }
+            BiomeSourceKind::TheEnd => {
+                let mut out = vec![0u16; n];
+                let by = qy << 2;
+                for z in 0..sz {
+                    let cz = (qz0 + z) >> 2;
+                    for x in 0..sx {
+                        let cx = (qx0 + x) >> 2;
+                        let b = if (cx as i64) * (cx as i64) + (cz as i64) * (cz as i64) <= 4096 {
+                            0
+                        } else {
+                            let h = sample_erosion((cx * 2 + 1) * 8, by, (cz * 2 + 1) * 8) as f64;
+                            end_biome_from_erosion(h)
+                        };
+                        out[(x + z * sx) as usize] = b;
+                    }
+                }
+                Some(out)
+            }
+            BiomeSourceKind::MultiNoise => None,
+        }
     }
 
     fn frozen_noise(&self, x: f64, z: f64) -> f32 {

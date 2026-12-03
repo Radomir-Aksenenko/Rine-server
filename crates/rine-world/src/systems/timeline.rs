@@ -159,6 +159,10 @@ pub enum EnvironmentAttribute {
     CanPillagerPatrolSpawn,
     VillagerActivity,
     BabyVillagerActivity,
+    PiglinsZombify,
+    SnowGolemMelts,
+    IncreasedFireBurnout,
+    NaturalMobSpawns,
 }
 
 impl EnvironmentAttribute {
@@ -189,6 +193,10 @@ impl EnvironmentAttribute {
             "gameplay/can_pillager_patrol_spawn" => Self::CanPillagerPatrolSpawn,
             "gameplay/villager_activity" => Self::VillagerActivity,
             "gameplay/baby_villager_activity" => Self::BabyVillagerActivity,
+            "gameplay/piglins_zombify" => Self::PiglinsZombify,
+            "gameplay/snow_golem_melts" => Self::SnowGolemMelts,
+            "gameplay/increased_fire_burnout" => Self::IncreasedFireBurnout,
+            "gameplay/natural_mob_spawns" => Self::NaturalMobSpawns,
             _ => return None,
         })
     }
@@ -219,6 +227,10 @@ impl EnvironmentAttribute {
             Self::CanPillagerPatrolSpawn => "minecraft:gameplay/can_pillager_patrol_spawn",
             Self::VillagerActivity => "minecraft:gameplay/villager_activity",
             Self::BabyVillagerActivity => "minecraft:gameplay/baby_villager_activity",
+            Self::PiglinsZombify => "minecraft:gameplay/piglins_zombify",
+            Self::SnowGolemMelts => "minecraft:gameplay/snow_golem_melts",
+            Self::IncreasedFireBurnout => "minecraft:gameplay/increased_fire_burnout",
+            Self::NaturalMobSpawns => "minecraft:gameplay/natural_mob_spawns",
         }
     }
 }
@@ -454,24 +466,50 @@ impl ServerClockManager {
     }
 }
 
+/// Vanilla 26.3 `EasingType.symmetricCubicBezier(x1, y1)` (`EasingType.java:55-100`).
+#[inline]
+fn symmetric_cubic_bezier(x1: f32, y1: f32, x: f32) -> f32 {
+    let x2 = 1.0 - x1;
+    let y2 = 1.0 - y1;
+    let xa = 3.0 * x1 - 3.0 * x2 + 1.0;
+    let xb = -6.0 * x1 + 3.0 * x2;
+    let xc = 3.0 * x1;
+    let ya = 3.0 * y1 - 3.0 * y2 + 1.0;
+    let yb = -6.0 * y1 + 3.0 * y2;
+    let yc = 3.0 * y1;
+    let mut t = x;
+    for _ in 0..4 {
+        let err = ((xa * t + xb) * t + xc) * t - x;
+        if err.abs() < 1.0e-5 {
+            break;
+        }
+        let grad = (3.0 * xa * t + 2.0 * xb) * t + xc;
+        if grad < 1.0e-5 {
+            break;
+        }
+        t -= (err / grad).clamp(-0.25, 0.25);
+    }
+    ((ya * t + yb) * t + yc) * t
+}
+
 /// Vanilla 26.3 `EnvironmentAttributeSystem`: evaluates `Timelines` (`day`, `moon`,
 /// `villager_schedule`, `early_game`), dimension defaults, and weather modifiers.
 pub struct EnvironmentAttributeSystem;
 
 impl EnvironmentAttributeSystem {
-    /// Samples `attr` for `(dim, clocks, rain_level, thunder_level)` matching Vanilla 26.3
-    /// `Timelines.bootstrap` + `DimensionType` + `WeatherAttributes`.
-    pub fn sample(
+    /// Samples `attr` directly from `(dim, ow_ticks, rain_level, thunder_raw)` with zero allocations.
+    /// `thunder_raw` is raw thunder level; Vanilla `Level.getThunderLevel` multiplies by `rain_level`.
+    #[inline]
+    pub fn sample_at(
         dim: DimensionId,
-        clocks: &ServerClockManager,
+        ow_ticks: i64,
         rain_level: f32,
-        thunder_level: f32,
+        thunder_raw: f32,
         attr: EnvironmentAttribute,
     ) -> AttributeValue {
-        let ow_ticks = clocks.total_ticks("minecraft:overworld");
         let day_tick = ow_ticks.rem_euclid(24_000);
         let rain = if dim == DimensionId::Overworld { rain_level.clamp(0.0, 1.0) } else { 0.0 };
-        let thunder = if dim == DimensionId::Overworld { thunder_level.clamp(0.0, 1.0) } else { 0.0 };
+        let thunder = if dim == DimensionId::Overworld { thunder_raw.clamp(0.0, 1.0) * rain } else { 0.0 };
 
         match attr {
             EnvironmentAttribute::WaterEvaporates => AttributeValue::Bool(dim.water_evaporates()),
@@ -480,6 +518,10 @@ impl EnvironmentAttributeSystem {
             EnvironmentAttribute::RespawnAnchorWorks => AttributeValue::Bool(dim.respawn_anchor_works()),
             EnvironmentAttribute::NetherPortalSpawnsPiglin => AttributeValue::Bool(dim.nether_portal_spawns_piglin()),
             EnvironmentAttribute::CanStartRaid => AttributeValue::Bool(dim != DimensionId::Nether),
+            EnvironmentAttribute::PiglinsZombify => AttributeValue::Bool(dim != DimensionId::Nether),
+            EnvironmentAttribute::SnowGolemMelts => AttributeValue::Bool(dim == DimensionId::Nether),
+            EnvironmentAttribute::IncreasedFireBurnout => AttributeValue::Bool(false),
+            EnvironmentAttribute::NaturalMobSpawns => AttributeValue::Bool(true),
             EnvironmentAttribute::MoonPhase => AttributeValue::MoonPhase(MoonPhase::from_day_time(ow_ticks)),
             EnvironmentAttribute::SurfaceSlimeSpawnChance => {
                 if dim == DimensionId::Overworld {
@@ -502,8 +544,10 @@ impl EnvironmentAttributeSystem {
                 }
             }
             EnvironmentAttribute::BeesStayInHive => {
+                // Vanilla `Timelines.OVERWORLD_DAY` + `WeatherAttributes`: false in Nether/End; Overworld night `12542..23460` or rain/thunder (`stateChangeLerp >= 0.5`).
                 let night = in_day_window(day_tick, 12542, 23460);
-                AttributeValue::Bool(dim == DimensionId::Overworld && (night || rain > 0.2))
+                let eff_rain = (rain - thunder).max(0.0);
+                AttributeValue::Bool(dim == DimensionId::Overworld && (night || eff_rain >= 0.5 || thunder >= 0.5))
             }
             EnvironmentAttribute::MonstersBurn => {
                 // Vanilla `WeatherAttributes` does NOT modify `MONSTERS_BURN`; it is purely the day timeline.
@@ -583,15 +627,25 @@ impl EnvironmentAttributeSystem {
                     (23356, 0.225),
                     (23758, 0.101),
                 ];
-                AttributeValue::Float(sample_float_track(day_tick, 24_000, TRACK, false) * (1.0 - rain))
+                let eff_rain = (rain - thunder).max(0.0);
+                let base = sample_float_track(day_tick, 24_000, TRACK, false);
+                AttributeValue::Float(base * (1.0 - eff_rain) * (1.0 - thunder))
             }
             EnvironmentAttribute::SunAngle | EnvironmentAttribute::StarAngle => {
+                if dim != DimensionId::Overworld {
+                    return AttributeValue::Float(0.0);
+                }
                 let frac = ((day_tick - 6000).rem_euclid(24_000)) as f32 / 24_000.0;
-                AttributeValue::Float(frac * 360.0)
+                let eased = symmetric_cubic_bezier(0.362, 0.241, frac);
+                AttributeValue::Float(eased * 360.0)
             }
             EnvironmentAttribute::MoonAngle => {
+                if dim != DimensionId::Overworld {
+                    return AttributeValue::Float(180.0);
+                }
                 let frac = ((day_tick - 6000).rem_euclid(24_000)) as f32 / 24_000.0;
-                AttributeValue::Float((frac * 360.0 + 180.0) % 360.0)
+                let eased = symmetric_cubic_bezier(0.362, 0.241, frac);
+                AttributeValue::Float((eased * 360.0 + 180.0) % 360.0)
             }
             EnvironmentAttribute::VillagerActivity => {
                 let act = if day_tick < 10 || day_tick >= 12000 {
@@ -622,6 +676,51 @@ impl EnvironmentAttributeSystem {
                 AttributeValue::Activity(act)
             }
         }
+    }
+
+    /// Vanilla 26.3 `Level.updateSkyBrightness`: `skyDarken = (int)(15.0F - SKY_LIGHT_LEVEL)`.
+    #[inline]
+    pub fn sky_darken(dim: DimensionId, ow_ticks: i64, rain_level: f32, thunder_raw: f32) -> u8 {
+        match Self::sample_at(dim, ow_ticks, rain_level, thunder_raw, EnvironmentAttribute::SkyLightLevel) {
+            AttributeValue::Float(v) => (15.0 - v.clamp(0.0, 15.0)) as u8,
+            _ => 0,
+        }
+    }
+
+    /// Vanilla 26.3 `SUN_ANGLE` in radians (`DaylightDetectorBlock.updateSignalStrength`).
+    #[inline]
+    pub fn sun_angle_rad(dim: DimensionId, ow_ticks: i64) -> f32 {
+        match Self::sample_at(dim, ow_ticks, 0.0, 0.0, EnvironmentAttribute::SunAngle) {
+            AttributeValue::Float(deg) => deg.to_radians(),
+            _ => 0.0,
+        }
+    }
+
+    /// Convenience bool sampler for boolean environment attributes.
+    #[inline]
+    pub fn sample_bool(dim: DimensionId, ow_ticks: i64, rain_level: f32, thunder_raw: f32, attr: EnvironmentAttribute) -> bool {
+        matches!(Self::sample_at(dim, ow_ticks, rain_level, thunder_raw, attr), AttributeValue::Bool(true))
+    }
+
+    /// Convenience float sampler for float environment attributes.
+    #[inline]
+    pub fn sample_float(dim: DimensionId, ow_ticks: i64, rain_level: f32, thunder_raw: f32, attr: EnvironmentAttribute) -> f32 {
+        match Self::sample_at(dim, ow_ticks, rain_level, thunder_raw, attr) {
+            AttributeValue::Float(v) => v,
+            _ => 0.0,
+        }
+    }
+
+    /// Samples `attr` for `(dim, clocks, rain_level, thunder_level)` matching Vanilla 26.3
+    /// `Timelines.bootstrap` + `DimensionType` + `WeatherAttributes`.
+    pub fn sample(
+        dim: DimensionId,
+        clocks: &ServerClockManager,
+        rain_level: f32,
+        thunder_level: f32,
+        attr: EnvironmentAttribute,
+    ) -> AttributeValue {
+        Self::sample_at(dim, clocks.total_ticks("minecraft:overworld"), rain_level, thunder_level, attr)
     }
 
     /// Evaluates Vanilla 26.3 loot/predicate condition `minecraft:environment_attribute_check`:

@@ -701,6 +701,14 @@ pub(crate) fn build<'a>(
     heights: &mut [i32; 256],
     prelim: &mut Option<Vec<f32>>,
 ) {
+    // Fast skip when material rule is a trivial constant equal to default_block (e.g. `material_rule/end.json`)
+    // and no special biome extensions exist in this dimension.
+    if o.eroded_badlands_id().is_none()
+        && o.frozen_ocean_ids() == [None, None]
+        && matches!(o.rules[o.root_rule as usize], Rule::Block(b) if b == o.ids().stone)
+    {
+        return;
+    }
     let min_y = o.min_y();
     let max_y = min_y + o.height() - 1;
     // Highest filled section decides the narrowed volume used by the ore veins.

@@ -23,6 +23,8 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub use predicates::KillCtx;
+
 const DATA_VERSION: i32 = 5023;
 
 /// Frame type (`AdvancementType`): `0 = task`, `1 = challenge`, `2 = goal`.

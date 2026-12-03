@@ -6,7 +6,7 @@ use super::super::mobs::{
     ROLE_CREEPER, ROLE_DOLPHIN, ROLE_DROWNED_GUARDIAN, ROLE_ENDERMITE, ROLE_FOX, ROLE_GUARDIAN, ROLE_GUARDIAN_PREY,
     ROLE_HOGLIN, ROLE_ILLAGER, ROLE_IRON_GOLEM, ROLE_LIVING_ANY, ROLE_LLAMA, ROLE_MONSTER, ROLE_NON_UNDEAD,
     ROLE_PIGLIN, ROLE_POLAR_BEAR, ROLE_RABBIT, ROLE_RAIDER, ROLE_SHEEP, ROLE_SILVERFISH, ROLE_SKELETON_GROUP,
-    ROLE_SMALL_SLIME, ROLE_TAMED, ROLE_TURTLE, ROLE_VILLAGER, ROLE_WOLF, ROLE_ZOGLIN, ROLE_ZOMBIE_GROUP,
+    ROLE_PANDA, ROLE_TAMED, ROLE_TURTLE, ROLE_VILLAGER, ROLE_WOLF, ROLE_ZOGLIN, ROLE_ZOMBIE_GROUP,
     ROLE_ZOMBIFIED_PIGLIN,
 };
 use super::super::sense::{MobTarget, ProjectileShot, SpecialRangedKind};
@@ -530,7 +530,12 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
                 g.add(11, look_p(10.0));
             } else {
                 g.add(0, GoalKind::Float);
-                g.add(1, GoalKind::Panic { speed_mod: if mob_name == "chicken" { 1.4 } else { 1.25 }, pos: [0; 3], active: false });
+                if mob_name == "panda" {
+                    g.add(1, melee(1.2, true));
+                    t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_PANDA });
+                } else {
+                    g.add(1, GoalKind::Panic { speed_mod: if mob_name == "chicken" { 1.4 } else if mob_name == "armadillo" { 2.0 } else { 1.25 }, pos: [0; 3], active: false });
+                }
                 let can_breed = p.archetype != MobArchetype::CopperGolem
                     && !matches!(mob_name, "mule" | "skeleton_horse" | "zombie_horse" | "camel_husk");
                 if can_breed {
@@ -689,15 +694,15 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
             }
         }
         MobArchetype::Frog => {
-            g.add(1, melee(1.2, true));
+            g.add(1, GoalKind::Panic { speed_mod: 2.0, pos: [0; 3], active: false });
             g.add(2, breed(1.0));
             if p.tempt_food_mask != 0 {
                 g.add(3, GoalKind::Tempt { speed_mod: 1.25, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
             }
+            g.add(4, GoalKind::SwimRandom { dir: [0.0; 3], timer: 0 });
             g.add(5, stroll(1.0));
             g.add(7, look_p(8.0));
             g.add(8, look_r());
-            t.add(1, nearest_m(ROLE_SMALL_SLIME, 0, true));
         }
         MobArchetype::Zombie => {
             g.add(1, GoalKind::BreakDoor { break_time: 0, max_break_time: 240, door_pos: None, min_difficulty: 3 });
@@ -990,15 +995,26 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
                 g.add(6, melee(1.2, true));
                 g.add(9, avoid(ROLE_GUARDIAN, false, false, 8.0, 1.0, 1.0));
                 t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: ROLE_DOLPHIN });
+            } else if matches!(mob_name, "nautilus" | "zombie_nautilus") {
+                if p.tempt_food_mask != 0 {
+                    g.add(1, GoalKind::Tempt { speed_mod: 1.2, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
+                }
+                g.add(2, melee(1.2, true));
+                g.add(5, GoalKind::SwimRandom { dir: [0.0; 3], timer: 0 });
+                t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
             } else {
                 if mob_name == "axolotl" {
                     g.add(1, breed(1.0));
                     if p.tempt_food_mask != 0 {
                         g.add(2, GoalKind::Tempt { speed_mod: 1.25, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
                     }
+                    g.add(4, follow_parent(1.25));
                 }
                 g.add(3, melee(1.2, true));
                 g.add(5, GoalKind::SwimRandom { dir: [0.0; 3], timer: 0 });
+                if mob_name == "axolotl" {
+                    g.add(6, stroll(1.0));
+                }
                 t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
                 t.add(2, nearest_m(ROLE_AQUATIC_PREY | ROLE_DROWNED_GUARDIAN, 0, true));
             }
@@ -1014,6 +1030,11 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
                 g.add(1, GoalKind::SitWhenOrderedTo);
                 g.add(2, follow_owner(1.0, 5.0, 1.0));
                 g.add(3, look_p(8.0));
+            } else if mob_name == "happy_ghast" {
+                if p.tempt_food_mask != 0 {
+                    g.add(2, GoalKind::Tempt { speed_mod: 1.25, food_mask: p.tempt_food_mask, target_slot: None, calm_down: 0 });
+                }
+                g.add(4, look_p(12.0));
             }
             g.add(5, GoalKind::FlyRandom { target: [0.0; 3], timer: 0, high_orbit: false });
         }
@@ -1022,9 +1043,8 @@ pub fn register_default_goals(ty: u16, p: &MobProfile) -> (GoalSelector<10>, Goa
             g.add(2, special(SpecialRangedKind::Warden));
             g.add(3, melee(1.2, true));
             g.add(6, stroll(p.stroll_speed_mod as f64));
+            // Vanilla `Warden`: blind — targets are driven strictly by `WardenState` anger/vibration sensing, not sight.
             t.add(1, GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 });
-            t.add(2, nearest_p(false, false, false));
-            t.add(3, nearest_m(ROLE_LIVING_ANY, ROLE_MONSTER, false));
         }
         MobArchetype::Creaking => {
             g.add(0, GoalKind::Float);

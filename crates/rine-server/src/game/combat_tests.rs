@@ -1410,12 +1410,14 @@ fn vanilla_gamerules_tnt_explosion_fluid_portal_cmdblock_spawner_freeze() {
     let tnt = b.default_state("minecraft:tnt");
     let redstone_block = b.default_state("minecraft:redstone_block");
 
-    // Ensure chunk (0, 0) is loaded in Overworld and Nether.
+    // Ensure chunk (0, 0) is loaded and entity-ticking in Overworld and Nether.
     let cp = ChunkPos::new(0, 0);
     g.world.chunks.insert(cp, crate::game::world::ChunkSlot {
         chunk: Box::new(rine_world::Chunk::new(cp)),
         frame: None, forget_frame: None, viewers: Vec::new(), idle_since: 0, uid: 1,
     });
+    g.world.set_forced_ticket(cp, true);
+    g.world.flush_tickets();
     g.dim_world_mut(DimensionId::Nether).chunks.insert(cp, crate::game::world::ChunkSlot {
         chunk: Box::new(rine_world::Chunk::new_for(cp, DimensionId::Nether)),
         frame: None, forget_frame: None, viewers: Vec::new(), idle_since: 0, uid: 2,

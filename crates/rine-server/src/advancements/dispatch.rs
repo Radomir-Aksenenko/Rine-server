@@ -847,13 +847,17 @@ impl PlayerAdvancements {
     }
 
     pub fn on_lightning_strike(&mut self, lightning_ty: u16, bystander_ty: u16) -> Vec<Completed> {
+        self.on_lightning_strike_bystanders(lightning_ty, &[bystander_ty])
+    }
+
+    pub fn on_lightning_strike_bystanders(&mut self, lightning_ty: u16, bystander_tys: &[u16]) -> Vec<Completed> {
         let reg = registry();
         let mut done = Vec::new();
         for e in &reg.triggers.lightning_strike {
             if !self.is_done(e.adv)
                 && !self.has_criterion(e.adv, e.crit)
                 && e.first.as_ref().is_none_or(|m| m.matches(lightning_ty))
-                && e.second.as_ref().is_none_or(|m| m.matches(bystander_ty))
+                && e.second.as_ref().is_none_or(|m| bystander_tys.iter().any(|&bt| m.matches(bt)))
             {
                 if let (_, Some(c)) = self.award(e.adv, e.crit) {
                     done.push(c);

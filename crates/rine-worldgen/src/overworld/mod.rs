@@ -25,7 +25,8 @@ use parking_lot::RwLock;
 
 use serde_json::Value;
 
-use crate::carver::CarvingMask;
+use crate::carver::{build_carver_mode, CarverMode, CarvingMask};
+use crate::datapack::{normalize_id, BiomeSourceSpec, NoiseWorldSpec, WorldgenOverlay};
 use crate::density::build::{bundled, Builder};
 use crate::density::tree::{Ctx, Tree};
 use crate::volume::Vol;
@@ -140,15 +141,19 @@ impl WorldPreset {
     }
 }
 
-/// The compiled overworld generator for one seed. `Sync`: chunks can be generated in parallel.
+/// Compiled noise-based world generator for one seed (`Overworld`, `Nether`, `The End`,
+/// all built-in presets, and custom datapack dimensions). `Sync`: chunks generate in parallel.
 pub struct Overworld {
     seed: i64,
     tree: Tree,
+    /// Chunk / DimensionType vertical bounds.
     min_y: i32,
     height: i32,
+    /// Clamped noise generation vertical bounds (`NoiseSettings.clampToHeightAccessor`).
+    noise_min_y: i32,
+    noise_height: i32,
     sea_level: i32,
     biomes: Biomes,
-    fixed_biome: Option<u16>,
     aquifers_enabled: bool,
     router: RouterRoots,
     aquifer: AquiferRoots,
@@ -165,10 +170,14 @@ pub struct Overworld {
     interner: Interner,
     ids: Ids,
     carver_flags: Vec<u8>,
-    carver_seeds: Vec<(i64, i64, i64)>,
+    carver_mode: CarverMode,
     eroded_badlands: Option<u16>,
     frozen_ocean: Option<u16>,
     deep_frozen_ocean: Option<u16>,
+    /// Quantized `[temperature, humidity, continentalness, erosion, weirdness]` spawn target boxes.
+    spawn_targets: Vec<[(i64, i64); 5]>,
+    /// Precomputed `FlatLevelSource.getBaseHeight` per `heightmap::Kind` (only set for flat worlds).
+    flat_base_heights: Option<[i32; 6]>,
     /// Stored chunk biomes and aquifer surface levels by chunk position. Sharded across 16 RwLocks.
     climate_grids: [RwLock<(AHashMap<(i32, i32), Arc<ChunkClimate>>, VecDeque<(i32, i32)>)>; GRID_SHARDS],
     /// `Tree::y_free` of the six climate roots, in `compute_chunk_climate` order.
@@ -316,21 +325,45 @@ fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> Arc<ChunkClimate> {
     let qy_count = o.height / 4;
     let vol = Vol::with_step(QUARTS, qy_count, QUARTS, gx * 16, o.min_y, gz * 16, 4, 4, 4);
     let size = vol.size();
-    if let Some(fixed) = o.fixed_biome {
-        o.put_samplers(ctx);
-        let out = vec![fixed; size];
-        let mut biome_mask = [0u128; 2];
-        let bi = fixed as usize;
-        if bi < 256 {
-            biome_mask[bi >> 7] |= 1u128 << (bi & 127);
-        }
-        return Arc::new(ChunkClimate {
+    let uniform_climate = |b: u16, surface: [i32; 16]| -> Arc<ChunkClimate> {
+        let out = vec![b; size];
+        let bi = b as usize;
+        let (qm, all_under_128, biome_mask) = if bi < 128 {
+            let bit = 1u128 << bi;
+            ([bit; 16], true, [bit, 0])
+        } else if bi < 256 {
+            ([0u128; 16], false, [0, 1u128 << (bi - 128)])
+        } else {
+            ([0u128; 16], false, [0, 0])
+        };
+        Arc::new(ChunkClimate {
             biomes: out.into(),
             surface,
-            quart_masks: [0u128; 16],
-            all_under_128: bi < 128,
+            quart_masks: qm,
+            all_under_128,
             biome_mask,
-        });
+        })
+    };
+    if let Some(res) = o.biomes.sample_non_multi_noise_chunk(
+        gx,
+        gz,
+        o.min_y,
+        qy_count,
+        o.climate_y_free[3],
+        |wx, wy, wz, out| {
+            if out.len() == 1 {
+                out[0] = ctx.value(o.router.erosion, wx, wy, wz);
+            } else {
+                let col_vol = Vol::with_step(1, qy_count, 1, wx, wy, wz, 4, 4, 4);
+                ctx.volume(o.router.erosion, &col_vol, out);
+            }
+        },
+    ) {
+        o.put_samplers(ctx);
+        return match res {
+            Ok(b) => uniform_climate(b, surface),
+            Err(grid) => build_chunk_climate(grid, surface, qy_count as usize),
+        };
     }
     let roots = [
         o.router.temperature,
@@ -354,7 +387,27 @@ fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> Arc<ChunkClimate> {
     }
     debug_assert_eq!(vol.index(1, 2, 3), grid_index(qy_count, 1, 2, 3));
     let mut out = vec![0u16; size];
-    if o.climate_y_free == [true, true, true, true, false, true] {
+    if o.climate_y_free == [true; 6] {
+        // Fast 2D multi-noise path (Nether and 2D custom dimensions): 16 RTree queries instead of 16*qy_count.
+        let qy_usize = qy_count as usize;
+        let mut last_leaf = None;
+        for lz in 0..QUARTS {
+            for lx in 0..QUARTS {
+                let fi = flat.index(lx, 0, lz);
+                let target = Biomes::target(
+                    flat_vals[0][fi],
+                    flat_vals[1][fi],
+                    flat_vals[2][fi],
+                    flat_vals[3][fi],
+                    flat_vals[4][fi],
+                    flat_vals[5][fi],
+                );
+                let b = o.biomes.list.find_with_hint(&target, &mut last_leaf);
+                let col_base = vol.index(lx, 0, lz);
+                out[col_base..col_base + qy_usize].fill(b);
+            }
+        }
+    } else if o.climate_y_free == [true, true, true, true, false, true] {
         if let Some(depth_buf) = &vol_bufs[4] {
             let qy_usize = qy_count as usize;
             let gk = o.biomes.list.depth_group_count();
@@ -424,7 +477,10 @@ fn compute_chunk_climate(o: &Overworld, gx: i32, gz: i32) -> Arc<ChunkClimate> {
         ctx.ctx.put_buf(b);
     }
     o.put_samplers(ctx);
-    let qy_usize = qy_count as usize;
+    build_chunk_climate(out, surface, qy_count as usize)
+}
+
+fn build_chunk_climate(out: Vec<u16>, surface: [i32; 16], qy_usize: usize) -> Arc<ChunkClimate> {
     let mut quart_masks = [0u128; 16];
     let mut all_under_128 = true;
     let mut biome_mask = [0u128; 2];
@@ -597,52 +653,181 @@ impl Overworld {
         Self::with_preset(seed, WorldPreset::Normal, None)
     }
 
+    /// Compiles Vanilla 26.3 Nether (`noise_settings/nether.json`, `material_rule/nether.json`,
+    /// `MultiNoiseBiomeSourceParameterList.Preset.NETHER`, `Carvers.NETHER_CAVE`, `legacy_random_source = true`).
+    pub fn nether(seed: i64) -> Self {
+        Self::nether_with_overlay(seed, None)
+    }
+
+    /// Compiles Nether with an optional datapack worldgen overlay.
+    pub fn nether_with_overlay(seed: i64, overlay: Option<Arc<WorldgenOverlay>>) -> Self {
+        let spec = NoiseWorldSpec {
+            chunk_min_y: 0,
+            chunk_height: 256,
+            settings: Value::String("minecraft:nether".into()),
+            biome_source: BiomeSourceSpec::Nether,
+        };
+        Self::from_spec(seed, &spec, overlay).expect("bundled nether noise_settings must compile")
+    }
+
+    /// Compiles Vanilla 26.3 The End (`noise_settings/end.json`, `material_rule/end.json`,
+    /// `TheEndBiomeSource`, `legacy_random_source = true`).
+    pub fn the_end(seed: i64) -> Self {
+        Self::the_end_with_overlay(seed, None)
+    }
+
+    /// Compiles The End with an optional datapack worldgen overlay.
+    pub fn the_end_with_overlay(seed: i64, overlay: Option<Arc<WorldgenOverlay>>) -> Self {
+        let spec = NoiseWorldSpec {
+            chunk_min_y: 0,
+            chunk_height: 256,
+            settings: Value::String("minecraft:end".into()),
+            biome_source: BiomeSourceSpec::TheEnd,
+        };
+        Self::from_spec(seed, &spec, overlay).expect("bundled end noise_settings must compile")
+    }
+
     /// Compiles a Vanilla 26.3 noise-based world preset (`Normal`, `Amplified`, `LargeBiomes`,
     /// `SingleBiomeSurface`, `Caves`, `FloatingIslands`). For `SingleBiomeSurface`, `fixed_biome`
     /// selects the single biome id (defaulting to `"minecraft:plains"` if absent/unknown).
     pub fn with_preset(seed: i64, preset: WorldPreset, fixed_biome_name: Option<&str>) -> Self {
-        let settings = load_json(preset.settings_rel());
-        let min_y = settings["noise"]["min_y"].as_i64().expect("min_y") as i32;
-        let height = settings["noise"]["height"].as_i64().expect("height") as i32;
-        let sea_level = settings["sea_level"].as_i64().expect("sea_level") as i32;
+        Self::with_preset_and_overlay(seed, preset, fixed_biome_name, None)
+    }
 
-        let biomes = Biomes::overworld(seed);
-        let fixed_biome = if preset == WorldPreset::SingleBiomeSurface || fixed_biome_name.is_some() {
-            let wanted = fixed_biome_name.unwrap_or("minecraft:plains");
-            let full = if wanted.contains(':') { wanted.to_string() } else { format!("minecraft:{wanted}") };
-            let idx = biomes
-                .names
-                .iter()
-                .position(|n| n == &full)
-                .or_else(|| biomes.names.iter().position(|n| n == "minecraft:plains"))
-                .unwrap_or(0) as u16;
-            Some(idx)
-        } else {
-            None
+    /// Compiles a Vanilla 26.3 noise-based world preset with an optional datapack overlay.
+    pub fn with_preset_and_overlay(
+        seed: i64,
+        preset: WorldPreset,
+        fixed_biome_name: Option<&str>,
+        overlay: Option<Arc<WorldgenOverlay>>,
+    ) -> Self {
+        let settings_id = match preset {
+            WorldPreset::Normal | WorldPreset::SingleBiomeSurface => "minecraft:overworld",
+            WorldPreset::Amplified => "minecraft:amplified",
+            WorldPreset::LargeBiomes => "minecraft:large_biomes",
+            WorldPreset::Caves => "minecraft:caves",
+            WorldPreset::FloatingIslands => "minecraft:floating_islands",
         };
-        let mut builder = Builder::new(seed);
-        let mut df = |key: &str| -> u32 { builder.df(&settings["noise_router"][key]).expect("router entry") };
+        let biome_source = if preset == WorldPreset::SingleBiomeSurface || fixed_biome_name.is_some() {
+            BiomeSourceSpec::Fixed(normalize_id(fixed_biome_name.unwrap_or("minecraft:plains")))
+        } else {
+            BiomeSourceSpec::Overworld
+        };
+        let spec = NoiseWorldSpec {
+            chunk_min_y: -64,
+            chunk_height: 384,
+            settings: Value::String(settings_id.into()),
+            biome_source,
+        };
+        Self::from_spec(seed, &spec, overlay).expect("bundled preset noise_settings must compile")
+    }
+
+    /// Lightweight context for `FlatLevelSource` (`Pipeline::for_flat`): `FixedBiomeSource`,
+    /// zero-cost dummy router, `sea_level = -63`, no carvers, no noise evaluation.
+    pub fn flat_context(
+        seed: i64,
+        chunk_min_y: i32,
+        chunk_height: i32,
+        biome_name: &str,
+        overlay: Option<Arc<WorldgenOverlay>>,
+        flat_base_heights: Option<[i32; 6]>,
+    ) -> Self {
+        let settings = serde_json::json!({
+            "default_block": "minecraft:stone",
+            "default_fluid": "minecraft:water",
+            "disable_mob_generation": false,
+            "legacy_random_source": false,
+            "material_rule": { "type": "minecraft:block", "result_state": "minecraft:stone" },
+            "noise": { "min_y": chunk_min_y, "height": 0 },
+            "noise_router": {
+                "chunk_surface_level": 0.0,
+                "continents": 0.0,
+                "depth": 0.0,
+                "erosion": 0.0,
+                "final_density": 0.0,
+                "ridges": 0.0,
+                "temperature": 0.0,
+                "vegetation": 0.0
+            },
+            "sea_level": -63,
+            "spawn_target": []
+        });
+        let spec = NoiseWorldSpec {
+            chunk_min_y,
+            chunk_height,
+            settings,
+            biome_source: BiomeSourceSpec::Fixed(normalize_id(biome_name)),
+        };
+        let mut ow = Self::from_spec(seed, &spec, overlay).expect("flat_context must compile");
+        ow.flat_base_heights = flat_base_heights;
+        ow
+    }
+
+    /// Compiles any Vanilla 26.3 or custom datapack `NoiseBasedChunkGenerator` specification.
+    pub fn from_spec(
+        seed: i64,
+        spec: &NoiseWorldSpec,
+        overlay: Option<Arc<WorldgenOverlay>>,
+    ) -> Result<Self, String> {
+        let ov_ref = overlay.as_deref();
+        let settings = match &spec.settings {
+            Value::String(name) => {
+                let key = normalize_id(name);
+                if let Some(v) = ov_ref.and_then(|o| o.noise_settings.get(&key)) {
+                    v.clone()
+                } else {
+                    let short = key
+                        .strip_prefix("minecraft:")
+                        .ok_or_else(|| format!("unknown noise_settings {key}"))?;
+                    load_json(&format!("noise_settings/{short}.json"))
+                }
+            }
+            Value::Object(_) => spec.settings.clone(),
+            other => return Err(format!("invalid noise_settings value: {other}")),
+        };
+        let raw_noise_min_y = settings["noise"]["min_y"].as_i64().ok_or("noise.min_y")? as i32;
+        let raw_noise_height = settings["noise"]["height"].as_i64().ok_or("noise.height")? as i32;
+        let min_y = spec.chunk_min_y;
+        let height = spec.chunk_height;
+        // Exact Vanilla `NoiseSettings.clampToHeightAccessor(chunk)`:
+        let noise_min_y = raw_noise_min_y.max(min_y);
+        let noise_max_excl = (raw_noise_min_y + raw_noise_height).min(min_y + height);
+        let noise_height = (noise_max_excl - noise_min_y).max(0);
+        let sea_level = settings["sea_level"].as_i64().ok_or("sea_level")? as i32;
+        let legacy_random_source = settings
+            .get("legacy_random_source")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let biomes = Biomes::from_spec(seed, &spec.biome_source, ov_ref)?;
+        let mut builder = Builder::new_with(seed, legacy_random_source, ov_ref);
+        let mut df = |key: &str| -> Result<u32, String> {
+            match settings["noise_router"].get(key) {
+                Some(v) => builder.df(v),
+                None => builder.df(&Value::from(0.0)),
+            }
+        };
         let router = RouterRoots {
-            temperature: df("temperature"),
-            vegetation: df("vegetation"),
-            continents: df("continents"),
-            erosion: df("erosion"),
-            depth: df("depth"),
-            ridges: df("ridges"),
-            preliminary_surface: df("chunk_surface_level"),
-            final_density: df("final_density"),
+            temperature: df("temperature")?,
+            vegetation: df("vegetation")?,
+            continents: df("continents")?,
+            erosion: df("erosion")?,
+            depth: df("depth")?,
+            ridges: df("ridges")?,
+            preliminary_surface: df("chunk_surface_level")?,
+            final_density: df("final_density")?,
         };
         let aquifers_enabled = settings.get("aquifers").is_some_and(|a| a.is_object());
-        let zero_node = builder.df(&Value::from(0.0)).expect("zero node");
+        let zero_node = builder.df(&Value::from(0.0))?;
         let aquifer = if aquifers_enabled {
-            let mut aq_df = |key: &str| -> u32 { builder.df(&settings["aquifers"][key]).expect("aquifer entry") };
+            let mut aq_df = |key: &str| -> Result<u32, String> { builder.df(&settings["aquifers"][key]) };
             AquiferRoots {
-                barrier: aq_df("barrier"),
-                floodedness: aq_df("fluid_level_floodedness"),
-                spread: aq_df("fluid_level_spread"),
-                lava: aq_df("lava"),
-                exclusion: aq_df("exclusion"),
-                surface_level: aq_df("surface_level"),
+                barrier: aq_df("barrier")?,
+                floodedness: aq_df("fluid_level_floodedness")?,
+                spread: aq_df("fluid_level_spread")?,
+                lava: aq_df("lava")?,
+                exclusion: aq_df("exclusion")?,
+                surface_level: aq_df("surface_level")?,
             }
         } else {
             AquiferRoots {
@@ -654,23 +839,35 @@ impl Overworld {
                 surface_level: zero_node,
             }
         };
-        let mut noise = |name: &str| -> usize { builder.noise(name).expect("surface noise") };
+        let mut noise = |name: &str| -> Result<usize, String> { builder.noise(name) };
         let noises = SurfaceNoises {
-            surface: noise("minecraft:surface"),
-            surface_secondary: noise("minecraft:surface_secondary"),
-            clay_bands_offset: noise("minecraft:clay_bands_offset"),
-            badlands_pillar: noise("minecraft:badlands_pillar"),
-            badlands_pillar_roof: noise("minecraft:badlands_pillar_roof"),
-            badlands_surface: noise("minecraft:badlands_surface"),
-            iceberg_pillar: noise("minecraft:iceberg_pillar"),
-            iceberg_pillar_roof: noise("minecraft:iceberg_pillar_roof"),
-            iceberg_surface: noise("minecraft:iceberg_surface"),
+            surface: noise("minecraft:surface")?,
+            surface_secondary: noise("minecraft:surface_secondary")?,
+            clay_bands_offset: noise("minecraft:clay_bands_offset")?,
+            badlands_pillar: noise("minecraft:badlands_pillar")?,
+            badlands_pillar_roof: noise("minecraft:badlands_pillar_roof")?,
+            badlands_surface: noise("minecraft:badlands_surface")?,
+            iceberg_pillar: noise("minecraft:iceberg_pillar")?,
+            iceberg_pillar_roof: noise("minecraft:iceberg_pillar_roof")?,
+            iceberg_surface: noise("minecraft:iceberg_surface")?,
         };
 
-        let root_random = Xoroshiro::new(seed).fork_positional();
+        let root_random = if legacy_random_source {
+            AnyRng::new_legacy(seed).fork_positional()
+        } else {
+            Xoroshiro::new(seed).fork_positional()
+        };
         let mut interner = Interner::new();
+        let default_block = match settings.get("default_block") {
+            Some(v) => interner.get_json(v)?,
+            None => interner.get("minecraft:stone"),
+        };
+        let default_fluid = match settings.get("default_fluid") {
+            Some(v) => interner.get_json(v)?,
+            None => interner.get("minecraft:water"),
+        };
         let ids = Ids {
-            stone: interner.get("minecraft:stone"),
+            stone: default_block,
             water: interner.get("minecraft:water"),
             lava: interner.get("minecraft:lava"),
             snow_block: interner.get("minecraft:snow_block"),
@@ -686,15 +883,13 @@ impl Overworld {
             interner.get("minecraft:light_gray_terracotta"),
         ];
 
-        let mat_rule_name = settings
+        let mat_rule_val = settings
             .get("material_rule")
-            .and_then(Value::as_str)
-            .unwrap_or("minecraft:overworld");
+            .cloned()
+            .unwrap_or_else(|| Value::String("minecraft:overworld".into()));
         let (rules, conds, root_rule) = {
-            let mut rc = RuleCompiler::new(&mut builder, &mut interner, &biomes.names, root_random, min_y, height);
-            let root = rc
-                .rule(&Value::String(mat_rule_name.to_string()))
-                .expect("material rule compiles");
+            let mut rc = RuleCompiler::new(&mut builder, &mut interner, &biomes.names, root_random, noise_min_y, noise_height);
+            let root = rc.rule(&mat_rule_val)?;
             (rc.rules, rc.conds, root)
         };
 
@@ -708,7 +903,7 @@ impl Overworld {
             },
             sea: FluidStatus {
                 level: sea_level,
-                state: ids.water,
+                state: default_fluid,
             },
             sea_level,
         };
@@ -738,32 +933,24 @@ impl Overworld {
         let climate_y_free = [router.temperature, router.vegetation, router.continents, router.erosion, router.depth, router.ridges]
             .map(|r| tree.y_free(r));
         let rule_meta = compute_rule_meta(&rules, &conds);
-        let prelim_from_surface_grid = tree.is_chunk_surface_from_aquifer(router.preliminary_surface, aquifer.surface_level);
+        let prelim_from_surface_grid = aquifers_enabled
+            && tree.is_chunk_surface_from_aquifer(router.preliminary_surface, aquifer.surface_level);
         let biome_of = |name: &str| biomes.names.iter().position(|n| n == name).map(|i| i as u16);
         let eroded_badlands = biome_of("minecraft:eroded_badlands");
         let frozen_ocean = biome_of("minecraft:frozen_ocean");
         let deep_frozen_ocean = biome_of("minecraft:deep_frozen_ocean");
-        let carver_count = crate::carver::overworld_carvers().len();
-        let mut carver_rng = crate::random::Legacy::new(0);
-        let carver_seeds: Vec<(i64, i64, i64)> = (0..carver_count)
-            .map(|index| {
-                use crate::random::Rng as _;
-                let feature_seed = seed.wrapping_add(index as i64);
-                carver_rng.set_seed(feature_seed);
-                let x_scale = carver_rng.next_long();
-                let z_scale = carver_rng.next_long();
-                (feature_seed, x_scale, z_scale)
-            })
-            .collect();
-        Overworld {
+        let carver_mode = build_carver_mode(seed, &biomes.carver_lists);
+        let spawn_targets = parse_spawn_targets(settings.get("spawn_target"));
+        Ok(Overworld {
             seed,
             tree,
             climate_y_free,
             min_y,
             height,
+            noise_min_y,
+            noise_height,
             sea_level,
             biomes,
-            fixed_biome,
             aquifers_enabled,
             router,
             aquifer,
@@ -780,12 +967,14 @@ impl Overworld {
             interner,
             ids,
             carver_flags,
-            carver_seeds,
+            carver_mode,
             eroded_badlands,
             frozen_ocean,
             deep_frozen_ocean,
+            spawn_targets,
+            flat_base_heights: None,
             climate_grids: std::array::from_fn(|_| RwLock::new((AHashMap::new(), VecDeque::new()))),
-        }
+        })
     }
 
     /// Biome names in bundle order (indices used by `ChunkBlocks::biomes` before palette mapping).
@@ -804,6 +993,18 @@ impl Overworld {
 
     pub fn height(&self) -> i32 {
         self.height
+    }
+
+    pub fn noise_min_y(&self) -> i32 {
+        self.noise_min_y
+    }
+
+    pub fn noise_height(&self) -> i32 {
+        self.noise_height
+    }
+
+    pub fn aquifers_enabled(&self) -> bool {
+        self.aquifers_enabled
     }
 
     pub fn sea_level(&self) -> i32 {
@@ -860,8 +1061,14 @@ impl Overworld {
     }
 
     /// Direct uncached noise-biome index at quart `(qx, qy, qz)` (`BiomeSource.getNoiseBiome`).
-    /// Fast single-point query for structure placement & Stronghold concentric rings.
+    /// Fast single-point query for structure placement, carvers, & Stronghold concentric rings.
     pub fn noise_biome_id(&self, qx: i32, qy: i32, qz: i32) -> u16 {
+        if let Some(b) = self.biomes.sample_non_multi_noise_point(qx, qy, qz, |wx, wy, wz| {
+            let mut s = Samplers { tree: &self.tree, ctx: Ctx::uncached() };
+            s.value(self.router.erosion, wx, wy, wz)
+        }) {
+            return b;
+        }
         let bx = qx << 2;
         let by = qy << 2;
         let bz = qz << 2;
@@ -892,9 +1099,15 @@ impl Overworld {
     /// Batched 2D noise-biome grid at fixed quart `qy` over `qx in qx0..qx0+sx`, `qz in qz0..qz0+sz`.
     /// Indexed as `x + z * sx`. Uses `Samplers::volume` (cached/vectorized) — ~20x faster than scalar sampling.
     pub fn noise_biomes_2d_grid(&self, qx0: i32, qy: i32, qz0: i32, sx: i32, sz: i32) -> Vec<u16> {
-        let vol = Vol::with_step(sx, 1, sz, qx0 << 2, qy << 2, qz0 << 2, 4, 4, 4);
-        let n = vol.size();
+        let n = (sx * sz) as usize;
         let mut s = self.take_samplers();
+        if let Some(out) = self.biomes.sample_non_multi_noise_2d_grid(qx0, qy, qz0, sx, sz, |wx, wy, wz| {
+            s.value(self.router.erosion, wx, wy, wz)
+        }) {
+            self.put_samplers(s);
+            return out;
+        }
+        let vol = Vol::with_step(sx, 1, sz, qx0 << 2, qy << 2, qz0 << 2, 4, 4, 4);
         let mut t = vec![0.0f32; n];
         let mut h = vec![0.0f32; n];
         let mut c = vec![0.0f32; n];
@@ -925,51 +1138,33 @@ impl Overworld {
         out
     }
 
-    /// Exact vanilla `NoiseBasedChunkGenerator.getBaseHeight` / `iterateNoiseColumn` for a single `(x, z)` column.
-    /// Returns the Y of the first free block above the highest solid (or liquid, for non-ocean-floor heightmaps) block.
+    /// Exact vanilla 26.3 `NoiseBasedChunkGenerator.getBaseHeight` / `iterateNoiseColumn` for a single `(x, z)` column.
+    /// Samples `final_density` over the clamped noise column (works for any cell size: Overworld 4x8, End 8x4, custom).
     pub fn base_height(&self, x: i32, z: i32, kind: crate::feature::heightmap::Kind) -> i32 {
         use crate::feature::heightmap::Kind;
-        let include_fluid = !matches!(kind, Kind::OceanFloorWg | Kind::OceanFloor);
-        // Vanilla cell dimensions in overworld: cellWidth = 4, cellHeight = 8
-        const CW: i32 = 4;
-        const CH: i32 = 8;
-        let cell_x = x.div_euclid(CW);
-        let cell_z = z.div_euclid(CW);
-        let fx = (x - cell_x * CW) as f32 / CW as f32;
-        let fz = (z - cell_z * CW) as f32 / CW as f32;
-        let bx0 = cell_x * CW;
-        let bz0 = cell_z * CW;
-        let min_cy = self.min_y.div_euclid(CH);
-        let cell_count_y = self.height / CH;
-        let mut s = Samplers { tree: &self.tree, ctx: Ctx::uncached() };
-        let corners = |s: &mut Samplers<'_>, by: i32| -> [f32; 4] {
-            [
-                s.value(self.router.final_density, bx0, by, bz0),
-                s.value(self.router.final_density, bx0, by, bz0 + CW),
-                s.value(self.router.final_density, bx0 + CW, by, bz0),
-                s.value(self.router.final_density, bx0 + CW, by, bz0 + CW),
-            ]
-        };
-        let mut top = corners(&mut s, (min_cy + cell_count_y) * CH);
-        for cy in (0..cell_count_y).rev() {
-            let bot = corners(&mut s, (min_cy + cy) * CH);
-            for dy in (0..CH).rev() {
-                let fy = dy as f32 / CH as f32;
-                let y = (min_cy + cy) * CH + dy;
-                // Trilinear interpolation matching vanilla NoiseChunk.lerp3
-                let lerp = |a: f32, b: f32, t: f32| a + t * (b - a);
-                let c00 = lerp(bot[0], top[0], fy);
-                let c01 = lerp(bot[1], top[1], fy);
-                let c10 = lerp(bot[2], top[2], fy);
-                let c11 = lerp(bot[3], top[3], fy);
-                let d = lerp(lerp(c00, c10, fx), lerp(c01, c11, fx), fz);
-                if d > 0.0 || (include_fluid && y < self.sea_level) {
-                    return y + 1;
-                }
-            }
-            top = bot;
+        if let Some(h) = self.flat_base_heights {
+            return h[kind as usize];
         }
-        self.min_y
+        if self.noise_height <= 0 {
+            return self.min_y;
+        }
+        let include_fluid = !matches!(kind, Kind::OceanFloorWg | Kind::OceanFloor);
+        let vol = Vol::new(1, self.noise_height, 1, x, self.noise_min_y, z);
+        let mut s = self.take_samplers();
+        let mut buf = s.ctx.take_buf(vol.size());
+        s.volume(self.router.final_density, &vol, &mut buf);
+        let mut result = self.min_y;
+        for iy in (0..self.noise_height as usize).rev() {
+            let y = self.noise_min_y + iy as i32;
+            let d = buf[iy];
+            if d > 0.0 || (include_fluid && self.global_fluid.compute(y).at(y) != AIR) {
+                result = y + 1;
+                break;
+            }
+        }
+        s.ctx.put_buf(buf);
+        self.put_samplers(s);
+        result
     }
 
     #[inline]
@@ -1050,12 +1245,12 @@ impl Overworld {
         [self.frozen_ocean, self.deep_frozen_ocean]
     }
 
-    pub(crate) fn carver_seeds(&self) -> &[(i64, i64, i64)] {
-        &self.carver_seeds
+    pub(crate) fn carver_mode(&self) -> &CarverMode {
+        &self.carver_mode
     }
 
     /// Evaluates Vanilla 26.3 `NoiseSpawnFinder.getSpawnPositionAndFitness` at `(block_x, block_z)`
-    /// against `OverworldBiomeBuilder.spawnTarget()` (`overworld.json` `spawn_target`).
+    /// against this world's `spawn_target` (or Overworld default if empty).
     pub fn spawn_fitness_at(&self, block_x: i32, block_z: i32) -> i64 {
         let mut samplers = self.take_samplers();
         let fitness = self.eval_spawn_fitness(&mut samplers, block_x, block_z);
@@ -1063,9 +1258,12 @@ impl Overworld {
         fitness
     }
 
-    /// Vanilla 26.3 `NoiseSpawnFinder.findSpawnPosition`: two-pass spiral search around `(0, 0)`
-    /// (`radialSearch(2048, 512)` then `radialSearch(512, 32)`).
+    /// Vanilla 26.3 `NoiseSpawnFinder.findSpawnPosition`: returns `(0, 0)` when `spawn_target` is empty
+    /// (matching `NoiseBasedChunkGenerator.getOrigin`), else two-pass spiral search around `(0, 0)`.
     pub fn find_spawn_position(&self) -> (i32, i32) {
+        if self.spawn_targets.is_empty() {
+            return (0, 0);
+        }
         let mut samplers = self.take_samplers();
         let mut best_loc = (0i32, 0i32);
         let mut best_fit = self.eval_spawn_fitness(&mut samplers, 0, 0);
@@ -1114,15 +1312,22 @@ impl Overworld {
         let e = climate::quantize(samplers.value(self.router.erosion, qx, 0, qz));
         let w = climate::quantize(samplers.value(self.router.ridges, qx, 0, qz));
 
-        // `overworld.json` `spawn_target` (`OverworldBiomeBuilder.spawnTarget()`):
-        // full=[-1.0, 1.0], inland=[-0.11, 1.0], weirdness=[-1.0, -0.16] or [0.16, 1.0].
-        let base = sq(span_dist(-10_000, 10_000, t))
-            .saturating_add(sq(span_dist(-10_000, 10_000, h)))
-            .saturating_add(sq(span_dist(-1_100, 10_000, c)))
-            .saturating_add(sq(span_dist(-10_000, 10_000, e)));
-        let w1 = sq(span_dist(-10_000, -1_600, w));
-        let w2 = sq(span_dist(1_600, 10_000, w));
-        let min_fitness = base.saturating_add(w1.min(w2));
+        let min_fitness = if self.spawn_targets.is_empty() {
+            0i64
+        } else {
+            let mut best = i64::MAX;
+            for tgt in &self.spawn_targets {
+                let f = sq(span_dist(tgt[0].0, tgt[0].1, t))
+                    .saturating_add(sq(span_dist(tgt[1].0, tgt[1].1, h)))
+                    .saturating_add(sq(span_dist(tgt[2].0, tgt[2].1, c)))
+                    .saturating_add(sq(span_dist(tgt[3].0, tgt[3].1, e)))
+                    .saturating_add(sq(span_dist(tgt[4].0, tgt[4].1, w)));
+                if f < best {
+                    best = f;
+                }
+            }
+            best
+        };
 
         let dist_bias = sq(i64::from(block_x)).saturating_add(sq(i64::from(block_z)));
         min_fitness.saturating_mul(2048i64 * 2048i64).saturating_add(dist_bias)
@@ -1141,6 +1346,10 @@ impl Overworld {
         v_step: i32,
         wanted: &[bool],
     ) -> Option<([i32; 3], u16)> {
+        if let Some(b) = self.biomes.fixed_biome() {
+            let clamped_sy = sy.clamp(self.min_y, self.min_y + self.height - 1);
+            return wanted.get(b as usize).copied().unwrap_or(false).then_some(([sx, clamped_sy, sz], b));
+        }
         let h_step = h_step.max(4);
         let v_step = v_step.max(4);
         let steps = radius / h_step;
@@ -1164,6 +1373,11 @@ impl Overworld {
         let mut best: Option<(i64, [i32; 3], u16)> = None;
         let mut hint: Option<u32> = None;
         let sample_col = |samplers: &mut Samplers<'_>, hint: &mut Option<u32>, wx: i32, wz: i32| -> Option<(i32, u16)> {
+            if let Some(bi) = self.biomes.sample_non_multi_noise_point(wx >> 2, clamped_sy >> 2, wz >> 2, |ex, ey, ez| {
+                samplers.value(self.router.erosion, ex, ey, ez)
+            }) {
+                return wanted.get(bi as usize).copied().unwrap_or(false).then_some((clamped_sy, bi));
+            }
             let qx = (wx >> 2) << 2;
             let qz = (wz >> 2) << 2;
             let t = samplers.value(self.router.temperature, qx, 0, qz);
@@ -1171,6 +1385,12 @@ impl Overworld {
             let c = samplers.value(self.router.continents, qx, 0, qz);
             let e = samplers.value(self.router.erosion, qx, 0, qz);
             let w = samplers.value(self.router.ridges, qx, 0, qz);
+            if self.climate_y_free[4] {
+                let d = samplers.value(self.router.depth, qx, 0, qz);
+                let target = Biomes::target(t, h, c, e, d, w);
+                let bi = self.biomes.list.find_with_hint(&target, hint);
+                return wanted.get(bi as usize).copied().unwrap_or(false).then_some((clamped_sy, bi));
+            }
             for &wy in &ys {
                 let qy = (wy >> 2) << 2;
                 let d = samplers.value(self.router.depth, qx, qy, qz);
@@ -1251,8 +1471,20 @@ impl Overworld {
         include_palettes: bool,
         beardifier: Option<&A>,
     ) -> (ChunkBlocks, [u128; 2], Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
+        self.generate_carved_with_heights_and_beardifier_and_blender(cx, cz, tags, include_palettes, beardifier, None)
+    }
+
+    pub(crate) fn generate_carved_with_heights_and_beardifier_and_blender<A: DensityAdjuster>(
+        &self,
+        cx: i32,
+        cz: i32,
+        tags: &crate::feature::region::Tags,
+        include_palettes: bool,
+        beardifier: Option<&A>,
+        blender: Option<Arc<crate::blending::Blender>>,
+    ) -> (ChunkBlocks, [u128; 2], Arc<[i32; 512]>, Box<[i32; 1024]>, i32) {
         let (chunk, _, biome_mask, primed) =
-            self.generate_stages_inner(cx, cz, true, false, include_palettes, Some(tags), beardifier);
+            self.generate_stages_with_blender(cx, cz, true, false, include_palettes, Some(tags), beardifier, blender);
         let (wg, finals, max_ocean) = primed.expect("primed heights");
         (chunk, biome_mask, wg, finals, max_ocean)
     }
@@ -1297,37 +1529,43 @@ impl Overworld {
         blender: Option<Arc<crate::blending::Blender>>,
     ) -> (ChunkBlocks, Option<CarvingMask>, [u128; 2], Option<(Arc<[i32; 512]>, Box<[i32; 1024]>, i32)>) {
         let mut samplers = self.take_samplers();
-        if blender.is_some() {
-            samplers.ctx.attach_samplers(blender, None);
+        let has_blender = blender.is_some();
+        if let Some(ref b) = blender {
+            samplers.ctx.attach_samplers(Some(Arc::clone(b)), None);
         }
-        let full = Vol::new(16, self.height, 16, cx * 16, self.min_y, cz * 16);
+        let noise_min_y = self.noise_min_y;
+        let noise_height = self.noise_height;
+        let noise_max_y = noise_min_y + noise_height - 1;
+        let full = Vol::new(16, noise_height.max(1), 16, cx * 16, noise_min_y, cz * 16);
         let column_count = (self.height as usize) * 256;
         let biome_map = BiomeMap::new(self, cx, cz);
 
         // NoiseChunk: the aquifer prefills its surface-level grid from cached per-chunk surface levels.
         let mut aq = aquifer::Aquifer::new(self, &biome_map, &self.aquifer, &self.global_fluid, self.aquifer_rng, &full);
 
-        // doFill: final density over the whole chunk, then the aquifer picks each block.
+        // doFill: final density over the clamped noise volume, then the aquifer picks each block.
         let mut density = samplers.ctx.take_buf(full.size());
-        samplers.volume(self.router.final_density, &full, &mut density);
-        if let Some(b) = beardifier {
-            if let Some((min_x, min_y, min_z, max_x, max_y, max_z)) = b.affected_box() {
-                let bx0 = (min_x - cx * 16).max(0);
-                let bx1 = (max_x - cx * 16).min(15);
-                let bz0 = (min_z - cz * 16).max(0);
-                let bz1 = (max_z - cz * 16).min(15);
-                let by0 = min_y.max(self.min_y);
-                let by1 = max_y.min(self.min_y + self.height - 1);
-                if bx0 <= bx1 && bz0 <= bz1 && by0 <= by1 {
-                    for z in bz0..=bz1 {
-                        let wz = cz * 16 + z;
-                        for x in bx0..=bx1 {
-                            let wx = cx * 16 + x;
-                            let col_base = full.index(x, 0, z);
-                            for y in by0..=by1 {
-                                let d = b.sample(wx, y, wz);
-                                if d != 0.0 {
-                                    density[col_base + (y - self.min_y) as usize] += d;
+        if noise_height > 0 {
+            samplers.volume(self.router.final_density, &full, &mut density);
+            if let Some(b) = beardifier {
+                if let Some((min_x, b_min_y, min_z, max_x, b_max_y, max_z)) = b.affected_box() {
+                    let bx0 = (min_x - cx * 16).max(0);
+                    let bx1 = (max_x - cx * 16).min(15);
+                    let bz0 = (min_z - cz * 16).max(0);
+                    let bz1 = (max_z - cz * 16).min(15);
+                    let by0 = b_min_y.max(noise_min_y);
+                    let by1 = b_max_y.min(noise_max_y);
+                    if bx0 <= bx1 && bz0 <= bz1 && by0 <= by1 {
+                        for z in bz0..=bz1 {
+                            let wz = cz * 16 + z;
+                            for x in bx0..=bx1 {
+                                let wx = cx * 16 + x;
+                                let col_base = full.index(x, 0, z);
+                                for y in by0..=by1 {
+                                    let d = b.sample(wx, y, wz);
+                                    if d != 0.0 {
+                                        density[col_base + (y - noise_min_y) as usize] += d;
+                                    }
                                 }
                             }
                         }
@@ -1347,133 +1585,148 @@ impl Overworld {
         let mut heights = [self.min_y; 256];
         let lava_y = (-54).min(self.sea_level);
         let min_y = self.min_y;
-        let max_y = min_y + self.height - 1;
         let stone = self.ids.stone.0;
         let water = self.global_fluid.sea.state.0;
+        let has_sea_fluid = self.global_fluid.sea.state != AIR;
         let lava = self.ids.lava.0;
         let h_usize = self.height as usize;
+        let nh_usize = noise_height as usize;
+        let y_shift = (noise_min_y - min_y).max(0) as usize;
         #[cfg(target_arch = "x86_64")]
         let avx2 = crate::noise::has_avx2();
 
-        for z in 0..16 {
-            for x in 0..16 {
-                let col = (x * 16 + z) as usize;
-                let col_base = full.index(x, 0, z);
-                let col_dens = &density[col_base..col_base + h_usize];
-                let xz_off = z as usize * 16 + x as usize;
-                let col_slice = &mut col_blocks[xz_off * h_usize..(xz_off + 1) * h_usize];
-                let wx = cx * 16 + x;
-                let wz = cz * 16 + z;
-                let col_skip = if self.aquifers_enabled { aq.column_skip_y(wx, wz) } else { min_y - 1 };
-                let mut top_y = min_y;
+        if noise_height <= 0 {
+            col_blocks.fill(AIR.0);
+        } else {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let col = (x * 16 + z) as usize;
+                    let col_base = full.index(x, 0, z);
+                    let col_dens = &density[col_base..col_base + nh_usize];
+                    let xz_off = z as usize * 16 + x as usize;
+                    let col_slice = &mut col_blocks[xz_off * h_usize..(xz_off + 1) * h_usize];
+                    if y_shift > 0 {
+                        col_slice[..y_shift].fill(AIR.0);
+                    }
+                    if y_shift + nh_usize < h_usize {
+                        col_slice[y_shift + nh_usize..h_usize].fill(AIR.0);
+                    }
+                    let wx = cx * 16 + x;
+                    let wz = cz * 16 + z;
+                    let col_skip = if self.aquifers_enabled { aq.column_skip_y(wx, wz) } else { noise_min_y - 1 };
+                    let mut top_y = min_y;
 
-                let sky_start = (col_skip.max(self.sea_level - 1) + 1).max(min_y);
-                let sky_rel = (sky_start - min_y).max(0) as usize;
-                if sky_rel < h_usize {
-                    col_slice[sky_rel..h_usize].fill(AIR.0);
-                }
-                let mut y = max_y;
-                while y >= sky_start + 7 {
-                    let rel = (y - min_y) as usize;
-                    #[cfg(target_arch = "x86_64")]
-                    let mask = if avx2 {
-                        unsafe { any_gt_zero_8_avx2(col_dens.as_ptr().add(rel - 7)) }
-                    } else {
-                        let s = &col_dens[rel - 7..=rel];
-                        ((s[0] > 0.0) as u32)
-                            | (((s[1] > 0.0) as u32) << 1)
-                            | (((s[2] > 0.0) as u32) << 2)
-                            | (((s[3] > 0.0) as u32) << 3)
-                            | (((s[4] > 0.0) as u32) << 4)
-                            | (((s[5] > 0.0) as u32) << 5)
-                            | (((s[6] > 0.0) as u32) << 6)
-                            | (((s[7] > 0.0) as u32) << 7)
-                    };
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let mask = {
-                        let s = &col_dens[rel - 7..=rel];
-                        ((s[0] > 0.0) as u32)
-                            | (((s[1] > 0.0) as u32) << 1)
-                            | (((s[2] > 0.0) as u32) << 2)
-                            | (((s[3] > 0.0) as u32) << 3)
-                            | (((s[4] > 0.0) as u32) << 4)
-                            | (((s[5] > 0.0) as u32) << 5)
-                            | (((s[6] > 0.0) as u32) << 6)
-                            | (((s[7] > 0.0) as u32) << 7)
-                    };
-                    if mask != 0 {
-                        for k in 0..8 {
-                            if (mask & (1u32 << (7 - k))) != 0 {
-                                let yy = y - k as i32;
-                                col_slice[rel - k] = stone;
-                                if yy >= top_y {
-                                    top_y = yy + 1;
+                    let sea_top_bound = if has_sea_fluid { self.sea_level - 1 } else { lava_y - 1 };
+                    let sky_start = (col_skip.max(sea_top_bound) + 1).max(noise_min_y);
+                    let sky_nrel = (sky_start - noise_min_y).max(0) as usize;
+                    if sky_nrel < nh_usize {
+                        col_slice[y_shift + sky_nrel..y_shift + nh_usize].fill(AIR.0);
+                    }
+                    let mut y = noise_max_y;
+                    while y >= sky_start + 7 {
+                        let nrel = (y - noise_min_y) as usize;
+                        #[cfg(target_arch = "x86_64")]
+                        let mask = if avx2 {
+                            unsafe { any_gt_zero_8_avx2(col_dens.as_ptr().add(nrel - 7)) }
+                        } else {
+                            let s = &col_dens[nrel - 7..=nrel];
+                            ((s[0] > 0.0) as u32)
+                                | (((s[1] > 0.0) as u32) << 1)
+                                | (((s[2] > 0.0) as u32) << 2)
+                                | (((s[3] > 0.0) as u32) << 3)
+                                | (((s[4] > 0.0) as u32) << 4)
+                                | (((s[5] > 0.0) as u32) << 5)
+                                | (((s[6] > 0.0) as u32) << 6)
+                                | (((s[7] > 0.0) as u32) << 7)
+                        };
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let mask = {
+                            let s = &col_dens[nrel - 7..=nrel];
+                            ((s[0] > 0.0) as u32)
+                                | (((s[1] > 0.0) as u32) << 1)
+                                | (((s[2] > 0.0) as u32) << 2)
+                                | (((s[3] > 0.0) as u32) << 3)
+                                | (((s[4] > 0.0) as u32) << 4)
+                                | (((s[5] > 0.0) as u32) << 5)
+                                | (((s[6] > 0.0) as u32) << 6)
+                                | (((s[7] > 0.0) as u32) << 7)
+                        };
+                        if mask != 0 {
+                            for k in 0..8 {
+                                if (mask & (1u32 << (7 - k))) != 0 {
+                                    let yy = y - k as i32;
+                                    col_slice[y_shift + nrel - k] = stone;
+                                    if yy >= top_y {
+                                        top_y = yy + 1;
+                                    }
+                                }
+                            }
+                        }
+                        y -= 8;
+                    }
+                    while y >= sky_start {
+                        let nrel = (y - noise_min_y) as usize;
+                        if col_dens[nrel] > 0.0 {
+                            col_slice[y_shift + nrel] = stone;
+                            if y >= top_y {
+                                top_y = y + 1;
+                            }
+                        }
+                        y -= 1;
+                    }
+
+                    if has_sea_fluid {
+                        let water_top = (self.sea_level - 1).min(noise_max_y);
+                        let water_bot = (col_skip + 1).max(lava_y).max(noise_min_y);
+                        if water_top >= water_bot {
+                            if water_top >= top_y {
+                                top_y = water_top + 1;
+                            }
+                            let r0 = (water_bot - noise_min_y) as usize;
+                            let r1 = (water_top - noise_min_y) as usize;
+                            for nrel in r0..=r1 {
+                                col_slice[y_shift + nrel] = if col_dens[nrel] > 0.0 { stone } else { water };
+                            }
+                        }
+                    }
+
+                    let mid_top = col_skip.min(noise_max_y);
+                    let mid_bot = lava_y.max(noise_min_y);
+                    if mid_top >= mid_bot {
+                        for y in (mid_bot..=mid_top).rev() {
+                            let nrel = (y - noise_min_y) as usize;
+                            let d = col_dens[nrel];
+                            if d > 0.0 {
+                                col_slice[y_shift + nrel] = stone;
+                                if y >= top_y {
+                                    top_y = y + 1;
+                                }
+                            } else if let Some(st) = aq.compute_substance_mid(self, &mut samplers, wx, y, wz, d as f64) {
+                                col_slice[y_shift + nrel] = st.0;
+                                if st != AIR && y >= top_y {
+                                    top_y = y + 1;
+                                }
+                            } else {
+                                col_slice[y_shift + nrel] = stone;
+                                if y >= top_y {
+                                    top_y = y + 1;
                                 }
                             }
                         }
                     }
-                    y -= 8;
-                }
-                while y >= sky_start {
-                    let rel = (y - min_y) as usize;
-                    if col_dens[rel] > 0.0 {
-                        col_slice[rel] = stone;
-                        if y >= top_y {
-                            top_y = y + 1;
+
+                    let bot_top = (lava_y - 1).min(noise_max_y);
+                    if bot_top >= noise_min_y {
+                        if bot_top >= top_y {
+                            top_y = bot_top + 1;
+                        }
+                        let r1 = (bot_top - noise_min_y) as usize;
+                        for nrel in 0..=r1 {
+                            col_slice[y_shift + nrel] = if col_dens[nrel] > 0.0 { stone } else { lava };
                         }
                     }
-                    y -= 1;
+                    heights[col] = top_y;
                 }
-
-                let water_top = (self.sea_level - 1).min(max_y);
-                let water_bot = (col_skip + 1).max(lava_y).max(min_y);
-                if water_top >= water_bot {
-                    if water_top >= top_y {
-                        top_y = water_top + 1;
-                    }
-                    let r0 = (water_bot - min_y) as usize;
-                    let r1 = (water_top - min_y) as usize;
-                    for rel in r0..=r1 {
-                        col_slice[rel] = if col_dens[rel] > 0.0 { stone } else { water };
-                    }
-                }
-
-                let mid_top = col_skip.min(max_y);
-                let mid_bot = lava_y.max(min_y);
-                if mid_top >= mid_bot {
-                    for y in (mid_bot..=mid_top).rev() {
-                        let rel = (y - min_y) as usize;
-                        let d = col_dens[rel];
-                        if d > 0.0 {
-                            col_slice[rel] = stone;
-                            if y >= top_y {
-                                top_y = y + 1;
-                            }
-                        } else if let Some(st) = aq.compute_substance_mid(self, &mut samplers, wx, y, wz, d as f64) {
-                            col_slice[rel] = st.0;
-                            if st != AIR && y >= top_y {
-                                top_y = y + 1;
-                            }
-                        } else {
-                            col_slice[rel] = stone;
-                            if y >= top_y {
-                                top_y = y + 1;
-                            }
-                        }
-                    }
-                }
-
-                let bot_top = (lava_y - 1).min(max_y);
-                if bot_top >= min_y {
-                    if bot_top >= top_y {
-                        top_y = bot_top + 1;
-                    }
-                    let r1 = (bot_top - min_y) as usize;
-                    for rel in 0..=r1 {
-                        col_slice[rel] = if col_dens[rel] > 0.0 { stone } else { lava };
-                    }
-                }
-                heights[col] = top_y;
             }
         }
         samplers.ctx.put_buf(density);
@@ -1528,17 +1781,38 @@ impl Overworld {
             samplers.ctx.put_buf(buf);
         }
         drop(aq);
+        if has_blender {
+            samplers.ctx.attach_samplers(None, None);
+        }
         self.put_samplers(samplers);
 
         // Output.
         let mut biomes = vec![0u16; (self.height as usize / 4) * 16];
         let own = &biome_map.climates[4].biomes;
-        let center_biome_mask = biome_map.climates[4].biome_mask;
+        let mut center_biome_mask = biome_map.climates[4].biome_mask;
         let qy_count = self.height / 4;
+        let min_qy = self.min_y / 4;
         for qy in 0..qy_count {
             for qz in 0..4 {
                 for qx in 0..4 {
-                    let b = own[grid_index(qy_count, qx, qy, qz)];
+                    let mut b = own[grid_index(qy_count, qx, qy, qz)];
+                    if let Some(ref bl) = blender {
+                        if let Some(name) = bl.blend_biome(cx * 4 + qx, min_qy + qy, cz * 4 + qz) {
+                            let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                            if let Some(idx) = self.biomes.names.iter().position(|n| {
+                                let ns = n.strip_prefix("minecraft:").unwrap_or(n);
+                                ns == short
+                            }) {
+                                b = idx as u16;
+                                let bit = idx;
+                                if bit < 128 {
+                                    center_biome_mask[0] |= 1u128 << bit;
+                                } else if bit < 256 {
+                                    center_biome_mask[1] |= 1u128 << (bit - 128);
+                                }
+                            }
+                        }
+                    }
                     biomes[((qy * 4 + qz) * 4 + qx) as usize] = b;
                 }
             }
@@ -1553,6 +1827,34 @@ impl Overworld {
         };
         (chunk, mask, center_biome_mask, primed)
     }
+}
+
+fn parse_spawn_targets(v: Option<&Value>) -> Vec<[(i64, i64); 5]> {
+    let Some(arr) = v.and_then(Value::as_array) else { return Vec::new() };
+    let mut out = Vec::with_capacity(arr.len());
+    let parse_span = |obj: &Value, key: &str| -> (i64, i64) {
+        match obj.get(key) {
+            Some(Value::Number(n)) => {
+                let q = climate::quantize(n.as_f64().unwrap_or(0.0) as f32);
+                (q, q)
+            }
+            Some(Value::Array(a)) if a.len() == 2 => (
+                climate::quantize(a[0].as_f64().unwrap_or(0.0) as f32),
+                climate::quantize(a[1].as_f64().unwrap_or(0.0) as f32),
+            ),
+            _ => (-10_000, 10_000),
+        }
+    };
+    for item in arr {
+        out.push([
+            parse_span(item, "temperature"),
+            parse_span(item, "humidity"),
+            parse_span(item, "continentalness"),
+            parse_span(item, "erosion"),
+            parse_span(item, "weirdness"),
+        ]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1621,8 +1923,10 @@ mod y_free_test {
         assert_eq!(cn.height, 384);
         assert_eq!(ca.height, 384);
         assert_eq!(cl.height, 384);
-        assert_eq!(cc.height, 192);
-        assert_eq!(cf.height, 256);
+        assert_eq!(caves.noise_height(), 192);
+        assert_eq!(floating.noise_height(), 256);
+        assert_eq!(cc.height, 384);
+        assert_eq!(cf.height, 384);
         assert_ne!(cn.blocks, ca.blocks, "amplified terrain must differ from normal");
         assert_ne!(cn.blocks, cl.blocks, "large_biomes terrain must differ from normal");
         assert!(cs.biomes.iter().all(|&b| cs.biome_palette[b as usize] == "minecraft:desert"));

@@ -70,8 +70,9 @@ pub struct AquiferRoots {
     pub surface_level: u32,
 }
 
-/// `Aquifer.Config.create` result for one chunk.
+/// `Aquifer.Config.create` result for one chunk (or zero-cost `Aquifer.createDisabled`).
 pub struct Aquifer<'a> {
+    disabled: bool,
     roots: &'a AquiferRoots,
     global: &'a GlobalFluid,
     rng: Positional,
@@ -171,6 +172,40 @@ fn map(value: f64, from_min: f64, from_max: f64, to_min: f64, to_max: f64) -> f6
 }
 
 impl<'a> Aquifer<'a> {
+    /// Zero-cost `Aquifer.createDisabled(globalFluidPicker)` for dimensions without aquifers
+    /// (Nether, End, Caves, FloatingIslands, and custom `noise_settings` omitting `aquifers`).
+    pub(crate) fn disabled(roots: &'a AquiferRoots, global: &'a GlobalFluid, rng: Positional) -> Self {
+        Self {
+            disabled: true,
+            roots,
+            global,
+            rng,
+            lava_state: global.lava.state,
+            min_grid_x: 0,
+            min_grid_y: 0,
+            min_grid_z: 0,
+            grid_size_x: 0,
+            grid_size_z: 0,
+            aquifer_cache: Vec::new(),
+            location_cache: Vec::new(),
+            surf_min_qx: 0,
+            surf_min_qz: 0,
+            surf_sx: 0,
+            surf_sz: 0,
+            surf_grid: Vec::new(),
+            skip_sampling_above_y: i32::MIN,
+            quad_skip_y: [i32::MIN; 4],
+            cached_x: i32::MIN,
+            cached_z: i32::MIN,
+            cached_y_anchor: i32::MIN,
+            cached_y_lo: i32::MAX,
+            cached_y_hi: i32::MIN,
+            cell_idx: [0; 12],
+            cell_y: [0; 12],
+            cell_xz_sq: [0; 12],
+        }
+    }
+
     /// `NoiseBasedAquifer` constructor. `volume` is the chunk's `NoiseChunk` volume; `rng` is
     /// `randomState.getOrCreateRandomFactory("minecraft:aquifer")`.
     pub(crate) fn new(
@@ -181,6 +216,9 @@ impl<'a> Aquifer<'a> {
         rng: Positional,
         volume: &Vol,
     ) -> Self {
+        if !o.aquifers_enabled() {
+            return Self::disabled(roots, global, rng);
+        }
         let min_grid_x = grid_x(volume.mx - 5);
         let max_grid_x = grid_x(volume.max_block_x() - 5) + 1;
         let grid_size_x = max_grid_x - min_grid_x + 1;
@@ -203,6 +241,7 @@ impl<'a> Aquifer<'a> {
         bufs.location_cache.resize(total, EMPTY_LOC);
 
         let mut aq = Aquifer {
+            disabled: false,
             roots,
             global,
             rng,
@@ -361,7 +400,7 @@ impl<'a> Aquifer<'a> {
             return None;
         }
         let global_fluid = self.global.compute(y);
-        if y > self.column_skip_y(x, z) {
+        if self.disabled || y > self.column_skip_y(x, z) {
             return Some(global_fluid.at(y));
         }
         if global_fluid.at(y) == self.lava_state {
@@ -661,6 +700,9 @@ impl<'a> Aquifer<'a> {
 
 impl<'a> Drop for Aquifer<'a> {
     fn drop(&mut self) {
+        if self.disabled {
+            return;
+        }
         let bufs = AquiferBufs {
             aquifer_cache: std::mem::take(&mut self.aquifer_cache),
             location_cache: std::mem::take(&mut self.location_cache),

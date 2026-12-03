@@ -659,6 +659,23 @@ impl PandaBehavior {
         panda_variant_from_genes(self.main_gene, self.hidden_gene)
     }
 
+    #[inline]
+    pub(super) fn stand_up_from_back(&mut self) -> bool {
+        if (self.flags & PANDA_FLAG_ON_BACK) != 0 {
+            self.flags &= !PANDA_FLAG_ON_BACK;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn start_eating(&mut self) {
+        self.flags |= PANDA_FLAG_SIT;
+        self.flags &= !PANDA_FLAG_ON_BACK;
+        self.eat_counter = 1;
+    }
+
     pub(super) fn tick<L: BlockLookup, M: MobQuery>(
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
@@ -669,6 +686,9 @@ impl PandaBehavior {
         }
         if self.eat_counter > 0 {
             self.eat_counter += 1;
+            if self.eat_counter % 4 == 0 {
+                out.sound = Some(("minecraft:entity.panda.eat", 6, 0.5, 1.0));
+            }
             if self.eat_counter > 80 {
                 self.eat_counter = 0;
                 self.flags &= !PANDA_FLAG_SIT;
@@ -685,7 +705,13 @@ impl PandaBehavior {
                 self.sneeze_counter = 0;
                 out.sound = Some(("minecraft:entity.panda.sneeze", 6, 1.0, 1.0));
                 if next_int(ctx.rng, 700) == 0 && ctx.mob_griefing {
-                    out.drop_item = Some(("slime_ball", 1));
+                    let rolled = crate::components::loot_catalog::roll_panda_sneeze(ctx.rng);
+                    let item_name = rolled
+                        .first()
+                        .and_then(|t| rine_data::get().items.get(t.item))
+                        .map(|i| i.name.strip_prefix("minecraft:").unwrap_or(&i.name))
+                        .unwrap_or("slime_ball");
+                    out.drop_item = Some((item_name, 1));
                 }
             }
             return out;
@@ -701,11 +727,48 @@ impl PandaBehavior {
         }
         if (self.flags & PANDA_FLAG_ROLL) != 0 {
             self.roll_ticks += 1;
+            // Exact vanilla `Panda.handleRoll`: forward velocity along yaw + hops at ticks 1, 7, 15, 23.
+            let yaw_rad = (ctx.rot[0] as f64).to_radians();
+            let fx = -yaw_rad.sin() * 0.25;
+            let fz = yaw_rad.cos() * 0.25;
+            ctx.vel[0] = fx;
+            ctx.vel[2] = fz;
+            if matches!(self.roll_ticks, 1 | 7 | 15 | 23) && *ctx.on_ground {
+                ctx.vel[1] = 0.27;
+                *ctx.on_ground = false;
+            }
             if self.roll_ticks > 32 {
                 self.flags &= !PANDA_FLAG_ROLL;
                 self.roll_ticks = 0;
             }
+            out.skip_goals = true;
             return out;
+        }
+        // Vanilla `Panda`: `Worried` pandas shiver/sit during thunderstorms and avoid players/monsters.
+        if gene == PANDA_GENE_WORRIED {
+            if ctx.is_thundering {
+                self.flags |= PANDA_FLAG_SIT;
+                self.unhappy_counter = self.unhappy_counter.max(20);
+                ctx.nav.stop();
+                out.skip_goals = true;
+                return out;
+            }
+            if let Some((p, _)) = ctx.players.nearest_player(*ctx.pos, 8.0, true) {
+                let dx = ctx.pos[0] - p.pos[0];
+                let dz = ctx.pos[2] - p.pos[2];
+                let len = (dx * dx + dz * dz).sqrt().max(1e-3);
+                ctx.nav.move_to(
+                    [(ctx.pos[0] + dx / len * 6.0).floor() as i32, ctx.pos[1].floor() as i32, (ctx.pos[2] + dz / len * 6.0).floor() as i32],
+                    0,
+                    1.3,
+                );
+                out.skip_goals = true;
+                return out;
+            }
+        }
+        // Normal (non-aggressive) panda: clear target after single retaliatory hit once hurt_time cools.
+        if gene != PANDA_GENE_AGGRESSIVE && ctx.target.is_some() && ctx.hurt_time == 0 && ctx.tick % 40 == 0 {
+            *ctx.target = None;
         }
         self.action_cooldown -= 1;
         if self.action_cooldown <= 0 && *ctx.on_ground && !ctx.in_water {

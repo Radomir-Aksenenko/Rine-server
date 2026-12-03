@@ -20,25 +20,38 @@ const FLAG_AMBIENT: u8 = 1;
 const FLAG_VISIBLE: u8 = 2;
 const FLAG_SHOW_ICON: u8 = 4;
 
-// Attribute indices in `SPECS` (verified by unit test `attr_idx_constants_match`).
+// Attribute indices in `SPECS` (all 40 Vanilla 26.3 attributes; verified by unit test `attr_idx_constants_match`).
 pub const ATTR_MAX_HEALTH: usize = 0;
 pub const ATTR_KNOCKBACK_RES: usize = 1;
 pub const ATTR_MOVEMENT_SPEED: usize = 2;
 pub const ATTR_ARMOR: usize = 3;
 pub const ATTR_ARMOR_TOUGHNESS: usize = 4;
 pub const ATTR_MAX_ABSORPTION: usize = 5;
+pub const ATTR_STEP_HEIGHT: usize = 6;
+pub const ATTR_SCALE: usize = 7;
+pub const ATTR_GRAVITY: usize = 8;
 pub const ATTR_SAFE_FALL_DISTANCE: usize = 9;
 pub const ATTR_FALL_DAMAGE_MULT: usize = 10;
+pub const ATTR_JUMP_STRENGTH: usize = 11;
+pub const ATTR_ENTITY_INTERACTION_RANGE: usize = 12;
 pub const ATTR_OXYGEN_BONUS: usize = 13;
 pub const ATTR_BURNING_TIME: usize = 14;
 pub const ATTR_EXPLOSION_KNOCKBACK_RES: usize = 15;
 pub const ATTR_WATER_MOVEMENT_EFFICIENCY: usize = 16;
 pub const ATTR_MOVEMENT_EFFICIENCY: usize = 17;
 pub const ATTR_ATTACK_KNOCKBACK: usize = 18;
+pub const ATTR_CAMERA_DISTANCE: usize = 19;
 pub const ATTR_WAYPOINT_TRANSMIT_RANGE: usize = 20;
+pub const ATTR_BOUNCINESS: usize = 21;
+pub const ATTR_AIR_DRAG_MODIFIER: usize = 22;
+pub const ATTR_FRICTION_MODIFIER: usize = 23;
+pub const ATTR_NAME_TAG_DISTANCE: usize = 24;
+pub const ATTR_BELOW_NAME_DISTANCE: usize = 25;
 pub const ATTR_ATTACK_DAMAGE: usize = 26;
 pub const ATTR_ATTACK_SPEED: usize = 27;
 pub const ATTR_LUCK: usize = 28;
+pub const ATTR_BLOCK_INTERACTION_RANGE: usize = 29;
+pub const ATTR_BLOCK_BREAK_SPEED: usize = 30;
 pub const ATTR_SUBMERGED_MINING_SPEED: usize = 31;
 pub const ATTR_SNEAKING_SPEED: usize = 32;
 pub const ATTR_MINING_EFFICIENCY: usize = 33;
@@ -386,15 +399,68 @@ impl State {
     }
 
     #[inline]
-    fn has_attrs(&self, eid: i32) -> bool {
+    pub fn has_attrs(&self, eid: i32) -> bool {
         self.attrs.contains_key(&eid)
     }
 
-    fn attrs_mut_seeded(&mut self, eid: i32, mob_max_hp: Option<f64>) -> &mut Vec<AttrInst> {
+    /// Fast O(1) lookup of an entity's computed attribute ONLY if it has an explicit attribute map
+    /// (zero allocations; allows mob AI/physics hot paths to pay 0 cost for unmodified mobs while
+    /// honoring `/attribute` & mob-effect overrides on every mob attribute).
+    #[inline]
+    pub fn mob_attr_override(&self, eid: i32, idx: usize) -> Option<f64> {
+        let inst = self.attrs.get(&eid)?.get(idx)?;
+        Some(calc(idx, inst))
+    }
+
+    /// Encodes all non-default or modified syncable attributes of `eid` into one
+    /// `ClientboundUpdateAttributesPacket` (for join / respawn / entity-track bulk sync).
+    pub fn all_synced_attrs_frame(&self, eid: i32) -> Option<Bytes> {
+        let list = self.attrs.get(&eid)?;
+        let mut entries: Vec<(u32, f64, &[Modifier])> = Vec::new();
+        for (idx, inst) in list.iter().enumerate() {
+            if !SPECS[idx].sync {
+                continue;
+            }
+            if (inst.base - SPECS[idx].default).abs() > 1e-9 || !inst.mods.is_empty() {
+                entries.push((attr_holder(idx), inst.base, &inst.mods));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        Some(out::frame_packet(C_UPDATE_ATTRIBUTES, |b| {
+            b.w_varint(eid);
+            b.w_varint(entries.len() as i32);
+            for (h, base, mods) in entries {
+                b.w_varint(h as i32);
+                b.w_f64(base);
+                b.w_varint(mods.len() as i32);
+                for m in mods {
+                    b.w_str(&m.id);
+                    b.w_f64(m.amount);
+                    b.w_varint(m.op as i32);
+                }
+            }
+        }))
+    }
+
+    fn attrs_mut_seeded(&mut self, eid: i32, mob_seed: Option<&MobAttrSeed>) -> &mut Vec<AttrInst> {
         self.attrs.entry(eid).or_insert_with(|| {
             let mut list: Vec<AttrInst> = SPECS.iter().map(|s| AttrInst { base: s.default, mods: Vec::new() }).collect();
-            if let Some(hp) = mob_max_hp {
-                list[ATTR_MAX_HEALTH].base = hp;
+            if let Some(s) = mob_seed {
+                list[ATTR_MAX_HEALTH].base = s.max_health;
+                list[ATTR_MOVEMENT_SPEED].base = s.movement_speed;
+                list[ATTR_ATTACK_DAMAGE].base = s.attack_damage;
+                list[ATTR_ARMOR].base = s.armor;
+                list[ATTR_KNOCKBACK_RES].base = s.knockback_resistance;
+                list[ATTR_FOLLOW_RANGE].base = s.follow_range;
+                list[ATTR_FLYING_SPEED].base = s.flying_speed;
+                list[ATTR_SAFE_FALL_DISTANCE].base = s.safe_fall_distance;
+                list[ATTR_TEMPT_RANGE].base = s.tempt_range;
+                list[ATTR_SPAWN_REINFORCEMENTS].base = s.spawn_reinforcements;
+                // Vanilla `Attributes.java`: non-player entities default waypoint ranges to 0.0.
+                list[ATTR_WAYPOINT_TRANSMIT_RANGE].base = 0.0;
+                list[ATTR_WAYPOINT_RECEIVE_RANGE].base = 0.0;
             }
             list
         })
@@ -1162,16 +1228,20 @@ fn to_viewers(g: &mut Game, eid: i32, f: Bytes) {
     }
 }
 
-/// Re-sends all active mob effects to player `slot` (used after `C_RESPAWN` dimension transitions).
+/// Re-sends all active mob effects and non-default synced attributes to player `slot`
+/// (used after join, `C_RESPAWN` dimension transitions, and death respawn).
 pub fn resend_active(g: &mut Game, slot: usize) {
     let Some(eid) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid) else { return };
-    let frames: Vec<Bytes> = g
+    let mut frames: Vec<Bytes> = g
         .cs
         .effect
         .active_effects(eid)
         .iter()
         .map(|e| effect_pkt(eid, holder("minecraft:mob_effect", &e.id), e))
         .collect();
+    if let Some(attr_f) = g.cs.effect.all_synced_attrs_frame(eid) {
+        frames.push(attr_f);
+    }
     if let Some(p) = g.player(slot) {
         p.out.extend(frames);
     }
@@ -1380,11 +1450,14 @@ pub fn add_effect(g: &mut Game, eid: i32, mut new: Effect) -> bool {
             if meta_dirty {
                 crate::game::track::flags_changed(g, slot);
             }
-            let eff_mask = g.cs.effect.active_effects(eid).iter().fold(0u64, |acc, ef| {
+            let mut eff_mask = 0u64;
+            let mut active_list: Vec<(u16, i32, i32)> = Vec::new();
+            for ef in g.cs.effect.active_effects(eid) {
                 let id = holder("minecraft:mob_effect", &ef.id);
-                if id < 64 { acc | (1u64 << id) } else { acc }
-            });
-            g.check_effects_changed_advancements(slot, eff_mask);
+                if id < 64 { eff_mask |= 1u64 << id; }
+                active_list.push((id as u16, ef.amp, ef.dur));
+            }
+            g.check_effects_changed_ctx_advancements(slot, eff_mask, &active_list, None);
         }
     }
     changed
@@ -1612,17 +1685,45 @@ fn attr_holder(idx: usize) -> u32 {
     holder("minecraft:attribute", &format!("minecraft:{}", SPECS[idx].name))
 }
 
-/// Attribute instances of an entity, created at the defaults (seeding mob max_health).
+struct MobAttrSeed {
+    max_health: f64,
+    movement_speed: f64,
+    attack_damage: f64,
+    armor: f64,
+    knockback_resistance: f64,
+    follow_range: f64,
+    flying_speed: f64,
+    safe_fall_distance: f64,
+    tempt_range: f64,
+    spawn_reinforcements: f64,
+}
+
+/// Attribute instances of an entity, created at defaults (seeding all mob profile attributes).
 fn attrs_mut(g: &mut Game, eid: i32) -> &mut Vec<AttrInst> {
-    let mob_max_hp = if !g.cs.effect.has_attrs(eid) {
+    let mob_seed = if !g.cs.effect.has_attrs(eid) {
         g.entities.get(eid).and_then(|e| match &e.kind {
-            crate::game::entity::Kind::Mob(m) => Some(m.max_health as f64),
+            crate::game::entity::Kind::Mob(m) => {
+                let p = crate::game::entity::ai::mobs::profile(e.ty);
+                let spawn_reinf = m.behavior.zombie_reinforcement_chance() as f64;
+                Some(MobAttrSeed {
+                    max_health: m.max_health as f64,
+                    movement_speed: p.movement_speed as f64,
+                    attack_damage: p.attack_damage as f64,
+                    armor: p.armor as f64,
+                    knockback_resistance: p.knockback_resistance as f64,
+                    follow_range: p.follow_range as f64,
+                    flying_speed: p.flying_speed as f64,
+                    safe_fall_distance: p.safe_fall_dist as f64,
+                    tempt_range: 10.0,
+                    spawn_reinforcements: spawn_reinf,
+                })
+            }
             _ => None,
         })
     } else {
         None
     };
-    g.cs.effect.attrs_mut_seeded(eid, mob_max_hp)
+    g.cs.effect.attrs_mut_seeded(eid, mob_seed.as_ref())
 }
 
 /// Vanilla `LivingEntity.onAttributeUpdated`: clamps `health`/`absorption` when
@@ -1665,6 +1766,63 @@ fn on_attribute_updated(g: &mut Game, eid: i32, idx: usize) {
                 }
                 if changed {
                     crate::game::track::flags_changed(g, slot);
+                }
+            }
+        }
+        ATTR_SCALE
+        | ATTR_MOVEMENT_SPEED
+        | ATTR_FLYING_SPEED
+        | ATTR_FOLLOW_RANGE
+        | ATTR_ATTACK_DAMAGE
+        | ATTR_ATTACK_KNOCKBACK
+        | ATTR_ARMOR
+        | ATTR_ARMOR_TOUGHNESS
+        | ATTR_KNOCKBACK_RES
+        | ATTR_SAFE_FALL_DISTANCE
+        | ATTR_FALL_DAMAGE_MULT
+        | ATTR_BURNING_TIME
+        | ATTR_GRAVITY
+        | ATTR_STEP_HEIGHT
+        | ATTR_JUMP_STRENGTH
+        | ATTR_TEMPT_RANGE
+        | ATTR_WATER_MOVEMENT_EFFICIENCY
+        | ATTR_MOVEMENT_EFFICIENCY
+        | ATTR_BOUNCINESS
+        | ATTR_AIR_DRAG_MODIFIER
+        | ATTR_FRICTION_MODIFIER
+        | ATTR_SPAWN_REINFORCEMENTS => {
+            let val = g.cs.effect.attr_value(eid, idx);
+            if let Some(slot_idx) = g.entities.slot_of(eid) {
+                if let crate::game::entity::Kind::Mob(m) = &mut g.entities.list[slot_idx].kind {
+                    let ov = m.attr_overrides_mut();
+                    match idx {
+                        ATTR_SCALE => ov.scale = (val as f32).clamp(0.0625, 16.0),
+                        ATTR_MOVEMENT_SPEED => ov.movement_speed = Some(val as f32),
+                        ATTR_FLYING_SPEED => ov.flying_speed = Some(val as f32),
+                        ATTR_FOLLOW_RANGE => ov.follow_range = Some(val as f32),
+                        ATTR_ATTACK_DAMAGE => ov.attack_damage = Some(val as f32),
+                        ATTR_ATTACK_KNOCKBACK => ov.attack_knockback = val as f32,
+                        ATTR_ARMOR => ov.armor = Some(val as f32),
+                        ATTR_ARMOR_TOUGHNESS => ov.armor_toughness = val as f32,
+                        ATTR_KNOCKBACK_RES => ov.knockback_resistance = Some(val as f32),
+                        ATTR_SAFE_FALL_DISTANCE => ov.safe_fall_distance = Some(val as f32),
+                        ATTR_FALL_DAMAGE_MULT => ov.fall_damage_multiplier = val as f32,
+                        ATTR_BURNING_TIME => ov.burning_time = val as f32,
+                        ATTR_GRAVITY => ov.gravity = val,
+                        ATTR_STEP_HEIGHT => ov.step_height = Some(val as f32),
+                        ATTR_JUMP_STRENGTH => ov.jump_strength = val,
+                        ATTR_TEMPT_RANGE => ov.tempt_range = Some(val as f32),
+                        ATTR_WATER_MOVEMENT_EFFICIENCY => ov.water_movement_efficiency = val as f32,
+                        ATTR_MOVEMENT_EFFICIENCY => ov.movement_efficiency = val as f32,
+                        ATTR_BOUNCINESS => ov.bounciness = val as f32,
+                        ATTR_AIR_DRAG_MODIFIER => ov.air_drag_modifier = val as f32,
+                        ATTR_FRICTION_MODIFIER => ov.friction_modifier = val as f32,
+                        ATTR_SPAWN_REINFORCEMENTS => {
+                            ov.spawn_reinforcements = Some(val as f32);
+                            m.behavior.set_zombie_reinforcement_chance(val as f32);
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1837,157 +1995,5 @@ fn mod_get(x: &mut Ctx, scale: f64) -> CmdResult<i32> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn attr_idx_constants_match_specs() {
-        assert_eq!(SPECS[ATTR_MAX_HEALTH].name, "max_health");
-        assert_eq!(SPECS[ATTR_KNOCKBACK_RES].name, "knockback_resistance");
-        assert_eq!(SPECS[ATTR_MOVEMENT_SPEED].name, "movement_speed");
-        assert_eq!(SPECS[ATTR_ARMOR].name, "armor");
-        assert_eq!(SPECS[ATTR_ARMOR_TOUGHNESS].name, "armor_toughness");
-        assert_eq!(SPECS[ATTR_MAX_ABSORPTION].name, "max_absorption");
-        assert_eq!(SPECS[ATTR_SAFE_FALL_DISTANCE].name, "safe_fall_distance");
-        assert_eq!(SPECS[ATTR_FALL_DAMAGE_MULT].name, "fall_damage_multiplier");
-        assert_eq!(SPECS[ATTR_OXYGEN_BONUS].name, "oxygen_bonus");
-        assert_eq!(SPECS[ATTR_BURNING_TIME].name, "burning_time");
-        assert_eq!(SPECS[ATTR_EXPLOSION_KNOCKBACK_RES].name, "explosion_knockback_resistance");
-        assert_eq!(SPECS[ATTR_WATER_MOVEMENT_EFFICIENCY].name, "water_movement_efficiency");
-        assert_eq!(SPECS[ATTR_MOVEMENT_EFFICIENCY].name, "movement_efficiency");
-        assert_eq!(SPECS[ATTR_ATTACK_KNOCKBACK].name, "attack_knockback");
-        assert_eq!(SPECS[ATTR_WAYPOINT_TRANSMIT_RANGE].name, "waypoint_transmit_range");
-        assert_eq!(SPECS[ATTR_ATTACK_DAMAGE].name, "attack_damage");
-        assert_eq!(SPECS[ATTR_ATTACK_SPEED].name, "attack_speed");
-        assert_eq!(SPECS[ATTR_LUCK].name, "luck");
-        assert_eq!(SPECS[ATTR_SUBMERGED_MINING_SPEED].name, "submerged_mining_speed");
-        assert_eq!(SPECS[ATTR_SNEAKING_SPEED].name, "sneaking_speed");
-        assert_eq!(SPECS[ATTR_MINING_EFFICIENCY].name, "mining_efficiency");
-        assert_eq!(SPECS[ATTR_SWEEPING_DAMAGE_RATIO].name, "sweeping_damage_ratio");
-        assert_eq!(SPECS[ATTR_WAYPOINT_RECEIVE_RANGE].name, "waypoint_receive_range");
-        assert_eq!(SPECS[ATTR_FLYING_SPEED].name, "flying_speed");
-        assert_eq!(SPECS[ATTR_FOLLOW_RANGE].name, "follow_range");
-        assert_eq!(SPECS[ATTR_SPAWN_REINFORCEMENTS].name, "spawn_reinforcements");
-        assert_eq!(SPECS[ATTR_TEMPT_RANGE].name, "tempt_range");
-    }
-
-    #[test]
-    fn effect_attr_calc_matches_vanilla() {
-        let mut inst = AttrInst { base: SPECS[ATTR_ATTACK_DAMAGE].default, mods: Vec::new() };
-        // Diamond sword (+6) + Strength II (+6)
-        assert!(set_or_clear_mod(&mut inst, "minecraft:base_attack_damage", Some(6.0), 0));
-        assert!(set_or_clear_mod(&mut inst, "minecraft:effect.strength", Some(6.0), 0));
-        assert!((calc(ATTR_ATTACK_DAMAGE, &inst) - 13.0).abs() < 1e-6);
-
-        // Speed II (+40% multiplied_total) on base 0.1
-        let mut spd = AttrInst { base: SPECS[ATTR_MOVEMENT_SPEED].default, mods: Vec::new() };
-        let (_, mid, per, op) = EffectKind::Speed.attr_mod().unwrap();
-        set_or_clear_mod(&mut spd, mid, Some(per * 2.0), op);
-        assert!((calc(ATTR_MOVEMENT_SPEED, &spd) - (0.1f32 as f64) * 1.4).abs() < 1e-6);
-    }
-
-    fn make_effect_game() -> (Game, usize, i32) {
-        rine_data::init();
-        let cfg = crate::config::Config::default();
-        let (new_tx, new_rx) = crossbeam_channel::unbounded();
-        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
-        let shared = std::sync::Arc::new(crate::net::Shared {
-            config: cfg,
-            online: std::sync::atomic::AtomicUsize::new(0),
-            new_players: new_tx,
-            wake: wake_tx,
-            config_frames: Vec::new(),
-        });
-        let mut g = Game::new(shared, new_rx, wake_rx, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
-        let (_in_tx, in_rx) = crossbeam_channel::unbounded();
-        let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
-        let np = crate::net::NewPlayer {
-            name: "EffectTester".into(),
-            uuid: uuid::Uuid::new_v4(),
-            properties: Vec::new(),
-            info: crate::net::ClientInfo::default(),
-            inbound: in_rx,
-            outbound: out_tx,
-            alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            backlog: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            saved: None,
-        };
-        let eid = g.alloc_eid();
-        let p = crate::game::player::Player::new(np, 0, eid, [0.5, 64.0, 0.5], 0, 8);
-        g.by_eid.insert(eid, 0);
-        g.players.push(Some(p));
-        (g, 0, eid)
-    }
-
-    #[test]
-    fn hidden_effect_restores_weaker_longer_on_expiry() {
-        let (mut g, _slot, eid) = make_effect_game();
-        // Speed I for 1200 ticks (60s), then Speed II for 10 ticks (0.5s)
-        assert!(add_effect(&mut g, eid, Effect::new("minecraft:speed", 1200, 0, false, true, true)));
-        assert!(add_effect(&mut g, eid, Effect::new("minecraft:speed", 10, 1, false, true, true)));
-        let active = &g.cs.effect.active_effects(eid)[0];
-        assert_eq!(active.amp, 1);
-        assert_eq!(active.dur, 10);
-        assert!(active.hidden.is_some());
-
-        // Tick 10 times: Speed II expires and downgrades to Speed I with 1190 ticks left!
-        for _ in 0..10 {
-            g.tick += 1;
-            tick(&mut g);
-        }
-        let active = &g.cs.effect.active_effects(eid)[0];
-        assert_eq!(active.amp, 0, "must restore weaker Speed I");
-        assert_eq!(active.dur, 1190, "hidden effect must tick down in parallel");
-        assert!((g.cs.effect.attr_value(eid, ATTR_MOVEMENT_SPEED) - (0.1f32 as f64) * 1.2).abs() < 1e-6);
-    }
-
-    #[test]
-    fn attribute_clamp_sprinting_omen_and_undead_mob_effects() {
-        let (mut g, slot, eid) = make_effect_game();
-        // Lower max_health to 10 -> clamps player health from 20 to 10 and sends C_SET_HEALTH
-        attrs_mut(&mut g, eid)[ATTR_MAX_HEALTH].base = 10.0;
-        on_attribute_updated(&mut g, eid, ATTR_MAX_HEALTH);
-        assert_eq!(g.player(slot).unwrap().health, 10.0);
-
-        // set_sprinting_mod toggles +30% movement_speed
-        set_sprinting_mod(&mut g, slot, true);
-        assert!((g.cs.effect.attr_value(eid, ATTR_MOVEMENT_SPEED) - (0.1f32 as f64) * 1.3).abs() < 1e-6);
-        set_sprinting_mod(&mut g, slot, false);
-        assert!((g.cs.effect.attr_value(eid, ATTR_MOVEMENT_SPEED) - (0.1f32 as f64)).abs() < 1e-6);
-
-        // Omen effects define `withSoundOnAdded`
-        assert_eq!(EffectKind::BadOmen.added_sound(), Some("minecraft:entity.player.apply_effect.bad_omen"));
-        assert_eq!(EffectKind::RaidOmen.added_sound(), Some("minecraft:entity.player.apply_effect.raid_omen"));
-        assert_eq!(EffectKind::TrialOmen.added_sound(), Some("minecraft:entity.player.apply_effect.trial_omen"));
-        g.player(slot).unwrap().out.clear();
-        assert!(add_effect(&mut g, eid, Effect::new("minecraft:bad_omen", 200, 0, false, true, true)));
-        assert!(g.player(slot).unwrap().out.len() >= 2, "bad_omen should emit effect packet + sound");
-
-        // Undead mob (`zombie`) is living and inverts InstantHealth (damages by 6) / InstantDamage (heals by 4)
-        let zombie_ty = rine_data::get().entities.id("zombie").unwrap() as u16;
-        let zeid = crate::game::entity::spawn_mob(&mut g, zombie_ty, [2.0, 64.0, 0.5]);
-        assert!(living(&g, zeid));
-        let hp0 = match &g.entities.get(zeid).unwrap().kind {
-            crate::game::entity::Kind::Mob(m) => m.health,
-            _ => unreachable!(),
-        };
-        assert!(add_effect(&mut g, zeid, Effect::new("minecraft:instant_health", 1, 0, false, true, true)));
-        g.tick += 1;
-        tick(&mut g);
-        let hp1 = match &g.entities.get(zeid).unwrap().kind {
-            crate::game::entity::Kind::Mob(m) => m.health,
-            _ => unreachable!(),
-        };
-        assert!(hp1 < hp0, "instant_health must DAMAGE undead zombie (was {hp0}, now {hp1})");
-
-        assert!(add_effect(&mut g, zeid, Effect::new("minecraft:instant_damage", 1, 0, false, true, true)));
-        g.tick += 1;
-        tick(&mut g);
-        let hp2 = match &g.entities.get(zeid).unwrap().kind {
-            crate::game::entity::Kind::Mob(m) => m.health,
-            _ => unreachable!(),
-        };
-        assert!(hp2 > hp1, "instant_damage must HEAL undead zombie (was {hp1}, now {hp2})");
-    }
-}
+#[path = "effect_tests.rs"]
+mod tests;

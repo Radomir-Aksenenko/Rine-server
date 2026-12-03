@@ -53,6 +53,8 @@ pub struct EntityFx {
     pub dragon_breath_clouds: Vec<(i32, rine_world::DimensionId, [f64; 3])>, pub warden_darkness: Vec<(rine_world::DimensionId, [f64; 3])>,
     pub warden_sonic_booms: Vec<(i32, rine_world::DimensionId, [f64; 3], Uuid)>, pub cmdblock_carts: Vec<i32>,
     pub spawner_carts: Vec<(rine_world::DimensionId, [f64; 3], u64)>,
+    pub allay_drops: Vec<(rine_world::DimensionId, Uuid, [i32; 3], u32, u8)>,
+    pub copper_golem_sorts: Vec<(i32, rine_world::DimensionId, [f64; 3])>,
 }
 
 impl EntityFx {
@@ -76,7 +78,8 @@ impl EntityFx {
         self.enter_hives.extend(b.enter_hives); self.piglin_barters.extend(b.piglin_barters);
         self.dragon_breath_clouds.extend(b.dragon_breath_clouds); self.warden_darkness.extend(b.warden_darkness);
         self.warden_sonic_booms.extend(b.warden_sonic_booms); self.cmdblock_carts.extend(b.cmdblock_carts);
-        self.spawner_carts.extend(b.spawner_carts);
+        self.spawner_carts.extend(b.spawner_carts); self.allay_drops.extend(b.allay_drops);
+        self.copper_golem_sorts.extend(b.copper_golem_sorts);
         self
     }
 
@@ -132,6 +135,8 @@ impl EntityFx {
         if let Some(bc) = out.dragon_breath_cloud { self.dragon_breath_clouds.push((eid, dim, bc)); }
         if out.warden_darkness { self.warden_darkness.push((dim, pos)); }
         if let Some(tu) = out.warden_sonic_boom { self.warden_sonic_booms.push((eid, dim, pos, tu)); }
+        if let Some((puuid, nb, item_id, cnt)) = out.allay_drop { self.allay_drops.push((dim, puuid, nb, item_id, cnt)); }
+        if out.copper_golem_sort { self.copper_golem_sorts.push((eid, dim, pos)); }
     }
     pub fn push_boat_tick_out(&mut self, eid: i32, bout: super::super::vehicle::BoatTickOut) {
         if let Some(bt) = bout.bubble_time_changed {
@@ -516,6 +521,27 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                                 h.spawn_item_at([pos[0], pos[1] + 0.3, pos[2]], [0.0, 0.2, 0.0], Stack::new(fl.id, 1), 10);
                             }
                         }
+                    } else if rine_data::get().entities.list.get(at as usize).is_some_and(|e| e.name == "axolotl") {
+                        // Vanilla `Axolotl.onStopAttacking` / `applySupportingEffects`:
+                        // 2400t hunting cooldown + grant Regeneration I & clear Mining Fatigue for players within 20b.
+                        let adim = h.entities().get(attacker_eid).map_or(rine_world::DimensionId::Overworld, |e| e.dim);
+                        if let Some(asi) = h.entities().slot_of(attacker_eid) {
+                            if let Kind::Mob(am) = &mut h.entities_mut().list[asi].kind {
+                                am.behavior.axolotl_on_kill_prey();
+                            }
+                        }
+                        for pslot in 0..h.player_count() {
+                            if let Some(ppos) = h.player_pos_in_dim_if_vulnerable(pslot, adim) {
+                                if dist_sq(ppos, pos) <= 400.0 {
+                                    let existing = h.get_player_effect_rem(pslot, "minecraft:regeneration").map_or(0, |(_, d)| d);
+                                    let dur = super::super::behaviors::aquatic::AxolotlBehavior::supporting_effect_duration(existing);
+                                    h.apply_effect_player(pslot, "minecraft:regeneration", dur, 0, false, true, true);
+                                    if h.has_player_effect(pslot, "minecraft:mining_fatigue") {
+                                        h.remove_player_effect(pslot, "minecraft:mining_fatigue");
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 handle_mob_death(h, target_eid, ty, pos, &mut seed, on_fire, false, slime_sz);
@@ -713,6 +739,10 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
             if hurt_mob_by_idx(h, midx, dmg, crate::game::projectile::arrow_damage_cause(kind), owner_eid, Some(pos)) {
                 if owner_eid != 0 {
                     h.on_player_hurt_mob_proj(owner_eid, vty, kind, dmg);
+                    let died = h.entities().list.get(midx).is_some_and(|e| matches!(&e.kind, Kind::Mob(m) if m.dead));
+                    if died {
+                        h.on_player_arrow_kill_mob(owner_eid, arrow_eid, vty, pos);
+                    }
                 }
                 if owner_eid != 0 && veid != 0 {
                     trigger_mob_thorns(h, veid, owner_eid);
@@ -1390,6 +1420,28 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
                 }
             }
             if target_name == "villager" && ents.list.get(old_ty as usize).is_some_and(|e| e.name == "zombie_villager") {
+                if let Some(u) = cure_starter {
+                    // Vanilla `Villager.onReputationEventFrom(ZOMBIE_VILLAGER_CURED)`:
+                    // cured villager gets MajorPositive(+20) + MinorPositive(+25); peers within 16b get MinorPositive(+25).
+                    if let Some(ni) = h.entities().slot_of(ne) {
+                        if let Kind::Mob(nm) = &mut h.entities_mut().list[ni].kind {
+                            if let Some(m) = nm.merchant.as_deref_mut() {
+                                m.gossips.add(u, crate::trading::GossipType::MajorPositive, 20);
+                                m.gossips.add(u, crate::trading::GossipType::MinorPositive, 25);
+                            }
+                        }
+                    }
+                    let vty = new_ty as u16;
+                    for other in &mut h.entities_mut().list {
+                        if !other.removed && other.dim == dim && other.eid != ne && other.ty == vty && dist_sq(other.pos, pos) <= 256.0 {
+                            if let Kind::Mob(om) = &mut other.kind {
+                                if let Some(m) = om.merchant.as_deref_mut() {
+                                    m.gossips.add(u, crate::trading::GossipType::MinorPositive, 25);
+                                }
+                            }
+                        }
+                    }
+                }
                 h.on_cured_zombie_villager(cure_starter, old_ty, new_ty as u16);
             }
             h.sound_near_dim(dim, snd, 7, pos, 1.0, 1.0);
@@ -1408,7 +1460,7 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     }
 
     for (eid, pos) in fx.villager_works {
-        villager_work_step(h, eid, pos);
+        super::effects_extra::villager_work_step(h, eid, pos);
     }
 
     for (dim, pos, iname, cnt) in fx.mob_drop_items {
@@ -1424,6 +1476,14 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     for (eid, dim, pos) in fx.dragon_breath_clouds { super::potion_fx::spawn_area_effect_cloud_in(h, dim, pos, crate::potion::AreaEffectCloudState::dragon_breath(eid, None)); }
     for (dim, pos) in fx.warden_darkness { super::effects_extra::apply_warden_darkness(h, dim, pos); }
     for (eid, dim, pos, tu) in fx.warden_sonic_booms { super::effects_extra::apply_warden_sonic_boom(h, eid, dim, pos, tu); }
+    for (dim, puuid, nb, item_id, cnt) in fx.allay_drops {
+        if item_id != 0 {
+            h.on_allay_drop_item_on_block(dim, puuid, nb, &Stack::new(item_id, i32::from(cnt.max(1))));
+        }
+    }
+    for (eid, dim, pos) in fx.copper_golem_sorts {
+        h.try_copper_golem_sort(eid, dim, pos);
+    }
     for eid in fx.cmdblock_carts { h.activate_command_block_minecart(eid); }
     for (dim, pos, seed) in fx.spawner_carts { super::effects_extra::spawn_spawner_cart_mob(h, dim, pos, seed); }
 
@@ -1579,124 +1639,6 @@ fn trigger_skeleton_trap<H: EffectHost>(h: &mut H, horse_eid: i32) {
     if let Some(si) = h.entities().slot_of(horse_eid) {
         if let Kind::Mob(m) = &mut h.entities_mut().list[si].kind {
             m.rng = rng;
-        }
-    }
-}
-
-fn villager_work_step<H: EffectHost>(h: &mut H, eid: i32, pos: [f64; 3]) {
-    let Some(si) = h.entities().slot_of(eid) else { return };
-    let (dim, prof, level, villager_xp, job_site, is_trading, is_baby, removed) = {
-        let e = &h.entities().list[si];
-        let Kind::Mob(mob) = &e.kind else { return };
-        let Some(m) = mob.merchant.as_deref() else { return };
-        (e.dim, m.data.prof, m.data.level, m.villager_xp, m.job_site, m.trading_player.is_some(), mob.is_baby, e.removed)
-    };
-    if removed || is_baby || prof == crate::trading::PROF_NITWIT {
-        return;
-    }
-
-    // 1. Validate existing claimed job site; reset novice profession if block broke.
-    let mut valid_site = job_site.filter(|(bp, jdim)| {
-        *jdim == dim && crate::trading::job_site_profession(h.world_block_in(dim, bp[0], bp[1], bp[2])) == Some(prof)
-    });
-    if job_site.is_some() && valid_site.is_none() {
-        let mut reset_prof = false;
-        if let Kind::Mob(mob) = &mut h.entities_mut().list[si].kind {
-            if let Some(m) = mob.merchant.as_deref_mut() {
-                m.job_site = None;
-                if villager_xp == 0 && level <= 1 && !is_trading {
-                    m.data.prof = crate::trading::PROF_NONE;
-                    m.data.level = 1;
-                    m.offers = None;
-                    reset_prof = true;
-                }
-            }
-        }
-        if reset_prof {
-            return;
-        }
-    }
-
-    // 2. Acquire nearest unclaimed workstation within 4 blocks (`AcquirePoi` / `AssignProfessionFromJobSite`).
-    let mut current_prof = prof;
-    if valid_site.is_none() && !is_trading {
-        let (ox, oy, oz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
-        let mut best: Option<([i32; 3], u8, i32)> = None;
-        for dx in -4..=4 {
-            for dz in -4..=4 {
-                for dy in -2..=3 {
-                    let (bx, by, bz) = (ox + dx, oy + dy, oz + dz);
-                    let st = h.world_block_in(dim, bx, by, bz);
-                    let Some(site_prof) = crate::trading::job_site_profession(st) else { continue };
-                    if current_prof != crate::trading::PROF_NONE && site_prof != current_prof {
-                        continue;
-                    }
-                    let claimed = h.entities().list.iter().any(|other| {
-                        other.eid != eid
-                            && !other.removed
-                            && other.dim == dim
-                            && matches!(&other.kind, Kind::Mob(om) if om.merchant.as_deref().and_then(|m| m.job_site) == Some(([bx, by, bz], dim)))
-                    });
-                    if claimed {
-                        continue;
-                    }
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if best.is_none_or(|b| d2 < b.2) {
-                        best = Some(([bx, by, bz], site_prof, d2));
-                    }
-                }
-            }
-        }
-        if let Some((best_bp, new_prof, _)) = best {
-            let mut acquired = false;
-            if let Kind::Mob(mob) = &mut h.entities_mut().list[si].kind {
-                if let Some(m) = mob.merchant.as_deref_mut() {
-                    m.job_site = Some((best_bp, dim));
-                    valid_site = Some((best_bp, dim));
-                    if m.data.prof == crate::trading::PROF_NONE {
-                        m.data.prof = new_prof;
-                        m.data.level = 1;
-                        m.offers = None;
-                        crate::trading::ensure_offers(m, &mut mob.rng, None);
-                        current_prof = new_prof;
-                        acquired = true;
-                    }
-                }
-            }
-            if acquired {
-                h.broadcast_entity_event_trackers(eid, 14);
-                if let Some(snd) = crate::trading::profession_work_sound(current_prof) {
-                    h.sound_near_dim(dim, snd, 7, pos, 1.0, 1.0);
-                }
-            }
-        }
-    }
-
-    // 3. Work & restock during vanilla villager work hours (daytime 2000..=9000).
-    if valid_site.is_some() && current_prof != crate::trading::PROF_NONE && current_prof != crate::trading::PROF_NITWIT {
-        let dt = h.day_time();
-        let tod = dt.rem_euclid(24_000);
-        if (2000..=9000).contains(&tod) {
-            let game_time = h.tick_now() as i64;
-            let day = dt.div_euclid(24_000) + 1;
-            let mut restocked = false;
-            if let Kind::Mob(mob) = &mut h.entities_mut().list[si].kind {
-                if let Some(m) = mob.merchant.as_deref_mut() {
-                    if crate::trading::should_restock(m, game_time, day) {
-                        crate::trading::restock(m, game_time);
-                        crate::trading::ensure_offers(m, &mut mob.rng, None);
-                        restocked = true;
-                    }
-                }
-            }
-            if restocked {
-                if let Some(snd) = crate::trading::profession_work_sound(current_prof) {
-                    h.sound_near_dim(dim, snd, 7, pos, 1.0, 1.0);
-                }
-                if is_trading {
-                    h.refresh_merchant_offers(eid);
-                }
-            }
         }
     }
 }

@@ -383,6 +383,11 @@ impl RegionStore {
         &self.anvil
     }
 
+    /// Configures Vanilla `region-file-compression` and `sync-chunk-writes` for this store.
+    pub fn set_io_options(&self, compression: crate::anvil::RegionCompression, sync_writes: bool) {
+        self.anvil.set_io_options(compression, sync_writes);
+    }
+
     fn legacy_path(&self, p: ChunkPos) -> PathBuf {
         self.root.join(format!("r.{}.{}", p.x >> 5, p.z >> 5)).join(format!("c.{}.{}.bin", p.x, p.z))
     }

@@ -77,22 +77,22 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         S_MOVE_PLAYER_POS => {
             let (x, y, z) = (r.f64()?, r.f64()?, r.f64()?);
             let f = r.u8()?;
-            on_move(g, slot, Some((x, y, z)), None, f & 1 != 0);
+            on_move(g, slot, Some((x, y, z)), None, f & 1 != 0, f & 2 != 0);
         }
         S_MOVE_PLAYER_POS_ROT => {
             let (x, y, z) = (r.f64()?, r.f64()?, r.f64()?);
             let (yaw, pitch) = (r.f32()?, r.f32()?);
             let f = r.u8()?;
-            on_move(g, slot, Some((x, y, z)), Some((yaw, pitch)), f & 1 != 0);
+            on_move(g, slot, Some((x, y, z)), Some((yaw, pitch)), f & 1 != 0, f & 2 != 0);
         }
         S_MOVE_PLAYER_ROT => {
             let (yaw, pitch) = (r.f32()?, r.f32()?);
             let f = r.u8()?;
-            on_move(g, slot, None, Some((yaw, pitch)), f & 1 != 0);
+            on_move(g, slot, None, Some((yaw, pitch)), f & 1 != 0, f & 2 != 0);
         }
         S_MOVE_PLAYER_STATUS_ONLY => {
             let f = r.u8()?;
-            on_move(g, slot, None, None, f & 1 != 0);
+            on_move(g, slot, None, None, f & 1 != 0, f & 2 != 0);
         }
         S_CHUNK_BATCH_RECEIVED => {
             let d = r.f32()?;
@@ -377,9 +377,23 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let pos = r.block_pos()?;
             let face = r.varint()?;
             let (cx, cy, cz) = (r.f32()?, r.f32()?, r.f32()?);
-            let _inside = r.bool()?;
-            let _border = r.bool()?;
+            let inside = r.bool()?;
+            let world_border_hit = r.bool()?;
             let seq = r.varint()?;
+            if world_border_hit {
+                // Vanilla `ServerGamePacketListenerImpl.handleUseItemOn`: if client hit the world border,
+                // verify authoritative server border bounds and resync block state when outside.
+                if let Some((dim, outside)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+                    (p.dim, !super::blocks::dig::within_world_border_in(g, p.dim, pos))
+                }) {
+                    if outside {
+                        let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
+                        if let Some(p) = g.player(slot) { p.send(out::block_update(pos, st)); p.ack_seq = p.ack_seq.max(seq); }
+                        return Ok(());
+                    }
+                }
+            }
+            let _ = inside;
             if let Some((dim, protected)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
                 let sp = rine_protocol::BlockPos::new(g.spawn[0].floor() as i32, g.spawn[1].floor() as i32, g.spawn[2].floor() as i32);
                 (p.dim, crate::net::services::lifecycle::is_under_spawn_protection(p.dim == rine_world::DimensionId::Overworld, !g.ops.is_empty(), g.op_level_of(&p.name) > 0, g.shared.config.spawn_protection, sp, pos))
@@ -571,7 +585,12 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             let target = r.varint()?;
             let hand = r.varint()?;
             let location = out::read_lpvec3(&mut r)?;
-            let _secondary = r.bool()?;
+            let secondary = r.bool()?;
+            // Vanilla `ServerGamePacketListenerImpl.handleInteract`: update shift state before entity dispatch.
+            if let Some(p) = g.player(slot) {
+                p.last_action = Instant::now();
+                p.sneaking = secondary;
+            }
             g.interact_entity(slot, target, hand, location);
         }
         S_PLAYER_COMMAND => {
@@ -1187,7 +1206,14 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
     Ok(())
 }
 
-fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<(f32, f32)>, on_ground: bool) {
+fn on_move(
+    g: &mut Game,
+    slot: usize,
+    pos: Option<(f64, f64, f64)>,
+    rot: Option<(f32, f32)>,
+    on_ground: bool,
+    horizontal_collision: bool,
+) {
     let Some(p) = g.player(slot) else { return };
     p.received_movement_this_tick = true;
     if pos.is_some() {
@@ -1224,6 +1250,7 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
         p.vel = [dx, dy, dz];
         p.pos = [x, y, z];
         p.on_ground = on_ground;
+        p.horizontal_collision = horizontal_collision;
         // vanilla doCheckFallDamage: the client's move and onGround drive the fall
         super::survival::check_fall(g, slot, dy, on_ground);
         if on_ground || moved_block {
@@ -1255,6 +1282,7 @@ fn on_move(g: &mut Game, slot: usize, pos: Option<(f64, f64, f64)>, rot: Option<
         p.pitch = pitch.clamp(-90.0, 90.0);
     }
     p.on_ground = on_ground;
+    p.horizontal_collision = horizontal_collision;
     if on_ground && p.fall_flying {
         p.fall_flying = false;
         p.fall_flying_ticks = 0;

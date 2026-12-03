@@ -17,7 +17,7 @@ use crate::out;
 pub const AXOLOTL_MAX_AIR: i16 = 6000;
 
 #[derive(Clone, Debug)]
-pub(super) struct AxolotlBehavior {
+pub struct AxolotlBehavior {
     play_dead_ticks: i32,
     from_bucket: bool,
     hunting_cooldown: i32,
@@ -93,9 +93,9 @@ impl AxolotlBehavior {
             self.hunting_cooldown -= 1;
         }
 
-        // Vanilla `Axolotl.handleAirSupply`: 6000 ticks out of water before dry-out damage (2.0 HP).
+        // Vanilla `Axolotl.handleAirSupply`: 6000 ticks out of water/rain before dry-out damage (2.0 HP).
         if !ctx.no_ai {
-            if ctx.in_water {
+            if ctx.in_water || ctx.in_rain_or_snow {
                 *ctx.air_supply = AXOLOTL_MAX_AIR;
             } else {
                 *ctx.air_supply = (*ctx.air_supply - 1).max(-20);
@@ -103,19 +103,54 @@ impl AxolotlBehavior {
                     *ctx.air_supply = 0;
                     out.hurt_self = Some((2.0, "dry_out"));
                 }
+                // Vanilla `TryFindWater`: steer back toward water within 6 blocks when stranded on land.
+                if !self.is_playing_dead() && ctx.nav.is_done() && ctx.tick % 20 == 0 {
+                    let ox = ctx.pos[0].floor() as i32;
+                    let oy = ctx.pos[1].floor() as i32;
+                    let oz = ctx.pos[2].floor() as i32;
+                    let tb = table();
+                    let mut best: Option<([i32; 3], i32)> = None;
+                    for dx in -6..=6 {
+                        for dz in -6..=6 {
+                            for dy in -2..=1 {
+                                if (tb.flags(ctx.lookup.get_block(ox + dx, oy + dy, oz + dz)) & PT_WATER) != 0 {
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if best.is_none_or(|(_, bd)| d2 < bd) {
+                                        best = Some(([ox + dx, oy + dy, oz + dz], d2));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((wp, _)) = best {
+                        ctx.nav.move_to(wp, 0, 1.0);
+                    }
+                }
             }
         }
 
+        // Cancel play-dead when entering love mode (`Axolotl.setInLove`).
+        if *ctx.in_love > 0 && self.play_dead_ticks > 0 {
+            self.play_dead_ticks = 0;
+        }
         if self.play_dead_ticks > 0 {
             self.play_dead_ticks -= 1;
             ctx.nav.stop();
             *ctx.target = None;
             out.skip_goals = true;
-            if self.play_dead_ticks % 20 == 0 && *ctx.health < ctx.max_health {
-                *ctx.health = (*ctx.health + 1.0).min(ctx.max_health);
-            }
+            // Regeneration I granted in `on_hurt` performs the exact vanilla healing; no extra manual heal.
         }
         out
+    }
+
+    #[inline]
+    pub(super) fn on_kill_prey(&mut self) {
+        self.hunting_cooldown = 2400;
+    }
+
+    #[inline]
+    pub(super) fn is_hunting_cooldown(&self) -> bool {
+        self.hunting_cooldown > 0
     }
 
     /// Vanilla `Axolotl.applySupportingEffects`: returns `(regen_ticks, clear_mining_fatigue)`.
@@ -299,6 +334,7 @@ pub(super) struct FrogBehavior {
     croak_ticks: i32,
     long_jump_cooldown: i32,
     is_pregnant: bool,
+    unreachable_targets: [(i32, u64); 5],
 }
 
 impl FrogBehavior {
@@ -312,6 +348,20 @@ impl FrogBehavior {
             croak_ticks: 0,
             long_jump_cooldown: 100 + next_int(rng, 40),
             is_pregnant: false,
+            unreachable_targets: [(0, 0); 5],
+        }
+    }
+
+    fn is_unreachable(&self, eid: i32, tick: u64) -> bool {
+        self.unreachable_targets.iter().any(|&(e, exp)| e == eid && tick < exp)
+    }
+
+    fn mark_unreachable(&mut self, eid: i32, tick: u64) {
+        let exp = tick.saturating_add(100);
+        if let Some(slot) = self.unreachable_targets.iter_mut().find(|(e, t)| *e == 0 || *e == eid || tick >= *t) {
+            *slot = (eid, exp);
+        } else {
+            self.unreachable_targets[0] = (eid, exp);
         }
     }
 
@@ -353,7 +403,7 @@ impl FrogBehavior {
             return out;
         }
 
-        // Pregnant frog seeks water surface and lays `frogspawn` (`TryLaySpawnOnWaterNearLand`).
+        // Pregnant frog seeks water surface (`TryFindLandNearLiquid` + `TryLaySpawnOnWaterNearLand`).
         if self.is_pregnant {
             let bx = ctx.pos[0].floor() as i32;
             let by = ctx.pos[1].floor() as i32;
@@ -374,6 +424,31 @@ impl FrogBehavior {
                     }
                 }
             }
+            if ctx.nav.is_done() && ctx.tick % 20 == 0 {
+                let mut best: Option<([i32; 3], i32)> = None;
+                for dx in -8..=8 {
+                    for dz in -8..=8 {
+                        if (tb.flags(ctx.lookup.get_block(bx + dx, by - 1, bz + dz)) & PT_WATER) != 0
+                            && ctx.lookup.get_block(bx + dx, by, bz + dz) == 0
+                        {
+                            let d2 = dx * dx + dz * dz;
+                            if best.is_none_or(|(_, bd)| d2 < bd) {
+                                best = Some(([bx + dx, by, bz + dz], d2));
+                            }
+                        }
+                    }
+                }
+                if let Some((wp, _)) = best {
+                    ctx.nav.move_to(wp, 1, 1.0);
+                }
+            }
+        }
+
+        // Interrupt tongue on panic / breeding.
+        if (ctx.hurt_time > 0 || *ctx.in_love > 0) && !matches!(self.tongue_phase, TonguePhase::Idle) {
+            self.tongue_target = None;
+            self.tongue_phase = TonguePhase::Idle;
+            self.pose = POSE_STANDING;
         }
 
         // Exact vanilla `ShootTongue` state machine: MoveToTarget (<1.75 blocks) -> Catch (6t) -> Eat (10t).
@@ -382,19 +457,23 @@ impl FrogBehavior {
                 if self.pose == POSE_LONG_JUMPING && *ctx.on_ground {
                     self.pose = POSE_STANDING;
                 }
-                if let Some((prey, d2)) = ctx.mobs.nearest_matching(*ctx.pos, 10.0, ROLE_SMALL_SLIME, 0, ctx.eid, None) {
-                    self.tongue_target = Some(prey.eid);
-                    self.tongue_phase = TonguePhase::MoveToTarget;
-                    self.tongue_timer = 0;
-                    if d2 > 1.75 * 1.75 {
-                        ctx.nav.move_to(
-                            [prey.pos[0].floor() as i32, prey.pos[1].floor() as i32, prey.pos[2].floor() as i32],
-                            0,
-                            2.0,
-                        );
+                if ctx.hurt_time == 0 && *ctx.in_love == 0 && self.croak_ticks == 0 {
+                    if let Some((prey, d2)) = ctx.mobs.nearest_matching(*ctx.pos, 10.0, ROLE_SMALL_SLIME, 0, ctx.eid, None) {
+                        if !self.is_unreachable(prey.eid, ctx.tick) {
+                            self.tongue_target = Some(prey.eid);
+                            self.tongue_phase = TonguePhase::MoveToTarget;
+                            self.tongue_timer = 0;
+                            if d2 > 1.75 * 1.75 {
+                                ctx.nav.move_to(
+                                    [prey.pos[0].floor() as i32, prey.pos[1].floor() as i32, prey.pos[2].floor() as i32],
+                                    0,
+                                    2.0,
+                                );
+                            }
+                            out.skip_goals = true;
+                            return out;
+                        }
                     }
-                    out.skip_goals = true;
-                    return out;
                 }
             }
             TonguePhase::MoveToTarget => {
@@ -418,6 +497,7 @@ impl FrogBehavior {
                     ctx.nav.stop();
                     out.sound = Some(("minecraft:entity.frog.tongue", 6, 2.0, 1.0));
                 } else if self.tongue_timer > 100 {
+                    self.mark_unreachable(teid, ctx.tick);
                     self.tongue_target = None;
                     self.tongue_phase = TonguePhase::Idle;
                     self.pose = POSE_STANDING;
@@ -467,27 +547,75 @@ impl FrogBehavior {
         }
         if self.croak_cooldown > 0 {
             self.croak_cooldown -= 1;
-        } else if *ctx.on_ground && !ctx.in_water {
+        } else if *ctx.on_ground && !ctx.in_water && *ctx.in_love == 0 {
             self.pose = POSE_CROAKING;
             self.croak_ticks = 40;
+            out.sound = Some(("minecraft:entity.frog.ambient", 6, 1.0, 1.0));
             out.skip_goals = true;
             return out;
         }
 
-        // Periodic long jump (`LongJumpToRandomPos`: cooldown 100-140t).
+        // Targeted ballistic `LongJumpToPreferredBlock` (radius 4, height +-2, prefers lily_pad / big_dripleaf).
         if self.long_jump_cooldown > 0 {
             self.long_jump_cooldown -= 1;
-        } else if *ctx.on_ground && !ctx.in_water {
-            let yaw = next_f32(ctx.rng) * 360.0 - 180.0;
-            let rad = (yaw as f64).to_radians();
-            ctx.rot[0] = yaw;
-            ctx.vel[0] = -rad.sin() * 0.45;
-            ctx.vel[1] = 0.65;
-            ctx.vel[2] = rad.cos() * 0.45;
-            *ctx.on_ground = false;
-            self.pose = POSE_LONG_JUMPING;
-            self.long_jump_cooldown = 100 + next_int(ctx.rng, 40);
-            out.sound = Some(("minecraft:entity.frog.long_jump", 6, 1.0, 1.0));
+        } else if *ctx.on_ground && !ctx.in_water && *ctx.in_love == 0 && ctx.hurt_time == 0 {
+            let ox = ctx.pos[0].floor() as i32;
+            let oy = ctx.pos[1].floor() as i32;
+            let oz = ctx.pos[2].floor() as i32;
+            let tb = table();
+            let blocks = &rine_data::get().blocks;
+            let mut best_target: Option<([f64; 3], bool)> = None;
+            for _ in 0..8 {
+                let dx = next_int(ctx.rng, 9) - 4;
+                let dz = next_int(ctx.rng, 9) - 4;
+                if dx * dx + dz * dz < 4 {
+                    continue;
+                }
+                for dy in (-2..=2).rev() {
+                    let (tx, ty, tz) = (ox + dx, oy + dy, oz + dz);
+                    let here = ctx.lookup.get_block(tx, ty, tz);
+                    let below = ctx.lookup.get_block(tx, ty - 1, tz);
+                    let f_here = tb.flags(here);
+                    let f_below = tb.flags(below);
+                    if (f_here & PT_WATER) != 0 || here != 0 && (f_here & PT_NO_COLLISION) == 0 {
+                        continue;
+                    }
+                    let bname = if below != 0 { blocks.block_of(below).name.as_str() } else { "" };
+                    let hname = if here != 0 { blocks.block_of(here).name.as_str() } else { "" };
+                    let preferred = matches!(bname, "minecraft:lily_pad" | "minecraft:big_dripleaf")
+                        || matches!(hname, "minecraft:lily_pad" | "minecraft:big_dripleaf");
+                    let solid_dry = (f_below & PT_WATER) == 0 && (f_below & PT_NO_COLLISION) == 0 && below != 0;
+                    if preferred || solid_dry {
+                        let cand = [tx as f64 + 0.5, ty as f64, tz as f64 + 0.5];
+                        if preferred || best_target.is_none() {
+                            best_target = Some((cand, preferred));
+                        }
+                        break;
+                    }
+                }
+                if best_target.is_some_and(|(_, pref)| pref) {
+                    break;
+                }
+            }
+            if let Some((tgt, _)) = best_target {
+                let dx = tgt[0] - ctx.pos[0];
+                let dy = tgt[1] - ctx.pos[1];
+                let dz = tgt[2] - ctx.pos[2];
+                let hdist = (dx * dx + dz * dz).sqrt().max(0.5);
+                let vy = (0.55 + dy.max(0.0) * 0.12).clamp(0.45, 0.85);
+                let flight_t = ((vy + (vy * vy + 0.16 * (-dy).max(0.0)).sqrt()) / 0.08).max(8.0);
+                let hspd = (hdist / flight_t * 1.15).clamp(0.25, 0.65);
+                ctx.rot[0] = (dz.atan2(dx).to_degrees() as f32) - 90.0;
+                ctx.vel[0] = (dx / hdist) * hspd;
+                ctx.vel[1] = vy;
+                ctx.vel[2] = (dz / hdist) * hspd;
+                *ctx.on_ground = false;
+                self.pose = POSE_LONG_JUMPING;
+                self.long_jump_cooldown = 100 + next_int(ctx.rng, 40);
+                out.sound = Some(("minecraft:entity.frog.long_jump", 6, 1.0, 1.0));
+            } else {
+                self.long_jump_cooldown = 20;
+            }
         }
         out
     }

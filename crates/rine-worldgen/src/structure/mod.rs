@@ -17,11 +17,16 @@ impl jigsaw::HeightProvider for crate::overworld::Overworld {
     }
     #[inline]
     fn gen_min_y(&self) -> i32 {
-        self.min_y()
+        self.noise_min_y()
     }
     #[inline]
     fn gen_max_y(&self) -> i32 {
-        self.min_y() + self.height() - 1
+        let nh = self.noise_height();
+        if nh > 0 {
+            self.noise_min_y() + nh - 1
+        } else {
+            self.min_y() + self.height() - 1
+        }
     }
 }
 

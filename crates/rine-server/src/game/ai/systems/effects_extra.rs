@@ -300,3 +300,323 @@ pub(super) fn spawn_spawner_cart_mob<H: EffectHost>(h: &mut H, dim: DimensionId,
         h.spawn_mob_in_dim(dim, pig_ty as u16, sp);
     }
 }
+
+pub(super) fn villager_work_step<H: EffectHost>(h: &mut H, eid: i32, pos: [f64; 3]) {
+    let Some(si) = h.entities().slot_of(eid) else { return };
+    let (dim, prof, level, villager_xp, job_site, is_trading, is_baby, removed) = {
+        let e = &h.entities().list[si];
+        let Kind::Mob(mob) = &e.kind else { return };
+        let Some(m) = mob.merchant.as_deref() else { return };
+        (e.dim, m.data.prof, m.data.level, m.villager_xp, m.job_site, m.trading_player.is_some(), mob.is_baby, e.removed)
+    };
+    if removed || is_baby || prof == crate::trading::PROF_NITWIT {
+        return;
+    }
+
+    // 1. Validate existing claimed job site; reset novice profession if block broke.
+    let mut valid_site = job_site.filter(|(bp, jdim)| {
+        *jdim == dim && crate::trading::job_site_profession(h.world_block_in(dim, bp[0], bp[1], bp[2])) == Some(prof)
+    });
+    if job_site.is_some() && valid_site.is_none() {
+        let mut reset_prof = false;
+        if let Kind::Mob(mob) = &mut h.entities_mut().list[si].kind {
+            if let Some(m) = mob.merchant.as_deref_mut() {
+                m.job_site = None;
+                if villager_xp == 0 && level <= 1 && !is_trading {
+                    m.data.prof = crate::trading::PROF_NONE;
+                    m.data.level = 1;
+                    m.offers = None;
+                    reset_prof = true;
+                }
+            }
+        }
+        if reset_prof {
+            return;
+        }
+    }
+
+    // 2. Acquire nearest unclaimed workstation within 4 blocks (`AcquirePoi` / `AssignProfessionFromJobSite`).
+    let mut current_prof = prof;
+    if valid_site.is_none() && !is_trading {
+        let (ox, oy, oz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+        let mut best: Option<([i32; 3], u8, i32)> = None;
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                for dy in -2..=3 {
+                    let (bx, by, bz) = (ox + dx, oy + dy, oz + dz);
+                    let st = h.world_block_in(dim, bx, by, bz);
+                    let Some(site_prof) = crate::trading::job_site_profession(st) else { continue };
+                    if current_prof != crate::trading::PROF_NONE && site_prof != current_prof {
+                        continue;
+                    }
+                    let claimed = h.entities().list.iter().any(|other| {
+                        other.eid != eid
+                            && !other.removed
+                            && other.dim == dim
+                            && matches!(&other.kind, Kind::Mob(om) if om.merchant.as_deref().and_then(|m| m.job_site) == Some(([bx, by, bz], dim)))
+                    });
+                    if claimed {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if best.is_none_or(|b| d2 < b.2) {
+                        best = Some(([bx, by, bz], site_prof, d2));
+                    }
+                }
+            }
+        }
+        if let Some((best_bp, new_prof, _)) = best {
+            let mut acquired = false;
+            if let Kind::Mob(mob) = &mut h.entities_mut().list[si].kind {
+                if let Some(m) = mob.merchant.as_deref_mut() {
+                    m.job_site = Some((best_bp, dim));
+                    valid_site = Some((best_bp, dim));
+                    if m.data.prof == crate::trading::PROF_NONE {
+                        m.data.prof = new_prof;
+                        m.data.level = 1;
+                        m.offers = None;
+                        crate::trading::ensure_offers(m, &mut mob.rng, None);
+                        current_prof = new_prof;
+                        acquired = true;
+                    }
+                }
+            }
+            if acquired {
+                h.broadcast_entity_event_trackers(eid, 14);
+                if let Some(snd) = crate::trading::profession_work_sound(current_prof) {
+                    h.sound_near_dim(dim, snd, 7, pos, 1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    // 3. Work & restock during vanilla villager work hours (daytime 2000..=9000).
+    if valid_site.is_some() && current_prof != crate::trading::PROF_NONE && current_prof != crate::trading::PROF_NITWIT {
+        let dt = h.day_time();
+        let tod = dt.rem_euclid(24_000);
+        if (2000..=9000).contains(&tod) {
+            let game_time = h.tick_now() as i64;
+            let day = dt.div_euclid(24_000) + 1;
+            let mut restocked = false;
+            if let Kind::Mob(mob) = &mut h.entities_mut().list[si].kind {
+                if let Some(m) = mob.merchant.as_deref_mut() {
+                    if crate::trading::should_restock(m, game_time, day) {
+                        crate::trading::restock(m, game_time);
+                        crate::trading::ensure_offers(m, &mut mob.rng, None);
+                        restocked = true;
+                    }
+                }
+            }
+            if restocked {
+                if let Some(snd) = crate::trading::profession_work_sound(current_prof) {
+                    h.sound_near_dim(dim, snd, 7, pos, 1.0, 1.0);
+                }
+                if is_trading {
+                    h.refresh_merchant_offers(eid);
+                }
+            }
+        }
+    }
+
+    // 4. Villager gossip sharing (`GossipContainer::transfer_from`), food sharing, breeding, and Hero of the Village gifts.
+    let now_tick = h.tick_now() as i64;
+    let can_gossip = h.entities().list.get(si).is_some_and(|e| {
+        matches!(&e.kind, Kind::Mob(m) if m.behavior.villager_can_gossip(now_tick))
+    });
+    if can_gossip {
+        let vty = h.entities().list[si].ty;
+        let peer_idx = h.entities().list.iter().enumerate().find_map(|(i, other)| {
+            (i != si && !other.removed && other.dim == dim && other.ty == vty && dist_sq(other.pos, pos) <= 25.0)
+                .then_some(i)
+        });
+        if let Some(pi) = peer_idx {
+            let (g_self, g_peer, mut rng_s, mut rng_p) = {
+                let g1 = match &h.entities().list[si].kind {
+                    Kind::Mob(m) => m.merchant.as_deref().map(|mc| (mc.gossips.clone(), m.rng)),
+                    _ => None,
+                };
+                let g2 = match &h.entities().list[pi].kind {
+                    Kind::Mob(m) => m.merchant.as_deref().map(|mc| (mc.gossips.clone(), m.rng)),
+                    _ => None,
+                };
+                match (g1, g2) {
+                    (Some((a, ra)), Some((b, rb))) => (Some(a), Some(b), ra, rb),
+                    _ => (None, None, 1, 1),
+                }
+            };
+            if let (Some(mut gs), Some(mut gp)) = (g_self, g_peer) {
+                let gs_snap = gs.clone();
+                let gp_snap = gp.clone();
+                gs.transfer_from(&gp_snap, &mut rng_s, 5);
+                gp.transfer_from(&gs_snap, &mut rng_p, 5);
+                if let Kind::Mob(m) = &mut h.entities_mut().list[si].kind {
+                    if let Some(mc) = m.merchant.as_deref_mut() { mc.gossips = gs; }
+                    m.rng = rng_s;
+                    m.behavior.villager_mark_gossiped(now_tick);
+                }
+                if let Kind::Mob(m) = &mut h.entities_mut().list[pi].kind {
+                    if let Some(mc) = m.merchant.as_deref_mut() { mc.gossips = gp; }
+                    m.rng = rng_p;
+                    m.behavior.villager_mark_gossiped(now_tick);
+                }
+            }
+        }
+    }
+
+    // 4b. Food sharing (`excess >= 24` -> hungry peer `< 12`) & VillagerMakeLove breeding (`both >= 12` + unclaimed bed).
+    {
+        let vty = h.entities().list[si].ty;
+        let my_food = match &h.entities().list[si].kind {
+            Kind::Mob(m) => m.behavior.villager_food_points(),
+            _ => 0,
+        };
+        if my_food >= 24 {
+            let hungry_peer = h.entities().list.iter().enumerate().find_map(|(i, other)| {
+                if i != si && !other.removed && other.dim == dim && other.ty == vty && dist_sq(other.pos, pos) <= 25.0 {
+                    if let Kind::Mob(om) = &other.kind {
+                        if !om.dead && om.behavior.villager_food_points() < 12 {
+                            return Some(i);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(pi) = hungry_peer {
+                let shared = if let Kind::Mob(m) = &mut h.entities_mut().list[si].kind {
+                    m.behavior.villager_take_shareable_food()
+                } else {
+                    None
+                };
+                if let Some(st) = shared {
+                    if let Kind::Mob(om) = &mut h.entities_mut().list[pi].kind {
+                        om.behavior.villager_try_pickup_food(&st);
+                    }
+                }
+            }
+        }
+        let can_breed = match &h.entities().list[si].kind {
+            Kind::Mob(m) => !m.is_baby && m.behavior.villager_can_breed(),
+            _ => false,
+        };
+        if can_breed && h.is_near_village_bed(dim, pos).is_some() {
+            let partner = h.entities().list.iter().enumerate().find_map(|(i, other)| {
+                if i != si && !other.removed && other.dim == dim && other.ty == vty && dist_sq(other.pos, pos) <= 25.0 {
+                    if let Kind::Mob(om) = &other.kind {
+                        if !om.dead && !om.is_baby && om.behavior.villager_can_breed() {
+                            return Some((i, om.merchant.as_deref().map_or(crate::trading::VTYPE_PLAINS, |mc| mc.data.vtype)));
+                        }
+                    }
+                }
+                None
+            });
+            if let Some((pi, p2_vtype)) = partner {
+                let (p1_vtype, mut rng) = match &mut h.entities_mut().list[si].kind {
+                    Kind::Mob(m) => {
+                        if !m.behavior.villager_consume_breed_food() {
+                            return;
+                        }
+                        (m.merchant.as_deref().map_or(crate::trading::VTYPE_PLAINS, |mc| mc.data.vtype), m.rng)
+                    }
+                    _ => return,
+                };
+                if let Kind::Mob(om) = &mut h.entities_mut().list[pi].kind {
+                    om.behavior.villager_consume_breed_food();
+                }
+                let child_eid = h.spawn_mob_in_dim(dim, vty, pos);
+                let bname = h.biome_name_in(dim, pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+                let biome_vtype = if bname.contains("desert") || bname.contains("badlands") {
+                    crate::trading::types::VTYPE_DESERT
+                } else if bname.contains("jungle") || bname.contains("bamboo") {
+                    crate::trading::types::VTYPE_JUNGLE
+                } else if bname.contains("savanna") {
+                    crate::trading::types::VTYPE_SAVANNA
+                } else if bname.contains("snow") || bname.contains("ice") || bname.contains("frozen") || bname.contains("grove") {
+                    crate::trading::types::VTYPE_SNOW
+                } else if bname.contains("swamp") {
+                    crate::trading::types::VTYPE_SWAMP
+                } else if bname.contains("taiga") {
+                    crate::trading::types::VTYPE_TAIGA
+                } else {
+                    crate::trading::types::VTYPE_PLAINS
+                };
+                // Vanilla `Villager.getBreedOffspring`: 50% biome, 25% parent1, 25% parent2.
+                let roll = next_int(&mut rng, 4);
+                let child_vtype = match roll {
+                    0 | 1 => biome_vtype,
+                    2 => p1_vtype,
+                    _ => p2_vtype,
+                };
+                if let Some(ci) = h.entities().slot_of(child_eid) {
+                    if let Kind::Mob(cm) = &mut h.entities_mut().list[ci].kind {
+                        cm.is_baby = true;
+                        cm.baby_age = -24000;
+                        cm.sent_is_baby = true;
+                        cm.variant = i32::from(child_vtype);
+                        if let Some(mc) = cm.merchant.as_deref_mut() {
+                            mc.data.vtype = child_vtype;
+                        }
+                    }
+                }
+                if let Kind::Mob(m) = &mut h.entities_mut().list[si].kind {
+                    m.rng = rng;
+                }
+                h.broadcast_entity_event_trackers(eid, 12); // VILLAGER_HEARTS
+            }
+        }
+    }
+
+    // 4c. Vanilla `GiveGiftToHero`: toss profession gift to nearby player with `hero_of_the_village`.
+    let can_gift = h.entities().list.get(si).is_some_and(|e| {
+        matches!(&e.kind, Kind::Mob(m) if m.behavior.villager_can_give_hero_gift())
+    });
+    if can_gift && current_prof != crate::trading::PROF_NONE && current_prof != crate::trading::PROF_NITWIT {
+        for pslot in 0..h.player_count() {
+            if !h.has_player_effect(pslot, "minecraft:hero_of_the_village") {
+                continue;
+            }
+            if let Some(ppos) = h.player_pos_in_dim_if_vulnerable(pslot, dim) {
+                if dist_sq(ppos, pos) <= 25.0 {
+                    let mut rng = match &h.entities().list[si].kind {
+                        Kind::Mob(m) => m.rng,
+                        _ => 1,
+                    };
+                    let prof_short = match current_prof {
+                        crate::trading::types::PROF_ARMORER => "armorer",
+                        crate::trading::types::PROF_BUTCHER => "butcher",
+                        crate::trading::types::PROF_CARTOGRAPHER => "cartographer",
+                        crate::trading::types::PROF_CLERIC => "cleric",
+                        crate::trading::types::PROF_FARMER => "farmer",
+                        crate::trading::types::PROF_FISHERMAN => "fisherman",
+                        crate::trading::types::PROF_FLETCHER => "fletcher",
+                        crate::trading::types::PROF_LEATHERWORKER => "leatherworker",
+                        crate::trading::types::PROF_LIBRARIAN => "librarian",
+                        crate::trading::types::PROF_MASON => "mason",
+                        crate::trading::types::PROF_SHEPHERD => "shepherd",
+                        crate::trading::types::PROF_TOOLSMITH => "toolsmith",
+                        crate::trading::types::PROF_WEAPONSMITH => "weaponsmith",
+                        _ => "farmer",
+                    };
+                    let gifts = crate::components::loot_catalog::roll_hero_of_the_village_gift(prof_short, &mut rng);
+                    let cd = 600 + next_int(&mut rng, 6000);
+                    if let Kind::Mob(m) = &mut h.entities_mut().list[si].kind {
+                        m.rng = rng;
+                        m.behavior.villager_reset_hero_gift_cooldown(cd);
+                    }
+                    let dx = ppos[0] - pos[0];
+                    let dz = ppos[2] - pos[2];
+                    let len = (dx * dx + dz * dz).sqrt().max(0.1);
+                    for tpl in gifts {
+                        h.spawn_item_in(
+                            dim,
+                            [pos[0], pos[1] + 1.3, pos[2]],
+                            [dx / len * 0.25, 0.2, dz / len * 0.25],
+                            Stack { item: tpl.item, count: tpl.count, damage: tpl.damage, patch: tpl.patch },
+                            10,
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}

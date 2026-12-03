@@ -684,9 +684,22 @@ pub(crate) fn tick_enchanted_arrows(g: &mut Game) {
                         super::super::cmd::commands::world::spawn_lightning_bolt(g, pdim, pos, false);
                         super::super::track::sound_near_dim(g, pdim, "minecraft:item.trident.thunder", SOUND_NEUTRAL, pos, 5.0, 1.0, None);
                         if let Some(&oslot) = g.by_eid.get(&owner_eid) {
+                            let mut victims = Vec::new();
                             if let Some(pty) = rine_data::get().entities.id("player").map(|v| v as u16) {
-                                g.check_channeled_lightning_advancements(oslot, &[pty]);
+                                victims.push(pty);
                             }
+                            for e in &g.entities.list {
+                                if !e.removed
+                                    && e.dim == pdim
+                                    && matches!(e.kind, super::super::entity::Kind::Mob(ref m) if !m.dead)
+                                    && (e.pos[0] - pos[0]).abs() <= 3.0
+                                    && (e.pos[1] - pos[1]).abs() <= 6.0
+                                    && (e.pos[2] - pos[2]).abs() <= 3.0
+                                {
+                                    victims.push(e.ty);
+                                }
+                            }
+                            g.check_channeled_lightning_advancements(oslot, &victims);
                         }
                     }
                 }
@@ -746,7 +759,20 @@ pub(crate) fn tick_enchanted_arrows(g: &mut Game) {
                         super::super::cmd::commands::world::spawn_lightning_bolt(g, mdim, pos, false);
                         super::super::track::sound_near_dim(g, mdim, "minecraft:item.trident.thunder", SOUND_NEUTRAL, pos, 5.0, 1.0, None);
                         if let Some(&oslot) = g.by_eid.get(&owner_eid) {
-                            g.check_channeled_lightning_advancements(oslot, &[mty]);
+                            let mut victims = vec![mty];
+                            for e in &g.entities.list {
+                                if !e.removed
+                                    && e.eid != meid
+                                    && e.dim == mdim
+                                    && matches!(e.kind, super::super::entity::Kind::Mob(ref m) if !m.dead)
+                                    && (e.pos[0] - pos[0]).abs() <= 3.0
+                                    && (e.pos[1] - pos[1]).abs() <= 6.0
+                                    && (e.pos[2] - pos[2]).abs() <= 3.0
+                                {
+                                    victims.push(e.ty);
+                                }
+                            }
+                            g.check_channeled_lightning_advancements(oslot, &victims);
                         }
                     }
                 }

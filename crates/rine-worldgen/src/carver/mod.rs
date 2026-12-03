@@ -16,7 +16,6 @@ pub mod carvers;
 pub mod mask;
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
 
 use crate::overworld::aquifer::Aquifer;
 use crate::overworld::blocks::{Blk, AIR};
@@ -29,42 +28,6 @@ use carvers::{Carver, Env, CANYON, CAVE, CAVE_EXTRA_UNDERGROUND, NETHER_CAVE};
 
 thread_local! {
     static CARVING_MASK_POOL: RefCell<Vec<CarvingMask>> = const { RefCell::new(Vec::new()) };
-}
-
-/// `overworld_carvers.txt`: carvers of every overworld biome, bundled from the 26.3 biome json.
-const CARVERS_TXT: &str = include_str!("../../assets/worldgen/overworld_carvers.txt");
-
-/// Carver list shared by every overworld biome. The bundled table has one list for all biomes (checked
-/// here): then the list does not depend on the source biome, and the biome lookups of `generateCarvers`
-/// are not needed. A table with different lists panics, since the per-source biome lookup is not ported.
-pub(crate) fn overworld_carvers() -> &'static [Carver] {
-    static LIST: OnceLock<Vec<Carver>> = OnceLock::new();
-    LIST.get_or_init(|| {
-        let mut common: Option<Vec<Carver>> = None;
-        for line in CARVERS_TXT.lines().filter(|l| !l.starts_with('#')) {
-            let mut parts = line.split(' ');
-            let _biome = parts.next().expect("biome name");
-            let list = parts.next().unwrap_or("");
-            let carvers: Vec<Carver> = list
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(|name| match name {
-                    "cave" => Carver::Cave(&CAVE),
-                    "cave_extra_underground" => Carver::Cave(&CAVE_EXTRA_UNDERGROUND),
-                    "canyon" => Carver::Canyon(&CANYON),
-                    other => panic!("carver {other} is not ported"),
-                })
-                .collect();
-            match &common {
-                None => common = Some(carvers),
-                Some(first) => assert!(
-                    first.len() == carvers.len() && first.iter().zip(&carvers).all(|(a, b)| same_carver(a, b)),
-                    "overworld biomes have different carver lists; per-source biome lookup is required"
-                ),
-            }
-        }
-        common.expect("overworld carver table")
-    })
 }
 
 /// Nether carver list (`Carvers.NETHER_CAVE`), shared by all 5 vanilla Nether biomes.
@@ -159,6 +122,86 @@ fn set_block(blocks: &mut [u16], heights: &mut [i32; 256], min_y: i32, h: usize,
     update_world_surface(blocks, heights, min_y, h, x, y, z, state);
 }
 
+/// Resolved carver configuration for a dimension/world.
+pub enum CarverMode {
+    /// No biomes in this dimension have carvers (e.g. The End).
+    None,
+    /// Every biome shares the exact same carver list (Overworld, Nether): O(1) without biome lookups.
+    Uniform {
+        carvers: Vec<Carver>,
+        seeds: Vec<(i64, i64, i64)>,
+    },
+    /// Per-biome carver lists (custom dimensions): exact `NoiseBasedChunkGenerator.getBiomeGenerationSettingsForCarver`.
+    PerBiome {
+        biome_carvers: Vec<Vec<usize>>,
+        carvers: Vec<Carver>,
+        seeds: Vec<(i64, i64, i64)>,
+    },
+}
+
+fn carver_by_name(name: &str) -> Option<Carver> {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    match short {
+        "cave" => Some(Carver::Cave(&CAVE)),
+        "cave_extra_underground" => Some(Carver::Cave(&CAVE_EXTRA_UNDERGROUND)),
+        "canyon" => Some(Carver::Canyon(&CANYON)),
+        "nether_cave" => Some(Carver::Cave(&NETHER_CAVE)),
+        _ => None,
+    }
+}
+
+fn make_carver_seeds(seed: i64, count: usize) -> Vec<(i64, i64, i64)> {
+    let mut carver_rng = Legacy::new(0);
+    (0..count)
+        .map(|index| {
+            let feature_seed = seed.wrapping_add(index as i64);
+            carver_rng.set_seed(feature_seed);
+            let x_scale = carver_rng.next_long();
+            let z_scale = carver_rng.next_long();
+            (feature_seed, x_scale, z_scale)
+        })
+        .collect()
+}
+
+/// Builds a [`CarverMode`] from per-biome configured carver names (matching `Biome.carvers` order).
+pub fn build_carver_mode(seed: i64, biome_carver_names: &[Vec<String>]) -> CarverMode {
+    let resolved: Vec<Vec<Carver>> = biome_carver_names
+        .iter()
+        .map(|list| list.iter().filter_map(|n| carver_by_name(n)).collect())
+        .collect();
+    if resolved.iter().all(Vec::is_empty) {
+        return CarverMode::None;
+    }
+    let first = &resolved[0];
+    let uniform = resolved
+        .iter()
+        .all(|l| l.len() == first.len() && l.iter().zip(first).all(|(a, b)| same_carver(a, b)));
+    if uniform {
+        let seeds = make_carver_seeds(seed, first.len());
+        return CarverMode::Uniform { carvers: first.clone(), seeds };
+    }
+    let mut unique: Vec<Carver> = Vec::new();
+    let mut biome_carvers = Vec::with_capacity(resolved.len());
+    let mut max_len = 0usize;
+    for list in &resolved {
+        max_len = max_len.max(list.len());
+        let mut idxs = Vec::with_capacity(list.len());
+        for c in list {
+            let id = match unique.iter().position(|u| same_carver(u, c)) {
+                Some(i) => i,
+                None => {
+                    unique.push(*c);
+                    unique.len() - 1
+                }
+            };
+            idxs.push(id);
+        }
+        biome_carvers.push(idxs);
+    }
+    let seeds = make_carver_seeds(seed, max_len);
+    CarverMode::PerBiome { biome_carvers, carvers: unique, seeds }
+}
+
 /// `NoiseBasedChunkGenerator.generateCarvers` + `applyCarvingMask` for chunk `(cx, cz)`. `blocks` and
 /// `heights` are the surface-stage result and are updated in place. Returns the carving mask.
 #[allow(clippy::too_many_arguments)]
@@ -174,22 +217,43 @@ fn apply_carvers_into<'a>(
     biomes: &BiomeMap<'a>,
     mask: &mut CarvingMask,
 ) {
-    let min_gen_y = o.min_y();
-    let gen_depth = o.height();
+    let min_gen_y = o.noise_min_y();
+    let gen_depth = o.noise_height();
     let env = Env { cx, cz, min_gen_y, gen_depth };
-    let carvers = overworld_carvers();
-    let carver_seeds = o.carver_seeds();
     let mut rng = Legacy::new(0);
 
-    for dx in -8..=8 {
-        let sx = cx + dx;
-        for dz in -8..=8 {
-            let sz = cz + dz;
-            for (carver, &(feature_seed, x_scale, z_scale)) in carvers.iter().zip(carver_seeds.iter()) {
-                // random.setLargeFeatureSeed(seed + index, sourcePos.x(), sourcePos.z())
-                rng.set_seed(((sx as i64).wrapping_mul(x_scale)) ^ ((sz as i64).wrapping_mul(z_scale)) ^ feature_seed);
-                if carver.is_start_chunk(&mut rng) {
-                    carver.carve(&env, &mut rng, (sx, sz), mask);
+    match o.carver_mode() {
+        CarverMode::None => return,
+        CarverMode::Uniform { carvers, seeds } => {
+            for dx in -8..=8 {
+                let sx = cx + dx;
+                for dz in -8..=8 {
+                    let sz = cz + dz;
+                    for (carver, &(feature_seed, x_scale, z_scale)) in carvers.iter().zip(seeds.iter()) {
+                        // random.setLargeFeatureSeed(seed + index, sourcePos.x(), sourcePos.z())
+                        rng.set_seed(((sx as i64).wrapping_mul(x_scale)) ^ ((sz as i64).wrapping_mul(z_scale)) ^ feature_seed);
+                        if carver.is_start_chunk(&mut rng) {
+                            carver.carve(&env, &mut rng, (sx, sz), mask);
+                        }
+                    }
+                }
+            }
+        }
+        CarverMode::PerBiome { biome_carvers, carvers, seeds } => {
+            for dx in -8..=8 {
+                let sx = cx + dx;
+                for dz in -8..=8 {
+                    let sz = cz + dz;
+                    let bi = o.noise_biome_id(sx << 2, 0, sz << 2) as usize;
+                    let list = &biome_carvers[bi];
+                    for (index, &cid) in list.iter().enumerate() {
+                        let (feature_seed, x_scale, z_scale) = seeds[index];
+                        rng.set_seed(((sx as i64).wrapping_mul(x_scale)) ^ ((sz as i64).wrapping_mul(z_scale)) ^ feature_seed);
+                        let carver = &carvers[cid];
+                        if carver.is_start_chunk(&mut rng) {
+                            carver.carve(&env, &mut rng, (sx, sz), mask);
+                        }
+                    }
                 }
             }
         }
@@ -214,8 +278,8 @@ pub(crate) fn apply_carvers<'a>(
     heights: &mut [i32; 256],
     biomes: &BiomeMap<'a>,
 ) -> CarvingMask {
-    let min_gen_y = o.min_y();
-    let gen_depth = o.height();
+    let min_gen_y = o.noise_min_y();
+    let gen_depth = o.noise_height();
     // `new CarvingMask(minGenY + 1, maxY)`, maxY = minGenY + genDepth - 1 - 7 (protected blocks on top).
     let mut mask = CarvingMask::new(min_gen_y + 1, min_gen_y + gen_depth - 1 - 7);
     apply_carvers_into(o, aquifer, samplers, prelim, cx, cz, blocks, heights, biomes, &mut mask);
@@ -235,8 +299,11 @@ pub(crate) fn apply_carvers_discard_mask<'a>(
     heights: &mut [i32; 256],
     biomes: &BiomeMap<'a>,
 ) {
-    let min_y = o.min_y() + 1;
-    let max_y = o.min_y() + o.height() - 1 - 7;
+    if matches!(o.carver_mode(), CarverMode::None) {
+        return;
+    }
+    let min_y = o.noise_min_y() + 1;
+    let max_y = o.noise_min_y() + o.noise_height() - 1 - 7;
     let mut mask = CARVING_MASK_POOL
         .try_with(|p| p.borrow_mut().pop())
         .ok()

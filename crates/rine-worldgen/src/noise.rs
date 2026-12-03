@@ -662,7 +662,10 @@ pub enum Normalization {
 /// `NormalNoise` (general constructor: `NormalNoise(Parameters)`).
 #[derive(Clone, Debug)]
 pub struct NormalNoise {
+    base_amplitude: f64,
     base_octave: i32,
+    octave_count: usize,
+    amplitude_modifiers: Vec<f64>,
     octaves: Vec<OctaveInfo>,
     normalization_factor: f64,
     target_amplitude: f64,
@@ -693,7 +696,10 @@ impl NormalNoise {
             normalization_factor = parity;
         }
         Self {
+            base_amplitude,
             base_octave,
+            octave_count,
+            amplitude_modifiers: modifiers.to_vec(),
             octaves,
             normalization_factor,
             target_amplitude,
@@ -733,6 +739,73 @@ impl NormalNoise {
                 noise: Octave::Perlin(second_noise),
                 frequency: octave.frequency * NORMAL_INPUT_FACTOR,
                 amplitude: value_factor,
+            });
+        }
+        NoiseStack::new(layers)
+    }
+
+    /// `NormalNoise.createForLegacyNetherBiome` + `LegacyFbmInitializer.createForLegacyNetherBiome`.
+    pub fn create_for_legacy_nether_biome(&self, rng: &mut AnyRng) -> NoiseStack {
+        let amps: Vec<f64> = if self.amplitude_modifiers.is_empty() {
+            vec![1.0; self.octave_count]
+        } else {
+            self.amplitude_modifiers.clone()
+        };
+        let build_fbm = |rng: &mut AnyRng| -> Vec<Layer> {
+            let octaves = amps.len();
+            let zero_octave_index = -self.base_octave;
+            let mut levels: Vec<Option<PerlinNoise>> = vec![None; octaves];
+            let zero_octave = PerlinNoise::new(rng);
+            if zero_octave_index >= 0 && (zero_octave_index as usize) < octaves {
+                let z = zero_octave_index as usize;
+                if amps[z] != 0.0 {
+                    levels[z] = Some(zero_octave);
+                }
+            }
+            for i in (0..zero_octave_index).rev() {
+                if (i as usize) < octaves {
+                    if amps[i as usize] != 0.0 {
+                        levels[i as usize] = Some(PerlinNoise::new(rng));
+                    } else {
+                        rng.consume_count(262);
+                    }
+                } else {
+                    rng.consume_count(262);
+                }
+            }
+            let mut factor = 2.0_f64.powi(-zero_octave_index);
+            let mut value_factor =
+                2.0_f64.powi(octaves as i32 - 1) / (2.0_f64.powi(octaves as i32) - 1.0);
+            let mut out = Vec::with_capacity(octaves);
+            for (i, level) in levels.into_iter().enumerate() {
+                if let Some(noise) = level {
+                    out.push(Layer {
+                        noise: Octave::Perlin(noise),
+                        frequency: factor,
+                        amplitude: (value_factor * amps[i]) as f32,
+                    });
+                }
+                factor *= 2.0;
+                value_factor /= 2.0;
+            }
+            out
+        };
+        let first = build_fbm(rng);
+        let second = build_fbm(rng);
+        let outer_vf = (self.normalization_factor * self.base_amplitude) as f32;
+        let mut layers = Vec::with_capacity(first.len() + second.len());
+        for l in first {
+            layers.push(Layer {
+                noise: l.noise,
+                frequency: l.frequency * 1.0,
+                amplitude: l.amplitude * outer_vf,
+            });
+        }
+        for l in second {
+            layers.push(Layer {
+                noise: l.noise,
+                frequency: l.frequency * NORMAL_INPUT_FACTOR,
+                amplitude: l.amplitude * outer_vf,
             });
         }
         NoiseStack::new(layers)

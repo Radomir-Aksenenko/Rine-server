@@ -13,4 +13,5 @@ ahash.workspace = true
 lz4_flex.workspace = true
 flate2.workspace = true
 parking_lot.workspace = true
+serde_json.workspace = true
 rine-worldgen = { path = "../rine-worldgen" }

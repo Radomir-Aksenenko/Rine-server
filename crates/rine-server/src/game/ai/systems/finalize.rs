@@ -27,11 +27,10 @@ pub struct DifficultyInstance {
 }
 
 impl DifficultyInstance {
-    /// Exact vanilla `DimensionType.MOON_BRIGHTNESS_PER_PHASE` for `day_time`.
+    /// Exact vanilla `EnvironmentAttributes.MOON_PHASE` brightness via `rine_world::systems::timeline`.
     #[inline]
     pub fn moon_brightness_for_day_time(day_time: i64) -> f32 {
-        let moon_phase = ((day_time.div_euclid(24_000)).rem_euclid(8)) as usize;
-        MOON_BRIGHTNESS[moon_phase]
+        rine_world::systems::timeline::moon_brightness(day_time)
     }
 
     /// Computes exact vanilla regional difficulty from `(difficulty, day_time, chunk_inhabited_time)`.

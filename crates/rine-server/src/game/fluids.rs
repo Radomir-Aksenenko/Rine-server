@@ -918,15 +918,28 @@ fn run_due(g: &mut Game, dim: rine_world::DimensionId, sched: &mut Sched, now: u
     if due.is_empty() {
         return;
     }
-    let mut lv = Lv::new(&mut *g, dim);
-    for (p, kind) in due {
-        let Some(st) = lv.get(p) else { continue };
-        if fluid_of(st).map(|f| f.kind) != Some(kind) {
-            continue;
+    let mut deferred = Vec::new();
+    {
+        let mut lv = Lv::new(&mut *g, dim);
+        for (p, kind) in due {
+            if !lv.g.dim_world(dim).is_chunk_block_ticking_cached(ChunkPos::of_block(p.x, p.z)) {
+                // Vanilla `LevelTicks.tick`: fluid ticks in FULL-only (non-BlockTicking) chunks stay queued.
+                if lv.g.dim_world(dim).chunks.contains_key(&ChunkPos::of_block(p.x, p.z)) {
+                    deferred.push((p, kind));
+                }
+                continue;
+            }
+            let Some(st) = lv.get(p) else { continue };
+            if fluid_of(st).map(|f| f.kind) != Some(kind) {
+                continue;
+            }
+            if let Some(delay) = tick_block(&mut lv, kind, p) {
+                sched.schedule(p, kind, now + delay);
+            }
         }
-        if let Some(delay) = tick_block(&mut lv, kind, p) {
-            sched.schedule(p, kind, now + delay);
-        }
+    }
+    for (p, kind) in deferred {
+        sched.schedule(p, kind, now + 1);
     }
 }
 
@@ -1147,7 +1160,8 @@ fn pick_up(g: &mut Game, dim: rine_world::DimensionId, slot: usize, inv_slot: us
     if rine_data::get().blocks.state(hit.state).block == ids.powder_snow_block {
         g.dim_world_mut(dim).set_block(hit.pos, AIR);
         play(g, dim, ids.fill_powder_snow, SOUND_CATEGORY_PLAYERS, ppos, 1.0, None);
-        filled_result(g, slot, inv_slot, held, Stack::new(ids.powder_snow_bucket, 1));
+        let filled = Stack::new(ids.powder_snow_bucket, 1);
+        filled_result(g, slot, inv_slot, held, filled.clone());
         super::blocks::sculk::emit_block_event(
             g,
             dim,
@@ -1155,7 +1169,7 @@ fn pick_up(g: &mut Game, dim: rine_world::DimensionId, slot: usize, inv_slot: us
             hit.pos,
             super::blocks::sculk::EventContext::from_player(g, slot, Some(hit.state)),
         );
-        g.check_bucket_advancements(slot, ids.powder_snow_bucket);
+        g.check_bucket_stack_advancements(slot, &filled);
         return;
     }
     let Some((new_state, kind)) = pickup_result(hit.state) else { return };
@@ -1166,7 +1180,8 @@ fn pick_up(g: &mut Game, dim: rine_world::DimensionId, slot: usize, inv_slot: us
     };
     // vanilla player.playSound: heard by everyone, the user included
     play(g, dim, sound, SOUND_CATEGORY_PLAYERS, ppos, 1.0, None);
-    filled_result(g, slot, inv_slot, held, Stack::new(item, 1));
+    let filled = Stack::new(item, 1);
+    filled_result(g, slot, inv_slot, held, filled.clone());
     super::blocks::sculk::emit_block_event(
         g,
         dim,
@@ -1174,7 +1189,7 @@ fn pick_up(g: &mut Game, dim: rine_world::DimensionId, slot: usize, inv_slot: us
         hit.pos,
         super::blocks::sculk::EventContext::from_player(g, slot, Some(hit.state)),
     );
-    g.check_bucket_advancements(slot, item);
+    g.check_bucket_stack_advancements(slot, &filled);
 }
 
 /// Vanilla `SolidBucketItem.useOn`: place `minecraft:powder_snow` and empty bucket.

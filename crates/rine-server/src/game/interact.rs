@@ -1,7 +1,7 @@
 //! Digging, placing, item use, damage and respawn.
 
 use super::blocks::dig::{
-    aabb_dist_sq, entity_interaction_range, has_blindness, has_enchant, intersects_player,
+    aabb_dist_sq, entity_interaction_range, has_blindness, intersects_player,
     is_passenger, player_eye, player_scale, within_block_reach, within_world_border_in,
 };
 pub use super::blocks::dig::{dig_tick, other_half, player_action};
@@ -12,11 +12,11 @@ use crate::out;
 use crate::stack::Stack;
 use rine_protocol::BlockPos;
 
-#[inline]
-fn has_silk_touch(st: &Stack) -> bool { has_enchant(st, "silk_touch", "minecraft:silk_touch") }
-
-#[inline]
-fn has_vanishing_curse(st: &Stack) -> bool { has_enchant(st, "vanishing_curse", "minecraft:vanishing_curse") }
+#[path = "interact_util.rs"]
+mod interact_util;
+use interact_util::{
+    attack_delay_ticks, encode_damage_event, has_silk_touch, has_vanishing_curse, player_hurt_sound, squid_ink_fx, DamageCtx,
+};
 
 /// Vanilla `Player.blockActionRestricted`: checks `minecraft:can_break` in Adventure mode.
 pub fn can_adventure_break(g: &Game, slot: usize, dim: rine_world::DimensionId, pos: BlockPos) -> bool {
@@ -292,8 +292,12 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
         use super::blocks::Res;
         use super::redstone::UseStep;
         let mut res = Res::Pass;
+        let mut used_default = false;
         if !sneaking || stack.is_empty() {
             res = super::redstone::blocks_use(g, slot, pos, &uctx, UseStep::Block);
+            if matches!(res, Res::Done(_)) {
+                used_default = true;
+            }
         }
         // `ItemStack.useOn`: in adventure (`gm == 2`), requires matching `minecraft:can_place_on`
         let can_use_item = gm != 2 || super::survival::combat_fx::can_adventure_place_on(&stack, clicked);
@@ -315,10 +319,30 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
             }
             Res::Done(o) => {
                 apply_use(g, slot, inv_slot, o);
+                let (after_st, smokey, biome_id) = {
+                    let w = g.dim_world(dim);
+                    let st = w.get_block(pos.x, pos.y, pos.z);
+                    let mut sm = false;
+                    let blocks = &rine_data::get().blocks;
+                    for dy in 1..=5 {
+                        let bs = w.get_block(pos.x, pos.y - dy, pos.z);
+                        if !blocks.is_air(bs) {
+                            let bn = blocks.block_of(bs).name.as_str();
+                            if (bn == "minecraft:campfire" || bn == "minecraft:soul_campfire")
+                                && blocks.get_prop(bs, "lit") == Some("true")
+                            {
+                                sm = true;
+                            }
+                            break;
+                        }
+                    }
+                    let bid = w.biome_at(pos.x, pos.y, pos.z) as u16;
+                    (st, sm, bid)
+                };
                 if !stack.is_empty() {
-                    let after_st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
-                    g.check_item_used_on_block_advancements(slot, after_st, stack.item);
+                    g.check_item_used_on_block_ctx_advancements(slot, after_st, &stack, smokey, biome_id);
                 }
+                g.check_block_use_advancements(slot, after_st, &stack, used_default, smokey, biome_id);
                 if let Some(p) = g.player(slot) {
                     p.ack(seq);
                 }
@@ -575,74 +599,6 @@ const WEAK_SOUND: &str = "minecraft:entity.player.attack.weak";
 const NODAMAGE_SOUND: &str = "minecraft:entity.player.attack.nodamage";
 const SWEEP_SOUND: &str = "minecraft:entity.player.attack.sweep";
 const SHIELD_BLOCK_SOUND: &str = "minecraft:item.shield.block";
-
-/// `Player.getCurrentItemAttackStrengthDelay`: `20.0 / attack_speed`.
-#[inline]
-fn attack_delay_ticks(fx: &super::cmd::commands::effect::State, eid: i32) -> f32 {
-    let spd = fx.attr_value(eid, super::cmd::commands::effect::ATTR_ATTACK_SPEED) as f32;
-    if spd <= 0.001 {
-        20.0
-    } else {
-        20.0 / spd
-    }
-}
-
-/// Source metadata for `ClientboundDamageEventPacket` & knockback.
-#[derive(Clone, Copy, Default)]
-struct DamageCtx {
-    cause_eid: Option<i32>,
-    direct_eid: Option<i32>,
-    source_pos: Option<[f64; 3]>,
-    knock_from: Option<[f64; 3]>,
-}
-
-impl DamageCtx {
-    #[inline]
-    fn direct_entity(eid: i32, pos: [f64; 3]) -> Self {
-        Self { cause_eid: Some(eid), direct_eid: Some(eid), source_pos: None, knock_from: Some(pos) }
-    }
-}
-
-/// Encodes `ClientboundDamageEventPacket` with distinct `cause_id`, `direct_id`, and optional `source_pos`.
-fn encode_damage_event(
-    eid: i32,
-    ty: i32,
-    cause_eid: Option<i32>,
-    direct_eid: Option<i32>,
-    source_pos: Option<[f64; 3]>,
-) -> bytes::Bytes {
-    let cause_id = cause_eid.map_or(0, |e| e + 1);
-    let direct_id = direct_eid.map_or(0, |e| e + 1);
-    out::frame(rine_protocol::frame::packet(rine_protocol::ids::play::C_DAMAGE_EVENT, |b| {
-        use rine_protocol::Writer;
-        b.w_varint(eid);
-        b.w_varint(ty);
-        b.w_varint(cause_id);
-        b.w_varint(direct_id);
-        if let Some(pos) = source_pos {
-            b.w_bool(true);
-            b.w_f64(pos[0]);
-            b.w_f64(pos[1]);
-            b.w_f64(pos[2]);
-        } else {
-            b.w_bool(false);
-        }
-    }))
-}
-
-/// Vanilla `DamageEffects.sound()` mapping for player hurt sounds.
-#[inline]
-fn player_hurt_sound(cause: &str) -> &'static str {
-    match cause {
-        "campfire" | "fireball" | "hot_floor" | "in_fire" | "lava" | "on_fire" | "sulfur_cube_hot" | "unattributed_fireball" => {
-            "minecraft:entity.player.hurt_on_fire"
-        }
-        "drown" => "minecraft:entity.player.hurt_drown",
-        "freeze" => "minecraft:entity.player.hurt_freeze",
-        "sweet_berry_bush" => "minecraft:entity.player.hurt_sweet_berry_bush",
-        _ => "minecraft:entity.player.hurt",
-    }
-}
 
 /// Broadcasts `C_DAMAGE_EVENT` for any entity to its trackers (and attacker if out of tracker range).
 pub fn broadcast_entity_damage(g: &mut Game, eid: i32, cause: &str, attacker: Option<i32>) {
@@ -1340,7 +1296,16 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                 weapon_ench.looting() as i32,
             );
             record_player_mob_kill(g, slot, mid, mty);
-            g.check_kill_advancements(slot, mty);
+            let kctx = crate::advancements::KillCtx {
+                entity_ty: mty,
+                direct_entity_ty: rine_data::get().entities.id("player").map(|v| v as u16),
+                is_projectile: false,
+                is_fire: false,
+                is_explosion: false,
+                attacker_pos: apos,
+                target_pos: m_pos_exact,
+            };
+            g.check_kill_ctx_advancements(slot, mty, &kctx);
         } else {
             if is_villager {
                 let mut trading_active = false;
@@ -1428,8 +1393,15 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             }
             for ps in hit_players {
                 if hurt_ctx(g, ps, sweep_player_dmg, "player", DamageCtx::direct_entity(aeid, apos)) {
+                    let kbr = g
+                        .players[ps]
+                        .as_ref()
+                        .map_or(0.0, |v| g.cs.effect.attr_value(v.eid, super::cmd::commands::effect::ATTR_KNOCKBACK_RES));
+                    let kb_scale = (1.0 - kbr).max(0.0);
                     if let Some(v) = g.players[ps].as_mut() {
-                        knock(v, 0.4, kx, kz);
+                        if kb_scale > 0.0 {
+                            knock(v, 0.4 * kb_scale, kx, kz);
+                        }
                         let (veid, m) = (v.eid, v.vel);
                         v.send(out::entity_motion(veid, m[0], m[1], m[2]));
                     }
@@ -1443,8 +1415,14 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
 
         let tick_now = g.tick;
         let mut hit_mobs: Vec<usize> = Vec::new();
+        let mut hit_stands: Vec<usize> = Vec::new();
         for (idx, e) in g.entities.list.iter().enumerate() {
-            if e.removed || e.eid == target_eid || e.dim != adim || !matches!(e.kind, entity::Kind::Mob(_)) {
+            if e.removed || e.eid == target_eid || e.dim != adim {
+                continue;
+            }
+            let is_mob = matches!(e.kind, entity::Kind::Mob(_));
+            let is_stand = matches!(e.kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ArmorStand(ref s)) if !s.is_marker());
+            if !is_mob && !is_stand {
                 continue;
             }
             if attacker_tid.is_some() && attacker_tid == g.cs.scoreboard.team_id_of_holder(&e.uuid.to_string()) {
@@ -1463,7 +1441,18 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                 && e.pos[2] + hw >= bmin[2]
                 && e.pos[2] - hw <= bmax[2]
             {
-                hit_mobs.push(idx);
+                if is_stand {
+                    hit_stands.push(idx);
+                } else {
+                    hit_mobs.push(idx);
+                }
+            }
+        }
+        for sidx in hit_stands {
+            if let Some(e) = g.entities.list.get(sidx) {
+                if !e.removed {
+                    super::actions::attack_armor_stand(g, slot, sidx, eye);
+                }
             }
         }
         for idx in hit_mobs {
@@ -1542,7 +1531,16 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                     weapon_ench.looting() as i32,
                 );
                 record_player_mob_kill(g, slot, mid, mty);
-                g.check_kill_advancements(slot, mty);
+                let kctx = crate::advancements::KillCtx {
+                    entity_ty: mty,
+                    direct_entity_ty: rine_data::get().entities.id("player").map(|v| v as u16),
+                    is_projectile: false,
+                    is_fire: false,
+                    is_explosion: false,
+                    attacker_pos: apos,
+                    target_pos: m_pos_exact,
+                };
+                g.check_kill_ctx_advancements(slot, mty, &kctx);
             } else {
                 entity::ai::effects::trigger_mob_thorns(g, mid, aeid);
             }
@@ -1563,16 +1561,6 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             super::track::send_near_dim(g, adim, apos, 32.0, None, &f);
         }
     }
-}
-
-fn squid_ink_fx(mty: u16, pos: [f64; 3]) -> (&'static str, Option<bytes::Bytes>) {
-    let is_glow = rine_data::get().entities.list.get(mty as usize).is_some_and(|e| e.name == "glow_squid");
-    let snd = if is_glow { "minecraft:entity.glow_squid.squirt" } else { "minecraft:entity.squid.squirt" };
-    let pname = if is_glow { "minecraft:glow_squid_ink" } else { "minecraft:squid_ink" };
-    let pkt = rine_data::get().registries.id("minecraft:particle_type", pname).map(|pid| {
-        out::frame(out::level_particles(pid, false, [pos[0], pos[1] + 0.5, pos[2]], [0.35, 0.35, 0.35], 0.1, 30))
-    });
-    (snd, pkt)
 }
 
 /// `Level.playSound(null, ...)` at the attacker: heard by the attacker too (distance 0).

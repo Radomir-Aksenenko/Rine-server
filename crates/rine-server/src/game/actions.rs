@@ -933,9 +933,95 @@ impl Game {
         self.flush_adv(slot, c);
     }
 
+    pub fn check_consume_stack_advancements(&mut self, slot: usize, stack: &Stack) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_consume_item_stack(stack);
+        self.flush_adv(slot, c);
+    }
+
     pub fn check_bucket_advancements(&mut self, slot: usize, item: u32) {
         let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
         let c = p.advancements.on_filled_bucket(item);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_bucket_stack_advancements(&mut self, slot: usize, stack: &Stack) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_filled_bucket_stack(stack);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_kill_ctx_advancements(&mut self, slot: usize, _entity_type: u16, ctx: &crate::advancements::KillCtx) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_kill_entity_ctx(ctx);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_item_used_on_block_ctx_advancements(
+        &mut self,
+        slot: usize,
+        block_state: u16,
+        stack: &Stack,
+        smokey: bool,
+        biome_id: u16,
+    ) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_item_used_on_block_ctx(block_state, stack, smokey, biome_id);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_allay_drop_item_on_block_advancements(
+        &mut self,
+        slot: usize,
+        block_state: u16,
+        stack: &Stack,
+        smokey: bool,
+        biome_id: u16,
+    ) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_allay_drop_item_on_block(block_state, stack, smokey, biome_id);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_player_generates_container_loot_advancements(&mut self, slot: usize, loot_table: &str) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_player_generates_container_loot(loot_table);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_player_interacted_with_entity_advancements(&mut self, slot: usize, stack: &Stack, entity_ty: u16) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_player_interacted_with_entity(stack, entity_ty);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_player_sheared_equipment_advancements(&mut self, slot: usize, stack: &Stack, entity_ty: u16) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_player_sheared_equipment(stack, entity_ty);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_thrown_item_picked_up_by_entity_advancements(&mut self, slot: usize, stack: &Stack, entity_ty: u16) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_thrown_item_picked_up_by_entity(stack, entity_ty);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_thrown_item_picked_up_by_player_advancements(&mut self, slot: usize, stack: &Stack, thrower_ty: u16) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_thrown_item_picked_up_by_player(stack, thrower_ty);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_lightning_strike_advancements(&mut self, slot: usize, lightning_ty: u16, bystanders: &[u16]) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_lightning_strike_bystanders(lightning_ty, bystanders);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_trade_ctx_advancements(&mut self, slot: usize, player_y: f64, villager_ty: Option<u16>, item: Option<&Stack>) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_villager_trade_ctx(player_y, villager_ty, item);
         self.flush_adv(slot, c);
     }
 
@@ -970,6 +1056,12 @@ impl Game {
     pub fn check_fishing_advancements(&mut self, slot: usize, rod_item: u32, caught_item: u32) {
         let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
         let c = p.advancements.on_fishing_rod_hooked(rod_item, caught_item);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_fishing_ctx_advancements(&mut self, slot: usize, rod: &Stack, item: &Stack, hooked_entity_ty: Option<u16>) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_fishing_rod_hooked_ctx(rod, item, hooked_entity_ty);
         self.flush_adv(slot, c);
     }
 
@@ -1083,6 +1175,18 @@ impl Game {
     pub fn check_effects_changed_advancements(&mut self, slot: usize, active_mask: u64) {
         let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
         let c = p.advancements.on_effects_changed(active_mask);
+        self.flush_adv(slot, c);
+    }
+
+    pub fn check_effects_changed_ctx_advancements(
+        &mut self,
+        slot: usize,
+        active_mask: u64,
+        active_effects: &[(u16, i32, i32)],
+        source_entity_ty: Option<u16>,
+    ) {
+        let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
+        let c = p.advancements.on_effects_changed_ctx(active_mask, active_effects, source_entity_ty);
         self.flush_adv(slot, c);
     }
 
@@ -1266,6 +1370,17 @@ impl Game {
                     }
                 }
             }
+            let vehicle_in_lava = self
+                .players
+                .get(slot)
+                .and_then(|o| o.as_ref())
+                .and_then(|p| super::survival::anticheat::vehicle_of_eid(self, p.eid))
+                .and_then(|veid| self.entities.get(veid))
+                .is_some_and(|ve| {
+                    let (vx, vy, vz) = (ve.pos[0].floor() as i32, ve.pos[1].floor() as i32, ve.pos[2].floor() as i32);
+                    let vst = self.dim_world(ve.dim).get_block(vx, vy, vz);
+                    blocks.has(vst, rine_data::blocks::flag::LAVA)
+                });
             let mut completed = Vec::new();
             if let Some(p) = self.player(slot) {
                 completed.extend(p.advancements.on_tick());
@@ -1277,6 +1392,16 @@ impl Game {
                 }
                 if honey_slide != 0 {
                     completed.extend(p.advancements.on_slide_down_block(honey_slide));
+                }
+                // Vanilla `ServerPlayer.trackEnteredOrExitedLavaOnVehicle` (`minecraft:ride_entity_in_lava`)
+                if vehicle_in_lava {
+                    if let Some(start) = p.entered_lava_vehicle_pos {
+                        completed.extend(p.advancements.on_ride_entity_in_lava(dim as u8, start, pos));
+                    } else {
+                        p.entered_lava_vehicle_pos = Some(pos);
+                    }
+                } else {
+                    p.entered_lava_vehicle_pos = None;
                 }
             }
             if !completed.is_empty() {
@@ -1393,6 +1518,49 @@ impl Game {
                 }
             }
         }
+    }
+
+    /// Vanilla `CarvedPumpkinBlock.trySpawnGolem` & `WitherSkullBlock.checkSpawn`.
+    pub fn try_spawn_golem_at(&mut self, pos: BlockPos, placed: u16) {
+        self.try_spawn_golem_at_dim(rine_world::DimensionId::Overworld, pos, placed);
+    }
+
+    pub fn try_spawn_golem_at_dim(&mut self, dim: rine_world::DimensionId, pos: BlockPos, placed: u16) {
+        use crate::item_use::GolemSpawn as Gs;
+        let Some(m) = crate::item_use::match_golem_pattern(pos, placed, |bp| self.dim_world(dim).get_block(bp.x, bp.y, bp.z)) else { return };
+        if matches!(m, Gs::Wither { .. }) && (self.cs.world.difficulty == Some(0) || pos.y < dim.min_y()) { return; }
+        let (ent_name, blocks, spawn_pos, chest, wither_yaw) = match m {
+            Gs::SnowGolem { blocks, spawn_pos } => ("snow_golem", blocks, spawn_pos, None, None),
+            Gs::IronGolem { blocks, spawn_pos } => ("iron_golem", blocks, spawn_pos, None, None),
+            Gs::CopperGolem { blocks, spawn_pos, chest_pos, chest_state } => ("copper_golem", blocks, spawn_pos, Some((chest_pos, chest_state)), None),
+            Gs::Wither { blocks, spawn_pos, forwards_x } => ("wither", blocks, spawn_pos, None, Some(if forwards_x { 0.0_f32 } else { 90.0_f32 })),
+        };
+        let is_wither = wither_yaw.is_some();
+        for &bp in &blocks {
+            let old = self.dim_world(dim).get_block(bp.x, bp.y, bp.z);
+            self.dim_world_mut(dim).set_block(bp, 0);
+            let f = out::frame(out::level_event(2001, bp, old as i32));
+            self.send_chunk_viewers_dim(dim, rine_world::ChunkPos::new(bp.x >> 4, bp.z >> 4), &f);
+        }
+        if let Some((cp, cst)) = chest { self.dim_world_mut(dim).set_block(cp, cst); }
+        let Some(ty) = rine_data::get().entities.id(ent_name) else { return };
+        let y_off = if is_wither { 0.55 } else { 0.05 };
+        let yaw = wither_yaw.unwrap_or(0.0);
+        let spawn_xyz = [spawn_pos.x as f64 + 0.5, spawn_pos.y as f64 + y_off, spawn_pos.z as f64 + 0.5];
+        let id = self.spawn_placed_entity_in(dim, ty as u16, spawn_xyz, yaw, 0);
+        if is_wither {
+            if let Some(i) = self.entities.slot_of(id) {
+                if let super::entity::Kind::Mob(ref mut mob) = self.entities.list[i].kind {
+                    mob.y_body_rot = yaw;
+                    mob.wither_make_invulnerable();
+                }
+            }
+        }
+        for bp in blocks {
+            super::redstone::placed_dim(self, dim, bp);
+        }
+        let radius = if is_wither { 50.0 } else { 5.0 };
+        self.check_summoned_entity_advancements(dim, spawn_xyz, radius, ty as u16);
     }
 }
 

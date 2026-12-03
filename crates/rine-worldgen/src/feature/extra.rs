@@ -307,6 +307,10 @@ pub struct FillLayer {
 }
 
 impl FillLayer {
+    pub(super) fn from_parts(height: i32, state: u16) -> Self {
+        Self { height, state }
+    }
+
     pub(super) fn compile(cfg: &Value, pal: &mut Palette) -> Result<Self, String> {
         let height = cfg["height"].as_i64().ok_or("fill_layer height")? as i32;
         let state = state_provider::state_of(&cfg["state"], pal)?;

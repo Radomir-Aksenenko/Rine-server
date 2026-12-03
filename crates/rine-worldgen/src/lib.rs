@@ -6,6 +6,7 @@
 
 pub mod blending;
 pub mod carver;
+pub mod datapack;
 pub mod density;
 pub mod feature;
 pub mod mth;

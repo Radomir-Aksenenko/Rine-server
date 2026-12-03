@@ -225,9 +225,12 @@ pub fn tick(g: &mut Game) {
         if list.len() <= GROUP {
             let mut hits = std::mem::take(&mut g.blocks.random.hits_buf);
             hits.clear();
-            let chunks = &g.dim_world(dim).chunks;
+            let w = g.dim_world(dim);
             for cp in &list {
-                if let Some(slot) = chunks.get(cp) {
+                if !w.is_chunk_block_ticking_cached(*cp) {
+                    continue;
+                }
+                if let Some(slot) = w.chunks.get(cp) {
                     let mut rng = Rng::derive(seed, cp.x as i64, cp.z as i64);
                     sample_chunk_with(&slot.chunk, speed, &mut rng, b, &mut hits);
                 }
@@ -245,11 +248,14 @@ pub fn tick(g: &mut Game) {
                 group_bufs.resize_with(n_groups, Vec::new);
             }
             {
-                let chunks = &g.dim_world(dim).chunks;
+                let w = g.dim_world(dim);
                 group_bufs[..n_groups].par_iter_mut().zip(list.par_chunks(GROUP)).for_each(|(out, grp)| {
                     out.clear();
                     for cp in grp {
-                        if let Some(slot) = chunks.get(cp) {
+                        if !w.is_chunk_block_ticking_cached(*cp) {
+                            continue;
+                        }
+                        if let Some(slot) = w.chunks.get(cp) {
                             let mut rng = Rng::derive(seed, cp.x as i64, cp.z as i64);
                             sample_chunk_with(&slot.chunk, speed, &mut rng, b, out);
                         }

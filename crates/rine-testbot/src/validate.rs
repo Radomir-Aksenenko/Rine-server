@@ -859,7 +859,7 @@ fn entity_data(p: &mut P, ctx: &mut Ctx) -> R<()> {
     Ok(())
 }
 
-/// Value codec for EntityDataSerializers ids (spec 3.2). Only the listed ids are decoded.
+/// Value codec for all Vanilla 26.3 `EntityDataSerializers` IDs (`0..=43`).
 fn entity_value(p: &mut P, ser: i32, so: usize) -> R<()> {
     match ser {
         0 => {
@@ -901,12 +901,126 @@ fn entity_value(p: &mut P, ser: i32, so: usize) -> R<()> {
         12 | 14 | 15 | 19 | 20 => {
             p.varint()?;
         }
+        // 13: OPTIONAL_LIVING_ENTITY_REFERENCE (bool + optional UUID)
+        13 => {
+            if p.bool()? {
+                p.uuid()?;
+            }
+        }
         16 => particle(p)?,
+        // 17: PARTICLES (VarInt count + particle[])
+        17 => {
+            let n = p.count(1024)?;
+            for _ in 0..n {
+                particle(p)?;
+            }
+        }
+        // 18: VILLAGER_DATA (villagerType, profession, level)
+        18 => {
+            p.varint()?;
+            p.varint()?;
+            p.varint()?;
+        }
+        // 21..=32: holderRegistry variants (Cat/CatSound, Cow=23/CowSound, Wolf=25/WolfSound,
+        // Frog, Pig=28/PigSound, Chicken=30/ChickenSound, ZombieNautilus)
+        21..=32 => {
+            let o = p.pos();
+            let id = p.varint()?;
+            if id < 0 {
+                return p.bad(o, format!("negative variant registry id {id} for serializer {ser} (offset {so})"));
+            }
+        }
+        // 33: OPTIONAL_GLOBAL_POS (bool + optional (dimension Identifier, BlockPos))
+        33 => {
+            if p.bool()? {
+                p.string(32767)?;
+                p.i64()?;
+            }
+        }
+        // 34: PAINTING_VARIANT (`ByteBufCodecs.holder`: 0 = inline PaintingVariant, >0 = registry id + 1)
+        34 => {
+            let o = p.pos();
+            let id = p.varint()?;
+            if id < 0 {
+                return p.bad(o, format!("negative painting variant holder {id}"));
+            }
+            if id == 0 {
+                p.varint()?; // width
+                p.varint()?; // height
+                p.string(32767)?; // asset_id
+                if p.bool()? {
+                    p.component()?; // title
+                }
+                if p.bool()? {
+                    p.component()?; // author
+                }
+            }
+        }
+        // 35..=38: SNIFFER_STATE, ARMADILLO_STATE, COPPER_GOLEM_STATE, WEATHERING_COPPER_STATE
+        35..=38 => {
+            let o = p.pos();
+            let v = p.varint()?;
+            if v < 0 {
+                return p.bad(o, format!("negative enum state {v} for serializer {ser}"));
+            }
+        }
+        // 39: VECTOR3
+        39 => {
+            for _ in 0..3 {
+                p.f32()?;
+            }
+        }
+        // 40: QUATERNION
+        40 => {
+            for _ in 0..4 {
+                p.f32()?;
+            }
+        }
+        // 41: RESOLVABLE_PROFILE (Either<GameProfile, Partial> + SkinPatch)
+        41 => {
+            let is_static = p.bool()?;
+            if is_static {
+                p.uuid()?;
+                p.string(16)?;
+            } else {
+                if p.bool()? {
+                    p.string(16)?;
+                }
+                if p.bool()? {
+                    p.uuid()?;
+                }
+            }
+            let props = p.count(64)?;
+            for _ in 0..props {
+                p.string(64)?;
+                p.string(32767)?;
+                if p.bool()? {
+                    p.string(1024)?;
+                }
+            }
+            // SkinPatch: 3 optional ResourceTexture identifiers + optional PlayerModelType VarInt
+            for _ in 0..3 {
+                if p.bool()? {
+                    p.string(32767)?;
+                }
+            }
+            if p.bool()? {
+                p.varint()?;
+            }
+        }
         42 => {
             let o = p.pos();
             let arm = p.varint()?;
             if !(0..=1).contains(&arm) {
                 return p.bad(o, format!("humanoid arm {arm} is not 0 or 1 (value at body offset {so})"));
+            }
+        }
+        // 43: DYE_COLOR (0..=15)
+        43 => {
+            let o = p.pos();
+            let c = p.varint()?;
+            if !(0..=15).contains(&c) {
+                return p.bad(o, format!("dye color {c} outside 0..=15"));
             }
         }
         _ => return Err(Fail::Unsup(format!("entity data serializer {ser} not supported"))),
@@ -1245,5 +1359,36 @@ mod tests {
         b.w_i64(1_700_000_000_000);
         b.w_bool(false); // showAdvancements
         assert_eq!(run(133, &b).unwrap(), Outcome::Ok);
+    }
+
+    #[test]
+    fn entity_metadata_26_3_serializers_validate() {
+        use bytes::BytesMut;
+        use rine_protocol::Writer;
+
+        // C_SET_ENTITY_DATA (101) carrying 26.3 variant serializers 23 (cow), 25 (wolf), 28 (pig), 30 (chicken)
+        // plus 13 (opt uuid), 18 (villager data), 35..=38 (states), 39 (vec3), 40 (quat), 43 (dye color).
+        let mut b = BytesMut::new();
+        b.w_varint(42); // entity id
+        for &(idx, ser, val) in &[(17u8, 23i32, 1i32), (18, 25, 4), (19, 28, 2), (20, 30, 0), (21, 35, 3), (22, 36, 2), (23, 37, 1), (24, 38, 0), (25, 43, 14)] {
+            b.w_u8(idx);
+            b.w_varint(ser);
+            b.w_varint(val);
+        }
+        b.w_u8(26); b.w_varint(13); b.w_bool(true); b.w_i64(1); b.w_i64(2);
+        b.w_u8(27); b.w_varint(18); b.w_varint(2); b.w_varint(5); b.w_varint(3);
+        b.w_u8(28); b.w_varint(39); b.w_f32(1.0); b.w_f32(2.0); b.w_f32(3.0);
+        b.w_u8(29); b.w_varint(40); b.w_f32(0.0); b.w_f32(0.0); b.w_f32(0.0); b.w_f32(1.0);
+        b.w_u8(0xFF);
+        assert_eq!(run(101, &b).unwrap(), Outcome::Ok);
+
+        // Negative variant id on serializer 23 must fail strictly.
+        let mut bad = BytesMut::new();
+        bad.w_varint(42);
+        bad.w_u8(17);
+        bad.w_varint(23);
+        bad.w_varint(-1);
+        bad.w_u8(0xFF);
+        assert!(run(101, &bad).is_err());
     }
 }

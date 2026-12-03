@@ -176,9 +176,45 @@ impl FlatLevelGeneratorSettings {
             layers: vec![FlatLayerInfo::new(1, "minecraft:air")],
             biome: "minecraft:the_void".to_string(),
             lakes: false,
-            features: false,
+            features: true,
             structure_overrides: Some(Vec::new()),
         }
+    }
+
+    /// Converts these settings into `rine_worldgen::datapack::FlatWorldSpec` for exact Vanilla `Pipeline::for_flat`.
+    pub fn to_flat_spec(&self, chunk_min_y: i32, chunk_height: i32) -> rine_worldgen::datapack::FlatWorldSpec {
+        let max_layers = chunk_height.max(0) as usize;
+        let mut layers = Vec::new();
+        for l in &self.layers {
+            let take = (l.height as usize).min(max_layers.saturating_sub(layers.len()));
+            layers.resize(layers.len() + take, l.block.clone());
+            if layers.len() >= max_layers {
+                break;
+            }
+        }
+        rine_worldgen::datapack::FlatWorldSpec {
+            chunk_min_y,
+            chunk_height,
+            layers,
+            biome: rine_worldgen::datapack::normalize_id(&self.biome),
+            lakes: self.lakes,
+            features: self.features,
+            structure_overrides: self.structure_overrides.clone(),
+        }
+    }
+
+    /// True if this flat world needs the full Vanilla `Pipeline::for_flat` (lakes, biome features,
+    /// structures, or non-motion-blocking layers that become `FillLayerFeature` at step 10).
+    /// Simple solid-only flat worlds without features/lakes/structures keep the O(1) fast path.
+    pub fn needs_vanilla_pipeline(&self, generate_structures: bool) -> bool {
+        if self.lakes || self.features {
+            return true;
+        }
+        let has_overrides = self.structure_overrides.as_ref().is_none_or(|v| !v.is_empty());
+        if generate_structures && has_overrides {
+            return true;
+        }
+        false
     }
 
     /// Looks up a built-in Vanilla 26.3 flat preset by name (`minecraft:classic_flat`, `redstone_ready`, etc.).

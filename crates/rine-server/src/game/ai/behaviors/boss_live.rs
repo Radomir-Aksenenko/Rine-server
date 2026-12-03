@@ -54,6 +54,8 @@ pub(super) fn tick_copper_golem<L: BlockLookup, M: MobQuery>(
             out.sound = Some(("minecraft:entity.copper_golem_become_statue", 6, 1.0, 1.0));
             out.discard = true;
         }
+    } else if ctx.tick % 60 == 0 {
+        out.copper_golem_sort = true;
     }
     out
 }
@@ -68,6 +70,22 @@ pub(super) fn tick_sulfur_cube<L: BlockLookup, M: MobQuery>(
     }
     if ctx.fire_ticks > 0 {
         st.prime_on_ignition();
+    } else if ctx.tick % 4 == 0 {
+        // Vanilla 26.3 `SulfurCube`: primes when standing on a redstone-powered block or redstone block.
+        let bx = ctx.pos[0].floor() as i32;
+        let by = (ctx.pos[1] - 0.1).floor() as i32;
+        let bz = ctx.pos[2].floor() as i32;
+        let below = ctx.lookup.get_block(bx, by, bz);
+        if below != 0 {
+            let blocks = &rine_data::get().blocks;
+            let bn = blocks.block_of(below).name.as_str();
+            let powered = bn == "minecraft:redstone_block"
+                || blocks.get_prop(below, "powered") == Some("true")
+                || (bn.contains("redstone") && blocks.get_prop(below, "power").is_some_and(|p| p != "0"));
+            if powered {
+                st.prime_on_ignition();
+            }
+        }
     }
     if st.tick() {
         out.explode_power = Some(3.0);
@@ -137,6 +155,28 @@ pub(super) fn tick_warden<L: BlockLookup, M: MobQuery>(
     if ctx.no_ai {
         return out;
     }
+    // Drive blind Warden's target & 34-tick Sonic Boom charge strictly from `WardenState` anger levels.
+    let (suspect_uuid, anger) = st.highest_anger();
+    if anger >= 80 {
+        if let Some(u) = suspect_uuid {
+            if let Some(p) = ctx.players.by_uuid(u) {
+                if !p.dead && p.gamemode != 1 && p.gamemode != 3 {
+                    *ctx.target = Some(crate::game::entity::ai::sense::MobTarget::Player(p.slot));
+                    let dx = p.pos[0] - ctx.pos[0];
+                    let dy = p.pos[1] - ctx.pos[1];
+                    let dz = p.pos[2] - ctx.pos[2];
+                    let hd2 = dx * dx + dz * dz;
+                    if hd2 > 9.0 && hd2 <= 225.0 && dy.abs() <= 20.0 {
+                        if st.start_sonic_boom(u) {
+                            out.sound = Some(("minecraft:entity.warden.sonic_charge", 5, 3.0, 1.0));
+                        }
+                    }
+                }
+            }
+        }
+    } else if ctx.target.is_some() && anger < 40 {
+        *ctx.target = None;
+    }
     let mut wout = WardenTickOut::default();
     st.tick(ctx.eid, &mut wout);
     if wout.despawn_dug_away {
@@ -153,6 +193,61 @@ pub(super) fn tick_warden<L: BlockLookup, M: MobQuery>(
     if st.is_digging_or_emerging() {
         ctx.nav.stop();
         out.skip_goals = true;
+    }
+    out
+}
+
+pub(super) fn tick_breeze<L: BlockLookup, M: MobQuery>(
+    st: &mut BreezeState,
+    ctx: &mut BehaviorTickCtx<'_, L, M>,
+) -> BehaviorTickOut {
+    use super::bosses::BreezePose;
+    let mut out = BehaviorTickOut::default();
+    if ctx.no_ai {
+        return out;
+    }
+    if st.jump_cooldown > 0 {
+        st.jump_cooldown -= 1;
+    }
+    if st.shoot_cooldown > 0 {
+        st.shoot_cooldown -= 1;
+    }
+    if *ctx.on_ground && st.pose == BreezePose::LongJumping {
+        st.pose = BreezePose::Sliding;
+        out.sound = Some(("minecraft:entity.breeze.land", 5, 1.0, 1.0));
+    }
+    if let Some(tgt) = *ctx.target {
+        let tpos = match tgt {
+            crate::game::entity::ai::sense::MobTarget::Player(s) => ctx.players.by_slot(s).map(|p| p.pos),
+            crate::game::entity::ai::sense::MobTarget::Mob(id) => ctx.mobs.by_eid(id).map(|m| m.pos),
+        };
+        if let Some(tp) = tpos {
+            let dx = tp[0] - ctx.pos[0];
+            let dz = tp[2] - ctx.pos[2];
+            let hdist = (dx * dx + dz * dz).sqrt().max(0.1);
+            if st.jump_cooldown == 0 && *ctx.on_ground {
+                // Vanilla `BreezeAi` `LongJump`: leap toward/around target (4..24 blocks) every 20..40t.
+                let side = if next_int(ctx.rng, 2) == 0 { 1.0 } else { -1.0 };
+                let nx = dx / hdist;
+                let nz = dz / hdist;
+                let dir_x = if hdist < 5.0 { -nx * 0.5 + (-nz * side) * 0.5 } else { nx * 0.65 + (-nz * side) * 0.35 };
+                let dir_z = if hdist < 5.0 { -nz * 0.5 + (nx * side) * 0.5 } else { nz * 0.65 + (nx * side) * 0.35 };
+                ctx.vel[0] = dir_x * 0.65;
+                ctx.vel[1] = 0.65;
+                ctx.vel[2] = dir_z * 0.65;
+                *ctx.on_ground = false;
+                st.pose = BreezePose::LongJumping;
+                st.jump_cooldown = 25 + next_int(ctx.rng, 20);
+                out.sound = Some(("minecraft:entity.breeze.jump", 5, 1.0, 1.0));
+            } else if *ctx.on_ground && st.shoot_cooldown <= 10 {
+                st.pose = if st.shoot_cooldown <= 3 { BreezePose::Shooting } else { BreezePose::Inhaling };
+                if st.shoot_cooldown == 0 {
+                    st.shoot_cooldown = 40;
+                }
+            }
+        }
+    } else if *ctx.on_ground && st.pose != BreezePose::Standing {
+        st.pose = BreezePose::Standing;
     }
     out
 }
@@ -405,7 +500,7 @@ mod tests {
             tamed: false, sitting: false, in_love: &mut love, age_locked: false, fire_ticks: 0,
             hurt_time: 0, last_hurt_by: None, target: &mut tgt, rng: &mut rng, nav: &mut nav,
             move_ctrl: &mut mc, look_ctrl: &mut lc, players: &players, mobs: &mobs,
-            tick: 1, day_time: 6000, difficulty: 2, mob_griefing: true, in_nether: false,
+            tick: 1, day_time: 6000, difficulty: 2, mob_griefing: true, in_nether: false, is_thundering: false,
             height: 0.3, width: 0.4, persistence_required: true, in_rain_or_snow: false,
             has_rider: false, player_standing_on_top: false,
         });

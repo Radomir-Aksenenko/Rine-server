@@ -267,17 +267,16 @@ pub fn is_fire_nearby<F: Fn(BlockPos) -> u16>(get: F, pos: BlockPos) -> bool {
     false
 }
 
-/// Vanilla `EnvironmentAttributes.BEES_STAY_IN_HIVE`: Overworld night/rain or dimensions without skylight.
+/// Vanilla 26.3 `EnvironmentAttributes.BEES_STAY_IN_HIVE`: Overworld night (`12542..23460`) or rain; false in Nether/End.
 #[inline]
 pub fn bees_stay_in_hive(dim: DimensionId, day_time: i64, raining: bool) -> bool {
-    if !dim.has_skylight() {
-        return true;
-    }
-    if raining {
-        return true;
-    }
-    let tod = day_time.rem_euclid(24000);
-    (12600..23400).contains(&tod)
+    rine_world::systems::timeline::EnvironmentAttributeSystem::sample_bool(
+        dim,
+        day_time,
+        if raining { 1.0 } else { 0.0 },
+        0.0,
+        rine_world::systems::timeline::EnvironmentAttribute::BeesStayInHive,
+    )
 }
 
 /// Spawn position for a bee exiting `pos` with state `st`.

@@ -163,6 +163,8 @@ pub struct Player {
     pub yaw: f32,
     pub pitch: f32,
     pub on_ground: bool,
+    /// `Entity.horizontalCollision` (`ServerboundMovePlayerPacket` flags bit 1).
+    pub horizontal_collision: bool,
     /// Last state broadcast to viewers (for relative moves).
     pub sent_pos: [f64; 3],
     pub sent_rot: (f32, f32),
@@ -310,6 +312,8 @@ pub struct Player {
     pub won_game: bool,
     /// Overworld position when entering the Nether (for Nether travel advancement).
     pub entered_nether_pos: Option<[f64; 3]>,
+    /// Vanilla `ServerPlayer.enteredLavaOnVehiclePosition` (`minecraft:ride_entity_in_lava`).
+    pub entered_lava_vehicle_pos: Option<[f64; 3]>,
     /// Per-player Play-phase protocol state (cookies, plugin channels, spam throttlers, chat session).
     pub net_session: crate::net::PlaySession,
     /// Vanilla 26.3 per-player `ServerRecipeBook`.
@@ -344,6 +348,7 @@ impl Player {
             yaw: 0.0,
             pitch: 0.0,
             on_ground: false,
+            horizontal_collision: false,
             sent_pos: spawn,
             sent_rot: (0.0, 0.0),
             sync_timer: 0,
@@ -435,6 +440,7 @@ impl Player {
             seen_credits: false,
             won_game: false,
             entered_nether_pos: None,
+            entered_lava_vehicle_pos: None,
             net_session,
             recipe_book: Default::default(),
         }

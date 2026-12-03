@@ -396,6 +396,18 @@ impl GossipType {
             Self::Trading => 2,
         }
     }
+
+    /// Exact Vanilla `GossipType.decayPerTransfer` (`GossipType.java:7-11`).
+    #[inline]
+    pub const fn decay_per_transfer(self) -> i32 {
+        match self {
+            Self::MajorNegative => 10,
+            Self::MinorNegative => 20,
+            Self::MinorPositive => 5,
+            Self::MajorPositive => 20,
+            Self::Trading => 20,
+        }
+    }
 }
 
 /// Vanilla `GossipContainer`: per-player reputation values stored compactly as `[i32; 5]`.
@@ -446,6 +458,48 @@ impl GossipContainer {
             }
             any
         });
+    }
+
+    /// Exact Vanilla `GossipContainer.transferFrom(source, random, maxCount)` (`GossipContainer.java:82-121`).
+    /// Selects up to `max_count` entries weighted by `|value * weight|`, decays by `decay_per_transfer`,
+    /// and merges values `>= 2` using `max`. Returns count of distinct selected entries.
+    pub fn transfer_from(&mut self, source: &GossipContainer, rng: &mut u64, max_count: usize) -> usize {
+        if source.entries.is_empty() || max_count == 0 {
+            return 0;
+        }
+        let mut flat: Vec<(Uuid, GossipType, i32, i32)> = Vec::new();
+        let mut total_w = 0i32;
+        for (&target, arr) in &source.entries {
+            for kind in GossipType::ALL {
+                let v = arr[kind as usize];
+                let w = (v * kind.weight()).abs();
+                if v > 0 && w > 0 {
+                    total_w = total_w.saturating_add(w);
+                    flat.push((target, kind, v, total_w - 1));
+                }
+            }
+        }
+        if flat.is_empty() || total_w <= 0 {
+            return 0;
+        }
+        let mut selected: Vec<usize> = Vec::with_capacity(max_count);
+        for _ in 0..max_count {
+            let choice = crate::game::entity::ai::mobs::next_int(rng, total_w);
+            let idx = flat.partition_point(|&(_, _, _, end)| end < choice).min(flat.len() - 1);
+            if !selected.contains(&idx) {
+                selected.push(idx);
+            }
+        }
+        for idx in &selected {
+            let (target, kind, val, _) = flat[*idx];
+            let decayed = val - kind.decay_per_transfer();
+            if decayed >= 2 {
+                let arr = self.entries.entry(target).or_insert([0; 5]);
+                let k = kind as usize;
+                arr[k] = arr[k].max(decayed).min(kind.max());
+            }
+        }
+        selected.len()
     }
 
     pub fn to_nbt(&self) -> Tag {

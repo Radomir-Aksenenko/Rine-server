@@ -375,7 +375,10 @@ pub fn tick(g: &mut Game) {
         }
         let old = (p.sent_pos[0], p.sent_pos[1], p.sent_pos[2]);
         let new = (p.pos[0], p.pos[1], p.pos[2]);
-        let pk = if p.sync_timer >= 60 {
+        // Vanilla `ServerEntity.java:301-307`: force full position sync when wall-sliding
+        // (`horizontal_collision`) so relative quantization does not drift through walls.
+        let force_sync = p.sync_timer >= 60 || (moved && p.horizontal_collision);
+        let pk = if force_sync {
             None
         } else if moved {
             out::move_entity(p.eid, old, new, Some((p.yaw, p.pitch)), p.on_ground)
@@ -788,7 +791,6 @@ pub fn equipment_changed(g: &mut Game, slot: usize) {
             }
         }
     }
-    super::item_behavior::sync_custom_attribute_modifiers(g, slot);
 }
 
 pub fn flags_changed(g: &mut Game, slot: usize) {

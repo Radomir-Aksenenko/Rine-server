@@ -97,6 +97,36 @@ fn decode_saved_entity(be: &BlockEntity) -> Option<GeneratedEntity> {
     Some(((x, y, z), raw[24..].to_vec()))
 }
 
+fn compute_flat_heights(
+    layers: &[Option<u16>],
+    tags: &crate::feature::region::Tags,
+    min_y: i32,
+    height: i32,
+) -> [i32; 6] {
+    use crate::feature::heightmap::Kind;
+    let kinds = [
+        Kind::WorldSurfaceWg,
+        Kind::OceanFloorWg,
+        Kind::WorldSurface,
+        Kind::OceanFloor,
+        Kind::MotionBlocking,
+        Kind::MotionBlockingNoLeaves,
+    ];
+    let mut out = [min_y; 6];
+    let limit = layers.len().min(height.max(0) as usize);
+    for (idx, kind) in kinds.iter().enumerate() {
+        for rel in (0..limit).rev() {
+            if let Some(st) = layers[rel] {
+                if tags.is_opaque(st, *kind) {
+                    out[idx] = min_y + rel as i32 + 1;
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A partial chunk as written to a `SlotStore`. Block and tick states index `palette`, biomes index
 /// `biome_palette`; both are name lists so a record survives palette changes between builds.
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +230,10 @@ pub struct Pipeline {
     biome_names: Vec<String>,
     /// Counter of stored finals since the last incremental frontier flush (`DEBT-002`).
     since_frontier_flush: std::sync::atomic::AtomicU32,
+    /// Active old-chunk boundary blending registry (zero-overhead fast path when empty).
+    blending: crate::blending::BlendingRegistry,
+    /// When `Some`, proto chunks are generated directly from flat layers (`FlatLevelSource.buildTerrain`).
+    flat_layers: Option<Vec<Option<u16>>>,
 }
 
 impl Pipeline {
@@ -216,13 +250,60 @@ impl Pipeline {
     /// The full vanilla decoration (`Decorator::vanilla_with_extra_states`) including all vanilla structures
     /// and Beardifier terrain adaptation.
     pub fn vanilla(overworld: Arc<Overworld>) -> Result<Self, String> {
+        Self::vanilla_with_overlay(overworld, None)
+    }
+
+    /// Like [`Pipeline::vanilla`], applying an optional datapack [`crate::datapack::WorldgenOverlay`]
+    /// to biomes, placed/configured features, block state providers, and block tags.
+    pub fn vanilla_with_overlay(
+        overworld: Arc<Overworld>,
+        overlay: Option<&crate::datapack::WorldgenOverlay>,
+    ) -> Result<Self, String> {
         let decorator = Decorator::vanilla_with_extra_states(
             &overworld,
+            overlay,
             crate::structure::engine::all_structure_global_states(),
         )?;
         let structures = Arc::new(StructureEngine::for_overworld(&overworld));
         let mut p = Self::from_decorator(overworld, decorator);
         p.structures = Some(structures);
+        Ok(p)
+    }
+
+    /// Full vanilla `FlatLevelSource` pipeline (`FlatLevelGeneratorSettings.adjustGenerationSettings`
+    /// + `FlatLevelSource.buildTerrain` + optional structure sets).
+    pub fn for_flat(
+        seed: i64,
+        flat: crate::datapack::FlatWorldSpec,
+        generate_structures: bool,
+        overlay: Option<Arc<crate::datapack::WorldgenOverlay>>,
+    ) -> Result<Self, String> {
+        let extra = if generate_structures {
+            crate::structure::engine::all_structure_global_states()
+        } else {
+            &[]
+        };
+        let (decorator, flat_layers) = Decorator::for_flat(seed, &flat, overlay.as_deref(), extra)?;
+        let flat_heights = compute_flat_heights(&flat_layers, decorator.tags(), flat.chunk_min_y, flat.chunk_height);
+        let overworld = Arc::new(Overworld::flat_context(
+            seed,
+            flat.chunk_min_y,
+            flat.chunk_height,
+            &flat.biome,
+            overlay,
+            Some(flat_heights),
+        ));
+        let structures = if generate_structures {
+            Some(Arc::new(StructureEngine::for_overworld_with_sets(
+                &overworld,
+                flat.structure_overrides.as_deref(),
+            )))
+        } else {
+            None
+        };
+        let mut p = Self::from_decorator(overworld, decorator);
+        p.structures = structures;
+        p.flat_layers = Some(flat_layers);
         Ok(p)
     }
 
@@ -259,7 +340,21 @@ impl Pipeline {
             palette_index: OnceLock::new(),
             biome_names,
             since_frontier_flush: std::sync::atomic::AtomicU32::new(0),
+            blending: crate::blending::BlendingRegistry::new(),
+            flat_layers: None,
         }
+    }
+
+    /// Registers an old chunk's [`crate::blending::BlendingData`] so newly generated neighbors
+    /// smoothly blend terrain heights, densities, and biomes across the version boundary.
+    pub fn register_blending_data(&self, cx: i32, cz: i32, data: crate::blending::BlendingData) {
+        self.blending.register(cx, cz, data);
+    }
+
+    /// True if at least one legacy chunk with blending data is registered in this pipeline.
+    #[inline]
+    pub fn has_blending_data(&self) -> bool {
+        self.blending.has_any()
     }
 
     /// Keeps the partial frontier in `store` (spills and `persist`). Without a store partial chunks stay
@@ -286,6 +381,16 @@ impl Pipeline {
         self.decorator.palette()
     }
 
+    /// Ordered biome names used by this pipeline (`ChunkBlocks::biome_palette`).
+    pub fn biome_names(&self) -> &[String] {
+        &self.biome_names
+    }
+
+    /// `Biome.getTemperature(pos, seaLevel)` for a biome index in `biome_names`.
+    pub fn biome_temperature(&self, biome_idx: u16, x: i32, y: i32, z: i32) -> f32 {
+        self.overworld.biome_temperature(biome_idx, x, y, z)
+    }
+
     /// Structure starts whose bounding box overlaps chunk `(cx, cz)`.
     pub fn starts_overlapping_chunk(&self, cx: i32, cz: i32) -> Vec<Arc<crate::structure::gen::StructureStart>> {
         self.structures
@@ -296,6 +401,15 @@ impl Pipeline {
 
     /// The carved proto chunk and its worldgen heights. Not cached: the scheduler keeps each chunk once.
     pub fn proto(&self, cx: i32, cz: i32) -> Proto {
+        if let Some(ref layers) = self.flat_layers {
+            let raw = self.proto_flat(layers, true);
+            return Proto {
+                chunk: raw.chunk,
+                wg: [raw.wg[..256].to_vec(), raw.wg[256..512].to_vec()],
+                #[cfg(test)]
+                heights: raw.heights.to_vec(),
+            };
+        }
         let (chunk, _mask, wg, heights, _) = self.overworld.generate_carved_with_heights(cx, cz, self.decorator.tags(), true);
         #[cfg(not(test))]
         let _ = heights;
@@ -307,11 +421,59 @@ impl Pipeline {
         }
     }
 
+    fn proto_flat(&self, layers: &[Option<u16>], include_palette: bool) -> RawProto {
+        let min_y = self.overworld.min_y();
+        let height = self.overworld.height() as usize;
+        let mut blocks = vec![0u16; height * 256];
+        for (rel_y, opt) in layers.iter().take(height).enumerate() {
+            if let Some(st) = *opt {
+                blocks[rel_y * 256..(rel_y + 1) * 256].fill(st);
+            }
+        }
+        let biomes = vec![0u16; (height / 4) * 16];
+        let h = compute_flat_heights(layers, self.decorator.tags(), min_y, height as i32);
+        let mut wg = [0i32; 512];
+        wg[..256].fill(h[0]);
+        wg[256..512].fill(h[1]);
+        let mut heights = Box::new([0i32; 1024]);
+        heights[0..256].fill(h[2]);
+        heights[256..512].fill(h[3]);
+        heights[512..768].fill(h[4]);
+        heights[768..1024].fill(h[5]);
+        let chunk = ChunkBlocks {
+            min_y,
+            height: height as i32,
+            palette: if include_palette {
+                self.decorator.palette().to_vec()
+            } else {
+                Vec::new()
+            },
+            blocks,
+            biome_palette: if include_palette {
+                self.biome_names.clone()
+            } else {
+                Vec::new()
+            },
+            biomes,
+        };
+        RawProto {
+            chunk,
+            biome_mask: [1u128, 0u128],
+            wg: Arc::new(wg),
+            max_ocean_floor_wg: h[1],
+            heights,
+        }
+    }
+
     fn proto_raw(&self, cx: i32, cz: i32) -> RawProto {
+        if let Some(ref layers) = self.flat_layers {
+            return self.proto_flat(layers, false);
+        }
         let beard = self.structures.as_ref().map(|e| e.beardifier_for_chunk(&self.overworld, cx, cz));
+        let blender = self.blending.blender_for_chunk(cx, cz);
         let (chunk, biome_mask, wg, heights, max_ocean_floor_wg) = self
             .overworld
-            .generate_carved_with_heights_and_beardifier(cx, cz, self.decorator.tags(), false, beard.as_ref());
+            .generate_carved_with_heights_and_beardifier_and_blender(cx, cz, self.decorator.tags(), false, beard.as_ref(), blender);
         RawProto { chunk, biome_mask, wg, max_ocean_floor_wg, heights }
     }
 

@@ -20,7 +20,6 @@ use crate::game::track;
 use crate::game::Game;
 use crate::out;
 use crate::stack::Stack;
-use ahash::AHashMap;
 use rine_command::args::item::ItemPredicate;
 use rine_command::args::misc::{self, IdOrInline};
 use rine_command::args::Arg;
@@ -28,8 +27,6 @@ use rine_command::{CmdError, CmdResult};
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::{hover_item, Text};
 use rine_world::DimensionId;
-use std::io::Read;
-use std::sync::OnceLock;
 
 const NOT_CONTAINER_TARGET: &str = "commands.item.target.not_a_container";
 const NOT_CONTAINER_SOURCE: &str = "commands.item.source.not_a_container";
@@ -46,28 +43,6 @@ pub fn register(c: &mut Commands) {
     }
 }
 
-/// All built-in Vanilla 26.3 loot tables (blocks, chests, entities, fishing, gameplay, etc.)
-/// decompressed once lazily from `rine_data::raw::ALL_LOOT_TABLES_Z`.
-fn builtin_loot_tables() -> &'static AHashMap<String, CompiledTable> {
-    static TABLES: OnceLock<AHashMap<String, CompiledTable>> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut dec = flate2::read::ZlibDecoder::new(rine_data::raw::ALL_LOOT_TABLES_Z);
-        let mut raw = Vec::with_capacity(512 * 1024);
-        if dec.read_to_end(&mut raw).is_err() {
-            return AHashMap::new();
-        }
-        let Ok(map) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw) else {
-            return AHashMap::new();
-        };
-        let mut out = AHashMap::with_capacity(map.len());
-        for (k, v) in map {
-            let norm = if k.contains(':') { k } else { format!("minecraft:{k}") };
-            out.insert(norm, CompiledTable::parse(&v));
-        }
-        out
-    })
-}
-
 fn lookup_loot_table<'a>(g: &'a Game, id: &str) -> Option<&'a CompiledTable> {
     let norm = if id.contains(':') {
         std::borrow::Cow::Borrowed(id)
@@ -76,7 +51,7 @@ fn lookup_loot_table<'a>(g: &'a Game, id: &str) -> Option<&'a CompiledTable> {
     };
     g.cs.datapack
         .loot_table(norm.as_ref())
-        .or_else(|| builtin_loot_tables().get(norm.as_ref()))
+        .or_else(|| crate::components::loot_catalog::catalog().get(norm.as_ref()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,7 +1100,7 @@ fn mine(g: &Game, dim: DimensionId, pos: [i32; 3], tool: &Stack) -> CmdResult<(V
         let drops = loot::roll_compiled_table(dp_table, &ctx, &mut rng, &|id| lookup_loot_table(g, id));
         return Ok((drops, Some(table_id)));
     }
-    if !builtin_loot_tables().contains_key(&table_id) {
+    if crate::components::loot_catalog::catalog().get(&table_id).is_none() {
         return Err(CmdError::tr("commands.drop.no_loot_table.block", vec![Text::key(format!("block.minecraft.{short}"))]));
     }
     let drops = loot::block_drops_with_stack(state, tool);

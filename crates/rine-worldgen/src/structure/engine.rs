@@ -301,9 +301,13 @@ pub struct StructureEngine {
 
 impl StructureEngine {
     pub fn for_overworld(overworld: &Overworld) -> Self {
+        Self::for_overworld_with_sets(overworld, None)
+    }
+
+    pub fn for_overworld_with_sets(overworld: &Overworld, set_filter: Option<&[String]>) -> Self {
         let _ = catalog();
         Self {
-            placement: PlacementState::for_overworld(overworld),
+            placement: PlacementState::for_overworld_with_sets(overworld, set_filter),
             shards: std::array::from_fn(|_| RwLock::new(AHashMap::new())),
         }
     }

@@ -17,16 +17,18 @@ pub enum Anchor {
     Absolute(i32),
     AboveBottom(i32),
     BelowTop(i32),
+    RelativeToSeaLevel(i32),
 }
 
 impl Anchor {
     /// `VerticalAnchor.resolveY(WorldGenerationContext)`.
     #[inline]
-    pub(crate) fn resolve(self, min_gen_y: i32, gen_depth: i32) -> i32 {
+    pub(crate) fn resolve(self, min_gen_y: i32, gen_depth: i32, sea_level: i32) -> i32 {
         match self {
             Anchor::Absolute(y) => y,
             Anchor::AboveBottom(o) => min_gen_y + o,
             Anchor::BelowTop(o) => gen_depth - 1 + min_gen_y - o,
+            Anchor::RelativeToSeaLevel(o) => sea_level + o,
         }
     }
 }
@@ -41,6 +43,9 @@ pub(crate) fn parse_anchor(v: &Value) -> Result<Anchor, String> {
     }
     if let Some(o) = obj.get("below_top") {
         return Ok(Anchor::BelowTop(o.as_i64().ok_or("below_top")? as i32));
+    }
+    if let Some(o) = obj.get("relative_to_sea_level") {
+        return Ok(Anchor::RelativeToSeaLevel(o.as_i64().ok_or("relative_to_sea_level")? as i32));
     }
     Err(format!("unknown anchor {v}"))
 }
@@ -350,8 +355,8 @@ impl BlockPredicate {
             BlockPredicate::True => true,
             BlockPredicate::InsideBuildHeight(dy) => !region.outside_build_height(y + dy),
             BlockPredicate::HeightRange { min, max } => {
-                let lo = min.resolve(region.min_y(), region.height());
-                let hi = max.resolve(region.min_y(), region.height());
+                let lo = min.resolve(region.min_gen_y(), region.gen_depth(), region.sea_level());
+                let hi = max.resolve(region.min_gen_y(), region.gen_depth(), region.sea_level());
                 y >= lo && y <= hi
             }
             BlockPredicate::MatchingBiomes(biomes) => {

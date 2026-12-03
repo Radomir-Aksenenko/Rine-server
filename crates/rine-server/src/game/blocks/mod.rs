@@ -623,31 +623,12 @@ pub fn local_brightness<L: Lvl>(l: &L, p: BlockPos) -> u8 {
 /// each lerped by its level). `thunder` is the raw thunder level; vanilla
 /// `getThunderLevel` multiplies it by the rain level.
 pub fn sky_darken(clock: i64, rain: f32, thunder_raw: f32) -> u8 {
-    // (ticks, value) keyframes of timeline/day.json
-    const K: [(i64, f32); 4] = [(133, 1.0), (11867, 1.0), (13670, 0.266_666_68), (22330, 0.266_666_68)];
-    let t = clock.rem_euclid(24000);
-    // baked segments: wrap-in, inner, wrap-out (`KeyframeTrackSampler`)
-    let segs = [(K[3].0 - 24000, K[3].1, K[0].0, K[0].1), (K[0].0, K[0].1, K[1].0, K[1].1), (K[1].0, K[1].1, K[2].0, K[2].1), (K[2].0, K[2].1, K[3].0, K[3].1), (K[3].0, K[3].1, K[0].0 + 24000, K[0].1)];
-    let seg = segs.iter().find(|s| t < s.2).copied().unwrap_or(segs[4]);
-    let f = if t <= seg.0 {
-        seg.1
-    } else if t >= seg.2 {
-        seg.3
-    } else {
-        let a = (t - seg.0) as f32 / (seg.2 - seg.0) as f32;
-        seg.1 + a * (seg.3 - seg.1)
-    };
-    let lerp = |d: f32, a: f32, b: f32| a + d * (b - a);
-    let mut v = 15.0f32 * f;
-    let thunder = thunder_raw * rain;
-    let rain_only = rain - thunder;
-    if rain_only > 0.0 {
-        v = lerp(rain_only, v, lerp(0.3125, v, 4.0));
-    }
-    if thunder > 0.0 {
-        v = lerp(thunder, v, lerp(0.527_343_75, v, 4.0));
-    }
-    (15.0 - v.clamp(0.0, 15.0)) as u8
+    rine_world::systems::timeline::EnvironmentAttributeSystem::sky_darken(
+        rine_world::DimensionId::Overworld,
+        clock,
+        rain,
+        thunder_raw,
+    )
 }
 
 /// Game rule value by index, falling back to `default` when the level has no rules.

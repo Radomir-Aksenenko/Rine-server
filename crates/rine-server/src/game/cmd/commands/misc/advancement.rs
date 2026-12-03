@@ -562,10 +562,16 @@ fn award_recipes_to_player(g: &mut Game, slot: usize, recipes: &[(String, Recipe
     }
 
     let mut count = 0i32;
+    let mut newly_unlocked: Vec<String> = Vec::new();
     if !vanilla_keys.is_empty() {
         if let Some(p) = g.player(slot) {
             let (added, pkt) = p.recipe_book.award_recipe_keys(&vanilla_keys, true);
             count += added.len() as i32;
+            for rid in added {
+                if let Some(entry) = rcat.get(rid) {
+                    newly_unlocked.push(entry.key().to_string());
+                }
+            }
             if let Some(frame) = pkt {
                 p.send(frame);
             }
@@ -578,6 +584,7 @@ fn award_recipes_to_player(g: &mut Game, slot: usize, recipes: &[(String, Recipe
         for (id, display) in extra {
             if book.known.insert(id.to_string()) {
                 book.highlight.insert(id.to_string());
+                newly_unlocked.push(id.to_string());
                 let mut shifted = display.clone();
                 shifted.id += 100_000;
                 to_add.push(RecipeBookAddEntry {
@@ -593,6 +600,9 @@ fn award_recipes_to_player(g: &mut Game, slot: usize, recipes: &[(String, Recipe
         if let Some(p) = g.player(slot) {
             p.send(recipe_book_add_entries(&to_add, false));
         }
+    }
+    for key in &newly_unlocked {
+        g.check_recipe_unlocked_advancements(slot, key);
     }
     count
 }

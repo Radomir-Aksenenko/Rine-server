@@ -474,7 +474,7 @@ pub fn finish_consume_stack(
         super::track::equipment_changed(g, slot);
     }
     g.award_stat(slot, crate::stats::StatKey::used(item_id), 1);
-    g.check_consume_advancements(slot, item_id);
+    g.check_consume_stack_advancements(slot, &used_stack);
 
     if ukind == crate::item_use::ItemUseKind::OminousBottle {
         let amp = used_stack

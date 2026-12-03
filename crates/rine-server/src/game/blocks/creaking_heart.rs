@@ -102,17 +102,16 @@ pub fn with_heart_state(st: u16, hs: HeartState) -> u16 {
     if v == 0 { st } else { v }
 }
 
-/// Vanilla `EnvironmentAttributes.CREAKING_ACTIVE`: Overworld night (`12600..23400`) or thunderstorm.
+/// Vanilla 26.3 `EnvironmentAttributes.CREAKING_ACTIVE`: Overworld night (`12600..23401`); false in Nether/End.
 #[inline]
-pub fn is_creaking_active(dim: DimensionId, day_time: i64, thundering: bool) -> bool {
-    if !dim.has_skylight() {
-        return false;
-    }
-    if thundering {
-        return true;
-    }
-    let tod = day_time.rem_euclid(24000);
-    (12600..23400).contains(&tod)
+pub fn is_creaking_active(dim: DimensionId, day_time: i64, _thundering: bool) -> bool {
+    rine_world::systems::timeline::EnvironmentAttributeSystem::sample_bool(
+        dim,
+        day_time,
+        0.0,
+        0.0,
+        rine_world::systems::timeline::EnvironmentAttribute::CreakingActive,
+    )
 }
 
 /// Vanilla `CreakingHeartBlock.hasRequiredLogs`: both neighbors along `axis` are `#pale_oak_logs`

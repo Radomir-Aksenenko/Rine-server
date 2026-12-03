@@ -200,6 +200,9 @@ impl AllayBehavior {
                         let short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
                         out.drop_item = Some((short, self.carried_count));
                     }
+                    if let (Some(nb), Some(puuid)) = (self.liked_noteblock, self.liked_player) {
+                        out.allay_drop = Some((puuid, nb, self.carried_item, self.carried_count));
+                    }
                     self.carried_item = 0;
                     self.carried_count = 0;
                     self.pickup_cooldown = 60;
@@ -235,6 +238,7 @@ pub(super) struct ArmadilloBehavior {
     in_state_ticks: i32,
     scute_time: i32,
     danger_ticks: i32,
+    peek_ticks: i32,
 }
 
 impl ArmadilloBehavior {
@@ -244,6 +248,7 @@ impl ArmadilloBehavior {
             in_state_ticks: 0,
             scute_time: 6000 + next_int(rng, 6000), // 5-10 minutes (`pickNextScuteDropTime`)
             danger_ticks: 0,
+            peek_ticks: 150 + next_int(rng, 301),
         }
     }
 
@@ -301,7 +306,7 @@ impl ArmadilloBehavior {
             return out;
         }
 
-        let can_stay_rolled = !ctx.in_water && !ctx.in_lava && ctx.fire_ticks <= 0;
+        let can_stay_rolled = !ctx.in_water && !ctx.in_lava && ctx.fire_ticks <= 0 && !ctx.has_rider;
         if !can_stay_rolled && self.is_scared() {
             self.state = ARMADILLO_IDLE;
             self.in_state_ticks = 0;
@@ -309,13 +314,16 @@ impl ArmadilloBehavior {
             return out;
         }
 
-        // Scare detection: sprinting player, nearby undead (7x2x7), or recent living attacker.
+        // Scare detection: sprinting/mounted player, nearby undead (7x2x7), or recent living attacker.
         let threatened = self.danger_ticks > 0
             || ctx.players.any_scary_to_armadillo(*ctx.pos)
             || ctx
                 .mobs
                 .nearest_matching(*ctx.pos, 7.0, ROLE_UNDEAD, 0, ctx.eid, None)
                 .is_some_and(|(s, _)| (s.pos[1] - ctx.pos[1]).abs() <= 2.0);
+        if threatened {
+            self.danger_ticks = self.danger_ticks.max(80);
+        }
 
         match self.state {
             ARMADILLO_IDLE => {
@@ -333,28 +341,37 @@ impl ArmadilloBehavior {
                 if self.in_state_ticks > 10 {
                     self.state = ARMADILLO_SCARED;
                     self.in_state_ticks = 0;
+                    self.peek_ticks = 150 + next_int(ctx.rng, 301);
+                    out.sound = Some(("minecraft:entity.armadillo.land", 6, 1.0, 1.0));
                 }
             }
             ARMADILLO_SCARED => {
                 out.skip_goals = true;
                 ctx.nav.stop();
-                // Vanilla `ArmadilloAi.ArmadilloBallUp`: checks every 80 ticks (`SCARE_CHECK_INTERVAL`).
-                if self.in_state_ticks >= 80 {
-                    if threatened {
-                        self.in_state_ticks = 0;
+                // Exact vanilla `ArmadilloAi.ArmadilloBallUp`: peek timer 150..=450t while danger > 75.
+                self.peek_ticks -= 1;
+                if self.peek_ticks <= 0 {
+                    self.peek_ticks = 150 + next_int(ctx.rng, 301);
+                    if *ctx.on_ground && self.danger_ticks > 75 {
                         out.entity_event = Some(64); // EntityEvent.ARMADILLO_PEEK
-                    } else {
-                        self.state = ARMADILLO_UNROLLING;
-                        self.in_state_ticks = 0;
-                        out.sound = Some(("minecraft:entity.armadillo.unroll_start", 6, 1.0, 1.0));
+                        out.sound = Some(("minecraft:entity.armadillo.peek", 6, 1.0, 1.0));
                     }
+                }
+                if self.in_state_ticks >= 80 && !threatened {
+                    self.state = ARMADILLO_UNROLLING;
+                    self.in_state_ticks = 0;
+                    out.sound = Some(("minecraft:entity.armadillo.unroll_start", 6, 1.0, 1.0));
                 }
             }
             ARMADILLO_UNROLLING => {
                 out.skip_goals = true;
                 ctx.nav.stop();
                 if threatened {
-                    self.state = ARMADILLO_ROLLING;
+                    if self.in_state_ticks > 30 {
+                        self.state = ARMADILLO_SCARED;
+                    } else {
+                        self.state = ARMADILLO_ROLLING;
+                    }
                     self.in_state_ticks = 0;
                     out.sound = Some(("minecraft:entity.armadillo.roll", 6, 1.0, 1.0));
                 } else if self.in_state_ticks >= 30 {
@@ -957,6 +974,7 @@ pub const SNIFFER_RISING: u8 = 6;
 pub(super) struct SnifferBehavior {
     state: u8,
     state_ticks: i32,
+    state_duration: i32,
     drop_seed_at_tick: i32,
     sniff_cooldown: i32,
     dig_target: Option<[i32; 3]>,
@@ -970,6 +988,7 @@ impl SnifferBehavior {
         Self {
             state: SNIFFER_IDLING,
             state_ticks: 0,
+            state_duration: 40,
             drop_seed_at_tick: 0,
             sniff_cooldown: 100 + next_int(rng, 200),
             dig_target: None,
@@ -1035,23 +1054,25 @@ impl SnifferBehavior {
 
         match self.state {
             SNIFFER_IDLING => {
-                if !ctx.is_baby && *ctx.on_ground && self.sniff_cooldown == 0 {
+                if !ctx.is_baby && *ctx.on_ground && !ctx.has_rider && self.sniff_cooldown == 0 {
                     self.state = SNIFFER_SCENTING;
                     self.state_ticks = 0;
+                    self.state_duration = 40 + next_int(ctx.rng, 41); // Vanilla 40..=80t
                     out.sound = Some(("minecraft:entity.sniffer.scenting", 6, 1.0, 1.0));
                 }
             }
             SNIFFER_SCENTING => {
-                if self.state_ticks >= 40 {
+                if self.state_ticks >= self.state_duration {
                     self.state = SNIFFER_SNIFFING;
                     self.state_ticks = 0;
+                    self.state_duration = 40 + next_int(ctx.rng, 41); // Vanilla 40..=80t
                     out.sound = Some(("minecraft:entity.sniffer.sniffing", 6, 1.0, 1.0));
                 }
             }
             SNIFFER_SNIFFING => {
                 out.skip_goals = true;
                 ctx.nav.stop();
-                if self.state_ticks >= 100 {
+                if self.state_ticks >= self.state_duration {
                     // Find a diggable non-explored ground block within 10..18 blocks (`calculateDigPosition`).
                     let ox = ctx.pos[0].floor() as i32;
                     let oy = ctx.pos[1].floor() as i32;
@@ -1094,19 +1115,26 @@ impl SnifferBehavior {
                     self.state = SNIFFER_IDLING;
                     return out;
                 };
+                // Vanilla `Sniffer.getHeadBlock()`: check diggable ground at head offset (2.25 blocks forward) or target.
+                let yaw_rad = (ctx.rot[0] as f64).to_radians();
+                let hx = (ctx.pos[0] - yaw_rad.sin() * 2.25).floor() as i32;
+                let hy = ctx.pos[1].floor() as i32;
+                let hz = (ctx.pos[2] + yaw_rad.cos() * 2.25).floor() as i32;
                 let d2 = dist_sq(*ctx.pos, [dp[0] as f64 + 0.5, dp[1] as f64, dp[2] as f64 + 0.5]);
                 if d2 <= 6.25 && *ctx.on_ground {
-                    let below = ctx.lookup.get_block(dp[0], dp[1] - 1, dp[2]);
-                    if (mob_block_flags(below) & BLK_SNIFFER_DIGGABLE) != 0 {
+                    let head_ok = (mob_block_flags(ctx.lookup.get_block(hx, hy - 1, hz)) & BLK_SNIFFER_DIGGABLE) != 0;
+                    let target_ok = (mob_block_flags(ctx.lookup.get_block(dp[0], dp[1] - 1, dp[2])) & BLK_SNIFFER_DIGGABLE) != 0;
+                    if head_ok || target_ok {
                         self.state = SNIFFER_DIGGING;
                         self.state_ticks = 0;
+                        self.state_duration = 160 + next_int(ctx.rng, 21); // Vanilla 160..=180t
                         self.drop_seed_at_tick = (ctx.tick as i32).wrapping_add(120);
                         ctx.nav.stop();
                         out.entity_event = Some(63); // EntityEvent.SNIFFER_DIGGING_SOUND
                         return out;
                     }
                 }
-                if self.state_ticks > 400 || ctx.nav.is_done() {
+                if self.state_ticks > 600 || ctx.nav.is_done() {
                     self.state = SNIFFER_IDLING;
                     self.state_ticks = 0;
                     self.dig_target = None;
@@ -1117,12 +1145,17 @@ impl SnifferBehavior {
                 out.skip_goals = true;
                 ctx.nav.stop();
                 if self.state_ticks == 120 {
-                    // Exact vanilla `BuiltInLootTables.SNIFFER_DIGGING`: 50/50 torchflower_seeds / pitcher_pod.
-                    let seed = if next_int(ctx.rng, 2) == 0 { "torchflower_seeds" } else { "pitcher_pod" };
+                    // Exact vanilla `BuiltInLootTables.SNIFFER_DIGGING` via unified `components::loot_catalog`.
+                    let rolled = crate::components::loot_catalog::roll_sniffer_digging(ctx.rng);
+                    let seed = rolled
+                        .first()
+                        .and_then(|t| rine_data::get().items.get(t.item))
+                        .map(|i| i.name.strip_prefix("minecraft:").unwrap_or(&i.name))
+                        .unwrap_or("torchflower_seeds");
                     out.drop_item = Some((seed, 1));
                     out.sound = Some(("minecraft:entity.sniffer.drop_seed", 6, 1.0, 1.0));
                 }
-                if self.state_ticks >= 160 {
+                if self.state_ticks >= self.state_duration {
                     if let Some(dp) = self.dig_target.take() {
                         self.store_explored([dp[0], dp[1] - 1, dp[2]]);
                     }
@@ -1131,10 +1164,20 @@ impl SnifferBehavior {
                     out.sound = Some(("minecraft:entity.sniffer.digging_stop", 6, 1.0, 1.0));
                 }
             }
-            SNIFFER_RISING | SNIFFER_FEELING_HAPPY => {
+            SNIFFER_RISING => {
                 out.skip_goals = true;
                 ctx.nav.stop();
                 if self.state_ticks >= 40 {
+                    self.state = SNIFFER_FEELING_HAPPY;
+                    self.state_ticks = 0;
+                    self.state_duration = 40 + next_int(ctx.rng, 61); // Vanilla 40..=100t
+                    out.sound = Some(("minecraft:entity.sniffer.happy", 6, 1.0, 1.0));
+                }
+            }
+            SNIFFER_FEELING_HAPPY => {
+                out.skip_goals = true;
+                ctx.nav.stop();
+                if self.state_ticks >= self.state_duration {
                     self.state = SNIFFER_IDLING;
                     self.state_ticks = 0;
                     self.sniff_cooldown = 9600; // Vanilla 8 minutes cooldown after digging

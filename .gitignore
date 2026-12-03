@@ -4,4 +4,5 @@ vanilla-data/
 *.log
 world/
 /run/
+/stress-suite/
 

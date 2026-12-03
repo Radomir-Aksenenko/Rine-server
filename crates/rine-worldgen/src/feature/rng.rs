@@ -2,7 +2,7 @@
 //! is a `BitRandomSource`) whose `next(bits)` is `(int)(xoroshiro.nextLong() >>> (64 - bits))`.
 //! `nextInt`, `nextLong`, `nextFloat` and `nextDouble` are the `BitRandomSource` defaults on top of it.
 
-use crate::random::{Rng, Xoroshiro};
+use crate::random::{AnyRng, Legacy, Rng, Xoroshiro};
 
 /// `BitRandomSource.FLOAT_MULTIPLIER` (a float literal).
 const FLOAT_MULTIPLIER: f32 = 5.9604645E-8_f32;
@@ -11,6 +11,7 @@ const DOUBLE_MULTIPLIER: f64 = 1.1102230246251565e-16;
 
 pub struct WorldgenRng {
     src: Xoroshiro,
+    legacy: Option<Legacy>,
     direct: bool,
     gaussian: Option<f64>,
 }
@@ -18,11 +19,18 @@ pub struct WorldgenRng {
 impl WorldgenRng {
     /// `new WorldgenRandom(new XoroshiroRandomSource(seed))`.
     pub fn new(seed: i64) -> Self {
-        WorldgenRng { src: Xoroshiro::new(seed), direct: false, gaussian: None }
+        WorldgenRng { src: Xoroshiro::new(seed), legacy: None, direct: false, gaussian: None }
     }
 
     pub fn direct(src: Xoroshiro) -> Self {
-        Self { src, direct: true, gaussian: None }
+        Self { src, legacy: None, direct: true, gaussian: None }
+    }
+
+    pub fn direct_any(src: AnyRng) -> Self {
+        match src {
+            AnyRng::Xoro(x) => Self::direct(x),
+            AnyRng::Legacy(l) => Self { src: Xoroshiro::new(0), legacy: Some(l), direct: true, gaussian: None },
+        }
     }
 
     pub fn source(self) -> Xoroshiro {
@@ -31,23 +39,40 @@ impl WorldgenRng {
 
     /// `WorldgenRandom.setSeed`: forwards to the wrapped source.
     pub fn set_seed(&mut self, seed: i64) {
-        self.src.set_seed(seed);
+        if let Some(ref mut l) = self.legacy {
+            l.set_seed(seed);
+        } else {
+            self.src.set_seed(seed);
+        }
     }
 
     /// `WorldgenRandom.next(bits)`.
     #[inline]
     pub fn next(&mut self, bits: u32) -> i32 {
-        ((self.src.next_long() as u64) >> (64 - bits)) as i32
+        if let Some(ref mut l) = self.legacy {
+            l.next_bits(bits)
+        } else {
+            ((self.src.next_long() as u64) >> (64 - bits)) as i32
+        }
     }
 
     /// `nextInt()`.
     #[inline]
     pub fn next_int(&mut self) -> i32 {
-        if self.direct { self.src.next_int() } else { self.next(32) }
+        if let Some(ref mut l) = self.legacy {
+            l.next_int()
+        } else if self.direct {
+            self.src.next_int()
+        } else {
+            self.next(32)
+        }
     }
 
     /// `nextInt(bound)` (`BitRandomSource`).
     pub fn next_int_bound(&mut self, bound: i32) -> i32 {
+        if let Some(ref mut l) = self.legacy {
+            return l.next_int_bound(bound);
+        }
         if self.direct {
             return self.src.next_int_bound(bound);
         }
@@ -72,6 +97,9 @@ impl WorldgenRng {
 
     /// `nextLong()`.
     pub fn next_long(&mut self) -> i64 {
+        if let Some(ref mut l) = self.legacy {
+            return l.next_long();
+        }
         if self.direct {
             return self.src.next_long();
         }
@@ -82,17 +110,30 @@ impl WorldgenRng {
 
     /// `nextBoolean()`.
     pub fn next_bool(&mut self) -> bool {
-        if self.direct { self.src.next_long() & 1 != 0 } else { self.next(1) != 0 }
+        if let Some(ref mut l) = self.legacy {
+            l.next_bool()
+        } else if self.direct {
+            self.src.next_long() & 1 != 0
+        } else {
+            self.next(1) != 0
+        }
     }
 
     /// `nextFloat()`: `next(24) * FLOAT_MULTIPLIER` in float arithmetic.
     #[inline]
     pub fn next_float(&mut self) -> f32 {
-        self.next(24) as f32 * FLOAT_MULTIPLIER
+        if let Some(ref mut l) = self.legacy {
+            l.next_float()
+        } else {
+            self.next(24) as f32 * FLOAT_MULTIPLIER
+        }
     }
 
     /// `BitRandomSource.nextDouble()`: combine 53 bits and scale in double precision.
     pub fn next_double(&mut self) -> f64 {
+        if let Some(ref mut l) = self.legacy {
+            return l.next_double();
+        }
         if self.direct {
             return self.src.next_double();
         }
@@ -103,6 +144,9 @@ impl WorldgenRng {
     }
 
     pub fn next_gaussian(&mut self) -> f64 {
+        if let Some(ref mut l) = self.legacy {
+            return l.next_gaussian();
+        }
         if self.direct {
             return self.src.next_gaussian();
         }

@@ -14,7 +14,6 @@
 //! - Exact Vanilla 26.3 `gameplay/piglin_bartering` weighted loot table (18 entries, weight 459)
 
 use super::super::super::mobs::{next_f32, next_int};
-use crate::components;
 use crate::stack::Stack;
 use rine_protocol::nbt::Tag;
 use rine_protocol::BlockPos;

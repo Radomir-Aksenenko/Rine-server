@@ -53,6 +53,7 @@ pub const ROLE_MAGMA_CUBE: u64 = 1 << 41;
 pub const ROLE_NOT_SCARY_PUFFERFISH: u64 = 1 << 42;
 pub const ROLE_ALLAY: u64 = 1 << 43;
 pub const ROLE_RAIDER: u64 = 1 << 44;
+pub const ROLE_PANDA: u64 = 1 << 45;
 // Runtime state bits (bits 48..63)
 pub const ROLE_BABY: u64 = 1 << 48;
 pub const ROLE_ADULT: u64 = 1 << 49;
@@ -1142,7 +1143,8 @@ fn compute_role_mask(name: &str, category: MobCategory) -> u64 {
         "armadillo" => m |= ROLE_ARMADILLO | ROLE_PASSIVE_ANIMAL,
         "polar_bear" => m |= ROLE_POLAR_BEAR | ROLE_PASSIVE_ANIMAL,
         "llama" | "trader_llama" => m |= ROLE_LLAMA | ROLE_PASSIVE_ANIMAL,
-        "pig" | "cow" | "mooshroom" | "horse" | "donkey" | "mule" | "camel" | "goat" | "sniffer" | "panda" => {
+        "panda" => m |= ROLE_PANDA | ROLE_PASSIVE_ANIMAL,
+        "pig" | "cow" | "mooshroom" | "horse" | "donkey" | "mule" | "camel" | "goat" | "sniffer" => {
             m |= ROLE_PASSIVE_ANIMAL;
         }
         _ => {}

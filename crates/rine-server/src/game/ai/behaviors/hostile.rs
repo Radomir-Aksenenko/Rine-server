@@ -27,7 +27,7 @@ pub(super) struct ZombieBehavior {
     can_break_doors: bool,
     door_pos: Option<[i32; 3]>,
     door_break_ticks: i32,
-    reinforcement_chance: f32,
+    pub(super) reinforcement_chance: f32,
     trident_cooldown: i32,
     has_trident: bool,
 }

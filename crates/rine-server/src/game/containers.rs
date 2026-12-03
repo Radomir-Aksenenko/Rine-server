@@ -533,7 +533,7 @@ pub fn open_block(g: &mut Game, slot: usize, pos: BlockPos, state: u16) -> bool 
         if let Lay::Store { n, .. } = lay {
             let len = if matches!(src, Src::Two(..)) { n as usize / 2 } else { n as usize };
             for (ldim, lp) in src_blocks(src) {
-                if let Some(unpacked) = super::structures::unpack_container_loot_in(g, ldim, lp, len) {
+                if let Some(unpacked) = super::structures::unpack_container_loot_in(g, ldim, lp, len, Some(slot)) {
                     let mut st_loot = lock_state();
                     st_loot.chests.insert((ldim, lp), unpacked);
                     st_loot.dirty.insert((ldim, lp));
@@ -1376,13 +1376,22 @@ pub fn tick(g: &mut Game, runs: bool) {
     blockinv::mark_dirty_game(&mut st, g);
 }
 
+#[inline]
+fn be_chunk_ticking(w: &super::world::World, pos: BlockPos) -> bool {
+    !w.is_dimension_idle_frozen() && w.is_chunk_block_ticking_cached(ChunkPos::new(pos.x >> 4, pos.z >> 4))
+}
+
 fn crafter_tick(g: &mut Game, st: &mut State) {
     if st.active_crafters.is_empty() {
         return;
     }
     let mut done = Vec::new();
     let mut keep = Vec::with_capacity(st.active_crafters.len());
-    for &dp in &st.active_crafters {
+    for &dp @ (dim, pos) in &st.active_crafters {
+        if !be_chunk_ticking(g.dim_world(dim), pos) {
+            keep.push(dp);
+            continue;
+        }
         let Some(c) = st.crafters.get_mut(&dp) else { continue };
         if c.tick_crafting() {
             done.push(dp);
@@ -1424,6 +1433,7 @@ fn furnace_tick(g: &mut Game, st: &mut State) {
     let mut idle: Vec<DimPos> = Vec::new();
     let mut st_dirty: Vec<DimPos> = Vec::new();
     for (&dp @ (dim, pos), f) in st.furnaces.iter_mut() {
+        if !be_chunk_ticking(g.dim_world(dim), pos) { continue; }
         let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
         let cur = slot.chunk.get(pos.x & 15, pos.y, pos.z & 15);
         if lut.furnace_kind.get(cur as usize).copied().flatten() != Some(f.kind) {
@@ -1520,6 +1530,7 @@ fn brewing_tick(g: &mut Game, st: &mut State) {
     let mut st_dirty: Vec<DimPos> = Vec::new();
 
     for (&dp @ (dim, pos), bs) in st.brewing_stands.iter_mut() {
+        if !be_chunk_ticking(g.dim_world(dim), pos) { continue; }
         let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
         let cur = slot.chunk.get(pos.x & 15, pos.y, pos.z & 15);
         if !brewing::is_brewing_stand_state(cur) {
@@ -1612,6 +1623,7 @@ fn campfire_tick(g: &mut Game, st: &mut State) {
     let mut finished_buf: Vec<Stack> = Vec::new();
 
     for (&dp @ (dim, pos), cf) in st.campfires.iter_mut() {
+        if !be_chunk_ticking(g.dim_world(dim), pos) { continue; }
         let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
         let cur = slot.chunk.get(pos.x & 15, pos.y, pos.z & 15);
         if !campfire::is_campfire_state(cur) {
@@ -1659,6 +1671,7 @@ fn jukebox_tick(g: &mut Game, st: &mut State) {
     let mut dirty: Vec<DimPos> = Vec::new();
 
     for (&dp @ (dim, pos), jb) in st.jukeboxes.iter_mut() {
+        if !be_chunk_ticking(g.dim_world(dim), pos) { continue; }
         let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
         let cur = slot.chunk.get(pos.x & 15, pos.y, pos.z & 15);
         if !jukebox::is_jukebox_state(cur) {
@@ -1728,6 +1741,7 @@ fn beacon_tick(g: &mut Game, st: &mut State) {
     let mut sync_beacons: Vec<(DimPos, Beacon)> = Vec::new();
 
     for (&dp @ (dim, pos), b) in st.beacons.iter_mut() {
+        if !be_chunk_ticking(g.dim_world(dim), pos) { continue; }
         let w = g.dim_world(dim);
         let Some(slot) = w.chunks.get(&ChunkPos::new(pos.x >> 4, pos.z >> 4)) else { continue };
         let cur = slot.chunk.get(pos.x & 15, pos.y, pos.z & 15);
@@ -2011,7 +2025,7 @@ pub fn block_removed_in(g: &mut Game, dim: DimensionId, pos: BlockPos, old_state
     let dp = (dim, pos);
     let shulker = rine_data::get().blocks.block_of(old_state).name.ends_with("shulker_box");
     if !shulker {
-        if let Some(unpacked) = super::structures::unpack_container_loot_in(g, dim, pos, 27) {
+        if let Some(unpacked) = super::structures::unpack_container_loot_in(g, dim, pos, 27, None) {
             let mut st_loot = lock_state();
             st_loot.chests.insert(dp, unpacked);
         }
@@ -4861,11 +4875,16 @@ fn click_merchant(
 
     if !executed_trades.is_empty() {
         let trade_count = executed_trades.len() as i32;
+        let last_traded_stack = executed_trades
+            .last()
+            .and_then(|&oi| offers_work.get(oi))
+            .map(|o| o.result.clone());
         let mut total_pop_xp = 0i32;
         let mut leveled_up = false;
-        let (offers_snap, level, xp, show_progress, can_restock, meta_pkt, xp_seed) = {
+        let (offers_snap, level, xp, show_progress, can_restock, meta_pkt, xp_seed, mty) = {
             let world = &g.world;
             let e = &mut g.entities.list[si];
+            let mty = e.ty;
             let entity::Kind::Mob(mob) = &mut e.kind else { return };
             let mut pkt = None;
             let mut snap = Vec::new();
@@ -4894,7 +4913,7 @@ fn click_merchant(
                     pkt = Some(out::frame(b.finish()));
                 }
             }
-            (snap, lvl, vxp, sp, cr, pkt, mob.rng)
+            (snap, lvl, vxp, sp, cr, pkt, mob.rng, mty)
         };
         if total_pop_xp > 0 {
             g.entities.spawn_xp_orbs_in(&mut g.next_eid, mdim, mpos, total_pop_xp, xp_seed);
@@ -4909,7 +4928,7 @@ fn click_merchant(
         }
         let py = g.players.get(slot).and_then(|o| o.as_ref()).map_or(0.0, |p| p.pos[1]);
         g.award_custom_stat(slot, crate::stats::custom::TRADED_WITH_VILLAGER, trade_count);
-        g.check_trade_advancements(slot, py);
+        g.check_trade_ctx_advancements(slot, py, Some(mty), last_traded_stack.as_ref());
     }
 
     for s in throws {
@@ -6287,6 +6306,66 @@ pub fn entity_store_items(eid: i32, default_len: usize) -> Vec<Stack> {
         .get(&eid)
         .cloned()
         .unwrap_or_else(|| vec![Stack::EMPTY; default_len])
+}
+
+/// Vanilla 26.3 Copper Golem `TransportItemsBetweenContainers`:
+/// finds nearest copper chest and regular chest within 16 blocks and runs `sort_item_between_chests`.
+pub fn copper_golem_sort_near(
+    world: &mut super::world::World,
+    entities: &mut entity::Entities,
+    eid: i32,
+    dim: rine_world::DimensionId,
+    pos: [f64; 3],
+) -> bool {
+    let st = lock_state();
+    let blocks = &rine_data::get().blocks;
+    let mut copper_dp: Option<(DimPos, f64)> = None;
+    let mut target_dp: Option<(DimPos, f64)> = None;
+    for &dp in st.chests.keys() {
+        if dp.0 != dim {
+            continue;
+        }
+        let dx = (dp.1.x as f64 + 0.5) - pos[0];
+        let dy = (dp.1.y as f64 + 0.5) - pos[1];
+        let dz = (dp.1.z as f64 + 0.5) - pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 > 256.0 {
+            continue;
+        }
+        let bst = world.get_block(dp.1.x, dp.1.y, dp.1.z);
+        if bst == 0 {
+            continue;
+        }
+        let bname = blocks.block_of(bst).name.as_str();
+        if bname.contains("copper_chest") {
+            if copper_dp.is_none_or(|(_, bd)| d2 < bd) {
+                copper_dp = Some((dp, d2));
+            }
+        } else if matches!(bname, "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel") {
+            if target_dp.is_none_or(|(_, bd)| d2 < bd) {
+                target_dp = Some((dp, d2));
+            }
+        }
+    }
+    let (Some((cdp, _)), Some((tdp, _))) = (copper_dp, target_dp) else { return false };
+    let mut c_items = st.chests.get(&cdp).cloned().unwrap_or_default();
+    let mut t_items = st.chests.get(&tdp).cloned().unwrap_or_default();
+    drop(st);
+    let moved = entities.slot_of(eid).is_some_and(|si| match &mut entities.list[si].kind {
+        entity::Kind::Mob(m) => m.behavior.copper_golem_sort_chests(&mut c_items, &mut t_items),
+        _ => false,
+    });
+    if moved {
+        let mut st = lock_state();
+        st.chests.insert(cdp, c_items);
+        st.chests.insert(tdp, t_items);
+        st.dirty.insert(cdp);
+        st.dirty.insert(tdp);
+        drop(st);
+        super::redstone::container_changed(world, cdp.1);
+        super::redstone::container_changed(world, tdp.1);
+    }
+    moved
 }
 
 /// Replaces an entity container/mount inventory (e.g. on entity load from chunk NBT).

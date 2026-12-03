@@ -165,47 +165,16 @@ pub fn magma_cube_stats_for_size(size: u8) -> (f32, f32, f32, f64) {
 
 // ---- Piglin & PiglinBrute (`Piglin.java`, `PiglinAi.java`, `PiglinBrute.java`) ----
 
-/// Exact Vanilla 26.3 `gameplay/piglin_bartering` weighted loot table (total weight 459).
+/// Exact Vanilla 26.3 `gameplay/piglin_bartering` via unified `components::loot_catalog`.
 pub fn roll_piglin_barter(rng: &mut u64) -> (&'static str, u8) {
-    let r = next_int(rng, 459);
-    if r < 5 {
-        ("enchanted_book", 1)
-    } else if r < 13 {
-        ("iron_boots", 1)
-    } else if r < 21 {
-        ("splash_potion", 1)
-    } else if r < 29 {
-        ("potion", 1)
-    } else if r < 39 {
-        // Vanilla `gameplay/piglin_bartering`: item `minecraft:potion` with `potion_contents: "water"`.
-        ("potion", 1)
-    } else if r < 49 {
-        ("iron_nugget", (10 + next_int(rng, 27)) as u8)
-    } else if r < 59 {
-        ("ender_pearl", (2 + next_int(rng, 3)) as u8)
-    } else if r < 79 {
-        ("string", (3 + next_int(rng, 7)) as u8)
-    } else if r < 99 {
-        ("quartz", (5 + next_int(rng, 8)) as u8)
-    } else if r < 139 {
-        ("obsidian", 1)
-    } else if r < 179 {
-        ("crying_obsidian", (1 + next_int(rng, 3)) as u8)
-    } else if r < 219 {
-        ("fire_charge", 1)
-    } else if r < 259 {
-        ("leather", (2 + next_int(rng, 3)) as u8)
-    } else if r < 299 {
-        ("soul_sand", (2 + next_int(rng, 7)) as u8)
-    } else if r < 339 {
-        ("nether_brick", (2 + next_int(rng, 7)) as u8)
-    } else if r < 379 {
-        ("spectral_arrow", (6 + next_int(rng, 7)) as u8)
-    } else if r < 419 {
-        ("gravel", (8 + next_int(rng, 9)) as u8)
-    } else {
-        ("blackstone", (8 + next_int(rng, 9)) as u8)
+    let rolled = crate::components::loot_catalog::roll_piglin_barter(rng);
+    if let Some(tpl) = rolled.first() {
+        if let Some(it) = rine_data::get().items.get(tpl.item) {
+            let short = it.name.strip_prefix("minecraft:").unwrap_or(&it.name);
+            return (short, tpl.count.clamp(1, 64) as u8);
+        }
     }
+    ("obsidian", 1)
 }
 
 #[derive(Clone, Debug)]
@@ -789,7 +758,7 @@ impl GuardianBehavior {
         &mut self,
         ctx: &mut BehaviorTickCtx<'_, L, M>,
     ) -> BehaviorTickOut {
-        let mut out = BehaviorTickOut::default();
+        let out = BehaviorTickOut::default();
         if ctx.no_ai {
             return out;
         }

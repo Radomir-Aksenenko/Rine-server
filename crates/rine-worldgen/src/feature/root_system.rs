@@ -34,7 +34,7 @@ impl RootSystem {
                 .map(|n| n as i32)
                 .ok_or_else(|| format!("root_system: {k}"))
         };
-        let hanging = provider_value(c.bundle, &cfg["hanging_root_state_provider"]);
+        let hanging = provider_value(c.bundle, c.overlay, &cfg["hanging_root_state_provider"]);
         if !matches!(
             hanging.as_str().or_else(|| hanging["id"].as_str()),
             Some("minecraft:hanging_roots" | "minecraft:sulfur")
@@ -49,7 +49,7 @@ impl RootSystem {
             radius: int("root_radius")?,
             replaceable: block_set(&cfg["root_replaceable"], &c.tag_names, &mut c.pal)?,
             root: state_provider::parse(
-                provider_value(c.bundle, &cfg["root_state_provider"]),
+                provider_value(c.bundle, c.overlay, &cfg["root_state_provider"]),
                 &c.tag_names,
                 &mut c.pal,
             )?,

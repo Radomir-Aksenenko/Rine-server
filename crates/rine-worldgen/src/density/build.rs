@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::datapack::{normalize_id, WorldgenOverlay};
 use crate::density::assets::FILES;
 use crate::density::spline::Sp;
 use crate::density::tree::{Axis, DistanceMetric, InterpInfo, Node, RoundOp, Tiling, Tree, UnaryOp};
@@ -61,9 +62,11 @@ fn field<'a>(v: &'a Value, key: &str) -> BuildResult<&'a Value> {
     v.get(key).ok_or_else(|| format!("missing field {key} in {v}"))
 }
 
-/// Compile-time state for one `RandomState` (overworld, seed-driven).
-pub struct Builder {
+/// Compile-time state for one `RandomState` (seed-driven; supports Xoroshiro & Legacy RNG and datapack overlays).
+pub struct Builder<'a> {
     seed: i64,
+    legacy_random_source: bool,
+    overlay: Option<&'a WorldgenOverlay>,
     nodes: Vec<Node>,
     noises: Vec<NoiseStack>,
     noise_index: HashMap<String, usize>,
@@ -74,12 +77,24 @@ pub struct Builder {
     random: Positional,
 }
 
-impl Builder {
+impl Builder<'static> {
     pub fn new(seed: i64) -> Self {
-        // RandomState: `XOROSHIRO.newInstance(seed).forkPositional()`.
-        let random = Xoroshiro::new(seed).fork_positional();
+        Self::new_with(seed, false, None)
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// Creates a `Builder` matching `RandomState(noises, seed, useLegacyRandom, ...)` with an optional datapack overlay.
+    pub fn new_with(seed: i64, legacy_random_source: bool, overlay: Option<&'a WorldgenOverlay>) -> Self {
+        let random = if legacy_random_source {
+            AnyRng::new_legacy(seed).fork_positional()
+        } else {
+            Xoroshiro::new(seed).fork_positional()
+        };
         Self {
             seed,
+            legacy_random_source,
+            overlay,
             nodes: Vec::new(),
             noises: Vec::new(),
             noise_index: HashMap::new(),
@@ -89,6 +104,14 @@ impl Builder {
             cache_count: 0,
             random,
         }
+    }
+
+    pub fn overlay(&self) -> Option<&'a WorldgenOverlay> {
+        self.overlay
+    }
+
+    pub fn legacy_random_source(&self) -> bool {
+        self.legacy_random_source
     }
 
     pub fn cache_count(&self) -> usize {
@@ -119,19 +142,31 @@ impl Builder {
         matches!(self.nodes[id as usize], Node::Const(c) if c.to_bits() == 0)
     }
 
-    /// `Noises.instantiate`: the noise for a `minecraft:` id, built once.
+    /// `RandomState.createNoiseSampler` / `Noises.instantiate`: builds a noise once by id.
+    /// Supports `Noises.TEMPERATURE_NETHER` / `VEGETATION_NETHER` legacy FBM and datapack overrides.
     pub fn noise(&mut self, name: &str) -> BuildResult<usize> {
-        if let Some(&i) = self.noise_index.get(name) {
+        let key = normalize_id(name);
+        if let Some(&i) = self.noise_index.get(&key) {
             return Ok(i);
         }
-        let short = strip_ns(name)?;
-        let v = parse_json(&format!("noise/{short}.json"))?;
+        let v = if let Some(ov) = self.overlay.and_then(|o| o.noise.get(&key)) {
+            ov.clone()
+        } else {
+            let short = strip_ns(&key)?;
+            parse_json(&format!("noise/{short}.json"))?
+        };
         let base_amplitude = f64_of(field(&v, "base_amplitude")?)?;
         let base_octave = i32_of(field(&v, "base_octave")?)?;
         // NormalNoise.Builder default octave_count is 1 when the JSON omits it.
         let octave_count = match v.get("octave_count") {
             Some(c) => i32_of(c)? as usize,
             None => 1,
+        };
+        let normalize = match v.get("normalize").and_then(Value::as_str) {
+            None | Some("enabled") => Normalization::Enabled,
+            Some("disabled") => Normalization::Disabled,
+            Some("legacy") => Normalization::Legacy,
+            Some(other) => return Err(format!("unknown noise normalization {other}")),
         };
         let modifiers: Vec<f64> = match v.get("amplitude_modifiers") {
             Some(arr) => arr
@@ -146,33 +181,40 @@ impl Builder {
             base_amplitude,
             base_octave,
             octave_count,
-            Normalization::Enabled,
+            normalize,
             &modifiers,
         );
-        let mut rng = AnyRng::Xoro(self.random_from_hash(name));
-        let stack = normal.create(&mut rng);
+        // Vanilla `RandomState.createNoiseSampler`: legacy Nether biome temperature/vegetation noises.
+        let stack = if key == "minecraft:nether/temperature" {
+            let mut rng = AnyRng::new_legacy(self.seed);
+            normal.create_for_legacy_nether_biome(&mut rng)
+        } else if key == "minecraft:nether/vegetation" {
+            let mut rng = AnyRng::new_legacy(self.seed.wrapping_add(1));
+            normal.create_for_legacy_nether_biome(&mut rng)
+        } else {
+            let mut rng = self.random.from_hash_of(&key);
+            normal.create(&mut rng)
+        };
         self.noises.push(stack);
         let idx = self.noises.len() - 1;
-        self.noise_index.insert(name.to_string(), idx);
+        self.noise_index.insert(key, idx);
         Ok(idx)
     }
 
-    fn random_from_hash(&self, name: &str) -> Xoroshiro {
-        match self.random.from_hash_of(name) {
-            AnyRng::Xoro(x) => x,
-            AnyRng::Legacy(_) => unreachable!("overworld uses the xoroshiro source"),
-        }
-    }
-
-    /// Resolves `minecraft:<path>` to a built density function (shared between references).
+    /// Resolves `<ns>:<path>` to a built density function (overlay first, then bundled; shared across refs).
     pub fn reference(&mut self, name: &str) -> BuildResult<u32> {
-        if let Some(&id) = self.names.get(name) {
+        let key = normalize_id(name);
+        if let Some(&id) = self.names.get(&key) {
             return Ok(id);
         }
-        let short = strip_ns(name)?;
-        let v = parse_json(&format!("density_function/{short}.json"))?;
+        let v = if let Some(ov) = self.overlay.and_then(|o| o.density_function.get(&key)) {
+            ov.clone()
+        } else {
+            let short = strip_ns(&key)?;
+            parse_json(&format!("density_function/{short}.json"))?
+        };
         let id = self.df(&v)?;
-        self.names.insert(name.to_string(), id);
+        self.names.insert(key, id);
         Ok(id)
     }
 
@@ -570,6 +612,7 @@ impl Builder {
     }
 
     /// `old_blended_noise` compiled as `Lerp(Clamp(main + 0.5, 0, 1), minLimit, maxLimit)`.
+    /// Vanilla `RandomState.createRandom`: uses `new LegacyRandomSource(seed)` when `legacy_random_source = true`.
     fn old_blended_noise(
         &mut self,
         xz_scale: f64,
@@ -578,7 +621,11 @@ impl Builder {
         y_factor: f64,
         smear: f64,
     ) -> BuildResult<u32> {
-        let mut rng = AnyRng::Xoro(self.random_from_hash(BLENDED_NOISE_SEED));
+        let mut rng = if self.legacy_random_source {
+            AnyRng::new_legacy(self.seed)
+        } else {
+            self.random.from_hash_of(BLENDED_NOISE_SEED)
+        };
         let BlendedParts {
             min_limit,
             max_limit,

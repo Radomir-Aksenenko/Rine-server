@@ -280,9 +280,18 @@ pub struct PlacementState {
 
 impl PlacementState {
     pub fn for_overworld(overworld: &Overworld) -> Self {
+        Self::for_overworld_with_sets(overworld, None)
+    }
+
+    /// Build placement state for `overworld`, optionally restricted to `set_filter` structure set IDs
+    /// (used by `FlatLevelSource.createState` when `structure_overrides` is present).
+    pub fn for_overworld_with_sets(overworld: &Overworld, set_filter: Option<&[String]>) -> Self {
         let sets = all_structure_sets();
         let m = bundle::meta();
         let ow_biomes: AHashSet<&str> = overworld.biome_names().iter().map(String::as_str).collect();
+        let filter_set: Option<AHashSet<String>> = set_filter.map(|ids| {
+            ids.iter().map(|s| crate::datapack::normalize_id(s)).collect()
+        });
         let mut set_index = AHashMap::with_capacity(sets.len());
         let mut overworld_sets = Vec::new();
         let mut structure_biomes = AHashMap::new();
@@ -294,6 +303,11 @@ impl PlacementState {
 
         for (idx, set) in sets.iter().enumerate() {
             set_index.insert(set.id.clone(), idx);
+            if let Some(ref f) = filter_set {
+                if !f.contains(&set.id) {
+                    continue;
+                }
+            }
             let active = set.entries.iter().any(|e| {
                 structure_biomes
                     .get(&e.structure_id)

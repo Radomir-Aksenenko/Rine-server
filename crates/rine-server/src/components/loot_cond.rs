@@ -1428,11 +1428,39 @@ impl CompiledCondition {
                 }
                 true
             }
-            Self::EnvironmentAttributeCheck { attribute, expected } => ctx
-                .env_attributes
-                .iter()
-                .find(|(k, _)| ensure_ns(k) == *attribute)
-                .is_some_and(|(_, v)| v == expected),
+            Self::EnvironmentAttributeCheck { attribute, expected } => {
+                if let Some((_, v)) = ctx.env_attributes.iter().find(|(k, _)| ensure_ns(k) == *attribute) {
+                    return v == expected;
+                }
+                let Some(attr) = rine_world::systems::timeline::EnvironmentAttribute::from_id(attribute) else {
+                    return false;
+                };
+                let dim = match ctx.dimension.map(short_id) {
+                    Some("the_nether") => rine_world::DimensionId::Nether,
+                    Some("the_end") => rine_world::DimensionId::End,
+                    _ => rine_world::DimensionId::Overworld,
+                };
+                let rain = if ctx.is_raining { 1.0 } else { 0.0 };
+                let thunder = if ctx.is_thundering { 1.0 } else { 0.0 };
+                let actual = rine_world::systems::timeline::EnvironmentAttributeSystem::sample_at(
+                    dim,
+                    ctx.time_of_day,
+                    rain,
+                    thunder,
+                    attr,
+                );
+                match actual {
+                    rine_world::systems::timeline::AttributeValue::Bool(b) => matches!(expected, Tag::Byte(v) if (*v != 0) == b),
+                    rine_world::systems::timeline::AttributeValue::Float(f) => tag_as_f32(expected).is_some_and(|e| (f - e).abs() < 1e-4),
+                    rine_world::systems::timeline::AttributeValue::MoonPhase(mp) => matches!(expected, Tag::String(s) if short_id(s) == mp.as_str()),
+                    rine_world::systems::timeline::AttributeValue::Activity(act) => matches!(expected, Tag::String(s) if short_id(s) == short_id(act.as_str())),
+                    rine_world::systems::timeline::AttributeValue::TriState(ts) => match ts {
+                        Some(b) => matches!(expected, Tag::Byte(v) if (*v != 0) == b)
+                            || matches!(expected, Tag::String(s) if (s == "true") == b),
+                        None => matches!(expected, Tag::String(s) if s == "default"),
+                    },
+                }
+            }
         }
     }
 }

@@ -641,11 +641,10 @@ pub fn can_despawn_far_away(
 /// Vanilla `DimensionType.MOON_BRIGHTNESS_PER_PHASE` indexed by `(day_time / 24000).rem_euclid(8)`.
 pub const MOON_BRIGHTNESS_PER_PHASE: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
 
-/// Exact Vanilla 26.3 moon phase brightness (`0.0` new moon .. `1.0` full moon).
+/// Exact Vanilla 26.3 moon phase brightness (`0.0` new moon .. `1.0` full moon) via `EnvironmentAttributeSystem`.
 #[inline]
 pub fn moon_brightness(day_time: i64) -> f32 {
-    let phase = (day_time.div_euclid(24_000)).rem_euclid(8) as usize;
-    MOON_BRIGHTNESS_PER_PHASE[phase]
+    rine_world::systems::timeline::moon_brightness(day_time)
 }
 
 /// Exact Vanilla `MobSpawnSettings.MobSpawnCost` (`charge`, `energy_budget`).

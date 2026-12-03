@@ -54,6 +54,16 @@ pub trait Lvl {
     /// Block state; air for unloaded positions.
     fn get(&self, p: BlockPos) -> u16;
     fn loaded(&self, p: BlockPos) -> bool;
+    /// Vanilla `ServerLevel.shouldTickBlocksAt`: true iff chunk is at `FullChunkStatus::BlockTicking` (`level <= 32`).
+    #[inline]
+    fn block_ticking(&self, p: BlockPos) -> bool {
+        self.loaded(p)
+    }
+    /// True iff block entities should tick at `p` (`shouldTickBlocksAt` and dimension not idle-frozen).
+    #[inline]
+    fn be_ticking(&self, p: BlockPos) -> bool {
+        self.block_ticking(p)
+    }
     /// Store a state and send it to clients. Returns the old state.
     fn raw_set(&mut self, p: BlockPos, st: u16) -> u16;
     /// Game time (`getGameTime`).
@@ -346,6 +356,8 @@ pub struct Rs {
     parked: AHashMap<(i32, i32), Vec<Tick>>,
     /// Vanilla `FeatureFlags.REDSTONE_EXPERIMENTS` toggle (default `false` in 26.3).
     pub experimental_redstone: bool,
+    /// Vanilla `DedicatedServerProperties.maxChainedNeighborUpdates` (`-1` = unlimited, default `1_000_000`).
+    pub max_chained: i32,
     /// Incoming orientation for the active experimental wire neighbor update.
     wire_orient: Option<super::experimental::Orientation>,
     /// Reusable buffers for `ExperimentalRedstoneWireEvaluator`.
@@ -378,6 +390,7 @@ impl Default for Rs {
             rng: Default::default(),
             parked: AHashMap::new(),
             experimental_redstone: false,
+            max_chained: MAX_CHAINED as i32,
             wire_orient: None,
             experimental_eval: Default::default(),
         }
@@ -601,6 +614,21 @@ pub fn will_tick_this_tick(rs: &Rs, pos: BlockPos, blk: u16) -> bool {
 
 /// `LevelTicks.tick` for blocks.
 pub fn run_block_ticks<L: Lvl>(rs: &mut Rs, l: &mut L) {
+    if !rs.parked.is_empty() {
+        let ready: Vec<(i32, i32)> = rs
+            .parked
+            .keys()
+            .copied()
+            .filter(|&(cx, cz)| l.block_ticking(BlockPos::new(cx * 16, 0, cz * 16)))
+            .collect();
+        for key in ready {
+            if let Some(v) = rs.parked.remove(&key) {
+                for t in v {
+                    rs.heap.push(Reverse(t));
+                }
+            }
+        }
+    }
     let now = l.time();
     while rs.run.len() < MAX_TICKS {
         match rs.heap.peek() {
@@ -608,8 +636,8 @@ pub fn run_block_ticks<L: Lvl>(rs: &mut Rs, l: &mut L) {
             _ => break,
         }
         let Some(Reverse(t)) = rs.heap.pop() else { break };
-        if !l.loaded(t.pos) {
-            // stays scheduled (pending) until its chunk loads again
+        if !l.block_ticking(t.pos) {
+            // stays scheduled (pending) until its chunk reaches BlockTicking (`level <= 32`)
             rs.parked.entry((t.pos.x >> 4, t.pos.z >> 4)).or_default().push(t);
             continue;
         }
@@ -620,7 +648,7 @@ pub fn run_block_ticks<L: Lvl>(rs: &mut Rs, l: &mut L) {
     rs.handling_tick = true;
     while let Some(t) = rs.run.pop_front() {
         rs.run_set.remove(&(t.pos, t.block));
-        if !l.loaded(t.pos) {
+        if !l.block_ticking(t.pos) {
             continue;
         }
         let st = l.get(t.pos);
@@ -636,7 +664,8 @@ pub fn run_block_ticks<L: Lvl>(rs: &mut Rs, l: &mut L) {
 
 fn add_and_run<L: Lvl>(rs: &mut Rs, l: &mut L, u: Upd) {
     let running = rs.count > 0;
-    let too_many = rs.count >= MAX_CHAINED;
+    let limit = rs.max_chained;
+    let too_many = limit >= 0 && rs.count >= limit as usize;
     rs.count += 1;
     if !too_many {
         if running {
@@ -644,7 +673,7 @@ fn add_and_run<L: Lvl>(rs: &mut Rs, l: &mut L, u: Upd) {
         } else {
             rs.stack.push(u);
         }
-    } else if rs.count - 1 == MAX_CHAINED {
+    } else if limit >= 0 && rs.count - 1 == limit as usize {
         tracing::error!("Too many chained neighbor updates. Skipping the rest.");
     }
     if !running {
@@ -2811,13 +2840,11 @@ fn note_event<L: Lvl>(l: &mut L, st: u16, pos: BlockPos) -> bool {
 
 /// Daylight detector update (`DaylightDetectorBlock.updateSignalStrength`).
 pub fn daylight_update<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
-    // Vanilla `DaylightDetectorBlock`: only ticks/updates in dimensions with skylight.
+    // Vanilla 26.3 `DaylightDetectorBlock`: uses `EnvironmentAttributes.SUN_ANGLE` in skylight dims.
     if !l.dim().has_skylight() {
         return;
     }
-    let day = l.day_time();
-    let tod = time_of_day(day);
-    let sun = tod * std::f32::consts::TAU;
+    let sun = rine_world::systems::timeline::EnvironmentAttributeSystem::sun_angle_rad(l.dim(), l.day_time());
     let darken = l.sky_darken() as i32;
     let mut target = l.sky_light(pos) as i32 - darken;
     if on(st, P::Inverted) {
@@ -2856,7 +2883,7 @@ pub fn run_block_events<L: Lvl>(rs: &mut Rs, l: &mut L) {
     while let Some(e) = rs.block_events.pop_front() {
         rs.bev_set.remove(&e);
         let (pos, blk, a, b) = e;
-        if !l.loaded(pos) {
+        if !l.block_ticking(pos) {
             later.push(e);
             continue;
         }
@@ -3081,7 +3108,7 @@ pub fn tick_block_entities<L: Lvl>(rs: &mut Rs, l: &mut L) {
         let mut list: Vec<BlockPos> = rs.daylight.iter().copied().collect();
         list.sort_by_key(|p| (p.x, p.z, p.y));
         for p in list {
-            if !l.loaded(p) {
+            if !l.be_ticking(p) {
                 continue;
             }
             let st = l.get(p);

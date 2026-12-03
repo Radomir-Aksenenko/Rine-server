@@ -1576,8 +1576,10 @@ fn change_forceload(x: &mut Ctx, from: [i32; 2], to: [i32; 2], add: bool) -> Cmd
                 g.cs.world.forced.get_mut(&dim).is_some_and(|s| s.remove(&cp.pack()))
             };
             if did {
+                let w = g.dim_world_mut(dim);
+                w.set_forced_ticket(cp, add);
                 if add {
-                    g.dim_world_mut(dim).request(cp);
+                    w.request(cp);
                 }
                 changed.push(cp);
             }
@@ -1603,8 +1605,17 @@ fn change_forceload(x: &mut Ctx, from: [i32; 2], to: [i32; 2], add: bool) -> Cmd
 
 fn remove_all(x: &mut Ctx) -> CmdResult<i32> {
     let dim = x.src.dim_id();
-    if let Some(set) = x.g.cs.world.forced.get_mut(&dim) {
-        set.clear();
+    let old: Vec<i64> = x
+        .g
+        .cs
+        .world
+        .forced
+        .get_mut(&dim)
+        .map(|s| std::mem::take(s).into_iter().collect())
+        .unwrap_or_default();
+    let w = x.g.dim_world_mut(dim);
+    for p in old {
+        w.set_forced_ticket(ChunkPos::new(p as u32 as i32, (p >> 32) as i32), false);
     }
     x.success(Text::tr("commands.forceload.removed.all", vec![lit(dim.key())]), true);
     Ok(0)

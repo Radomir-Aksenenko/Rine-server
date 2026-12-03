@@ -406,11 +406,60 @@ pub fn level_tick(g: &mut Game) {
 }
 
 /// `ServerLevel.wakeUpAllPlayers`: no status update, each sleeper wakes with `stopSleepInBed(false, false)`.
+/// Also runs Vanilla `CatRelaxOnOwnerGoal.giveMorningGift` for tamed non-sitting cats near woken players.
 fn wake_all(g: &mut Game) {
     g.sleep.remove_all_sleepers();
     let slots: Vec<usize> = g.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().filter(|p| p.sleep.is_some()).map(|_| i)).collect();
+    let mut woken_owners: Vec<(uuid::Uuid, rine_world::DimensionId, [f64; 3])> = Vec::new();
     for s in slots {
+        if let Some(p) = g.players.get(s).and_then(|o| o.as_ref()) {
+            woken_owners.push((p.uuid, p.dim, p.pos));
+        }
         stop_sleep(g, s, false, false);
+    }
+    // Vanilla `CatRelaxOnOwnerGoal.giveMorningGift`: `EnvironmentAttributes.CAT_WAKING_UP_GIFT_CHANCE` (0.7).
+    if !woken_owners.is_empty() && g.rules.bool("mob_drops") {
+        let cat_ty = rine_data::get().entities.id("cat").map_or(u16::MAX, |v| v as u16);
+        let gift_chance = rine_world::systems::timeline::EnvironmentAttributeSystem::sample_float(
+            rine_world::DimensionId::Overworld,
+            g.day_time,
+            g.cs.world.weather.rain_level,
+            g.cs.world.weather.thunder_level,
+            rine_world::systems::timeline::EnvironmentAttribute::CatWakingUpGiftChance,
+        );
+        let mut drops: Vec<(rine_world::DimensionId, [f64; 3], crate::stack::Stack)> = Vec::new();
+        for e in &mut g.entities.list {
+            if e.removed || e.ty != cat_ty {
+                continue;
+            }
+            let super::entity::Kind::Mob(m) = &mut e.kind else { continue };
+            if m.dead || m.is_baby || !m.tamed || m.sitting {
+                continue;
+            }
+            let Some(owner) = m.owner_uuid else { continue };
+            let Some(&(_, pdim, ppos)) = woken_owners.iter().find(|&&(u, d, _)| u == owner && d == e.dim) else {
+                continue;
+            };
+            let dx = e.pos[0] - ppos[0];
+            let dy = e.pos[1] - ppos[1];
+            let dz = e.pos[2] - ppos[2];
+            if dx * dx + dy * dy + dz * dz <= 100.0 {
+                let roll = super::entity::ai::mobs::next_f32(&mut m.rng);
+                if roll < gift_chance {
+                    for tpl in crate::components::loot_catalog::roll_cat_morning_gift(&mut m.rng) {
+                        drops.push((pdim, [ppos[0], ppos[1] + 0.5, ppos[2]], crate::stack::Stack {
+                            item: tpl.item,
+                            count: tpl.count,
+                            damage: tpl.damage,
+                            patch: tpl.patch,
+                        }));
+                    }
+                }
+            }
+        }
+        for (dim, pos, st) in drops {
+            super::entity::spawn_item_in(g, dim, pos, [0.0, 0.2, 0.0], st, 10);
+        }
     }
 }
 

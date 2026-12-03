@@ -279,7 +279,7 @@ impl Legacy {
 
     /// `next(bits)`: `(int)(newSeed >> (48 - bits))`.
     #[inline]
-    fn next_bits(&mut self, bits: u32) -> i32 {
+    pub(crate) fn next_bits(&mut self, bits: u32) -> i32 {
         let new_seed = self
             .seed
             .wrapping_mul(LEGACY_MULTIPLIER)

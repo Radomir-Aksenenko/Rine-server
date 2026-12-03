@@ -849,10 +849,15 @@ fn nether_and_end_idle_chunks_unload_and_per_dim_forceload() {
     assert!(!run_cmd(&mut g, src_ow, "forceload query 0 0"));
 
     // Advance past 600-tick idle threshold and unload extra worlds.
+    // Vanilla `FORCED` ticket is level 31 (EntityTicking), propagating 32 (BlockTicking) at ring 1
+    // and 33 (Full) at ring 2, keeping (0..=2, 0..=2) = 9 chunks loaded in the [0..10)x[0..5) grid.
     g.tick = t0 + 700;
     unload_extra_worlds(&mut g);
-    assert_eq!(g.dim_world(DimensionId::Nether).chunks.len(), 1, "only forceloaded Nether chunk should remain");
-    assert!(g.dim_world(DimensionId::Nether).chunks.contains_key(&ChunkPos::new(0, 0)));
+    assert_eq!(g.dim_world(DimensionId::Nether).chunks.len(), 9, "forced chunk + 2-ring Vanilla ticket halo should remain");
+    assert_eq!(g.dim_world_mut(DimensionId::Nether).full_chunk_status(ChunkPos::new(0, 0)), rine_world::FullChunkStatus::EntityTicking);
+    assert_eq!(g.dim_world_mut(DimensionId::Nether).full_chunk_status(ChunkPos::new(1, 0)), rine_world::FullChunkStatus::BlockTicking);
+    assert_eq!(g.dim_world_mut(DimensionId::Nether).full_chunk_status(ChunkPos::new(2, 0)), rine_world::FullChunkStatus::Full);
+    assert!(!g.dim_world(DimensionId::Nether).chunks.contains_key(&ChunkPos::new(3, 0)));
     assert_eq!(g.dim_world(DimensionId::End).chunks.len(), 0, "all idle End chunks must unload");
 
     let _ = std::fs::remove_dir_all(&dir);

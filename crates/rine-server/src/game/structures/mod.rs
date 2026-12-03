@@ -161,11 +161,18 @@ pub fn template_disk_path(world_dir: &str, id: &str) -> PathBuf {
 /// Unpack a container's `LootTable` + `LootTableSeed` NBT on first open or break (`RandomizableContainer`).
 /// Returns `Some(items)` if a loot table was present and unpacked (removing `LootTable`/`LootTableSeed` from NBT).
 pub fn unpack_container_loot(g: &mut Game, pos: BlockPos, size: usize) -> Option<Vec<Stack>> {
-    unpack_container_loot_in(g, DimensionId::Overworld, pos, size)
+    unpack_container_loot_in(g, DimensionId::Overworld, pos, size, None)
 }
 
-/// Dimension-aware `RandomizableContainer` loot table unpacking.
-pub fn unpack_container_loot_in(g: &mut Game, dim: DimensionId, pos: BlockPos, size: usize) -> Option<Vec<Stack>> {
+/// Vanilla `RandomizableContainer.unpackLootTable(player)`: evaluates loot with player's `luck`,
+/// container `origin` (for `exploration_map`), and fires `minecraft:player_generates_container_loot`.
+pub fn unpack_container_loot_in(
+    g: &mut Game,
+    dim: DimensionId,
+    pos: BlockPos,
+    size: usize,
+    player_slot: Option<usize>,
+) -> Option<Vec<Stack>> {
     let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
     let (table, seed) = {
         let slot = g.dim_world(dim).chunks.get(&cp)?;
@@ -178,7 +185,11 @@ pub fn unpack_container_loot_in(g: &mut Game, dim: DimensionId, pos: BlockPos, s
         };
         (table.clone(), seed)
     };
-    let items = loot_table::fill_container(&table, seed, size);
+    let luck = player_slot
+        .and_then(|s| g.players.get(s).and_then(|o| o.as_ref()).map(|p| p.eid))
+        .map_or(0.0, |eid| g.cs.effect.attr_value(eid, super::cmd::commands::core::effect::ATTR_LUCK) as f32);
+    let origin = Some([pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5]);
+    let items = loot_table::fill_container_with_luck_origin(&table, luck, origin, seed, size);
     if let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&cp) {
         if let Some(be) = blockent::find_mut(&mut slot.chunk, pos) {
             if let Some(Tag::Compound(fields)) = &mut be.nbt {
@@ -186,6 +197,9 @@ pub fn unpack_container_loot_in(g: &mut Game, dim: DimensionId, pos: BlockPos, s
             }
             slot.chunk.dirty = true;
         }
+    }
+    if let Some(ps) = player_slot {
+        g.check_player_generates_container_loot_advancements(ps, &table);
     }
     Some(items)
 }

@@ -5,6 +5,10 @@
 //! `pathfind::solve_paths_parallel`, then side effects (attacks, explosions, deaths, drops)
 //! are applied deterministically on the main game thread.
 
+#[path = "systems/attrs.rs"]
+pub mod attrs;
+pub use attrs::MobAttrOverrides;
+use attrs::tick_guardian_move_control;
 pub mod control;
 pub mod behaviors;
 pub mod fluid;
@@ -146,6 +150,7 @@ pub struct MobState {
     pub sent_is_baby: bool,
     pub sent_dark_ticks: i32,
     pub sent_variant_hash: u64,
+    pub attr_overrides: Option<Box<MobAttrOverrides>>,
 }
 
 impl MobState {
@@ -171,10 +176,23 @@ impl MobState {
             _ => None,
         };
         let behavior = behaviors::MobBehavior::for_mob(ty, &mut seed);
+        let mut attr_overrides: Option<Box<MobAttrOverrides>> = None;
+        let mut init_max_hp = max_health;
+        if ent_short == "panda" {
+            if let Some(gene) = behavior.panda_expressed_gene() {
+                if gene == behaviors::tameable::PANDA_GENE_WEAK {
+                    init_max_hp = 10.0;
+                } else if gene == behaviors::tameable::PANDA_GENE_LAZY {
+                    let mut ov = MobAttrOverrides::default();
+                    ov.movement_speed = Some(0.07);
+                    attr_overrides = Some(Box::new(ov));
+                }
+            }
+        }
         Self {
             ty,
-            health: max_health,
-            max_health,
+            health: init_max_hp,
+            max_health: init_max_hp,
             hurt_time: 0,
             hurt_cooldown: 0,
             last_hurt: 0.0,
@@ -271,31 +289,13 @@ impl MobState {
             sent_is_baby: false,
             sent_dark_ticks: 0,
             sent_variant_hash: 0,
+            attr_overrides,
         }
     }
 
     /// Vanilla `WitherBoss.makeInvulnerable`: 220 invuln ticks and 1/3 max health.
     #[inline] pub fn wither_make_invulnerable(&mut self) { if let Some(w) = self.wither.as_deref_mut() { self.health = w.make_invulnerable(self.max_health); } }
     #[inline] pub fn wither_invuln(&self) -> i32 { self.wither.as_deref().map_or(0, |w| w.invuln) }
-
-    pub fn set_slime_size(&mut self, size: u8) {
-        let s = size.clamp(1, 127);
-        self.slime_size = s;
-        let hp = (s as f32) * (s as f32);
-        self.max_health = hp;
-        self.health = hp;
-        self.speed = 0.2 + 0.1 * (s as f32);
-    }
-
-    pub fn reseed(&mut self, eid: i32) {
-        self.rng = ((eid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((self.ty as u64) << 32) ^ 0xA076_1D64_78BD_642F) | 1;
-        let arch = profile(self.ty).archetype;
-        if arch == MobArchetype::Chicken {
-            self.egg_time = 6000 + next_int(&mut self.rng, 6000);
-        } else if arch == MobArchetype::AquaticSquid {
-            self.tentacle_speed = 1.0 / (next_f32(&mut self.rng) + 1.0) * 0.2;
-        }
-    }
 
     #[inline]
     pub fn shared_flags(&self, glowing: bool) -> u8 {
@@ -637,6 +637,7 @@ pub struct MobRules {
     pub in_nether: bool,
     pub dim: rine_world::DimensionId,
     pub raining: bool,
+    pub is_thundering: bool,
     pub has_rider: bool,
 }
 
@@ -651,6 +652,7 @@ impl Default for MobRules {
             in_nether: false,
             dim: rine_world::DimensionId::Overworld,
             raining: false,
+            is_thundering: false,
             has_rider: false,
         }
     }
@@ -687,6 +689,8 @@ pub struct MobTickOut {
     pub wither_spawn_explode: Option<[f64; 3]>, pub wither_spawn_sound: bool, pub wither_break_blocks: bool, pub wither_side_shots: [Option<([f64; 3], [f64; 3], bool)>; 2], pub bubble_surface_pos: Option<[i32; 3]>,
     pub drop_item: Option<(&'static str, u8)>, pub set_block: Option<([i32; 3], u16)>, pub grant_player_effect: Option<(usize, u8, i32, u8)>, pub level_event: Option<(i32, [i32; 3], i32)>,
     pub enter_hive: Option<[i32; 3]>, pub barter_complete: bool, pub explode_power: Option<f32>, pub dragon_breath_cloud: Option<[f64; 3]>, pub warden_darkness: bool, pub warden_sonic_boom: Option<uuid::Uuid>,
+    pub allay_drop: Option<(uuid::Uuid, [i32; 3], u32, u8)>,
+    pub copper_golem_sort: bool,
 }
 
 /// Result of `hurt_mob`, handled on the game thread for packets and loot.
@@ -761,8 +765,9 @@ pub fn hurt_mob_with_breach(
         effective_dmg = amount;
     }
 
-    let (mut total_armor, total_toughness, total_kb_res, epf) =
-        equip::armor_stats(prof.armor, prof.knockback_resistance, mob.equip.as_deref(), cause);
+    let (mut total_armor, mut total_toughness, total_kb_res, epf) =
+        equip::armor_stats(mob.eff_armor(prof), mob.eff_knockback_resistance(prof), mob.equip.as_deref(), cause);
+    total_toughness += mob.eff_armor_toughness();
     // Vanilla `Shulker.COVERED_ARMOR_MODIFIER`: +20 armor when shell is closed (`shulker_peek == 0`)
     if prof.archetype == MobArchetype::Shulker && mob.shulker_peek == 0 {
         total_armor += 20.0;
@@ -917,7 +922,15 @@ pub(crate) fn block_friction(block_id: u16) -> f32 {
 }
 
 #[inline]
-fn is_daytime(day_time: i64) -> bool { let t = day_time.rem_euclid(24000); t < 12542 || t >= 23460 }
+fn is_daytime(day_time: i64) -> bool {
+    rine_world::systems::timeline::EnvironmentAttributeSystem::sample_bool(
+        rine_world::DimensionId::Overworld,
+        day_time,
+        0.0,
+        0.0,
+        rine_world::systems::timeline::EnvironmentAttribute::MonstersBurn,
+    )
+}
 
 #[inline]
 fn powder_snow_state() -> u16 { static ST: OnceLock<u16> = OnceLock::new(); *ST.get_or_init(|| rine_data::get().blocks.default_state("minecraft:powder_snow")) }
@@ -1315,8 +1328,8 @@ pub fn tick_mob(
         }
     }
 
-    // 5b. Vanilla `Mob.baseTick` ambient sound timer
-    if out.sound.is_none() && !mob.no_ai {
+    // 5b. Vanilla `Mob.baseTick` ambient sound timer (silenced while Axolotl plays dead or Armadillo is scared)
+    if out.sound.is_none() && !mob.no_ai && mob.armadillo_state == 0 && !mob.behavior.axolotl_is_playing_dead() {
         let cur = mob.ambient_sound_time;
         mob.ambient_sound_time = cur.saturating_add(1);
         if next_int(&mut mob.rng, 1000) < cur {
@@ -1395,6 +1408,8 @@ pub fn tick_mob(
                         }
                     }
                     crate::trading::maybe_decay_gossip(m, tick as i64);
+                    let is_farmer = m.data.prof == crate::trading::PROF_FARMER;
+                    mob.behavior.villager_set_farmer(is_farmer);
                     if !mob.is_baby && !mob.no_ai && tick.wrapping_add(eid as u64) % 40 == 0 {
                         out.villager_work = true;
                     }
@@ -1426,7 +1441,7 @@ pub fn tick_mob(
         hurt_time: mob.hurt_time, last_hurt_by: mob.last_hurt_by, target: &mut mob.target,
         rng: &mut mob.rng, nav: &mut mob.nav, move_ctrl: &mut mob.move_ctrl, look_ctrl: &mut mob.look_ctrl,
         players, mobs: mobs_grid, tick, day_time, difficulty,
-        mob_griefing: rules.mob_griefing, in_nether: rules.in_nether, height, width,
+        mob_griefing: rules.mob_griefing, in_nether: rules.in_nether, is_thundering: rules.is_thundering, height, width,
         persistence_required: mob.persistence_required, in_rain_or_snow,
         has_rider: rules.has_rider, player_standing_on_top,
     });
@@ -1453,6 +1468,8 @@ pub fn tick_mob(
     if bout.dragon_breath_cloud.is_some() { out.dragon_breath_cloud = bout.dragon_breath_cloud; }
     if bout.warden_darkness { out.warden_darkness = true; }
     if bout.warden_sonic_boom.is_some() { out.warden_sonic_boom = bout.warden_sonic_boom; }
+    if bout.allay_drop.is_some() { out.allay_drop = bout.allay_drop; }
+    if bout.copper_golem_sort { out.copper_golem_sort = true; }
     if let Some((dmg, cause)) = bout.hurt_self {
         if !invulnerable {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, dmg, cause, None, None, tick);
@@ -1580,7 +1597,8 @@ pub fn tick_mob(
             mob.fall_distance = 0.0;
             mob.nav.stop();
         }
-        let atk_delta = mob.active_effects.as_deref().map_or(0.0, |fx| fx.attack_damage_delta());
+        let atk_delta = mob.active_effects.as_deref().map_or(0.0, |fx| fx.attack_damage_delta())
+            + (mob.eff_attack_damage(prof) - prof.attack_damage);
         if let Some((pslot, dmg)) = attack_player_out {
             out.attack_player = Some((pslot, (dmg + atk_delta).max(0.0), eid, *pos));
         }
@@ -1588,9 +1606,11 @@ pub fn tick_mob(
             out.attack_mob = Some((target_eid, (dmg + atk_delta).max(0.0), up_launch, eid, *pos));
         }
 
+        let base_move_speed = mob.eff_movement_speed(prof);
+        let step_h = mob.eff_step_height(prof);
         if prof.archetype != MobArchetype::Shulker && prof.archetype != MobArchetype::AquaticSquid {
             let eff_speed = mob.active_effects.as_deref().map_or(1.0, |fx| fx.speed_multiplier());
-            mob.nav.tick(*pos, width as f32, prof.movement_speed * eff_speed, &mut mob.move_ctrl);
+            mob.nav.tick(*pos, width as f32, base_move_speed * eff_speed, &mut mob.move_ctrl);
             if let Some(sb) = mob.nav.take_pending_block_change().or_else(|| mob.nav.step_doors(cache, *pos, prof.can_open_doors)) {
                 if out.set_block.is_none() { out.set_block = Some(sb); }
             }
@@ -1605,7 +1625,7 @@ pub fn tick_mob(
             } else {
                 1.0
             };
-            let move_speed = (prof.movement_speed * baby_speed * land_mult * cold_mult * slow_mult * eff_speed * bout.speed_mult.unwrap_or(1.0)
+            let move_speed = (base_move_speed * baby_speed * land_mult * cold_mult * slow_mult * eff_speed * bout.speed_mult.unwrap_or(1.0)
                 + systems::equip::freeze_speed_penalty(mob.ticks_frozen))
                 .max(0.0);
             if prof.archetype == MobArchetype::Guardian {
@@ -1617,7 +1637,7 @@ pub fn tick_mob(
                     &mut rot[0],
                     width as f32,
                     move_speed,
-                    prof.step_height,
+                    step_h,
                     *on_ground,
                     mob.in_water || mob.in_lava,
                     &mut mob.zza,
@@ -1676,9 +1696,9 @@ pub fn tick_mob(
         } else if *on_ground && mob.jump_ticks == 0 {
             let jf = fluid::block_jump_factor(cache, *pos) as f64;
             let base_jump = if mob_name == "magma_cube" {
-                0.42 + (mob.slime_size as f64) * 0.1
+                mob.eff_jump_strength() + (mob.slime_size as f64) * 0.1
             } else {
-                0.42
+                mob.eff_jump_strength()
             };
             vel[1] = base_jump * jf;
             mob.jump_ticks = 10;
@@ -1689,6 +1709,7 @@ pub fn tick_mob(
 
     // 8. Vanilla physics (`LivingEntity.travel`)
     let prev_pos = *pos;
+    let step_h_f64 = mob.eff_step_height(prof) as f64;
 
     if bout.skip_physics {
         // Resting/anchored behavior controls position & velocity directly.
@@ -1696,7 +1717,7 @@ pub fn tick_mob(
         *vel = [0.0; 3];
     } else if prof.archetype == MobArchetype::AquaticSquid {
         // Exact vanilla `Squid.travel`: only `move(MoverType.SELF, deltaMovement)` (no generic fluid drag).
-        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, step_h_f64);
         mob.horizontal_collision = hcol;
     } else if prof.archetype == MobArchetype::Vex {
         pos[0] += vel[0];
@@ -1706,10 +1727,12 @@ pub fn tick_mob(
         vel[1] *= 0.91;
         vel[2] *= 0.91;
     } else if mob.in_water && !prof.no_gravity_travel {
-        move_relative(vel, if prof.can_swim_only { 0.04 } else { 0.02 }, mob.xxa, mob.zza, rot[0]);
-        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        let wme = mob.eff_water_movement_efficiency().clamp(0.0, 1.0);
+        let swim_accel = if prof.can_swim_only { 0.04 } else { 0.02 + (mob.speed - 0.02).max(0.0) * wme };
+        move_relative(vel, swim_accel, mob.xxa, mob.zza, rot[0]);
+        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, step_h_f64);
         mob.horizontal_collision = hcol;
-        let slow = if prof.can_swim_only { 0.9_f64 } else { 0.8_f64 };
+        let slow = if prof.can_swim_only { 0.9_f64 } else { (0.8_f64 + (0.546 - 0.8) * (wme as f64) * 0.0).max(0.8_f64 + 0.1_f64 * (wme as f64)) };
         vel[0] *= slow;
         vel[1] = if prof.can_swim_only { vel[1] * 0.9 } else { (vel[1] - 0.02) * 0.8 };
         vel[2] *= slow;
@@ -1718,7 +1741,7 @@ pub fn tick_mob(
         }
     } else if mob.in_lava && !prof.no_gravity_travel {
         move_relative(vel, 0.02, mob.xxa, mob.zza, rot[0]);
-        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        let (_delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, step_h_f64);
         mob.horizontal_collision = hcol;
         vel[0] *= 0.5;
         vel[1] = (vel[1] - 0.02) * 0.5;
@@ -1727,7 +1750,7 @@ pub fn tick_mob(
         let on_climbable = (feet_flags & PT_CLIMBABLE) != 0 || (prof.archetype == MobArchetype::Spider && mob.climbing);
         let blk_below = cache.get_block(bx, (pos[1] - 0.500001).floor() as i32, bz);
         let friction = if *on_ground {
-            block_friction(rine_data::get().blocks.state(blk_below).block)
+            (block_friction(rine_data::get().blocks.state(blk_below).block) * mob.eff_friction_modifier()).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -1751,7 +1774,7 @@ pub fn tick_mob(
         }
         let prev_ground = *on_ground;
         let pre_vel_y = vel[1];
-        let (delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, prof.step_height as f64);
+        let (delta, hcol) = crate::game::entity::move_box_cached(cache, pos, vel, rot[0], width, height, on_ground, step_h_f64);
         mob.horizontal_collision = hcol;
         // Exact vanilla `LivingEntity.handleRelativeFrictionAndCalculateMovement`: climb upward after `move` on collision/jump.
         if (mob.horizontal_collision || mob.jumping) && on_climbable {
@@ -1763,7 +1786,7 @@ pub fn tick_mob(
         let effect_pos = [pos[0].floor() as i32, (pos[1] - 0.2).floor() as i32, pos[2].floor() as i32];
         let effect_state = cache.get_block(effect_pos[0], effect_pos[1], effect_pos[2]);
         if *on_ground && !prev_ground {
-            let safe = prof.safe_fall_dist as f64;
+            let safe = mob.eff_safe_fall_distance(prof) as f64;
             let fall_dist = mob.fall_distance;
             let (eff_fall, dmg_mult, cause) = match fluid::fluid_table().fall_kind(effect_state) {
                 fluid::BlockFallKind::Slime => (fall_dist, 0.0_f32, "fall"),
@@ -1783,14 +1806,16 @@ pub fn tick_mob(
                 fluid::BlockFallKind::Farmland => (fall_dist, 1.0_f32, "fall"),
                 fluid::BlockFallKind::Normal => (fall_dist, 1.0_f32, "fall"),
             };
+            let attr_fall_mult = mob.eff_fall_damage_multiplier().max(0.0);
             if dmg_mult > 0.0
+                && attr_fall_mult > 0.0
                 && !prof.fall_immune
                 && !mob.active_effects.as_deref().is_some_and(|fx| fx.slow_falling())
                 && eff_fall > safe
                 && !mob.in_water
                 && rules.fall_damage
             {
-                let raw_dmg = ((eff_fall - safe) * dmg_mult as f64).ceil() as f32;
+                let raw_dmg = ((eff_fall - safe) * (dmg_mult * attr_fall_mult) as f64).ceil() as f32;
                 if raw_dmg > 0.0 {
                     let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, raw_dmg, cause, None, None, tick);
                     if hr.took_full && out.hurt_event.is_none() {
@@ -1811,8 +1836,8 @@ pub fn tick_mob(
             mob.fall_distance = 0.0;
         }
 
-        let gravity = if no_gravity || prof.no_gravity_travel { 0.0 } else { 0.08 };
-        // Vanilla 26.3 `Entity.restituteMovementAfterCollisions` (SlimeBlock, BedBlock, ShelfMushroomBlock bounce)
+        let gravity = if no_gravity || prof.no_gravity_travel { 0.0 } else { mob.eff_gravity() };
+        // Vanilla 26.3 `Entity.restituteMovementAfterCollisions` (SlimeBlock, BedBlock, ShelfMushroomBlock, or `minecraft:bounciness`)
         if !mob.dead && *on_ground {
             if let Some((bounce_vy, play_shelf)) = fluid::restitute_vertical_bounce(
                 effect_state,
@@ -1827,10 +1852,16 @@ pub fn tick_mob(
                 if play_shelf && out.sound.is_none() {
                     out.sound = Some(("minecraft:block.shelf_mushroom.bounce", 4, 1.0, 1.0));
                 }
+            } else {
+                let bounciness = mob.eff_bounciness();
+                if bounciness > 0.0 && pre_vel_y < -0.1 {
+                    vel[1] = -pre_vel_y * (bounciness as f64);
+                }
             }
             fluid::apply_slime_step_on(effect_state, vel, false);
         }
-        let drag = (friction * 0.91) as f64;
+        let air_drag = if *on_ground { 1.0 } else { mob.eff_air_drag_modifier() as f64 };
+        let drag = ((friction * 0.91) as f64 * air_drag).clamp(0.0, 1.0);
         vel[0] *= drag;
         vel[1] = if prof.no_gravity_travel { vel[1] * 0.91 } else { (vel[1] - gravity) * 0.98_f32 as f64 };
         vel[2] *= drag;
@@ -1944,28 +1975,6 @@ pub fn tick_mob(
         if let Some(pkt) = equip::take_dirty_equipment_packet(eid, eq) { out.equip_frame = Some(out::frame(pkt)); }
     }
     out
-}
-
-/// Vanilla `Guardian.GuardianMoveControl.tick`: wavy swim impulse and `DATA_ID_MOVING` sync.
-fn tick_guardian_move_control(mob: &mut MobState, eid: i32, tick: u64, pos: [f64; 3], vel: &mut [f64; 3], y_rot: &mut f32, move_speed: f32) {
-    if mob.move_ctrl.op == control::MoveOp::MoveTo && !mob.nav.is_done() {
-        mob.move_ctrl.op = control::MoveOp::Wait;
-        let (dx, dy, dz) = (mob.move_ctrl.wanted_x - pos[0], mob.move_ctrl.wanted_y - pos[1], mob.move_ctrl.wanted_z - pos[2]);
-        let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
-        *y_rot = control::rotlerp(*y_rot, (dz.atan2(dx).to_degrees() as f32) - 90.0, 90.0);
-        mob.y_body_rot = *y_rot;
-        mob.speed += 0.125 * ((mob.move_ctrl.speed_modifier as f32) * move_speed - mob.speed);
-        let t = (tick as f64) + (eid as f64);
-        let (push, y_push) = ((t * 0.5).sin() * 0.05, (t * 0.75).sin() * 0.05);
-        let (sin, cos) = (*y_rot as f64).to_radians().sin_cos();
-        vel[0] += push * cos;
-        vel[1] += y_push * (sin + cos) * 0.25 + (mob.speed as f64) * (dy / len) * 0.1;
-        vel[2] += push * sin;
-        mob.guardian_moving = true;
-    } else {
-        mob.speed = 0.0;
-        mob.guardian_moving = false;
-    }
 }
 
 /// Applies solved path to a mob's navigation state.

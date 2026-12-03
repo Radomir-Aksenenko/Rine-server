@@ -393,28 +393,20 @@ fn enchant_treasure(stack: &mut Stack, is_bow: bool, is_rod: bool, is_book: bool
     stack.set_component_nbt(comp_id, map);
 }
 
-/// Evaluates vanilla `minecraft:gameplay/fishing` loot table (`fish`, `junk`, `treasure`).
+/// Evaluates vanilla `minecraft:gameplay/fishing` loot table (`fish`, `junk`, `treasure`)
+/// via the unified Vanilla 26.3 `components::loot_catalog` engine.
 pub fn roll_fishing_loot(luck: i32, open_water: bool, biome_id: u8, seed: u64) -> Stack {
-    let l = lut();
     let mut rng = seed ^ 0x5DEECE66D;
     if rng == 0 {
         rng = 1;
     }
-    let w_junk = (10 - 2 * luck).max(0);
-    let w_treasure = if open_water { (5 + 2 * luck).max(0) } else { 0 };
-    let w_fish = (85 - luck).max(0);
-    let total = w_junk + w_treasure + w_fish;
-    if total <= 0 {
-        return Stack::EMPTY;
-    }
-    let roll = next_int(&mut rng, total);
-    if roll < w_junk {
-        roll_junk(l, biome_id, &mut rng)
-    } else if roll < w_junk + w_treasure {
-        roll_treasure(l, &mut rng)
-    } else {
-        roll_fish(l, &mut rng)
-    }
+    let biome_name = rine_data::get().registries.reg("minecraft:worldgen/biome").name(u32::from(biome_id));
+    let rolled = crate::components::loot_catalog::roll_fishing(luck as f32, open_water, biome_name, None, &mut rng);
+    rolled
+        .into_iter()
+        .next()
+        .map(crate::game::loot::template_to_stack)
+        .unwrap_or(Stack::EMPTY)
 }
 
 fn roll_fish(l: &FishingLut, rng: &mut u64) -> Stack {
@@ -718,7 +710,7 @@ pub fn retrieve_bobber<H: EffectHost>(
     bobber_eid: i32,
     biome_id: u8,
     seed: u64,
-) -> (i32, Option<u32>) {
+) -> (i32, Option<Stack>, Option<u16>) {
     let Some((bpos, bdim, on_ground, bob)) = h.entities().get(bobber_eid).and_then(|e| {
         if e.removed {
             return None;
@@ -733,7 +725,7 @@ pub fn retrieve_bobber<H: EffectHost>(
             None
         }
     }) else {
-        return (0, None);
+        return (0, None, None);
     };
 
     if owner_dim != bdim {
@@ -741,11 +733,12 @@ pub fn retrieve_bobber<H: EffectHost>(
             h.entities_mut().list[si].removed = true;
         }
         h.clear_player_fishing_bobber(owner_slot, bobber_eid);
-        return (0, None);
+        return (0, None, None);
     }
 
     let mut dmg = 0i32;
-    let mut caught_item: Option<u32> = None;
+    let mut caught_item: Option<Stack> = None;
+    let mut hooked_entity_ty: Option<u16> = None;
     if bob.hooked_eid != 0 {
         let delta = [
             (owner_pos[0] - bpos[0]) * 0.1,
@@ -754,6 +747,7 @@ pub fn retrieve_bobber<H: EffectHost>(
         ];
         if let Some(pslot) = h.player_slot_of(bob.hooked_eid) {
             h.knock_player(pslot, delta);
+            hooked_entity_ty = rine_data::get().entities.id("player").map(|v| v as u16);
             dmg = 5;
         } else if let Some(si) = h.entities().slot_of(bob.hooked_eid) {
             let mut is_item = false;
@@ -761,6 +755,7 @@ pub fn retrieve_bobber<H: EffectHost>(
             if let Some(target) = h.entities_mut().list.get_mut(si) {
                 if !target.removed {
                     is_item = matches!(target.kind, Kind::Item { .. });
+                    hooked_entity_ty = Some(target.ty);
                     target.vel[0] += delta[0];
                     target.vel[1] += delta[1];
                     target.vel[2] += delta[2];
@@ -778,7 +773,7 @@ pub fn retrieve_bobber<H: EffectHost>(
         let total_luck = bob.luck as i32 + owner_luck.floor() as i32;
         let stack = roll_fishing_loot(total_luck, bob.open_water, biome_id, seed);
         if !stack.is_empty() {
-            caught_item = Some(stack.item);
+            caught_item = Some(stack.clone());
             let xa = owner_pos[0] - bpos[0];
             let ya = owner_pos[1] - bpos[1];
             let za = owner_pos[2] - bpos[2];
@@ -802,7 +797,7 @@ pub fn retrieve_bobber<H: EffectHost>(
         h.entities_mut().list[si].removed = true;
     }
     h.clear_player_fishing_bobber(owner_slot, bobber_eid);
-    (dmg, caught_item)
+    (dmg, caught_item, hooked_entity_ty)
 }
 
 #[cfg(test)]

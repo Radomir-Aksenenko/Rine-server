@@ -150,12 +150,12 @@ fn mth_next_int(rng: &mut WorldgenRng, min: i32, max: i32) -> i32 {
     }
 }
 
-pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, gen_depth: i32) -> i32 {
+pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, gen_depth: i32, sea_level: i32) -> i32 {
     match p {
-        HeightProvider::Constant(a) => a.resolve(min_gen_y, gen_depth),
+        HeightProvider::Constant(a) => a.resolve(min_gen_y, gen_depth, sea_level),
         HeightProvider::Uniform { min, max } => {
-            let lo = min.resolve(min_gen_y, gen_depth);
-            let hi = max.resolve(min_gen_y, gen_depth);
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level);
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level);
             if lo > hi {
                 lo
             } else {
@@ -164,8 +164,8 @@ pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, 
         }
         HeightProvider::BiasedToBottom { min, max, inner } => {
             // BiasedToBottomHeight.sample: limit = nextInt(max - min - inner + 1), return nextInt(limit + inner) + min.
-            let lo = min.resolve(min_gen_y, gen_depth);
-            let hi = max.resolve(min_gen_y, gen_depth);
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level);
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level);
             let span = hi - lo - *inner + 1;
             if span <= 0 {
                 return lo;
@@ -175,8 +175,8 @@ pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, 
         }
         HeightProvider::VeryBiased { min, max, inner } => {
             // VeryBiasedToBottomHeight.sample; Mth.nextInt(r, a, b) draws nothing when a >= b.
-            let lo = min.resolve(min_gen_y, gen_depth);
-            let hi = max.resolve(min_gen_y, gen_depth);
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level);
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level);
             if hi - lo - *inner + 1 <= 0 {
                 return lo;
             }
@@ -185,8 +185,8 @@ pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, 
             mth_next_int(rng, lo, biased_upper - 1 + *inner)
         }
         HeightProvider::Trapezoid { min, max, plateau } => {
-            let lo = min.resolve(min_gen_y, gen_depth);
-            let hi = max.resolve(min_gen_y, gen_depth);
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level);
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level);
             if lo > hi {
                 return lo;
             }
@@ -204,10 +204,10 @@ pub fn sample_height(p: &HeightProvider, rng: &mut WorldgenRng, min_gen_y: i32, 
             for (inner, w) in entries {
                 sel -= *w;
                 if sel < 0 {
-                    return sample_height(inner, rng, min_gen_y, gen_depth);
+                    return sample_height(inner, rng, min_gen_y, gen_depth, sea_level);
                 }
             }
-            sample_height(&entries[entries.len() - 1].0, rng, min_gen_y, gen_depth)
+            sample_height(&entries[entries.len() - 1].0, rng, min_gen_y, gen_depth, sea_level)
         }
     }
 }
@@ -241,7 +241,7 @@ pub(super) fn modify_with(m: &Modifier, region: &mut Region, rng: &mut WorldgenR
             out((x, oy, z));
         }
         Modifier::HeightRange(p) => {
-            let y = sample_height(p, rng, region.min_y(), region.height());
+            let y = sample_height(p, rng, region.min_gen_y(), region.gen_depth(), region.sea_level());
             out((ox, y, oz));
         }
         Modifier::Biome => {
@@ -682,7 +682,7 @@ mod tests {
         let mut r1 = WorldgenRng::new(999);
         let mut r2 = WorldgenRng::new(999);
         for _ in 0..32 {
-            let y = sample_height(&biased, &mut r1, -64, 384);
+            let y = sample_height(&biased, &mut r1, -64, 384, 63);
             // Java BiasedToBottomHeight: limit = nextInt(32 - (-64) - 4 + 1 = 93); nextInt(limit + 4) + (-64).
             let limit = r2.next_int_bound(93);
             let expected = r2.next_int_bound(limit + 4) - 64;
@@ -700,7 +700,7 @@ mod tests {
         let mut rw1 = WorldgenRng::new(1234);
         let mut rw2 = WorldgenRng::new(1234);
         for _ in 0..32 {
-            let y = sample_height(&weighted, &mut rw1, -64, 384);
+            let y = sample_height(&weighted, &mut rw1, -64, 384, 63);
             let sel = rw2.next_int_bound(4);
             let expected = if sel < 1 { 10 } else { rw2.next_int_between(20, 30) };
             assert_eq!(y, expected);

@@ -499,6 +499,10 @@ pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
         if m.uid != uid {
             continue;
         }
+        if !l.be_ticking(pos) {
+            keep.push((pos, uid));
+            continue;
+        }
         m.last_ticked = now;
         m.progress_o = m.progress;
         if m.progress_o >= 1.0 {

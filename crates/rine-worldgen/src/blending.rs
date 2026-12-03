@@ -7,6 +7,11 @@
 //!   newly generated chunks smoothly transition into older-version chunks.
 
 use ahash::AHashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+/// Horizontal radius in chunks over which old chunks influence height/biomes (`Blender.java:59`: `7`, `dx^2 + dz^2 <= 64`).
+pub const HEIGHT_BLENDING_RANGE_CHUNKS: i32 = 7;
 
 /// Horizontal radius in quart cells over which old chunks influence height (`Blender.java:61`: `QuartPos.fromSection(7) - 1 = 27`).
 pub const HEIGHT_BLENDING_RANGE_CELLS: i32 = 27;
@@ -250,38 +255,110 @@ impl Blender {
         if dist >= DENSITY_BLENDING_RANGE_BLOCKS {
             return density;
         }
-        let t = (dist / DENSITY_BLENDING_RANGE_BLOCKS).clamp(0.0, 1.0);
-        let alpha = t * t * (3.0 - 2.0 * t);
+        // Vanilla `Blender.java:233`: linear alpha over density blending range (not smoothstep).
+        let alpha = (dist / DENSITY_BLENDING_RANGE_BLOCKS).clamp(0.0, 1.0);
         let target = dens_sum / weight_sum;
         target + (density - target) * alpha
     }
 
+    /// Deterministic shift perturbation matching Vanilla `Blender.SHIFT_NOISE` horizontal jitter.
+    #[inline]
+    fn biome_shift_noise(qx: i32, qz: i32) -> f64 {
+        let mut h = (qx as i64 as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ (qz as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 42u64;
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let u = ((h ^ (h >> 31)) >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        (u * 2.0 - 1.0) * 12.0
+    }
+
     /// Blends biome at quart coordinates `(qx, qy, qz)` from nearest stored `BlendingData`
-    /// when within the biome blending range.
+    /// within `HEIGHT_BLENDING_RANGE_CELLS` (`27` quart cells, `Blender.java:278-302`).
     pub fn blend_biome(&self, qx: i32, qy: i32, qz: i32) -> Option<&str> {
         if self.chunks.is_empty() {
             return None;
         }
-        let cx = qx >> 2;
-        let cz = qz >> 2;
         let mut best: Option<(i32, &str)> = None;
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let Some(bd) = self.chunks.get(&(cx + dx, cz + dz)) else { continue };
-                for lqz in 0..4usize {
-                    let gqz = (cz + dz) * 4 + lqz as i32;
-                    for lqx in 0..4usize {
-                        let gqx = (cx + dx) * 4 + lqx as i32;
-                        let Some(b) = bd.biome_at(lqx, qy, lqz) else { continue };
-                        let d2 = (qx - gqx) * (qx - gqx) + (qz - gqz) * (qz - gqz);
-                        if d2 <= 4 && best.is_none_or(|(bd2, _)| d2 < bd2) {
-                            best = Some((d2, b));
-                        }
+        let max_d2 = HEIGHT_BLENDING_RANGE_CELLS * HEIGHT_BLENDING_RANGE_CELLS;
+        for (&(cx, cz), bd) in &self.chunks {
+            // Quick chunk-level reject before scanning 16 columns.
+            let dx_c = (qx - (cx * 4 + 2)).abs();
+            let dz_c = (qz - (cz * 4 + 2)).abs();
+            if dx_c > HEIGHT_BLENDING_RANGE_CELLS + 4 || dz_c > HEIGHT_BLENDING_RANGE_CELLS + 4 {
+                continue;
+            }
+            for lqz in 0..4usize {
+                let gqz = cz * 4 + lqz as i32;
+                let dz = qz - gqz;
+                for lqx in 0..4usize {
+                    let Some(b) = bd.biome_at(lqx, qy, lqz) else { continue };
+                    let gqx = cx * 4 + lqx as i32;
+                    let dx = qx - gqx;
+                    let d2 = dx * dx + dz * dz;
+                    if d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
+                        best = Some((d2, b));
                     }
                 }
             }
         }
-        best.map(|(_, b)| b)
+        let (best_d2, biome) = best?;
+        let dist = (best_d2 as f64).sqrt();
+        let shifted = (dist + Self::biome_shift_noise(qx, qz)) / (HEIGHT_BLENDING_RANGE_CELLS as f64 + 1.0);
+        (shifted <= 0.5).then_some(biome)
+    }
+}
+
+/// Thread-safe registry of loaded old-chunk [`BlendingData`] attached to `Pipeline` / `OverworldGen`.
+///
+/// Zero-cost fast path (`AtomicBool::load(Relaxed)`) on normal worlds with no legacy chunks.
+#[derive(Default)]
+pub struct BlendingRegistry {
+    has_any: AtomicBool,
+    chunks: RwLock<AHashMap<(i32, i32), BlendingData>>,
+}
+
+impl BlendingRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn has_any(&self) -> bool {
+        self.has_any.load(Ordering::Relaxed)
+    }
+
+    pub fn register(&self, cx: i32, cz: i32, data: BlendingData) {
+        if let Ok(mut map) = self.chunks.write() {
+            map.insert((cx, cz), data);
+            self.has_any.store(true, Ordering::Release);
+        }
+    }
+
+    /// Builds a scoped [`Blender`] containing all registered old chunks within
+    /// `HEIGHT_BLENDING_RANGE_CHUNKS` (`dx^2 + dz^2 <= 64`) of `(cx, cz)`, or `None` if none exist.
+    pub fn blender_for_chunk(&self, cx: i32, cz: i32) -> Option<Arc<Blender>> {
+        if !self.has_any.load(Ordering::Acquire) {
+            return None;
+        }
+        let map = self.chunks.read().ok()?;
+        let mut nearby = AHashMap::new();
+        for dz in -HEIGHT_BLENDING_RANGE_CHUNKS..=HEIGHT_BLENDING_RANGE_CHUNKS {
+            for dx in -HEIGHT_BLENDING_RANGE_CHUNKS..=HEIGHT_BLENDING_RANGE_CHUNKS {
+                if dx * dx + dz * dz > 64 {
+                    continue;
+                }
+                let key = (cx + dx, cz + dz);
+                if let Some(bd) = map.get(&key) {
+                    nearby.insert(key, bd.clone());
+                }
+            }
+        }
+        if nearby.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Blender::from_chunks(nearby)))
+        }
     }
 }
 

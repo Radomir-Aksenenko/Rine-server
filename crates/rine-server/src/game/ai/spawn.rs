@@ -1132,8 +1132,17 @@ pub fn tick_spawner(g: &mut Game) {
 
         let has_sky = dim == rine_world::DimensionId::Overworld;
         let blk_limit = if dim == rine_world::DimensionId::Nether { 7 } else { 0 };
-        let darken = if has_sky { sky_darken(g.day_time) } else { 15 };
-        let moon_br = moon_brightness(g.day_time);
+        let darken = if has_sky {
+            rine_world::systems::timeline::EnvironmentAttributeSystem::sky_darken(
+                dim,
+                g.day_time,
+                g.cs.world.weather.rain_level,
+                g.cs.world.weather.thunder_level,
+            )
+        } else {
+            15
+        };
+        let moon_br = rine_world::systems::timeline::moon_brightness(g.day_time);
         let mut rng = (g.tick.wrapping_add(1).wrapping_add(dim as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
         let _ = next_u64(&mut rng);
 

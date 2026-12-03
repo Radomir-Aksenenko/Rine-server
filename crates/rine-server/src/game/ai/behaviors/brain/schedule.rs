@@ -35,32 +35,26 @@ impl BrainSchedule {
         let t = day_time.rem_euclid(24_000) as u32;
         match self {
             Self::None => None,
-            Self::VillagerAdult => Some(if t < 10 {
-                Activity::Rest
-            } else if t < 2000 {
-                Activity::Idle
-            } else if t < 9000 {
-                Activity::Work
-            } else if t < 11_000 {
-                Activity::Meet
-            } else if t < 12_000 {
-                Activity::Idle
-            } else {
-                Activity::Rest
-            }),
-            Self::VillagerBaby => Some(if t < 10 {
-                Activity::Rest
-            } else if t < 3000 {
-                Activity::Idle
-            } else if t < 6000 {
-                Activity::Play
-            } else if t < 10_000 {
-                Activity::Idle
-            } else if t < 12_000 {
-                Activity::Play
-            } else {
-                Activity::Rest
-            }),
+            Self::VillagerAdult => {
+                use rine_world::systems::timeline::{AttributeValue, EnvironmentAttribute, EnvironmentAttributeSystem, ScheduleActivity};
+                match EnvironmentAttributeSystem::sample_at(rine_world::DimensionId::Overworld, day_time, 0.0, 0.0, EnvironmentAttribute::VillagerActivity) {
+                    AttributeValue::Activity(ScheduleActivity::Work) => Some(Activity::Work),
+                    AttributeValue::Activity(ScheduleActivity::Meet) => Some(Activity::Meet),
+                    AttributeValue::Activity(ScheduleActivity::Rest) => Some(Activity::Rest),
+                    AttributeValue::Activity(ScheduleActivity::Play) => Some(Activity::Play),
+                    _ => Some(Activity::Idle),
+                }
+            }
+            Self::VillagerBaby => {
+                use rine_world::systems::timeline::{AttributeValue, EnvironmentAttribute, EnvironmentAttributeSystem, ScheduleActivity};
+                match EnvironmentAttributeSystem::sample_at(rine_world::DimensionId::Overworld, day_time, 0.0, 0.0, EnvironmentAttribute::BabyVillagerActivity) {
+                    AttributeValue::Activity(ScheduleActivity::Work) => Some(Activity::Work),
+                    AttributeValue::Activity(ScheduleActivity::Meet) => Some(Activity::Meet),
+                    AttributeValue::Activity(ScheduleActivity::Rest) => Some(Activity::Rest),
+                    AttributeValue::Activity(ScheduleActivity::Play) => Some(Activity::Play),
+                    _ => Some(Activity::Idle),
+                }
+            }
             Self::Simple => Some(if (5000..11_000).contains(&t) {
                 Activity::Work
             } else {
