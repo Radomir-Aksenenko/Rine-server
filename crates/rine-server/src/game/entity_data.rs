@@ -480,25 +480,13 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
             put(&mut c, "Value", Tag::Int(*value));
             put(&mut c, "Count", Tag::Int(*count as i32));
         }
-        Kind::Minecart(mc) => {
-            mc.save_nbt(&mut c);
-        }
-        Kind::AreaEffectCloud(cloud) => {
-            cloud.save_nbt(&mut c, e.age);
-        }
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => {
-            f.save_nbt(&mut c);
-        }
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) => {
-            p.save_nbt(&mut c);
-        }
-        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ArmorStand(stand)) => {
-            stand.save_nbt(&mut c);
-        }
+        Kind::Minecart(mc) => mc.save_nbt(&mut c),
+        Kind::AreaEffectCloud(cloud) => cloud.save_nbt(&mut c, e.age),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => f.save_nbt(&mut c),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Painting(p)) => p.save_nbt(&mut c),
+        Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ArmorStand(stand)) => stand.save_nbt(&mut c),
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::EndCrystal { show_bottom, beam_target }) => {
-            if let Some(bp) = beam_target {
-                put(&mut c, "beam_target", Tag::IntArray(vec![bp.x, bp.y, bp.z]));
-            }
+            if let Some(bp) = beam_target { put(&mut c, "beam_target", Tag::IntArray(vec![bp.x, bp.y, bp.z])); }
             put(&mut c, "ShowBottom", Tag::Byte(i8::from(*show_bottom)));
         }
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Interaction(i)) => i.save_nbt(&mut c),
@@ -506,49 +494,30 @@ pub fn save(e: &Ent, meta: Option<&EntMeta>) -> Tag {
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::OminousItemSpawner { state, .. }) => state.save_nbt(&mut c),
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Display(d)) => d.save_nbt(&mut c),
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::Mannequin(m)) => m.save_nbt(&mut c),
-        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => {
-            put(&mut c, "dangerous", Tag::bool(*dangerous));
-        }
-        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::LargeFireball { power }, .. } => {
-            put(&mut c, "ExplosionPower", Tag::Byte(*power as i8));
-        }
+        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::WitherSkull { dangerous }, .. } => put(&mut c, "dangerous", Tag::bool(*dangerous)),
+        Kind::HurtingProj { kind: super::projectile::HurtingProjKind::LargeFireball { power }, .. } => put(&mut c, "ExplosionPower", Tag::Byte(*power as i8)),
         Kind::SpecialProj { kind: super::projectile::SpecialProjKind::FireworkRocket { lifetime, shot_at_angle, .. }, .. } => {
             put(&mut c, "Life", Tag::Int(e.age));
             put(&mut c, "LifeTime", Tag::Int(i32::from(*lifetime)));
             put(&mut c, "ShotAtAngle", Tag::bool(*shot_at_angle));
         }
-        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::EvokerFangs { warmup, .. }, .. } => {
-            put(&mut c, "Warmup", Tag::Int(i32::from(*warmup)));
-        }
-        Kind::Throwable { kind, .. } => {
-            if !m.extra.as_ref().is_some_and(|x| x.get("Item").is_some()) {
-                let item_name = match kind {
-                    super::projectile::ThrowableKind::Snowball => Some("snowball"),
-                    super::projectile::ThrowableKind::Egg => Some("egg"),
-                    super::projectile::ThrowableKind::EnderPearl => Some("ender_pearl"),
-                    super::projectile::ThrowableKind::ExperienceBottle => Some("experience_bottle"),
-                    super::projectile::ThrowableKind::SplashPotion(_) => Some("splash_potion"),
-                    super::projectile::ThrowableKind::LingeringPotion(_) => Some("lingering_potion"),
-                    super::projectile::ThrowableKind::LlamaSpit => None,
-                };
-                if let Some(name) = item_name.and_then(|n| rine_data::get().items.id(n)) {
-                    put(&mut c, "Item", Stack::of(name as u16, 1).to_nbt());
-                }
+        Kind::SpecialProj { kind: super::projectile::SpecialProjKind::EvokerFangs { warmup, .. }, .. } => put(&mut c, "Warmup", Tag::Int(i32::from(*warmup))),
+        Kind::Throwable { kind, .. } if !m.extra.as_ref().is_some_and(|x| x.get("Item").is_some()) => {
+            use super::projectile::ThrowableKind as Tk;
+            let item_name = match kind {
+                Tk::Snowball => Some("snowball"), Tk::Egg => Some("egg"), Tk::EnderPearl => Some("ender_pearl"),
+                Tk::ExperienceBottle => Some("experience_bottle"), Tk::SplashPotion(_) => Some("splash_potion"),
+                Tk::LingeringPotion(_) => Some("lingering_potion"), Tk::LlamaSpit => None,
+            };
+            if let Some(info) = item_name.and_then(|n| rine_data::get().items.by_name(n)) {
+                put(&mut c, "Item", Stack::new(info.id, 1).to_nbt());
             }
         }
-        Kind::HurtingProj { .. }
-        | Kind::SpecialProj { .. }
-        | Kind::Boat(_)
-        | Kind::Utility(_)
-        | Kind::Other { .. } => {}
+        Kind::Throwable { .. } | Kind::HurtingProj { .. } | Kind::SpecialProj { .. } | Kind::Boat(_) | Kind::Utility(_) | Kind::Other { .. } => {}
     }
     if matches!(e.kind, Kind::Arrow { .. } | Kind::Throwable { .. } | Kind::HurtingProj { .. } | Kind::SpecialProj { .. }) {
-        if !m.extra.as_ref().is_some_and(|x| x.get("HasBeenShot").is_some()) {
-            put(&mut c, "HasBeenShot", Tag::bool(e.age > 0));
-        }
-        if e.age > 2 && !m.extra.as_ref().is_some_and(|x| x.get("LeftOwner").is_some()) {
-            put(&mut c, "LeftOwner", Tag::bool(true));
-        }
+        if !m.extra.as_ref().is_some_and(|x| x.get("HasBeenShot").is_some()) { put(&mut c, "HasBeenShot", Tag::bool(e.age > 0)); }
+        if e.age > 2 && !m.extra.as_ref().is_some_and(|x| x.get("LeftOwner").is_some()) { put(&mut c, "LeftOwner", Tag::bool(true)); }
     }
     let mut out = Tag::Compound(c);
     for (k, v) in m.extra.iter().flat_map(Tag::entries) {
