@@ -6,6 +6,7 @@ pub mod registry;
 pub mod blocks;
 pub mod items;
 pub mod entities;
+pub mod flags;
 
 use std::sync::OnceLock;
 
@@ -41,5 +42,7 @@ pub mod raw {
     pub const RECIPES: &str = include_str!("../assets/recipes.json");
     pub const ADVANCEMENTS: &str = include_str!("../assets/advancements.json");
     pub const STRUCTURE_LOOT_Z: &[u8] = include_bytes!("../assets/structure_loot.json.z");
+    pub const ALL_LOOT_TABLES_Z: &[u8] = include_bytes!("../assets/all_loot_tables.json.z");
+    pub const ENCHANTMENTS: &str = include_str!("../assets/enchantments.json");
     pub const BIOME_SPAWNS: &str = include_str!("../assets/biome_spawns.json");
 }
