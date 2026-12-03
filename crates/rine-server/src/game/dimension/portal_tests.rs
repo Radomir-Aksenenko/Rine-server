@@ -562,8 +562,8 @@ fn portal_teleports_vehicle_with_mob_and_player_passengers_unleashes_and_respect
         .with("Owner", rine_protocol::nbt::uuid_tag(owner_uuid))
         .with("LeftOwner", rine_protocol::nbt::Tag::bool(true))
         .with("HasBeenShot", rine_protocol::nbt::Tag::bool(true))
-        .with("Item", crate::stack::Stack::of(rine_data::get().items.id("snowball").unwrap() as u16, 1).to_nbt());
-    crate::game::entity_data::apply_nbt(&mut sb, &mut sb_meta, &in_tag);
+        .with("Item", crate::stack::Stack::new(rine_data::get().items.by_name("snowball").unwrap().id, 1).to_nbt());
+    crate::game::entity_data::load(&mut sb, &mut sb_meta, &in_tag);
     let saved_sb = crate::game::entity_data::save(&sb, Some(&sb_meta));
     assert_eq!(saved_sb.get("Owner").and_then(rine_protocol::nbt::uuid_from_tag), Some(owner_uuid));
     assert_eq!(saved_sb.get_bool_or("LeftOwner", false), true);
