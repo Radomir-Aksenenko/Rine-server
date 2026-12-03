@@ -326,15 +326,18 @@ fn two_by_two<L: Lvl>(l: &L, pos: BlockPos, blk: u16) -> Option<(i32, i32)> {
     None
 }
 
-/// Box of live blocks copied around `origin` (inclusive bounds), clipped to the nine chunks.
-fn box_bounds(origin: BlockPos) -> (i32, i32, i32, i32, i32, i32) {
+/// Box of live blocks copied around `origin` (inclusive bounds), clipped to the nine chunks
+/// and the dimension's vertical bounds.
+fn box_bounds(origin: BlockPos, dim: rine_world::DimensionId) -> (i32, i32, i32, i32, i32, i32) {
     let (cx, cz) = (origin.x.div_euclid(16), origin.z.div_euclid(16));
     let (x0, x1) = ((cx - 1) * 16, (cx + 2) * 16 - 1);
     let (z0, z1) = ((cz - 1) * 16, (cz + 2) * 16 - 1);
     let (xa, xb) = ((origin.x - BOX_RADIUS).max(x0), (origin.x + BOX_RADIUS).min(x1));
     let (za, zb) = ((origin.z - BOX_RADIUS).max(z0), (origin.z + BOX_RADIUS).min(z1));
-    let ya = (origin.y - BOX_DOWN).max(MIN_Y);
-    let yb = (origin.y + BOX_UP).min(MIN_Y + WORLD_HEIGHT - 1);
+    let lo_y = dim.min_y().max(MIN_Y);
+    let hi_y = dim.max_y().min(MIN_Y + WORLD_HEIGHT - 1);
+    let ya = (origin.y - BOX_DOWN).max(lo_y);
+    let yb = (origin.y + BOX_UP).min(hi_y);
     (xa, xb, ya, yb, za, zb)
 }
 
@@ -368,7 +371,7 @@ fn give_back(blocks: Vec<Vec<u16>>) {
 /// `Region::for_growers`, into all-air arrays. Cells outside the box are air.
 fn copy_box<L: Lvl>(l: &L, origin: BlockPos, blocks: &mut [Vec<u16>]) {
     let (cx, cz) = (origin.x.div_euclid(16), origin.z.div_euclid(16));
-    let (xa, xb, ya, yb, za, zb) = box_bounds(origin);
+    let (xa, xb, ya, yb, za, zb) = box_bounds(origin, l.dim());
     for y in ya..=yb {
         for z in za..=zb {
             for x in xa..=xb {
@@ -380,9 +383,9 @@ fn copy_box<L: Lvl>(l: &L, origin: BlockPos, blocks: &mut [Vec<u16>]) {
 }
 
 /// Back to all air: the copied box and every cell in `log`.
-fn clear_box(origin: BlockPos, blocks: &mut [Vec<u16>], log: &[rine_worldgen::feature::region::BlockWrite], air: u16) {
+fn clear_box(origin: BlockPos, dim: rine_world::DimensionId, blocks: &mut [Vec<u16>], log: &[rine_worldgen::feature::region::BlockWrite], air: u16) {
     let (cx, cz) = (origin.x.div_euclid(16), origin.z.div_euclid(16));
-    let (xa, xb, ya, yb, za, zb) = box_bounds(origin);
+    let (xa, xb, ya, yb, za, zb) = box_bounds(origin, dim);
     for y in ya..=yb {
         for z in za..=zb {
             for x in xa..=xb {
@@ -458,11 +461,14 @@ pub(super) fn place_and_replay<L: Lvl>(rs: &mut Rs, l: &mut L, gr: &Growth, inde
     let placed = gr.dec.place_grower_at(index, &mut region, &mut wrng, (origin.x, origin.y, origin.z));
     let log = region.take_log();
     let mut blocks = region.into_blocks();
-    clear_box(origin, &mut blocks, &log, air);
-    give_back(blocks);
     let dim = l.dim();
+    clear_box(origin, dim, &mut blocks, &log, air);
+    give_back(blocks);
     let mut nests = Vec::new();
     for (x, y, z, pal, write_flags) in log {
+        if !(dim.min_y()..=dim.max_y()).contains(&y) {
+            continue;
+        }
         let bp = BlockPos { x, y, z };
         let st = live_id(gr, pal);
         engine::set_block(rs, l, bp, st, write_flags.unwrap_or(flags), UPDATE_LIMIT);
@@ -530,7 +536,8 @@ pub fn bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mu
     // `TreeGrower.getMinimumHeight` (the shortest tree's trunk base height).
     let offset = g.shortest.and_then(|n| gr.dec.grower_base_height(n)).unwrap_or(0);
     let top = pos.y + offset;
-    if top < MIN_Y || top >= MIN_Y + WORLD_HEIGHT {
+    let dim = l.dim();
+    if !(dim.min_y()..=dim.max_y()).contains(&top) {
         return false;
     }
     if rng.next_float() < BONEMEAL_SUCCESS {

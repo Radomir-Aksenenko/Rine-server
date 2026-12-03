@@ -283,8 +283,127 @@ pub fn is_fuel_item(item: u32) -> bool {
     item == lut().blaze_powder_id
 }
 
+fn resolve_int_provider(tag: &Tag, depth: u8) -> Option<i32> {
+    if depth >= 16 {
+        return None;
+    }
+    if let Some(v) = tag.as_int() {
+        return Some(v);
+    }
+    match tag {
+        Tag::Float(f) => Some(f.floor() as i32),
+        Tag::Double(d) => Some(d.floor() as i32),
+        Tag::String(s) => {
+            let short = s.strip_prefix("minecraft:").unwrap_or(s.as_str());
+            match short {
+                "brewing/uses_default" => Some(DEFAULT_FUEL_USES),
+                "cooking/normal_burn_time_reduction_factor" => Some(1),
+                "cooking/fast_burn_time_reduction_factor" => Some(2),
+                "cooking/time_bamboo" | "cooking/time_wool_slabs" => Some(50),
+                "cooking/time_wool_carpets" => Some(67),
+                "cooking/time_dry_plants"
+                | "cooking/time_wood_items_extra_small"
+                | "cooking/time_wool" => Some(100),
+                "cooking/time_wood_slabs" => Some(150),
+                "cooking/time_wood_items_large" => Some(200),
+                "cooking/time_roots" | "cooking/time_wood_blocks" | "cooking/time_wood_items_small" => Some(300),
+                "cooking/time_hanging_signs" => Some(800),
+                "cooking/time_boats" => Some(1200),
+                "cooking/time_coal" => Some(1600),
+                "cooking/time_blaze_rod" => Some(2400),
+                "cooking/time_dried_kelp_block" => Some(4001),
+                "cooking/time_coal_block" => Some(16000),
+                "cooking/time_lava_bucket" => Some(20000),
+                _ => None,
+            }
+        }
+        Tag::Compound(_) => {
+            let ty = tag.get_str("type").map(|s| s.strip_prefix("minecraft:").unwrap_or(s));
+            match ty {
+                Some("constant") | None => tag.get("value").and_then(|v| resolve_int_provider(v, depth + 1)),
+                Some("uniform") => {
+                    let lo = tag.get("min").or_else(|| tag.get("min_inclusive")).and_then(|v| resolve_int_provider(v, depth + 1))?;
+                    let hi = tag.get("max").or_else(|| tag.get("max_inclusive")).and_then(|v| resolve_int_provider(v, depth + 1)).unwrap_or(lo);
+                    Some(lo + (hi.saturating_sub(lo)) / 2)
+                }
+                Some("clamped") => {
+                    let src = tag.get("source").and_then(|v| resolve_int_provider(v, depth + 1))?;
+                    let lo = tag.get("min_inclusive").or_else(|| tag.get("min")).and_then(|v| resolve_int_provider(v, depth + 1)).unwrap_or(i32::MIN);
+                    let hi = tag.get("max_inclusive").or_else(|| tag.get("max")).and_then(|v| resolve_int_provider(v, depth + 1)).unwrap_or(i32::MAX);
+                    Some(src.clamp(lo, hi))
+                }
+                Some("sum") => {
+                    let Tag::List(items) = tag.get("summands")? else { return None };
+                    let mut sum = 0i32;
+                    for it in items {
+                        sum = sum.saturating_add(resolve_int_provider(it, depth + 1)?);
+                    }
+                    Some(sum)
+                }
+                Some("binomial") => {
+                    let n = tag.get("n").and_then(|v| resolve_int_provider(v, depth + 1)).unwrap_or(0);
+                    let p = tag.get("p").and_then(|v| resolve_float_provider(v, depth + 1)).unwrap_or(0.0);
+                    Some((n as f32 * p).round() as i32)
+                }
+                _ => tag.get("value").and_then(|v| resolve_int_provider(v, depth + 1)),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_float_provider(tag: &Tag, depth: u8) -> Option<f32> {
+    if depth >= 16 {
+        return None;
+    }
+    match tag {
+        Tag::Float(f) => Some(*f),
+        Tag::Double(d) => Some(*d as f32),
+        Tag::Int(i) => Some(*i as f32),
+        Tag::Byte(b) => Some(*b as f32),
+        Tag::Short(s) => Some(*s as f32),
+        Tag::Long(l) => Some(*l as f32),
+        Tag::String(s) => {
+            let short = s.strip_prefix("minecraft:").unwrap_or(s.as_str());
+            match short {
+                "brewing/speed_default" | "cooking/normal_speed_multiplier" | "cooking/speed_default" => Some(1.0),
+                "cooking/fast_speed_multiplier" => Some(2.0),
+                _ => None,
+            }
+        }
+        Tag::Compound(_) => {
+            let ty = tag.get_str("type").map(|s| s.strip_prefix("minecraft:").unwrap_or(s));
+            match ty {
+                Some("constant") | None => tag.get("value").and_then(|v| resolve_float_provider(v, depth + 1)),
+                Some("uniform") => {
+                    let lo = tag.get("min").or_else(|| tag.get("min_inclusive")).and_then(|v| resolve_float_provider(v, depth + 1))?;
+                    let hi = tag.get("max").or_else(|| tag.get("max_inclusive")).and_then(|v| resolve_float_provider(v, depth + 1)).unwrap_or(lo);
+                    Some((lo + hi) * 0.5)
+                }
+                Some("clamped") => {
+                    let src = tag.get("source").and_then(|v| resolve_float_provider(v, depth + 1))?;
+                    let lo = tag.get("min_inclusive").or_else(|| tag.get("min")).and_then(|v| resolve_float_provider(v, depth + 1)).unwrap_or(f32::NEG_INFINITY);
+                    let hi = tag.get("max_inclusive").or_else(|| tag.get("max")).and_then(|v| resolve_float_provider(v, depth + 1)).unwrap_or(f32::INFINITY);
+                    Some(src.clamp(lo, hi))
+                }
+                Some("sum") => {
+                    let Tag::List(items) = tag.get("summands")? else { return None };
+                    let mut sum = 0.0f32;
+                    for it in items {
+                        sum += resolve_float_provider(it, depth + 1)?;
+                    }
+                    Some(sum)
+                }
+                _ => tag.get("value").and_then(|v| resolve_float_provider(v, depth + 1)),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Resolves `DataComponents.BREWING_FUEL` on `stack` as `(uses, speed_multiplier)`.
-/// Supports custom `minecraft:brewing_fuel` component patches as well as default `blaze_powder`.
+/// Supports custom `minecraft:brewing_fuel` component patches (constants, `ResolvableInt`/`ResolvableFloat`
+/// provider keys, and inline provider objects) as well as default `blaze_powder`.
 pub fn fuel_spec(stack: &Stack) -> Option<(i32, f32)> {
     if stack.is_empty() {
         return None;
@@ -295,13 +414,15 @@ pub fn fuel_spec(stack: &Stack) -> Option<(i32, f32)> {
             return None;
         }
         if let Some(tag) = patch.get_nbt(cid) {
-            let uses = blockent::int_of(tag, "uses").unwrap_or(DEFAULT_FUEL_USES);
-            let speed = match tag.get("speed_multiplier") {
-                Some(Tag::Float(f)) => *f,
-                Some(Tag::Double(d)) => *d as f32,
-                Some(Tag::Int(i)) => *i as f32,
-                _ => DEFAULT_SPEED_MULTIPLIER,
-            };
+            let uses = tag
+                .get("uses")
+                .and_then(|v| resolve_int_provider(v, 0))
+                .or_else(|| blockent::int_of(tag, "uses"))
+                .unwrap_or(DEFAULT_FUEL_USES);
+            let speed = tag
+                .get("speed_multiplier")
+                .and_then(|v| resolve_float_provider(v, 0))
+                .unwrap_or(DEFAULT_SPEED_MULTIPLIER);
             return Some((uses, speed));
         }
     }
@@ -867,5 +988,38 @@ mod tests {
         let restored = BrewingStand::from_nbt(Some(&tag));
         assert_eq!(restored.data_values(), [200, 4, 200, 5]);
         assert_eq!(restored.slot(INGREDIENT_SLOT).unwrap().item, item("nether_wart"));
+    }
+
+    #[test]
+    fn brewing_fuel_resolves_provider_keys_and_objects() {
+        let mut fuel_keys = Stack::new(item("coal"), 1);
+        fuel_keys.set_component_nbt(
+            components::ids().brewing_fuel,
+            Tag::compound()
+                .with("uses", Tag::String("minecraft:brewing/uses_default".into()))
+                .with("speed_multiplier", Tag::String("minecraft:cooking/fast_speed_multiplier".into())),
+        );
+        assert_eq!(fuel_spec(&fuel_keys), Some((20, 2.0)));
+
+        let mut fuel_obj = Stack::new(item("coal"), 1);
+        fuel_obj.set_component_nbt(
+            components::ids().brewing_fuel,
+            Tag::compound()
+                .with(
+                    "uses",
+                    Tag::compound()
+                        .with("type", Tag::String("minecraft:constant".into()))
+                        .with("value", Tag::Int(12)),
+                )
+                .with(
+                    "speed_multiplier",
+                    Tag::compound()
+                        .with("type", Tag::String("minecraft:clamped".into()))
+                        .with("source", Tag::Float(5.0))
+                        .with("min", Tag::Float(0.5))
+                        .with("max", Tag::Float(3.0)),
+                ),
+        );
+        assert_eq!(fuel_spec(&fuel_obj), Some((12, 3.0)));
     }
 }

@@ -316,16 +316,30 @@ impl Text {
 
     pub fn to_json(&self) -> String {
         let mut s = String::from("{");
+        let mut first = true;
+        let push_key = |s: &mut String, first: &mut bool, key: &str| {
+            if !*first {
+                s.push(',');
+            }
+            *first = false;
+            s.push_str(&json_str(key));
+            s.push(':');
+        };
         match &self.content {
+            Content::Text => {
+                push_key(&mut s, &mut first, "text");
+                s.push_str(&json_str(&self.text));
+            }
             Content::Translate { key, fallback, with } => {
-                s.push_str("\"translate\":");
+                push_key(&mut s, &mut first, "translate");
                 s.push_str(&json_str(key));
                 if let Some(fb) = fallback {
-                    s.push_str(",\"fallback\":");
+                    push_key(&mut s, &mut first, "fallback");
                     s.push_str(&json_str(fb));
                 }
                 if !with.is_empty() {
-                    s.push_str(",\"with\":[");
+                    push_key(&mut s, &mut first, "with");
+                    s.push('[');
                     for (i, w) in with.iter().enumerate() {
                         if i > 0 {
                             s.push(',');
@@ -336,16 +350,18 @@ impl Text {
                 }
             }
             Content::Keybind(k) => {
-                s.push_str("\"keybind\":");
+                push_key(&mut s, &mut first, "keybind");
                 s.push_str(&json_str(k));
             }
-            _ => {
-                s.push_str("\"text\":");
-                s.push_str(&json_str(&self.text));
+            Content::Raw(fields) => {
+                for (k, v) in fields {
+                    push_key(&mut s, &mut first, k);
+                    write_tag_json(&mut s, v);
+                }
             }
         }
         if let Some(c) = &self.color {
-            s.push_str(",\"color\":");
+            push_key(&mut s, &mut first, "color");
             s.push_str(&json_str(c));
         }
         let flags = [
@@ -357,25 +373,33 @@ impl Text {
         ];
         for (name, val) in flags {
             if let Some(b) = val {
-                s.push_str(",\"");
-                s.push_str(name);
-                s.push_str(if b { "\":true" } else { "\":false" });
+                push_key(&mut s, &mut first, name);
+                s.push_str(if b { "true" } else { "false" });
             }
         }
         if let Some(f) = &self.font {
-            s.push_str(",\"font\":");
+            push_key(&mut s, &mut first, "font");
             s.push_str(&json_str(f));
         }
         if let Some(i) = &self.insertion {
-            s.push_str(",\"insertion\":");
+            push_key(&mut s, &mut first, "insertion");
             s.push_str(&json_str(i));
         }
         if let Some(sc) = self.shadow_color {
-            s.push_str(",\"shadow_color\":");
-            s.push_str(&sc.to_string());
+            push_key(&mut s, &mut first, "shadow_color");
+            let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{sc}"));
+        }
+        if let Some(cl) = &self.click {
+            push_key(&mut s, &mut first, "click_event");
+            write_tag_json(&mut s, cl);
+        }
+        if let Some(h) = &self.hover {
+            push_key(&mut s, &mut first, "hover_event");
+            write_tag_json(&mut s, h);
         }
         if !self.extra.is_empty() {
-            s.push_str(",\"extra\":[");
+            push_key(&mut s, &mut first, "extra");
+            s.push('[');
             for (i, e) in self.extra.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
@@ -453,6 +477,93 @@ pub fn json_str(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+fn write_tag_json(s: &mut String, tag: &Tag) {
+    use std::fmt::Write;
+    match tag {
+        Tag::Byte(0) => s.push_str("false"),
+        Tag::Byte(1) => s.push_str("true"),
+        Tag::Byte(v) => {
+            let _ = write!(s, "{v}");
+        }
+        Tag::Short(v) => {
+            let _ = write!(s, "{v}");
+        }
+        Tag::Int(v) => {
+            let _ = write!(s, "{v}");
+        }
+        Tag::Long(v) => {
+            let _ = write!(s, "{v}");
+        }
+        Tag::Float(v) => {
+            if v.is_finite() {
+                let _ = write!(s, "{v}");
+            } else {
+                s.push_str("null");
+            }
+        }
+        Tag::Double(v) => {
+            if v.is_finite() {
+                let _ = write!(s, "{v}");
+            } else {
+                s.push_str("null");
+            }
+        }
+        Tag::String(v) => s.push_str(&json_str(v)),
+        Tag::ByteArray(a) => {
+            s.push('[');
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "{v}");
+            }
+            s.push(']');
+        }
+        Tag::IntArray(a) => {
+            s.push('[');
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "{v}");
+            }
+            s.push(']');
+        }
+        Tag::LongArray(a) => {
+            s.push('[');
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "{v}");
+            }
+            s.push(']');
+        }
+        Tag::List(l) => {
+            s.push('[');
+            for (i, v) in l.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                write_tag_json(s, v);
+            }
+            s.push(']');
+        }
+        Tag::Compound(c) => {
+            s.push('{');
+            for (i, (k, v)) in c.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(&json_str(k));
+                s.push(':');
+                write_tag_json(s, v);
+            }
+            s.push('}');
+        }
+    }
 }
 
 /// A component list as vanilla's codec builds it: plain literals are bare
@@ -543,6 +654,47 @@ mod tests {
             content: Content::Raw(vec![("score".into(), Tag::compound().with("name", Tag::String("Steve".into())))]),
             ..Default::default()
         });
+    }
+
+    #[test]
+    fn to_json_serializes_click_hover_and_raw() {
+        let interactive = Text::plain("Click")
+            .color("aqua")
+            .on_click(click_run("/say hi"))
+            .on_hover(hover_text(&Text::plain("Tip").bold()));
+        assert_eq!(
+            interactive.to_json(),
+            r#"{"text":"Click","color":"aqua","click_event":{"action":"run_command","command":"/say hi"},"hover_event":{"action":"show_text","value":{"text":"Tip","bold":true}}}"#
+        );
+
+        let with_entity = Text::plain("Player").on_hover(hover_entity("minecraft:player", [1, 2, 3, 4], Some(&Text::plain("Steve"))));
+        assert_eq!(
+            with_entity.to_json(),
+            r#"{"text":"Player","hover_event":{"action":"show_entity","id":"minecraft:player","uuid":[1,2,3,4],"name":"Steve"}}"#
+        );
+
+        let with_item = Text::plain("Sword").on_hover(hover_item(
+            "minecraft:diamond_sword",
+            2,
+            Some(Tag::compound().with("minecraft:enchantment_glint_override", Tag::Byte(1))),
+        ));
+        assert_eq!(
+            with_item.to_json(),
+            r#"{"text":"Sword","hover_event":{"action":"show_item","id":"minecraft:diamond_sword","count":2,"components":{"minecraft:enchantment_glint_override":true}}}"#
+        );
+
+        let raw = Text {
+            content: Content::Raw(vec![(
+                "score".into(),
+                Tag::compound().with("name", Tag::String("Steve".into())).with("objective", Tag::String("pts".into())),
+            )]),
+            ..Default::default()
+        }
+        .color("gold");
+        assert_eq!(raw.to_json(), r#"{"score":{"name":"Steve","objective":"pts"},"color":"gold"}"#);
+
+        let empty_raw_styled = Text { content: Content::Raw(vec![]), ..Default::default() }.bold();
+        assert_eq!(empty_raw_styled.to_json(), r#"{"bold":true}"#);
     }
 
     #[test]

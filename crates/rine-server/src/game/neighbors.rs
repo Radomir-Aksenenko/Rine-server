@@ -307,14 +307,23 @@ fn check_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) -> bool 
     true
 }
 
-/// Break a block that lost its support: drops, particles for viewers.
+/// Break a block that lost its support: drops (preserving BE NBT), particles for viewers.
 fn pop_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16, drops: bool, st_flags: u8, water_state: u16) {
+    let mut drop_list = if drops && g.rules.bool("block_drops") {
+        let mut list = super::loot::block_drops(st, 0);
+        let cp = rine_world::ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let ch = g.dim_world(dim).chunks.get(&cp).map(|s| s.chunk.as_ref());
+        super::blockent::apply_be_break_drops(ch, pos, st, &crate::stack::Stack::EMPTY, false, &mut list);
+        list
+    } else {
+        Vec::new()
+    };
     let new = if st_flags & F_WATERLOGGED != 0 { water_state } else { 0 };
     g.dim_world_mut(dim).set_block(pos, new);
     let f = out::frame(out::level_event(2001, pos, st as i32));
     g.send_chunk_viewers_dim(dim, rine_world::ChunkPos::new(pos.x >> 4, pos.z >> 4), &f);
-    if drops && g.rules.bool("block_drops") {
-        for d in super::loot::block_drops(st, 0) {
+    for d in drop_list.drain(..) {
+        if !d.is_empty() {
             let (at, vel) = crate::item_drops::pop_resource_pos_vel(pos);
             entity::spawn_item_in(g, dim, at, vel, d, 10);
         }
@@ -390,22 +399,20 @@ fn classify_support(b: &rine_data::blocks::Blocks, short: &str, st: u16) -> u8 {
     if short == "wither_rose" {
         return SUP_WITHER_ROSE;
     }
-    if matches!(short, "dead_bush" | "short_dry_grass") {
+    if matches!(short, "dead_bush" | "short_dry_grass" | "tall_dry_grass") {
         return SUP_DRY_VEGETATION;
     }
     if matches!(short, "crimson_fungus" | "warped_fungus" | "crimson_roots" | "warped_roots" | "nether_sprouts") {
         return SUP_NETHER_PLANT;
     }
     // two-block plants and doors
-    if matches!(short, "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony" | "pitcher_plant" | "tall_dry_grass" | "tall_seagrass")
+    if matches!(short, "tall_grass" | "large_fern" | "sunflower" | "lilac" | "rose_bush" | "peony" | "pitcher_plant" | "tall_seagrass")
         || short.ends_with("_door")
     {
         return match b.get_prop(st, "half") {
             Some("upper") => SUP_UPPER_HALF,
             Some("lower") => {
-                if short == "tall_dry_grass" {
-                    SUP_DRY_VEGETATION
-                } else if short.ends_with("_door") || short == "tall_seagrass" {
+                if short.ends_with("_door") || short == "tall_seagrass" {
                     SUP_FLOOR
                 } else {
                     SUP_VEGETATION
@@ -417,7 +424,7 @@ fn classify_support(b: &rine_data::blocks::Blocks, short: &str, st: u16) -> u8 {
     if matches!(
         short,
         "short_grass" | "fern" | "dandelion" | "golden_dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "oxeye_daisy" | "cornflower"
-            | "lily_of_the_valley" | "torchflower" | "pink_petals" | "wildflowers" | "sweet_berry_bush" | "bush" | "firefly_bush"
+            | "lily_of_the_valley" | "torchflower" | "pink_petals" | "wildflowers" | "sweet_berry_bush" | "bush" | "firefly_bush" | "red_shrub"
             | "open_eyeblossom" | "closed_eyeblossom" | "azalea" | "flowering_azalea"
     ) || short.ends_with("_sapling")
         || short.ends_with("_tulip")
@@ -428,12 +435,11 @@ fn classify_support(b: &rine_data::blocks::Blocks, short: &str, st: u16) -> u8 {
         short,
         "leaf_litter" | "brown_mushroom" | "red_mushroom" | "cactus_flower" | "torch" | "soul_torch" | "redstone_torch" | "copper_torch"
             | "moss_carpet" | "pale_moss_carpet" | "rail" | "powered_rail" | "detector_rail" | "activator_rail" | "redstone_wire"
-            | "repeater" | "comparator" | "flower_pot" | "frogspawn"
+            | "repeater" | "comparator" | "frogspawn"
     ) || short.ends_with("_carpet")
         || short.ends_with("_pressure_plate")
         || short.ends_with("_sign")
-        || short.ends_with("_banner")
-        || short.starts_with("potted_");
+        || short.ends_with("_banner");
     if floor {
         SUP_FLOOR
     } else {

@@ -186,18 +186,24 @@ impl Tag {
     }
 }
 
-pub fn write_mutf8<W: Writer + ?Sized>(w: &mut W, s: &str) {
+/// Writes `s` as Java Modified UTF-8 with a `u16` byte-length prefix,
+/// rejecting strings whose encoded byte length exceeds `u16::MAX` (65535).
+pub fn try_write_mutf8<W: Writer + ?Sized>(w: &mut W, s: &str) -> Result<(), crate::buf::ProtoError> {
+    // MUTF-8 byte length is always >= UTF-8 byte length.
+    if s.len() > u16::MAX as usize {
+        return Err(crate::buf::ProtoError::StringTooLong(s.len()));
+    }
     let bytes = s.as_bytes();
     if bytes.iter().all(|&b| b != 0 && b < 0x80) {
         w.w_u16(bytes.len() as u16);
         w.w_slice(bytes);
-        return;
+        return Ok(());
     }
     let fast = !bytes.contains(&0) && !s.chars().any(|c| (c as u32) > 0xFFFF);
     if fast {
         w.w_u16(bytes.len() as u16);
         w.w_slice(bytes);
-        return;
+        return Ok(());
     }
     let mut out = Vec::with_capacity(s.len() + 8);
     for u in s.encode_utf16() {
@@ -214,8 +220,21 @@ pub fn write_mutf8<W: Writer + ?Sized>(w: &mut W, s: &str) {
             }
         }
     }
+    if out.len() > u16::MAX as usize {
+        return Err(crate::buf::ProtoError::StringTooLong(out.len()));
+    }
     w.w_u16(out.len() as u16);
     w.w_slice(&out);
+    Ok(())
+}
+
+/// Writes `s` as Java Modified UTF-8 with a `u16` byte-length prefix.
+/// Matches vanilla `NbtIo.StringFallbackDataOutput`: if the encoded length
+/// exceeds 65535 bytes, writes an empty string instead of corrupting the stream.
+pub fn write_mutf8<W: Writer + ?Sized>(w: &mut W, s: &str) {
+    if try_write_mutf8(w, s).is_err() {
+        w.w_u16(0);
+    }
 }
 
 #[inline]
@@ -478,7 +497,11 @@ pub mod read {
     fn list(r: &mut Reader, acc: &mut Accounter) -> Result<Tag, ProtoError> {
         acc.account(36)?;
         let et = r.u8()?;
-        let n = r.i32()?.max(0) as usize;
+        let n = r.i32()?;
+        if n < 0 {
+            return Err(ProtoError::Invalid("nbt negative list length"));
+        }
+        let n = n as usize;
         if et == END && n > 0 {
             return Err(ProtoError::Invalid("nbt list without type"));
         }
@@ -558,12 +581,24 @@ pub mod io {
     }
 
     /// `NbtIo.readCompressed` (vanilla passes `NbtAccounter.unlimitedHeap()`
-    /// for player and level data).
+    /// for player and level data). Bounds decompression before reading into RAM.
     pub fn read_compressed(bytes: &[u8], acc: &mut Accounter) -> Result<Tag, ProtoError> {
-        let mut raw = Vec::with_capacity(bytes.len() * 4);
+        let max_bytes: u64 = if acc.quota == u64::MAX {
+            Accounter::UNCOMPRESSED_QUOTA
+        } else {
+            let rem = acc.quota.saturating_sub(acc.usage);
+            // Allow 1.5x headroom for 3-byte MUTF-8 vs 2-byte UTF-16 accounting.
+            rem.saturating_add(rem / 2).saturating_add(64)
+        };
+        let init_cap = bytes.len().saturating_mul(4).min(max_bytes.min(1024 * 1024) as usize);
+        let mut raw = Vec::with_capacity(init_cap);
         flate2::read::MultiGzDecoder::new(bytes)
+            .take(max_bytes.saturating_add(1))
             .read_to_end(&mut raw)
             .map_err(|_| ProtoError::Invalid("nbt gzip"))?;
+        if raw.len() as u64 > max_bytes {
+            return Err(ProtoError::Invalid("nbt tag too big"));
+        }
         read(&raw, acc)
     }
 
@@ -936,6 +971,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(net_back, big);
+    }
+
+    #[test]
+    fn mutf8_oversized_is_rejected_without_corrupting_stream() {
+        let too_long_ascii = "a".repeat(65_536);
+        let mut checked = Vec::new();
+        assert!(matches!(
+            try_write_mutf8(&mut checked, &too_long_ascii),
+            Err(crate::buf::ProtoError::StringTooLong(65_536))
+        ));
+        assert!(checked.is_empty());
+
+        // UTF-8 len = 48_000 (<= 65535), but MUTF-8 len = 72_000 (> 65535).
+        let too_long_emoji = "\u{1F600}".repeat(12_000);
+        assert!(matches!(
+            try_write_mutf8(&mut checked, &too_long_emoji),
+            Err(crate::buf::ProtoError::StringTooLong(72_000))
+        ));
+        assert!(checked.is_empty());
+
+        // Infallible write_mutf8 falls back to "" like NbtIo.StringFallbackDataOutput so sibling fields stay intact.
+        let c = Tag::compound().with("big", Tag::String(too_long_ascii)).with("after", Tag::Int(42));
+        let mut raw = Vec::new();
+        c.write_network(&mut raw);
+        let back = read::read_network(&mut Reader::new(&raw)).unwrap().unwrap();
+        assert_eq!(back.get_str("big"), Some(""));
+        assert_eq!(back.get_int("after"), Some(42));
+    }
+
+    #[test]
+    fn negative_list_length_is_rejected() {
+        for elem_type in [INT, END] {
+            let mut b = vec![LIST, elem_type];
+            b.extend_from_slice(&(-1i32).to_be_bytes());
+            assert!(read::read_network(&mut Reader::new(&b)).is_err(), "elem_type={elem_type}");
+        }
+    }
+
+    #[test]
+    fn read_compressed_bounds_gzip_bomb() {
+        use std::io::Write;
+        let zeros = vec![0u8; 512 * 1024];
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&zeros).unwrap();
+        let bomb = gz.finish().unwrap();
+        assert!(bomb.len() < 4096);
+        let err = io::read_compressed(&bomb, &mut Accounter::new(1024)).unwrap_err();
+        assert!(matches!(err, crate::buf::ProtoError::Invalid("nbt tag too big")));
     }
 
     #[ignore]

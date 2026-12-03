@@ -2,7 +2,7 @@
 
 use super::blocks::dig::{
     aabb_dist_sq, entity_interaction_range, has_blindness, has_enchant, intersects_player,
-    is_passenger, player_eye, player_scale, within_block_reach, within_world_border,
+    is_passenger, player_eye, player_scale, within_block_reach, within_world_border_in,
 };
 pub use super::blocks::dig::{dig_tick, other_half, player_action};
 use super::entity;
@@ -30,7 +30,7 @@ pub fn can_adventure_break(g: &Game, slot: usize, dim: rine_world::DimensionId, 
 pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
     let dim = g.player(slot).map_or(rine_world::DimensionId::Overworld, |p| p.dim);
     let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
-    if !within_world_border(g, pos) {
+    if !within_world_border_in(g, dim, pos) {
         if let Some(p) = g.player(slot) {
             p.send(out::block_update(pos, st));
         }
@@ -171,7 +171,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
             (
                 p.gamemode,
                 within_block_reach(g, p, pos),
-                within_world_border(g, pos),
+                within_world_border_in(g, p.dim, pos),
                 inv_slot,
                 stack,
                 other_empty,
@@ -405,7 +405,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
     let existing = g.dim_world(dim).get_block(target.x, target.y, target.z);
     let can_replace_target =
         b.is_air(existing) || super::place::can_replace_block(existing, place_state, face, cursor, sneaking, target == pos);
-    if !within_world_border(g, target) || !can_replace_target || !(dim.min_y()..=dim.max_y()).contains(&target.y) {
+    if !within_world_border_in(g, dim, target) || !can_replace_target || !(dim.min_y()..=dim.max_y()).contains(&target.y) {
         resync(g, slot, target, seq);
         return;
     }
@@ -563,10 +563,9 @@ fn resync(g: &mut Game, slot: usize, pos: BlockPos, seq: i32) {
     p.ack(seq);
 }
 
-pub fn use_item(g: &mut Game, slot: usize, _hand: i32, seq: i32, _yaw: f32, _pitch: f32) {
-    if let Some(p) = g.player(slot) {
-        p.ack(seq);
-    }
+fn check_hurt_entity_adv(g: &mut Game, slot: usize, target_ty: u16, direct_ty: u16, dealt: f32, mace: bool) {
+    let Some(c) = g.player(slot).filter(|p| p.gamemode != 3).map(|p| p.advancements.on_player_hurt_entity_ctx(Some(target_ty), direct_ty, false, dealt, mace)) else { return };
+    if !c.is_empty() { g.finish_advancements(slot, c, true); } else if let Some(p) = g.player(slot) { if let Some(pkt) = p.advancements.flush_packet(true) { p.send(pkt); } }
 }
 
 /// `LivingEntity.DAMAGE_COOLDOWN_DURATION`.
@@ -935,7 +934,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             return;
         }
         let tbp = BlockPos::new(tpos[0].floor() as i32, tpos[1].floor() as i32, tpos[2].floor() as i32);
-        if !within_world_border(g, tbp) {
+        if !within_world_border_in(g, adim, tbp) {
             return;
         }
         let tscale = player_scale(g, teid);
@@ -999,7 +998,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                 weapon_ench.wind_burst(),
             );
         }
-        g.check_player_hurt_entity_advancements(slot, player_ent_ty, false, dmg, mace_smash);
+        check_hurt_entity_adv(g, slot, player_ent_ty, player_ent_ty, dmg, mace_smash);
         let extra_kb = ((attr_kb + weapon_ench.knockback() as f32) * 0.5) + if sprint_hit { 0.5 } else { 0.0 };
         if extra_kb > 0.0 {
             let yaw = ayaw.to_radians() as f64;
@@ -1066,7 +1065,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             if dim != adim || aabb_dist_sq(eye, bmin, bmax) > ent_reach_max * ent_reach_max {
                 return;
             }
-            let border = g.cs.world.border.bounds_at(g.tick);
+            let border = g.cs.world.border_of(dim).bounds_at(g.tick);
             if (bp[0] as f64) < border.0 || (bp[0] as f64 + 1.0) > border.1 || (bp[2] as f64) < border.2 || (bp[2] as f64 + 1.0) > border.3 {
                 return;
             }
@@ -1158,7 +1157,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             (e.eid, e.dim, e.pos, e.size(), e.ty, e.on_ground)
         };
         let mbp = BlockPos::new(m_exact[0].floor() as i32, m_exact[1].floor() as i32, m_exact[2].floor() as i32);
-        if !within_world_border(g, mbp) {
+        if !within_world_border_in(g, adim, mbp) {
             return;
         }
         let mhw = m_size.0 * 0.5;
@@ -1278,7 +1277,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                 weapon_ench.wind_burst(),
             );
         }
-        g.check_player_hurt_entity_advancements(slot, player_ent_ty, false, dmg, mace_smash);
+        check_hurt_entity_adv(g, slot, mty, player_ent_ty, dmg, mace_smash);
         if res.squirt_ink {
             let (snd, pkt) = squid_ink_fx(mty, m_pos_exact);
             super::track::sound_near_dim(g, mdim, snd, 6, m_pos_exact, 0.4, 1.0, None);

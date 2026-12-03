@@ -14,7 +14,7 @@ use ahash::AHashSet;
 use rine_protocol::buf::BlockPos;
 use rine_protocol::nbt::Tag;
 use rine_protocol::text::Text;
-use rine_world::ChunkPos;
+use rine_world::{ChunkPos, DimensionId};
 
 const KINDS: [&str; 3] = ["command_block", "chain_command_block", "repeating_command_block"];
 
@@ -28,8 +28,10 @@ pub enum Mode {
 
 #[derive(Default)]
 pub struct State {
-    /// Known command block positions (discovered on use, packet, scans).
-    known: AHashSet<[i32; 3]>,
+    /// Known command block positions across all dimensions (discovered on use, packet, scans).
+    known: AHashSet<(DimensionId, [i32; 3])>,
+    /// Dimension of the currently executing command block (used by `Output::CommandBlock` feedback).
+    active_dim: Option<DimensionId>,
     /// Last activation tick per command block minecart entity id (`ACTIVATION_DELAY = 4`).
     minecart_last_act: ahash::AHashMap<i32, u64>,
 }
@@ -183,8 +185,8 @@ fn lut() -> &'static Lut {
 }
 
 #[inline]
-fn block_kind(g: &Game, pos: [i32; 3]) -> Option<(usize, u16)> {
-    let s = g.world.get_block(pos[0], pos[1], pos[2]);
+fn block_kind_in(g: &Game, dim: DimensionId, pos: [i32; 3]) -> Option<(usize, u16)> {
+    let s = g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
     let info = lut().state_info[s as usize];
     if info == 0xFF { None } else { Some(((info & 3) as usize, s)) }
 }
@@ -230,17 +232,22 @@ fn max_sequence_length(g: &Game) -> i32 {
     }
 }
 
-/// Read the block entity (`None` when the block is not a command block).
-pub fn read(g: &Game, pos: [i32; 3]) -> Option<Data> {
-    block_kind(g, pos)?;
-    let slot = g.world.chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4))?;
+/// Read the block entity in `dim` (`None` when the block is not a command block).
+pub fn read_in(g: &Game, dim: DimensionId, pos: [i32; 3]) -> Option<Data> {
+    block_kind_in(g, dim, pos)?;
+    let slot = g.dim_world(dim).chunks.get(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4))?;
     let be = slot.chunk.block_entities.iter().find(|b| b.x as i32 == pos[0] & 15 && b.z as i32 == pos[2] & 15 && b.y as i32 == pos[1]);
     Some(be.and_then(|b| b.nbt.as_ref()).map(Data::load).unwrap_or_default())
 }
 
-/// Write the block entity back (creating it when missing).
-pub fn write(g: &mut Game, pos: [i32; 3], d: &Data) {
-    let Some(slot) = g.world.chunks.get_mut(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4)) else { return };
+/// Read the block entity in Overworld (`None` when the block is not a command block).
+pub fn read(g: &Game, pos: [i32; 3]) -> Option<Data> {
+    read_in(g, DimensionId::Overworld, pos)
+}
+
+/// Write the block entity back in `dim` (creating it when missing).
+pub fn write_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], d: &Data) {
+    let Some(slot) = g.dim_world_mut(dim).chunks.get_mut(&ChunkPos::new(pos[0] >> 4, pos[2] >> 4)) else { return };
     let (lx, lz) = ((pos[0] & 15) as u8, (pos[2] & 15) as u8);
     let mut nbt = d.save();
     let ch = &mut slot.chunk;
@@ -259,7 +266,12 @@ pub fn write(g: &mut Game, pos: [i32; 3], d: &Data) {
         None => ch.block_entities.push(rine_world::chunk::BlockEntity { x: lx, y: pos[1] as i16, z: lz, type_id: be_type_id(), nbt: Some(nbt) }),
     }
     ch.dirty = true;
-    g.cs_cmdblock().known.insert(pos);
+    g.cs_cmdblock().known.insert((dim, pos));
+}
+
+/// Write the block entity back in Overworld (creating it when missing).
+pub fn write(g: &mut Game, pos: [i32; 3], d: &Data) {
+    write_in(g, DimensionId::Overworld, pos, d);
 }
 
 impl Game {
@@ -268,21 +280,32 @@ impl Game {
     }
 }
 
+fn locate_dim(g: &Game, pos: [i32; 3]) -> Option<DimensionId> {
+    if let Some(d) = g.cs.cmdblock.active_dim {
+        if block_kind_in(g, d, pos).is_some() {
+            return Some(d);
+        }
+    }
+    DimensionId::ALL.into_iter().find(|&d| block_kind_in(g, d, pos).is_some())
+}
+
 /// `TrackOutput` of the command block at `pos`.
 pub fn tracks_output(g: &Game, pos: [i32; 3]) -> bool {
-    read(g, pos).is_none_or(|d| d.track_output)
+    let Some(dim) = locate_dim(g, pos) else { return true };
+    read_in(g, dim, pos).is_none_or(|d| d.track_output)
 }
 
 /// `CloseableCommandBlockSource.sendSystemMessage`: `[HH:mm:ss] message`
 /// as `LastOutput`.
 pub fn set_last_output(g: &mut Game, pos: [i32; 3], t: &Text) {
-    let Some(mut d) = read(g, pos) else { return };
+    let Some(dim) = locate_dim(g, pos) else { return };
+    let Some(mut d) = read_in(g, dim, pos) else { return };
     if !d.track_output {
         return;
     }
     let now = chrono_hms();
     d.last_output = Some(Text::plain(format!("[{now}] ")).push(t.clone()).to_nbt());
-    write(g, pos, &d);
+    write_in(g, dim, pos, &d);
 }
 
 /// Local wall-clock time as `HH:mm:ss`.
@@ -345,58 +368,111 @@ fn local_offset_secs() -> i64 {
     }
 }
 
+/// Read-only redstone level view for querying neighbor signals in Nether and End.
+struct DimView<'a> {
+    g: &'a Game,
+    dim: DimensionId,
+}
+
+impl crate::game::redstone::engine::Lvl for DimView<'_> {
+    fn get(&self, p: BlockPos) -> u16 {
+        self.g.dim_world(self.dim).get_block(p.x, p.y, p.z)
+    }
+    fn loaded(&self, p: BlockPos) -> bool {
+        (self.dim.min_y()..=self.dim.max_y()).contains(&p.y) && self.g.dim_world(self.dim).is_loaded(p.x, p.z)
+    }
+    fn raw_set(&mut self, _p: BlockPos, _st: u16) -> u16 {
+        0
+    }
+    fn time(&self) -> u64 {
+        self.g.dim_world(self.dim).rs_time
+    }
+    fn day_time(&self) -> i64 {
+        self.g.day_time
+    }
+    fn sky_light(&self, _p: BlockPos) -> u8 {
+        0
+    }
+    fn level_event(&mut self, _ev: i32, _p: BlockPos, _data: i32) {}
+    fn sound(&mut self, _name: &str, _p: BlockPos, _vol: f32, _pitch: f32, _cat: i32, _skip_actor: bool) {}
+    fn block_event_packet(&mut self, _p: BlockPos, _block: u16, _a: u8, _b: u8) {}
+    fn drop_block(&mut self, _p: BlockPos, _st: u16) {}
+    fn prime_tnt(&mut self, _p: BlockPos) {}
+    fn count_entities(&self, _min: [f64; 3], _max: [f64; 3], _living_only: bool) -> usize {
+        0
+    }
+    fn container_signal(&self, p: BlockPos, st: u16) -> Option<u8> {
+        crate::game::containers::analog_signal_in(self.dim, p, st)
+    }
+    fn chest_viewers(&self, _p: BlockPos) -> u8 {
+        0
+    }
+    fn rand(&mut self) -> f32 {
+        0.0
+    }
+    fn dim(&self) -> DimensionId {
+        self.dim
+    }
+}
+
 /// `level.scheduleTick(pos, block, delay)`: a normal-priority block tick in
-/// the redstone engine's LevelTicks, so it orders with every other block.
-fn schedule(g: &mut Game, pos: [i32; 3], delay: u64) {
+/// the dimension's redstone engine `LevelTicks`.
+fn schedule_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], delay: u64) {
     let bp = BlockPos::new(pos[0], pos[1], pos[2]);
-    if !crate::game::redstone::has_scheduled_tick(g, bp) {
-        crate::game::redstone::schedule_tick(g, bp, delay as u32, 0);
+    let st = g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
+    let blk = crate::game::redstone::data::block(st);
+    if !crate::game::redstone::engine::has_scheduled(&g.dim_world(dim).redstone, bp, blk)
+        && (dim.min_y()..=dim.max_y()).contains(&pos[1])
+        && g.dim_world(dim).is_loaded(pos[0], pos[2])
+    {
+        let due = g.dim_world(dim).rs_time + delay;
+        g.dim_world_mut(dim).redstone.schedule_at(bp, blk, due, 0);
     }
 }
 
 /// `CommandBlockEntity.markConditionMet`.
-fn mark_condition_met(g: &mut Game, pos: [i32; 3], d: &mut Data) -> bool {
+fn mark_condition_met_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], d: &mut Data) -> bool {
     d.condition_met = true;
-    let Some((_, s)) = block_kind(g, pos) else { return true };
+    let Some((_, s)) = block_kind_in(g, dim, pos) else { return true };
     if is_conditional(s) {
         let f = facing(s);
         let behind = [pos[0] - f[0], pos[1] - f[1], pos[2] - f[2]];
-        d.condition_met = read(g, behind).is_some_and(|b| b.success_count > 0);
+        d.condition_met = read_in(g, dim, behind).is_some_and(|b| b.success_count > 0);
     }
     d.condition_met
 }
 
 /// `CommandBlock.setPoweredAndUpdate`.
-fn set_powered(g: &mut Game, pos: [i32; 3], powered: bool) {
-    let Some(mut d) = read(g, pos) else { return };
+fn set_powered_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], powered: bool) {
+    let Some(mut d) = read_in(g, dim, pos) else { return };
     if d.powered == powered {
         return;
     }
     d.powered = powered;
-    let Some((kind, _)) = block_kind(g, pos) else { return };
+    let Some((kind, _)) = block_kind_in(g, dim, pos) else { return };
     if powered && !d.auto && mode_of(kind) != Mode::Sequence {
-        mark_condition_met(g, pos, &mut d);
-        write(g, pos, &d);
-        schedule(g, pos, 1);
+        mark_condition_met_in(g, dim, pos, &mut d);
+        write_in(g, dim, pos, &d);
+        schedule_in(g, dim, pos, 1);
     } else {
-        write(g, pos, &d);
+        write_in(g, dim, pos, &d);
     }
 }
 
 /// `CommandBlockEntity.setAutomatic`.
-fn set_automatic(g: &mut Game, pos: [i32; 3], d: &mut Data, auto: bool) {
+fn set_automatic_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], d: &mut Data, auto: bool) {
     let was = d.auto;
     d.auto = auto;
-    let Some((kind, _)) = block_kind(g, pos) else { return };
+    let Some((kind, _)) = block_kind_in(g, dim, pos) else { return };
     if !was && auto && !d.powered && mode_of(kind) != Mode::Sequence {
-        mark_condition_met(g, pos, d);
-        write(g, pos, d);
-        schedule(g, pos, 1);
+        mark_condition_met_in(g, dim, pos, d);
+        write_in(g, dim, pos, d);
+        schedule_in(g, dim, pos, 1);
     }
 }
 
 /// `BaseCommandBlock.performCommand`: false when it already ran this tick.
-fn perform(g: &mut Game, pos: [i32; 3], d: &mut Data) -> bool {
+fn perform_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], d: &mut Data) -> bool {
     let now = g.tick as i64;
     if now == d.last_execution {
         return false;
@@ -413,7 +489,7 @@ fn perform(g: &mut Game, pos: [i32; 3], d: &mut Data) -> bool {
         && !d.command.is_empty()
     {
         d.last_output = None;
-        write(g, pos, d);
+        write_in(g, dim, pos, d);
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let c2 = counter.clone();
         let cb: super::exec::Callback = Some(std::sync::Arc::new(move |_g: &mut Game, ok, _v| {
@@ -422,10 +498,13 @@ fn perform(g: &mut Game, pos: [i32; 3], d: &mut Data) -> bool {
             }
         }));
         let name = d.name();
-        let src = super::source::Source::command_block(pos, &super::render_plain(&name), name).with_callback(cb);
+        let mut src = super::source::Source::command_block(pos, &super::render_plain(&name), name).with_callback(cb);
+        src.dim = dim.key();
+        let prev_dim = g.cs.cmdblock.active_dim.replace(dim);
         super::perform(g, src, &d.command);
+        g.cs.cmdblock.active_dim = prev_dim;
         // re-read: the command may have changed this block (output, data)
-        if let Some(cur) = read(g, pos) {
+        if let Some(cur) = read_in(g, dim, pos) {
             d.last_output = cur.last_output;
             d.command = cur.command;
             d.track_output = cur.track_output;
@@ -438,44 +517,44 @@ fn perform(g: &mut Game, pos: [i32; 3], d: &mut Data) -> bool {
 }
 
 /// `CommandBlock.tick` (a scheduled tick).
-fn tick_block(g: &mut Game, pos: [i32; 3]) {
-    let Some((kind, s)) = block_kind(g, pos) else { return };
-    let Some(mut d) = read(g, pos) else { return };
+fn tick_block_in(g: &mut Game, dim: DimensionId, pos: [i32; 3]) {
+    let Some((kind, s)) = block_kind_in(g, dim, pos) else { return };
+    let Some(mut d) = read_in(g, dim, pos) else { return };
     let has_command = !d.command.is_empty();
     let was_met = d.condition_met;
     match mode_of(kind) {
         Mode::Auto => {
-            mark_condition_met(g, pos, &mut d);
+            mark_condition_met_in(g, dim, pos, &mut d);
             if was_met {
-                execute(g, pos, s, &mut d, has_command);
+                execute_in(g, dim, pos, s, &mut d, has_command);
             } else if is_conditional(s) {
                 d.success_count = 0;
             }
-            write(g, pos, &d);
+            write_in(g, dim, pos, &d);
             if d.powered || d.auto {
-                schedule(g, pos, 1);
+                schedule_in(g, dim, pos, 1);
             }
         }
         Mode::Redstone => {
             if was_met {
-                execute(g, pos, s, &mut d, has_command);
+                execute_in(g, dim, pos, s, &mut d, has_command);
             } else if is_conditional(s) {
                 d.success_count = 0;
             }
-            write(g, pos, &d);
+            write_in(g, dim, pos, &d);
         }
         Mode::Sequence => {}
     }
 }
 
 /// `CommandBlock.execute` + `executeChain`.
-fn execute(g: &mut Game, pos: [i32; 3], s: u16, d: &mut Data, has_command: bool) {
+fn execute_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], s: u16, d: &mut Data, has_command: bool) {
     if has_command {
-        perform(g, pos, d);
+        perform_in(g, dim, pos, d);
     } else {
         d.success_count = 0;
     }
-    write(g, pos, d);
+    write_in(g, dim, pos, d);
     let mut p = pos;
     let mut dir = facing(s);
     let max_len = max_sequence_length(g);
@@ -483,12 +562,12 @@ fn execute(g: &mut Game, pos: [i32; 3], s: u16, d: &mut Data, has_command: bool)
     while left > 0 {
         left -= 1;
         p = [p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]];
-        let Some((1, ns)) = block_kind(g, p) else { break };
-        let Some(mut nd) = read(g, p) else { break };
+        let Some((1, ns)) = block_kind_in(g, dim, p) else { break };
+        let Some(mut nd) = read_in(g, dim, p) else { break };
         if nd.powered || nd.auto {
-            if mark_condition_met(g, p, &mut nd) {
-                let ran = perform(g, p, &mut nd);
-                write(g, p, &nd);
+            if mark_condition_met_in(g, dim, p, &mut nd) {
+                let ran = perform_in(g, dim, p, &mut nd);
+                write_in(g, dim, p, &nd);
                 if !ran {
                     break;
                 }
@@ -496,7 +575,7 @@ fn execute(g: &mut Game, pos: [i32; 3], s: u16, d: &mut Data, has_command: bool)
                 if is_conditional(ns) {
                     nd.success_count = 0;
                 }
-                write(g, p, &nd);
+                write_in(g, dim, p, &nd);
             }
         }
         dir = facing(ns);
@@ -506,21 +585,40 @@ fn execute(g: &mut Game, pos: [i32; 3], s: u16, d: &mut Data, has_command: bool)
     }
 }
 
-/// `Level.hasNeighborSignal`, from the redstone engine.
+/// `Level.hasNeighborSignal` in `dim`, from the redstone engine.
+pub fn neighbor_signal_in(g: &Game, dim: DimensionId, pos: [i32; 3]) -> bool {
+    let bp = BlockPos::new(pos[0], pos[1], pos[2]);
+    if dim == DimensionId::Overworld {
+        crate::game::redstone::has_neighbor_signal(g, bp)
+    } else {
+        crate::game::redstone::engine::has_neighbor_signal(&g.dim_world(dim).redstone, &DimView { g, dim }, bp)
+    }
+}
+
+/// `Level.hasNeighborSignal` in Overworld, from the redstone engine.
 pub fn neighbor_signal(g: &Game, pos: [i32; 3]) -> bool {
-    crate::game::redstone::has_neighbor_signal(g, BlockPos::new(pos[0], pos[1], pos[2]))
+    neighbor_signal_in(g, DimensionId::Overworld, pos)
 }
 
 /// `CommandBlock.neighborChanged`.
-fn hook_neighbor(g: &mut Game, pos: BlockPos, _st: u16) {
+fn hook_neighbor(g: &mut Game, pos: BlockPos, st: u16) {
     let p = [pos.x, pos.y, pos.z];
-    let powered = neighbor_signal(g, p);
-    set_powered(g, p, powered);
+    for dim in DimensionId::ALL {
+        if g.dim_world(dim).is_loaded(pos.x, pos.z) && g.dim_world(dim).get_block(pos.x, pos.y, pos.z) == st {
+            let powered = neighbor_signal_in(g, dim, p);
+            set_powered_in(g, dim, p, powered);
+        }
+    }
 }
 
 /// `CommandBlock.tick`.
-fn hook_tick(g: &mut Game, pos: BlockPos, _st: u16) {
-    tick_block(g, [pos.x, pos.y, pos.z]);
+fn hook_tick(g: &mut Game, pos: BlockPos, st: u16) {
+    let p = [pos.x, pos.y, pos.z];
+    for dim in DimensionId::ALL {
+        if g.dim_world(dim).is_loaded(pos.x, pos.z) && g.dim_world(dim).get_block(pos.x, pos.y, pos.z) == st {
+            tick_block_in(g, dim, p);
+        }
+    }
 }
 
 fn register_hooks() {
@@ -543,30 +641,32 @@ pub fn tick(g: &mut Game) {
     tick_minecarts(g);
 }
 
-/// Find command blocks in loaded chunks; restart automatic / powered
+/// Find command blocks in loaded chunks across all dimensions; restart automatic / powered
 /// ones found for the first time (their saved block ticks).
 fn scan(g: &mut Game) {
     let ty = be_type_id();
-    let mut found = Vec::new();
-    for (cp, slot) in g.world.chunks.iter() {
-        if slot.chunk.block_entities.is_empty() {
-            continue;
-        }
-        for be in &slot.chunk.block_entities {
-            if be.type_id == ty {
-                let pos = [cp.x * 16 + be.x as i32, be.y as i32, cp.z * 16 + be.z as i32];
-                if !g.cs.cmdblock.known.contains(&pos) {
-                    found.push(pos);
+    let mut found: Vec<(DimensionId, [i32; 3])> = Vec::new();
+    for dim in DimensionId::ALL {
+        for (cp, slot) in g.dim_world(dim).chunks.iter() {
+            if slot.chunk.block_entities.is_empty() {
+                continue;
+            }
+            for be in &slot.chunk.block_entities {
+                if be.type_id == ty {
+                    let pos = [cp.x * 16 + be.x as i32, be.y as i32, cp.z * 16 + be.z as i32];
+                    if !g.cs.cmdblock.known.contains(&(dim, pos)) {
+                        found.push((dim, pos));
+                    }
                 }
             }
         }
     }
-    for pos in found {
-        let Some((kind, _)) = block_kind(g, pos) else { continue };
-        g.cs.cmdblock.known.insert(pos);
-        if let Some(d) = read(g, pos) {
+    for (dim, pos) in found {
+        let Some((kind, _)) = block_kind_in(g, dim, pos) else { continue };
+        g.cs.cmdblock.known.insert((dim, pos));
+        if let Some(d) = read_in(g, dim, pos) {
             if (d.auto || d.powered) && mode_of(kind) != Mode::Sequence {
-                schedule(g, pos, 1);
+                schedule_in(g, dim, pos, 1);
             }
         }
     }
@@ -575,17 +675,19 @@ fn scan(g: &mut Game) {
 /// `CommandBlock.useWithoutItem`: op in creative opens the editor.
 /// Returns true when the click was handled.
 pub fn on_use(g: &mut Game, slot: usize, pos: BlockPos) -> bool {
+    let Some((dim, name, gm)) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| (p.dim, p.name.clone(), p.gamemode)) else {
+        return false;
+    };
     let p3 = [pos.x, pos.y, pos.z];
-    if block_kind(g, p3).is_none() {
+    if block_kind_in(g, dim, p3).is_none() {
         return false;
     }
-    let Some(p) = g.players.get(slot).and_then(|p| p.as_ref()) else { return false };
-    let level = g.op_level_of(&p.name);
-    if p.gamemode != 1 || level < 2 {
+    let level = g.op_level_of(&name);
+    if gm != 1 || level < 2 {
         return false;
     }
-    let d = read(g, p3).unwrap_or_default();
-    write(g, p3, &d);
+    let d = read_in(g, dim, p3).unwrap_or_default();
+    write_in(g, dim, p3, &d);
     let nbt = d.save();
     let pkt = rine_protocol::frame::packet(rine_protocol::ids::play::C_BLOCK_ENTITY_DATA, |b| {
         use rine_protocol::buf::Writer;
@@ -602,7 +704,7 @@ pub fn on_use(g: &mut Game, slot: usize, pos: BlockPos) -> bool {
 /// `ServerGamePacketListenerImpl.handleSetCommandBlock`.
 pub fn handle_set(g: &mut Game, slot: usize, pos: BlockPos, command: &str, mode: i32, flags: u8) {
     let Some(p) = g.players.get(slot).and_then(|p| p.as_ref()) else { return };
-    let (name, gm) = (p.name.clone(), p.gamemode);
+    let (dim, name, gm) = (p.dim, p.name.clone(), p.gamemode);
     if !g.shared.config.enable_command_block {
         if let Some(p) = g.player(slot) {
             p.msg(&Text::key("advMode.notEnabled"));
@@ -616,8 +718,8 @@ pub fn handle_set(g: &mut Game, slot: usize, pos: BlockPos, command: &str, mode:
         return;
     }
     let p3 = [pos.x, pos.y, pos.z];
-    let Some((kind, s)) = block_kind(g, p3) else { return };
-    let mut d = read(g, p3).unwrap_or_default();
+    let Some((kind, s)) = block_kind_in(g, dim, p3) else { return };
+    let mut d = read_in(g, dim, p3).unwrap_or_default();
     let old_mode = mode_of(kind);
     let new_mode = match mode {
         0 => Mode::Sequence,
@@ -641,21 +743,21 @@ pub fn handle_set(g: &mut Game, slot: usize, pos: BlockPos, command: &str, mode:
         ns = v;
     }
     if ns != s {
-        g.world.set_block(pos, ns);
+        g.dim_world_mut(dim).set_block(pos, ns);
     }
     d.command = command.to_string();
     d.track_output = track;
     if !track {
         d.last_output = None;
     }
-    write(g, p3, &d);
-    set_automatic(g, p3, &mut d, automatic);
+    write_in(g, dim, p3, &d);
+    set_automatic_in(g, dim, p3, &mut d, automatic);
     if old_mode != new_mode && d.auto {
         // `onModeSwitch`
         d.auto = false;
-        set_automatic(g, p3, &mut d, true);
+        set_automatic_in(g, dim, p3, &mut d, true);
     }
-    write(g, p3, &d);
+    write_in(g, dim, p3, &d);
     if !command.is_empty() {
         if let Some(p) = g.player(slot) {
             p.msg(&Text::tr("advMode.setCommand.success", vec![Text::plain(command)]));

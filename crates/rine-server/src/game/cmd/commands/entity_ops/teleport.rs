@@ -151,7 +151,7 @@ pub fn register(c: &mut Commands) {
 
     c.exec("spreadplayers center spreadDistance maxRange respectTeams targets", |x| {
         // getMaxY() + 1
-        spread_cmd(x, rine_world::MIN_Y + rine_world::HEIGHT)
+        spread_cmd(x, x.src.dim_id().max_y() + 1)
     });
     c.exec("spreadplayers center spreadDistance maxRange under maxHeight respectTeams targets", |x| {
         let max_height = x.int("maxHeight");
@@ -434,14 +434,13 @@ fn spectate(x: &mut Ctx, target: Option<i32>, slot: usize) -> CmdResult<i32> {
             return Err(CmdError::tr("commands.spectate.cannot_spectate", vec![x.name_of(t)]));
         }
     }
-    let camera = target.unwrap_or(pe);
-    // ServerPlayer.setCamera: move to the camera, then send the camera id
-    let cam_pos = select::entity_pos(x.g, camera).unwrap_or([0.0; 3]);
-    let rot = select::entity_rot(x.g, pe);
-    teleport_to(x.g, pe, cam_pos, 0, rot[1], rot[0]);
-    let f = rine_protocol::frame::packet(C_SET_CAMERA, |b| b.w_varint(camera));
-    if let Some(p) = x.g.player(slot) {
-        p.send(f);
+    // Register/clear camera target in survival spectator tracker so per-tick following works.
+    if !crate::game::survival::set_spectator_camera(x.g, slot, target) {
+        let camera = target.unwrap_or(pe);
+        let f = rine_protocol::frame::packet(C_SET_CAMERA, |b| b.w_varint(camera));
+        if let Some(p) = x.g.player(slot) {
+            p.send(f);
+        }
     }
     match target {
         Some(t) => {
@@ -517,27 +516,28 @@ fn is_liquid(state: u16) -> bool {
     n == "water" || n == "lava"
 }
 
-fn block_at(g: &Game, x: i32, y: i32, z: i32) -> u16 {
-    if y < rine_world::MIN_Y || y >= rine_world::MIN_Y + rine_world::HEIGHT {
+fn block_at(g: &Game, dim: rine_world::DimensionId, x: i32, y: i32, z: i32) -> u16 {
+    if y < dim.min_y() || y > dim.max_y() {
         return 0;
     }
-    g.world.get_block(x, y, z)
+    g.dim_world(dim).get_block(x, y, z)
 }
 
-fn is_air_at(g: &Game, x: i32, y: i32, z: i32) -> bool {
-    rine_data::get().blocks.is_air(block_at(g, x, y, z))
+fn is_air_at(g: &Game, dim: rine_world::DimensionId, x: i32, y: i32, z: i32) -> bool {
+    rine_data::get().blocks.is_air(block_at(g, dim, x, y, z))
 }
 
 /// `SpreadPlayersCommand.Position.getSpawnY`.
-fn spawn_y(g: &Game, p: &Pos, max_height: i32) -> i32 {
+fn spawn_y(g: &Game, dim: rine_world::DimensionId, p: &Pos, max_height: i32) -> i32 {
     let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+    let min_y = dim.min_y();
     let mut y = max_height + 1;
-    let mut air2 = is_air_at(g, x, y, z);
+    let mut air2 = is_air_at(g, dim, x, y, z);
     y -= 1;
-    let mut air1 = is_air_at(g, x, y, z);
-    while y > rine_world::MIN_Y {
+    let mut air1 = is_air_at(g, dim, x, y, z);
+    while y > min_y {
         y -= 1;
-        let cur_air = is_air_at(g, x, y, z);
+        let cur_air = is_air_at(g, dim, x, y, z);
         if !cur_air && air1 && air2 {
             return y + 1;
         }
@@ -548,19 +548,19 @@ fn spawn_y(g: &Game, p: &Pos, max_height: i32) -> i32 {
 }
 
 /// `SpreadPlayersCommand.Position.isSafe`.
-fn is_safe(g: &Game, p: &Pos, max_height: i32) -> bool {
-    let y = spawn_y(g, p, max_height) - 1;
+fn is_safe(g: &Game, dim: rine_world::DimensionId, p: &Pos, max_height: i32) -> bool {
+    let y = spawn_y(g, dim, p, max_height) - 1;
     let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
-    let state = block_at(g, x, y, z);
+    let state = block_at(g, dim, x, y, z);
     if y >= max_height || is_liquid(state) {
         return false;
     }
     let name = rine_data::get().blocks.block_of(state).name.clone();
-    rine_data::get().registries.tag_contains("minecraft:block", "entities_can_teleport_to", &name)
+    g.cs.datapack.tag_contains("minecraft:block", "entities_can_teleport_to", &name)
 }
 
 /// `SpreadPlayersCommand.spreadPositions`.
-fn spread_positions(g: &Game, pos: &mut [Pos], spread: f64, b: &Bounds, max_height: i32) -> Result<f64, f64> {
+fn spread_positions(g: &Game, dim: rine_world::DimensionId, pos: &mut [Pos], spread: f64, b: &Bounds, max_height: i32) -> Result<f64, f64> {
     let n = pos.len();
     let mut has_collisions = true;
     let mut min_distance = f32::MAX as f64;
@@ -602,7 +602,7 @@ fn spread_positions(g: &Game, pos: &mut [Pos], spread: f64, b: &Bounds, max_heig
         }
         if !has_collisions {
             for i in 0..n {
-                if !is_safe(g, &pos[i], max_height) {
+                if !is_safe(g, dim, &pos[i], max_height) {
                     pos[i].randomize(b);
                     has_collisions = true;
                 }
@@ -621,12 +621,13 @@ fn spread_positions(g: &Game, pos: &mut [Pos], spread: f64, b: &Bounds, max_heig
 
 /// `SpreadPlayersCommand.spreadPlayers` plus its argument wiring.
 fn spread_cmd(x: &mut Ctx, max_height: i32) -> CmdResult<i32> {
+    let dim = x.src.dim_id();
     let center = x.vec2("center");
     let spread = x.float("spreadDistance") as f64;
     let max_range = x.float("maxRange") as f64;
     let respect = x.bool("respectTeams");
     let eids = x.entities("targets")?;
-    let min_y = rine_world::MIN_Y;
+    let min_y = dim.min_y();
     if max_height < min_y {
         return Err(CmdError::tr("commands.spreadplayers.failed.invalid.height", vec![lit(max_height), lit(min_y)]));
     }
@@ -653,7 +654,7 @@ fn spread_cmd(x: &mut Ctx, max_height: i32) -> CmdResult<i32> {
             p
         })
         .collect();
-    let min_distance = match spread_positions(x.g, &mut pos, spread, &b, max_height) {
+    let min_distance = match spread_positions(x.g, dim, &mut pos, spread, &b, max_height) {
         Ok(d) => d,
         Err(d) => {
             let key = if respect { "commands.spreadplayers.failed.teams" } else { "commands.spreadplayers.failed.entities" };
@@ -663,7 +664,7 @@ fn spread_cmd(x: &mut Ctx, max_height: i32) -> CmdResult<i32> {
             ));
         }
     };
-    let distance = set_player_positions(x.g, &eids, &pos, max_height, respect);
+    let distance = set_player_positions(x.g, dim, &eids, &pos, max_height, respect);
     let key = if respect { "commands.spreadplayers.success.teams" } else { "commands.spreadplayers.success.entities" };
     x.success(
         Text::tr(key, vec![lit(count), lit(java_f(center[0])), lit(java_f(center[1])), lit(format!("{:.2}", distance))]),
@@ -685,7 +686,7 @@ fn team_of_eid(g: &Game, eid: i32) -> Option<String> {
 }
 
 /// `SpreadPlayersCommand.setPlayerPositions`.
-fn set_player_positions(g: &mut Game, eids: &[i32], pos: &[Pos], max_height: i32, respect: bool) -> f64 {
+fn set_player_positions(g: &mut Game, dim: rine_world::DimensionId, eids: &[i32], pos: &[Pos], max_height: i32, respect: bool) -> f64 {
     let mut avg = 0.0;
     let mut next = 0usize;
     let mut team_index: HashMap<Option<String>, usize> = HashMap::new();
@@ -707,9 +708,18 @@ fn set_player_positions(g: &mut Game, eids: &[i32], pos: &[Pos], max_height: i32
             i
         };
         let p = pos[pi];
-        let y = spawn_y(g, &p, max_height);
+        let y = spawn_y(g, dim, &p, max_height);
         let rot = select::entity_rot(g, e);
-        teleport_to(g, e, [p.x.floor() + 0.5, y as f64, p.z.floor() + 0.5], 0, rot[1], rot[0]);
+        let dest = [p.x.floor() + 0.5, y as f64, p.z.floor() + 0.5];
+        if select::entity_dim(g, e) != dim {
+            if let Some(&slot) = g.by_eid.get(&e) {
+                crate::game::dimension::change_dimension(g, slot, dim, dest, rot[1], rot[0], 3, false, false);
+            } else {
+                crate::game::dimension::teleport_entity_dimension(g, e, dim, dest, [0.0; 3], [rot[1], rot[0]]);
+            }
+        } else {
+            teleport_to(g, e, dest, 0, rot[1], rot[0]);
+        }
         let mut closest = f64::MAX;
         for (k, t) in pos.iter().enumerate() {
             if k != pi {

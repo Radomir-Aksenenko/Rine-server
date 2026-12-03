@@ -21,7 +21,9 @@ use rine_protocol::BlockPos;
 /// Step 1a: `BlockState.useItemOn` with the held stack.
 pub fn use_item_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx, rng: &mut Rng) -> Res {
     match super::beh(st) {
-        Beh::Composter | Beh::FlowerPot | Beh::Cake | Beh::Candle | Beh::CandleCake | Beh::RespawnAnchor => super::uses::use_item_on(rs, l, st, pos, ctx, rng),
+        Beh::Composter | Beh::FlowerPot | Beh::Cake | Beh::Candle | Beh::CandleCake | Beh::RespawnAnchor | Beh::SweetBerry => {
+            super::uses::use_item_on(rs, l, st, pos, ctx, rng)
+        }
         super::Beh::Cauldron => super::cauldron::use_item_on(rs, l, st, pos, ctx, rng),
         Beh::Sign => super::signs::use_item_on(rs, l, st, pos, ctx, rng),
         _ => Res::TryEmptyHand,
@@ -31,7 +33,9 @@ pub fn use_item_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
 /// Step 1b: `BlockState.useWithoutItem` (main hand only).
 pub fn use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: &UseCtx, rng: &mut Rng) -> Res {
     match super::beh(st) {
-        Beh::Bell | Beh::Composter | Beh::FlowerPot | Beh::Cake | Beh::CandleCake | Beh::RespawnAnchor => super::uses::use_without_item(rs, l, st, pos, ctx, rng),
+        Beh::Bell | Beh::Composter | Beh::FlowerPot | Beh::Cake | Beh::CandleCake | Beh::RespawnAnchor | Beh::SweetBerry | Beh::GrowHead | Beh::GrowBody => {
+            super::uses::use_without_item(rs, l, st, pos, ctx, rng)
+        }
         super::Beh::Bed => super::bed::use_without_item(|q| l.get(q), st, pos),
         super::Beh::DragonEgg => {
             super::falling::dragon_teleport(rs, l, st, pos, rng);

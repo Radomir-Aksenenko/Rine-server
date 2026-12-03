@@ -12,6 +12,7 @@
 //! codecs (`arguments.item.component.malformed` / `arguments.item.predicate.malformed`).
 
 use super::block::{parse_id, read_identifier};
+use super::ParseEnv;
 use crate::error::{lit, CmdError, CmdResult};
 use crate::reader::Reader;
 use rine_protocol::nbt::Tag;
@@ -456,10 +457,6 @@ fn has_entry(registry: &str, id: &str) -> bool {
     rine_data::get().registries.id(registry, id).is_some()
 }
 
-fn has_tag(registry: &str, id: &str) -> bool {
-    rine_data::get().registries.tag(registry, id).is_some()
-}
-
 fn repeated(id: &str) -> CmdError {
     // Java creates this one without reader context.
     CmdError::new(Text::tr("arguments.item.component.repeated", vec![lit(id)]))
@@ -564,14 +561,15 @@ enum Reason {
     Exact(CmdError),
 }
 
-struct Grammar {
+struct Grammar<'a> {
     r: Reader,
+    env: &'a ParseEnv,
     /// Furthest cursor with an error, -1 if none.
     last: i64,
     reasons: Vec<Reason>,
 }
 
-impl Grammar {
+impl Grammar<'_> {
     fn store(&mut self, cursor: usize, reason: Reason) {
         let c = cursor as i64;
         if c > self.last {
@@ -604,12 +602,12 @@ impl Grammar {
     }
 
     /// `ResourceLookupRule`: an identifier that passes `check`.
-    fn lookup(&mut self, check: fn(&Reader, &str) -> CmdResult<()>) -> Option<String> {
+    fn lookup(&mut self, check: fn(&Reader, &ParseEnv, &str) -> CmdResult<()>) -> Option<String> {
         self.r.skip_whitespace();
         let mark = self.r.cursor;
         self.r.skip_whitespace();
         match read_identifier(&mut self.r, true) {
-            Ok(id) => match check(&self.r, &id) {
+            Ok(id) => match check(&self.r, self.env, &id) {
                 Ok(()) => Some(id),
                 Err(e) => {
                     self.store(mark, Reason::Exact(e));
@@ -838,7 +836,7 @@ fn negate(t: ItemTest) -> ItemTest {
     }
 }
 
-fn check_item(r: &Reader, id: &str) -> CmdResult<()> {
+fn check_item(r: &Reader, _env: &ParseEnv, id: &str) -> CmdResult<()> {
     if has_entry("minecraft:item", id) {
         Ok(())
     } else {
@@ -846,15 +844,15 @@ fn check_item(r: &Reader, id: &str) -> CmdResult<()> {
     }
 }
 
-fn check_item_tag(r: &Reader, id: &str) -> CmdResult<()> {
-    if has_tag("minecraft:item", id) {
+fn check_item_tag(r: &Reader, env: &ParseEnv, id: &str) -> CmdResult<()> {
+    if env.has_tag("minecraft:item", id) {
         Ok(())
     } else {
         Err(CmdError::at(Text::tr("arguments.item.tag.unknown", vec![lit(id)]), r))
     }
 }
 
-fn check_component(r: &Reader, id: &str) -> CmdResult<()> {
+fn check_component(r: &Reader, _env: &ParseEnv, id: &str) -> CmdResult<()> {
     if id == COUNT || (!is_transient_component(id) && has_entry("minecraft:data_component_type", id)) {
         Ok(())
     } else {
@@ -862,7 +860,7 @@ fn check_component(r: &Reader, id: &str) -> CmdResult<()> {
     }
 }
 
-fn check_predicate(r: &Reader, id: &str) -> CmdResult<()> {
+fn check_predicate(r: &Reader, _env: &ParseEnv, id: &str) -> CmdResult<()> {
     if id == COUNT
         || has_entry("minecraft:data_component_predicate_type", id)
         || (!is_transient_component(id) && has_entry("minecraft:data_component_type", id))
@@ -874,9 +872,9 @@ fn check_predicate(r: &Reader, id: &str) -> CmdResult<()> {
 }
 
 /// `item_predicate`. On failure the reader is reset to the start.
-pub fn parse_item_predicate(r: &mut Reader) -> CmdResult<ItemPredicate> {
+pub fn parse_item_predicate(r: &mut Reader, env: &ParseEnv) -> CmdResult<ItemPredicate> {
     let start = r.cursor;
-    let mut g = Grammar { r: r.clone(), last: -1, reasons: Vec::new() };
+    let mut g = Grammar { r: r.clone(), env, last: -1, reasons: Vec::new() };
     match g.top() {
         Some(p) => {
             r.cursor = g.r.cursor;
@@ -892,7 +890,9 @@ pub fn parse_item_predicate(r: &mut Reader) -> CmdResult<ItemPredicate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::DynamicRegistries;
     use rine_protocol::text::Content;
+    use std::sync::Arc;
 
     /// Translation key and its arguments (literal args are plain texts).
     fn parts(e: &CmdError) -> (String, Vec<String>) {
@@ -911,7 +911,7 @@ mod tests {
     fn pred(s: &str) -> CmdResult<(ItemPredicate, usize)> {
         rine_data::init();
         let mut r = Reader::new(s);
-        parse_item_predicate(&mut r).map(|v| (v, r.cursor))
+        parse_item_predicate(&mut r, &ParseEnv::new(2)).map(|v| (v, r.cursor))
     }
 
     fn stack_err(s: &str) -> (String, Vec<String>, usize) {
@@ -1043,5 +1043,22 @@ mod tests {
         assert_eq!(pred_err("stone[damage~{damage:{min:10,max:1}}]").0, "arguments.item.predicate.malformed");
         assert!(pred("stone[count~{min:1,max:64}]").is_ok());
         assert_eq!(pred_err("stone[creative_slot_lock]").0, "arguments.item.component.unknown");
+    }
+
+    #[test]
+    fn dynamic_datapack_item_tag_is_accepted() {
+        rine_data::init();
+        let mut dyn_regs = DynamicRegistries::default();
+        dyn_regs.tags.entry("minecraft:item".into()).or_default().insert("custom:special_items".into());
+        let env = ParseEnv::new(2).with_dynamic(Arc::new(dyn_regs));
+
+        let mut r = Reader::new("#custom:special_items[count=1]");
+        let p = parse_item_predicate(&mut r, &env).unwrap();
+        assert_eq!(p.item, ItemMatch::Tag("custom:special_items".into()));
+        assert_eq!(p.tests.len(), 1);
+
+        // Without dynamic registries, the custom tag is still rejected.
+        let mut r2 = Reader::new("#custom:special_items");
+        assert!(parse_item_predicate(&mut r2, &ParseEnv::new(2)).is_err());
     }
 }

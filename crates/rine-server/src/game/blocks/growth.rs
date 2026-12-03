@@ -19,10 +19,6 @@ use super::{block_id, block_of, Rng};
 use crate::game::redstone::engine::{self, fl, Lvl, UPDATE_LIMIT};
 use crate::game::redstone::Rs;
 
-/// Overworld build height (`min_y`, `height`), as in `sapling.rs`.
-const MIN_Y: i32 = -64;
-const WORLD_HEIGHT: i32 = 384;
-
 const HUGE_RED: &str = "minecraft:huge_red_mushroom";
 const HUGE_BROWN: &str = "minecraft:huge_brown_mushroom";
 
@@ -103,7 +99,8 @@ pub fn azalea_bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, r
     }
     // `isInsideBuildHeight(pos.above(minHeight + 2))` and `getFluidState(pos.above()).isEmpty()`.
     let top = pos.y + a.min_height + 2;
-    if top < MIN_Y || top >= MIN_Y + WORLD_HEIGHT {
+    let dim = l.dim();
+    if !(dim.min_y()..=dim.max_y()).contains(&top) {
         return false;
     }
     let above = l.get(pos.offset(0, 1, 0));
@@ -153,7 +150,8 @@ pub fn bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mu
     let Some(gr) = t.growth.as_ref() else { return false };
     // `isInsideBuildHeight(pos.above(4 + foliageRadius))`
     let top = pos.y + 4 + m.radius;
-    if top < MIN_Y || top >= MIN_Y + WORLD_HEIGHT {
+    let dim = l.dim();
+    if !(dim.min_y()..=dim.max_y()).contains(&top) {
         return false;
     }
     if rng.next_float() < MUSHROOM_SUCCESS {

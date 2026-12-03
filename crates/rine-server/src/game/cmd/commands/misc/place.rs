@@ -438,6 +438,7 @@ fn template(x: &mut Ctx) -> CmdResult<i32> {
     };
     let integrity = if x.has("integrity") { x.float("integrity").clamp(0.0, 1.0) } else { 1.0 };
     let seed = if x.has("seed") { x.int("seed") as i64 } else { x.g.tick as i64 };
+    let strict = x.path().ends_with(" strict");
     let Some(tpl) = crate::game::structures::resolve_template(&x.g.shared.config.world_dir, &id) else {
         return Err(CmdError::tr("commands.place.template.invalid", vec![Text::plain(id)]));
     };
@@ -457,6 +458,7 @@ fn template(x: &mut Ctx) -> CmdResult<i32> {
     let mut settings = rine_worldgen::structure::template::StructurePlaceSettings::default()
         .with_rotation(rot)
         .with_mirror(mirror);
+    settings.known_shape = strict;
     if integrity < 1.0 {
         settings = settings.add_processor(rine_worldgen::structure::template::StructureProcessor::BlockRot {
             integrity,
@@ -464,15 +466,31 @@ fn template(x: &mut Ctx) -> CmdResult<i32> {
         });
     }
     let mut rng = rine_worldgen::random::Legacy::new(seed);
-    let mut access = crate::game::structures::LiveWorldAccess::new_in(x.g, dim);
-    rine_worldgen::structure::template::place_template(
-        &tpl,
-        &mut access,
-        (pos[0], pos[1], pos[2]),
-        (pos[0], pos[1], pos[2]),
-        &settings,
-        &mut rng,
-    );
+    let strict_restore = if strict {
+        let w = x.g.dim_world_mut(dim);
+        let saved = (w.rs_mute, w.touched.len(), w.fluid_touched.len());
+        w.rs_mute = true;
+        Some(saved)
+    } else {
+        None
+    };
+    {
+        let mut access = crate::game::structures::LiveWorldAccess::new_in(x.g, dim);
+        rine_worldgen::structure::template::place_template(
+            &tpl,
+            &mut access,
+            (pos[0], pos[1], pos[2]),
+            (pos[0], pos[1], pos[2]),
+            &settings,
+            &mut rng,
+        );
+    }
+    if let Some((prev_rs_mute, touched_len, fluid_touched_len)) = strict_restore {
+        let w = x.g.dim_world_mut(dim);
+        w.rs_mute = prev_rs_mute;
+        w.touched.truncate(touched_len);
+        w.fluid_touched.truncate(fluid_touched_len);
+    }
     x.success(
         Text::tr(
             "commands.place.template.success",

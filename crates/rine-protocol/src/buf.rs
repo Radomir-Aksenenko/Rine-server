@@ -190,13 +190,19 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn string(&mut self, max_chars: usize) -> Result<&'a str> {
         let len = self.varint()?;
-        if len < 0 || len as usize > max_chars * 3 {
+        if len < 0 || len as usize > max_chars.saturating_mul(3) {
             return Err(ProtoError::StringTooLong(len.max(0) as usize));
         }
         let b = self.bytes(len as usize)?;
         let s = std::str::from_utf8(b).map_err(|_| ProtoError::Utf8)?;
-        if s.len() > max_chars && s.chars().count() > max_chars {
-            return Err(ProtoError::StringTooLong(s.len()));
+        if s.len() > max_chars {
+            if s.is_ascii() {
+                return Err(ProtoError::StringTooLong(s.len()));
+            }
+            let utf16_len = s.encode_utf16().count();
+            if utf16_len > max_chars {
+                return Err(ProtoError::StringTooLong(utf16_len));
+            }
         }
         Ok(s)
     }
@@ -407,11 +413,22 @@ mod tests {
         assert_eq!(Reader::new(&b).string(5).unwrap(), "hello");
         assert!(matches!(Reader::new(&b).string(4), Err(ProtoError::StringTooLong(_))));
 
-        // 4 Cyrillic chars = 8 UTF-8 bytes (> max_chars=4, but chars().count() == 4).
+        // 4 Cyrillic chars = 8 UTF-8 bytes (> max_chars=4, but UTF-16 length == 4).
         let mut c = Vec::new();
         c.w_str("тест");
         assert_eq!(Reader::new(&c).string(4).unwrap(), "тест");
         assert!(matches!(Reader::new(&c).string(3), Err(ProtoError::StringTooLong(_))));
+
+        // Supplementary plane chars count as 2 UTF-16 code units each (Vanilla Utf8String.read).
+        let mut e = Vec::new();
+        e.w_str("a\u{1F600}");
+        assert_eq!(Reader::new(&e).string(3).unwrap(), "a\u{1F600}");
+        assert!(matches!(Reader::new(&e).string(2), Err(ProtoError::StringTooLong(3))));
+
+        let mut e2 = Vec::new();
+        e2.w_str("\u{1F600}\u{1F600}");
+        assert_eq!(Reader::new(&e2).string(4).unwrap(), "\u{1F600}\u{1F600}");
+        assert!(matches!(Reader::new(&e2).string(3), Err(ProtoError::StringTooLong(4))));
     }
 
     #[test]

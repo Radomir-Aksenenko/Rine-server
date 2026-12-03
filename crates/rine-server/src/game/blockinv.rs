@@ -127,6 +127,9 @@ struct BlockInvLut {
     shulker_item: Vec<bool>,
     bucket_id: u32,
     water_bucket_id: u32,
+    bone_meal_id: u32,
+    composter_block: u16,
+    composter_levels: [u16; 9],
 }
 
 static LUT: OnceLock<BlockInvLut> = OnceLock::new();
@@ -183,7 +186,15 @@ fn lut() -> &'static BlockInvLut {
         let shulker_item = d.items.items.iter().map(|i| i.name.ends_with("shulker_box")).collect();
         let bucket_id = super::items::id("bucket").unwrap_or(u32::MAX);
         let water_bucket_id = super::items::id("water_bucket").unwrap_or(u32::MAX);
-        BlockInvLut { states, shulker_item, bucket_id, water_bucket_id }
+        let bone_meal_id = super::items::id("bone_meal").unwrap_or(0);
+        let composter_block = b.block("minecraft:composter").map_or(u16::MAX, |bi| bi.id as u16);
+        let comp_def = b.default_state("minecraft:composter");
+        let mut composter_levels = [comp_def; 9];
+        const LVLS: [&str; 9] = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
+        for (i, s) in LVLS.iter().enumerate() {
+            composter_levels[i] = b.with_prop(comp_def, "level", s).unwrap_or(comp_def);
+        }
+        BlockInvLut { states, shulker_item, bucket_id, water_bucket_id, bone_meal_id, composter_block, composter_levels }
     })
 }
 
@@ -809,7 +820,13 @@ fn container_at(g: &Game, st: &mut State, dim: DimensionId, pos: BlockPos) -> Op
         CKind::Store { n, shulker, hopper, chest } => {
             let n = n as usize;
             if chest {
+                if chest_blocked(g, dim, pos) {
+                    return None;
+                }
                 if let Some((p, _)) = chest_partner_live(g, dim, pos, state) {
+                    if chest_blocked(g, dim, p) {
+                        return None;
+                    }
                     let (a, b) = if info.chest_type == 3 { ((dim, pos), (dim, p)) } else { ((dim, p), (dim, pos)) };
                     st.chests.entry(a).or_insert_with(|| vec![Stack::EMPTY; 27]);
                     st.chests.entry(b).or_insert_with(|| vec![Stack::EMPTY; 27]);
@@ -888,12 +905,7 @@ fn entity_container_at(g: &Game, st: &mut State, dim: DimensionId, pos: BlockPos
             && e.pos[2] + hw > minz
             && e.pos[2] - hw < maxz
         {
-            let entry = st.entity_stores.entry(e.eid).or_insert_with(|| read_minecart_items(g, e.eid, cap));
-            if entry.iter().all(Stack::is_empty)
-                && g.ent_meta.get(&e.eid).and_then(|m| m.extra.as_ref()).and_then(|t| t.get("Items")).is_some()
-            {
-                *entry = read_minecart_items(g, e.eid, cap);
-            }
+            st.entity_stores.entry(e.eid).or_insert_with(|| read_minecart_items(g, e.eid, cap));
             return Some(Ct::Store {
                 src: Src::Entity(e.eid),
                 n: cap,
@@ -1240,11 +1252,11 @@ fn dim_key(dim: DimensionId) -> u8 {
 fn eject(g: &mut Game, st: &mut State, now: u64, dp: DimPos, f: [i32; 3], _me: Ct, changed: &mut Vec<DimPos>) -> bool {
     let (dim, pos) = dp;
     let dst_pos = rel(pos, f);
-    // `DecoratedPotBlockEntity`: hopper pushes 1 item directly into BE NBT.
+    // Special non-State containers: `DecoratedPot`, 26.3 `*_shelf`, and `Composter`.
     if g.dim_world(dim).is_loaded(dst_pos.x, dst_pos.z) {
         let dst_st = g.dim_world(dim).get_block(dst_pos.x, dst_pos.y, dst_pos.z);
-        if super::blocks::decorated_pot::is_decorated_pot(dst_st) {
-            return eject_into_decorated_pot(g, st, dp, dst_pos, dst_st, changed);
+        if is_special_container(dst_st) {
+            return eject_into_decorated_pot(g, st, dp, dst_pos, dst_st, f, changed);
         }
     }
     let Some(target) = container_at(g, st, dim, dst_pos) else {
@@ -1389,47 +1401,83 @@ fn suck_from_minecart(g: &mut Game, st: &mut State, now: u64, dim: DimensionId, 
     Some(false)
 }
 
-fn eject_into_decorated_pot(
-    g: &mut Game,
-    st: &mut State,
-    dp: DimPos,
-    dst_pos: BlockPos,
-    dst_st: u16,
-    changed: &mut Vec<DimPos>,
-) -> bool {
-    let (dim, _) = dp;
+#[inline]
+fn is_special_container(st: u16) -> bool {
+    super::blocks::decorated_pot::is_decorated_pot(st)
+        || super::blocks::shelf::is_shelf(st)
+        || blocks().state(st).block == lut().composter_block
+}
+
+/// Inserts 1 item from `s` into `DecoratedPot`, `*_shelf`, or `Composter` (`Some(true/false)`), or `None` if not special.
+#[allow(clippy::too_many_arguments)]
+fn insert_into_special(
+    g: &mut Game, dim: DimensionId, dst_pos: BlockPos, dst_st: u16, f: [i32; 3], s: &Stack, wobble: bool, changed: &mut Vec<DimPos>,
+) -> Option<bool> {
     let cp = ChunkPos::new(dst_pos.x >> 4, dst_pos.z >> 4);
-    let Some(type_id) = blockent::type_of_block(blocks().block_of(dst_st).id) else { return false };
-    let mut pot = g
-        .dim_world(dim)
-        .chunks
-        .get(&cp)
-        .and_then(|sc| blockent::find(&sc.chunk, dst_pos))
-        .map(|be| super::blocks::decorated_pot::DecoratedPot::from_nbt(be.nbt.as_ref()))
-        .unwrap_or_default();
+    if super::blocks::decorated_pot::is_decorated_pot(dst_st) {
+        let type_id = blockent::type_of_block(blocks().block_of(dst_st).id)?;
+        let mut pot = g.dim_world(dim).chunks.get(&cp).and_then(|sc| blockent::find(&sc.chunk, dst_pos))
+            .map(|be| super::blocks::decorated_pot::DecoratedPot::from_nbt(be.nbt.as_ref())).unwrap_or_default();
+        let Some(pitch) = pot.try_insert_one(s) else { return Some(false) };
+        if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) { blockent::upsert_be(ch, dst_pos, type_id, pot.to_nbt()); }
+        if wobble {
+            let ev = out::frame(out::block_event(dst_pos, super::blocks::decorated_pot::EVENT_POT_WOBBLES, super::blocks::decorated_pot::WOBBLE_POSITIVE, super::blocks::decorated_pot::block_id()));
+            g.send_chunk_viewers_dim(dim, cp, &ev);
+            super::track::sound_near_dim(g, dim, super::blocks::decorated_pot::SOUND_INSERT, 4, [dst_pos.x as f64 + 0.5, dst_pos.y as f64 + 0.5, dst_pos.z as f64 + 0.5], 1.0, pitch, None);
+        }
+        changed.push((dim, dst_pos));
+        return Some(true);
+    }
+    if super::blocks::shelf::is_shelf(dst_st) {
+        let type_id = blockent::type_of_block(blocks().block_of(dst_st).id)?;
+        let mut sh = g.dim_world(dim).chunks.get(&cp).and_then(|sc| blockent::find(&sc.chunk, dst_pos))
+            .map(|be| super::blocks::shelf::Shelf::from_nbt(be.nbt.as_ref())).unwrap_or_default();
+        let max_s = s.effective_max_stack();
+        let slot = (0..super::blocks::shelf::SLOTS).find(|&i| sh.items[i].is_empty() || (sh.items[i].same_kind(s) && sh.items[i].count < max_s));
+        let Some(si) = slot else { return Some(false) };
+        if sh.items[si].is_empty() { sh.items[si] = s.with_count(1); } else { sh.items[si].count += 1; }
+        let nbt = sh.to_nbt();
+        if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) { blockent::upsert_be(ch, dst_pos, type_id, Some(nbt.clone())); }
+        g.send_chunk_viewers_dim(dim, cp, &out::frame(out::block_entity_data(dst_pos, type_id, &nbt)));
+        changed.push((dim, dst_pos));
+        return Some(true);
+    }
+    let l = lut();
+    if blocks().state(dst_st).block == l.composter_block {
+        let lvl = super::blocks::props::geti(dst_st, super::blocks::props::Pr::Level);
+        if f != [0, -1, 0] || lvl >= 7 { return Some(false); }
+        let chance = match s.compostable_layers() {
+            crate::components::item_behavior::ComponentOverride::Default => super::blocks::uses::compost_chance(s.item),
+            crate::components::item_behavior::ComponentOverride::Removed => None,
+            crate::components::item_behavior::ComponentOverride::Custom(v) => (v > 0).then_some(v.clamp(0, 100) as u8),
+        };
+        let Some(ch) = chance else { return Some(false) };
+        let added = lvl == 0 || (rand_int(100) as u8) < ch;
+        if added {
+            let nl = (lvl + 1).min(7);
+            g.dim_world_mut(dim).set_block(dst_pos, l.composter_levels[nl as usize]);
+            let due = g.tick + 20;
+            if nl == 7 { g.dim_world_mut(dim).redstone.schedule_at(dst_pos, l.composter_block, due, 0); }
+        }
+        g.send_chunk_viewers_dim(dim, cp, &out::frame(out::level_event(1500, dst_pos, i32::from(added))));
+        changed.push((dim, dst_pos));
+        return Some(true);
+    }
+    None
+}
+
+fn eject_into_decorated_pot(g: &mut Game, st: &mut State, dp: DimPos, dst_pos: BlockPos, dst_st: u16, f: [i32; 3], changed: &mut Vec<DimPos>) -> bool {
     let mut mine = [Stack::EMPTY; 5];
     if let Some(v) = st.chests.get(&dp) {
-        for (dst, src) in mine.iter_mut().zip(v.iter()) {
-            *dst = src.clone();
-        }
+        for (dst, src) in mine.iter_mut().zip(v.iter()) { *dst = src.clone(); }
     }
     for (slot, s) in mine.iter().enumerate() {
-        if s.is_empty() {
-            continue;
-        }
-        if pot.try_insert_one(s).is_some() {
-            if let Some(v) = st.chests.get_mut(&dp) {
-                if let Some(cur) = v.get_mut(slot) {
-                    cur.count -= 1;
-                    if cur.count <= 0 {
-                        *cur = Stack::EMPTY;
-                    }
-                }
+        if s.is_empty() { continue; }
+        if insert_into_special(g, dp.0, dst_pos, dst_st, f, s, false, changed) == Some(true) {
+            if let Some(cur) = st.chests.get_mut(&dp).and_then(|v| v.get_mut(slot)) {
+                cur.count -= 1;
+                if cur.count <= 0 { *cur = Stack::EMPTY; }
             }
-            if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) {
-                blockent::upsert_be(ch, dst_pos, type_id, pot.to_nbt());
-            }
-            changed.push((dim, dst_pos));
             return true;
         }
     }
@@ -1451,23 +1499,41 @@ fn suck(
     let above = pos.offset(0, 1, 0);
     if g.dim_world(dim).is_loaded(above.x, above.z) {
         let ast = g.dim_world(dim).get_block(above.x, above.y, above.z);
+        let cp = ChunkPos::new(above.x >> 4, above.z >> 4);
         if super::blocks::decorated_pot::is_decorated_pot(ast) {
-            let cp = ChunkPos::new(above.x >> 4, above.z >> 4);
             let Some(type_id) = blockent::type_of_block(blocks().block_of(ast).id) else { return false };
-            let mut pot = g
-                .dim_world(dim)
-                .chunks
-                .get(&cp)
-                .and_then(|sc| blockent::find(&sc.chunk, above))
-                .map(|be| super::blocks::decorated_pot::DecoratedPot::from_nbt(be.nbt.as_ref()))
-                .unwrap_or_default();
-            if !pot.item.is_empty() {
-                let left = add_item(st, now, None, me, pot.item.with_count(1), None);
-                if left.is_empty() {
-                    let _ = pot.take_one();
-                    if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) {
-                        blockent::upsert_be(ch, above, type_id, pot.to_nbt());
-                    }
+            let mut pot = g.dim_world(dim).chunks.get(&cp).and_then(|sc| blockent::find(&sc.chunk, above))
+                .map(|be| super::blocks::decorated_pot::DecoratedPot::from_nbt(be.nbt.as_ref())).unwrap_or_default();
+            if !pot.item.is_empty() && add_item(st, now, None, me, pot.item.with_count(1), None).is_empty() {
+                let _ = pot.take_one();
+                if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) { blockent::upsert_be(ch, above, type_id, pot.to_nbt()); }
+                changed.push((dim, above));
+                return true;
+            }
+            return false;
+        }
+        if super::blocks::shelf::is_shelf(ast) {
+            let Some(type_id) = blockent::type_of_block(blocks().block_of(ast).id) else { return false };
+            let mut sh = g.dim_world(dim).chunks.get(&cp).and_then(|sc| blockent::find(&sc.chunk, above))
+                .map(|be| super::blocks::shelf::Shelf::from_nbt(be.nbt.as_ref())).unwrap_or_default();
+            for s in &mut sh.items {
+                if !s.is_empty() && add_item(st, now, None, me, s.with_count(1), None).is_empty() {
+                    s.count -= 1;
+                    if s.count <= 0 { *s = Stack::EMPTY; }
+                    let nbt = sh.to_nbt();
+                    if let Some(ch) = g.dim_world_mut(dim).chunk_mut(cp) { blockent::upsert_be(ch, above, type_id, Some(nbt.clone())); }
+                    g.send_chunk_viewers_dim(dim, cp, &out::frame(out::block_entity_data(above, type_id, &nbt)));
+                    changed.push((dim, above));
+                    return true;
+                }
+            }
+            return false;
+        }
+        let l = lut();
+        if blocks().state(ast).block == l.composter_block {
+            if super::blocks::props::geti(ast, super::blocks::props::Pr::Level) == 8 && l.bone_meal_id != 0 {
+                if add_item(st, now, None, me, Stack::new(l.bone_meal_id, 1), None).is_empty() {
+                    g.dim_world_mut(dim).set_block(above, l.composter_levels[0]);
                     changed.push((dim, above));
                     return true;
                 }
@@ -1618,26 +1684,29 @@ pub fn dispense_in(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16) {
     let mut changed: Vec<DimPos> = vec![dp];
     let mut extra_item: Option<Stack> = None;
     let remaining = if name == "dropper" {
-        match container_at(g, &mut st, dim, rel(pos, f)) {
-            Some(into) => {
-                let face = Some(dir_index([-f[0], -f[1], -f[2]]));
-                let left = add_item(&mut st, g.tick, None, into, stack.with_count(1), face);
-                if left.is_empty() {
-                    let (bs, bn) = ct_blocks(into);
-                    changed.extend_from_slice(&bs[..bn]);
-                    let mut r = stack;
-                    r.count -= 1;
-                    r
-                } else {
-                    stack
+        let dst_pos = rel(pos, f);
+        let special = g.dim_world(dim).is_loaded(dst_pos.x, dst_pos.z).then(|| {
+            let dst_st = g.dim_world(dim).get_block(dst_pos.x, dst_pos.y, dst_pos.z);
+            insert_into_special(g, dim, dst_pos, dst_st, f, &stack, true, &mut changed)
+        }).flatten();
+        match special {
+            Some(true) => { let mut r = stack; r.count -= 1; r }
+            Some(false) => stack,
+            None => match container_at(g, &mut st, dim, dst_pos) {
+                Some(into) => {
+                    let face = Some(dir_index([-f[0], -f[1], -f[2]]));
+                    let left = add_item(&mut st, g.tick, None, into, stack.with_count(1), face);
+                    if left.is_empty() {
+                        if let Ct::Store { src: Src::Entity(eid), .. } = into {
+                            if let Some(items) = st.entity_stores.get(&eid) { write_minecart_items(g, eid, items); }
+                        }
+                        let (bs, bn) = ct_blocks(into);
+                        changed.extend_from_slice(&bs[..bn]);
+                        let mut r = stack; r.count -= 1; r
+                    } else { stack }
                 }
-            }
-            None => {
-                drop_one(g, dim, pos, f, stack.clone());
-                let mut r = stack;
-                r.count -= 1;
-                r
-            }
+                None => { drop_one(g, dim, pos, f, stack.clone()); let mut r = stack; r.count -= 1; r }
+            },
         }
     } else {
         let dir_id = match f {
@@ -1693,36 +1762,22 @@ pub fn dispense_in(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16) {
                 if extra.is_empty() { break; }
                 if !s.is_empty() && s.same_kind(&extra) && s.count < max {
                     let add = extra.count.min(max - s.count);
-                    s.count += add;
-                    extra.count -= add;
+                    s.count += add; extra.count -= add;
                 }
             }
             for s in &mut v {
                 if extra.is_empty() { break; }
-                if s.is_empty() {
-                    *s = std::mem::take(&mut extra);
-                    break;
-                }
+                if s.is_empty() { *s = std::mem::take(&mut extra); break; }
             }
-            if !extra.is_empty() {
-                overflow_extra = Some(extra);
-            }
+            if !extra.is_empty() { overflow_extra = Some(extra); }
         }
     }
     st.chests.insert(dp, v);
     st.dirty.insert(dp);
-    for &p in &changed {
-        containers::sync_bookshelf_block(g, &st, p);
-        containers::sync_jukebox_block(g, &mut st, p);
-        containers::refresh_viewers(g, &mut st, p);
-    }
+    for &p in &changed { containers::sync_bookshelf_block(g, &st, p); containers::sync_jukebox_block(g, &mut st, p); containers::refresh_viewers(g, &mut st, p); }
     drop(st);
-    if let Some(extra) = overflow_extra {
-        drop_one(g, dim, pos, f, extra);
-    }
-    for (cdim, cpos) in changed {
-        super::redstone::container_changed(g.dim_world_mut(cdim), cpos);
-    }
+    if let Some(extra) = overflow_extra { drop_one(g, dim, pos, f, extra); }
+    for (cdim, cpos) in changed { super::redstone::container_changed(g.dim_world_mut(cdim), cpos); }
 }
 
 /// Returns `true` if `stack` has a dispensable `Equippable` component (custom or default).
@@ -1837,18 +1892,12 @@ pub(super) fn insert_into_facing(g: &Game, st: &mut State, dim: DimensionId, pos
     while !remaining.is_empty() {
         let old = remaining.count;
         if one_by_one {
-            if !add_item(st, g.tick, None, into, remaining.with_count(1), face).is_empty() {
-                break;
-            }
+            if !add_item(st, g.tick, None, into, remaining.with_count(1), face).is_empty() { break; }
             remaining.count -= 1;
-            if remaining.count <= 0 {
-                remaining = Stack::EMPTY;
-            }
+            if remaining.count <= 0 { remaining = Stack::EMPTY; }
         } else {
             remaining = add_item(st, g.tick, None, into, remaining, face);
-            if remaining.count == old {
-                break;
-            }
+            if remaining.count == old { break; }
         }
     }
     if remaining.count < orig_count {
@@ -1878,10 +1927,7 @@ pub fn chest_placement(g: &Game, state: u16, pos: BlockPos, clicked_face: u8, sn
 
 pub fn chest_placement_in(g: &Game, dim: DimensionId, state: u16, pos: BlockPos, clicked_face: u8, sneaking: bool) -> u16 {
     let b = blocks();
-    let name = short(state);
-    if !is_chest(name) {
-        return state;
-    }
+    if !is_chest(short(state)) { return state; }
     let block = b.block_of(state).id;
     let facing = dir_of(b.get_prop(state, "facing").unwrap_or("north"));
     let w = g.dim_world(dim);
@@ -1891,51 +1937,32 @@ pub fn chest_placement_in(g: &Game, dim: DimensionId, state: u16, pos: BlockPos,
         (b.block_of(s).id == block && b.get_prop(s, "type") == Some("single")).then(|| dir_of(b.get_prop(s, "facing").unwrap_or("north")))
     };
     let face_dir = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]][clicked_face.min(5) as usize];
-    let mut ty = "single";
-    let mut fac = facing;
+    let (mut ty, mut fac) = ("single", facing);
     if clicked_face >= 2 && sneaking {
-        // the chest that was clicked is at -face_dir
         let toward = [-face_dir[0], -face_dir[1], -face_dir[2]];
         if let Some(nf) = cand(toward) {
-            let horizontal_axis_differs = (nf[0] != 0) != (face_dir[0] != 0);
-            if horizontal_axis_differs {
+            if (nf[0] != 0) != (face_dir[0] != 0) {
                 fac = nf;
-                let ccw = [fac[2], 0, -fac[0]];
-                ty = if ccw == toward { "right" } else { "left" };
+                ty = if [fac[2], 0, -fac[0]] == toward { "right" } else { "left" };
             }
         }
     }
     if ty == "single" && !sneaking {
-        let cw = [-fac[2], 0, fac[0]];
-        let ccw = [fac[2], 0, -fac[0]];
-        if cand(cw) == Some(fac) {
-            ty = "left";
-        } else if cand(ccw) == Some(fac) {
-            ty = "right";
-        }
+        if cand([-fac[2], 0, fac[0]]) == Some(fac) { ty = "left"; } else if cand([fac[2], 0, -fac[0]]) == Some(fac) { ty = "right"; }
     }
-    let fname = match fac {
-        [0, 0, -1] => "north",
-        [0, 0, 1] => "south",
-        [-1, 0, 0] => "west",
-        _ => "east",
-    };
+    let fname = match fac { [0, 0, -1] => "north", [0, 0, 1] => "south", [-1, 0, 0] => "west", _ => "east" };
     let s = b.with_prop(state, "facing", fname).unwrap_or(state);
     b.with_prop(s, "type", ty).unwrap_or(s)
 }
 
-/// `ChestBlock.updateShape` for every horizontal neighbour at once: a single
-/// chest joins a half that points at it, a half whose partner is gone turns
-/// single. Returns the new state when it changes.
+/// `ChestBlock.updateShape` for every horizontal neighbour at once.
 pub fn chest_update(g: &Game, pos: BlockPos, state: u16) -> Option<u16> {
     chest_update_in(g, DimensionId::Overworld, pos, state)
 }
 
 pub fn chest_update_in(g: &Game, dim: DimensionId, pos: BlockPos, state: u16) -> Option<u16> {
     let b = blocks();
-    if !is_chest(short(state)) {
-        return None;
-    }
+    if !is_chest(short(state)) { return None; }
     let block = b.block_of(state).id;
     let ty = b.get_prop(state, "type")?;
     let w = g.dim_world(dim);
@@ -1943,9 +1970,7 @@ pub fn chest_update_in(g: &Game, dim: DimensionId, pos: BlockPos, state: u16) ->
         for d in [[0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]] {
             let p = rel(pos, d);
             let s = w.get_block(p.x, p.y, p.z);
-            if b.block_of(s).id != block {
-                continue;
-            }
+            if b.block_of(s).id != block { continue; }
             let nt = b.get_prop(s, "type")?;
             if nt != "single" && b.get_prop(s, "facing") == b.get_prop(state, "facing") && connected_dir(s) == Some([-d[0], 0, -d[2]]) {
                 return b.with_prop(state, "type", if nt == "left" { "right" } else { "left" });

@@ -299,7 +299,7 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
             let pos = x.block_pos("pos")?;
             let biome = biome_at_dim(x.g, dim, pos);
             Ok(match x.arg("biome") {
-                Arg::ResourceOrTag(r) if r.tag => rine_data::get().registries.tag_contains("minecraft:worldgen/biome", &r.id, biome),
+                Arg::ResourceOrTag(r) if r.tag => x.g.cs.datapack.tag_contains("minecraft:worldgen/biome", &r.id, biome),
                 Arg::ResourceOrTag(r) => r.id == biome,
                 _ => false,
             })
@@ -667,7 +667,35 @@ fn execute_on_relation(x: &mut Ctx, rel: &str) -> CmdResult<Vec<Source>> {
             })
             .into_iter()
             .collect(),
-        "leasher" => Vec::new(),
+        "leasher" => {
+            let leash_tag = x
+                .g
+                .ent_meta
+                .get(&eid)
+                .and_then(|m| m.extra.as_ref())
+                .and_then(|t| t.get("leash").or_else(|| t.get("Leash")));
+            let holder = leash_tag
+                .and_then(crate::game::entity::ai::systems::riding::LeashManager::parse_leash_nbt)
+                .and_then(|parsed| match parsed {
+                    Ok(holder_uuid) => find_by_uuid(x.g, holder_uuid),
+                    Err(fence_pos) => {
+                        let dim = select::entity_dim(x.g, eid);
+                        x.g.entities
+                            .list
+                            .iter()
+                            .find(|e| {
+                                !e.removed
+                                    && e.dim == dim
+                                    && e.info().name == "leash_knot"
+                                    && e.pos[0].floor() as i32 == fence_pos.x
+                                    && e.pos[1].floor() as i32 == fence_pos.y
+                                    && e.pos[2].floor() as i32 == fence_pos.z
+                            })
+                            .map(|e| e.eid)
+                    }
+                });
+            holder.into_iter().collect()
+        }
         "target" => x
             .g
             .entities
@@ -733,25 +761,44 @@ fn execute_on_relation(x: &mut Ctx, rel: &str) -> CmdResult<Vec<Source>> {
                 });
             first.into_iter().collect()
         }
-        "origin" => x
-            .g
-            .entities
-            .get(eid)
-            .filter(|e| !e.removed)
-            .and_then(|e| match &e.kind {
-                Kind::Arrow { owner_eid, .. }
-                | Kind::Throwable { owner_eid, .. }
-                | Kind::HurtingProj { owner_eid, .. }
-                | Kind::SpecialProj { owner_eid, .. }
-                    if *owner_eid != 0 && entity_alive(x.g, *owner_eid) =>
-                {
-                    Some(*owner_eid)
-                }
-                Kind::AreaEffectCloud(c) if c.owner_eid != 0 && entity_alive(x.g, c.owner_eid) => Some(c.owner_eid),
-                _ => None,
-            })
-            .into_iter()
-            .collect(),
+        "origin" => {
+            let meta_owner = || {
+                x.g.ent_meta
+                    .get(&eid)
+                    .and_then(|m| m.extra.as_ref())
+                    .and_then(|t| t.get_uuid("Owner").or_else(|| t.get_uuid("owner")))
+                    .and_then(|u| find_by_uuid(x.g, u))
+            };
+            x.g.entities
+                .get(eid)
+                .filter(|e| !e.removed)
+                .and_then(|e| match &e.kind {
+                    Kind::Arrow { owner_eid, .. }
+                    | Kind::Throwable { owner_eid, .. }
+                    | Kind::HurtingProj { owner_eid, .. }
+                    | Kind::SpecialProj { owner_eid, .. } => {
+                        if *owner_eid != 0 && entity_alive(x.g, *owner_eid) {
+                            Some(*owner_eid)
+                        } else {
+                            meta_owner()
+                        }
+                    }
+                    Kind::AreaEffectCloud(c) => {
+                        if c.owner_eid != 0 && entity_alive(x.g, c.owner_eid) {
+                            Some(c.owner_eid)
+                        } else {
+                            meta_owner()
+                        }
+                    }
+                    Kind::Tnt { .. } => meta_owner(),
+                    Kind::Mob(m) if e.info().name == "vex" => {
+                        m.owner_uuid.and_then(|u| find_by_uuid(x.g, u)).or_else(meta_owner)
+                    }
+                    _ => None,
+                })
+                .into_iter()
+                .collect()
+        }
         "passengers" => {
             let mut out: Vec<i32> = x
                 .g

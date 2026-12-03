@@ -88,10 +88,6 @@ struct PlayerSurvival {
     current_impulse_from_explosion: bool,
     /// Previous tick horizontal speed for `LivingEntity.handleFallFlyingCollisions`.
     prev_horiz_speed: f64,
-    /// Last block position for `Frost Walker` / `Soul Speed` location-changed triggers.
-    last_block_pos: Option<[i32; 3]>,
-    /// Currently active `Soul Speed` level (0 = inactive).
-    soul_speed_active: u8,
     criteria_cache: super::cmd::commands::scoreboard::PlayerCriteriaCache,
 }
 
@@ -116,8 +112,6 @@ impl PlayerSurvival {
             current_impulse_grace: 0,
             current_impulse_from_explosion: false,
             prev_horiz_speed: 0.0,
-            last_block_pos: None,
-            soul_speed_active: 0,
             criteria_cache: super::cmd::commands::scoreboard::PlayerCriteriaCache::default(),
         }
     }
@@ -140,8 +134,6 @@ impl PlayerSurvival {
         self.current_impulse_grace = 0;
         self.current_impulse_from_explosion = false;
         self.prev_horiz_speed = 0.0;
-        self.last_block_pos = None;
-        self.soul_speed_active = 0;
     }
 }
 
@@ -222,7 +214,7 @@ fn send_meta(g: &mut Game, slot: usize, frame: bytes::Bytes, to_trackers: bool) 
 }
 
 /// Living entity flags (index 8): hand active and off-hand bits drive the eating pose.
-fn set_living_flags(g: &mut Game, slot: usize, flags: u8) {
+pub(crate) fn set_living_flags(g: &mut Game, slot: usize, flags: u8) {
     let Some(eid) = g.player(slot).map(|p| p.eid) else { return };
     let f = out::frame(out::Meta::new(eid).byte(LIVING_FLAGS_INDEX, flags).finish());
     send_meta(g, slot, f, true);
@@ -272,6 +264,23 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
     let ukind = crate::item_use::kind(stack.item);
     let (pdim, pos, eye, yaw, pitch, vel, on_ground, creative, fall_flying) = (p.dim, p.pos, p.eye(), p.yaw, p.pitch, p.vel, p.on_ground, p.gamemode == 1, p.fall_flying);
     let seed = now.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
+
+    // `KnowledgeBookItem.use`: unlock recipes listed in `minecraft:recipes` and consume the book.
+    static KNOWLEDGE_BOOK_ID: OnceLock<u32> = OnceLock::new();
+    let kbook_id = *KNOWLEDGE_BOOK_ID.get_or_init(|| {
+        rine_data::get().items.by_name("knowledge_book").map_or(u32::MAX, |i| i.id)
+    });
+    if stack.item == kbook_id {
+        let mut rbook = g.player(slot).map(|p| std::mem::take(&mut p.recipe_book)).unwrap_or_default();
+        let pkt = super::item_behavior::use_knowledge_book(g, slot, inv_slot, &mut rbook);
+        if let Some(p) = g.player(slot) {
+            p.recipe_book = rbook;
+            if let Some(pkt) = pkt {
+                p.send(pkt);
+            }
+        }
+        return;
+    }
 
     // `EmptyMapItem.use`: create a new filled map centered on the player's chunk grid
     if stack.item == super::blocks::cartography::empty_map_item_id() {
@@ -1383,117 +1392,42 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
         }
     }
 
-    // Vanilla `frost_walker.json` (`ReplaceDisk`) & `soul_speed.json` (`location_changed` + `tick`).
-    {
-        static BOOT_ENCH_LUT: OnceLock<(u16, u16, u16, u16)> = OnceLock::new();
-        let &(water_src, frosted_ice, soul_sand_blk, soul_soil_blk) = BOOT_ENCH_LUT.get_or_init(|| {
-            let b = &rine_data::get().blocks;
+    // Clear active Soul Speed modifier if boots were unequipped or player stopped standing on soul blocks without moving.
+    if g.cs.effect.has_attr_mod(eid, super::cmd::commands::effect::ATTR_MOVEMENT_SPEED, "minecraft:enchantment.soul_speed") {
+        super::item_behavior::soul_speed_tick(g, slot, false);
+    }
+
+    // `CompassItem.inventoryTick`: clear tracked `lodestone_tracker` target when the lodestone block is gone.
+    if now % 20 == 0 {
+        static COMPASS_LUT: OnceLock<(u32, u16)> = OnceLock::new();
+        let &(compass_id, lodestone_blk) = COMPASS_LUT.get_or_init(|| {
             (
-                b.default_state("water"),
-                b.default_state("frosted_ice"),
-                b.block("soul_sand").map_or(u16::MAX, |bi| bi.id as u16),
-                b.block("soul_soil").map_or(u16::MAX, |bi| bi.id as u16),
+                rine_data::get().items.by_name("compass").map_or(u32::MAX, |i| i.id),
+                rine_data::get().blocks.block("lodestone").map_or(u16::MAX, |b| b.id as u16),
             )
         });
-        let (boots_frost, boots_soul, flying_now) = g
-            .players
-            .get(slot)
-            .and_then(|o| o.as_ref())
-            .map_or((0u8, 0u8, false), |p| {
-                let b = &p.inv.slots[crate::item_use::SLOT_FEET];
-                (
-                    crate::item_use::enchantment_level(b, "frost_walker"),
-                    crate::item_use::enchantment_level(b, "soul_speed"),
-                    p.flying,
-                )
-            });
-        let bpos = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
-        let block_changed = st.last_block_pos != Some(bpos);
-        st.last_block_pos = Some(bpos);
-
-        // Frost Walker: freeze water[level=0] disk at y-1 when on ground and block changed.
-        if block_changed && on_ground && !flying_now && boots_frost > 0 && frosted_ice != 0 {
-            let r = (2 + boots_frost as i32).min(16);
-            let r2 = r * r;
-            let by = bpos[1] - 1;
+        let dim_key = dim.key();
+        let mut updated: Vec<(usize, Stack)> = Vec::new();
+        if let Some(p) = g.players.get(slot).and_then(|o| o.as_ref()) {
+            let w = g.dim_world(dim);
             let blocks = &rine_data::get().blocks;
-            let mut to_freeze: Vec<rine_protocol::BlockPos> = Vec::new();
-            for dx in -r..=r {
-                for dz in -r..=r {
-                    if dx * dx + dz * dz > r2 {
-                        continue;
-                    }
-                    let (x, z) = (bpos[0] + dx, bpos[2] + dz);
-                    let w = g.dim_world(dim);
-                    if w.get_block(x, by, z) == water_src && blocks.is_air(w.get_block(x, by + 1, z)) {
-                        to_freeze.push(rine_protocol::BlockPos::new(x, by, z));
+            for (idx, st_slot) in p.inv.slots.iter().enumerate() {
+                if st_slot.item == compass_id && st_slot.patch.is_some() {
+                    let mut copy = st_slot.clone();
+                    if crate::item_use::tick_lodestone_tracker(&mut copy, dim_key, |bp| {
+                        w.is_loaded(bp.x, bp.z) && blocks.state(w.get_block(bp.x, bp.y, bp.z)).block == lodestone_blk
+                    }) {
+                        updated.push((idx, copy));
                     }
                 }
             }
-            for fp in to_freeze {
-                g.dim_world_mut(dim).set_block(fp, frosted_ice);
-                let delay = 60 + ((g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (fp.x as u64) ^ ((fp.z as u64) << 16)) % 61) as u64;
-                let fi_blk = blocks.state(frosted_ice).block;
-                let due = g.tick + delay;
-                g.dim_world_mut(dim).redstone.schedule_at(fp, fi_blk, due, 0);
-                super::blocks::sculk::emit_block_event(g, dim, super::blocks::sculk::GameEvent::BlockPlace, fp, super::blocks::sculk::EventContext::from_block(frosted_ice));
-            }
         }
-
-        // Soul Speed: movement_speed + movement_efficiency modifiers, 4% boot wear on new soul block, soul particles.
-        let under_st = g.dim_world(dim).get_block(bpos[0], (pos[1] - 0.500001).floor() as i32, bpos[2]);
-        let under_blk = rine_data::get().blocks.state(under_st).block;
-        let on_soul = under_blk == soul_sand_blk || under_blk == soul_soil_blk;
-        let want_soul = if boots_soul > 0 && !flying_now && (on_soul || (st.soul_speed_active > 0 && !on_ground)) {
-            boots_soul
-        } else {
-            0
-        };
-        if want_soul != st.soul_speed_active {
-            st.soul_speed_active = want_soul;
-            let spd_val = (want_soul > 0).then(|| 0.0405 + (want_soul as f64 - 1.0) * 0.0105);
-            let eff_val = (want_soul > 0).then_some(1.0);
-            if let Some(af) = g.cs.effect.set_transient_attr_mod(
-                eid,
-                super::cmd::commands::effect::ATTR_MOVEMENT_SPEED,
-                "minecraft:enchantment.soul_speed",
-                spd_val,
-                0,
-            ) {
-                if let Some(p) = g.player(slot) { p.out.push(af.clone()); }
-                super::track::send_to_trackers(g, eid, &af);
-            }
-            if let Some(af) = g.cs.effect.set_transient_attr_mod(
-                eid,
-                super::cmd::commands::effect::ATTR_WATER_MOVEMENT_EFFICIENCY + 1,
-                "minecraft:enchantment.soul_speed",
-                eff_val,
-                0,
-            ) {
-                if let Some(p) = g.player(slot) { p.out.push(af.clone()); }
-                super::track::send_to_trackers(g, eid, &af);
-            }
-        }
-        if block_changed && on_ground && on_soul && boots_soul > 0 && !flying_now {
-            let sseed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64) ^ (bpos[0] as u64) ^ ((bpos[2] as u64) << 24);
-            if super::entity::rand_f64(sseed) < 0.04 {
-                super::durability::wear(g, slot, crate::item_use::SLOT_FEET, 1);
-            }
-        }
-        if on_ground && on_soul && boots_soul > 0 && !flying_now && g.tick % 5 == 0 {
-            let horiz_sq = st.last_pos.map_or(0.0, |pr| {
-                let (dx, dz) = (pos[0] - pr[0], pos[2] - pr[2]);
-                dx * dx + dz * dz
-            });
-            if horiz_sq > 1e-10 {
-                let sseed = g.tick.wrapping_mul(0x517C_C1B7_2722_0A95) ^ (eid as u64);
-                if let Some(pid) = rine_data::get().registries.id("minecraft:particle_type", "soul") {
-                    let pf = out::frame(out::level_particles(pid, false, [pos[0], pos[1] + 0.1, pos[2]], [0.2, 0.0, 0.2], 0.1, 1));
-                    super::track::send_near_dim(g, dim, pos, 32.0, None, &pf);
-                }
-                if super::entity::rand_f64(sseed) < 0.35 {
-                    let pitch = 0.6 + (super::entity::rand_f64(sseed ^ 17) as f32) * 0.4;
-                    super::track::sound_near_dim(g, dim, "minecraft:particle.soul_escape", SOUND_PLAYERS, pos, 0.6, pitch, None);
+        if !updated.is_empty() {
+            if let Some(p) = g.player(slot) {
+                let sid = p.inv.state_id;
+                for (idx, copy) in updated {
+                    p.inv.slots[idx] = copy.clone();
+                    p.send(out::container_slot(0, sid, idx as i16, &copy));
                 }
             }
         }
@@ -1721,20 +1655,24 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
             );
         }
 
-        // Drowning (`LivingEntity.baseTick`): skipped in bubble columns or under Water Breathing;
-        // Respiration (`Attributes.OXYGEN_BONUS`) probabilistically preserves air.
-        let underwater_lose_air = probe.eye_in_water && !probe.eye_bubble_column && !fx_sum.water_breathing();
-        let oxygen_bonus = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_OXYGEN_BONUS);
-        let r01 = super::entity::rand_f64(now.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64));
-        if air_tick_with(&mut st.air, underwater_lose_air, oxygen_bonus, r01) {
-            interact::damage(g, slot, DROWN_DAMAGE, "drown");
+        // Drowning (`LivingEntity.baseTick`): `BreathOfTheNautilus` stops air drain without refilling underwater.
+        let underwater = probe.eye_in_water && !probe.eye_bubble_column;
+        let underwater_lose_air = underwater && !fx_sum.water_breathing();
+        if underwater_lose_air {
+            let oxygen_bonus = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_OXYGEN_BONUS);
+            let r01 = super::entity::rand_f64(now.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64));
+            if air_tick_with(&mut st.air, true, oxygen_bonus, r01) {
+                interact::damage(g, slot, DROWN_DAMAGE, "drown");
+            }
+        } else if !underwater || fx_sum.refills_air_underwater() {
+            air_tick_with(&mut st.air, false, 0.0, 0.0);
         }
 
         // Suffocation takes precedence over world border damage (`LivingEntity.baseTick`).
         let pscale = g.players.get(slot).and_then(|o| o.as_ref()).map_or(1.0, |p| p.scale);
         if !sleeping && is_in_wall_scaled(g.dim_world(dim), eye, pscale) {
             interact::damage(g, slot, 1.0, "in_wall");
-        } else if let Some(bdmg) = g.cs.world.border.damage_at(pos, now) {
+        } else if let Some(bdmg) = g.cs.world.border_of(dim).damage_at(pos, now) {
             interact::damage(g, slot, bdmg, "outside_border");
         }
     }
@@ -1756,9 +1694,12 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
         }
     }
     let mflags = (p_swimming as u8) | ((probe.eye_in_water as u8) << 1) | ((probe.feet_in_water as u8) << 2) | ((probe.feet_climbable as u8) << 3) | ((on_ground as u8) << 4) | ((sprinting as u8) << 5) | ((sneaking as u8) << 6) | ((p_fall_flying as u8) << 7);
-    if let Some((horiz, _, _, _, _)) = move_delta {
-        if let Some(veid) = anticheat::vehicle_of_eid(g, eid) {
-            anticheat::award_vehicle_travel_stat(g, slot, veid, horiz);
+    let already_recorded = anticheat::take_vehicle_stat_recorded(slot, eid);
+    if !already_recorded {
+        if let Some((_, _, _, horiz, _)) = move_delta {
+            if let Some(veid) = anticheat::vehicle_of_eid(g, eid) {
+                anticheat::award_vehicle_travel_stat(g, slot, veid, horiz);
+            }
         }
     }
     super::cmd::commands::scoreboard::tick_player_stats_and_criteria(g, slot, eid, st.air, sleeping, jumped, mflags, move_delta, &mut st.criteria_cache);
@@ -1767,8 +1708,14 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
 /// `FoodData.eat(nutrition, saturationModifier)` from a block (cake slice):
 /// saturation gained is `nutrition * modifier * 2`.
 pub fn eat_block(g: &mut Game, slot: usize, nutrition: i32, modifier: f32) {
-    let Some(eid) = g.player(slot).map(|p| p.eid) else { return };
+    if g.player(slot).is_none() { return; }
     g.award_custom_stat(slot, crate::stats::custom::EAT_CAKE_SLICE, 1);
+    feed_player(g, slot, nutrition, modifier);
+}
+
+/// `FoodData.eat(nutrition, saturationModifier)` without awarding `EAT_CAKE_SLICE` (for `Saturation` effect).
+pub fn feed_player(g: &mut Game, slot: usize, nutrition: i32, modifier: f32) {
+    let Some(eid) = g.player(slot).map(|p| p.eid) else { return };
     let mut st = take_state(slot, eid);
     if let Some(p) = g.player(slot) {
         let mut s = Stats { health: p.health, food: p.food, saturation: p.saturation, exhaustion: st.exhaustion, timer: st.timer };

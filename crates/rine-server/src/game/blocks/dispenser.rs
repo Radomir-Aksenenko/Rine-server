@@ -85,7 +85,7 @@ enum BucketFill {
     Water,
     Lava,
     PowderSnow,
-    Mob(u16), // water + entity type id
+    Mob(&'static str), // water + entity registry short name
 }
 
 struct Lut {
@@ -115,11 +115,12 @@ struct Lut {
     armor_stand_ty: u16,
     sheep_ty: u16,
     mooshroom_ty: u16,
+    cow_ty: u16,
     snow_golem_ty: u16,
     bogged_ty: u16,
     armadillo_ty: u16,
     sulfur_cube_ty: u16,
-    white_wool_item: u32,
+    wool_by_color: [u32; 16],
     red_mushroom_item: u32,
     brown_mushroom_item: u32,
     carved_pumpkin_item: u32,
@@ -152,13 +153,13 @@ fn lut() -> &'static Lut {
                 "water_bucket" => DispenseKind::FilledBucket(BucketFill::Water),
                 "lava_bucket" => DispenseKind::FilledBucket(BucketFill::Lava),
                 "powder_snow_bucket" => DispenseKind::FilledBucket(BucketFill::PowderSnow),
-                "cod_bucket" => DispenseKind::FilledBucket(BucketFill::Mob(ety("cod"))),
-                "salmon_bucket" => DispenseKind::FilledBucket(BucketFill::Mob(ety("salmon"))),
-                "pufferfish_bucket" => DispenseKind::FilledBucket(BucketFill::Mob(ety("pufferfish"))),
-                "tropical_fish_bucket" => DispenseKind::FilledBucket(BucketFill::Mob(ety("tropical_fish"))),
-                "axolotl_bucket" => DispenseKind::FilledBucket(BucketFill::Mob(ety("axolotl"))),
-                "tadpole_bucket" => DispenseKind::FilledBucket(BucketFill::Mob(ety("tadpole"))),
-                "sulfur_cube_bucket" => DispenseKind::FilledBucket(BucketFill::Mob(ety("sulfur_cube"))),
+                "cod_bucket" => DispenseKind::FilledBucket(BucketFill::Mob("cod")),
+                "salmon_bucket" => DispenseKind::FilledBucket(BucketFill::Mob("salmon")),
+                "pufferfish_bucket" => DispenseKind::FilledBucket(BucketFill::Mob("pufferfish")),
+                "tropical_fish_bucket" => DispenseKind::FilledBucket(BucketFill::Mob("tropical_fish")),
+                "axolotl_bucket" => DispenseKind::FilledBucket(BucketFill::Mob("axolotl")),
+                "tadpole_bucket" => DispenseKind::FilledBucket(BucketFill::Mob("tadpole")),
+                "sulfur_cube_bucket" => DispenseKind::FilledBucket(BucketFill::Mob("sulfur_cube")),
                 "bone_meal" => DispenseKind::BoneMeal,
                 "shears" => DispenseKind::Shears,
                 "armor_stand" => DispenseKind::ArmorStand,
@@ -211,6 +212,15 @@ fn lut() -> &'static Lut {
             }
         }
 
+        let colors = [
+            "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+            "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+        ];
+        let mut wool_by_color = [0u32; 16];
+        for (i, c) in colors.iter().enumerate() {
+            wool_by_color[i] = iid(&format!("minecraft:{c}_wool"));
+        }
+
         Lut {
             by_item,
             bucket_item: iid("minecraft:bucket"),
@@ -238,11 +248,12 @@ fn lut() -> &'static Lut {
             armor_stand_ty: ety("armor_stand"),
             sheep_ty: ety("sheep"),
             mooshroom_ty: ety("mooshroom"),
+            cow_ty: ety("cow"),
             snow_golem_ty: ety("snow_golem"),
             bogged_ty: ety("bogged"),
             armadillo_ty: ety("armadillo"),
             sulfur_cube_ty: ety("sulfur_cube"),
-            white_wool_item: iid("minecraft:white_wool"),
+            wool_by_color,
             red_mushroom_item: iid("minecraft:red_mushroom"),
             brown_mushroom_item: iid("minecraft:brown_mushroom"),
             carved_pumpkin_item: iid("minecraft:carved_pumpkin"),
@@ -563,8 +574,13 @@ pub fn dispense_item(
             let mut rng = super::Rng::new(seed);
             redstone::with_engine_dim(g, dim, None, |rs, lvl| {
                 let tst = redstone::engine::Lvl::get(lvl, target);
-                grew = super::bonemeal::bonemeal(rs, lvl, tst, target, &mut rng)
-                    || super::growth::bonemeal(rs, lvl, tst, target, &mut rng);
+                grew = super::crops::bonemeal(rs, lvl, tst, target, &mut rng)
+                    || super::plants::bonemeal(rs, lvl, tst, target, &mut rng)
+                    || super::sapling::bonemeal(rs, lvl, tst, target, &mut rng)
+                    || super::growth::bonemeal(rs, lvl, tst, target, &mut rng)
+                    || super::bonemeal::bonemeal(rs, lvl, tst, target, &mut rng)
+                    || super::feature_growth::bone_meal(rs, lvl, tst, target, &mut rng)
+                    || super::bonemeal::grow_water_plant(rs, lvl, target, None, &mut rng);
             });
             if grew {
                 send_level_ev(g, dim, target, 1505, 15);
@@ -592,6 +608,10 @@ pub fn dispense_item(
         DispenseKind::ArmorStand => {
             if l.armor_stand_ty == u16::MAX {
                 return DispenseOutcome::fallback(stack);
+            }
+            if !can_place_armor_stand(g, dim, target) {
+                play_dispense_fx(g, dim, pos, dir, false, None);
+                return DispenseOutcome::keep(stack, false);
             }
             let at = [target.x as f64 + 0.5, target.y as f64, target.z as f64 + 0.5];
             let new_eid = g.alloc_eid();
@@ -703,6 +723,7 @@ pub fn dispense_item(
             if rine_data::get().blocks.is_air(tst) && can_form_wither(g, dim, target) {
                 g.dim_world_mut(dim).set_block(target, l.wither_skull_state);
                 super::sculk::emit_block_event(g, dim, super::sculk::GameEvent::BlockPlace, target, Default::default());
+                g.try_spawn_golem_at_dim(dim, target, l.wither_skull_state);
                 play_dispense_fx(g, dim, pos, dir, true, None);
                 DispenseOutcome::consumed(stack, None, true)
             } else {
@@ -735,17 +756,50 @@ pub fn dispense_item(
     }
 }
 
-fn try_equip_sulfur_cube(g: &mut Game, dim: DimensionId, target: BlockPos) -> bool {
-    let sty = lut().sulfur_cube_ty;
-    if sty == u16::MAX {
+fn try_equip_sulfur_cube(_g: &mut Game, _dim: DimensionId, _target: BlockPos) -> bool {
+    // SulfurCube TNT swallowing state is not yet wired into MobState; return false so TNT dispenses normally.
+    let _ = lut().sulfur_cube_ty;
+    false
+}
+
+/// Vanilla `ArmorStandItem` / dispenser space check: target & above must be non-colliding
+/// and clear of intersecting players/entities.
+fn can_place_armor_stand(g: &Game, dim: DimensionId, target: BlockPos) -> bool {
+    if !(dim.min_y()..=dim.max_y()).contains(&target.y) || !(dim.min_y()..=dim.max_y()).contains(&(target.y + 1)) {
         return false;
     }
-    for e in &mut g.entities.list {
-        if !e.removed && e.dim == dim && e.ty == sty && in_block_aabb(e.pos, target) {
-            return true;
+    let b = &rine_data::get().blocks;
+    let w = g.dim_world(dim);
+    let st0 = w.get_block(target.x, target.y, target.z);
+    let st1 = w.get_block(target.x, target.y + 1, target.z);
+    let clear_block = |st: u16| b.is_air(st) || b.has(st, rine_data::blocks::flag::REPLACEABLE);
+    if !clear_block(st0) || !clear_block(st1) {
+        return false;
+    }
+    let (x0, x1) = (target.x as f64 + 0.25, target.x as f64 + 0.75);
+    let (y0, y1) = (target.y as f64, target.y as f64 + 1.975);
+    let (z0, z1) = (target.z as f64 + 0.25, target.z as f64 + 0.75);
+    for p in g.players.iter().flatten() {
+        if p.dim != dim || p.dead || p.gamemode == 3 {
+            continue;
+        }
+        let hw = p.half_width();
+        let h = p.height();
+        if p.pos[0] + hw > x0 && p.pos[0] - hw < x1 && p.pos[1] + h > y0 && p.pos[1] < y1 && p.pos[2] + hw > z0 && p.pos[2] - hw < z1 {
+            return false;
         }
     }
-    false
+    for e in &g.entities.list {
+        if e.removed || e.dim != dim {
+            continue;
+        }
+        let (ew, eh) = e.size();
+        let hw = ew * 0.5;
+        if e.pos[0] + hw > x0 && e.pos[0] - hw < x1 && e.pos[1] + eh > y0 && e.pos[1] < y1 && e.pos[2] + hw > z0 && e.pos[2] - hw < z1 {
+            return false;
+        }
+    }
+    true
 }
 
 fn dispense_filled_bucket(
@@ -814,12 +868,8 @@ fn dispense_filled_bucket(
     if !placed {
         return DispenseOutcome::fallback(stack);
     }
-    if let BucketFill::Mob(mob_ty) = fill {
-        if mob_ty != u16::MAX {
-            let at = [target.x as f64 + 0.5, target.y as f64 + 0.1, target.z as f64 + 0.5];
-            let _ = entity::spawn_mob_in(g, dim, mob_ty, at);
-            super::sculk::emit_block_event(g, dim, super::sculk::GameEvent::EntityPlace, target, Default::default());
-        }
+    if let BucketFill::Mob(mob_name) = fill {
+        let _ = crate::game::fluids::spawn_bucket_mob(g, dim, None, target, mob_name, &stack);
     }
     play_dispense_fx(g, dim, pos, dir, true, None);
     DispenseOutcome::consumed(stack, Some(Stack::new(l.bucket_item, 1)), true)
@@ -881,31 +931,75 @@ fn dispense_shears(
     } else {
         // Shear first shearable mob in front AABB
         let mut drop_spec: Option<([f64; 3], Stack, &'static str)> = None;
-        for e in &mut g.entities.list {
+        let mut convert_mooshroom: Option<(usize, [f64; 3], [f32; 2], f32, bool, i32)> = None;
+        for (idx, e) in g.entities.list.iter_mut().enumerate() {
             if e.removed || e.dim != dim || !in_block_aabb(e.pos, target) {
                 continue;
             }
+            let eid = e.eid;
+            let ty = e.ty;
+            let epos = e.pos;
+            let erot = e.rot;
             if let entity::Kind::Mob(m) = &mut e.kind {
                 if m.dead || m.is_baby {
                     continue;
                 }
-                if e.ty == l.sheep_ty && !m.sheared {
+                if ty == l.sheep_ty && !m.sheared {
                     m.sheared = true;
+                    let color = (m.variant & 0x0F) as usize;
+                    let wool = l.wool_by_color[color];
                     let cnt = 1 + ((seed as i32).abs() % 3);
-                    drop_spec = Some((e.pos, Stack::new(l.white_wool_item, cnt), "minecraft:entity.sheep.shear"));
+                    let b = out::Meta::new(eid).float(9, m.health.max(0.0));
+                    let (b, _) = m.write_variant_metadata(b, false);
+                    m.sent_variant_hash = m.variant_meta_hash();
+                    g.entities.extra.push((eid, out::frame(b.finish())));
+                    if wool != 0 {
+                        drop_spec = Some((epos, Stack::new(wool, cnt), "minecraft:entity.sheep.shear"));
+                    }
                     break;
-                } else if e.ty == l.mooshroom_ty && !m.sheared {
+                } else if ty == l.mooshroom_ty {
+                    let mush = if m.variant == 1 { l.brown_mushroom_item } else { l.red_mushroom_item };
+                    drop_spec = Some((epos, Stack::new(mush, 5), "minecraft:entity.mooshroom.shear"));
+                    convert_mooshroom = Some((idx, epos, erot, m.health, m.is_baby, m.baby_age));
+                    break;
+                } else if ty == l.snow_golem_ty && m.snow_pumpkin {
+                    m.snow_pumpkin = false;
+                    let b = out::Meta::new(eid).float(9, m.health.max(0.0));
+                    let (b, _) = m.write_variant_metadata(b, false);
+                    m.sent_variant_hash = m.variant_meta_hash();
+                    g.entities.extra.push((eid, out::frame(b.finish())));
+                    drop_spec = Some((epos, Stack::new(l.carved_pumpkin_item, 1), "minecraft:entity.snow_golem.shear"));
+                    break;
+                } else if ty == l.bogged_ty && !m.sheared {
                     m.sheared = true;
-                    drop_spec = Some((e.pos, Stack::new(l.red_mushroom_item, 5), "minecraft:entity.mooshroom.shear"));
+                    drop_spec = Some((epos, Stack::new(l.brown_mushroom_item, 2), "minecraft:entity.bogged.shear"));
                     break;
-                } else if e.ty == l.snow_golem_ty && !m.sheared {
-                    m.sheared = true;
-                    drop_spec = Some((e.pos, Stack::new(l.carved_pumpkin_item, 1), "minecraft:entity.snow_golem.shear"));
-                    break;
-                } else if e.ty == l.bogged_ty && !m.sheared {
-                    m.sheared = true;
-                    drop_spec = Some((e.pos, Stack::new(l.brown_mushroom_item, 2), "minecraft:entity.bogged.shear"));
-                    break;
+                }
+            }
+        }
+        if let Some((idx, epos, erot, hp, is_baby, baby_age)) = convert_mooshroom {
+            let old_eid = g.entities.list[idx].eid;
+            let old_meta = g.ent_meta.get(&old_eid).cloned();
+            g.entities.list[idx].removed = true;
+            if l.cow_ty != u16::MAX {
+                let new_eid = g.alloc_eid();
+                let kind = crate::game::entity_data::other_kind(l.cow_ty);
+                let mut ne = entity::Ent::new(new_eid, uuid::Uuid::new_v4(), l.cow_ty, kind, epos, [0.0; 3]);
+                ne.dim = dim;
+                ne.sent_pos = epos;
+                ne.rot = erot;
+                if let entity::Kind::Mob(nm) = &mut ne.kind {
+                    nm.health = hp.min(nm.max_health);
+                    nm.is_baby = is_baby;
+                    nm.baby_age = baby_age;
+                    nm.sent_is_baby = is_baby;
+                    nm.sent_health = nm.health;
+                }
+                g.entities.spawn(ne);
+                if let Some(meta) = old_meta {
+                    g.ent_meta.insert(new_eid, meta);
+                } else {
+                    g.ent_meta.entry(new_eid).or_default();
                 }
             }
         }
@@ -1105,66 +1199,60 @@ fn dispense_equipment(
 }
 
 fn can_form_golem(g: &Game, dim: DimensionId, pos: BlockPos) -> bool {
-    let b = &rine_data::get().blocks;
-    let name_at = |p: BlockPos| {
-        let st = g.dim_world(dim).get_block(p.x, p.y, p.z);
-        b.block_of(st).name.as_str()
-    };
-    let below1 = name_at(pos.offset(0, -1, 0));
-    let below2 = name_at(pos.offset(0, -2, 0));
-    if below1 == "minecraft:snow_block" && below2 == "minecraft:snow_block" {
-        return true;
-    }
-    if below1 == "minecraft:iron_block" && below2 == "minecraft:iron_block" {
-        let arm_x = name_at(pos.offset(-1, -1, 0)) == "minecraft:iron_block" && name_at(pos.offset(1, -1, 0)) == "minecraft:iron_block";
-        let arm_z = name_at(pos.offset(0, -1, -1)) == "minecraft:iron_block" && name_at(pos.offset(0, -1, 1)) == "minecraft:iron_block";
-        return arm_x || arm_z;
-    }
-    false
+    let pumpkin = lut().carved_pumpkin_state;
+    crate::item_use::match_golem_pattern(pos, pumpkin, |bp| {
+        if bp == pos {
+            pumpkin
+        } else {
+            g.dim_world(dim).get_block(bp.x, bp.y, bp.z)
+        }
+    })
+    .is_some()
 }
 
 fn try_spawn_golem_from_pumpkin(g: &mut Game, dim: DimensionId, pos: BlockPos) {
-    let b = &rine_data::get().blocks;
-    let air = lut().air_state;
-    let name_at = |g: &Game, p: BlockPos| {
-        let st = g.dim_world(dim).get_block(p.x, p.y, p.z);
-        b.block_of(st).name.as_str()
-    };
-    let b1 = name_at(g, pos.offset(0, -1, 0));
-    let b2 = name_at(g, pos.offset(0, -2, 0));
-    if b1 == "minecraft:snow_block" && b2 == "minecraft:snow_block" {
-        g.dim_world_mut(dim).set_block(pos, air);
-        g.dim_world_mut(dim).set_block(pos.offset(0, -1, 0), air);
-        g.dim_world_mut(dim).set_block(pos.offset(0, -2, 0), air);
-        if let Some(ty) = rine_data::get().entities.id("snow_golem") {
-            let _ = entity::spawn_mob_in(g, dim, ty as u16, [pos.x as f64 + 0.5, (pos.y - 2) as f64, pos.z as f64 + 0.5]);
-        }
-    } else if b1 == "minecraft:iron_block" && b2 == "minecraft:iron_block" {
-        let arm_x = name_at(g, pos.offset(-1, -1, 0)) == "minecraft:iron_block" && name_at(g, pos.offset(1, -1, 0)) == "minecraft:iron_block";
-        let arm_z = name_at(g, pos.offset(0, -1, -1)) == "minecraft:iron_block" && name_at(g, pos.offset(0, -1, 1)) == "minecraft:iron_block";
-        if arm_x || arm_z {
-            g.dim_world_mut(dim).set_block(pos, air);
-            g.dim_world_mut(dim).set_block(pos.offset(0, -1, 0), air);
-            g.dim_world_mut(dim).set_block(pos.offset(0, -2, 0), air);
-            if arm_x {
-                g.dim_world_mut(dim).set_block(pos.offset(-1, -1, 0), air);
-                g.dim_world_mut(dim).set_block(pos.offset(1, -1, 0), air);
-            } else {
-                g.dim_world_mut(dim).set_block(pos.offset(0, -1, -1), air);
-                g.dim_world_mut(dim).set_block(pos.offset(0, -1, 1), air);
-            }
-            if let Some(ty) = rine_data::get().entities.id("iron_golem") {
-                let _ = entity::spawn_mob_in(g, dim, ty as u16, [pos.x as f64 + 0.5, (pos.y - 2) as f64, pos.z as f64 + 0.5]);
-            }
-        }
-    }
+    let pumpkin = lut().carved_pumpkin_state;
+    g.try_spawn_golem_at_dim(dim, pos, pumpkin);
 }
 
 fn can_form_wither(g: &Game, dim: DimensionId, pos: BlockPos) -> bool {
+    if pos.y < dim.min_y() + 2 || g.cs.world.difficulty == Some(0) {
+        return false;
+    }
     let b = &rine_data::get().blocks;
-    let below = g.dim_world(dim).get_block(pos.x, pos.y - 1, pos.z);
-    let n = b.block_of(below).name.as_str();
-    matches!(n, "minecraft:soul_sand" | "minecraft:soul_soil")
+    let is_base = |bp: BlockPos| {
+        let st = g.dim_world(dim).get_block(bp.x, bp.y, bp.z);
+        matches!(b.block_of(st).name.as_str(), "minecraft:soul_sand" | "minecraft:soul_soil")
+    };
+    let is_air = |bp: BlockPos| b.is_air(g.dim_world(dim).get_block(bp.x, bp.y, bp.z));
+    // Vanilla `WitherSkullBlock.getOrCreateWitherBase`: T-shape of 4 soul sand/soil + 2 air corners across all 24 orientations.
+    const DIRS: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)];
+    for &(fx, fy, fz) in &DIRS {
+        for &(ux, uy, uz) in &DIRS {
+            if (fx == ux && fy == uy && fz == uz) || (fx == -ux && fy == -uy && fz == -uz) {
+                continue;
+            }
+            let rx = fy * uz - fz * uy;
+            let ry = fz * ux - fx * uz;
+            let rz = fx * uy - fy * ux;
+            for shift in 0..=2i32 {
+                let origin = pos.offset(-rx * shift, -ry * shift, -rz * shift);
+                let at = |right: i32, down: i32| {
+                    origin.offset(rx * right - ux * down, ry * right - uy * down, rz * right - uz * down)
+                };
+                if is_base(at(0, 1))
+                    && is_base(at(1, 1))
+                    && is_base(at(2, 1))
+                    && is_base(at(1, 2))
+                    && is_air(at(0, 2))
+                    && is_air(at(2, 2))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

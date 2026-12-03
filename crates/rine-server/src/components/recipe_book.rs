@@ -8,16 +8,16 @@
 //! - `net.minecraft.world.item.alchemy.PotionBrewing` / `BrewingRecipe`
 //! - `net.minecraft.network.protocol.game.ClientboundRecipeBook{Add,Remove,Settings}Packet`
 
-use super::loot_cond::{ensure_ns, resolve_item_ids, short_id};
-use super::ItemTemplate;
+use super::loot_cond::{ensure_ns, json_to_tag, resolve_item_ids, short_id};
+use super::{ComponentPatch, ItemTemplate};
 use ahash::AHashMap;
 use bytes::BytesMut;
-use rine_protocol::ids::play::{C_RECIPE_BOOK_ADD, C_RECIPE_BOOK_REMOVE, C_RECIPE_BOOK_SETTINGS};
+use rine_protocol::ids::play::{C_PLACE_GHOST_RECIPE, C_RECIPE_BOOK_ADD, C_RECIPE_BOOK_REMOVE, C_RECIPE_BOOK_SETTINGS};
 use rine_protocol::nbt::Tag;
 use rine_protocol::Writer;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 // ------------------------------------------------------------------ RecipeBookSettings
 
@@ -137,6 +137,8 @@ pub struct RecipeEntry {
     category_id: i32,
     result_item: u32,
     result_count: i32,
+    result_damage: u16,
+    result_patch: Option<Arc<ComponentPatch>>,
     kind: RecipeDisplayKind,
 }
 
@@ -161,8 +163,8 @@ impl RecipeEntry {
         &self.kind
     }
 
-    /// Encodes `RecipeDisplayEntry.STREAM_CODEC` (Vanilla 26.3).
-    pub fn encode_display_entry(&self, b: &mut BytesMut, crafting_table_id: u32) {
+    /// Encodes `RecipeDisplay.STREAM_CODEC` (Vanilla 26.3), shared by `C_RECIPE_BOOK_ADD` and `C_PLACE_GHOST_RECIPE`.
+    pub fn encode_recipe_display(&self, b: &mut BytesMut, crafting_table_id: u32) {
         let reg_rd = rine_data::get().registries.reg("minecraft:recipe_display");
         let reg_sd = rine_data::get().registries.reg("minecraft:slot_display");
         let sd_empty = reg_sd.id("minecraft:empty").unwrap_or(0) as i32;
@@ -171,14 +173,17 @@ impl RecipeEntry {
         let sd_item_stack = reg_sd.id("minecraft:item_stack").unwrap_or(5) as i32;
         let sd_composite = reg_sd.id("minecraft:composite").unwrap_or(10) as i32;
 
-        let write_result_stack = |b: &mut BytesMut, item: u32, count: i32| {
+        let write_result_stack = |b: &mut BytesMut| {
             // `SlotDisplay.ItemStackSlotDisplay` -> `ItemStackTemplate.STREAM_CODEC`:
-            // item VarInt, count VarInt, DataComponentPatch.EMPTY (0 added, 0 removed).
+            // item VarInt, count VarInt, actual DataComponentPatch.
             b.w_varint(sd_item_stack);
-            b.w_varint(item as i32);
-            b.w_varint(count.max(1));
-            b.w_varint(0);
-            b.w_varint(0);
+            super::write_item_stack_template(
+                b,
+                self.result_item,
+                self.result_count,
+                self.result_damage,
+                self.result_patch.as_deref(),
+            );
         };
         let write_slot_items = |b: &mut BytesMut, items: &[u32]| {
             match items.len() {
@@ -198,9 +203,6 @@ impl RecipeEntry {
             }
         };
 
-        // 1. RecipeDisplayId
-        b.w_varint(self.display_id as i32);
-        // 2. RecipeDisplay (type id + body)
         match &self.kind {
             RecipeDisplayKind::Shaped { width, height, ingredients } => {
                 b.w_varint(reg_rd.id("minecraft:crafting_shaped").unwrap_or(1) as i32);
@@ -210,7 +212,7 @@ impl RecipeEntry {
                 for slot in ingredients {
                     write_slot_items(b, slot);
                 }
-                write_result_stack(b, self.result_item, self.result_count);
+                write_result_stack(b);
                 b.w_varint(sd_item);
                 b.w_varint(crafting_table_id as i32);
             }
@@ -220,7 +222,7 @@ impl RecipeEntry {
                 for slot in ingredients {
                     write_slot_items(b, slot);
                 }
-                write_result_stack(b, self.result_item, self.result_count);
+                write_result_stack(b);
                 b.w_varint(sd_item);
                 b.w_varint(crafting_table_id as i32);
             }
@@ -228,13 +230,29 @@ impl RecipeEntry {
                 b.w_varint(reg_rd.id("minecraft:furnace").unwrap_or(2) as i32);
                 write_slot_items(b, ingredient);
                 b.w_varint(sd_any_fuel);
-                write_result_stack(b, self.result_item, self.result_count);
+                write_result_stack(b);
                 b.w_varint(sd_item);
                 b.w_varint(*station_item as i32);
                 b.w_varint(*duration);
                 b.w_f32(*experience);
             }
         }
+    }
+
+    /// Encodes `ClientboundPlaceGhostRecipePacket` (`C_PLACE_GHOST_RECIPE`) for `container_id`.
+    pub fn encode_ghost_recipe_packet(&self, container_id: i32, crafting_table_id: u32) -> BytesMut {
+        rine_protocol::frame::packet(C_PLACE_GHOST_RECIPE, |b| {
+            b.w_varint(container_id);
+            self.encode_recipe_display(b, crafting_table_id);
+        })
+    }
+
+    /// Encodes `RecipeDisplayEntry.STREAM_CODEC` (Vanilla 26.3).
+    pub fn encode_display_entry(&self, b: &mut BytesMut, crafting_table_id: u32) {
+        // 1. RecipeDisplayId
+        b.w_varint(self.display_id as i32);
+        // 2. RecipeDisplay (type id + body)
+        self.encode_recipe_display(b, crafting_table_id);
         // 3. OptionalInt group (ByteBufCodecs.OPTIONAL_VAR_INT: 0 = empty, id + 1 = present)
         match self.group_id {
             Some(g) => b.w_varint(g + 1),
@@ -309,17 +327,24 @@ impl RecipeCatalog {
             let Some(ty) = v.get("type").and_then(Value::as_str) else { continue };
             let result_obj = v.get("result");
             let result_name = result_obj.and_then(|r| r.get("id").or_else(|| Some(r)).and_then(Value::as_str));
-            let Some(result_item) = result_name.and_then(|n| d.items.by_name(n)).map(|i| i.id) else {
-                continue;
-            };
-            let result_count = result_obj
+            let explicit_result_item = result_name.and_then(|n| d.items.by_name(n)).map(|i| i.id);
+            let mut result_count = result_obj
                 .and_then(|r| r.get("count"))
                 .and_then(Value::as_i64)
-                .unwrap_or(1) as i32;
+                .unwrap_or(1)
+                .max(1) as i32;
+            let (result_damage, result_patch) = result_obj
+                .and_then(|r| r.get("components"))
+                .map(|c| {
+                    let (dmg, patch) = super::patch_from_nbt(&json_to_tag(c));
+                    (dmg, patch.map(Arc::new))
+                })
+                .unwrap_or((0, None));
 
             let cat_str = v.get("category").and_then(Value::as_str).unwrap_or("misc");
-            let (kind, cat_key): (RecipeDisplayKind, String) = match short_id(ty) {
+            let (kind, cat_key, result_item): (RecipeDisplayKind, String, u32) = match short_id(ty) {
                 "crafting_shaped" => {
+                    let Some(result_item) = explicit_result_item else { continue };
                     let Some(pattern) = v.get("pattern").and_then(Value::as_array) else { continue };
                     let Some(key_map) = v.get("key").and_then(Value::as_object) else { continue };
                     let height = pattern.len();
@@ -345,9 +370,11 @@ impl RecipeCatalog {
                     (
                         RecipeDisplayKind::Shaped { width, height, ingredients },
                         format!("minecraft:crafting_{cat_str}"),
+                        result_item,
                     )
                 }
                 "crafting_shapeless" => {
+                    let Some(result_item) = explicit_result_item else { continue };
                     let Some(ings) = v.get("ingredients").and_then(Value::as_array) else { continue };
                     let ingredients: Vec<Vec<u32>> = ings.iter().map(resolve_item_ids).collect();
                     if ingredients.is_empty() {
@@ -356,9 +383,41 @@ impl RecipeCatalog {
                     (
                         RecipeDisplayKind::Shapeless { ingredients },
                         format!("minecraft:crafting_{cat_str}"),
+                        result_item,
+                    )
+                }
+                "crafting_transmute" => {
+                    let Some(input_v) = v.get("input") else { continue };
+                    let Some(mat_v) = v.get("material") else { continue };
+                    let input_ids = resolve_item_ids(input_v);
+                    let mat_ids = resolve_item_ids(mat_v);
+                    if input_ids.is_empty() || mat_ids.is_empty() {
+                        continue;
+                    }
+                    let Some(result_item) = explicit_result_item.or_else(|| input_ids.first().copied()) else {
+                        continue;
+                    };
+                    let min_mat = match v.get("material_count") {
+                        Some(Value::Number(n)) => n.as_i64().unwrap_or(1).clamp(1, 8) as usize,
+                        Some(Value::Object(o)) => o.get("min").and_then(Value::as_i64).unwrap_or(1).clamp(1, 8) as usize,
+                        _ => 1,
+                    };
+                    if v.get("add_material_count_to_result").and_then(Value::as_bool).unwrap_or(false) {
+                        result_count = result_count.saturating_add(min_mat as i32);
+                    }
+                    let mut ingredients = Vec::with_capacity(1 + min_mat);
+                    ingredients.push(input_ids);
+                    for _ in 0..min_mat {
+                        ingredients.push(mat_ids.clone());
+                    }
+                    (
+                        RecipeDisplayKind::Shapeless { ingredients },
+                        format!("minecraft:crafting_{cat_str}"),
+                        result_item,
                     )
                 }
                 "smelting" | "blasting" | "smoking" => {
+                    let Some(result_item) = explicit_result_item else { continue };
                     let Some(ing_v) = v.get("ingredient") else { continue };
                     let ingredient = resolve_item_ids(ing_v);
                     if ingredient.is_empty() {
@@ -374,6 +433,7 @@ impl RecipeCatalog {
                     (
                         RecipeDisplayKind::Furnace { ingredient, duration, experience, station_item },
                         format!("minecraft:{cat_prefix}_{cat_str}"),
+                        result_item,
                     )
                 }
                 _ => continue,
@@ -423,6 +483,8 @@ impl RecipeCatalog {
                 category_id,
                 result_item,
                 result_count,
+                result_damage,
+                result_patch,
                 kind,
             });
         }
@@ -453,6 +515,12 @@ impl RecipeCatalog {
     #[inline]
     pub fn crafting_table_id(&self) -> u32 {
         self.crafting_table_id
+    }
+
+    /// Encodes `ClientboundPlaceGhostRecipePacket` (`C_PLACE_GHOST_RECIPE`) for `display_id`.
+    #[inline]
+    pub fn encode_ghost_recipe(&self, container_id: i32, display_id: u32) -> Option<BytesMut> {
+        self.get(display_id).map(|e| e.encode_ghost_recipe_packet(container_id, self.crafting_table_id))
     }
 }
 
@@ -1099,5 +1167,30 @@ mod tests {
         // splash awkward + dragon_breath -> lingering awkward
         let r4 = bc.brew_result(splash, Some("minecraft:awkward"), breath);
         assert_eq!(r4, Some((linger, Some("minecraft:awkward".to_string()))));
+    }
+
+    #[test]
+    fn recipe_catalog_indexes_transmute_and_encodes_result_components_and_ghost_packet() {
+        rine_data::init();
+        let cat = catalog();
+        // crafting_transmute recipes must be indexed
+        let bundle_id = cat.id_of("minecraft:black_bundle").expect("black_bundle transmute indexed");
+        assert!(cat.id_of("minecraft:map_cloning").is_some(), "map_cloning transmute indexed");
+
+        // Ghost recipe packet uses C_PLACE_GHOST_RECIPE and container id
+        let ghost = cat.encode_ghost_recipe(2, bundle_id).expect("ghost packet");
+        let mut r = Reader::new(&ghost);
+        assert_eq!(r.varint().unwrap(), C_PLACE_GHOST_RECIPE);
+        assert_eq!(r.varint().unwrap(), 2);
+
+        // Suspicious stew recipe result encodes non-empty DataComponentPatch (not 0, 0)
+        let stew_id = cat
+            .id_of("minecraft:suspicious_stew_from_dandelion")
+            .expect("suspicious_stew_from_dandelion");
+        let entry = cat.get(stew_id).unwrap();
+        assert!(entry.result_patch.is_some(), "stew recipe must keep result.components patch");
+        let mut buf = BytesMut::new();
+        entry.encode_display_entry(&mut buf, cat.crafting_table_id());
+        assert!(!buf.is_empty());
     }
 }

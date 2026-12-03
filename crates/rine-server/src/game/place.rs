@@ -19,11 +19,12 @@ const HORIZONTAL: [u8; 4] = [2, 3, 4, 5];
 /// Two-block plants: `half=lower` at the placed block, `upper` above.
 const TALL_PLANTS: [&str; 7] = ["tall_grass", "large_fern", "sunflower", "lilac", "rose_bush", "peony", "pitcher_plant"];
 /// Single-block plants that need soil below.
-const SMALL_PLANTS: [&str; 19] = [
+const SMALL_PLANTS: [&str; 26] = [
     "short_grass",
     "fern",
     "dead_bush",
     "dandelion",
+    "golden_dandelion",
     "poppy",
     "blue_orchid",
     "allium",
@@ -39,6 +40,12 @@ const SMALL_PLANTS: [&str; 19] = [
     "torchflower",
     "open_eyeblossom",
     "closed_eyeblossom",
+    "bush",
+    "firefly_bush",
+    "short_dry_grass",
+    "tall_dry_grass",
+    "cactus_flower",
+    "red_shrub",
 ];
 
 fn blocks() -> &'static Blocks {
@@ -115,7 +122,20 @@ pub fn top_half(face: u8, cursor_y: f32) -> bool {
 }
 
 fn is_soil(name: &str) -> bool {
-    matches!(name, "grass_block" | "dirt" | "coarse_dirt" | "podzol" | "rooted_dirt" | "moss_block" | "farmland" | "mud")
+    matches!(
+        name,
+        "grass_block"
+            | "dirt"
+            | "coarse_dirt"
+            | "podzol"
+            | "mycelium"
+            | "rooted_dirt"
+            | "moss_block"
+            | "pale_moss_block"
+            | "farmland"
+            | "mud"
+            | "muddy_mangrove_roots"
+    )
 }
 
 fn is_plant(name: &str) -> bool {
@@ -136,8 +156,22 @@ fn wall_variant(name: &str) -> Option<String> {
 fn faces_player(name: &str) -> bool {
     matches!(
         name,
-        "chest" | "trapped_chest" | "ender_chest" | "furnace" | "blast_furnace" | "smoker" | "lectern" | "carved_pumpkin" | "jack_o_lantern" | "beehive" | "loom" | "stonecutter" | "chiseled_bookshelf"
-    ) || name.ends_with("glazed_terracotta")
+        "chest"
+            | "trapped_chest"
+            | "ender_chest"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "lectern"
+            | "carved_pumpkin"
+            | "jack_o_lantern"
+            | "beehive"
+            | "bee_nest"
+            | "loom"
+            | "stonecutter"
+            | "chiseled_bookshelf"
+    ) || name.ends_with("copper_chest")
+        || name.ends_with("glazed_terracotta")
         || name.ends_with("_shelf")
         || name.ends_with("copper_golem_statue")
 }
@@ -189,7 +223,13 @@ fn ground_ok(w: &super::world::World, pos: BlockPos, name: &str) -> bool {
                 || (matches!(below, "sand" | "red_sand" | "dirt" | "grass_block" | "podzol" | "coarse_dirt" | "mud")
                     && HORIZONTAL.iter().any(|&d| water(w, below_pos.relative(d))))
         }
-        "dead_bush" => is_soil(below) || matches!(below, "sand" | "red_sand") || below.ends_with("terracotta"),
+        "dead_bush" | "short_dry_grass" | "tall_dry_grass" => {
+            is_soil(below) || matches!(below, "sand" | "red_sand" | "suspicious_sand") || below.ends_with("terracotta")
+        }
+        "cactus_flower" => {
+            matches!(below, "cactus" | "farmland")
+                || super::redstone::data::sturdy_center(state_at(w, below_pos), super::redstone::data::UP)
+        }
         _ => is_soil(below),
     }
 }
@@ -515,10 +555,49 @@ fn placed(w: &super::world::World, default: u16, pos: BlockPos, face: u8, cursor
         let st = set(b, default, "facing", away);
         return Some(super::blocks::campfire::state_with_signal_fire(st, signal));
     }
-    if name == "lantern" || name == "soul_lantern" {
+    if name == "lantern" || name == "soul_lantern" || name == "copper_lantern" || name.ends_with("_copper_lantern") {
         let hanging = face == 0;
         let attach = if hanging { pos.offset(0, 1, 0) } else { pos.offset(0, -1, 0) };
         return solid(w, attach).then(|| set(b, default, "hanging", if hanging { "true" } else { "false" }));
+    }
+
+    // `BellBlock.getStateForPlacement`: `attachment` (floor/ceiling/single_wall/double_wall) + `facing`.
+    if name == "bell" {
+        let can_attach = |conn_dir: u8| -> bool {
+            let nst = state_at(w, pos.relative(conn_dir));
+            if conn_dir == 1 {
+                super::redstone::data::sturdy_center(nst, super::redstone::data::DOWN)
+            } else {
+                super::redstone::data::sturdy(nst, opposite(conn_dir))
+            }
+        };
+        if face == 0 || face == 1 {
+            let att = if face == 0 { "ceiling" } else { "floor" };
+            let conn = opposite(face);
+            if can_attach(conn) {
+                return Some(set(b, set(b, default, "attachment", att), "facing", away));
+            }
+            return None;
+        }
+        let double_wall = if face == 4 || face == 5 {
+            super::redstone::data::sturdy(state_at(w, pos.offset(-1, 0, 0)), super::redstone::data::EAST)
+                && super::redstone::data::sturdy(state_at(w, pos.offset(1, 0, 0)), super::redstone::data::WEST)
+        } else {
+            super::redstone::data::sturdy(state_at(w, pos.offset(0, 0, -1)), super::redstone::data::SOUTH)
+                && super::redstone::data::sturdy(state_at(w, pos.offset(0, 0, 1)), super::redstone::data::NORTH)
+        };
+        let facing_val = face_name(opposite(face));
+        let att = if double_wall { "double_wall" } else { "single_wall" };
+        if double_wall || can_attach(opposite(face)) {
+            return Some(set(b, set(b, default, "facing", facing_val), "attachment", att));
+        }
+        if can_attach(0) {
+            return Some(set(b, set(b, default, "facing", facing_val), "attachment", "floor"));
+        }
+        if can_attach(1) {
+            return Some(set(b, set(b, default, "facing", facing_val), "attachment", "ceiling"));
+        }
+        return None;
     }
 
     // `BaseRailBlock.getStateForPlacement` + `canSurvive`: rigid floor below, initial shape by player facing.
@@ -544,7 +623,7 @@ fn placed(w: &super::world::World, default: u16, pos: BlockPos, face: u8, cursor
     if let Some(wall) = wall_variant(name) {
         let grounded = name.ends_with("_banner");
         return match face {
-            0 => None,
+            0 => (!grounded).then(|| set(b, default, "rotation", &rotation16(yaw).to_string())),
             1 => (!grounded || solid(w, support)).then(|| set(b, default, "rotation", &rotation16(yaw).to_string())),
             _ => {
                 let wb = b.block(&wall)?;
@@ -589,7 +668,9 @@ fn placed(w: &super::world::World, default: u16, pos: BlockPos, face: u8, cursor
     }
 
     if name.ends_with("_door") {
-        if !free(w, pos.offset(0, 1, 0)) {
+        if !free(w, pos.offset(0, 1, 0))
+            || !super::redstone::data::sturdy(state_at(w, pos.offset(0, -1, 0)), super::redstone::data::UP)
+        {
             return None;
         }
         let st = set(b, default, "facing", away);
@@ -630,7 +711,12 @@ fn placed(w: &super::world::World, default: u16, pos: BlockPos, face: u8, cursor
         };
         return Some(set(b, default, "orientation", orient));
     }
-    if matches!(name, "end_rod" | "lightning_rod") || name.ends_with("amethyst_cluster") || name.ends_with("amethyst_bud") {
+    if name == "end_rod"
+        || name == "lightning_rod"
+        || name.ends_with("_lightning_rod")
+        || name.ends_with("amethyst_cluster")
+        || name.ends_with("amethyst_bud")
+    {
         return Some(set(b, default, "facing", face_name(face)));
     }
     if name == "hopper" {

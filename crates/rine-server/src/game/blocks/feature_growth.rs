@@ -3,15 +3,12 @@
 use std::sync::OnceLock;
 
 use rine_protocol::BlockPos;
-use rine_world::chunk::{MAX_Y, MIN_Y};
 use rine_worldgen::feature::region::{LiveRegion, Pos, Region};
 use rine_worldgen::feature::rng::WorldgenRng;
 use rine_worldgen::feature::Decorator;
 
 use super::{block_id, block_of, bonemeal, is_air, sapling, Rng};
 use crate::game::redstone::engine::{self, fl, prio, Lvl, Rs, UPDATE_LIMIT};
-
-const WORLD_HEIGHT: i32 = MAX_Y - MIN_Y + 1;
 
 const GROWERS: [&str; 5] = [
     "minecraft:moss_patch_bonemeal",
@@ -111,13 +108,15 @@ impl<L: Lvl> LiveRegion for Live<'_, L> {
 impl<L: Lvl> Live<'_, L> {
     fn place(&mut self, index: usize, p: BlockPos, rng: &mut WorldgenRng) {
         let dec = &self.growth.dec;
-        let mut region = Region::live(dec.tags(), MIN_Y, WORLD_HEIGHT, self);
+        let dim = self.level.dim();
+        let mut region = Region::live(dec.tags(), dim.min_y(), dim.max_y() - dim.min_y() + 1, self);
         dec.place_grower_at(index, &mut region, rng, coords(p));
     }
 }
 
-fn inside(p: BlockPos) -> bool {
-    (MIN_Y..MIN_Y + WORLD_HEIGHT).contains(&p.y)
+fn inside<L: Lvl>(level: &L, p: BlockPos) -> bool {
+    let dim = level.dim();
+    (dim.min_y()..=dim.max_y()).contains(&p.y)
 }
 
 /// GrassBlock.performBonemeal and placeBonemealEffect.
@@ -140,7 +139,7 @@ fn spread_grass<L: Lvl>(live: &mut Live<'_, L>, t: &Tables, above: BlockPos, rng
         if block_of(state) == t.short_grass && rng.next_float() < 0.1 {
             bonemeal::tall_grass(live.rs, live.level, t.short_grass, p);
         }
-        if is_air(state) && inside(p) {
+        if is_air(state) && inside(&*live.level, p) {
             let feature = if rng.next_float() < 0.125 {
                 let flowers = dec.bone_meal_flowers(live.level.bone_meal_biome(p));
                 if flowers.is_empty() {
@@ -163,7 +162,7 @@ pub(super) fn bone_meal<L: Lvl>(rs: &mut Rs, level: &mut L, state: u16, p: Block
     let mut random = rng.feature_random();
     match target {
         Target::Grass | Target::Nylium => {
-            if !inside(above) || !is_air(live.level.get(above)) {
+            if !inside(&*live.level, above) || !is_air(live.level.get(above)) {
                 return false;
             }
             if matches!(target, Target::Grass) {
@@ -179,7 +178,7 @@ pub(super) fn bone_meal<L: Lvl>(rs: &mut Rs, level: &mut L, state: u16, p: Block
             live.place(feature, above, &mut random);
         }
         Target::Fungus { feature, ground } => {
-            if !inside(above) || block_of(live.level.get(p.offset(0, -1, 0))) != ground {
+            if !inside(&*live.level, above) || block_of(live.level.get(p.offset(0, -1, 0))) != ground {
                 return false;
             }
             if (random.next_float() as f64) < 0.4 {
@@ -188,7 +187,8 @@ pub(super) fn bone_meal<L: Lvl>(rs: &mut Rs, level: &mut L, state: u16, p: Block
         }
         Target::Carpet => {
             let dec = &t.growth.dec;
-            let mut region = Region::live(dec.tags(), MIN_Y, WORLD_HEIGHT, &mut live);
+            let dim = live.level.dim();
+            let mut region = Region::live(dec.tags(), dim.min_y(), dim.max_y() - dim.min_y() + 1, &mut live);
             let Some(topper) = dec.moss_carpet_topper(&mut region, coords(p), state) else { return false };
             region.write(coords(above), topper, fl::ALL);
         }
@@ -200,8 +200,9 @@ pub(super) fn bone_meal<L: Lvl>(rs: &mut Rs, level: &mut L, state: u16, p: Block
 pub(super) fn carpet_update_shape<L: Lvl>(rs: &mut Rs, level: &mut L, state: u16, p: BlockPos) -> u16 {
     let Some(t) = tables() else { return state };
     let dec = &t.growth.dec;
+    let dim = level.dim();
     let mut live = Live { rs, level, growth: &t.growth };
-    let region = Region::live(dec.tags(), MIN_Y, WORLD_HEIGHT, &mut live);
+    let region = Region::live(dec.tags(), dim.min_y(), dim.max_y() - dim.min_y() + 1, &mut live);
     sapling::live_id(&t.growth, dec.moss_carpet_update(&region, coords(p), state, t.air))
 }
 
@@ -209,6 +210,7 @@ pub(super) fn carpet_update_shape<L: Lvl>(rs: &mut Rs, level: &mut L, state: u16
 mod tests {
     use super::super::{default_state, testw::World};
     use super::*;
+    use rine_world::chunk::MAX_Y;
 
     const ORIGIN: BlockPos = BlockPos { x: 0, y: 64, z: 0 };
 

@@ -432,12 +432,14 @@ fn classify_item(n: &str) -> ItemCombat {
         "iron_hoe" => { c.attack_speed_mod = -1.0; }
         "diamond_hoe" | "netherite_hoe" => {}
 
-        // Spears (26.3 `Item.Properties.spear`: 0.0 + material.attackDamageBonus())
-        "wooden_spear" | "golden_spear" => { c.attack_damage_mod = 0.0; c.attack_speed_mod = -2.4; c.flags |= F_SPEAR; }
-        "stone_spear" | "copper_spear" => { c.attack_damage_mod = 1.0; c.attack_speed_mod = -2.4; c.flags |= F_SPEAR; }
-        "iron_spear" => { c.attack_damage_mod = 2.0; c.attack_speed_mod = -2.4; c.flags |= F_SPEAR; }
-        "diamond_spear" => { c.attack_damage_mod = 3.0; c.attack_speed_mod = -2.4; c.flags |= F_SPEAR; }
-        "netherite_spear" => { c.attack_damage_mod = 4.0; c.attack_speed_mod = -2.4; c.flags |= F_SPEAR; }
+        // Spears (26.3 `Item.Properties.spear`: `Items.java:2471-2493`, `Item.java:565`: `1.0 / attackDuration - 4.0`)
+        "wooden_spear" => { c.attack_damage_mod = 0.0; c.attack_speed_mod = 1.0 / 0.65 - 4.0; c.flags |= F_SPEAR; }
+        "golden_spear" => { c.attack_damage_mod = 0.0; c.attack_speed_mod = 1.0 / 0.95 - 4.0; c.flags |= F_SPEAR; }
+        "stone_spear" => { c.attack_damage_mod = 1.0; c.attack_speed_mod = 1.0 / 0.75 - 4.0; c.flags |= F_SPEAR; }
+        "copper_spear" => { c.attack_damage_mod = 1.0; c.attack_speed_mod = 1.0 / 0.85 - 4.0; c.flags |= F_SPEAR; }
+        "iron_spear" => { c.attack_damage_mod = 2.0; c.attack_speed_mod = 1.0 / 0.95 - 4.0; c.flags |= F_SPEAR; }
+        "diamond_spear" => { c.attack_damage_mod = 3.0; c.attack_speed_mod = 1.0 / 1.05 - 4.0; c.flags |= F_SPEAR; }
+        "netherite_spear" => { c.attack_damage_mod = 4.0; c.attack_speed_mod = 1.0 / 1.15 - 4.0; c.flags |= F_SPEAR; }
 
         // Trident & Mace
         "trident" => { c.attack_damage_mod = 8.0; c.attack_speed_mod = -2.9; c.flags |= F_TRIDENT; }
@@ -1555,6 +1557,22 @@ mod tests {
         assert!((def.damage_multiplier - 1.2).abs() < 1e-5);
         // base 5.0 + floor(10.0 * 1.2) = 17.0
         assert!((spear_kinetic_damage(5.0, 10.0, def.damage_multiplier) - 17.0).abs() < 1e-5);
+
+        // Exact Vanilla 26.3 per-tier spear attack_speed_mod (`1.0 / attackDuration - 4.0`).
+        for (name, dur) in [
+            ("wooden_spear", 0.65_f32),
+            ("stone_spear", 0.75),
+            ("copper_spear", 0.85),
+            ("iron_spear", 0.95),
+            ("golden_spear", 0.95),
+            ("diamond_spear", 1.05),
+            ("netherite_spear", 1.15),
+        ] {
+            let id = rine_data::get().items.by_name(name).unwrap().id;
+            let got = item(id).attack_speed_mod();
+            let want = 1.0_f32 / dur - 4.0;
+            assert!((got - want).abs() < 1e-5, "{name}: expected {want}, got {got}");
+        }
     }
 
     #[test]

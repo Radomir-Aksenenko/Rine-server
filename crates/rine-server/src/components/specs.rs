@@ -503,6 +503,44 @@ pub fn damage_resistant_matches(patch: Option<&ComponentPatch>, cause: &str) -> 
     matcher.matches(cause)
 }
 
+fn nbt_subset_matches(expected: &Tag, actual: &Tag) -> bool {
+    match (expected, actual) {
+        (Tag::Compound(ef), Tag::Compound(_)) => ef
+            .iter()
+            .all(|(k, ev)| actual.get(k).is_some_and(|av| nbt_subset_matches(ev, av))),
+        (Tag::List(el), Tag::List(al)) => el
+            .iter()
+            .all(|ev| al.iter().any(|av| nbt_subset_matches(ev, av))),
+        (Tag::Byte(a), Tag::Byte(b)) => a == b,
+        (Tag::Short(a), Tag::Short(b)) => a == b,
+        (Tag::Int(a), Tag::Int(b)) => a == b,
+        (Tag::Long(a), Tag::Long(b)) => a == b,
+        (Tag::Float(a), Tag::Float(b)) => a.to_bits() == b.to_bits(),
+        (Tag::Double(a), Tag::Double(b)) => a.to_bits() == b.to_bits(),
+        (Tag::String(a), Tag::String(b)) => a == b,
+        (Tag::ByteArray(a), Tag::ByteArray(b)) => a == b,
+        (Tag::IntArray(a), Tag::IntArray(b)) => a == b,
+        (Tag::LongArray(a), Tag::LongArray(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn partial_component_predicate_matches(pred_key: &str, pred_val: &Tag, actual: &ComponentPatch) -> bool {
+    let reg = rine_data::get().registries.reg("minecraft:data_component_type");
+    let Some(cid) = reg.id_with_default_ns(pred_key) else {
+        return false;
+    };
+    let Some(actual_nbt) = actual.get_nbt_cow(cid) else {
+        return false;
+    };
+    if let Tag::Compound(fields) = pred_val {
+        if fields.is_empty() {
+            return true;
+        }
+    }
+    nbt_subset_matches(pred_val, actual_nbt.as_ref())
+}
+
 /// Evaluates `minecraft:can_break` (`is_break = true`) or `minecraft:can_place_on` (`is_break = false`)
 /// against a block name and optional block-state property lookup (`AdventureModePredicate.test`).
 pub fn adventure_predicate_matches(
@@ -510,6 +548,19 @@ pub fn adventure_predicate_matches(
     is_break: bool,
     block_name: &str,
     prop_of: impl Fn(&str) -> Option<&'static str>,
+) -> bool {
+    adventure_predicate_matches_full(patch, is_break, block_name, prop_of, None, None)
+}
+
+/// Full Vanilla `AdventureModePredicate.test` evaluating `blocks`, `state`, `nbt`, `components`,
+/// and `predicates` against block state and optional block-entity NBT / components.
+pub fn adventure_predicate_matches_full(
+    patch: Option<&ComponentPatch>,
+    is_break: bool,
+    block_name: &str,
+    prop_of: impl Fn(&str) -> Option<&'static str>,
+    block_entity_nbt: Option<&Tag>,
+    block_entity_components: Option<&ComponentPatch>,
 ) -> bool {
     let Some(p) = patch else { return false };
     let cid = if is_break { ids().can_break } else { ids().can_place_on };
@@ -529,6 +580,7 @@ pub fn adventure_predicate_matches(
         },
         _ => return false,
     };
+    let comp_reg = rine_data::get().registries.reg("minecraft:data_component_type");
     for pred in preds {
         if let Some(blocks) = pred.get("blocks") {
             if !block_matches_holder_set(blocks, block_name) {
@@ -578,6 +630,52 @@ pub fn adventure_predicate_matches(
             }
             if !state_ok {
                 continue;
+            }
+        }
+        if let Some(expected_nbt) = pred.get("nbt") {
+            let Some(actual_nbt) = block_entity_nbt else {
+                continue;
+            };
+            let parsed;
+            let expected_ref = match expected_nbt {
+                Tag::String(s) => match rine_command::args::snbt::parse_str(s) {
+                    Ok(t) => {
+                        parsed = t;
+                        &parsed
+                    }
+                    Err(_) => continue,
+                },
+                other => other,
+            };
+            if !nbt_subset_matches(expected_ref, actual_nbt) {
+                continue;
+            }
+        }
+        if let Some(Tag::Compound(expected_comps)) = pred.get("components") {
+            if !expected_comps.is_empty() {
+                let Some(actual_comps) = block_entity_components else {
+                    continue;
+                };
+                let all_ok = expected_comps.iter().all(|(k, ev)| {
+                    let Some(cid) = comp_reg.id_with_default_ns(k) else { return false };
+                    actual_comps.get_nbt_cow(cid).is_some_and(|av| av.as_ref() == ev)
+                });
+                if !all_ok {
+                    continue;
+                }
+            }
+        }
+        if let Some(Tag::Compound(partial_preds)) = pred.get("predicates") {
+            if !partial_preds.is_empty() {
+                let Some(actual_comps) = block_entity_components else {
+                    continue;
+                };
+                let all_ok = partial_preds
+                    .iter()
+                    .all(|(pk, pv)| partial_component_predicate_matches(pk, pv, actual_comps));
+                if !all_ok {
+                    continue;
+                }
             }
         }
         return true;
@@ -758,13 +856,11 @@ pub fn stack_resists_damage(item_id: u32, patch: Option<&ComponentPatch>, cause:
     let Some(name) = rine_data::get().items.get(item_id).map(|i| i.name.as_str()) else {
         return false;
     };
+    if name == "minecraft:nether_star" {
+        return DamageTypeMatcher::Tag("minecraft:is_explosion".to_string()).matches(cause);
+    }
     let default_fire_resistant = name.contains("netherite_")
-        || matches!(
-            name,
-            "minecraft:ancient_debris"
-                | "minecraft:nether_star"
-                | "minecraft:netherite_block"
-        );
+        || matches!(name, "minecraft:ancient_debris" | "minecraft:netherite_block");
     if default_fire_resistant {
         DamageTypeMatcher::Tag("minecraft:is_fire".to_string()).matches(cause)
     } else {
@@ -880,7 +976,7 @@ pub fn effective_mob_visibility(item_id: u32, patch: Option<&ComponentPatch>, ta
                 (item_name, mob),
                 ("minecraft:skeleton_skull", "skeleton")
                     | ("minecraft:zombie_head", "zombie")
-                    | ("minecraft:piglin_head", "piglin")
+                    | ("minecraft:piglin_head", "piglin" | "piglin_brute")
                     | ("minecraft:creeper_head", "creeper")
             );
             if matches { 0.5 } else { 1.0 }
@@ -1030,5 +1126,51 @@ mod tests {
         assert!(adventure_predicate_matches(Some(&p), true, "minecraft:furnace", |k| (k == "lit").then_some("true")));
         assert!(!adventure_predicate_matches(Some(&p), true, "minecraft:furnace", |k| (k == "lit").then_some("false")));
         assert!(!adventure_predicate_matches(Some(&p), true, "minecraft:stone", |_| None));
+
+        // Nether star resists explosion, NOT fire (Vanilla 26.3 Items.NETHER_STAR)
+        let items = &rine_data::get().items;
+        let nether_star = items.by_name("nether_star").unwrap().id;
+        assert!(stack_resists_damage(nether_star, None, "explosion"));
+        assert!(!stack_resists_damage(nether_star, None, "lava"));
+        assert!(!stack_resists_damage(nether_star, None, "in_fire"));
+
+        // Piglin head lowers visibility for both piglin and piglin_brute
+        let piglin_head = items.by_name("piglin_head").unwrap().id;
+        assert_eq!(effective_mob_visibility(piglin_head, None, "minecraft:piglin"), 0.5);
+        assert_eq!(effective_mob_visibility(piglin_head, None, "minecraft:piglin_brute"), 0.5);
+        assert_eq!(effective_mob_visibility(piglin_head, None, "minecraft:zombie"), 1.0);
+
+        // BlockPredicate nbt, components, and predicates
+        let mut p_be = ComponentPatch::default();
+        p_be.set_nbt(
+            c.can_break,
+            Tag::List(vec![Tag::compound()
+                .with("blocks", Tag::String("minecraft:chest".into()))
+                .with("nbt", Tag::String("{Lock:\"secret\"}".into()))
+                .with("components", Tag::compound().with("minecraft:custom_name", Tag::String("Vault".into())))
+                .with("predicates", Tag::compound().with("minecraft:custom_data", Tag::compound().with("tier", Tag::Int(2))))]),
+        );
+        let be_nbt = Tag::compound().with("Lock", Tag::String("secret".into())).with("x", Tag::Int(0));
+        let mut be_comps = ComponentPatch::default();
+        be_comps.set_nbt(c.custom_name, Tag::String("Vault".into()));
+        be_comps.set_nbt(c.custom_data, Tag::compound().with("tier", Tag::Int(2)).with("extra", Tag::Int(9)));
+        assert!(!adventure_predicate_matches(Some(&p_be), true, "minecraft:chest", |_| None));
+        assert!(adventure_predicate_matches_full(
+            Some(&p_be),
+            true,
+            "minecraft:chest",
+            |_| None,
+            Some(&be_nbt),
+            Some(&be_comps),
+        ));
+        let wrong_nbt = Tag::compound().with("Lock", Tag::String("other".into()));
+        assert!(!adventure_predicate_matches_full(
+            Some(&p_be),
+            true,
+            "minecraft:chest",
+            |_| None,
+            Some(&wrong_nbt),
+            Some(&be_comps),
+        ));
     }
 }

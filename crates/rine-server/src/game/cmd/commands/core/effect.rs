@@ -33,6 +33,7 @@ pub const ATTR_OXYGEN_BONUS: usize = 13;
 pub const ATTR_BURNING_TIME: usize = 14;
 pub const ATTR_EXPLOSION_KNOCKBACK_RES: usize = 15;
 pub const ATTR_WATER_MOVEMENT_EFFICIENCY: usize = 16;
+pub const ATTR_MOVEMENT_EFFICIENCY: usize = 17;
 pub const ATTR_ATTACK_KNOCKBACK: usize = 18;
 pub const ATTR_WAYPOINT_TRANSMIT_RANGE: usize = 20;
 pub const ATTR_ATTACK_DAMAGE: usize = 26;
@@ -158,6 +159,7 @@ const SUM_WATER_BREATH: u8 = 1 << 1;
 const SUM_SLOW_FALLING: u8 = 1 << 2;
 const SUM_INVISIBLE: u8 = 1 << 3;
 const SUM_GLOWING: u8 = 1 << 4;
+const SUM_NAUTILUS_BREATH: u8 = 1 << 5;
 
 /// Cached O(1) summary of active combat/survival effects on an entity.
 #[derive(Clone, Copy, Debug)]
@@ -177,9 +179,19 @@ impl EffectSummary {
     pub const fn fire_resistance(self) -> bool {
         self.flags & SUM_FIRE_RES != 0
     }
+    /// Vanilla `MobEffectUtil.hasWaterBreathing`: prevents underwater air drain.
     #[inline]
     pub const fn water_breathing(self) -> bool {
-        self.flags & SUM_WATER_BREATH != 0
+        self.flags & (SUM_WATER_BREATH | SUM_NAUTILUS_BREATH) != 0
+    }
+    /// Vanilla `MobEffectUtil.shouldEffectsRefillAirsupply`: `BreathOfTheNautilus` alone stops underwater refill.
+    #[inline]
+    pub const fn refills_air_underwater(self) -> bool {
+        (self.flags & SUM_NAUTILUS_BREATH == 0) || (self.flags & SUM_WATER_BREATH != 0)
+    }
+    #[inline]
+    pub const fn breath_of_the_nautilus(self) -> bool {
+        self.flags & SUM_NAUTILUS_BREATH != 0
     }
     #[inline]
     pub const fn slow_falling(self) -> bool {
@@ -313,6 +325,15 @@ impl State {
     pub fn attr_value(&self, eid: i32, attr_idx: usize) -> f64 {
         match self.attrs.get(&eid).and_then(|v| v.get(attr_idx)) {
             Some(inst) => calc(attr_idx, inst),
+            None => SPECS[attr_idx].default,
+        }
+    }
+
+    /// O(1) read of the unmodified base value of attribute `attr_idx` for `eid`.
+    #[inline]
+    pub fn attr_base_value(&self, eid: i32, attr_idx: usize) -> f64 {
+        match self.attrs.get(&eid).and_then(|v| v.get(attr_idx)) {
+            Some(inst) => inst.base,
             None => SPECS[attr_idx].default,
         }
     }
@@ -794,9 +815,10 @@ impl State {
                         }
                     }
                     EffectKind::FireResistance => sum.flags |= SUM_FIRE_RES,
-                    EffectKind::WaterBreathing | EffectKind::ConduitPower | EffectKind::BreathOfTheNautilus => {
+                    EffectKind::WaterBreathing | EffectKind::ConduitPower => {
                         sum.flags |= SUM_WATER_BREATH;
                     }
+                    EffectKind::BreathOfTheNautilus => sum.flags |= SUM_NAUTILUS_BREATH,
                     EffectKind::SlowFalling => sum.flags |= SUM_SLOW_FALLING,
                     EffectKind::Invisibility => sum.flags |= SUM_INVISIBLE,
                     EffectKind::Glowing => sum.flags |= SUM_GLOWING,
@@ -975,25 +997,8 @@ pub fn tick(g: &mut Game) {
                     hurt_mob_effect(g, eid, 1.0, "wither", false);
                 }
             }
-            TickAction::InstantHeal(eid, amp) => {
-                // `HealOrHarmMobEffect.applyEffectTick`: inverted for `#minecraft:inverted_healing_and_harm` (undead).
-                if is_inverted_healing_and_harm(g, eid) {
-                    let amt = 6i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
-                    hurt_living_magic(g, eid, amt);
-                } else {
-                    let amt = 4i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
-                    heal_living(g, eid, amt);
-                }
-            }
-            TickAction::InstantHarm(eid, amp) => {
-                if is_inverted_healing_and_harm(g, eid) {
-                    let amt = 4i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
-                    heal_living(g, eid, amt);
-                } else {
-                    let amt = 6i32.wrapping_shl(amp.clamp(0, 27) as u32).max(0) as f32;
-                    hurt_living_magic(g, eid, amt);
-                }
-            }
+            TickAction::InstantHeal(eid, amp) => apply_instant_effect(g, eid, EffectKind::InstantHealth, amp),
+            TickAction::InstantHarm(eid, amp) => apply_instant_effect(g, eid, EffectKind::InstantDamage, amp),
             TickAction::Exhaust(eid, amt) => {
                 if let Some(&slot) = g.by_eid.get(&eid) {
                     crate::game::survival::exhaust(g, slot, amt);
@@ -1001,7 +1006,7 @@ pub fn tick(g: &mut Game) {
             }
             TickAction::Saturate(eid, levels) => {
                 if let Some(&slot) = g.by_eid.get(&eid) {
-                    crate::game::survival::eat_block(g, slot, levels, 1.0);
+                    crate::game::survival::feed_player(g, slot, levels, 1.0);
                 }
             }
         }
@@ -1293,8 +1298,27 @@ pub fn apply_elder_guardian_effect(g: &mut Game, dim: rine_world::DimensionId, p
     }
 }
 
+/// `HealOrHarmMobEffect.applyEffectTick`: Java wrapping shift `4 << amp` / `6 << amp`, inverted for undead.
+fn apply_instant_effect(g: &mut Game, eid: i32, kind: EffectKind, amp: i32) {
+    let is_harm = kind == EffectKind::InstantDamage;
+    if is_harm == is_inverted_healing_and_harm(g, eid) {
+        let amt = 4i32.wrapping_shl(amp as u32).max(0) as f32;
+        heal_living(g, eid, amt);
+    } else {
+        let amt = 6i32.wrapping_shl(amp as u32).max(0) as f32;
+        hurt_living_magic(g, eid, amt);
+    }
+}
+
 /// `LivingEntity.addEffect` for any living entity (player or mob). False when nothing changed.
-pub fn add_effect(g: &mut Game, eid: i32, new: Effect) -> bool {
+pub fn add_effect(g: &mut Game, eid: i32, mut new: Effect) -> bool {
+    if matches!(new.kind, EffectKind::InstantHealth | EffectKind::InstantDamage) {
+        apply_instant_effect(g, eid, new.kind, new.amp);
+        if new.dur <= 1 {
+            return true;
+        }
+        new.dur -= 1;
+    }
     let (changed, is_new, stored) = g.cs.effect.upsert_effect(eid, new);
     if is_new {
         if let Some(snd) = stored
@@ -1817,6 +1841,7 @@ mod tests {
         assert_eq!(SPECS[ATTR_BURNING_TIME].name, "burning_time");
         assert_eq!(SPECS[ATTR_EXPLOSION_KNOCKBACK_RES].name, "explosion_knockback_resistance");
         assert_eq!(SPECS[ATTR_WATER_MOVEMENT_EFFICIENCY].name, "water_movement_efficiency");
+        assert_eq!(SPECS[ATTR_MOVEMENT_EFFICIENCY].name, "movement_efficiency");
         assert_eq!(SPECS[ATTR_ATTACK_KNOCKBACK].name, "attack_knockback");
         assert_eq!(SPECS[ATTR_WAYPOINT_TRANSMIT_RANGE].name, "waypoint_transmit_range");
         assert_eq!(SPECS[ATTR_ATTACK_DAMAGE].name, "attack_damage");

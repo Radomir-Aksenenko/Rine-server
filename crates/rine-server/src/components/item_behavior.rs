@@ -356,6 +356,10 @@ fn canonical_damage_type(cause: &str) -> &str {
 fn damage_type_in_tag(tag: &str, canon: &str) -> bool {
     let short = tag.strip_prefix('#').unwrap_or(tag);
     let short = short.strip_prefix("minecraft:").unwrap_or(short);
+    let regs = &rine_data::get().registries;
+    if regs.tag("minecraft:damage_type", short).is_some() {
+        return regs.tag_contains("minecraft:damage_type", short, canon);
+    }
     match short {
         "bypasses_shield" => matches!(
             canon,
@@ -1290,4 +1294,21 @@ pub(super) fn decode_behavior_component(
         return Ok(Some(t));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod damage_tag_tests {
+    use super::*;
+
+    #[test]
+    fn damage_type_tags_resolve_from_registry() {
+        rine_data::init();
+        assert!(DamageTypeMatcher::Tag("minecraft:bypasses_armor".into()).matches("magic"));
+        assert!(DamageTypeMatcher::Tag("minecraft:bypasses_armor".into()).matches("starve"));
+        assert!(!DamageTypeMatcher::Tag("minecraft:bypasses_armor".into()).matches("player_attack"));
+        assert!(DamageTypeMatcher::Tag("minecraft:is_player_attack".into()).matches("player_attack"));
+        assert!(!DamageTypeMatcher::Tag("minecraft:is_player_attack".into()).matches("lava"));
+        assert!(DamageTypeMatcher::Tag("minecraft:is_explosion".into()).matches("explosion"));
+        assert!(DamageTypeMatcher::Tag("minecraft:is_fire".into()).matches("lava"));
+    }
 }

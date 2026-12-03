@@ -33,27 +33,25 @@ enum ContextKind {
 
 struct ComputeCtx {
     entity: Option<i32>,
-    _block: Option<(DimensionId, [i32; 3])>,
+    block: Option<(DimensionId, [i32; 3], u16, Option<Tag>)>,
     rng: u64,
 }
 
 impl ComputeCtx {
     fn from_cmd(x: &mut Ctx, kind: ContextKind) -> CmdResult<Self> {
-        let entity = match kind {
-            ContextKind::Default => x.src.entity,
+        let (entity, block) = match kind {
+            ContextKind::Default => (x.src.entity, None),
             ContextKind::Block => {
-                let _ = x.block_pos("computePos")?;
-                x.src.entity
+                let pos = x.block_pos("computePos")?;
+                let dim = x.src.dim_id();
+                let state = x.g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
+                let be = crate::game::cmd::commands::data::block_entity_nbt_in(x.g, dim, pos);
+                (x.src.entity, Some((dim, pos, state, be)))
             }
-            ContextKind::Entity => Some(x.entity("computeTarget")?),
-        };
-        let block = if matches!(kind, ContextKind::Block) {
-            Some((x.src.dim_id(), x.block_pos_unchecked("computePos")))
-        } else {
-            None
+            ContextKind::Entity => (Some(x.entity("computeTarget")?), None),
         };
         let seed = x.g.cs.random.next_world_u32(x.g.world_seed, x.g.tick) as u64;
-        Ok(Self { entity, _block: block, rng: seed ^ 0x9E37_79B9_7F4A_7C15 })
+        Ok(Self { entity, block, rng: seed ^ 0x9E37_79B9_7F4A_7C15 })
     }
 
     fn next_f64(&mut self) -> f64 {
@@ -63,6 +61,156 @@ impl ComputeCtx {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    fn context_enchantment_level(&self, g: &Game, tag: &Tag) -> i32 {
+        if let Some(lvl) = tag.get("level").and_then(num_of) {
+            return (lvl.floor() as i32).max(0);
+        }
+        let max_ench_on_stack = |s: &crate::stack::Stack| -> Option<i32> {
+            let c = crate::components::ids();
+            let comp = s.component_nbt(c.enchantments).or_else(|| s.component_nbt(c.stored_enchantments))?;
+            let Tag::Compound(entries) = comp else { return None };
+            entries.iter().filter_map(|(_, v)| num_of(v).map(|n| n as i32)).max()
+        };
+        if let Some((_, _, _, Some(be))) = &self.block {
+            if let Some(lvl) = be.get("level").and_then(num_of) {
+                return (lvl.floor() as i32).max(0);
+            }
+            if let Some(Tag::Compound(enchs)) = be
+                .get("Book")
+                .and_then(|b| b.get("components"))
+                .and_then(|c| c.get("minecraft:stored_enchantments").or_else(|| c.get("minecraft:enchantments")))
+            {
+                if let Some(lvl) = enchs.iter().filter_map(|(_, v)| num_of(v).map(|n| n as i32)).max() {
+                    return lvl.max(1);
+                }
+            }
+        }
+        if let Some(eid) = self.entity {
+            if let Some(&slot) = g.by_eid.get(&eid) {
+                if let Some(p) = g.players.get(slot).and_then(|o| o.as_ref()) {
+                    if let Some(lvl) = max_ench_on_stack(&p.inv.hotbar(p.held)) {
+                        return lvl.max(1);
+                    }
+                }
+            } else if let Some(ent) = g.entities.get(eid).filter(|e| !e.removed) {
+                if let crate::game::entity::Kind::Mob(m) = &ent.kind {
+                    if let Some(eq) = m.equip.as_deref() {
+                        if let Some(lvl) = max_ench_on_stack(&eq.slots[0]) {
+                            return lvl.max(1);
+                        }
+                    }
+                }
+            }
+        }
+        1
+    }
+}
+
+fn entity_alive(g: &Game, eid: i32) -> bool {
+    if let Some(&slot) = g.by_eid.get(&eid) {
+        return g.players.get(slot).and_then(|o| o.as_ref()).is_some();
+    }
+    g.entities.get(eid).is_some_and(|e| !e.removed)
+}
+
+fn attacker_of(g: &Game, eid: i32) -> Option<i32> {
+    if let Some(&slot) = g.by_eid.get(&eid) {
+        return g
+            .players
+            .get(slot)
+            .and_then(|o| o.as_ref())
+            .and_then(|p| p.last_hurt_by_eid)
+            .filter(|&id| entity_alive(g, id));
+    }
+    let ent = g.entities.get(eid).filter(|e| !e.removed)?;
+    let crate::game::entity::Kind::Mob(m) = &ent.kind else { return None };
+    match m.last_hurt_by? {
+        crate::game::entity::ai::sense::MobTarget::Player(slot) => {
+            g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eid)
+        }
+        crate::game::entity::ai::sense::MobTarget::Mob(id) => entity_alive(g, id).then_some(id),
+    }
+}
+
+fn resolve_context_target(g: &Game, c: &ComputeCtx, target: &str) -> Option<i32> {
+    match target {
+        "this" => c.entity,
+        "attacker" | "direct_attacker" => c.entity.and_then(|e| attacker_of(g, e)),
+        "attacking_player" => c
+            .entity
+            .and_then(|e| attacker_of(g, e))
+            .filter(|att| g.by_eid.contains_key(att)),
+        _ => None,
+    }
+}
+
+/// Evaluates Vanilla 26.3 `LevelBasedValue` (`constant`, `linear`, `clamped`, `fraction`,
+/// `levels_squared`, `exponent`, `lookup`) at `level`.
+fn eval_level_based_value(tag: &Tag, level: i32, depth: usize) -> Result<f64, String> {
+    if depth >= 32 {
+        return Err("LevelBasedValue nesting too deep".into());
+    }
+    if let Some(v) = num_of(tag) {
+        return Ok(v);
+    }
+    let Tag::Compound(_) = tag else {
+        return Err("Invalid LevelBasedValue".into());
+    };
+    let ty = tag
+        .get("type")
+        .and_then(|t| t.as_str())
+        .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
+        .unwrap_or("linear");
+    match ty {
+        "constant" => Ok(tag.get("value").and_then(num_of).unwrap_or(0.0)),
+        "linear" => {
+            let base = tag.get("base").and_then(num_of).unwrap_or(0.0);
+            let per_lvl = tag.get("per_level_above_first").and_then(num_of).unwrap_or(0.0);
+            Ok(base + per_lvl * ((level - 1) as f64))
+        }
+        "clamped" => {
+            let inner = tag.get("value").ok_or_else(|| "Missing clamped value".to_string())?;
+            let v = eval_level_based_value(inner, level, depth + 1)?;
+            let lo = tag.get("min").and_then(num_of).unwrap_or(f64::NEG_INFINITY);
+            let hi = tag.get("max").and_then(num_of).unwrap_or(f64::INFINITY);
+            Ok(v.clamp(lo, hi))
+        }
+        "fraction" => {
+            let num_t = tag.get("numerator").ok_or_else(|| "Missing fraction numerator".to_string())?;
+            let den_t = tag.get("denominator").ok_or_else(|| "Missing fraction denominator".to_string())?;
+            let den = eval_level_based_value(den_t, level, depth + 1)?;
+            if den == 0.0 {
+                Ok(0.0)
+            } else {
+                Ok(eval_level_based_value(num_t, level, depth + 1)? / den)
+            }
+        }
+        "levels_squared" => {
+            let added = tag.get("added").and_then(num_of).unwrap_or(0.0);
+            Ok(((level as f64) * (level as f64)) + added)
+        }
+        "exponent" => {
+            let base_t = tag.get("base").ok_or_else(|| "Missing exponent base".to_string())?;
+            let pow_t = tag.get("power").ok_or_else(|| "Missing exponent power".to_string())?;
+            let base = eval_level_based_value(base_t, level, depth + 1)?;
+            let pow = eval_level_based_value(pow_t, level, depth + 1)?;
+            Ok(base.powf(pow))
+        }
+        "lookup" => {
+            let Tag::List(values) = tag.get("values").ok_or_else(|| "Missing lookup values".to_string())? else {
+                return Err("'values' must be a list".into());
+            };
+            if level >= 1 && (level as usize) <= values.len() {
+                Ok(values[(level - 1) as usize].as_double().or_else(|| num_of(&values[(level - 1) as usize])).unwrap_or(0.0))
+            } else if let Some(fb) = tag.get("fallback") {
+                eval_level_based_value(fb, level, depth + 1)
+            } else {
+                Ok(0.0)
+            }
+        }
+        other => Err(format!("Unsupported LevelBasedValue '{other}'")),
     }
 }
 
@@ -140,17 +288,27 @@ fn eval_provider(g: &Game, c: &mut ComputeCtx, tag: &Tag, int_mode: bool, depth:
             let scale = tag.get("scale").and_then(num_of).unwrap_or(1.0);
             let holder = match tag.get("target") {
                 Some(Tag::String(s)) => match s.as_str() {
-                    "this" | "attacker" | "direct_attacker" | "attacking_player" => c.entity.map(|e| select::scoreboard_name(g, e)),
+                    "this" | "attacker" | "direct_attacker" | "attacking_player" => {
+                        resolve_context_target(g, c, s.as_str()).map(|e| select::scoreboard_name(g, e))
+                    }
                     fixed => Some(fixed.to_string()),
                 },
                 Some(Tag::Compound(f)) => {
                     let target_ty = f.iter().find(|(k, _)| k == "type").and_then(|(_, v)| v.as_str()).unwrap_or("");
                     match target_ty.strip_prefix("minecraft:").unwrap_or(target_ty) {
                         "fixed" => f.iter().find(|(k, _)| k == "name").and_then(|(_, v)| v.as_str()).map(str::to_string),
-                        _ => c.entity.map(|e| select::scoreboard_name(g, e)),
+                        "context" => {
+                            let ctx_target = f
+                                .iter()
+                                .find(|(k, _)| k == "target")
+                                .and_then(|(_, v)| v.as_str())
+                                .unwrap_or("this");
+                            resolve_context_target(g, c, ctx_target).map(|e| select::scoreboard_name(g, e))
+                        }
+                        _ => resolve_context_target(g, c, "this").map(|e| select::scoreboard_name(g, e)),
                     }
                 }
-                _ => c.entity.map(|e| select::scoreboard_name(g, e)),
+                _ => resolve_context_target(g, c, "this").map(|e| select::scoreboard_name(g, e)),
             };
             let val = holder
                 .and_then(|h| crate::game::cmd::commands::scoreboard::score(g, &h, obj))
@@ -176,16 +334,37 @@ fn eval_provider(g: &Game, c: &mut ComputeCtx, tag: &Tag, int_mode: bool, depth:
         }
         "enchantment_level" => {
             let amt = tag.get("amount").ok_or_else(|| "Missing amount".to_string())?;
-            if let Some(v) = num_of(amt) {
-                return Ok(v);
-            }
-            if let Tag::Compound(_) = amt {
-                let base = amt.get("base").and_then(num_of).unwrap_or(0.0);
-                let per_lvl = amt.get("per_level_above_first").and_then(num_of).unwrap_or(0.0);
-                // Context enchantment level defaults to 1 when not triggered by an enchantment effect.
-                return Ok(base + per_lvl * 0.0);
-            }
-            Ok(0.0)
+            let lvl = c.context_enchantment_level(g, tag);
+            let v = eval_level_based_value(amt, lvl, depth + 1)?;
+            Ok(if int_mode { v.floor() } else { v })
+        }
+        "block_entity" => {
+            let path_str = match tag.get("path") {
+                Some(Tag::String(s)) => s.as_str(),
+                _ => return Err("Missing block_entity path".into()),
+            };
+            let root = c
+                .block
+                .as_ref()
+                .and_then(|(_, _, _, be)| be.clone())
+                .unwrap_or_else(Tag::compound);
+            let path = nbt_path::parse(&mut Reader::new(path_str)).map_err(|_| "Invalid NBT path".to_string())?;
+            let found = path.get(&root).unwrap_or_default();
+            let v = found.first().and_then(num_of).unwrap_or(0.0);
+            Ok(if int_mode { v.floor() } else { v })
+        }
+        "block_state" => {
+            let prop = match tag.get("property") {
+                Some(Tag::String(s)) => s.as_str(),
+                _ => return Err("Missing block_state property".into()),
+            };
+            let v = c
+                .block
+                .as_ref()
+                .and_then(|(_, _, st, _)| rine_data::get().blocks.get_prop(*st, prop))
+                .and_then(|val| val.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            Ok(if int_mode { v.floor() } else { v })
         }
         "sum" => {
             let Tag::List(items) = tag.get("summands").ok_or_else(|| "Missing summands".to_string())? else {

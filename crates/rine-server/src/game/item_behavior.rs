@@ -61,7 +61,7 @@ pub fn apply_consume_effects(
                     let Some(edef) = crate::potion::effect_def(m.effect_id) else { continue };
                     match m.effect_id {
                         crate::potion::EFF_INSTANT_HEALTH => {
-                            let heal = (4 << (m.amplifier as u32).min(4)) as f32;
+                            let heal = 4i32.wrapping_shl(m.amplifier as u32).max(0) as f32;
                             let max_hp = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_MAX_HEALTH) as f32;
                             if let Some(p) = g.player(slot) {
                                 p.health = (p.health + heal).min(max_hp);
@@ -70,11 +70,11 @@ pub fn apply_consume_effects(
                             }
                         }
                         crate::potion::EFF_INSTANT_DAMAGE => {
-                            let dmg = (6 << (m.amplifier as u32).min(4)) as f32;
+                            let dmg = 6i32.wrapping_shl(m.amplifier as u32).max(0) as f32;
                             super::interact::damage(g, slot, dmg, "magic");
                         }
                         crate::potion::EFF_SATURATION => {
-                            super::survival::eat_block(g, slot, m.amplifier + 1, 1.0);
+                            super::survival::feed_player(g, slot, m.amplifier + 1, 1.0);
                         }
                         _ => {
                             let eff = super::cmd::commands::effect::Effect::new(
@@ -228,56 +228,60 @@ pub fn try_block_attack(
     if wear > 0 {
         super::durability::wear(g, slot, shield_slot, wear);
     }
+    let mut shield_disabled = false;
     if let Some((att_eid, from)) = attacker {
         if !crate::combat_data::is_projectile(cause) {
-            if let Some(&att_slot) = g.by_eid.get(&att_eid) {
-                let disable_secs = g.players[att_slot].as_ref().map_or(0.0, |ap| {
+            let disable_secs = if let Some(&att_slot) = g.by_eid.get(&att_eid) {
+                let s = g.players[att_slot].as_ref().map_or(0.0, |ap| {
                     let w = ap.inv.hotbar(ap.held);
-                    weapon_disable_blocking_seconds(w.patch.as_deref()).unwrap_or_else(|| {
-                        if crate::combat_data::item(w.item).disables_shield() { 5.0 } else { 0.0 }
-                    })
+                    weapon_disable_blocking_seconds(w.patch.as_deref()).unwrap_or_else(|| if crate::combat_data::item(w.item).disables_shield() { 5.0 } else { 0.0 })
                 });
-                let disable_ticks = match &ba_ov {
-                    ComponentOverride::Custom(ba) => ba.disable_blocking_for_ticks(disable_secs),
-                    ComponentOverride::Default => (disable_secs * 20.0).round() as u32,
-                    ComponentOverride::Removed => 0,
-                };
-                if disable_ticks > 0 {
-                    let tick_now = g.tick;
-                    if super::survival::disable_shield_state(slot, eid, tick_now, disable_ticks) {
-                        super::survival::release_use_item(g, slot);
-                    }
-                    if let Some(dp) = g.player(slot) {
-                        add_item_cooldown(dp, &shield_stack, tick_now, disable_ticks);
-                    }
-                    let dis_snd = match &ba_ov {
-                        ComponentOverride::Custom(ba) => ba.disable_sound.as_deref(),
-                        ComponentOverride::Default => Some(super::survival::SHIELD_DISABLE_SOUND),
-                        ComponentOverride::Removed => None,
-                    };
-                    if let Some(snd) = dis_snd {
-                        super::track::sound_near(g, snd, 7, ppos, 0.8, 0.9, None);
-                    }
-                }
                 if let Some(ap) = g.players[att_slot].as_mut() {
                     knock_player(ap, 0.5, ppos[0] - from[0], ppos[2] - from[2]);
                     let (ae, m) = (ap.eid, ap.vel);
                     ap.send(out::entity_motion(ae, m[0], m[1], m[2]));
                 }
+                s
             } else if let Some(midx) = g.entities.slot_of(att_eid) {
                 let e = &mut g.entities.list[midx];
                 if !e.removed {
-                    let on_g = e.on_ground;
-                    let mut v = e.vel;
-                    if let entity::Kind::Mob(mob) = &mut e.kind {
+                    let (on_g, ty, mut v) = (e.on_ground, e.ty, e.vel);
+                    let mname = rine_data::get().entities.get(ty as u32).map_or("", |ei| ei.name.as_str());
+                    let s = if let entity::Kind::Mob(mob) = &mut e.kind {
+                        let s = if mname == "warden" { 5.0 } else if let Some(w) = mob.equip.as_deref().map(|eq| eq.mainhand()).filter(|w| !w.is_empty()) {
+                            weapon_disable_blocking_seconds(w.patch.as_deref()).unwrap_or_else(|| if crate::combat_data::item(w.item).disables_shield() { 5.0 } else { 0.0 })
+                        } else if matches!(mname, "vindicator" | "piglin_brute") { 5.0 } else { 0.0 };
                         entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.5, ppos[0] - from[0], ppos[2] - from[2]);
                         e.vel = v;
                         g.entities.extra.push((att_eid, out::frame(out::entity_motion(att_eid, v[0], v[1], v[2]))));
-                    }
-                }
+                        s
+                    } else { 0.0 };
+                    s
+                } else { 0.0 }
+            } else { 0.0 };
+            let disable_ticks = match &ba_ov {
+                ComponentOverride::Custom(ba) => ba.disable_blocking_for_ticks(disable_secs),
+                ComponentOverride::Default => (disable_secs * 20.0).round() as u32,
+                ComponentOverride::Removed => 0,
+            };
+            if disable_ticks > 0 {
+                shield_disabled = true;
+                let tick_now = g.tick;
+                let _ = super::survival::disable_shield_state(slot, eid, tick_now, disable_ticks);
+                super::survival::set_living_flags(g, slot, 0);
+                if let Some(dp) = g.player(slot) { add_item_cooldown(dp, &shield_stack, tick_now, disable_ticks); }
+                let dis_snd = match &ba_ov {
+                    ComponentOverride::Custom(ba) => ba.disable_sound.as_deref(),
+                    ComponentOverride::Default => Some(super::survival::SHIELD_DISABLE_SOUND),
+                    ComponentOverride::Removed => None,
+                };
+                if let Some(snd) = dis_snd { super::track::sound_near(g, snd, 7, ppos, 0.8, 0.9, None); }
             }
         }
     }
+    let shield_ev = out::frame(out::entity_event(eid, if shield_disabled { 30 } else { 29 }));
+    if let Some(dp) = g.player(slot) { dp.out.push(shield_ev.clone()); }
+    super::track::send_to_trackers(g, eid, &shield_ev);
     let rem = (amount - blocked_dmg).max(0.0);
     if rem <= 0.0 {
         g.check_entity_hurt_player_advancements(slot, true, crate::combat_data::is_projectile(cause));
@@ -488,7 +492,7 @@ pub fn finish_consume_stack(
             let Some(edef) = crate::potion::effect_def(pe.effect) else { continue };
             match pe.effect {
                 crate::potion::EFF_INSTANT_HEALTH => {
-                    let heal = (4 << pe.amplifier.min(4)) as f32;
+                    let heal = 4i32.wrapping_shl(pe.amplifier as u32).max(0) as f32;
                     let max_hp = g.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_MAX_HEALTH) as f32;
                     if let Some(p) = g.player(slot) {
                         p.health = (p.health + heal).min(max_hp);
@@ -497,11 +501,11 @@ pub fn finish_consume_stack(
                     }
                 }
                 crate::potion::EFF_INSTANT_DAMAGE => {
-                    let dmg = (6 << pe.amplifier.min(4)) as f32;
+                    let dmg = 6i32.wrapping_shl(pe.amplifier as u32).max(0) as f32;
                     super::interact::damage(g, slot, dmg, "magic");
                 }
                 crate::potion::EFF_SATURATION => {
-                    super::survival::eat_block(g, slot, pe.amplifier as i32 + 1, 1.0);
+                    super::survival::feed_player(g, slot, pe.amplifier as i32 + 1, 1.0);
                 }
                 _ => {
                     let eff = super::cmd::commands::effect::Effect::new(
@@ -1055,7 +1059,7 @@ pub fn mob_visibility_factor(helmet: &Stack, targeting_mob: &str) -> f32 {
 pub fn frost_walker_tick(g: &mut Game, slot: usize) -> usize {
     static IDS: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
     let Some((eid, dim, pos, lvl)) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| {
-        if !p.on_ground || p.inv.slots[8].is_empty() { return None; }
+        if !p.on_ground || p.flying || p.inv.slots[8].is_empty() { return None; }
         let lvl = crate::item_use::enchantment_level(&p.inv.slots[8], "frost_walker") as i32;
         (lvl > 0).then_some((p.eid, p.dim, p.pos, lvl))
     }) else {
@@ -1068,6 +1072,7 @@ pub fn frost_walker_tick(g: &mut Game, slot: usize) -> usize {
         (blocks.with_prop(w, "level", "0").unwrap_or(w), blocks.default_state("minecraft:frosted_ice"))
     });
     if frosted_ice == 0 { return 0; }
+    let fi_blk = blocks.state(frosted_ice).block;
     let radius = (2 + lvl).min(16);
     let r_sq = radius * radius;
     let (cx, cy, cz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
@@ -1084,8 +1089,9 @@ pub fn frost_walker_tick(g: &mut Game, slot: usize) -> usize {
             let bp = rine_protocol::BlockPos::new(bx, cy - 1, bz);
             g.dim_world_mut(dim).set_block(bp, frosted_ice);
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            let melt_delay = 60 + ((seed >> 32) % 61) as u32;
-            if dim == rine_world::DimensionId::Overworld { super::redstone::schedule_tick(g, bp, melt_delay, 0); }
+            let melt_due = g.tick + 60 + ((seed >> 32) % 61);
+            g.dim_world_mut(dim).redstone.schedule_at(bp, fi_blk, melt_due, 0);
+            super::blocks::sculk::emit_block_event(g, dim, super::blocks::sculk::GameEvent::BlockPlace, bp, super::blocks::sculk::EventContext::from_block(frosted_ice));
             frozen += 1;
         }
     }
@@ -1104,7 +1110,6 @@ pub fn frost_walker_immune_to_magma(boots: &Stack) -> bool {
 pub fn soul_speed_tick(g: &mut Game, slot: usize, moved_block: bool) -> bool {
     use super::cmd::commands::effect;
     const MOD_ID: &str = "minecraft:enchantment.soul_speed";
-    const ATTR_MOVEMENT_EFFICIENCY: usize = 17;
     static SOUL_IDS: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
     let Some((eid, dim, pos, on_ground, flying, lvl)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
         let lvl = if p.inv.slots[8].is_empty() { 0 } else { crate::item_use::enchantment_level(&p.inv.slots[8], "soul_speed") as i32 };
@@ -1127,23 +1132,29 @@ pub fn soul_speed_tick(g: &mut Game, slot: usize, moved_block: bool) -> bool {
     if active {
         let bonus = 0.0405 + 0.0105 * (lvl - 1) as f64;
         let d1 = g.cs.effect.set_transient_mod(eid, effect::ATTR_MOVEMENT_SPEED, MOD_ID, Some(bonus), 0);
-        let d2 = g.cs.effect.set_transient_mod(eid, ATTR_MOVEMENT_EFFICIENCY, MOD_ID, Some(1.0), 0);
+        let d2 = g.cs.effect.set_transient_mod(eid, effect::ATTR_MOVEMENT_EFFICIENCY, MOD_ID, Some(1.0), 0);
         if d1 { effect::sync_attr(g, eid, effect::ATTR_MOVEMENT_SPEED); }
-        if d2 { effect::sync_attr(g, eid, ATTR_MOVEMENT_EFFICIENCY); }
+        if d2 { effect::sync_attr(g, eid, effect::ATTR_MOVEMENT_EFFICIENCY); }
         if moved_block && on_ground {
             let seed = g.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
             if entity::rand_f64(seed) < 0.04 { super::durability::wear(g, slot, 8, 1); }
-            if g.tick % 5 == 0 && entity::rand_f64(seed ^ 0x5555) < 0.35 {
-                super::track::sound_near_dim(g, dim, "minecraft:particle.soul_escape", super::survival::SOUND_PLAYERS, pos, 0.6, 0.8, None);
+            if g.tick % 5 == 0 {
+                if let Some(pid) = rine_data::get().registries.id("minecraft:particle_type", "soul") {
+                    let pf = out::frame(out::level_particles(pid, false, [pos[0], pos[1] + 0.1, pos[2]], [0.2, 0.0, 0.2], 0.1, 1));
+                    super::track::send_near_dim(g, dim, pos, 32.0, None, &pf);
+                }
+                if entity::rand_f64(seed ^ 0x5555) < 0.35 {
+                    super::track::sound_near_dim(g, dim, "minecraft:particle.soul_escape", super::survival::SOUND_PLAYERS, pos, 0.6, 0.8, None);
+                }
             }
         }
         true
     } else {
         if should_clear {
             let d1 = g.cs.effect.set_transient_mod(eid, effect::ATTR_MOVEMENT_SPEED, MOD_ID, None, 0);
-            let d2 = g.cs.effect.set_transient_mod(eid, ATTR_MOVEMENT_EFFICIENCY, MOD_ID, None, 0);
+            let d2 = g.cs.effect.set_transient_mod(eid, effect::ATTR_MOVEMENT_EFFICIENCY, MOD_ID, None, 0);
             if d1 { effect::sync_attr(g, eid, effect::ATTR_MOVEMENT_SPEED); }
-            if d2 { effect::sync_attr(g, eid, ATTR_MOVEMENT_EFFICIENCY); }
+            if d2 { effect::sync_attr(g, eid, effect::ATTR_MOVEMENT_EFFICIENCY); }
         }
         false
     }

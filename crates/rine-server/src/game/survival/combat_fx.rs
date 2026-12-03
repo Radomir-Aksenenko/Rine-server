@@ -1103,6 +1103,36 @@ fn collect_spear_targets(
     (players, mobs)
 }
 
+/// Dismounts `target_eid` from its current vehicle (`Entity.stopRiding`), broadcasting `C_SET_PASSENGERS`.
+fn dismount_entity(g: &mut Game, target_eid: i32) -> bool {
+    let Some((veh_eid, _)) = super::anticheat::ridden_vehicle_of(g, target_eid) else {
+        return false;
+    };
+    let remaining = if let Some(ps) = g.entities.passengers.get_mut(&veh_eid) {
+        ps.retain(|&id| id != target_eid);
+        let rem = ps.clone();
+        if ps.is_empty() {
+            g.entities.passengers.remove(&veh_eid);
+        }
+        rem
+    } else {
+        return false;
+    };
+    let pkt = out::frame(super::anticheat::encode_set_passengers(veh_eid, &remaining));
+    if let Some(&pslot) = g.by_eid.get(&target_eid) {
+        let dim_pos = g.players.get(pslot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.pos));
+        if let Some(p) = g.player(pslot) {
+            p.out.push(pkt.clone());
+        }
+        if let Some((dim, pos)) = dim_pos {
+            let ctx = super::super::blocks::sculk::EventContext::from_player(g, pslot, None);
+            super::super::blocks::sculk::emit_game_event(g, dim, super::super::blocks::sculk::GameEvent::EntityDismount, pos, ctx);
+        }
+    }
+    track::send_to_trackers(g, veh_eid, &pkt);
+    true
+}
+
 /// Vanilla 26.3 `PiercingWeapon.attack` + `Enchantments.LUNGE`: multi-target jab along look ray with `DamageTypes.SPEAR`.
 pub(crate) fn piercing_spear_attack(g: &mut Game, slot: usize, weapon_stack: &crate::stack::Stack) -> bool {
     let Some((aeid, aname, adim, apos, eye, ayaw, apitch, ticks, creative, food, fall_flying, on_water)) =
@@ -1130,9 +1160,10 @@ pub(crate) fn piercing_spear_attack(g: &mut Game, slot: usize, weapon_stack: &cr
     let scale = ((ticks as f32 + 0.5) / delay).clamp(0.0, 1.0);
     let scaled_base = base_dmg * (0.2 + scale * scale * 0.8);
     let ench = crate::combat_data::stack_enchants(weapon_stack);
-    let (deals_kb, atk_snd, hit_snd) = match weapon_stack.piercing_weapon() {
+    let (deals_kb, dismounts, atk_snd, hit_snd) = match weapon_stack.piercing_weapon() {
         crate::components::item_behavior::ComponentOverride::Custom(pw) => (
             pw.deals_knockback,
+            pw.dismounts,
             pw.sound.unwrap_or_else(|| "minecraft:item.spear.attack".to_string()),
             pw.hit_sound.unwrap_or_else(|| "minecraft:item.spear.hit".to_string()),
         ),
@@ -1140,6 +1171,7 @@ pub(crate) fn piercing_spear_attack(g: &mut Game, slot: usize, weapon_stack: &cr
             let wood = crate::combat_data::spear_defaults(weapon_stack.item).is_some_and(|d| d.is_wood);
             (
                 true,
+                false,
                 if wood { "minecraft:item.spear_wood.attack" } else { "minecraft:item.spear.attack" }.to_string(),
                 if wood { "minecraft:item.spear_wood.hit" } else { "minecraft:item.spear.hit" }.to_string(),
             )
@@ -1153,9 +1185,14 @@ pub(crate) fn piercing_spear_attack(g: &mut Game, slot: usize, weapon_stack: &cr
     let mut hit_count = 0i32;
     let (kx, kz) = (yr.sin(), -yr.cos());
     for ps in hit_players {
+        let Some(teid) = g.players.get(ps).and_then(|o| o.as_ref()).map(|p| p.eid) else { continue };
         let dmg = scaled_base + scale * crate::combat_data::melee_enchant_bonus(ench, 0);
-        if interact::damage_with_source(g, ps, dmg, "spear", Some(aeid), Some(aeid), Some(apos)) {
+        let dealt = interact::damage_with_source(g, ps, dmg, "spear", Some(aeid), Some(aeid), Some(apos));
+        let dismounted = dismounts && dismount_entity(g, teid);
+        if dealt || dismounted {
             hit_count += 1;
+        }
+        if dealt {
             if deals_kb {
                 if let Some(v) = g.players[ps].as_mut() {
                     let kb_res = g.cs.effect.attr_value(v.eid, super::super::cmd::commands::effect::ATTR_KNOCKBACK_RES);
@@ -1203,14 +1240,15 @@ pub(crate) fn piercing_spear_attack(g: &mut Game, slot: usize, weapon_stack: &cr
             e.vel = v;
             (res, p, mob.rng, on_fire, slime_sz)
         };
-        if !res.applied { continue; }
+        let dismounted = dismounts && dismount_entity(g, mid);
+        if !res.applied && !dismounted { continue; }
         hit_count += 1;
-        if res.took_full {
+        if res.applied && res.took_full {
             interact::broadcast_entity_damage(g, mid, "spear", Some(aeid));
             let v = g.entities.list[idx].vel;
             g.entities.extra.push((mid, out::frame(out::entity_motion(mid, v[0], v[1], v[2]))));
         }
-        if res.died {
+        if res.applied && res.died {
             entity::ai::effects::handle_mob_death_with_looting(g, mid, mty, mpos, &mut rng_seed, on_fire, true, slime_sz, ench.looting() as i32);
             interact::record_player_mob_kill(g, slot, mid, mty);
             g.check_kill_advancements(slot, mty);
@@ -1266,12 +1304,13 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
         return;
     };
     let now = g.tick;
-    let (delay, cd, dmg_mult, dmg_cond, kb_cond, hit_snd) = match stack.kinetic_weapon() {
+    let (delay, cd, dmg_mult, dismount_cond, dmg_cond, kb_cond, hit_snd) = match stack.kinetic_weapon() {
         crate::components::item_behavior::ComponentOverride::Removed => return,
         crate::components::item_behavior::ComponentOverride::Custom(kw) => (
             kw.delay_ticks,
             kw.contact_cooldown_ticks.max(1) as u64,
             kw.damage_multiplier,
+            kw.dismount_conditions,
             kw.damage_conditions,
             kw.knockback_conditions,
             kw.hit_sound.unwrap_or_else(|| "minecraft:item.spear.hit".to_string()),
@@ -1282,6 +1321,11 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
                 def.delay_ticks,
                 def.contact_cooldown_ticks as u64,
                 def.damage_multiplier,
+                Some(crate::components::specs::KineticConditionSpec {
+                    max_duration_ticks: def.dismount_max_ticks,
+                    min_speed: def.dismount_min_speed,
+                    min_relative_speed: 0.0,
+                }),
                 Some(crate::components::specs::KineticConditionSpec {
                     max_duration_ticks: def.damage_max_ticks,
                     min_speed: 0.0,
@@ -1306,7 +1350,8 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
     let att_speed = (avel[0] * dir[0] + avel[1] * dir[1] + avel[2] * dir[2]) * 20.0;
     let (min_r, max_r, margin) = spear_attack_range(&stack, creative);
     let (hit_players, hit_mobs) = collect_spear_targets(g, slot, aeid, &aname, adim, eye, dir, min_r, max_r, margin);
-    let base_dmg = g.cs.effect.attr_value(aeid, super::super::cmd::commands::effect::ATTR_ATTACK_DAMAGE) as f32;
+    // Vanilla `KineticWeapon.java:110,134`: uses unmodified `getAttributeBaseValue(Attributes.ATTACK_DAMAGE)`.
+    let base_dmg = g.cs.effect.attr_base_value(aeid, super::super::cmd::commands::effect::ATTR_ATTACK_DAMAGE) as f32;
     let ench = crate::combat_data::stack_enchants(&stack);
     let mut affected = false;
 
@@ -1318,9 +1363,10 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
         if recently { continue; }
         let tgt_speed = (tvel[0] * dir[0] + tvel[1] * dir[1] + tvel[2] * dir[2]) * 20.0;
         let rel_speed = (att_speed - tgt_speed).max(0.0);
+        let deals_dismount = dismount_cond.is_some_and(|c| c.test(ticks_used, att_speed, rel_speed, 1.0));
         let deals_dmg = dmg_cond.is_some_and(|c| c.test(ticks_used, att_speed, rel_speed, 1.0));
         let deals_kb = kb_cond.is_some_and(|c| c.test(ticks_used, att_speed, rel_speed, 1.0));
-        if !deals_dmg && !deals_kb { continue; }
+        if !deals_dismount && !deals_dmg && !deals_kb { continue; }
         SPEAR_STABS.with(|m| m.borrow_mut().entry(aeid).or_default().push((teid, now)));
         let dmg = if deals_dmg { crate::combat_data::spear_kinetic_damage(base_dmg, rel_speed, dmg_mult) + crate::combat_data::melee_enchant_bonus(ench, 0) } else { 0.0 };
         if deals_dmg && interact::damage_with_source(g, ps, dmg, "spear", Some(aeid), Some(aeid), Some(apos)) {
@@ -1332,6 +1378,9 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
                 let (peid, m) = (p.eid, p.vel);
                 p.send(out::entity_motion(peid, m[0], m[1], m[2]));
             }
+            affected = true;
+        }
+        if deals_dismount && dismount_entity(g, teid) {
             affected = true;
         }
     }
@@ -1348,9 +1397,10 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
         if recently { continue; }
         let tgt_speed = (mvel[0] * dir[0] + mvel[1] * dir[1] + mvel[2] * dir[2]) * 20.0;
         let rel_speed = (att_speed - tgt_speed).max(0.0);
+        let deals_dismount = dismount_cond.is_some_and(|c| c.test(ticks_used, att_speed, rel_speed, 1.0));
         let deals_dmg = dmg_cond.is_some_and(|c| c.test(ticks_used, att_speed, rel_speed, 1.0));
         let deals_kb = kb_cond.is_some_and(|c| c.test(ticks_used, att_speed, rel_speed, 1.0));
-        if !deals_dmg && !deals_kb { continue; }
+        if !deals_dismount && !deals_dmg && !deals_kb { continue; }
         SPEAR_STABS.with(|m| m.borrow_mut().entry(aeid).or_default().push((mid, now)));
         let vuln = crate::combat_data::entity_vuln(mty);
         let dmg = if deals_dmg { crate::combat_data::spear_kinetic_damage(base_dmg, rel_speed, dmg_mult) + crate::combat_data::melee_enchant_bonus(ench, vuln) } else { 0.0 };
@@ -1364,22 +1414,23 @@ pub(crate) fn tick_kinetic_spear(g: &mut Game, slot: usize, inv_slot: usize, ela
             let res = if deals_dmg {
                 entity::ai::hurt_mob_with_breach(mob, p, &mut v, on_g, invuln, dmg, "spear", Some(slot), Some(apos), now, ench.breach())
             } else {
-                entity::ai::HurtMobResult { applied: true, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: v }
+                entity::ai::HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: v }
             };
-            if res.applied && deals_kb {
+            if deals_kb {
                 entity::ai::knock_mob_dir(mob, &mut v, on_g, 0.5, yr.sin(), -yr.cos());
             }
             e.vel = v;
             (res, p, mob.rng, on_fire, slime_sz)
         };
-        if !res.applied { continue; }
+        let dismounted = deals_dismount && dismount_entity(g, mid);
+        if !res.applied && !deals_kb && !dismounted { continue; }
         affected = true;
-        if res.took_full {
+        if res.applied && res.took_full {
             interact::broadcast_entity_damage(g, mid, "spear", Some(aeid));
             let v = g.entities.list[idx].vel;
             g.entities.extra.push((mid, out::frame(out::entity_motion(mid, v[0], v[1], v[2]))));
         }
-        if res.died {
+        if res.applied && res.died {
             entity::ai::effects::handle_mob_death_with_looting(g, mid, mty, mpos, &mut rng_seed, on_fire, true, slime_sz, ench.looting() as i32);
             interact::record_player_mob_kill(g, slot, mid, mty);
             g.check_kill_advancements(slot, mty);

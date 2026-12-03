@@ -896,20 +896,29 @@ fn stop(x: &mut Ctx) -> CmdResult<i32> {
 
 fn save_all(x: &mut Ctx, flush: bool) -> CmdResult<i32> {
     x.success(Text::key("commands.save.saving"), false);
-    // background writes; `flush` waits for them below
-    playerdata::save_all(x.g, false);
-    let loaded_chunks: Vec<rine_world::ChunkPos> = x.g.world.chunks.keys().copied().collect();
-    for (cp, tags) in super::super::super::entity_data::snapshot_chunk_entities(&x.g.entities, &x.g.ent_meta, loaded_chunks) {
-        x.g.world.queue_entity_save(cp, tags);
-    }
+    // Persist players, advancements, stats, all 3 dimensions (chunks, entities, POIs),
+    // scoreboards, and world saved data / level.dat.
+    playerdata::save_all(x.g, flush);
+    x.g.save_all_advancements(flush);
+    x.g.save_all_stats(flush);
     if flush {
-        x.g.world.save_all_blocking();
         crate::playerdata::flush();
-        playerdata::save_level_data(x.g, true);
-    } else {
-        x.g.world.save_all();
-        playerdata::save_level_data(x.g, false);
+        crate::usercache::flush();
     }
+    for dim in rine_world::DimensionId::ALL {
+        let loaded_chunks: Vec<rine_world::ChunkPos> = x.g.dim_world(dim).chunks.keys().copied().collect();
+        for (cp, tags) in super::super::super::entity_data::snapshot_chunk_entities_in(&x.g.entities, &x.g.ent_meta, dim, loaded_chunks) {
+            x.g.dim_world_mut(dim).queue_entity_save(cp, tags);
+        }
+        if flush {
+            x.g.dim_world_mut(dim).save_all_blocking();
+        } else {
+            x.g.dim_world_mut(dim).save_all();
+        }
+    }
+    let world_dir = x.g.shared.config.world_dir.clone();
+    super::scoreboard::save(x.g, &world_dir);
+    playerdata::save_level_data(x.g, flush);
     x.success(Text::key("commands.save.success"), true);
     Ok(1)
 }

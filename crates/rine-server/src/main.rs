@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
         online: AtomicUsize::new(0),
         new_players: new_tx,
         wake: wake_tx,
-        config_frames: net::build_config_frames(config.compression_threshold),
+        config_frames: net::build_config_frames_for_world(config.compression_threshold, &config.world_dir),
     });
 
     let running = Arc::new(AtomicBool::new(true));
@@ -68,6 +68,7 @@ fn main() -> anyhow::Result<()> {
         .name("game".into())
         .spawn(move || game.run_with_net(console_rx, net_handles))?;
 
+    let console_wake = shared.wake.clone();
     net_svc.spawn_auxiliary(&rt, &config, shared.wake.clone(), running.clone());
     rt.spawn(async move {
         if let Err(e) = net::listen(shared, net_svc).await {
@@ -84,8 +85,11 @@ fn main() -> anyhow::Result<()> {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let l = line.trim();
-                    if !l.is_empty() && console_tx.send(l.to_string()).is_err() {
-                        break;
+                    if !l.is_empty() {
+                        if console_tx.send(l.to_string()).is_err() {
+                            break;
+                        }
+                        let _ = console_wake.try_send(());
                     }
                 }
             }

@@ -910,6 +910,25 @@ impl ComponentPatch {
         }
     }
 
+    /// Copies added components from `src` whose type id satisfies `filter`.
+    pub fn merge_added_from(&mut self, src: &ComponentPatch, filter: impl Fn(u32) -> bool) {
+        for &(ty, ref val) in &src.added {
+            if filter(ty) {
+                self.set(ty, val.clone());
+            }
+        }
+    }
+
+    /// Applies all added and removed component entries from `src` onto `self`.
+    pub fn apply_patch(&mut self, src: &ComponentPatch) {
+        for &(ty, ref val) in &src.added {
+            self.set(ty, val.clone());
+        }
+        for &ty in &src.removed {
+            self.remove(ty);
+        }
+    }
+
     /// Checks whether every expected component in `self` is identically present on `other`.
     pub fn matches_patch(&self, other: Option<&ComponentPatch>) -> bool {
         let Some(other) = other else {

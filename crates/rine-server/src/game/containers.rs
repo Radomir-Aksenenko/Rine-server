@@ -122,12 +122,22 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     let container = container_items(&st, lay, src, &grid);
     let mut drag = st.drags.remove(&slot).unwrap_or_default();
     let mut fx = Fx::default();
-    let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else { return Ok(()) };
+    let (players, maps) = (&mut g.players, &mut g.maps);
+    let Some(p) = players.get_mut(slot).and_then(|p| p.as_mut()) else { return Ok(()) };
     let mut win = load(&p.inv, lay, &container);
+    if lay == Lay::Table && !map_extend_allowed(&win[0], maps) {
+        win[0] = Stack::EMPTY;
+    }
     let before_win = win.clone();
     let before_cursor = p.inv.cursor.clone();
     let mut cursor = p.inv.cursor.clone();
     apply_click(lay, &mut win, &mut cursor, &mut drag, sslot, button, mode, creative, &mut fx);
+    if lay == Lay::Table && !map_extend_allowed(&win[0], maps) {
+        win[0] = Stack::EMPTY;
+    }
+    if (lay == Lay::Table || lay == Lay::Inv) && !fx.crafted.is_empty() {
+        post_process_crafted_maps(lay, &mut win, &mut cursor, &mut fx, maps);
+    }
     store_inv(&mut p.inv, lay, &win);
     p.inv.cursor = cursor;
     let after = container_of(lay, &win);
@@ -1310,12 +1320,12 @@ pub fn tick(g: &mut Game, runs: bool) {
     }
     changed.clear();
     st.changed_buf = changed;
-    furnace_tick(g, &mut st);
-    brewing_tick(g, &mut st);
-    beacon_tick(g, &mut st);
-    jukebox_tick(g, &mut st);
-    campfire_tick(g, &mut st);
     if runs {
+        furnace_tick(g, &mut st);
+        brewing_tick(g, &mut st);
+        beacon_tick(g, &mut st);
+        jukebox_tick(g, &mut st);
+        campfire_tick(g, &mut st);
         crafter_tick(g, &mut st);
     }
     let invalid_merchants: Vec<usize> = st
@@ -1327,7 +1337,11 @@ pub fn tick(g: &mut Game, runs: bool) {
             let Some(e) = g.entities.get(meid) else {
                 return Some(pslot);
             };
-            let alive = !e.removed && matches!(&e.kind, entity::Kind::Mob(m) if m.health > 0.0 && !m.dead);
+            let alive = !e.removed
+                && match &e.kind {
+                    entity::Kind::Mob(m) => m.health > 0.0 && !m.dead,
+                    _ => true,
+                };
             let d2 = (p.pos[0] - e.pos[0]).powi(2) + (p.pos[1] - e.pos[1]).powi(2) + (p.pos[2] - e.pos[2]).powi(2);
             (!alive || p.dim != e.dim || d2 > 64.0).then_some(pslot)
         })
@@ -3797,15 +3811,14 @@ fn pickup(lay: Lay, win: &mut [Stack], cursor: &mut Stack, w: usize, primary: bo
         return;
     }
     if lay.craft() && is_res {
-        // `AbstractContainerMenu.doClick` + `ResultSlot.remove`: left-click takes full result,
-        // right-click takes `(r.count + 1) / 2` onto an empty cursor and still consumes one craft.
+        // `AbstractContainerMenu.doClick` + `ResultContainer.removeItem` (`ContainerHelper.takeItem`):
+        // both left-click and right-click on an empty cursor take the full result stack.
         let r = win[w].clone();
         if r.is_empty() || !can_pick {
             return;
         }
         if cursor.is_empty() {
-            let amount = if primary { r.count } else { (r.count + 1) / 2 };
-            *cursor = r.with_count(amount);
+            *cursor = r;
         } else if cursor.same_kind(&r) && cursor.count + r.count <= cursor.effective_max_stack() {
             cursor.count += r.count;
         } else {
@@ -4246,12 +4259,25 @@ fn throw_slot(lay: Lay, win: &mut [Stack], w: usize, button: i32, creative: bool
         return;
     }
     let s = win[w].clone();
-    let n = if button == 0 { 1 } else { s.count };
     if lay.craft() && lay.result() == Some(w) {
-        fx.throw.push(s.with_count(n));
+        // `AbstractContainerMenu.doClick` THROW + `ResultContainer.removeItem`:
+        // Q (`button == 0`) drops the full result stack for 1 craft; Ctrl+Q (`button == 1`)
+        // loops crafting & dropping while the output item keeps matching.
+        let first_item = s.item;
+        fx.throw.push(s);
         consume_craft(lay, win, fx);
+        if button == 1 {
+            for _ in 0..99 {
+                if win[w].is_empty() || win[w].item != first_item || !may_pickup(lay, w, &win[w], creative) {
+                    break;
+                }
+                fx.throw.push(win[w].clone());
+                consume_craft(lay, win, fx);
+            }
+        }
         return;
     }
+    let n = if button == 0 { 1 } else { s.count };
     win[w].count -= n;
     norm(&mut win[w]);
     fx.throw.push(s.with_count(n));
@@ -6265,6 +6291,20 @@ pub fn remove_entity_store(eid: i32) -> Vec<Stack> {
     lock_state().entity_stores.remove(&eid).unwrap_or_default()
 }
 
+/// Closes any open screens viewing entity `eid` and removes + returns its stored items.
+pub fn close_and_remove_entity_store(g: &mut Game, eid: i32) -> Vec<Stack> {
+    let mut st = lock_state();
+    let viewers: Vec<usize> = st
+        .open
+        .iter()
+        .filter_map(|(&pslot, o)| (o.src == Src::Entity(eid)).then_some(pslot))
+        .collect();
+    for pslot in viewers {
+        close_open(g, pslot, &mut st, true);
+    }
+    st.entity_stores.remove(&eid).unwrap_or_default()
+}
+
 /// Opens a mount inventory (`HorseInventoryMenu` / `NautilusInventoryMenu` / `C_MOUNT_SCREEN_OPEN`,
 /// packet ID 37) for `mount_eid`.
 pub fn open_mount_inventory(
@@ -6432,9 +6472,82 @@ fn run_place_recipe_stacks(
     true
 }
 
+fn map_extend_allowed(stack: &Stack, maps: &cartography::MapStorage) -> bool {
+    let c = crate::components::ids();
+    if stack.component_nbt(c.map_post_processing) != Some(&rine_protocol::nbt::Tag::Int(cartography::MAP_POST_SCALE)) {
+        return true;
+    }
+    let Some(id) = cartography::map_id_of(stack) else {
+        return false;
+    };
+    maps.get(id).is_some_and(|d| !d.locked && d.scale < cartography::MAX_MAP_SCALE)
+}
+
+fn post_process_crafted_maps(
+    lay: Lay,
+    win: &mut [Stack],
+    cursor: &mut Stack,
+    fx: &mut Fx,
+    maps: &mut cartography::MapStorage,
+) {
+    let c = crate::components::ids();
+    let has_pp = |s: &Stack| !s.is_empty() && s.component_nbt(c.map_post_processing).is_some();
+    if has_pp(cursor) {
+        cartography::on_crafted_post_process(cursor, maps);
+    }
+    for s in &mut fx.throw {
+        if has_pp(s) {
+            cartography::on_crafted_post_process(s, maps);
+        }
+    }
+    for s in &mut fx.give {
+        if has_pp(s) {
+            cartography::on_crafted_post_process(s, maps);
+        }
+    }
+    let inv_range = match lay {
+        Lay::Table => 10..46,
+        Lay::Inv => 9..45,
+        _ => return,
+    };
+    for i in inv_range {
+        if has_pp(&win[i]) {
+            if win[i].count > 1 {
+                let extra = win[i].count - 1;
+                let base = win[i].with_count(1);
+                win[i].count = 1;
+                cartography::on_crafted_post_process(&mut win[i], maps);
+                for _ in 0..extra {
+                    let mut dup = base.clone();
+                    cartography::on_crafted_post_process(&mut dup, maps);
+                    fx.give.push(dup);
+                }
+            } else {
+                cartography::on_crafted_post_process(&mut win[i], maps);
+            }
+        }
+    }
+    let off = lay.offhand();
+    if off < win.len() && has_pp(&win[off]) {
+        cartography::on_crafted_post_process(&mut win[off], maps);
+    }
+}
+
+fn send_ghost_recipe_if_compatible(p: &mut super::player::Player, window: i32, display_id: u32, furnace: bool) {
+    let cat = crate::components::recipe_book::catalog();
+    let Some(entry) = cat.get(display_id) else {
+        return;
+    };
+    let is_furnace = matches!(entry.kind(), crate::components::recipe_book::RecipeDisplayKind::Furnace { .. });
+    if is_furnace == furnace {
+        p.send(entry.encode_ghost_recipe_packet(window, cat.crafting_table_id()));
+    }
+}
+
 /// Handles `ServerboundPlaceRecipePacket` (`S_PLACE_RECIPE`) via Vanilla `ServerPlaceRecipe`:
 /// transfers 1 or max stacks of recipe ingredients from player inventory into the 2x2 inventory
 /// grid (`window == 0`), 3x3 crafting table (`Lay::Table`), or Furnace input slot (`Lay::Furnace`).
+/// Sends `ClientboundPlaceGhostRecipePacket` when ingredients are missing.
 pub fn place_recipe(
     g: &mut Game,
     slot: usize,
@@ -6453,6 +6566,7 @@ pub fn place_recipe(
             p.inv.slots[4].clone(),
         ];
         if !run_place_recipe_stacks(display_id, 2, 2, use_max_items, &mut p.inv.slots[9..45], &mut grid) {
+            send_ghost_recipe_if_compatible(p, window, display_id, false);
             return false;
         }
         for i in 0..4 {
@@ -6476,7 +6590,12 @@ pub fn place_recipe(
                 let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
                     return false;
                 };
-                run_place_recipe_stacks(display_id, 3, 3, use_max_items, &mut p.inv.slots[9..45], &mut grid)
+                if run_place_recipe_stacks(display_id, 3, 3, use_max_items, &mut p.inv.slots[9..45], &mut grid) {
+                    true
+                } else {
+                    send_ghost_recipe_if_compatible(p, window, display_id, false);
+                    false
+                }
             };
             if !placed {
                 return false;
@@ -6486,11 +6605,15 @@ pub fn place_recipe(
             o.state_id = bump(o.state_id);
             let sid = o.state_id;
             let container = o.grid.to_vec();
-            let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
+            let (players, maps) = (&mut g.players, &g.maps);
+            let Some(p) = players.get_mut(slot).and_then(|p| p.as_mut()) else {
                 return false;
             };
             let mut win = load(&p.inv, Lay::Table, &container);
             win[0] = craft_result(3, &container);
+            if !map_extend_allowed(&win[0], maps) {
+                win[0] = Stack::EMPTY;
+            }
             for pk in out::container_content_packets(window, sid, &win[..Lay::Table.size()], &p.inv.cursor) {
                 p.send(pk);
             }
@@ -6503,7 +6626,12 @@ pub fn place_recipe(
                 let Some(p) = g.players.get_mut(slot).and_then(|p| p.as_mut()) else {
                     return false;
                 };
-                run_place_recipe_stacks(display_id, 1, 1, use_max_items, &mut p.inv.slots[9..45], &mut input)
+                if run_place_recipe_stacks(display_id, 1, 1, use_max_items, &mut p.inv.slots[9..45], &mut input) {
+                    true
+                } else {
+                    send_ghost_recipe_if_compatible(p, window, display_id, true);
+                    false
+                }
             };
             if !placed {
                 return false;
@@ -6544,13 +6672,14 @@ pub(super) fn dispense_crafter_in(g: &mut Game, dim: DimensionId, pos: BlockPos,
         let cr = st.crafters.entry(dp).or_insert_with(|| Crafter::new(crafter::triggered_of(state)));
         cr.items().clone()
     };
-    let (result, remainders) = craft_3x3_remainders(&items);
-    if result.is_empty() {
+    let (mut result, remainders) = craft_3x3_remainders(&items);
+    if result.is_empty() || !map_extend_allowed(&result, &g.maps) {
         drop(st);
         let ev = out::frame(out::level_event(crafter::SOUND_FAIL, pos, 0));
         g.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &ev);
         return;
     }
+    cartography::on_crafted_post_process(&mut result, &mut g.maps);
     if let Some(cr) = st.crafters.get_mut(&dp) {
         cr.start_crafting();
     }
@@ -9171,6 +9300,63 @@ mod beacon_tests {
             assert_eq!(cooldown, 8, "partial item-entity suck must set hopper transfer cooldown to 8");
             assert!(g.world.chunks.get(&h_cp).is_some_and(|ch| ch.chunk.dirty), "partial item-entity suck must mark chunk dirty");
             block_removed(&mut g, h_pos, h_st);
+        }
+
+        // 9. Crafting result right-click takes full stack; Q drops full craft; Ctrl+Q loops crafts.
+        {
+            let log = rine_data::get().items.by_name("minecraft:oak_log").unwrap().id;
+            let planks = rine_data::get().items.by_name("minecraft:oak_planks").unwrap().id;
+            let mut win = vec![Stack::EMPTY; Lay::Inv.work_len()];
+            win[1] = Stack::new(log, 3);
+            refresh(Lay::Inv, &mut win);
+            assert_eq!((win[0].item, win[0].count), (planks, 4));
+
+            // Right-click (button=1) with empty cursor takes full 4 planks, not 2
+            let mut cursor = Stack::EMPTY;
+            let mut drag = Drag::default();
+            let mut fx = Fx::default();
+            apply_click(Lay::Inv, &mut win, &mut cursor, &mut drag, 0, 1, 0, false, &mut fx);
+            assert_eq!((cursor.item, cursor.count), (planks, 4), "right-click on result takes full stack");
+            assert_eq!(win[1].count, 2);
+
+            // Q (mode=4, button=0) drops full 4 planks for 1 craft
+            cursor = Stack::EMPTY;
+            fx = Fx::default();
+            apply_click(Lay::Inv, &mut win, &mut cursor, &mut drag, 0, 0, 4, false, &mut fx);
+            assert_eq!(fx.throw.len(), 1);
+            assert_eq!((fx.throw[0].item, fx.throw[0].count), (planks, 4));
+            assert_eq!(win[1].count, 1);
+
+            // Ctrl+Q (mode=4, button=1) loops crafting & dropping all remaining crafts
+            win[1] = Stack::new(log, 3);
+            refresh(Lay::Inv, &mut win);
+            fx = Fx::default();
+            apply_click(Lay::Inv, &mut win, &mut cursor, &mut drag, 0, 1, 4, false, &mut fx);
+            assert_eq!(fx.throw.len(), 3);
+            assert!(fx.throw.iter().all(|s| s.item == planks && s.count == 4));
+            assert!(win[1].is_empty());
+        }
+
+        // 10. Crafting table map extending post-processes map_post_processing -> new scaled map id.
+        {
+            let orig = cartography::create_map_stack(&mut g.maps, 0, 0, 0, true, false, DimensionId::Overworld);
+            let orig_id = cartography::map_id_of(&orig).unwrap();
+            let paper = Stack::new(rine_data::get().items.by_name("minecraft:paper").unwrap().id, 1);
+            let mut win = vec![Stack::EMPTY; Lay::Table.work_len()];
+            for i in 1..=9 {
+                win[i] = if i == 5 { orig.clone() } else { paper.clone() };
+            }
+            refresh(Lay::Table, &mut win);
+            assert!(map_extend_allowed(&win[0], &g.maps));
+            let mut cursor = Stack::EMPTY;
+            let mut drag = Drag::default();
+            let mut fx = Fx::default();
+            apply_click(Lay::Table, &mut win, &mut cursor, &mut drag, 0, 0, 0, false, &mut fx);
+            post_process_crafted_maps(Lay::Table, &mut win, &mut cursor, &mut fx, &mut g.maps);
+            let new_id = cartography::map_id_of(&cursor).expect("post-processed map id");
+            assert_ne!(new_id, orig_id);
+            assert_eq!(g.maps.get(new_id).unwrap().scale, 1);
+            assert!(cursor.component_nbt(crate::components::ids().map_post_processing).is_none());
         }
 
         player_left(&mut g, slot);

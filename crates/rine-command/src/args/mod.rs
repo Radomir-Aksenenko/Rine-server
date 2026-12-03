@@ -87,6 +87,11 @@ impl ParseEnv {
     pub fn selectors_allowed(&self) -> bool {
         self.selectors
     }
+    /// Whether `#tag` exists in `registry` (checks dynamic datapack overlay and static `rine_data`).
+    pub fn has_tag(&self, registry: &str, tag: &str) -> bool {
+        self.dynamic.as_deref().is_some_and(|d| d.has_tag(registry, tag) == Some(true))
+            || rine_data::get().registries.tag(registry, tag).is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,9 +361,9 @@ pub fn parse(ty: &ArgType, r: &mut Reader, env: &ParseEnv) -> CmdResult<Arg> {
         ArgType::Rotation => Arg::Coords(coords::parse_rotation(r)?),
         ArgType::Swizzle => Arg::Swizzle(coords::parse_swizzle(r)?),
         ArgType::BlockState => Arg::Block(Box::new(block::parse_block_state(r)?)),
-        ArgType::BlockPredicate => Arg::BlockPredicate(Box::new(block::parse_block_predicate(r)?)),
+        ArgType::BlockPredicate => Arg::BlockPredicate(Box::new(block::parse_block_predicate(r, env)?)),
         ArgType::ItemStack => Arg::Item(Box::new(item::parse_item_stack(r)?)),
-        ArgType::ItemPredicate => Arg::ItemPredicate(Box::new(item::parse_item_predicate(r)?)),
+        ArgType::ItemPredicate => Arg::ItemPredicate(Box::new(item::parse_item_predicate(r, env)?)),
         ArgType::TeamColor => Arg::Color(misc::parse_team_color(r)?),
         ArgType::HexColor => Arg::HexColor(misc::parse_hex_color(r)?),
         ArgType::Component => Arg::Nbt(Box::new(component::parse_component(r)?)),

@@ -15,7 +15,6 @@ use crate::game::redstone::data::{self, step, DOWN, HORIZONTAL, UP};
 use crate::game::redstone::engine::{self, fl, Lvl, UPDATE_LIMIT};
 use crate::game::redstone::Rs;
 use rine_protocol::BlockPos;
-use rine_world::MAX_Y;
 use std::sync::OnceLock;
 
 struct T {
@@ -261,7 +260,7 @@ fn pitcher_can_grow<L: Lvl>(l: &L, lower: BlockPos, st: u16, new_age: i32) -> bo
     let t = t();
     geti(st, Pr::Age) < 4
         && raw_brightness(l, lower) >= 8
-        && lower.y < MAX_Y
+        && lower.y < l.dim().max_y()
         && (new_age < 3 || {
             let up = l.get(lower.offset(0, 1, 0));
             super::is_air(up) || block_of(up) == t.pitcher

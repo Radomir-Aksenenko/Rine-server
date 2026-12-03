@@ -70,6 +70,7 @@ struct T {
     /// Per block id: true for waxed copper blocks (`HoneycombItem.WAX_OFF_BY_BLOCK`).
     is_waxed: Vec<bool>,
     v_lower: u8,
+    v_left: u8,
     v_right: u8,
 }
 
@@ -92,6 +93,7 @@ fn build() -> T {
         first_state: vec![NONE16; b.states.len()],
         is_waxed: vec![false; nb],
         v_lower: vid("lower"),
+        v_left: vid("left"),
         v_right: vid("right"),
     };
     let copy_props = |src: &BlockInfo, dst: &BlockInfo, s: u16| -> u16 {
@@ -153,6 +155,21 @@ pub fn classify(n: &str) -> Option<Beh> {
     FAMILIES.iter().any(|f| f.contains(&n)).then_some(Beh::Copper)
 }
 
+/// `ChestBlock.getConnectedBlockPos`: partner half of a double copper chest.
+fn chest_partner_pos(t: &T, pos: BlockPos, st: u16) -> Option<BlockPos> {
+    let typ = getv(st, Pr::Type);
+    let facing = crate::game::redstone::data::get(st, crate::game::redstone::data::P::Facing);
+    let d = if typ == t.v_left {
+        crate::game::redstone::data::clockwise(facing)
+    } else if typ == t.v_right {
+        crate::game::redstone::data::counter_clockwise(facing)
+    } else {
+        return None;
+    };
+    let (dx, dy, dz) = crate::game::redstone::data::step(d);
+    Some(pos.offset(dx, dy, dz))
+}
+
 /// `BlockState.randomTick` of the weathering classes: the class gate, then
 /// `ChangeOverTimeBlock.changeOverTime`.
 pub fn random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut Rng) {
@@ -168,6 +185,11 @@ pub fn random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: 
             if getv(st, Pr::Type) == t.v_right || l.chest_viewers(pos) > 0 {
                 return;
             }
+            if let Some(ppos) = chest_partner_pos(t, pos, st) {
+                if l.chest_viewers(ppos) > 0 {
+                    return;
+                }
+            }
         }
     }
     change_over_time(rs, l, st, pos, rng);
@@ -181,7 +203,28 @@ fn change_over_time<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng:
     }
     let t = t();
     if let Some(next) = get_next_state(t, l, st, pos, rng) {
+        let partner = if t.gate[block_of(st) as usize] == Gate::ChestNotRight {
+            chest_partner_pos(t, pos, st).and_then(|ppos| {
+                let pst = l.get(ppos);
+                let expected_typ = if getv(st, Pr::Type) == t.v_left { t.v_right } else { t.v_left };
+                if block_of(pst) == block_of(st)
+                    && getv(pst, Pr::Type) == expected_typ
+                    && crate::game::redstone::data::get(pst, crate::game::redstone::data::P::Facing)
+                        == crate::game::redstone::data::get(st, crate::game::redstone::data::P::Facing)
+                {
+                    let pnext = t.next_state[pst as usize];
+                    (pnext != NONE16).then_some((ppos, pnext))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         engine::set_block(rs, l, pos, next, fl::ALL, UPDATE_LIMIT);
+        if let Some((ppos, pnext)) = partner {
+            engine::set_block(rs, l, ppos, pnext, fl::ALL, UPDATE_LIMIT);
+        }
     }
 }
 

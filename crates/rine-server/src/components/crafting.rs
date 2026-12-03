@@ -22,6 +22,13 @@ pub struct CraftMatch {
     pub book_clone_source: Option<usize>,
 }
 
+/// Map metadata needed by `MapExtendingRecipe.matches` (`scale < 4`, `!locked`).
+#[derive(Clone, Copy, Debug)]
+pub struct MapExtendInfo {
+    pub scale: u8,
+    pub locked: bool,
+}
+
 const EMPTY_TEMPLATE: ItemTemplate = ItemTemplate { item: 0, count: 0, damage: 0, patch: None };
 
 #[inline]
@@ -1258,16 +1265,64 @@ fn match_banner_duplicate(t: &SpecialRecipes, grid: &[ItemTemplate], non_empty: 
     None
 }
 
+fn is_exploration_map(map: &ItemTemplate) -> bool {
+    let c = component_ids();
+    if tpl_is_removed(map, c.map_decorations) {
+        return false;
+    }
+    let Some(Tag::Compound(decs)) = tpl_nbt(map, c.map_decorations) else {
+        return false;
+    };
+    for (_, entry) in decs {
+        if let Some(ty) = entry.get_str("type") {
+            let short = ty.strip_prefix("minecraft:").unwrap_or(ty);
+            let non_exploration = matches!(
+                short,
+                "player"
+                    | "frame"
+                    | "red_marker"
+                    | "blue_marker"
+                    | "player_off_map"
+                    | "player_off_limits"
+            ) || short.starts_with("banner_");
+            if !non_exploration {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Vanilla `MapExtendingRecipe`: 8 paper surrounding a `filled_map` (with `map_id`) in a 3x3 grid;
-/// sets `minecraft:map_post_processing = SCALE (1)`.
-fn match_map_extending(t: &SpecialRecipes, width: usize, grid: &[ItemTemplate], non_empty: usize) -> Option<ItemTemplate> {
+/// validates non-exploration map (and `!locked && scale < 4` when `map_info` is supplied),
+/// and sets `minecraft:map_post_processing = SCALE (1)`.
+fn match_map_extending(
+    t: &SpecialRecipes,
+    width: usize,
+    grid: &[ItemTemplate],
+    non_empty: usize,
+    map_info: Option<&dyn Fn(i32) -> Option<MapExtendInfo>>,
+) -> Option<ItemTemplate> {
     if width != 3 || grid.len() < 9 || non_empty != 9 {
         return None;
     }
     let center = &grid[4];
     let c = component_ids();
-    if is_empty(center) || tpl_is_removed(center, c.map_id) || tpl_nbt(center, c.map_id).is_none() {
+    if is_empty(center) || tpl_is_removed(center, c.map_id) {
         return None;
+    }
+    let map_id = match tpl_nbt(center, c.map_id) {
+        Some(Tag::Int(id)) => *id,
+        _ => return None,
+    };
+    if is_exploration_map(center) {
+        return None;
+    }
+    if let Some(lookup) = map_info {
+        let info = lookup(map_id)?;
+        if info.locked || info.scale >= 4 {
+            return None;
+        }
     }
     for rec in &t.map_extending {
         if !rec.map.contains(center.item) {
@@ -1375,6 +1430,22 @@ pub fn crafting_remainder(item: u32) -> Option<u32> {
 }
 
 pub fn match_special(width: usize, grid: &[ItemTemplate]) -> Option<CraftMatch> {
+    match_special_inner(width, grid, None)
+}
+
+pub fn match_special_with_map(
+    width: usize,
+    grid: &[ItemTemplate],
+    map_info: impl Fn(i32) -> Option<MapExtendInfo>,
+) -> Option<CraftMatch> {
+    match_special_inner(width, grid, Some(&map_info))
+}
+
+fn match_special_inner(
+    width: usize,
+    grid: &[ItemTemplate],
+    map_info: Option<&dyn Fn(i32) -> Option<MapExtendInfo>>,
+) -> Option<CraftMatch> {
     let non_empty = grid.iter().filter(|s| !is_empty(s)).count();
     if non_empty < 2 {
         return None;
@@ -1407,7 +1478,7 @@ pub fn match_special(width: usize, grid: &[ItemTemplate]) -> Option<CraftMatch> 
     if let Some(m) = match_banner_duplicate(t, grid, non_empty) {
         return Some(m);
     }
-    if let Some(res) = match_map_extending(t, width, grid, non_empty) {
+    if let Some(res) = match_map_extending(t, width, grid, non_empty, map_info) {
         return Some(CraftMatch { result: res, book_clone_source: None });
     }
     if let Some(res) = match_shield_decoration(t, grid, non_empty) {
@@ -1756,5 +1827,45 @@ mod tests {
         assert_eq!(crafting_remainder(item_id("minecraft:dragon_breath").unwrap()), Some(bottle));
         assert_eq!(crafting_remainder(item_id("minecraft:diamond").unwrap()), None);
         assert_eq!(crafting_remainder(item_id("minecraft:axolotl_bucket").unwrap()), None);
+    }
+
+    #[test]
+    fn map_extending_rejects_locked_max_scale_and_exploration_maps() {
+        rine_data::init();
+        let c = component_ids();
+        let paper = st("minecraft:paper", 1);
+        let mut map = st("minecraft:filled_map", 1);
+        tpl_set_nbt(&mut map, c.map_id, Tag::Int(5));
+
+        let make_grid = |center: ItemTemplate| {
+            [
+                paper.clone(), paper.clone(), paper.clone(),
+                paper.clone(), center,        paper.clone(),
+                paper.clone(), paper.clone(), paper.clone(),
+            ]
+        };
+
+        // Normal unlocked scale-1 map extends
+        let ok = match_special_with_map(3, &make_grid(map.clone()), |id| {
+            (id == 5).then_some(MapExtendInfo { scale: 1, locked: false })
+        });
+        assert!(ok.is_some());
+        assert_eq!(tpl_nbt(&ok.unwrap().result, c.map_post_processing), Some(&Tag::Int(1)));
+
+        // Scale 4 rejected
+        assert!(match_special_with_map(3, &make_grid(map.clone()), |_| Some(MapExtendInfo { scale: 4, locked: false })).is_none());
+        // Locked rejected
+        assert!(match_special_with_map(3, &make_grid(map.clone()), |_| Some(MapExtendInfo { scale: 0, locked: true })).is_none());
+        // Missing map data rejected
+        assert!(match_special_with_map(3, &make_grid(map.clone()), |_| None).is_none());
+
+        // Exploration map rejected even without map_info
+        let mut exp_map = map.clone();
+        tpl_set_nbt(
+            &mut exp_map,
+            c.map_decorations,
+            Tag::compound().with("+", Tag::compound().with("type", Tag::String("minecraft:mansion".into()))),
+        );
+        assert!(match_special(3, &make_grid(exp_map)).is_none());
     }
 }

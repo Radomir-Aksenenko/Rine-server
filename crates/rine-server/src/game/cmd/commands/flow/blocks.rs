@@ -152,11 +152,9 @@ fn be_at(g: &Game, dim: DimensionId, p: [i32; 3]) -> Option<(u32, Tag)> {
     let (lx, lz, y) = ((p[0] & 15) as u8, (p[2] & 15) as u8, p[1] as i16);
     let be = slot.chunk.block_entities.iter().find(|b| b.x == lx && b.z == lz && b.y == y)?;
     let mut nbt = be.nbt.clone().unwrap_or_else(Tag::compound);
-    if dim == DimensionId::Overworld {
-        let pos = bp(p);
-        if let Some(items) = crate::game::containers::block_items(pos) {
-            crate::game::blockent::put(&mut nbt, "Items", crate::game::blockent::items_tag(&items));
-        }
+    let pos = bp(p);
+    if let Some(items) = crate::game::containers::block_items_in(dim, pos) {
+        crate::game::blockent::put(&mut nbt, "Items", crate::game::blockent::items_tag(&items));
     }
     Some((be.type_id, nbt))
 }
@@ -210,9 +208,7 @@ fn destroy_block(g: &mut Game, dim: DimensionId, p: [i32; 3]) -> bool {
         b.w_bool(false);
     });
     g.send_chunk_viewers_dim(dim, ChunkPos::new(p[0] >> 4, p[2] >> 4), &f);
-    if dim == DimensionId::Overworld {
-        containers::block_removed(g, bp(p), st);
-    }
+    containers::block_removed_in(g, dim, bp(p), st);
     set_state(g, dim, p, new);
     let mut drops = Vec::new();
     loot::block_drops_into(st, 0, &mut drops);
@@ -596,10 +592,27 @@ fn fillbiome_cmd(x: &mut Ctx) -> CmdResult<i32> {
     };
     let registries = &rine_data::get().registries;
     let reg = registries.synced(BIOME_REG);
-    let Some(target) = reg.id(&biome) else {
+    let static_len = reg.entries.len() as u32;
+    let dyn_biomes: Vec<String> = x
+        .g
+        .cs
+        .datapack
+        .dynamic_registries
+        .get(BIOME_REG)
+        .map(|m| {
+            let mut keys: Vec<String> = m.keys().filter(|k| reg.id(k).is_none()).cloned().collect();
+            keys.sort();
+            keys
+        })
+        .unwrap_or_default();
+    let target_id = reg.id(&biome).or_else(|| {
+        let norm = if biome.contains(':') { biome.clone() } else { format!("minecraft:{biome}") };
+        dyn_biomes.iter().position(|k| k == &norm).map(|i| static_len + i as u32)
+    });
+    let Some(target) = target_id else {
         return Err(CmdError::tr("argument.id.invalid", Vec::new()));
     };
-    let target = target as u8;
+    let target = target.min(u32::from(u8::MAX)) as u8;
 
     let from = [quantize(from[0]), quantize(from[1]), quantize(from[2])];
     let to = [quantize(to[0]), quantize(to[1]), quantize(to[2])];
@@ -619,19 +632,25 @@ fn fillbiome_cmd(x: &mut Ctx) -> CmdResult<i32> {
         }
     }
 
-    let passes = |b: u8| -> bool {
-        match &filter {
+    let dp_tags = &g.cs.datapack;
+    let mut passes_cache = [false; 256];
+    for (idx, slot) in passes_cache.iter_mut().enumerate() {
+        *slot = match &filter {
             None => true,
             Some((tag, id)) => {
-                let name = reg.name(u32::from(b)).unwrap_or("");
+                let name = reg
+                    .name(idx as u32)
+                    .or_else(|| (idx as u32).checked_sub(static_len).and_then(|di| dyn_biomes.get(di as usize)).map(String::as_str))
+                    .unwrap_or("");
                 if *tag {
-                    registries.tag_contains(BIOME_REG, id, name)
+                    dp_tags.tag_contains(BIOME_REG, id, name)
                 } else {
                     name == id
                 }
             }
-        }
-    };
+        };
+    }
+    let passes = |b: u8| -> bool { passes_cache[b as usize] };
 
     let min_y = dim.min_y();
     let n_sec = dim.sections();

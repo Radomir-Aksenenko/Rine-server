@@ -1087,13 +1087,18 @@ enum Content {
 /// so the caller can run its other item logic.
 pub fn use_bucket(g: &mut Game, slot: usize, hand: i32) -> bool {
     let ids = ids();
-    let (dim, inv_slot, held, eye, look, creative, sneaking, pos) = {
+    let (dim, inv_slot, held, eye, look, creative, adventure, sneaking, pos) = {
         let Some(p) = g.player(slot) else { return false };
         if p.dead || p.gamemode == 3 {
             return false;
         }
         let inv_slot = if hand == 1 { 45 } else { 36 + p.held as usize };
-        (p.dim, inv_slot, p.inv.slots[inv_slot].clone(), p.eye(), look_dir(p.yaw, p.pitch), p.gamemode == 1, p.sneaking, p.pos)
+        let held = p.inv.slots[inv_slot].clone();
+        let adventure = p.gamemode == 2;
+        if adventure && !held.has_component(crate::components::ids().can_place_on) {
+            return false;
+        }
+        (p.dim, inv_slot, held, p.eye(), look_dir(p.yaw, p.pitch), p.gamemode == 1, adventure, p.sneaking, p.pos)
     };
     let content = if held.item == ids.bucket {
         Content::Empty
@@ -1109,10 +1114,10 @@ pub fn use_bucket(g: &mut Game, slot: usize, hand: i32) -> bool {
         return false;
     };
     match content {
-        Content::Empty => pick_up(g, dim, slot, inv_slot, held, eye, look, pos),
-        Content::Filled(kind) => fill(g, dim, slot, inv_slot, held, kind, None, eye, look, creative, sneaking),
-        Content::PowderSnow => fill_powder_snow(g, dim, slot, inv_slot, held, eye, look, creative),
-        Content::MobBucket(mob) => fill(g, dim, slot, inv_slot, held, Kind::Water, Some(mob), eye, look, creative, sneaking),
+        Content::Empty => pick_up(g, dim, slot, inv_slot, held, eye, look, pos, adventure),
+        Content::Filled(kind) => fill(g, dim, slot, inv_slot, held, kind, None, eye, look, creative, adventure, sneaking),
+        Content::PowderSnow => fill_powder_snow(g, dim, slot, inv_slot, held, eye, look, creative, adventure),
+        Content::MobBucket(mob) => fill(g, dim, slot, inv_slot, held, Kind::Water, Some(mob), eye, look, creative, adventure, sneaking),
     }
     true
 }
@@ -1130,10 +1135,14 @@ fn pickup_result(st: u16) -> Option<(u16, Kind)> {
 }
 
 /// `BucketItem.use` with an empty bucket: take a source fluid, waterlogged block's water, or powder snow.
-fn pick_up(g: &mut Game, dim: rine_world::DimensionId, slot: usize, inv_slot: usize, held: Stack, eye: [f64; 3], look: [f64; 3], ppos: [f64; 3]) {
+#[allow(clippy::too_many_arguments)]
+fn pick_up(g: &mut Game, dim: rine_world::DimensionId, slot: usize, inv_slot: usize, held: Stack, eye: [f64; 3], look: [f64; 3], ppos: [f64; 3], adventure: bool) {
     let world = g.dim_world(dim);
     let hit = raycast_with(|p| world.is_loaded(p.x, p.z).then(|| world.get_block(p.x, p.y, p.z)), eye, look, REACH, true);
     let Some(hit) = hit else { return };
+    if adventure && !held.can_place_on_state(hit.state) {
+        return;
+    }
     let ids = ids();
     if rine_data::get().blocks.state(hit.state).block == ids.powder_snow_block {
         g.dim_world_mut(dim).set_block(hit.pos, AIR);
@@ -1179,10 +1188,14 @@ fn fill_powder_snow(
     eye: [f64; 3],
     look: [f64; 3],
     creative: bool,
+    adventure: bool,
 ) {
     let world = g.dim_world(dim);
     let hit = raycast_with(|p| world.is_loaded(p.x, p.z).then(|| world.get_block(p.x, p.y, p.z)), eye, look, REACH, false);
     let Some(hit) = hit else { return };
+    if adventure && !held.can_place_on_state(hit.state) {
+        return;
+    }
     let blocks = &rine_data::get().blocks;
     let place = if blocks.has(hit.state, flag::REPLACEABLE) {
         hit.pos
@@ -1287,14 +1300,21 @@ fn fill(
     eye: [f64; 3],
     look: [f64; 3],
     creative: bool,
+    adventure: bool,
     sneaking: bool,
 ) {
     let world = g.dim_world(dim);
     let hit = raycast_with(|p| world.is_loaded(p.x, p.z).then(|| world.get_block(p.x, p.y, p.z)), eye, look, REACH, false);
     let Some(hit) = hit else { return };
+    if adventure && !held.can_place_on_state(hit.state) {
+        return;
+    }
     let t = tables();
     let blocks = &rine_data::get().blocks;
     let place = fill_target_pos(hit, kind, sneaking);
+    if !(dim.min_y()..=dim.max_y()).contains(&place.y) {
+        return;
+    }
     let pst = g.dim_world(dim).get_block(place.x, place.y, place.z);
     let may_replace = blocks.is_air(pst) || blocks.has(pst, flag::REPLACEABLE);
     let container_ok = kind == Kind::Water && t.accepts_water[pst as usize];

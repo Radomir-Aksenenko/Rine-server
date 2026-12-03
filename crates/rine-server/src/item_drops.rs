@@ -146,7 +146,7 @@ pub fn is_fire_resistant(item: u32) -> bool {
 /// emits each non-empty inner stack at `pos` with default `ItemEntity` velocity (`pickupDelay = 0`).
 pub fn for_each_destroyed_container_item(pos: [f64; 3], stack: &Stack, mut emit: impl FnMut([f64; 3], [f64; 3], Stack)) {
     let cids = components::ids();
-    if let Some(items) = stack.container_items(27) {
+    if let Some(items) = stack.container_slots_exact() {
         for inner in items {
             if !inner.is_empty() {
                 emit(pos, default_item_vel(), inner);
@@ -256,6 +256,9 @@ pub fn stack_is_damage_resistant(stack: &crate::stack::Stack, damage_type: &str)
         return rine_data::get().registries.tag_contains("minecraft:damage_type", tag_short, dt_short);
     }
     let dt_short = damage_type.strip_prefix("minecraft:").unwrap_or(damage_type);
+    if rine_data::get().items.get(stack.item).is_some_and(|i| i.name == "minecraft:nether_star") {
+        return rine_data::get().registries.tag_contains("minecraft:damage_type", "is_explosion", dt_short);
+    }
     if is_fire_resistant(stack.item) {
         return rine_data::get().registries.tag_contains("minecraft:damage_type", "is_fire", dt_short);
     }
@@ -468,6 +471,17 @@ mod tests {
         assert_eq!(bspilled.len(), 1);
         assert_eq!(bspilled[0].item, diamond_id);
         assert_eq!(bspilled[0].count, 5);
+
+        // Containers with slots beyond 27 (e.g. slot 30) must not be truncated.
+        let mut big = Stack::new(shulker_id, 1);
+        let mut slots = vec![Stack::EMPTY; 31];
+        slots[0] = Stack::new(netherite_id, 1);
+        slots[30] = Stack::new(diamond_id, 4);
+        big.set_component_nbt(cids.container, Stack::container_tag(&slots));
+        let mut big_spilled = Vec::new();
+        for_each_destroyed_container_item([0.0, 64.0, 0.0], &big, |_, _, s| big_spilled.push(s));
+        assert_eq!(big_spilled.len(), 2);
+        assert_eq!((big_spilled[1].item, big_spilled[1].count), (diamond_id, 4));
     }
 
     #[test]

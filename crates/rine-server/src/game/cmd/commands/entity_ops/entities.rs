@@ -324,7 +324,24 @@ pub(crate) fn static_damage_cause(cause: &str) -> &'static str {
         "wind_charge" => "wind_charge",
         "wither" => "wither",
         "wither_skull" => "wither_skull",
-        _ => "generic",
+        "" => "generic",
+        custom => {
+            use ahash::AHashSet;
+            use std::sync::{Mutex, OnceLock};
+            static CUSTOM_CAUSES: OnceLock<Mutex<AHashSet<&'static str>>> = OnceLock::new();
+            let set = CUSTOM_CAUSES.get_or_init(|| Mutex::new(AHashSet::new()));
+            if let Ok(mut guard) = set.lock() {
+                if let Some(&existing) = guard.get(custom) {
+                    return existing;
+                }
+                if guard.len() < 1024 {
+                    let leaked: &'static str = Box::leak(custom.to_string().into_boxed_str());
+                    guard.insert(leaked);
+                    return leaked;
+                }
+            }
+            "generic"
+        }
     }
 }
 
@@ -387,11 +404,16 @@ fn mount(x: &mut Ctx, target: i32, vehicle: i32) -> CmdResult<i32> {
     Ok(1)
 }
 
-/// `SwingCommand.swing`: only living entities (players) swing.
+/// `SwingCommand.swing`: all living entities (players and simulated mobs) swing.
 fn swing(x: &mut Ctx, targets: Vec<i32>, hand: i32, anim: u8, dur: i32) -> CmdResult<i32> {
     let mut tracked = Vec::new();
     for &e in &targets {
-        if !x.g.by_eid.contains_key(&e) {
+        let is_living = x.g.by_eid.contains_key(&e)
+            || x.g
+                .entities
+                .get(e)
+                .is_some_and(|ent| !ent.removed && matches!(ent.kind, crate::game::entity::Kind::Mob(_)));
+        if !is_living {
             continue;
         }
         send_swing(x.g, e, hand, anim, dur);
@@ -424,6 +446,11 @@ fn send_swing(g: &mut Game, eid: i32, hand: i32, anim: u8, dur: i32) {
                 p.out.push(f);
             }
         }
+    } else {
+        // Broadcast standard C_ANIMATE swing action (0 = mainhand, 3 = offhand) for living mobs.
+        let action: u8 = if hand == 0 { 0 } else { 3 };
+        let af = out::frame(out::animate(eid, action));
+        crate::game::track::send_to_trackers(g, eid, &af);
     }
 }
 

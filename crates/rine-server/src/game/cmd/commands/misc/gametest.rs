@@ -306,11 +306,91 @@ fn find_looked_at_block(x: &Ctx) -> Option<(DimensionId, [i32; 3])> {
     find_blocks_within(x.g, dim, src_block_pos(x), TEST_NEARBY_RADIUS).into_iter().next()
 }
 
-/// Evaluates a single test instance block immediately (checking its enclosed `TestBlock`s).
-fn execute_test_block_instance(g: &mut Game, key: (DimensionId, [i32; 3]), def: &TestInstanceDef) -> (bool, Option<String>) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RunOutcome {
+    Passed,
+    Failed(String),
+    Running,
+}
+
+/// Polls placed `TestBlock`s (both tracked `test_blocks` records and live chunk `test_block`
+/// block entities) inside `rec`'s structure bounding box for triggered/powered `Accept`/`Fail`.
+fn poll_test_blocks_in_bounds(g: &Game, rec: &TestInstanceBlockRecord, test_id: &str) -> (bool, Option<String>) {
+    use crate::game::blocks::test_block::{self, TestBlockData, TestBlockMode as BlkMode};
+    let mut accepted = false;
+    let mut fail_msg: Option<String> = None;
+
+    for tb in g.cs.gametest.test_blocks.values() {
+        if tb.dim != rec.dim || !rec.contains_block(tb.pos) {
+            continue;
+        }
+        let powered = tb.triggered || crate::game::cmd::cmdblock::neighbor_signal_in(g, tb.dim, tb.pos);
+        if !powered {
+            continue;
+        }
+        match tb.mode {
+            TestBlockMode::Fail => {
+                fail_msg = Some(if tb.message.is_empty() {
+                    format!("Test {test_id} hit fail block at {:?}.", tb.pos)
+                } else {
+                    tb.message.clone()
+                });
+            }
+            TestBlockMode::Accept => {
+                accepted = true;
+            }
+            TestBlockMode::Start | TestBlockMode::Log => {}
+        }
+    }
+
+    let lo = rec.structure_pos();
+    let (sx, sy, sz) = rec.transformed_size();
+    let w = g.dim_world(rec.dim);
+    for dx in 0..sx.clamp(1, MAX_SIZE) {
+        for dy in 0..sy.clamp(1, MAX_SIZE) {
+            for dz in 0..sz.clamp(1, MAX_SIZE) {
+                let p = [lo[0] + dx, lo[1] + dy, lo[2] + dz];
+                let st = w.get_block(p[0], p[1], p[2]);
+                let Some(fallback) = test_block::mode_of_state(st) else { continue };
+                let cp = rine_world::ChunkPos::new(p[0] >> 4, p[2] >> 4);
+                let bp = BlockPos::new(p[0], p[1], p[2]);
+                let nbt = w
+                    .chunks
+                    .get(&cp)
+                    .and_then(|s| crate::game::blockent::find(&s.chunk, bp))
+                    .and_then(|be| be.nbt.as_ref());
+                let data = TestBlockData::from_nbt(nbt, fallback);
+                let active = data.is_powered() || crate::game::cmd::cmdblock::neighbor_signal_in(g, rec.dim, p);
+                if !active {
+                    continue;
+                }
+                match data.mode() {
+                    BlkMode::Fail => {
+                        fail_msg = Some(if data.message().is_empty() {
+                            format!("Test {test_id} hit fail block at {:?}.", p)
+                        } else {
+                            data.message().to_string()
+                        });
+                    }
+                    BlkMode::Accept => {
+                        accepted = true;
+                    }
+                    BlkMode::Start | BlkMode::Log => {}
+                }
+            }
+        }
+    }
+
+    (accepted, fail_msg)
+}
+
+/// Evaluates a single test instance block (triggers START blocks, checks immediate or defers multi-tick).
+fn execute_test_block_instance(g: &mut Game, key: (DimensionId, [i32; 3]), def: &TestInstanceDef) -> RunOutcome {
+    use crate::game::blocks::test_block::{self, TestBlockData, TestBlockMode as BlkMode};
     let Some(rec) = g.cs.gametest.instance_blocks.get(&key).cloned() else {
-        return (true, None);
+        return RunOutcome::Failed(format!("Test instance block missing for '{}'", def.id));
     };
+    let mut start_positions: Vec<[i32; 3]> = Vec::new();
     let mut has_fail: Option<String> = None;
     let mut has_accept = false;
     let mut has_start = false;
@@ -320,11 +400,14 @@ fn execute_test_block_instance(g: &mut Game, key: (DimensionId, [i32; 3]), def: 
                 TestBlockMode::Start => {
                     tb.triggered = true;
                     has_start = true;
+                    start_positions.push(tb.pos);
                 }
                 TestBlockMode::Accept => {
+                    tb.triggered = false;
                     has_accept = true;
                 }
                 TestBlockMode::Fail => {
+                    tb.triggered = false;
                     has_fail = Some(if tb.message.is_empty() {
                         format!("Test {} hit fail block at {:?}.", def.id, tb.pos)
                     } else {
@@ -337,19 +420,76 @@ fn execute_test_block_instance(g: &mut Game, key: (DimensionId, [i32; 3]), def: 
             }
         }
     }
-    if let Some(err) = has_fail {
-        if let Some(b) = g.cs.gametest.instance_blocks.get_mut(&key) {
-            b.status = TestInstanceStatus::Finished;
-            b.error_message = Some(err.clone());
+    // Also discover placed `test_block` blocks inside the structure bounding box.
+    let lo = rec.structure_pos();
+    let (sx, sy, sz) = rec.transformed_size();
+    {
+        let w = g.dim_world(rec.dim);
+        for dx in 0..sx.clamp(1, MAX_SIZE) {
+            for dy in 0..sy.clamp(1, MAX_SIZE) {
+                for dz in 0..sz.clamp(1, MAX_SIZE) {
+                    let p = [lo[0] + dx, lo[1] + dy, lo[2] + dz];
+                    let st = w.get_block(p[0], p[1], p[2]);
+                    let Some(fallback) = test_block::mode_of_state(st) else { continue };
+                    let cp = rine_world::ChunkPos::new(p[0] >> 4, p[2] >> 4);
+                    let bp = BlockPos::new(p[0], p[1], p[2]);
+                    let nbt = w
+                        .chunks
+                        .get(&cp)
+                        .and_then(|s| crate::game::blockent::find(&s.chunk, bp))
+                        .and_then(|be| be.nbt.as_ref());
+                    let data = TestBlockData::from_nbt(nbt, fallback);
+                    if data.mode() == BlkMode::Start {
+                        has_start = true;
+                        if !start_positions.contains(&p) {
+                            start_positions.push(p);
+                        }
+                    }
+                }
+            }
         }
-        return (false, Some(err));
     }
-    if has_accept || !has_start || def.id == "minecraft:always_pass" {
+    // Trigger START blocks in the live redstone engine so multi-tick circuits start pulsing.
+    for p in start_positions {
+        crate::game::redstone::trigger_test_block(g, rec.dim, BlockPos::new(p[0], p[1], p[2]));
+    }
+    if !has_start {
+        if let Some(err) = has_fail {
+            if let Some(b) = g.cs.gametest.instance_blocks.get_mut(&key) {
+                b.status = TestInstanceStatus::Finished;
+                b.error_message = Some(err.clone());
+            }
+            return RunOutcome::Failed(err);
+        }
+        if has_accept || def.id == "minecraft:always_pass" || g.cs.gametest.test_blocks.values().all(|tb| !(tb.dim == rec.dim && rec.contains_block(tb.pos))) {
+            if let Some(b) = g.cs.gametest.instance_blocks.get_mut(&key) {
+                b.status = TestInstanceStatus::Finished;
+                b.error_message = None;
+            }
+            return RunOutcome::Passed;
+        }
+    }
+    if def.id == "minecraft:always_pass" {
         if let Some(b) = g.cs.gametest.instance_blocks.get_mut(&key) {
             b.status = TestInstanceStatus::Finished;
             b.error_message = None;
         }
-        return (true, None);
+        return RunOutcome::Passed;
+    }
+    let (polled_accept, polled_fail) = poll_test_blocks_in_bounds(g, &rec, &def.id);
+    if let Some(err) = polled_fail {
+        if let Some(b) = g.cs.gametest.instance_blocks.get_mut(&key) {
+            b.status = TestInstanceStatus::Finished;
+            b.error_message = Some(err.clone());
+        }
+        return RunOutcome::Failed(err);
+    }
+    if polled_accept {
+        if let Some(b) = g.cs.gametest.instance_blocks.get_mut(&key) {
+            b.status = TestInstanceStatus::Finished;
+            b.error_message = None;
+        }
+        return RunOutcome::Passed;
     }
     // Deferred multi-tick run
     if let Some(b) = g.cs.gametest.instance_blocks.get_mut(&key) {
@@ -364,7 +504,50 @@ fn execute_test_block_instance(g: &mut Game, key: (DimensionId, [i32; 3]), def: 
         max_ticks: def.max_ticks.max(1),
         required: def.required,
     });
-    (true, None)
+    RunOutcome::Running
+}
+
+/// Evaluates a test without a pre-placed `test_instance_block` by resolving and inspecting its structure.
+fn evaluate_unplaced_test(g: &Game, def: &TestInstanceDef) -> RunOutcome {
+    if def.id == "minecraft:always_pass" {
+        return RunOutcome::Passed;
+    }
+    let Some(tpl) = crate::game::structures::resolve_template(g.world_dir(), &def.structure) else {
+        return RunOutcome::Failed(format!("Missing test structure '{}' for test '{}'", def.structure, def.id));
+    };
+    let mut has_accept = false;
+    let mut fail_msg: Option<String> = None;
+    if let Some(palette) = tpl.palettes.first() {
+        for blk in &palette.blocks {
+            if let Some(nbt) = blk.nbt.as_deref() {
+                if nbt.get_str("id").is_some_and(|id| id == "minecraft:test_block" || id == "test_block") {
+                    match nbt.get_str("mode").unwrap_or("") {
+                        "fail" => {
+                            let msg = nbt.get_str("message").unwrap_or("");
+                            fail_msg = Some(if msg.is_empty() {
+                                format!("Test {} structure contains fail block.", def.id)
+                            } else {
+                                msg.to_string()
+                            });
+                        }
+                        "accept" => has_accept = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err) = fail_msg {
+        return RunOutcome::Failed(err);
+    }
+    if has_accept {
+        RunOutcome::Passed
+    } else {
+        RunOutcome::Failed(format!(
+            "Test '{}' has no placed test_instance_block and structure '{}' has no ACCEPT block",
+            def.id, def.structure
+        ))
+    }
 }
 
 fn broadcast_status(g: &mut Game, msg: &Text, size: Option<[i32; 3]>) {
@@ -387,20 +570,24 @@ fn run_batch(x: &mut Ctx, targets: Vec<(Option<(DimensionId, [i32; 3])>, TestIns
     let mut failed_required = 0i32;
     let mut failed_optional = 0i32;
     for (maybe_key, def) in targets {
-        let (ok, _err) = match maybe_key {
+        let outcome = match maybe_key {
             Some(k) => execute_test_block_instance(x.g, k, &def),
-            None => (true, None),
+            None => evaluate_unplaced_test(x.g, &def),
         };
-        if ok {
-            x.g.cs.gametest.passed_count += 1;
-        } else {
-            x.g.cs.gametest.failed_count += 1;
-            x.g.cs.gametest.failed_tests.insert(def.id.clone());
-            if def.required {
-                failed_required += 1;
-            } else {
-                failed_optional += 1;
+        match outcome {
+            RunOutcome::Passed => {
+                x.g.cs.gametest.passed_count += 1;
             }
+            RunOutcome::Failed(_err) => {
+                x.g.cs.gametest.failed_count += 1;
+                x.g.cs.gametest.failed_tests.insert(def.id.clone());
+                if def.required {
+                    failed_required += 1;
+                } else {
+                    failed_optional += 1;
+                }
+            }
+            RunOutcome::Running => {}
         }
     }
 
@@ -759,10 +946,26 @@ pub fn tick(g: &mut Game) {
         return;
     }
     let mut finished = Vec::new();
-    for (idx, run) in g.cs.gametest.active_runs.iter_mut().enumerate() {
+    for idx in 0..g.cs.gametest.active_runs.len() {
+        let (dim, block_pos, test_id, elapsed, max_ticks) = {
+            let run = &g.cs.gametest.active_runs[idx];
+            (run.dim, run.block_pos, run.test_id.clone(), run.elapsed_ticks, run.max_ticks)
+        };
+        if let Some(rec) = g.cs.gametest.instance_blocks.get(&(dim, block_pos)).cloned() {
+            let (accepted, fail_msg) = poll_test_blocks_in_bounds(g, &rec, &test_id);
+            if let Some(err) = fail_msg {
+                finished.push((idx, false, err));
+                continue;
+            }
+            if accepted {
+                finished.push((idx, true, format!("Test {test_id} passed in {elapsed} ticks")));
+                continue;
+            }
+        }
+        let run = &mut g.cs.gametest.active_runs[idx];
         run.elapsed_ticks += 1;
-        if run.elapsed_ticks >= run.max_ticks {
-            finished.push((idx, false, format!("Test {} timed out after {} ticks", run.test_id, run.max_ticks)));
+        if run.elapsed_ticks >= max_ticks {
+            finished.push((idx, false, format!("Test {test_id} timed out after {max_ticks} ticks")));
         }
     }
     for (idx, passed, msg) in finished.into_iter().rev() {
@@ -783,7 +986,17 @@ pub fn tick(g: &mut Game) {
 
 /// Handles `ServerboundSetTestBlockPacket` (`S_SET_TEST_BLOCK`) from a player.
 pub fn handle_set_test_block(g: &mut Game, slot: usize, pkt: &ParsedSetTestBlock) {
-    let Some(dim) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.dim) else { return };
+    let Some((dim, allowed)) = g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.dim, p.gamemode == 1 && g.op_level_of(&p.name) >= 2))
+    else {
+        return;
+    };
+    if !allowed {
+        return;
+    }
     let pos = [pkt.position.x, pkt.position.y, pkt.position.z];
     g.cs.gametest.test_blocks.insert(
         (dim, pos),
@@ -799,7 +1012,17 @@ pub fn handle_set_test_block(g: &mut Game, slot: usize, pkt: &ParsedSetTestBlock
 
 /// Handles `ServerboundTestInstanceBlockActionPacket` (`S_TEST_INSTANCE_BLOCK_ACTION`).
 pub fn handle_test_instance_block_action(g: &mut Game, slot: usize, pkt: &ParsedTestInstanceBlockAction) {
-    let Some(dim) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.dim) else { return };
+    let Some((dim, allowed)) = g
+        .players
+        .get(slot)
+        .and_then(|p| p.as_ref())
+        .map(|p| (p.dim, p.gamemode == 1 && g.op_level_of(&p.name) >= 2))
+    else {
+        return;
+    };
+    if !allowed {
+        return;
+    }
     let pos = [pkt.pos.x, pkt.pos.y, pkt.pos.z];
     let key = (dim, pos);
     match pkt.action {
@@ -855,11 +1078,10 @@ pub fn handle_test_instance_block_action(g: &mut Game, slot: usize, pkt: &Parsed
             if let Some(rec) = g.cs.gametest.instance_blocks.get(&key).cloned() {
                 let tid = rec.test.clone().unwrap_or_else(|| "minecraft:always_pass".to_string());
                 let def = lookup_def(g, &tid).unwrap_or_default();
-                let (ok, err) = execute_test_block_instance(g, key, &def);
-                let txt = if ok {
-                    Text::key("commands.test.summary.all_required_passed")
-                } else {
-                    Text::plain(err.unwrap_or_else(|| "Failed".to_string()))
+                let txt = match execute_test_block_instance(g, key, &def) {
+                    RunOutcome::Passed => Text::key("commands.test.summary.all_required_passed"),
+                    RunOutcome::Running => Text::tr("test_instance_block.starting", vec![Text::plain(tid)]),
+                    RunOutcome::Failed(err) => Text::plain(err),
                 };
                 if let Some(p) = g.player(slot) {
                     p.send(out::test_instance_block_status(&txt, Some(rec.size)));

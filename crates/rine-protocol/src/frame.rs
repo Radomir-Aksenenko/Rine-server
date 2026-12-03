@@ -173,17 +173,29 @@ fn write_uncompressed_with_zero_dl(payload: &[u8]) -> Frame {
     Frame(out.freeze())
 }
 
-/// Checked variant of [`encode_frame`] matching vanilla `CompressionEncoder`:
-/// rejects payloads larger than `MAX_UNCOMPRESSED` (8 MiB) when compression is enabled.
+/// Checked variant of [`encode_frame`] matching vanilla `CompressionEncoder`
+/// and `Varint21LengthFieldPrepender`: rejects payloads larger than
+/// `MAX_UNCOMPRESSED` (8 MiB) and frames wider than a 21-bit length header.
 pub fn try_encode_frame(payload: &[u8], threshold: i32) -> Result<Frame, ProtoError> {
-    if threshold >= 0 && payload.len() > MAX_UNCOMPRESSED {
+    if payload.len() > MAX_UNCOMPRESSED {
         return Err(ProtoError::Invalid("packet exceeds max uncompressed length"));
     }
-    Ok(encode_frame(payload, threshold))
+    if threshold < 0 && payload.len() > MAX_PACKET {
+        return Err(ProtoError::Invalid("packet exceeds max frame length"));
+    }
+    let frame = encode_frame(payload, threshold);
+    let mut r = Reader::new(&frame.0);
+    let body_len = r.varint()?;
+    if body_len < 0 || body_len as usize > MAX_PACKET {
+        return Err(ProtoError::Invalid("packet exceeds max frame length"));
+    }
+    Ok(frame)
 }
 
 /// Frame a raw `id+body` payload. `threshold < 0` means compression disabled.
+/// Clamps oversized payloads to `MAX_UNCOMPRESSED` so headers never exceed the protocol cap.
 pub fn encode_frame(payload: &[u8], threshold: i32) -> Frame {
+    let payload = if payload.len() > MAX_UNCOMPRESSED { &payload[..MAX_UNCOMPRESSED] } else { payload };
     if threshold < 0 {
         let len = payload.len();
         let mut out = BytesMut::with_capacity(varint_len(len as i32) + len);
@@ -191,7 +203,7 @@ pub fn encode_frame(payload: &[u8], threshold: i32) -> Frame {
         out.w_slice(payload);
         return Frame(out.freeze());
     }
-    if (payload.len() as i32) < threshold {
+    if payload.len() < threshold as usize {
         return write_uncompressed_with_zero_dl(payload);
     }
     COMPRESS_SCRATCH.with(|cell| match cell.try_borrow_mut() {
@@ -246,21 +258,30 @@ impl FrameDecoder {
 
     /// Returns the next decoded `id+body` payload, if a full frame is buffered.
     pub fn next(&mut self) -> Result<Option<BytesMut>, ProtoError> {
-        let mut r = Reader::new(&self.buf);
-        let len = match r.varint() {
-            Ok(l) => l,
-            Err(ProtoError::Eof) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if len < 0 || len as usize > MAX_PACKET {
+        let mut len: usize = 0;
+        let mut hdr: usize = 0;
+        loop {
+            if hdr >= self.buf.len() {
+                return Ok(None);
+            }
+            let b = self.buf[hdr];
+            len |= ((b & 0x7F) as usize) << (hdr * 7);
+            hdr += 1;
+            if b < 0x80 {
+                break;
+            }
+            if hdr == 3 {
+                return Err(ProtoError::Invalid("frame length wider than 21-bit"));
+            }
+        }
+        if len == 0 || len > MAX_PACKET {
             return Err(ProtoError::Invalid("frame length"));
         }
-        let hdr = r.pos;
-        if self.buf.len() < hdr + len as usize {
+        if self.buf.len() < hdr + len {
             return Ok(None);
         }
         let _ = self.buf.split_to(hdr);
-        let frame = self.buf.split_to(len as usize);
+        let frame = self.buf.split_to(len);
         if self.threshold < 0 {
             return Ok(Some(frame));
         }
@@ -512,6 +533,42 @@ mod tests {
     fn try_encode_frame_rejects_oversized_payload() {
         let big = vec![0u8; MAX_UNCOMPRESSED + 1];
         assert!(try_encode_frame(&big, 256).is_err());
+        assert!(try_encode_frame(&big, -1).is_err());
+        assert!(try_encode_frame(&big[..MAX_PACKET + 1], -1).is_err());
         assert!(try_encode_frame(&big[..256], 256).is_ok());
+        assert!(try_encode_frame(&big[..256], -1).is_ok());
+
+        // Infallible encode_frame clamps payloads to MAX_UNCOMPRESSED without panicking.
+        let clamped = encode_frame(&big, 256);
+        let mut r = Reader::new(&clamped.0);
+        let _frame_len = r.varint().unwrap();
+        let dl = r.varint().unwrap();
+        assert_eq!(dl, MAX_UNCOMPRESSED as i32);
+
+        let clamped_raw = encode_frame(&big, -1);
+        let mut r = Reader::new(&clamped_raw.0);
+        assert_eq!(r.varint().unwrap(), MAX_UNCOMPRESSED as i32);
+    }
+
+    #[test]
+    fn rejects_zero_and_overwide_frame_length() {
+        // Zero frame length (1-byte and overlong 2-byte) must fail per Varint21FrameDecoder.
+        for bad in [&[0x00u8][..], &[0x80, 0x00][..]] {
+            let mut d = FrameDecoder::default();
+            d.feed(bad);
+            assert!(d.next().is_err(), "expected error for {bad:?}");
+        }
+        // More than 3 varint bytes (>21-bit length) must fail immediately on the 3rd continuation byte.
+        for bad in [&[0x80u8, 0x80, 0x80][..], &[0x80, 0x80, 0x80, 0x01][..]] {
+            let mut d = FrameDecoder::default();
+            d.feed(bad);
+            assert!(d.next().is_err(), "expected >3-byte varint error for {bad:?}");
+        }
+        // Incomplete 1- or 2-byte varint header returns Ok(None).
+        for partial in [&[0x80u8][..], &[0x80, 0x80][..], &[0xFF, 0xFF, 0x7F][..]] {
+            let mut d = FrameDecoder::default();
+            d.feed(partial);
+            assert!(d.next().unwrap().is_none(), "expected Ok(None) for {partial:?}");
+        }
     }
 }

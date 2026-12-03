@@ -38,7 +38,6 @@ pub fn type_name_for(block: &str) -> Option<&'static str> {
         _ if b.ends_with("_hanging_sign") => "hanging_sign",
         _ if b.ends_with("_sign") => "sign",
         _ if b.ends_with("_banner") => "banner",
-        _ if b.ends_with("_bed") => "bed",
         _ if b.ends_with("shulker_box") => "shulker_box",
         _ if b.ends_with("_shelf") => "shelf",
         _ if b.ends_with("copper_golem_statue") => "copper_golem_statue",
@@ -196,9 +195,10 @@ pub fn container_slot_count(short_block: &str, short_be: &str) -> Option<usize> 
 }
 
 fn be_only_op_can_set_nbt(short_be: &str) -> bool {
+    // Vanilla 26.3 `BlockEntityTypes.OP_ONLY_CUSTOM_DATA`.
     matches!(
         short_be,
-        "command_block" | "structure_block" | "jigsaw" | "mob_spawner" | "trial_spawner" | "test_block" | "test_instance_block"
+        "command_block" | "lectern" | "sign" | "hanging_sign" | "mob_spawner" | "trial_spawner"
     )
 }
 

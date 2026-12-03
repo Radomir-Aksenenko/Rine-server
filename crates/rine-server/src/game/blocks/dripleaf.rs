@@ -24,7 +24,6 @@ use crate::game::redstone::Rs;
 use crate::game::Game;
 use rine_data::blocks::flag;
 use rine_protocol::BlockPos;
-use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
 /// `Direction` protocol ids of the horizontal facings, indexed like `place::horizontal_dir`
@@ -249,7 +248,8 @@ fn small_survives<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> bool {
 
 /// `canGrowInto`: inside the build height and `canReplace` (air, water, small dripleaf).
 fn can_grow_into<L: Lvl>(l: &L, pos: BlockPos) -> bool {
-    if !(MIN_Y..=MAX_Y).contains(&pos.y) {
+    let dim = l.dim();
+    if !(dim.min_y()..=dim.max_y()).contains(&pos.y) {
         return false;
     }
     dhas(l.get(pos), DF_CAN_GROW_INTO)
@@ -443,50 +443,87 @@ pub fn tilt_feet<L: Lvl>(rs: &mut Rs, l: &mut L, hits: &[(BlockPos, f64)]) {
     }
 }
 
-/// Once per tick: players on the ground with their feet inside a big head
-/// cell. Only the cells under the player's box are looked at, no world scan.
-pub fn players_tilt(g: &mut Game) {
-    let mut hits: Vec<(BlockPos, f64)> = Vec::new();
-    for p in g.players.iter().flatten() {
-        // spectators pass through blocks
-        if !p.on_ground || p.gamemode == 3 {
-            continue;
-        }
-        let feet = p.pos[1];
-        let y = feet.floor();
-        // the head cell is the one holding the feet; it needs feet above 0.6875
-        if feet - y <= 0.6875 {
-            continue;
-        }
-        let y_i = y as i32;
-        if !(MIN_Y..=MAX_Y).contains(&y_i) {
-            continue;
-        }
-        // box of width 0.6, deflated a little on the high side
-        let (x0, x1) = ((p.pos[0] - 0.3).floor() as i32, (p.pos[0] + 0.3 - 1e-5).floor() as i32);
-        let (z0, z1) = ((p.pos[2] - 0.3).floor() as i32, (p.pos[2] + 0.3 - 1e-5).floor() as i32);
-        if (x0 >> 4) == (x1 >> 4) && (z0 >> 4) == (z1 >> 4) {
-            let Some(slot) = g.world.chunks.get(&rine_world::ChunkPos::new(x0 >> 4, z0 >> 4)) else { continue };
-            for x in x0..=x1 {
-                for z in z0..=z1 {
-                    if super::beh(slot.chunk.get(x & 15, y_i, z & 15)) == Beh::BigDripleaf {
-                        hits.push((BlockPos::new(x, y_i, z), feet));
-                    }
+/// Collects `BigDripleaf` cells under an entity footprint `[x ± hw, z ± hw]` at `feet`.
+#[inline]
+fn collect_dripleaf_hits(
+    w: &crate::game::world::World,
+    dim: rine_world::DimensionId,
+    pos: [f64; 3],
+    hw: f64,
+    hits: &mut Vec<(BlockPos, f64)>,
+) {
+    let feet = pos[1];
+    let y = feet.floor();
+    // `canEntityTilt`: on the ground and above 0.6875 of the block.
+    if feet - y <= 0.6875 {
+        return;
+    }
+    let y_i = y as i32;
+    if !(dim.min_y()..=dim.max_y()).contains(&y_i) {
+        return;
+    }
+    let (x0, x1) = ((pos[0] - hw).floor() as i32, (pos[0] + hw - 1e-5).floor() as i32);
+    let (z0, z1) = ((pos[2] - hw).floor() as i32, (pos[2] + hw - 1e-5).floor() as i32);
+    if (x0 >> 4) == (x1 >> 4) && (z0 >> 4) == (z1 >> 4) {
+        let Some(slot) = w.chunks.get(&rine_world::ChunkPos::new(x0 >> 4, z0 >> 4)) else { return };
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if super::beh(slot.chunk.get(x & 15, y_i, z & 15)) == Beh::BigDripleaf {
+                    hits.push((BlockPos::new(x, y_i, z), feet));
                 }
             }
-        } else {
-            for x in x0..=x1 {
-                for z in z0..=z1 {
-                    // only big dripleaf heads matter: no work for players on slabs and the like
-                    if super::beh(g.world.get_block(x, y_i, z)) == Beh::BigDripleaf {
-                        hits.push((BlockPos::new(x, y_i, z), feet));
-                    }
+        }
+    } else {
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if super::beh(w.get_block(x, y_i, z)) == Beh::BigDripleaf {
+                    hits.push((BlockPos::new(x, y_i, z), feet));
                 }
             }
         }
     }
-    if !hits.is_empty() {
-        crate::game::redstone::dripleaf_feet(g, &hits);
+}
+
+/// Once per tick: players, mobs, items, and vehicles on the ground with their
+/// feet inside a big dripleaf head cell, across all dimensions.
+pub fn players_tilt(g: &mut Game) {
+    use rine_world::DimensionId;
+    let dim_idx = |d: DimensionId| match d {
+        DimensionId::Overworld => 0usize,
+        DimensionId::Nether => 1usize,
+        DimensionId::End => 2usize,
+    };
+    let mut hits: [Vec<(BlockPos, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for p in g.players.iter().flatten() {
+        if !p.on_ground || p.gamemode == 3 || p.dead {
+            continue;
+        }
+        collect_dripleaf_hits(g.dim_world(p.dim), p.dim, p.pos, 0.3, &mut hits[dim_idx(p.dim)]);
+    }
+    for e in &g.entities.list {
+        if e.removed || !e.on_ground {
+            continue;
+        }
+        let tilts = match &e.kind {
+            crate::game::entity::Kind::Mob(m) => !m.dead,
+            crate::game::entity::Kind::Item { .. }
+            | crate::game::entity::Kind::Tnt { .. }
+            | crate::game::entity::Kind::Boat(_)
+            | crate::game::entity::Kind::Minecart(_)
+            | crate::game::entity::Kind::Utility(_) => true,
+            _ => false,
+        };
+        if !tilts {
+            continue;
+        }
+        let (w, _) = e.size();
+        let hw = (w * 0.5).max(0.125);
+        collect_dripleaf_hits(g.dim_world(e.dim), e.dim, e.pos, hw, &mut hits[dim_idx(e.dim)]);
+    }
+    for (idx, dim) in [DimensionId::Overworld, DimensionId::Nether, DimensionId::End].into_iter().enumerate() {
+        if !hits[idx].is_empty() {
+            crate::game::redstone::with_engine_dim(g, dim, None, |rs, l| tilt_feet(rs, l, &hits[idx]));
+        }
     }
 }
 

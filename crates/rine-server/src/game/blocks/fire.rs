@@ -647,13 +647,24 @@ pub fn can_spread<L: Lvl>(l: &mut L, p: BlockPos) -> bool {
     if radius == -1 {
         return true;
     }
+    let dim = l.dim();
     let Some(g) = l.game() else { return true };
     if radius <= 0 {
         // distance is never < 0, and < 0 never holds for distance 0 either
         return false;
     }
-    // per-tick player grid instead of a scan of every player (`blocks::near`)
-    g.blocks.near.ensure(g.tick, radius, g.players.iter().flatten().filter(|pl| pl.gamemode != 3).map(|pl| &pl.pos));
+    let dim_tag = match dim {
+        rine_world::DimensionId::Overworld => 0u64,
+        rine_world::DimensionId::Nether => 1u64,
+        rine_world::DimensionId::End => 2u64,
+    };
+    let tick_key = (g.tick << 2) | dim_tag;
+    // per-tick, per-dimension player grid instead of a scan of every player (`blocks::near`)
+    g.blocks.near.ensure(
+        tick_key,
+        radius,
+        g.players.iter().flatten().filter(|pl| pl.gamemode != 3 && pl.dim == dim).map(|pl| &pl.pos),
+    );
     g.blocks.near.any_within([p.x as f64, p.y as f64, p.z as f64], radius)
 }
 

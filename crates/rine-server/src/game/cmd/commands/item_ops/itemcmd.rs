@@ -180,11 +180,31 @@ enum Slot {
     ItemFrame { eid: i32 },
     /// `ArmorStand` equipment slots (`98..=103`).
     ArmorStandEquip { eid: i32, idx: usize },
+    /// `Player.getEnderChestInventory` (`200..=226`).
+    EnderChest { uuid: uuid::Uuid, idx: usize },
+    /// Entity mount/mob inventory backed by `containers::entity_store_items`.
+    EntityStore { eid: i32, idx: usize, min_len: usize },
 }
 
-/// Armour item kind from its name (no equipment data is loaded).
-fn equip_of(item: u32) -> Option<Equip> {
-    let name = rine_data::get().items.get(item)?.name.as_str();
+/// Armour item kind from `minecraft:equippable` component override or item name.
+fn equip_of(s: &Stack) -> Option<Equip> {
+    use crate::components::item_behavior::{equippable_override, ComponentOverride};
+    match equippable_override(s.patch.as_deref()) {
+        ComponentOverride::Removed => return None,
+        ComponentOverride::Custom(spec) => {
+            if !spec.allows_entity("minecraft:player") {
+                return None;
+            }
+            return match spec.slot.as_str() {
+                "chest" => Some(Equip::Chest),
+                "legs" => Some(Equip::Legs),
+                "feet" => Some(Equip::Feet),
+                _ => None,
+            };
+        }
+        ComponentOverride::Default => {}
+    }
+    let name = rine_data::get().items.get(s.item)?.name.as_str();
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
     if n.ends_with("_chestplate") || n == "elytra" {
         Some(Equip::Chest)
@@ -201,10 +221,12 @@ fn player_ref(g: &Game, p: usize) -> Option<&Player> {
     g.players.get(p)?.as_ref()
 }
 
-/// `Entity.getSlot` for the entities Rine has: players and item entities.
+/// `Entity.getSlot` for players, mobs, mounts, item entities, item frames, and armor stands.
 fn entity_slot(g: &Game, eid: i32, id: i32) -> Option<Slot> {
     if let Some(&p) = g.by_eid.get(&eid) {
-        let held = player_ref(g, p)?.held as usize;
+        let pl = player_ref(g, p)?;
+        let held = pl.held as usize;
+        let uuid = pl.uuid;
         let inv = |idx: usize, equip: Option<Equip>| Some(Slot::Inv { player: p, idx, equip });
         return match id {
             0..=8 => inv(36 + id as usize, None),
@@ -216,15 +238,17 @@ fn entity_slot(g: &Game, eid: i32, id: i32) -> Option<Slot> {
             102 => inv(6, Some(Equip::Chest)),
             103 => inv(5, None),
             105 | 106 => Some(Slot::Virtual),
+            200..=226 => Some(Slot::EnderChest { uuid, idx: (id - 200) as usize }),
             499 => Some(Slot::Cursor { player: p }),
             500..=503 => inv(1 + (id - 500) as usize, None),
             _ => None,
         };
     }
-    match g.entities.get(eid).map(|e| &e.kind) {
-        Some(Kind::Item { .. }) if id == 0 => Some(Slot::Contents { eid }),
-        Some(Kind::Utility(UtilityKind::ItemFrame(_))) if id == 0 => Some(Slot::ItemFrame { eid }),
-        Some(Kind::Utility(UtilityKind::ArmorStand(_))) => match id {
+    let ent = g.entities.get(eid)?;
+    match &ent.kind {
+        Kind::Item { .. } if id == 0 => Some(Slot::Contents { eid }),
+        Kind::Utility(UtilityKind::ItemFrame(_)) if id == 0 => Some(Slot::ItemFrame { eid }),
+        Kind::Utility(UtilityKind::ArmorStand(_)) => match id {
             98 => Some(Slot::ArmorStandEquip { eid, idx: 0 }),
             99 => Some(Slot::ArmorStandEquip { eid, idx: 1 }),
             100 => Some(Slot::ArmorStandEquip { eid, idx: 2 }),
@@ -233,16 +257,45 @@ fn entity_slot(g: &Game, eid: i32, id: i32) -> Option<Slot> {
             103 => Some(Slot::ArmorStandEquip { eid, idx: 5 }),
             _ => None,
         },
-        Some(Kind::Mob(_)) => match id {
-            98 => Some(Slot::MobEquip { eid, idx: 0 }),
-            99 => Some(Slot::MobEquip { eid, idx: 1 }),
-            100 => Some(Slot::MobEquip { eid, idx: 2 }),
-            101 => Some(Slot::MobEquip { eid, idx: 3 }),
-            102 => Some(Slot::MobEquip { eid, idx: 4 }),
-            103 => Some(Slot::MobEquip { eid, idx: 5 }),
-            105 | 106 => Some(Slot::Virtual),
-            _ => None,
-        },
+        Kind::Mob(_) => {
+            let ename = rine_data::get()
+                .entities
+                .list
+                .get(ent.ty as usize)
+                .map(|i| i.name.strip_prefix("minecraft:").unwrap_or(&i.name))
+                .unwrap_or("");
+            let is_mount = matches!(
+                ename,
+                "horse"
+                    | "donkey"
+                    | "mule"
+                    | "skeleton_horse"
+                    | "zombie_horse"
+                    | "camel"
+                    | "camel_husk"
+                    | "llama"
+                    | "trader_llama"
+                    | "nautilus"
+                    | "happy_ghast"
+            );
+            let has_saddle = is_mount || matches!(ename, "pig" | "strider");
+            let has_body_armor = is_mount || ename == "wolf";
+            let has_mob_inv = matches!(ename, "villager" | "wandering_trader" | "piglin" | "pillager" | "allay");
+            match id {
+                98 => Some(Slot::MobEquip { eid, idx: 0 }),
+                99 => Some(Slot::MobEquip { eid, idx: 1 }),
+                100 => Some(Slot::MobEquip { eid, idx: 2 }),
+                101 => Some(Slot::MobEquip { eid, idx: 3 }),
+                102 => Some(Slot::MobEquip { eid, idx: 4 }),
+                103 => Some(Slot::MobEquip { eid, idx: 5 }),
+                105 if has_body_armor => Some(Slot::EntityStore { eid, idx: 1, min_len: 2 }),
+                106 if has_saddle => Some(Slot::EntityStore { eid, idx: 0, min_len: 2 }),
+                105 | 106 => Some(Slot::Virtual),
+                300..=307 if has_mob_inv => Some(Slot::EntityStore { eid, idx: (id - 300) as usize, min_len: 8 }),
+                500..=514 if is_mount => Some(Slot::EntityStore { eid, idx: 2 + (id - 500) as usize, min_len: 17 }),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -272,6 +325,12 @@ fn get_slot(g: &Game, s: Slot) -> Stack {
             Some(Kind::Utility(UtilityKind::ArmorStand(stand))) => stand.slots[idx].clone(),
             _ => Stack::EMPTY,
         },
+        Slot::EnderChest { uuid, idx } => {
+            crate::game::containers::ender_items(uuid).get(idx).cloned().unwrap_or(Stack::EMPTY)
+        }
+        Slot::EntityStore { eid, idx, min_len } => {
+            crate::game::containers::entity_store_items(eid, min_len).get(idx).cloned().unwrap_or(Stack::EMPTY)
+        }
     }
 }
 
@@ -280,7 +339,7 @@ fn set_slot(g: &mut Game, s: Slot, v: Stack) -> bool {
     match s {
         Slot::Inv { player, idx, equip } => {
             if let Some(e) = equip {
-                if !v.is_empty() && equip_of(v.item) != Some(e) {
+                if !v.is_empty() && equip_of(&v) != Some(e) {
                     return false;
                 }
             }
@@ -340,6 +399,27 @@ fn set_slot(g: &mut Game, s: Slot, v: Stack) -> bool {
             if let Some(pkt) = stand.take_dirty_equipment_frame(eid) {
                 g.entities.extra.push((eid, pkt));
             }
+            true
+        }
+        Slot::EnderChest { uuid, idx } => {
+            let mut items = crate::game::containers::ender_items(uuid);
+            if items.len() < 27 {
+                items.resize(27, Stack::EMPTY);
+            }
+            if idx >= items.len() {
+                return false;
+            }
+            items[idx] = v;
+            crate::game::containers::set_ender(uuid, items);
+            true
+        }
+        Slot::EntityStore { eid, idx, min_len } => {
+            let mut items = crate::game::containers::entity_store_items(eid, min_len);
+            if items.len() <= idx {
+                items.resize(idx + 1, Stack::EMPTY);
+            }
+            items[idx] = v;
+            crate::game::containers::set_entity_store_items(eid, items);
             true
         }
     }
@@ -423,15 +503,15 @@ fn container_size_at(g: &Game, dim: DimensionId, pos: [i32; 3], key: &'static st
     container_size(name).ok_or_else(|| CmdError::tr(key, vec![lit(pos[0]), lit(pos[1]), lit(pos[2])]))
 }
 
-/// Current slots of the container block at `pos` (`size` of them).
-fn block_slots(pos: [i32; 3], size: usize) -> Vec<Stack> {
-    let mut v = crate::game::containers::block_items(rine_protocol::BlockPos::new(pos[0], pos[1], pos[2])).unwrap_or_default();
+/// Current slots of the container block at `(dim, pos)` (`size` of them).
+fn block_slots(dim: DimensionId, pos: [i32; 3], size: usize) -> Vec<Stack> {
+    let mut v = crate::game::containers::block_items_in(dim, rine_protocol::BlockPos::new(pos[0], pos[1], pos[2])).unwrap_or_default();
     v.resize(size, Stack::EMPTY);
     v
 }
 
-fn set_block_slots(g: &mut Game, pos: [i32; 3], items: Vec<Stack>) {
-    crate::game::containers::set_block_items(g, rine_protocol::BlockPos::new(pos[0], pos[1], pos[2]), items);
+fn set_block_slots(g: &mut Game, dim: DimensionId, pos: [i32; 3], items: Vec<Stack>) {
+    crate::game::containers::set_block_items_in(g, dim, rine_protocol::BlockPos::new(pos[0], pos[1], pos[2]), items);
 }
 
 
@@ -705,7 +785,7 @@ fn item_set(x: &mut Ctx, verb: &str, kind: &str, from: Option<&str>) -> CmdResul
     let slot = slot_arg(x, "slots")?;
     let target = resolve_target(x, kind, "target")?;
     let (items, known) = match from {
-        Some(sk) => (source_items(x, sk, &slot)?, None),
+        Some(sk) => (source_items(x, sk)?, None),
         None => {
             let s = with_item(x)?;
             (vec![s.clone()], Some(s))
@@ -743,8 +823,9 @@ fn item_set(x: &mut Ctx, verb: &str, kind: &str, from: Option<&str>) -> CmdResul
         }
         Target::Block(pos) => {
             // `BlockItemAccessor`: the slots of the block's container
-            let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_TARGET)?;
-            let mut items = block_slots(pos, size);
+            let dim = x.src.dim_id();
+            let size = container_size_at(x.g, dim, pos, NOT_CONTAINER_TARGET)?;
+            let mut items = block_slots(dim, pos, size);
             prov.restart();
             let mut count = 0;
             for &id in &slot.ids {
@@ -767,7 +848,7 @@ fn item_set(x: &mut Ctx, verb: &str, kind: &str, from: Option<&str>) -> CmdResul
                     None => CmdError::key("commands.item.target.failed"),
                 });
             }
-            set_block_slots(x.g, pos, items);
+            set_block_slots(x.g, dim, pos, items);
             let text = match &known {
                 Some(s) => Text::tr("commands.item.block.replace.success.known_item", vec![lit(count), lit(pos[0]), lit(pos[1]), lit(pos[2]), item_display(s)]),
                 None => Text::tr("commands.item.block.replace.success", vec![lit(count), lit(pos[0]), lit(pos[1]), lit(pos[2])]),
@@ -802,26 +883,13 @@ fn item_set(x: &mut Ctx, verb: &str, kind: &str, from: Option<&str>) -> CmdResul
     Ok(total)
 }
 
-/// `ItemCommands.getItems`: copies of the source slots, with the optional modifier.
-fn source_items(x: &mut Ctx, kind: &str, slot: &SlotName) -> CmdResult<Vec<Stack>> {
-    let mut items: Vec<Stack> = Vec::new();
-    if kind == "entity" {
-        let eids = x.entities("source")?;
-        for eid in eids {
-            for s in entity_slots(x.g, eid, &slot.ids) {
-                items.push(get_slot(x.g, s));
-            }
-        }
-    } else {
-        let pos = x.block_pos("source")?;
-        let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_SOURCE)?;
-        let all = block_slots(pos, size);
-        for &id in &slot.ids {
-            if id >= 0 && (id as usize) < size {
-                items.push(all[id as usize].clone());
-            }
-        }
-    }
+/// `ItemCommands.getItems`: copies of the `sourceSlots` source range/slot-source, with optional modifier.
+fn source_items(x: &mut Ctx, kind: &str) -> CmdResult<Vec<Stack>> {
+    let slot_name = match x.arg("sourceSlots") {
+        Arg::IdOrInline(IdOrInline::Id(raw)) => Some(raw.strip_prefix("minecraft:").unwrap_or(raw).to_string()),
+        _ => None,
+    };
+    let mut items = eval_slot_source_arg(x, kind, "sourceSlots")?;
     if x.has("modifier") {
         let m = modifier_arg(x)?;
         let mut rng = rng_seed(x.g);
@@ -831,7 +899,10 @@ fn source_items(x: &mut Ctx, kind: &str, slot: &SlotName) -> CmdResult<Vec<Stack
         items = items.into_iter().map(|s| apply_modifier(x.g, dim, pos, eid, &m, s, &mut rng)).collect();
     }
     if items.is_empty() {
-        return Err(CmdError::tr("commands.item.source.no_such_slot", vec![lit(&slot.name)]));
+        return Err(match slot_name {
+            Some(n) => CmdError::tr("commands.item.source.no_such_slot", vec![lit(&n)]),
+            None => CmdError::key("commands.item.source.no_such_slot.unnamed"),
+        });
     }
     Ok(items)
 }
@@ -871,7 +942,7 @@ fn item_modify(x: &mut Ctx, kind: &str) -> CmdResult<i32> {
         Target::Block(pos) => {
             let dim = x.src.dim_id();
             let size = container_size_at(x.g, dim, pos, NOT_CONTAINER_TARGET)?;
-            let mut items = block_slots(pos, size);
+            let mut items = block_slots(dim, pos, size);
             let fpos = [pos[0] as f64 + 0.5, pos[1] as f64 + 0.5, pos[2] as f64 + 0.5];
             let mut updated = 0;
             for &id in &slot.ids {
@@ -891,7 +962,7 @@ fn item_modify(x: &mut Ctx, kind: &str) -> CmdResult<i32> {
             if updated == 0 {
                 return Err(CmdError::key("commands.item.target.failed"));
             }
-            set_block_slots(x.g, pos, items);
+            set_block_slots(x.g, dim, pos, items);
             x.success(Text::tr("commands.item.block.modify.success", vec![lit(updated), lit(pos[0]), lit(pos[1]), lit(pos[2])]), true);
             return Ok(updated);
         }
@@ -1103,14 +1174,15 @@ fn replace_entity(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdR
 
 /// `LootCommand.blockReplace`: writes `drops` directly into container slots starting at `slot`.
 fn replace_block(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdResult<()> {
+    let dim = x.src.dim_id();
     let pos = x.block_pos("targetPos")?;
     let start = slot_int(x, "slot");
     let count = if x.has("count") { x.int("count") } else { drops.len() as i32 };
-    let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_TARGET)?;
+    let size = container_size_at(x.g, dim, pos, NOT_CONTAINER_TARGET)?;
     if start < 0 || start as usize >= size {
         return Err(CmdError::tr("commands.item.target.no_such_slot", vec![lit(start)]));
     }
-    let mut items = block_slots(pos, size);
+    let mut items = block_slots(dim, pos, size);
     for i in 0..count.max(0) {
         let idx = (start + i) as usize;
         if idx >= size {
@@ -1120,15 +1192,16 @@ fn replace_block(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdRe
         items[idx] = item.clone();
         tr.track(item, 1);
     }
-    set_block_slots(x.g, pos, items);
+    set_block_slots(x.g, dim, pos, items);
     Ok(())
 }
 
 /// `LootCommand.blockDistribute`: merges drops into matching partial stacks, then empty slots.
 fn insert_block(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdResult<()> {
+    let dim = x.src.dim_id();
     let pos = x.block_pos("targetPos")?;
-    let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_TARGET)?;
-    let mut items = block_slots(pos, size);
+    let size = container_size_at(x.g, dim, pos, NOT_CONTAINER_TARGET)?;
+    let mut items = block_slots(dim, pos, size);
     let mut changed = false;
     for orig in drops {
         if orig.is_empty() {
@@ -1166,7 +1239,7 @@ fn insert_block(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdRes
         }
     }
     if changed {
-        set_block_slots(x.g, pos, items);
+        set_block_slots(x.g, dim, pos, items);
     }
     Ok(())
 }
@@ -1180,7 +1253,7 @@ const MAX_SLOT_SOURCE_DEPTH: usize = 64;
 #[derive(Clone, Copy)]
 enum SlotProviderRef {
     Entity(i32),
-    Block { pos: [i32; 3], size: usize },
+    Block { dim: DimensionId, pos: [i32; 3], size: usize },
 }
 
 fn collect_range_stacks(g: &Game, prov: SlotProviderRef, ids: &[i32], out: &mut Vec<Stack>) {
@@ -1192,8 +1265,8 @@ fn collect_range_stacks(g: &Game, prov: SlotProviderRef, ids: &[i32], out: &mut 
                 }
             }
         }
-        SlotProviderRef::Block { pos, size } => {
-            let all = block_slots(pos, size);
+        SlotProviderRef::Block { dim, pos, size } => {
+            let all = block_slots(dim, pos, size);
             for &id in ids {
                 if id >= 0 && (id as usize) < size {
                     out.push(all[id as usize].clone());
@@ -1262,7 +1335,7 @@ fn eval_slot_source_tag(g: &Game, src_entity: Option<i32>, prov: SlotProviderRef
                     eval_slot_source_tag(g, src_entity, prov, inner, depth + 1, out);
                     let mut keep = start;
                     for i in start..out.len() {
-                        if super::items::matches_item_filter_tag(filter, &out[i]) {
+                        if super::items::matches_item_filter_tag_in(g, filter, &out[i]) {
                             if keep != i {
                                 out.swap(keep, i);
                             }
@@ -1307,7 +1380,11 @@ fn eval_slot_source_tag(g: &Game, src_entity: Option<i32>, prov: SlotProviderRef
 }
 
 fn eval_slot_source(x: &mut Ctx, kind: &str) -> CmdResult<Vec<Stack>> {
-    let slot_src = match x.arg("slots") {
+    eval_slot_source_arg(x, kind, "slots")
+}
+
+fn eval_slot_source_arg(x: &mut Ctx, kind: &str, arg_name: &str) -> CmdResult<Vec<Stack>> {
+    let slot_src = match x.arg(arg_name) {
         Arg::IdOrInline(v) => v.clone(),
         _ => return Ok(Vec::new()),
     };
@@ -1335,9 +1412,10 @@ fn eval_slot_source(x: &mut Ctx, kind: &str) -> CmdResult<Vec<Stack>> {
             }
         }
     } else {
+        let dim = x.src.dim_id();
         let pos = x.block_pos("source")?;
-        let size = container_size_at(x.g, x.src.dim_id(), pos, NOT_CONTAINER_SOURCE)?;
-        let prov = SlotProviderRef::Block { pos, size };
+        let size = container_size_at(x.g, dim, pos, NOT_CONTAINER_SOURCE)?;
+        let prov = SlotProviderRef::Block { dim, pos, size };
         match &slot_src {
             IdOrInline::Id(raw) => {
                 let name = raw.strip_prefix("minecraft:").unwrap_or(raw);
@@ -1360,7 +1438,7 @@ pub fn count_items(x: &mut Ctx, kind: &str, pred: &ItemPredicate) -> CmdResult<i
     let stacks = eval_slot_source(x, kind)?;
     let mut total: i32 = 0;
     for s in &stacks {
-        if super::items::matches_item_predicate(pred, s) {
+        if super::items::matches_item_predicate_in(x.g, pred, s) {
             total = total.saturating_add(i32::from(s.count));
         }
     }
@@ -1397,11 +1475,12 @@ fn give_players(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdRes
 
 /// `LootCommand.dropInWorld`: item entities with the default pickup delay.
 fn spawn_drops(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) {
+    let dim = x.src.dim_id();
     let pos = x.vec3("targetPos");
     let mut rng = rng_seed(x.g);
     for d in drops {
         let vel = [rnd(&mut rng) * 0.2 - 0.1, 0.2, rnd(&mut rng) * 0.2 - 0.1];
-        entity::spawn_item(x.g, pos, vel, d.clone(), 10);
+        entity::spawn_item_in(x.g, dim, pos, vel, d.clone(), 10);
         tr.track(d.clone(), 1);
     }
 }

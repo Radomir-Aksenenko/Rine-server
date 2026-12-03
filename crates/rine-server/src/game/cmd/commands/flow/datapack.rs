@@ -54,7 +54,30 @@ pub fn register(c: &mut Commands) {
     c.exec("reload", reload_cmd);
 }
 
-/// `DataPackCommand.getPack`: unknown, already enabled or already disabled.
+/// Required feature flags declared by a pack (built-in feature pack or `pack.mcmeta` `features.enabled`).
+fn pack_requested_features(g: &Game, pack: &Pack) -> (rine_data::flags::FeatureFlagSet, Vec<String>) {
+    use rine_data::flags::{FeatureFlagSet, FeatureFlags};
+    if pack.id == "vanilla" {
+        return (FeatureFlagSet::EMPTY, Vec::new());
+    }
+    let reg = FeatureFlags::registry();
+    let mut unknown = Vec::new();
+    if pack.feature_pack {
+        let set = reg.from_names([pack.id.as_str()], |u| unknown.push(u.to_string()));
+        return (set, unknown);
+    }
+    if let Some(name) = pack.id.strip_prefix("file/") {
+        if let Some(meta) = packs::read_pack_meta(&datapacks_dir(g).join(name)) {
+            if !meta.features.is_empty() {
+                let set = reg.from_names(meta.features.iter().map(String::as_str), |u| unknown.push(u.to_string()));
+                return (set, unknown);
+            }
+        }
+    }
+    (FeatureFlagSet::EMPTY, unknown)
+}
+
+/// `DataPackCommand.getPack`: unknown, already enabled/disabled, feature flag guards.
 fn get_pack(g: &Game, id: &str, enabling: bool) -> CmdResult<Pack> {
     let Some(p) = available(g).into_iter().find(|p| p.id == id) else {
         return Err(CmdError::tr("commands.datapack.unknown", vec![lit(id)]));
@@ -65,6 +88,20 @@ fn get_pack(g: &Game, id: &str, enabling: bool) -> CmdResult<Pack> {
     }
     if !enabling && !enabled {
         return Err(CmdError::tr("commands.datapack.disable.failed", vec![lit(id)]));
+    }
+    let (requested, unknown) = pack_requested_features(g, &p);
+    if !enabling && (p.id == "vanilla" || (p.feature_pack && !requested.is_empty())) {
+        return Err(CmdError::tr("commands.datapack.disable.failed.feature", vec![lit(id)]));
+    }
+    if !unknown.is_empty() || !requested.is_subset_of(g.enabled_features) {
+        let mut missing = rine_data::flags::FeatureFlags::registry().print_missing_flags(g.enabled_features, requested);
+        for u in unknown {
+            if !missing.is_empty() {
+                missing.push_str(", ");
+            }
+            missing.push_str(&u);
+        }
+        return Err(CmdError::tr("commands.datapack.enable.failed.no_flags", vec![lit(id), lit(missing)]));
     }
     Ok(p)
 }
@@ -102,7 +139,16 @@ fn list_all(x: &mut Ctx) -> CmdResult<i32> {
 
 fn list_available(x: &mut Ctx) -> CmdResult<i32> {
     let sel = selected(x.g);
-    let unselected: Vec<Pack> = available(x.g).into_iter().filter(|p| !sel.iter().any(|s| s.id == p.id)).collect();
+    let unselected: Vec<Pack> = available(x.g)
+        .into_iter()
+        .filter(|p| {
+            if sel.iter().any(|s| s.id == p.id) {
+                return false;
+            }
+            let (req, unknown) = pack_requested_features(x.g, p);
+            unknown.is_empty() && req.is_subset_of(x.g.enabled_features)
+        })
+        .collect();
     if unselected.is_empty() {
         x.success(Text::key("commands.datapack.list.available.none"), false);
     } else {
@@ -200,6 +246,8 @@ fn create(x: &mut Ctx) -> CmdResult<i32> {
     if written.is_err() {
         return Err(CmdError::tr("commands.datapack.create.io_failure", vec![lit(&id)]));
     }
+    // Invalidate pack cache so `/datapack list available` immediately discovers the new pack.
+    x.g.cs.datapack.packs_cached = false;
     x.success(Text::tr("commands.datapack.create.success", vec![lit(&id)]), true);
     Ok(1)
 }

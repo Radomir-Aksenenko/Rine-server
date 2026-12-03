@@ -1924,67 +1924,56 @@ pub fn disable_locator_bar(g: &mut Game) {
 }
 
 /// Vanilla `ServerWaypointManager` periodic sync: transmits player waypoints in the
-/// same dimension only when `GameRules.LOCATOR_BAR` is `true`, the transmitter is not
-/// sneaking/dead/spectator, and has positive `waypoint_transmit_range`.
-/// Packs each dimension's frames into one shared `Bytes` slab so each receiver pushes
-/// at most 2 slices (`0..self_start` and `self_end..len`) instead of O(N) individual frames.
+/// same dimension when `GameRules.LOCATOR_BAR` is `true`, sender is active, and
+/// Euclidean distance is within `min(transmit_range, receive_range)` (spectators see all).
 pub fn tick_locator_bar_second(g: &mut Game) {
-    let enabled = g.rules.bool_at(rules::IDX_LOCATOR_BAR);
-    if !enabled {
+    if !g.rules.bool_at(rules::IDX_LOCATOR_BAR) {
         if g.cs.world.locator_bar_enabled {
             disable_locator_bar(g);
         }
         return;
     }
     g.cs.world.locator_bar_enabled = true;
-    let active_count = g.players.iter().flatten().count();
-    if active_count < 2 {
+    if g.players.iter().flatten().count() < 2 {
         return;
     }
-    let mut slabs = [bytes::BytesMut::new(), bytes::BytesMut::new(), bytes::BytesMut::new()];
-    let mut self_spans: [ahash::AHashMap<Uuid, (usize, usize)>; 3] = Default::default();
+    let mut txs: [Vec<(Uuid, [f64; 3], f64, Bytes)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for p in g.players.iter().flatten() {
         if p.dead || p.gamemode == 3 || p.sneaking {
             continue;
         }
-        let range = g.cs.effect.attr_value(p.eid, super::effect::ATTR_WAYPOINT_TRANSMIT_RANGE);
+        let range = g.cs.effect.attr_value(p.eid, super::effect::ATTR_WAYPOINT_TRANSMIT_RANGE).max(0.0);
         if range <= 0.0 {
             continue;
         }
-        let di = p.dim.index();
-        let (style, color) = match g.cs.waypoint.get(&p.uuid) {
-            Some(ic) => (ic.style.as_str(), ic.color),
-            None => ("minecraft:default", None),
-        };
-        let pos = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
-        let frame = encode_waypoint_frame(0, p.uuid, style, color, pos);
-        let start = slabs[di].len();
-        slabs[di].extend_from_slice(&frame);
-        let end = slabs[di].len();
-        self_spans[di].insert(p.uuid, (start, end));
+        let (style, color) = g.cs.waypoint.get(&p.uuid).map_or(("minecraft:default", None), |ic| (ic.style.as_str(), ic.color));
+        let bpos = [p.pos[0].floor() as i32, p.pos[1].floor() as i32, p.pos[2].floor() as i32];
+        let frame = encode_waypoint_frame(0, p.uuid, style, color, bpos);
+        txs[p.dim.index()].push((p.uuid, p.pos, range, frame));
     }
-    let frozen: [Bytes; 3] = slabs.map(bytes::BytesMut::freeze);
-    if frozen.iter().all(|b| b.is_empty()) {
+    if txs.iter().all(Vec::is_empty) {
         return;
     }
+    let effect = &g.cs.effect;
     for p in g.players.iter_mut().flatten() {
         let di = p.dim.index();
-        let slab = &frozen[di];
-        if slab.is_empty() {
+        if txs[di].is_empty() {
             continue;
         }
-        if g.cs.effect.attr_value(p.eid, super::effect::ATTR_WAYPOINT_RECEIVE_RANGE) <= 0.0 {
+        let rx_spectator = p.gamemode == 3;
+        let rx_range = effect.attr_value(p.eid, super::effect::ATTR_WAYPOINT_RECEIVE_RANGE).max(0.0);
+        if !rx_spectator && rx_range <= 0.0 {
             continue;
         }
-        if let Some(&(start, end)) = self_spans[di].get(&p.uuid) {
-            if start > 0 {
-                p.out.push(slab.slice(0..start));
+        for (tx_uuid, tx_pos, tx_range, frame) in &txs[di] {
+            if *tx_uuid == p.uuid {
+                continue;
             }
-            if end < slab.len() {
-                p.out.push(slab.slice(end..slab.len()));
+            let r = tx_range.min(rx_range);
+            let d2 = (tx_pos[0] - p.pos[0]).powi(2) + (tx_pos[1] - p.pos[1]).powi(2) + (tx_pos[2] - p.pos[2]).powi(2);
+            if rx_spectator || (r > 0.0 && d2 < r * r) {
+                p.out.push(frame.clone());
             }
-        } else {
-            p.out.push(slab.clone());
         }
     }
 }

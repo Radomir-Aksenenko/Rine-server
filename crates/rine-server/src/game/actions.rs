@@ -256,7 +256,7 @@ pub fn place_item_frame(
             super::entity_data::load(&mut e, &mut meta, &merged);
         }
     }
-    let border = g.cs.world.border.bounds_at(g.tick);
+    let border = g.cs.world.border_of(dim).bounds_at(g.tick);
     let mut item_frames = std::mem::take(&mut g.entities.item_frames);
     let hanging = g.entities.list.iter().filter(|e| !e.removed).filter_map(|e| match &e.kind {
         Kind::Utility(super::entity::ai::misc_ent::UtilityKind::ItemFrame(f)) => { let (min, max) = f.bounding_box(); Some(super::entity::ai::misc_ent::HangingSnap { eid: e.eid, dim: e.dim, facing: f.facing(), is_painting: false, min, max }) }
@@ -367,7 +367,7 @@ pub fn place_painting(
     }
     let t = clicked_pos.relative(face);
     let bp = [t.x, t.y, t.z];
-    let border = g.cs.world.border.bounds_at(g.tick);
+    let border = g.cs.world.border_of(dim).bounds_at(g.tick);
     if (bp[0] as f64) < border.0 || (bp[0] as f64 + 1.0) > border.1 || (bp[2] as f64) < border.2 || (bp[2] as f64 + 1.0) > border.3 {
         return;
     }
@@ -454,7 +454,7 @@ pub fn place_armor_stand(
     let at = [t.x as f64 + 0.5, t.y as f64, t.z as f64 + 0.5];
     let bmin = [at[0] - 0.25, at[1], at[2] - 0.25];
     let bmax = [at[0] + 0.25, at[1] + 1.975, at[2] + 0.25];
-    let border = g.cs.world.border.bounds_at(g.tick);
+    let border = g.cs.world.border_of(dim).bounds_at(g.tick);
     if bmin[0] < border.0 || bmax[0] > border.1 || bmin[2] < border.2 || bmax[2] > border.3 {
         return;
     }
@@ -599,7 +599,7 @@ pub fn attack_painting(g: &mut Game, slot: usize, idx: usize, eye: [f64; 3]) {
     if dist2_to_aabb(eye, bmin, bmax) > reach * reach {
         return;
     }
-    let border = g.cs.world.border.bounds_at(g.tick);
+    let border = g.cs.world.border_of(dim).bounds_at(g.tick);
     if (bp[0] as f64) < border.0 || (bp[0] as f64 + 1.0) > border.1 || (bp[2] as f64) < border.2 || (bp[2] as f64 + 1.0) > border.3 {
         return;
     }
@@ -643,7 +643,7 @@ pub fn attack_armor_stand(g: &mut Game, slot: usize, idx: usize, eye: [f64; 3]) 
     if dist2_to_aabb(eye, bmin, bmax) > reach * reach {
         return;
     }
-    let border = g.cs.world.border.bounds_at(g.tick);
+    let border = g.cs.world.border_of(dim).bounds_at(g.tick);
     if pos[0] < border.0 || pos[0] > border.1 || pos[2] < border.2 || pos[2] > border.3 {
         return;
     }
@@ -810,9 +810,11 @@ impl Game {
             let mut inv_changed = false;
             let mut any_picked = false;
             for table_id in &rewards.loot {
-                let Some(compiled) = load_datapack_loot_table(&packs, table_id) else { continue };
-                let lookup = |_: &str| -> Option<&crate::components::loot_eval::CompiledTable> { None };
-                let stacks = super::loot::roll_compiled_table(&compiled, &ctx, &mut rng, &lookup);
+                let dp_compiled = load_datapack_loot_table(&packs, table_id);
+                let cat = crate::components::loot_catalog::catalog();
+                let Some(compiled) = dp_compiled.as_ref().or_else(|| cat.get(table_id)) else { continue };
+                let lookup = |sub: &str| -> Option<&crate::components::loot_eval::CompiledTable> { cat.get(sub) };
+                let stacks = super::loot::roll_compiled_table(compiled, &ctx, &mut rng, &lookup);
                 for st in stacks {
                     let rem = if let Some(p) = self.player(slot) {
                         p.inv.add(st.clone())
@@ -850,8 +852,17 @@ impl Game {
         }
 
         // 2. Recipe rewards (`ServerPlayer.awardRecipesByKey` -> `CriteriaTriggers.RECIPE_UNLOCKED`)
-        for rec in &rewards.recipes {
-            self.check_recipe_unlocked_advancements(slot, rec);
+        if !rewards.recipes.is_empty() {
+            let rec_keys: Vec<&str> = rewards.recipes.iter().map(String::as_str).collect();
+            if let Some(p) = self.player(slot) {
+                let (_added, pkt) = p.recipe_book.award_recipe_keys(&rec_keys, true);
+                if let Some(frame) = pkt {
+                    p.send(frame);
+                }
+            }
+            for rec in &rewards.recipes {
+                self.check_recipe_unlocked_advancements(slot, rec);
+            }
         }
 
         // 3. Datapack function reward (`ServerFunctionManager.execute` with suppressed level-2 source)
@@ -1003,8 +1014,20 @@ impl Game {
         dealt: f32,
         is_mace_smash: bool,
     ) {
+        self.check_player_hurt_entity_target_advancements(slot, None, direct_entity_ty, is_projectile, dealt, is_mace_smash);
+    }
+
+    pub fn check_player_hurt_entity_target_advancements(
+        &mut self,
+        slot: usize,
+        target_entity_ty: Option<u16>,
+        direct_entity_ty: u16,
+        is_projectile: bool,
+        dealt: f32,
+        is_mace_smash: bool,
+    ) {
         let Some(p) = self.player(slot).filter(|p| p.gamemode != 3) else { return };
-        let c = p.advancements.on_player_hurt_entity(direct_entity_ty, is_projectile, dealt, is_mace_smash);
+        let c = p.advancements.on_player_hurt_entity_ctx(target_entity_ty, direct_entity_ty, is_projectile, dealt, is_mace_smash);
         self.flush_adv(slot, c);
     }
 
@@ -1292,10 +1315,24 @@ impl Game {
                     break;
                 }
             }
-            let biome_id = w
+            let (biome_id, chunk_structures) = w
                 .chunks
                 .get(&rine_world::ChunkPos::new(bx >> 4, bz >> 4))
-                .map_or(0u16, |c| c.chunk.biome_at(bx & 15, by, bz & 15) as u16);
+                .map_or((0u16, Vec::new()), |c| {
+                    let mut st: Vec<String> = Vec::new();
+                    for (id, _) in &c.chunk.structures.starts {
+                        if !st.contains(id) {
+                            st.push(id.clone());
+                        }
+                    }
+                    for (id, refs) in &c.chunk.structures.references {
+                        if !refs.is_empty() && !st.contains(id) {
+                            st.push(id.clone());
+                        }
+                    }
+                    (c.chunk.biome_at(bx & 15, by, bz & 15) as u16, st)
+                });
+            let structure_refs: Vec<&str> = chunk_structures.iter().map(String::as_str).collect();
             let dim_id = dim.index() as u8;
             let vehicle_ty = vehicle_eid.and_then(|ve| self.entities.get(ve).map(|e| e.ty));
             let active_effs: Vec<(u16, i32, i32)> = self
@@ -1329,7 +1366,7 @@ impl Game {
                     fluid_state,
                     smokey,
                     vehicle_ty,
-                    structures: &[],
+                    structures: &structure_refs,
                     equipment: [Some(&eq[0]), Some(&eq[1]), Some(&eq[2]), Some(&eq[3]), Some(&eq[4]), Some(&eq[5])],
                     effects: &active_effs,
                 };

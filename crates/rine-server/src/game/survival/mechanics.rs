@@ -447,4 +447,77 @@ mod tests {
         let to = g.cs.effect.active_effects(peid).iter().find(|e| e.id == "minecraft:trial_omen").unwrap();
         assert_eq!(to.dur, 36_000, "bad_omen II (amp=1) converts to 36000-tick trial_omen");
     }
+
+    #[test]
+    fn nautilus_breath_saturation_stat_and_mob_shield_disable() {
+        rine_data::init();
+        let mut g = crate::game::redstone::game_tests::setup("wave1c_fx");
+        let slot = crate::game::redstone::game_tests::add_test_player(&mut g, "NautTester", [0.5, 64.0, 0.5]);
+        let eid = g.player(slot).unwrap().eid;
+
+        // 1. BreathOfTheNautilus prevents underwater air loss without refilling air underwater
+        g.world.ensure_chunk(rine_world::ChunkPos::new(0, 0), 0);
+        let water = rine_data::get().blocks.default_state("minecraft:water");
+        assert_ne!(water, 0);
+        g.world.set_block(BlockPos::new(0, 64, 0), water);
+        g.world.set_block(BlockPos::new(0, 65, 0), water);
+        crate::game::survival::set_air(slot, eid, 150);
+        add_effect(&mut g, eid, Effect::new("minecraft:breath_of_the_nautilus", 200, 0, false, true, true));
+        let sum = g.cs.effect.summary(eid);
+        assert!(sum.water_breathing());
+        assert!(!sum.refills_air_underwater());
+        for _ in 0..5 {
+            g.tick += 1;
+            crate::game::survival::tick(&mut g);
+        }
+        assert_eq!(crate::game::survival::air_of(slot, eid), 150, "BreathOfTheNautilus must freeze air underwater");
+        // Adding Water Breathing enables underwater air refill
+        add_effect(&mut g, eid, Effect::new("minecraft:water_breathing", 200, 0, false, true, true));
+        assert!(g.cs.effect.summary(eid).refills_air_underwater());
+        g.tick += 1;
+        crate::game::survival::tick(&mut g);
+        assert!(crate::game::survival::air_of(slot, eid) > 150);
+
+        // 2. EFF_SATURATION feeds player without incrementing EAT_CAKE_SLICE
+        crate::game::cmd::commands::effect::remove_all(&mut g, eid);
+        if let Some(p) = g.player(slot) {
+            p.food = 10;
+            p.saturation = 0.0;
+        }
+        add_effect(&mut g, eid, Effect::new("minecraft:saturation", 1, 1, false, true, true));
+        g.tick += 1;
+        crate::game::cmd::commands::effect::tick(&mut g);
+        assert_eq!(g.player(slot).unwrap().food, 12);
+        let cake = g.player(slot).unwrap().stats.get(crate::stats::StatKey::custom(crate::stats::custom::EAT_CAKE_SLICE));
+        assert_eq!(cake, 0, "Saturation effect must NOT increment EAT_CAKE_SLICE");
+
+        // 3. Shield disabled by axe-wielding mob (Warden) stops blocking, adds cooldown, emits EntityEvent 30
+        let shield_id = rine_data::get().items.by_name("shield").unwrap().id;
+        {
+            let p = g.player(slot).unwrap();
+            p.pos = [0.5, 64.0, 0.5];
+            p.yaw = 0.0;
+            p.inv.slots[36] = Stack::new(shield_id, 1);
+            p.held = 0;
+        }
+        crate::game::survival::use_item(&mut g, slot, 0, 1);
+        g.tick += 10;
+        assert!(crate::game::survival::is_blocking(slot, eid, g.tick).is_some());
+        let warden_ty = rine_data::get().entities.id("warden").unwrap() as u16;
+        let weid = crate::game::entity::spawn_mob(&mut g, warden_ty, [0.5, 64.0, 2.5]);
+        let (rem, blocked) = crate::game::item_behavior::try_block_attack(
+            &mut g,
+            slot,
+            eid,
+            [0.5, 64.0, 0.5],
+            0.0,
+            10.0,
+            "mob_attack",
+            Some((weid, [0.5, 64.0, 2.5])),
+        );
+        assert!(blocked && rem == 0.0);
+        assert!(crate::game::survival::is_blocking(slot, eid, g.tick).is_none(), "Warden hit must disable shield");
+        let tick = g.tick;
+        assert!(crate::game::item_behavior::is_item_on_cooldown(g.player(slot).unwrap(), &Stack::new(shield_id, 1), tick));
+    }
 }

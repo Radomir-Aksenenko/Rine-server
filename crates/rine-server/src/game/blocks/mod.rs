@@ -812,7 +812,7 @@ pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16
         Beh::FrostedIce => snow::on_place(rs, l, pos),
         Beh::SnifferEgg => misc::on_place(rs, l, st, pos),
         Beh::Composter => uses::on_place(rs, l, st, pos),
-        Beh::Sponge => sponge::on_place(rs, l, st, pos, old),
+        Beh::Sponge | Beh::WetSponge => sponge::on_place(rs, l, st, pos, old),
         Beh::Falling | Beh::ConcretePowder | Beh::DragonEgg | Beh::Brushable => falling::on_place(rs, l, st, pos),
         Beh::CoralPlant | Beh::CoralFan | Beh::CoralWallFan => coral::on_place(rs, l, st, pos),
         Beh::Water => bubble::water_on_place(rs, l, st, pos),

@@ -426,6 +426,28 @@ fn repair_cost_of(stack: &Stack) -> i32 {
     stack.component_nbt(c.repair_cost).and_then(Tag::as_int).unwrap_or(0).max(0)
 }
 
+fn repair_item_matches_holder_set(tag: &Tag, item_id: u32) -> bool {
+    let data = rine_data::get();
+    let Some(item_info) = data.items.get(item_id) else {
+        return false;
+    };
+    let item_full = item_info.name.as_str();
+    let item_short = item_full.strip_prefix("minecraft:").unwrap_or(item_full);
+    match tag {
+        Tag::String(s) => {
+            if let Some(t) = s.strip_prefix('#') {
+                let t_short = t.strip_prefix("minecraft:").unwrap_or(t);
+                data.registries.tag_contains("minecraft:item", t_short, item_short)
+            } else {
+                let s_short = s.strip_prefix("minecraft:").unwrap_or(s);
+                s_short == item_short
+            }
+        }
+        Tag::List(entries) => entries.iter().any(|e| repair_item_matches_holder_set(e, item_id)),
+        _ => false,
+    }
+}
+
 /// Vanilla `ItemStack.isValidRepairItem(ItemStack)`.
 #[inline]
 pub fn is_valid_repair_item(input: &Stack, addition: &Stack) -> bool {
@@ -435,6 +457,16 @@ pub fn is_valid_repair_item(input: &Stack, addition: &Stack) -> bool {
     let c = components::ids();
     if input.is_component_removed(c.repairable) {
         return false;
+    }
+    if let Some(tag) = input.component_nbt(c.repairable) {
+        let items_tag = match tag {
+            Tag::Compound(_) => match tag.get("items") {
+                Some(v) => v,
+                None => return false,
+            },
+            other => other,
+        };
+        return repair_item_matches_holder_set(items_tag, addition.item);
     }
     let l = lut();
     let group = l.item_repair_group.get(input.item as usize).copied().unwrap_or(0);
@@ -922,5 +954,31 @@ mod tests {
         assert_eq!(b.block_of(damaged).name, "minecraft:damaged_anvil");
         assert_eq!(b.get_prop(damaged, "facing"), Some("west"));
         assert_eq!(damage_anvil_state(damaged), None);
+    }
+
+    #[test]
+    fn custom_repairable_component_overrides_default_lut() {
+        rine_data::init();
+        let c = components::ids();
+        let mut sword = Stack::damaged(item_id("minecraft:iron_sword"), 1, 100);
+        sword.set_component_nbt(c.repairable, Tag::compound().with("items", Tag::String("minecraft:diamond".into())));
+        let iron = Stack::new(item_id("minecraft:iron_ingot"), 1);
+        let diamond = Stack::new(item_id("minecraft:diamond"), 1);
+        assert!(!is_valid_repair_item(&sword, &iron));
+        assert!(is_valid_repair_item(&sword, &diamond));
+
+        // Tag-based repairable
+        sword.set_component_nbt(c.repairable, Tag::compound().with("items", Tag::String("#minecraft:planks".into())));
+        let oak = Stack::new(item_id("minecraft:oak_planks"), 1);
+        assert!(is_valid_repair_item(&sword, &oak));
+        assert!(!is_valid_repair_item(&sword, &diamond));
+
+        // List-based repairable
+        sword.set_component_nbt(
+            c.repairable,
+            Tag::compound().with("items", Tag::List(vec![Tag::String("minecraft:emerald".into()), Tag::String("minecraft:gold_ingot".into())])),
+        );
+        assert!(is_valid_repair_item(&sword, &Stack::new(item_id("minecraft:emerald"), 1)));
+        assert!(!is_valid_repair_item(&sword, &oak));
     }
 }

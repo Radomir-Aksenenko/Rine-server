@@ -21,7 +21,6 @@ use crate::game::redstone::engine::{self, fl, prio, Lvl, CAT_BLOCKS, UPDATE_LIMI
 use crate::game::redstone::Rs;
 use rine_data::blocks::flag;
 use rine_protocol::BlockPos;
-use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
 /// Air state id (`Blocks.AIR.defaultBlockState()`).
@@ -280,8 +279,9 @@ fn has(st: u16, f: u16) -> bool {
 
 /// `Level.isInsideBuildHeight`.
 #[inline]
-fn inside(p: BlockPos) -> bool {
-    (MIN_Y..=MAX_Y).contains(&p.y)
+fn inside<L: Lvl>(l: &L, p: BlockPos) -> bool {
+    let dim = l.dim();
+    (dim.min_y()..=dim.max_y()).contains(&p.y)
 }
 
 #[inline]
@@ -872,7 +872,7 @@ fn vine_random<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut
             set_clients(rs, l, pos, setb(st, face_pr(test), true));
         }
     } else {
-        if test == UP && pos.y < MAX_Y {
+        if test == UP && pos.y < l.dim().max_y() {
             if vine_support_face(l, pos, UP) {
                 set_clients(rs, l, pos, setb(st, Pr::Up, true));
                 return;
@@ -893,7 +893,7 @@ fn vine_random<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut
                 return;
             }
         }
-        if pos.y > MIN_Y {
+        if pos.y > l.dim().min_y() {
             let below = down(pos, 1);
             let bst = l.get(below);
             if is_air(bst) || block_of(bst) == t().vine {
@@ -1119,7 +1119,7 @@ fn head_bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, p: &Pla
     let mut next_age = (geti(st, Pr::Age) + 1).min(25);
     let n = blocks_to_grow(p, rng);
     let mut i = 0;
-    while i < n && gp_can_grow_into(p, l.get(fwd)) && inside(fwd) {
+    while i < n && gp_can_grow_into(p, l.get(fwd)) && inside(l, fwd) {
         set_all(rs, l, fwd, seti(st, Pr::Age, next_age));
         fwd = at(fwd, p.dir);
         next_age = (next_age + 1).min(25);
@@ -1248,7 +1248,7 @@ pub fn bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mu
             }
             if is_head {
                 let gp = at(pos, p.dir);
-                if !(gp_can_grow_into(p, l.get(gp)) && inside(gp)) {
+                if !(gp_can_grow_into(p, l.get(gp)) && inside(l, gp)) {
                     return false;
                 }
                 head_bonemeal(rs, l, st, pos, p, rng);
@@ -1257,7 +1257,7 @@ pub fn bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mu
             let Some(hp) = top_connected(l, pos, p) else { return false };
             let hs = l.get(hp);
             let gp = at(hp, p.dir);
-            if !(gp_can_grow_into(p, l.get(gp)) && inside(gp)) {
+            if !(gp_can_grow_into(p, l.get(gp)) && inside(l, gp)) {
                 return false;
             }
             head_bonemeal(rs, l, hs, hp, p, rng);
@@ -1266,7 +1266,7 @@ pub fn bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mu
         Beh::Bamboo => bamboo_bonemeal(rs, l, pos, rng),
         Beh::BambooSapling => {
             let above = up(pos, 1);
-            if !(is_air(l.get(above)) && inside(above)) {
+            if !(is_air(l.get(above)) && inside(l, above)) {
                 return false;
             }
             sapling_grow(rs, l, pos);
@@ -1286,7 +1286,7 @@ fn bamboo_bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, rng: &mut Rng)
     let hb = bamboo_below(l, pos);
     let gp = up(pos, ha + 1);
     let top_stage = geti(l.get(up(pos, ha)), Pr::Stage);
-    if !(ha + hb + 1 < 16 && top_stage != 1 && inside(gp) && is_air(l.get(gp))) {
+    if !(ha + hb + 1 < 16 && top_stage != 1 && inside(l, gp) && is_air(l.get(gp))) {
         return false;
     }
     let mut above = ha;
@@ -1296,7 +1296,7 @@ fn bamboo_bonemeal<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, rng: &mut Rng)
         let top = up(pos, above);
         let ts = l.get(top);
         let g = up(top, 1);
-        if total >= 16 || block_of(ts) != t().bamboo || geti(ts, Pr::Stage) == 1 || !is_air(l.get(g)) || !inside(g) {
+        if total >= 16 || block_of(ts) != t().bamboo || geti(ts, Pr::Stage) == 1 || !is_air(l.get(g)) || !inside(l, g) {
             return true;
         }
         bamboo_grow(rs, l, ts, top, rng, total);

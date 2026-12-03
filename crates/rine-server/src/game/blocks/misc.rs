@@ -16,7 +16,6 @@ use crate::game::redstone::engine::{self, fl, prio, Lvl, UPDATE_LIMIT};
 use crate::game::redstone::Rs;
 use rine_data::blocks::flag;
 use rine_protocol::BlockPos;
-use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
 // `LevelEvent` ids
@@ -297,11 +296,14 @@ fn near_water<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     false
 }
 
-/// `Level.isRainingAt`, without biome precipitation (Rine's biome data has none):
-/// raining and no non-air block from `pos` up to the build limit.
+/// `Level.isRainingAt`: raining, open to sky, and biome has rain precipitation (`temperature >= 0.15`).
 #[inline]
 fn raining_at<L: Lvl>(l: &L, pos: BlockPos) -> bool {
-    l.raining() && l.height_world_surface(pos.x, pos.z) <= pos.y
+    if !l.raining() || l.height_world_surface(pos.x, pos.z) > pos.y {
+        return false;
+    }
+    let biome = l.biome(pos);
+    l.has_precipitation(biome) && l.temperature(biome, pos) >= 0.15
 }
 
 #[inline]
@@ -321,9 +323,47 @@ fn farmland_can_survive<L: Lvl>(l: &L, pos: BlockPos) -> bool {
     !has(a, flag::SOLID) || mhas(a, MF_MAINTAINS)
 }
 
-/// `FarmlandBlock.turnToBaseBlock`. Vanilla pushes entities above the block
-/// first (`Block.pushEntitiesUp`); Rine has no entity push here yet.
+/// `FarmlandBlock.turnToBaseBlock`: pushes entities above the farmland out of the
+/// top 1/16 slab (`Block.pushEntitiesUp`), then replaces the block with dirt.
 fn turn_to_dirt<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
+    let dim = l.dim();
+    if let Some(g) = l.game() {
+        let (bx0, bx1) = (pos.x as f64, pos.x as f64 + 1.0);
+        let (bz0, bz1) = (pos.z as f64, pos.z as f64 + 1.0);
+        let slab_min_y = pos.y as f64 + 15.0 / 16.0;
+        let slab_max_y = pos.y as f64 + 1.0;
+        for p in g.players.iter_mut().flatten() {
+            if p.dim != dim || p.dead || p.gamemode == 3 {
+                continue;
+            }
+            let (hw, h) = (0.3, 1.8);
+            if p.pos[0] + hw > bx0
+                && p.pos[0] - hw < bx1
+                && p.pos[2] + hw > bz0
+                && p.pos[2] - hw < bz1
+                && p.pos[1] < slab_max_y
+                && p.pos[1] + h > slab_min_y
+            {
+                p.pos[1] = slab_max_y;
+            }
+        }
+        for e in &mut g.entities.list {
+            if e.removed || e.dim != dim {
+                continue;
+            }
+            let (w, h) = e.size();
+            let hw = w * 0.5;
+            if e.pos[0] + hw > bx0
+                && e.pos[0] - hw < bx1
+                && e.pos[2] + hw > bz0
+                && e.pos[2] - hw < bz1
+                && e.pos[1] < slab_max_y
+                && e.pos[1] + h > slab_min_y
+            {
+                e.pos[1] = slab_max_y;
+            }
+        }
+    }
     set_all(rs, l, pos, t().dirt_def);
 }
 
@@ -579,7 +619,7 @@ fn all_neighbors_empty<L: Lvl>(l: &L, pos: BlockPos, ignore: Option<u8>) -> bool
 fn flower_random_tick<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, rng: &mut Rng) {
     let t = t();
     let up = above(pos);
-    if !is_air(l.get(up)) || up.y > MAX_Y {
+    if !is_air(l.get(up)) || up.y > l.dim().max_y() {
         return;
     }
     let age = geti(l.get(pos), Pr::Age);
@@ -730,7 +770,8 @@ fn walk<L: Lvl>(l: &L, pos: BlockPos, dy: i32, max: i32, path: impl Fn(u16) -> b
         if target(s) {
             return Some(p);
         }
-        if p.y < MIN_Y || p.y > MAX_Y || !path(s) {
+        let dim = l.dim();
+        if p.y < dim.min_y() || p.y > dim.max_y() || !path(s) {
             return None;
         }
     }

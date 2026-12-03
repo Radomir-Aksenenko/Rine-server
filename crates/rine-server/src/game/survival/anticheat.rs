@@ -6,13 +6,17 @@
 #[path = "mechanics.rs"]
 pub mod mechanics;
 
-use super::combat_fx::entity_has_effect;
 use super::core::climbable;
 use crate::game::{out, Game};
 use crate::out::set_camera;
 use rine_protocol::text::Text;
 use rine_protocol::Writer;
 use std::cell::RefCell;
+
+#[inline]
+fn entity_has_effect(g: &Game, eid: i32, id: &str) -> bool {
+    g.cs.effect.active_effects(eid).iter().any(|e| e.id == id)
+}
 
 const MAX_FLYING_TICKS: u32 = 80;
 const MOVED_WRONGLY_SQ: f64 = 0.0625;
@@ -72,6 +76,7 @@ struct AnticheatSlot {
     vehicle_last_good: Option<[f64; 3]>,
     client_vehicle_is_floating: bool,
     above_ground_vehicle_ticks: u32,
+    vehicle_stat_recorded: bool,
 }
 
 thread_local! {
@@ -198,6 +203,7 @@ pub fn set_spectator_camera(g: &mut Game, slot: usize, target_eid: Option<i32>) 
                 false,
             );
         }
+        on_server_teleport(slot, peid, tpos);
     }
     if let Some(p) = g.player(slot) {
         p.send(set_camera(cam_eid));
@@ -205,7 +211,7 @@ pub fn set_spectator_camera(g: &mut Game, slot: usize, target_eid: Option<i32>) 
     true
 }
 
-/// Per-tick Spectator camera sync & exit on `Shift` (`sneaking`) or target removal/death.
+/// Per-tick Spectator camera sync & exit on `Shift` (`sneaking`) or target removal/death/dimension change.
 pub(crate) fn tick_spectator_camera(g: &mut Game, slot: usize) {
     let Some((peid, gm, sneaking, pdim)) = g
         .players
@@ -238,27 +244,14 @@ pub(crate) fn tick_spectator_camera(g: &mut Game, slot: usize) {
         set_spectator_camera(g, slot, None);
         return;
     };
-    if tdim == pdim {
-        if let Some(p) = g.player(slot) {
-            p.pos = tpos;
-            p.yaw = tyaw;
-            p.pitch = tpitch;
-        }
-    } else {
-        super::super::dimension::change_dimension(
-            g,
-            slot,
-            tdim,
-            tpos,
-            tyaw,
-            tpitch,
-            super::super::dimension::KEEP_ALL_DATA,
-            false,
-            false,
-        );
-        if let Some(p) = g.player(slot) {
-            p.send(set_camera(cam_eid));
-        }
+    if tdim != pdim {
+        set_spectator_camera(g, slot, None);
+        return;
+    }
+    if let Some(p) = g.player(slot) {
+        p.pos = tpos;
+        p.yaw = tyaw;
+        p.pitch = tpitch;
     }
 }
 
@@ -413,7 +406,7 @@ pub fn validate_player_move(g: &mut Game, slot: usize, target: [f64; 3], on_grou
     // prevent non-Spectator players inside the border from crossing outside.
     if gm != 3 {
         let now = g.tick;
-        let border = &g.cs.world.border;
+        let border = g.cs.world.border_of(dim);
         if border.is_within_bounds(start[0], start[2], hw, now)
             && !border.is_within_bounds(target[0], target[2], hw, now)
         {
@@ -457,7 +450,23 @@ pub fn validate_player_move(g: &mut Game, slot: usize, target: [f64; 3], on_grou
         let zd = target[2] - first_good[2];
         let moved_dist = xd * xd + yd * yd + zd * zd;
         let expected_dist = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
-        let budget = if fall_flying { ELYTRA_SPEED_BUDGET } else { NORMAL_SPEED_BUDGET };
+        let eff = &g.cs.effect;
+        let mut speed_scale = (eff.attr_value(eid, super::super::cmd::commands::effect::ATTR_MOVEMENT_SPEED) / 0.1).max(1.0);
+        let water_eff = eff.attr_value(eid, super::super::cmd::commands::effect::ATTR_WATER_MOVEMENT_EFFICIENCY).max(0.0);
+        let move_eff = eff.attr_value(eid, super::super::cmd::commands::effect::ATTR_MOVEMENT_EFFICIENCY).max(0.0);
+        let sneak_spd = eff.attr_value(eid, super::super::cmd::commands::effect::ATTR_SNEAKING_SPEED).max(0.3);
+        if entity_has_effect(g, eid, "minecraft:dolphins_grace") {
+            speed_scale *= 2.0 + water_eff;
+        } else if water_eff > 0.0 {
+            speed_scale *= 1.0 + water_eff * 0.5;
+        }
+        if move_eff > 0.0 {
+            speed_scale *= 1.0 + move_eff * 0.5;
+        }
+        if sneak_spd > 0.3 {
+            speed_scale *= 1.0 + (sneak_spd - 0.3);
+        }
+        let budget = (if fall_flying { ELYTRA_SPEED_BUDGET } else { NORMAL_SPEED_BUDGET }) * speed_scale * speed_scale;
         if moved_dist - expected_dist > budget * (delta_packets as f64) {
             tracing::warn!("{name} moved too quickly! {xd:.2},{yd:.2},{zd:.2}");
             if let Some(p) = g.player(slot) {
@@ -847,7 +856,7 @@ pub fn encode_move_vehicle(pos: [f64; 3], yaw: f32, pitch: f32) -> bytes::BytesM
 }
 
 /// Encodes `ClientboundSetPassengersPacket` (`C_SET_PASSENGERS = 109`).
-fn encode_set_passengers(vehicle_eid: i32, passengers: &[i32]) -> bytes::BytesMut {
+pub(super) fn encode_set_passengers(vehicle_eid: i32, passengers: &[i32]) -> bytes::BytesMut {
     let mut b = bytes::BytesMut::with_capacity(16 + passengers.len() * 5);
     b.w_varint(rine_protocol::ids::play::C_SET_PASSENGERS);
     b.w_varint(vehicle_eid);
@@ -856,6 +865,11 @@ fn encode_set_passengers(vehicle_eid: i32, passengers: &[i32]) -> bytes::BytesMu
         b.w_varint(peid);
     }
     b
+}
+
+/// Returns true (and clears the flag) if `S_MOVE_VEHICLE` already recorded travel distance this tick.
+pub(super) fn take_vehicle_stat_recorded(slot: usize, eid: i32) -> bool {
+    with_slot(slot, eid, |s| std::mem::take(&mut s.vehicle_stat_recorded))
 }
 
 /// Returns the vehicle entity ID ridden by `player_eid` (if any) and whether `player_eid` is the
@@ -1084,6 +1098,7 @@ pub fn validate_and_move_vehicle(
 
     if horiz_dist > 0.0 {
         award_vehicle_travel_stat(g, slot, veh_eid, horiz_dist);
+        with_slot(slot, peid, |s| s.vehicle_stat_recorded = true);
     }
     VehicleMoveResult::Accepted
 }
@@ -1487,6 +1502,37 @@ mod anticheat_and_camera_tests {
         assert_eq!(pid, rine_protocol::ids::play::C_AWARD_STATS);
         let cnt = r.varint().unwrap();
         assert!(cnt >= 1, "reset_stat must mark entry dirty and send 0 in C_AWARD_STATS");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anticheat_speed_modifiers_and_spectator_dim_reset() {
+        let (mut g, slot, dir) = make_ac_game("ac_mod_spec");
+        let eid = g.players[slot].as_ref().unwrap().eid;
+        // Dolphin's Grace + Depth Strider allows fast water burst without false-positive rubberband
+        add_effect(&mut g, eid, Effect::new("minecraft:dolphins_grace", 200, 0, false, true, true));
+        let _ = g.cs.effect.set_transient_mod(
+            eid,
+            super::super::super::cmd::commands::effect::ATTR_WATER_MOVEMENT_EFFICIENCY,
+            "test:depth",
+            Some(1.0),
+            0,
+        );
+        g.player(slot).unwrap().pos = [4.5, 64.0, 4.5];
+        on_server_teleport(slot, eid, [4.5, 64.0, 4.5]);
+        assert!(validate_player_move(&mut g, slot, [4.5, 64.0, 19.5], false));
+
+        // Spectator camera resets when target switches dimension
+        let pig_ty = rine_data::get().entities.id("pig").unwrap() as u16;
+        let mob = entity::spawn_mob(&mut g, pig_ty, [6.5, 64.0, 4.5]);
+        g.player(slot).unwrap().gamemode = 3;
+        assert!(set_spectator_camera(&mut g, slot, Some(mob)));
+        assert_eq!(spectator_camera(slot, eid), Some(mob));
+        if let Some(i) = g.entities.slot_of(mob) {
+            g.entities.list[i].dim = rine_world::DimensionId::Nether;
+        }
+        tick_spectator_camera(&mut g, slot);
+        assert_eq!(spectator_camera(slot, eid), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

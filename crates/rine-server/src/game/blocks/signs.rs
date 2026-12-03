@@ -783,26 +783,42 @@ pub fn use_without_item<L: Lvl>(_rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos,
 
 /// `playerWhoMayEdit` for every sign: one entry per open editor.
 #[derive(Default)]
-pub struct Editors(Vec<(BlockPos, Uuid)>);
+pub struct Editors(Vec<(rine_world::DimensionId, BlockPos, Uuid)>);
 
 impl Editors {
     /// `setAllowedPlayerEditor(uuid)`.
     pub fn open(&mut self, pos: BlockPos, uuid: Uuid) {
-        self.close(pos);
-        self.0.push((pos, uuid));
+        self.open_in(rine_world::DimensionId::Overworld, pos, uuid);
+    }
+
+    pub fn open_in(&mut self, dim: rine_world::DimensionId, pos: BlockPos, uuid: Uuid) {
+        self.close_in(dim, pos);
+        self.0.push((dim, pos, uuid));
     }
 
     /// `setAllowedPlayerEditor(null)`.
     pub fn close(&mut self, pos: BlockPos) {
-        self.0.retain(|(p, _)| *p != pos);
+        self.close_in(rine_world::DimensionId::Overworld, pos);
+    }
+
+    pub fn close_in(&mut self, dim: rine_world::DimensionId, pos: BlockPos) {
+        self.0.retain(|(d, p, _)| *d != dim || *p != pos);
     }
 
     pub fn get(&self, pos: BlockPos) -> Option<Uuid> {
-        self.0.iter().find(|(p, _)| *p == pos).map(|(_, u)| *u)
+        self.get_in(rine_world::DimensionId::Overworld, pos)
+    }
+
+    pub fn get_in(&self, dim: rine_world::DimensionId, pos: BlockPos) -> Option<Uuid> {
+        self.0.iter().find(|(d, p, _)| *d == dim && *p == pos).map(|(_, _, u)| *u)
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(BlockPos, Uuid) -> bool) {
-        self.0.retain(|(p, u)| keep(*p, *u));
+        self.0.retain(|(_, p, u)| keep(*p, *u));
+    }
+
+    pub fn retain_in(&mut self, mut keep: impl FnMut(rine_world::DimensionId, BlockPos, Uuid) -> bool) {
+        self.0.retain(|(d, p, u)| keep(*d, *p, *u));
     }
 }
 
@@ -837,30 +853,39 @@ fn chunk_pos(p: BlockPos) -> ChunkPos {
 }
 
 /// The editor of a sign if that player is still online and in range.
-fn editor_of(g: &Game, pos: BlockPos) -> Option<Uuid> {
-    let u = editors().get(pos)?;
-    let p = g.players.iter().flatten().find(|p| p.uuid == u)?;
+fn editor_of(g: &Game, dim: rine_world::DimensionId, pos: BlockPos) -> Option<Uuid> {
+    let u = editors().get_in(dim, pos)?;
+    let p = g.players.iter().flatten().find(|p| p.uuid == u && p.dim == dim)?;
     within_edit_range(p.eye(), pos, p.gamemode == 1).then_some(u)
 }
 
 /// Drops editors whose player left, walked away, or whose sign is gone.
-/// Runs once per game tick.
+/// Runs once per game tick across all dimensions.
 pub fn tick(g: &Game) {
-    editors().retain(|pos, uuid| {
-        kind(g.world.get_block(pos.x, pos.y, pos.z)) .is_some()
-            && g.players.iter().flatten().any(|p| p.uuid == uuid && within_edit_range(p.eye(), pos, p.gamemode == 1))
+    editors().retain_in(|dim, pos, uuid| {
+        kind(g.dim_world(dim).get_block(pos.x, pos.y, pos.z)).is_some()
+            && g.players
+                .iter()
+                .flatten()
+                .any(|p| p.uuid == uuid && p.dim == dim && within_edit_range(p.eye(), pos, p.gamemode == 1))
     });
 }
 
 /// Client-facing snapshot of the sign at `pos` for `UseCtx::sign`.
 pub fn snapshot(g: &Game, pos: BlockPos, uuid: Uuid, may_build: bool) -> SignSnap {
-    let Some(slot) = g.world.chunks.get(&chunk_pos(pos)) else { return SignSnap::default() };
+    let dim = g
+        .players
+        .iter()
+        .flatten()
+        .find(|p| p.uuid == uuid)
+        .map_or(rine_world::DimensionId::Overworld, |p| p.dim);
+    let Some(slot) = g.dim_world(dim).chunks.get(&chunk_pos(pos)) else { return SignSnap::default() };
     let Some(be) = blockent::find(&slot.chunk, pos) else { return SignSnap::default() };
     let nbt = be.nbt.as_ref();
     SignSnap {
         present: true,
         waxed: is_waxed(nbt),
-        other_editing: editor_of(g, pos).is_some_and(|u| u != uuid),
+        other_editing: editor_of(g, dim, pos).is_some_and(|u| u != uuid),
         may_build,
         front: SideSnap::of(&side_of(nbt, true)),
         back: SideSnap::of(&side_of(nbt, false)),
@@ -878,18 +903,18 @@ fn be_packet(pos: BlockPos, type_id: u32, nbt: &Tag) -> bytes::Bytes {
 }
 
 /// Sends a sign's block entity data to the players tracking its chunk.
-fn broadcast_sign(g: &mut Game, pos: BlockPos, type_id: u32, nbt: &Tag) {
+fn broadcast_sign(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, type_id: u32, nbt: &Tag) {
     let f = be_packet(pos, type_id, nbt);
-    g.send_chunk_viewers_except(chunk_pos(pos), &f, None);
+    g.send_chunk_viewers_except_dim(dim, chunk_pos(pos), &f, None);
 }
 
 /// `SignBlock.openTextEdit`: the editor belongs to this player, then the
 /// client gets the block and the editor screen.
 pub fn open_editor(g: &mut Game, slot: usize, pos: BlockPos, front: bool) {
-    let st = g.world.get_block(pos.x, pos.y, pos.z);
+    let Some((dim, uuid)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.uuid)) else { return };
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     let Some(p) = g.player(slot) else { return };
-    let uuid = p.uuid;
-    editors().open(pos, uuid);
+    editors().open_in(dim, pos, uuid);
     p.send(crate::out::block_update(pos, st));
     p.send(packet(C_OPEN_SIGN_EDITOR, |b| {
         b.w_i64(pos.pack());
@@ -900,11 +925,12 @@ pub fn open_editor(g: &mut Game, slot: usize, pos: BlockPos, front: bool) {
 /// `SignBlock.setPlacedBy`: a new sign opens the front text for its placer
 /// when it is not waxed and the front text is editable.
 pub fn on_placed(g: &mut Game, slot: usize, pos: BlockPos) {
-    let st = g.world.get_block(pos.x, pos.y, pos.z);
+    let Some(dim) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.dim) else { return };
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     if kind(st).is_none() {
         return;
     }
-    let Some(ch) = g.world.chunks.get(&chunk_pos(pos)) else { return };
+    let Some(ch) = g.dim_world(dim).chunks.get(&chunk_pos(pos)) else { return };
     let Some(be) = blockent::find(&ch.chunk, pos) else { return };
     let nbt = be.nbt.as_ref();
     if is_waxed(nbt) || !side_of(nbt, true).editable() {
@@ -919,9 +945,14 @@ pub fn apply(g: &mut Game, slot: usize, op: SignOp) {
         open_editor(g, slot, op.pos, front);
         return;
     }
+    let dim = g
+        .players
+        .get(slot)
+        .and_then(|o| o.as_ref())
+        .map_or(rine_world::DimensionId::Overworld, |p| p.dim);
     let cp = chunk_pos(op.pos);
     let (type_id, nbt) = {
-        let Some(ch) = g.world.chunks.get_mut(&cp) else { return };
+        let Some(ch) = g.dim_world_mut(dim).chunks.get_mut(&cp) else { return };
         let Some(be) = blockent::find_mut(&mut ch.chunk, op.pos) else { return };
         let nbt = be.nbt.get_or_insert_with(fresh_nbt_value);
         match op.act {
@@ -942,26 +973,25 @@ pub fn apply(g: &mut Game, slot: usize, op: SignOp) {
         ch.chunk.dirty = true;
         out
     };
-    broadcast_sign(g, op.pos, type_id, &nbt);
+    broadcast_sign(g, dim, op.pos, type_id, &nbt);
 }
 
 /// `ServerGamePacketListenerImpl.handleSignUpdate` -> `SignBlockEntity.updateSignText`.
 /// `side` is the `SignTextSlot` id (BACK = 0, FRONT = 1). Lines are the raw
 /// packet strings.
 pub fn handle_update(g: &mut Game, slot: usize, pos: BlockPos, lines: Vec<String>, side: i32) {
-    let Some(p) = g.player(slot) else { return };
-    let uuid = p.uuid;
+    let Some((dim, uuid)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.uuid)) else { return };
     let front = side == 1;
     let cp = chunk_pos(pos);
-    let Some(ch) = g.world.chunks.get(&cp) else { return };
+    let Some(ch) = g.dim_world(dim).chunks.get(&cp) else { return };
     let Some(be) = blockent::find(&ch.chunk, pos) else { return };
-    if kind(g.world.get_block(pos.x, pos.y, pos.z)).is_none() {
+    if kind(g.dim_world(dim).get_block(pos.x, pos.y, pos.z)).is_none() {
         return;
     }
     let type_id = be.type_id;
     let nbt = be.nbt.clone();
     let waxed = is_waxed(nbt.as_ref());
-    let may_edit = editor_of(g, pos) == Some(uuid);
+    let may_edit = editor_of(g, dim, pos) == Some(uuid);
     if !waxed && may_edit {
         let mut stripped: Vec<String> = lines.iter().map(|l| strip_formatting(l)).collect();
         stripped.resize(LINES, String::new());
@@ -969,14 +999,14 @@ pub fn handle_update(g: &mut Game, slot: usize, pos: BlockPos, lines: Vec<String
         let mut s = side_of(Some(&nbt), front);
         s.set_lines(&stripped);
         put_side(&mut nbt, front, &s);
-        if let Some(ch) = g.world.chunks.get_mut(&cp) {
+        if let Some(ch) = g.dim_world_mut(dim).chunks.get_mut(&cp) {
             if let Some(be) = blockent::find_mut(&mut ch.chunk, pos) {
                 be.nbt = Some(nbt.clone());
             }
             ch.chunk.dirty = true;
         }
-        editors().close(pos);
-        broadcast_sign(g, pos, type_id, &nbt);
+        editors().close_in(dim, pos);
+        broadcast_sign(g, dim, pos, type_id, &nbt);
     }
     // A rejected update only logs in vanilla (`LOGGER.warn`); the CraftBukkit
     // resend and the Paper distance check are not ported.

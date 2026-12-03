@@ -41,14 +41,27 @@ pub fn block_drops_with_stack(state: u16, tool: &Stack) -> Vec<Stack> {
 /// Drops of a block broken in `state` by full `tool` stack, reusing `out`.
 pub fn block_drops_into_with_stack(state: u16, tool: &Stack, out: &mut Vec<Stack>) {
     out.clear();
-    loot().drops_into(rine_data::get(), state, tool, None, out);
+    loot().drops_into(rine_data::get(), state, tool, None, None, None, out);
+}
+
+/// Drops of a block broken in `state` by full `tool` stack with optional block-entity components/NBT
+/// (enables `copy_components`, `copy_name`, and `copy_custom_data`).
+pub fn block_drops_with_be(
+    state: u16,
+    tool: &Stack,
+    be_components: Option<&components::ComponentPatch>,
+    be_nbt: Option<&Tag>,
+) -> Vec<Stack> {
+    let mut out = Vec::new();
+    loot().drops_into(rine_data::get(), state, tool, None, be_components, be_nbt, &mut out);
+    out
 }
 
 /// Drops of a block broken by an explosion of `explosion_radius`, reusing `out`
 /// (`ExplosionCondition` / `ApplyExplosionDecay`).
 pub fn block_drops_explosion_into(state: u16, explosion_radius: f32, out: &mut Vec<Stack>) {
     out.clear();
-    loot().drops_into(rine_data::get(), state, &Stack::EMPTY, Some(explosion_radius), out);
+    loot().drops_into(rine_data::get(), state, &Stack::EMPTY, Some(explosion_radius), None, None, out);
 }
 
 /// Returns whether `tool` may harvest `state` (checks `minecraft:tool` component override
@@ -166,11 +179,13 @@ pub fn destroy_progress_with(state: u16, ctx: &DigContext) -> f32 {
 // ---------------------------------------------------------------------------
 
 /// Tool kinds, in the order of `TOOL_KINDS`.
-const TOOL_KINDS: [(&str, &str, &str); 4] = [
+const KIND_SWORD: usize = 4;
+const TOOL_KINDS: [(&str, &str, &str); 5] = [
     ("minecraft:pickaxes", "_pickaxe", "minecraft:mineable/pickaxe"),
     ("minecraft:axes", "_axe", "minecraft:mineable/axe"),
     ("minecraft:shovels", "_shovel", "minecraft:mineable/shovel"),
     ("minecraft:hoes", "_hoe", "minecraft:mineable/hoe"),
+    ("minecraft:swords", "_sword", "minecraft:sword_efficient"),
 ];
 
 /// Tool tiers (name prefix, block tag of blocks this tier cannot harvest).
@@ -211,6 +226,10 @@ struct Loot {
     shears: u32,
     /// Shears mining speed per block index (minor 2, major 5, extreme 15).
     shears_speed: AHashMap<u32, f32>,
+    /// Block index of `minecraft:cobweb` (swords mine at 15.0 and harvest drops).
+    cobweb_block: u32,
+    /// Sorted block indices in `#minecraft:sword_instantly_mines` (bamboo, bamboo_sapling).
+    sword_instant_blocks: Vec<u32>,
 }
 
 static LOOT: OnceLock<Loot> = OnceLock::new();
@@ -262,7 +281,9 @@ impl Loot {
                 shears_speed.insert(blk, sp);
             }
         }
-        Loot { tables, tools, mineable, incorrect, shears_blocks, shears, shears_speed }
+        let cobweb_block = d.blocks.by_name.get("minecraft:cobweb").copied().unwrap_or(u32::MAX);
+        let sword_instant_blocks = b.block_names(tag_members(d, "minecraft:block", "minecraft:sword_instantly_mines"));
+        Loot { tables, tools, mineable, incorrect, shears_blocks, shears, shears_speed, cobweb_block, sword_instant_blocks }
     }
 
     /// Whether `tool` may harvest `block` when the block requires a correct tool.
@@ -276,6 +297,9 @@ impl Loot {
         let Some(kind) = info.kind else {
             return false;
         };
+        if kind == KIND_SWORD {
+            return block == self.cobweb_block;
+        }
         if self.mineable[kind].binary_search(&block).is_err() {
             return false;
         }
@@ -306,6 +330,8 @@ impl Loot {
         state: u16,
         tool: &Stack,
         explosion_radius: Option<f32>,
+        be_components: Option<&components::ComponentPatch>,
+        be_nbt: Option<&Tag>,
         out: &mut Vec<Stack>,
     ) {
         let block = d.blocks.state(state).block as u32;
@@ -320,7 +346,7 @@ impl Loot {
         {
             return;
         }
-        let ctx = Ctx { d, state, block, tool, shears: self.shears, explosion_radius };
+        let ctx = Ctx { d, state, block, tool, shears: self.shears, explosion_radius, be_components, be_nbt };
         table.run(&ctx, out);
         out.retain(|s| !s.is_empty());
     }
@@ -355,7 +381,16 @@ impl Loot {
                     speed = self.shears_speed.get(&block).copied().unwrap_or(1.0);
                 } else if let Some(info) = self.tools.get(tool_item as usize) {
                     if let Some(kind) = info.kind {
-                        if self.mineable[kind].binary_search(&block).is_ok() {
+                        if kind == KIND_SWORD {
+                            // Vanilla `ToolMaterial.applySwordProperties`: cobweb 15.0, sword_instantly_mines MAX, sword_efficient 1.5.
+                            if block == self.cobweb_block {
+                                speed = 15.0;
+                            } else if self.sword_instant_blocks.binary_search(&block).is_ok() {
+                                speed = f32::MAX;
+                            } else if self.mineable[kind].binary_search(&block).is_ok() {
+                                speed = 1.5;
+                            }
+                        } else if self.mineable[kind].binary_search(&block).is_ok() {
                             // wooden, stone, copper, iron, golden, diamond, netherite
                             const SPEED: [f32; 7] = [2.0, 4.0, 5.0, 6.0, 12.0, 8.0, 9.0];
                             speed = info.tier.map(|t| SPEED[t]).unwrap_or(1.0);
@@ -741,6 +776,48 @@ impl Builder<'_> {
                     Op::Noop
                 }
             }
+            "minecraft:copy_components" => {
+                let reg = self.d.registries.reg("minecraft:data_component_type");
+                let include = o.get("include").and_then(Value::as_array).map(|a| {
+                    a.iter().filter_map(Value::as_str).filter_map(|s| reg.id_with_default_ns(s)).collect()
+                });
+                let exclude = o
+                    .get("exclude")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).filter_map(|s| reg.id_with_default_ns(s)).collect())
+                    .unwrap_or_default();
+                Op::CopyComponents { include, exclude }
+            }
+            "minecraft:copy_name" => Op::CopyName,
+            "minecraft:set_contents" => {
+                let reg = self.d.registries.reg("minecraft:data_component_type");
+                let component = o
+                    .get("component")
+                    .and_then(Value::as_str)
+                    .and_then(|s| reg.id_with_default_ns(s))
+                    .unwrap_or_else(|| components::ids().container);
+                let entries = o
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(|e| self.entry(e)).collect())
+                    .unwrap_or_default();
+                Op::SetContents { component, entries }
+            }
+            "minecraft:copy_custom_data" => {
+                let ops = o
+                    .get("ops")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|e| Some((e.get("source")?.as_str()?.to_string(), e.get("target")?.as_str()?.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Op::CopyCustomData { ops }
+            }
+            "minecraft:set_components" => Op::SetComponents {
+                patch_nbt: o.get("components").map(components::loot_cond::json_to_tag).unwrap_or_else(Tag::compound),
+            },
             _ => Op::Noop,
         };
         Func { conds: self.conds(o), op }
@@ -955,6 +1032,11 @@ enum Op {
     ApplyBonus { enchant: String, formula: BonusFormula },
     ExplosionDecay,
     CopyState { block: u32, properties: Vec<String> },
+    CopyComponents { include: Option<Vec<u32>>, exclude: Vec<u32> },
+    CopyName,
+    SetContents { component: u32, entries: Vec<Entry> },
+    CopyCustomData { ops: Vec<(String, String)> },
+    SetComponents { patch_nbt: Tag },
     Noop,
 }
 
@@ -1053,6 +1135,84 @@ impl Func {
                     if !comp.is_empty() {
                         s.set_component_nbt(cid, Tag::Compound(comp));
                     }
+                }
+            }
+            Op::CopyComponents { include, exclude } => {
+                let allows = |ty: u32| !exclude.contains(&ty) && include.as_ref().is_none_or(|inc| inc.contains(&ty));
+                if let Some(src) = ctx.be_components {
+                    let p = s.patch.get_or_insert_with(|| std::sync::Arc::new(components::ComponentPatch::default()));
+                    std::sync::Arc::make_mut(p).merge_added_from(src, allows);
+                } else if let Some(be) = ctx.be_nbt {
+                    if let Some(ctag) = be.get("components") {
+                        let (_, parsed) = components::patch_from_nbt(ctag);
+                        if let Some(src) = parsed {
+                            let p = s.patch.get_or_insert_with(|| std::sync::Arc::new(components::ComponentPatch::default()));
+                            std::sync::Arc::make_mut(p).merge_added_from(&src, allows);
+                        }
+                    }
+                    let cn_id = components::ids().custom_name;
+                    if allows(cn_id) {
+                        if let Some(cn) = be.get("CustomName") {
+                            s.set_component_nbt(cn_id, cn.clone());
+                        }
+                    }
+                }
+            }
+            Op::CopyName => {
+                let cn_id = components::ids().custom_name;
+                if let Some(cn) = ctx.be_nbt.and_then(|t| t.get("CustomName")) {
+                    s.set_component_nbt(cn_id, cn.clone());
+                } else if let Some(cn) = ctx.be_components.and_then(|p| p.get_nbt(cn_id)) {
+                    s.set_component_nbt(cn_id, cn.clone());
+                }
+            }
+            Op::SetContents { component, entries } => {
+                let mut generated = Vec::new();
+                for e in entries {
+                    if pass(&e.conds, ctx) {
+                        e.gen(ctx, &mut generated);
+                    }
+                }
+                let c = components::ids();
+                if *component == c.container && !generated.is_empty() {
+                    let slots: Vec<Option<components::ItemTemplate>> = generated.iter().map(stack_to_template).map(Some).collect();
+                    let p = s.patch.get_or_insert_with(|| std::sync::Arc::new(components::ComponentPatch::default()));
+                    std::sync::Arc::make_mut(p).set_container(c.container, std::sync::Arc::new(components::ContainerContents::from_slots(slots)));
+                }
+            }
+            Op::CopyCustomData { ops } => {
+                if let Some(src) = ctx.be_nbt {
+                    let cid = components::ids().custom_data;
+                    let mut cd = match s.component_nbt(cid) {
+                        Some(Tag::Compound(existing)) => existing.clone(),
+                        _ => Vec::new(),
+                    };
+                    for (skey, tkey) in ops {
+                        let mut cur = Some(src);
+                        for seg in skey.split('.') {
+                            cur = cur.and_then(|t| t.get(seg));
+                        }
+                        if let Some(val) = cur {
+                            if let Some((_, slot)) = cd.iter_mut().find(|(k, _)| k == tkey) {
+                                *slot = val.clone();
+                            } else {
+                                cd.push((tkey.clone(), val.clone()));
+                            }
+                        }
+                    }
+                    if !cd.is_empty() {
+                        s.set_component_nbt(cid, Tag::Compound(cd));
+                    }
+                }
+            }
+            Op::SetComponents { patch_nbt } => {
+                let (dmg, patch) = components::patch_from_nbt(patch_nbt);
+                if dmg > 0 {
+                    s.damage = dmg;
+                }
+                if let Some(src) = patch {
+                    let p = s.patch.get_or_insert_with(|| std::sync::Arc::new(components::ComponentPatch::default()));
+                    std::sync::Arc::make_mut(p).apply_patch(&src);
                 }
             }
             Op::Noop => {}
@@ -1174,6 +1334,10 @@ struct Ctx<'a> {
     shears: u32,
     /// Optional explosion radius for `survives_explosion` and `explosion_decay`.
     explosion_radius: Option<f32>,
+    /// Optional block-entity components for `copy_components` / `copy_name`.
+    be_components: Option<&'a components::ComponentPatch>,
+    /// Optional block-entity NBT for `copy_name` / `copy_custom_data` / `copy_components`.
+    be_nbt: Option<&'a Tag>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1464,5 +1628,35 @@ mod tests {
             drops[0].component_nbt(c.block_state).and_then(|t| t.get_str("honey_level")),
             Some("5")
         );
+    }
+
+    #[test]
+    fn loot_sword_cobweb_speed_drops_and_block_entity_copy_components() {
+        init();
+        let sword_id = item("minecraft:diamond_sword");
+        let sword = Stack::new(sword_id, 1);
+        let cobweb = state("minecraft:cobweb");
+        let bamboo = state("minecraft:bamboo");
+        let melon = state("minecraft:melon");
+        // Sword harvests cobweb at speed 15.0 (hardness 4.0 -> 15 / 4 / 30 = 0.125) and drops string
+        assert!(tool_correct_for_stack(cobweb, &sword));
+        let web_prog = destroy_progress_with_tool(cobweb, &DigContext::basic(sword_id), &sword);
+        assert!((web_prog - 0.125).abs() < 1e-5, "expected 0.125, got {web_prog}");
+        assert_eq!(tuples(&block_drops_with_stack(cobweb, &sword)), vec![(item("minecraft:string"), 1)]);
+        // Sword instantly breaks bamboo and speeds up sword_efficient blocks (1.5x on melon)
+        assert!(destroy_progress_with_tool(bamboo, &DigContext::basic(sword_id), &sword) >= 1.0);
+        let melon_sword = destroy_progress_with_tool(melon, &DigContext::basic(sword_id), &sword);
+        let melon_hand = destroy_progress(melon, 0);
+        assert!((melon_sword - melon_hand * 1.5).abs() < 1e-5);
+
+        // `copy_components` preserves `custom_name` on shulker_box via `block_drops_with_be`
+        let c = components::ids();
+        let mut be_patch = components::ComponentPatch::default();
+        be_patch.set_nbt(c.custom_name, Tag::String("\"Stash\"".into()));
+        let shulker = state("minecraft:shulker_box");
+        let pick = Stack::new(item("minecraft:diamond_pickaxe"), 1);
+        let drops = block_drops_with_be(shulker, &pick, Some(&be_patch), None);
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].component_nbt(c.custom_name), Some(&Tag::String("\"Stash\"".into())));
     }
 }

@@ -5,6 +5,7 @@
 //! replaces the default identifier, so the property errors of a tag name
 //! the block as `minecraft:`; that quirk is kept.
 
+use super::ParseEnv;
 use crate::error::{lit, CmdError, CmdResult};
 use crate::reader::Reader;
 use rine_data::blocks::{BlockInfo, Property};
@@ -91,18 +92,18 @@ enum Parsed {
 
 /// `BlockStateParser.parseForBlock` / `parseForTesting`: on error the
 /// cursor goes back to the start, the error keeps its own cursor.
-fn parse_inner(r: &mut Reader, for_testing: bool) -> CmdResult<(Parsed, Option<Tag>)> {
+fn parse_inner(r: &mut Reader, for_testing: bool, env: Option<&ParseEnv>) -> CmdResult<(Parsed, Option<Tag>)> {
     let start = r.cursor;
-    let res = parse_body(r, for_testing);
+    let res = parse_body(r, for_testing, env);
     if res.is_err() {
         r.cursor = start;
     }
     res
 }
 
-fn parse_body(r: &mut Reader, for_testing: bool) -> CmdResult<(Parsed, Option<Tag>)> {
+fn parse_body(r: &mut Reader, for_testing: bool, env: Option<&ParseEnv>) -> CmdResult<(Parsed, Option<Tag>)> {
     let parsed = if r.can_read() && r.peek() == '#' {
-        let tag = read_tag(r, for_testing)?;
+        let tag = read_tag(r, for_testing, env)?;
         let mut props = Vec::new();
         if r.can_read() && r.peek() == '[' {
             read_vague_properties(r, &mut props)?;
@@ -132,14 +133,18 @@ fn read_block(r: &mut Reader) -> CmdResult<(String, &'static BlockInfo, u16)> {
     }
 }
 
-fn read_tag(r: &mut Reader, for_testing: bool) -> CmdResult<String> {
+fn read_tag(r: &mut Reader, for_testing: bool, env: Option<&ParseEnv>) -> CmdResult<String> {
     if !for_testing {
         return Err(CmdError::at(Text::key("argument.block.tag.disallowed"), r));
     }
     let start = r.cursor;
     r.expect('#')?;
     let id = read_identifier(r, false)?;
-    if rine_data::get().registries.tag("minecraft:block", &id).is_none() {
+    let known = match env {
+        Some(e) => e.has_tag("minecraft:block", &id),
+        None => rine_data::get().registries.tag("minecraft:block", &id).is_some(),
+    };
+    if !known {
         r.cursor = start;
         return Err(CmdError::at(Text::tr("arguments.block.tag.unknown", vec![lit(&id)]), r));
     }
@@ -274,7 +279,7 @@ fn read_vague_properties(r: &mut Reader, props: &mut Vec<(String, String)>) -> C
 
 /// `block_state`: a concrete block, no tags.
 pub fn parse_block_state(r: &mut Reader) -> CmdResult<BlockInput> {
-    match parse_inner(r, false)? {
+    match parse_inner(r, false, None)? {
         (Parsed::Block { state, props, .. }, nbt) => Ok(BlockInput { state, props, nbt }),
         // Tags fail earlier in `read_tag` for this argument.
         (Parsed::Tag { .. }, _) => Err(CmdError::at(Text::key("argument.block.tag.disallowed"), r)),
@@ -282,8 +287,8 @@ pub fn parse_block_state(r: &mut Reader) -> CmdResult<BlockInput> {
 }
 
 /// `block_predicate`: a concrete block or a `#tag`.
-pub fn parse_block_predicate(r: &mut Reader) -> CmdResult<BlockPredicate> {
-    Ok(match parse_inner(r, true)? {
+pub fn parse_block_predicate(r: &mut Reader, env: &ParseEnv) -> CmdResult<BlockPredicate> {
+    Ok(match parse_inner(r, true, Some(env))? {
         (Parsed::Block { id, props, .. }, nbt) => BlockPredicate::Block { block: id, props, nbt },
         (Parsed::Tag { tag, props }, nbt) => BlockPredicate::Tag { tag, props, nbt },
     })
@@ -292,7 +297,9 @@ pub fn parse_block_predicate(r: &mut Reader) -> CmdResult<BlockPredicate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::DynamicRegistries;
     use rine_protocol::text::Content;
+    use std::sync::Arc;
 
     /// Translation key and its arguments (literal args are plain texts).
     fn parts(e: &CmdError) -> (String, Vec<String>) {
@@ -305,7 +312,7 @@ mod tests {
     fn pred(s: &str) -> CmdResult<BlockPredicate> {
         rine_data::init();
         let mut r = Reader::new(s);
-        parse_block_predicate(&mut r)
+        parse_block_predicate(&mut r, &ParseEnv::new(2))
     }
 
     fn ok_block(s: &str) -> (BlockInput, usize) {
@@ -397,16 +404,17 @@ mod tests {
             BlockPredicate::Tag { props, .. } => assert_eq!(props.len(), 2),
             other => panic!("{other:?}"),
         }
+        let env = ParseEnv::new(2);
         let mut r = Reader::new("#minecraft:nope");
-        let e = parse_block_predicate(&mut r).unwrap_err();
+        let e = parse_block_predicate(&mut r, &env).unwrap_err();
         assert_eq!(parts(&e), ("arguments.block.tag.unknown".into(), vec!["minecraft:nope".into()]));
         assert_eq!(e.cursor, 0);
         // vague property errors name the block as `minecraft:`
         let mut r = Reader::new("#minecraft:acacia_logs[axis]");
-        let e = parse_block_predicate(&mut r).unwrap_err();
+        let e = parse_block_predicate(&mut r, &env).unwrap_err();
         assert_eq!(parts(&e), ("argument.block.property.novalue".into(), vec!["axis".into(), "minecraft:".into()]));
         let mut r = Reader::new("#minecraft:acacia_logs[axis=x");
-        let e = parse_block_predicate(&mut r).unwrap_err();
+        let e = parse_block_predicate(&mut r, &env).unwrap_err();
         assert_eq!(parts(&e).0, "argument.block.property.unclosed");
         // Java moves the cursor back to the start of the last value
         assert_eq!(e.cursor, 28);
@@ -422,5 +430,26 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn dynamic_datapack_block_tag_is_accepted() {
+        rine_data::init();
+        let mut dyn_regs = DynamicRegistries::default();
+        dyn_regs.tags.entry("minecraft:block".into()).or_default().insert("custom:special_blocks".into());
+        let env = ParseEnv::new(2).with_dynamic(Arc::new(dyn_regs));
+
+        let mut r = Reader::new("#custom:special_blocks[axis=y]");
+        match parse_block_predicate(&mut r, &env).unwrap() {
+            BlockPredicate::Tag { tag, props, nbt } => {
+                assert_eq!(tag, "custom:special_blocks");
+                assert_eq!(props, vec![("axis".into(), "y".into())]);
+                assert!(nbt.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        // Without dynamic registries, the custom tag is still rejected.
+        let mut r2 = Reader::new("#custom:special_blocks");
+        assert!(parse_block_predicate(&mut r2, &ParseEnv::new(2)).is_err());
     }
 }

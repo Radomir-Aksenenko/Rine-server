@@ -37,6 +37,7 @@ struct TransformRecipe {
     addition: Option<Vec<u32>>,
     result_item: u32,
     result_count: i32,
+    result_components: Option<Tag>,
 }
 
 struct TrimRecipe {
@@ -156,6 +157,7 @@ fn lut() -> &'static SmithingLut {
                         let Some(res_id_str) = res_val.get("id").and_then(Value::as_str) else { continue };
                         let Some(result_item) = data.registries.id("minecraft:item", res_id_str) else { continue };
                         let result_count = res_val.get("count").and_then(Value::as_i64).unwrap_or(1).max(1) as i32;
+                        let result_components = res_val.get("components").map(components::loot_cond::json_to_tag);
 
                         base_ids.extend_from_slice(&base);
                         if let Some(ref t) = template {
@@ -170,6 +172,7 @@ fn lut() -> &'static SmithingLut {
                             addition,
                             result_item,
                             result_count,
+                            result_components,
                         });
                     }
                     "minecraft:smithing_trim" => {
@@ -352,6 +355,21 @@ fn apply_trim(base: &Stack, addition: &Stack, pattern: &str) -> Stack {
     trimmed
 }
 
+/// Applies `ItemStackTemplate.components` patch onto `out` on top of base's original components.
+fn apply_result_components(out: &mut Stack, comp_tag: &Tag) {
+    let Tag::Compound(fields) = comp_tag else { return };
+    let reg = rine_data::get().registries.reg("minecraft:data_component_type");
+    for (k, v) in fields {
+        if let Some(rest) = k.strip_prefix('!') {
+            if let Some(ty) = reg.id_with_default_ns(rest) {
+                out.remove_component(ty);
+            }
+        } else if let Some(ty) = reg.id_with_default_ns(k) {
+            out.set_component_nbt(ty, v.clone());
+        }
+    }
+}
+
 /// Vanilla `SmithingMenu.createResult()` (matches `SmithingTransformRecipe` and `SmithingTrimRecipe`).
 pub fn compute_result(template: &Stack, base: &Stack, addition: &Stack) -> Stack {
     if base.is_empty() {
@@ -368,6 +386,9 @@ pub fn compute_result(template: &Stack, base: &Stack, addition: &Stack) -> Stack
             {
                 let mut out = base.with_count(rec.result_count);
                 out.item = rec.result_item;
+                if let Some(ref comps) = rec.result_components {
+                    apply_result_components(&mut out, comps);
+                }
                 return out;
             }
         }
@@ -461,5 +482,21 @@ mod tests {
         assert!(template.binary_search(&id("minecraft:netherite_upgrade_smithing_template")).is_ok());
         assert!(addition.binary_search(&id("minecraft:netherite_ingot")).is_ok());
         assert!(addition.binary_search(&id("minecraft:amethyst_shard")).is_ok());
+    }
+
+    #[test]
+    fn smithing_transform_applies_result_components_over_base() {
+        rine_data::init();
+        let c = components::ids();
+        let mut out = Stack::new(id("minecraft:netherite_sword"), 1);
+        out.set_component_nbt(c.custom_name, Tag::String("Old".into()));
+        out.set_component_nbt(c.unbreakable, Tag::compound());
+        let comps = components::loot_cond::json_to_tag(&serde_json::json!({
+            "minecraft:custom_name": "Upgraded",
+            "!minecraft:unbreakable": {}
+        }));
+        apply_result_components(&mut out, &comps);
+        assert_eq!(out.component_nbt(c.custom_name), Some(&Tag::String("Upgraded".into())));
+        assert!(out.is_component_removed(c.unbreakable));
     }
 }

@@ -590,6 +590,10 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                         p.send(pkt);
                     }
                 }
+            } else if action == 1 {
+                if let Some(p) = g.player(slot) {
+                    let _ = p.advancements.set_selected_tab(None);
+                }
             }
         }
         S_PLAYER_INPUT => {
@@ -603,7 +607,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             // `ServerboundMoveVehiclePacket`: `PositionAndRotation` (3*f64 + 2*f32) + `on_ground: bool`
             let (x, y, z) = (r.f64()?, r.f64()?, r.f64()?);
             let (yaw, pitch) = (r.f32()?, r.f32()?);
-            let on_ground = r.bool()?;
+            let _on_ground = r.bool()?;
             if !(x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite())
                 || x.abs() > 3.0e7
                 || z.abs() > 3.0e7
@@ -615,16 +619,8 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 );
                 return Ok(());
             }
-            let res = super::survival::anticheat::validate_and_move_vehicle(g, slot, [x, y, z], yaw, pitch);
-            if matches!(res, super::survival::anticheat::VehicleMoveResult::Ignored) {
-                if let Some(p) = g.player(slot) {
-                    p.last_action = Instant::now();
-                    p.pos = [x, y, z];
-                    p.yaw = yaw;
-                    p.pitch = pitch.clamp(-90.0, 90.0);
-                    p.on_ground = on_ground;
-                }
-            }
+            // Vanilla `ServerGamePacketListenerImpl.handleMoveVehicle`: ignored when not riding a vehicle.
+            let _ = super::survival::anticheat::validate_and_move_vehicle(g, slot, [x, y, z], yaw, pitch);
         }
         S_PADDLE_BOAT => {
             let left = r.bool()?;
@@ -873,17 +869,19 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                         let dy = tp[1] - p_pos[1];
                         let dz = tp[2] - p_pos[2];
                         if dx * dx + dy * dy + dz * dz <= 64.0 {
-                            if let Some(p) = g.player(slot) {
-                                let pkt = p.net_session.apply_spectator_camera(Some(teid), self_eid);
-                                p.send(pkt);
+                            if super::survival::anticheat::set_spectator_camera(g, slot, Some(teid)) {
+                                if let Some(p) = g.player(slot) {
+                                    let _ = p.net_session.apply_spectator_camera(Some(teid), self_eid);
+                                }
                             }
                         }
                     }
                 }
                 None => {
-                    if let Some(p) = g.player(slot) {
-                        let pkt = p.net_session.apply_spectator_camera(None, self_eid);
-                        p.send(pkt);
+                    if super::survival::anticheat::set_spectator_camera(g, slot, None) {
+                        if let Some(p) = g.player(slot) {
+                            let _ = p.net_session.apply_spectator_camera(None, self_eid);
+                        }
                     }
                 }
             }
@@ -1064,35 +1062,26 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_SET_COMMAND_MINECART => {
             let pkt = crate::net::packets::ParsedSetCommandMinecart::read(&mut r)?;
-            let can_gm = g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.gamemode == 1 && g.op_level_of(&p.name) >= 2);
-            let enabled = g.shared.config.enable_command_block;
             super::cmd::cmdblock::handle_set_minecart(g, slot, pkt.entity_id, &pkt.command, pkt.track_output);
-            if let Some(p) = g.player(slot) {
-                if let Some(msg) = p.net_session.on_set_command_minecart(pkt, can_gm, enabled) {
-                    p.send(out::system_chat(&msg, false));
-                }
-            }
         }
         S_SET_TEST_BLOCK => {
             let payload = &data[data.len() - r.remaining()..];
             let pkt = crate::net::packets::ParsedSetTestBlock::read(&mut r)?;
             let can_gm = g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.gamemode == 1 && g.op_level_of(&p.name) >= 2);
-            super::cmd::commands::misc::gametest::handle_set_test_block(g, slot, &pkt);
-            if let Some(p) = g.player(slot) {
-                p.net_session.on_set_test_block(pkt, can_gm);
+            if !can_gm {
+                return Ok(());
             }
+            super::cmd::commands::misc::gametest::handle_set_test_block(g, slot, &pkt);
             super::redstone::handle_set_test_block(g, slot, payload);
         }
         S_TEST_INSTANCE_BLOCK_ACTION => {
             let payload = &data[data.len() - r.remaining()..];
             let pkt = crate::net::packets::ParsedTestInstanceBlockAction::read(&mut r)?;
             let can_gm = g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| p.gamemode == 1 && g.op_level_of(&p.name) >= 2);
-            super::cmd::commands::misc::gametest::handle_test_instance_block_action(g, slot, &pkt);
-            if let Some(p) = g.player(slot) {
-                if let Some(reply) = p.net_session.on_test_instance_block_action(pkt, can_gm) {
-                    p.send(reply);
-                }
+            if !can_gm {
+                return Ok(());
             }
+            super::cmd::commands::misc::gametest::handle_test_instance_block_action(g, slot, &pkt);
             super::redstone::handle_test_instance_block_action(g, slot, payload);
         }
         S_PING_REQUEST => {
@@ -1490,7 +1479,8 @@ mod tests {
             b.w_bool(true);
         });
         handle(&mut g, slot, &mv).unwrap();
-        assert_eq!(g.player(slot).unwrap().pos, [10.0, 65.0, -4.0]);
+        // Vanilla `ServerGamePacketListenerImpl.handleMoveVehicle`: ignored when not riding a vehicle.
+        assert_eq!(g.player(slot).unwrap().pos, [0.5, 64.0, 0.5]);
 
         // 7. Reconfiguration request + ack
         start_reconfigure(&mut g, slot);

@@ -7,9 +7,8 @@
 //! removed while the search visits it, so each removal runs its neighbour
 //! updates before the next node is read, as in vanilla.
 //!
-//! `WetSpongeBlock.onPlace` dries the sponge only where `WATER_EVAPORATES` is
-//! set (the ultrawarm dimensions). Rine has only the overworld, so a wet sponge
-//! never dries here.
+//! `WetSpongeBlock.onPlace` dries the sponge where `WATER_EVAPORATES` is
+//! set (the ultrawarm dimensions, e.g. the Nether).
 
 use super::props::{getb, setb, has as has_prop, Pr};
 use super::{block_id, block_of, default_state, is_air, Beh};
@@ -23,6 +22,8 @@ use std::sync::OnceLock;
 /// `SpongeBlock.MAX_DEPTH` and `MAX_COUNT`.
 const MAX_DEPTH: u32 = 6;
 const MAX_COUNT: usize = 65;
+/// `LevelEvent.PARTICLES_WATER_EVAPORATING`.
+const EV_WATER_EVAPORATING: i32 = 2009;
 
 const ACT_NONE: u8 = 0;
 const ACT_BUBBLE: u8 = 1;
@@ -32,6 +33,7 @@ const ACT_WATERLOGGED: u8 = 4;
 const ACT_KELP: u8 = 5;
 
 struct T {
+    dry: u16,
     wet: u16,
     water: u16,
     bubble: u16,
@@ -48,6 +50,7 @@ fn t() -> &'static T {
     static T_: OnceLock<T> = OnceLock::new();
     T_.get_or_init(|| {
         let blocks = &rine_data::get().blocks;
+        let dry = default_state("sponge");
         let wet = default_state("wet_sponge");
         let water = block_id("water");
         let bubble = block_id("bubble_column");
@@ -72,7 +75,7 @@ fn t() -> &'static T {
                 action_state[st_idx] = ACT_KELP;
             }
         }
-        T { wet, water, bubble, air, kelp, action_state, unwaterlogged_state }
+        T { dry, wet, water, bubble, air, kelp, action_state, unwaterlogged_state }
     })
 }
 
@@ -182,9 +185,21 @@ pub fn try_absorb<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
     }
 }
 
-/// `SpongeBlock.onPlace`: only when the old block was not a sponge.
+/// `WetSpongeBlock.onPlace`: dries immediately in ultrawarm dimensions (`WATER_EVAPORATES`).
+pub fn wet_on_place<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
+    if l.dim().water_evaporates() {
+        engine::set_block(rs, l, pos, t().dry, fl::ALL, UPDATE_LIMIT);
+        l.level_event(EV_WATER_EVAPORATING, pos, 0);
+        let pitch = (1.0 + l.rand() * 0.2) * 0.7;
+        l.sound("block.wet_sponge.dries", pos, 1.0, pitch, CAT_BLOCKS, false);
+    }
+}
+
+/// `SpongeBlock.onPlace` (only when the old block was not a sponge) and `WetSpongeBlock.onPlace`.
 pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, old: u16) {
-    if block_of(old) != block_of(st) {
+    if super::beh(st) == Beh::WetSponge {
+        wet_on_place(rs, l, pos);
+    } else if block_of(old) != block_of(st) {
         try_absorb(rs, l, pos);
     }
 }

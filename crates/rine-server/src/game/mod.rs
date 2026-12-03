@@ -158,6 +158,7 @@ impl Game {
         let default_gamemode = level_meta.as_ref().and_then(|m| m.gamemode).unwrap_or(cfg_gamemode);
         let cfg_difficulty = cmd::commands::world::parse_difficulty_name(&cfg.difficulty);
         let cfg_hardcore = cfg.hardcore;
+        let enabled_features = cfg.enabled_feature_set();
         let init_tick = level_meta.as_ref().and_then(|m| m.game_time).unwrap_or(0).max(0) as u64;
         let mut g = Self {
             ops,
@@ -203,7 +204,7 @@ impl Game {
             status_heartbeat: crate::net::services::lifecycle::StatusHeartbeatTimer::new(Instant::now()),
             debug_subscribers: crate::net::services::debug::ServerDebugSubscribers::new(),
             global_chat_index: 0,
-            enabled_features: rine_data::flags::FeatureFlags::DEFAULT_FLAGS,
+            enabled_features,
             center_cache: None,
             stream_batch: Vec::new(),
             stream_skipped: Vec::new(),
@@ -472,10 +473,12 @@ impl Game {
             *t = Instant::now();
         };
         let mut t = Instant::now();
-        self.tick += 1;
-        if let Some(hb) = &self.watchdog { hb.beat(self.tick); }
-        // `/tick freeze`: world simulation pauses, players keep ticking
-        let runs = cmd::commands::world::tick_should_run(self);
+        // Drain console commands every tick so stdin never stalls when idle or paused.
+        if let Some(rx) = self.console_rx.clone() {
+            while let Ok(line) = rx.try_recv() {
+                cmd::console_command(self, &line);
+            }
+        }
 
         // 0. plugin actions from the previous tick
         plugins::tick(self);
@@ -501,12 +504,22 @@ impl Game {
                 net.emit_notification(ServerNotification::StatusHeartbeat(ServerStatusInfo { started: true, players, version_name: rine_protocol::VERSION_NAME.into(), protocol: rine_protocol::PROTOCOL_VERSION }));
             }
         }
+        // Vanilla `MinecraftServer.tickServer`: pause-when-empty returns BEFORE `this.tickCount++`.
         let ep = self.empty_pause.tick(self.shared.config.pause_when_empty_seconds, self.players.iter().flatten().count(), self.cs.world.tick.sprint_left > 0);
         if ep.trigger_autosave {
             tracing::info!("Server empty for {} seconds, pausing", self.shared.config.pause_when_empty_seconds);
             dimension::save_all_worlds(self); playerdata::save_all(self, false);
         }
-        if ep.paused { cmd::commands::world::tick_keep_alives(self); self.flush_players(true); return; }
+        if ep.paused {
+            if let Some(hb) = &self.watchdog { hb.beat(self.tick); }
+            if self.empty_pause.empty_ticks() % 20 == 0 { self.unload_idle_chunks(); }
+            cmd::commands::world::tick_keep_alives(self); self.flush_players(true); return;
+        }
+
+        self.tick += 1;
+        if let Some(hb) = &self.watchdog { hb.beat(self.tick); }
+        // `/tick freeze`: world simulation pauses, players keep ticking
+        let runs = cmd::commands::world::tick_should_run(self);
 
         // 3. inbound packets + per-player join/respawn invulnerability & client-loaded timers
         for slot in 0..self.players.len() {
@@ -534,8 +547,8 @@ impl Game {
             cmd::commands::world::tick(self);
             cmd::commands::function::tick_schedule(self);
             cmd::cmdblock::tick(self);
+            cmd::commands::effect::tick(self);
         }
-        cmd::commands::effect::tick(self);
         for p in self.players.iter_mut().flatten() {
             // Sync cached `Attributes.SCALE` (SPECS index 7) for eye/pose height parity.
             p.scale = self.cs.effect.attr_value(p.eid, 7);
@@ -556,8 +569,8 @@ impl Game {
         super::game::containers::tick(self, runs);
         if runs {
             super::game::structures::tick(self);
+            super::game::blocks::signs::tick(self);
         }
-        super::game::blocks::signs::tick(self);
         super::game::survival::tick(self);
         self.tick_maps();
         interact::dig_tick(self);
@@ -574,7 +587,9 @@ impl Game {
         track::tick(self);
         entity::ai::wither::sync_boss_bars(&mut self.entities, &self.ent_meta, &mut self.players);
         // players on dripleaf heads (`BigDripleafBlock.entityInside`)
-        blocks::dripleaf::players_tilt(self);
+        if runs {
+            blocks::dripleaf::players_tilt(self);
+        }
         mark(4, &mut t);
 
         // 7. scheduled block ticks (redstone), fluid ticks, random ticks, then block events,
@@ -781,12 +796,17 @@ impl Game {
                 self.broadcast.push(f);
             }
         }
-        // unload chunks nobody watches across all dimensions
+        self.unload_idle_chunks();
+    }
+
+    #[inline]
+    pub fn world_dir(&self) -> &str { &self.shared.config.world_dir }
+
+    fn unload_idle_chunks(&mut self) {
         let spawn = ChunkPos::of_block(self.spawn[0] as i32, self.spawn[2] as i32);
         let forced_ow = self.cs.world.forced.get(&rine_world::DimensionId::Overworld);
         let unloaded = self.world.unload_idle(self.tick, |p| {
-            ((p.x - spawn.x).abs() <= 4 && (p.z - spawn.z).abs() <= 4)
-                || forced_ow.is_some_and(|set| set.contains(&p.pack()))
+            ((p.x - spawn.x).abs() <= 4 && (p.z - spawn.z).abs() <= 4) || forced_ow.is_some_and(|set| set.contains(&p.pack()))
         });
         if !unloaded.is_empty() {
             for (cp, tags) in entity_data::unload_chunk_entities_in(&mut self.entities, &self.ent_meta, rine_world::DimensionId::Overworld, &unloaded) {
@@ -847,7 +867,7 @@ impl Game {
             reduced_debug_info: self.rules.bool("reduced_debug_info"),
             show_death_screen: !self.rules.bool("immediate_respawn"),
             do_limited_crafting: self.rules.bool("limited_crafting"),
-            enforces_secure_chat: false,
+            enforces_secure_chat: online_mode && self.shared.config.enforce_secure_profile,
             spawn: dimension::SpawnInfoFlags {
                 previous_gamemode: p.previous_gamemode,
                 is_debug: self.world.generator.is_debug(),
@@ -989,7 +1009,18 @@ impl Game {
         let mut joined_frames: Vec<Bytes> = Vec::with_capacity(batch.len());
         let mut slot_cursor = 0usize;
 
+        let enforce_secure = online_mode && self.shared.config.enforce_secure_profile;
+        let mut online_count = prev_slots.len();
         for mut np in batch {
+            if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &np.addr.ip().to_string()) {
+                tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
+                let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close); continue;
+            }
+            if online_count >= max_players as usize && self.op_level_of(&np.name) == 0 {
+                let reason = Text::key("multiplayer.disconnect.server_full");
+                let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close); continue;
+            }
+            online_count += 1;
             let slot = match self.players[slot_cursor..].iter().position(|p| p.is_none()) {
                 Some(rel) => {
                     let s = slot_cursor + rel;
@@ -1032,7 +1063,7 @@ impl Game {
                 reduced_debug_info: base_reduced_debug,
                 show_death_screen: base_show_death,
                 do_limited_crafting: base_limited_craft,
-                enforces_secure_chat: false,
+                enforces_secure_chat: enforce_secure,
                 spawn: dimension::SpawnInfoFlags {
                     previous_gamemode: p.previous_gamemode,
                     is_debug: self.world.generator.is_debug(),
@@ -1884,46 +1915,30 @@ impl Game {
         self.check_summoned_entity_advancements(dim, spawn_xyz, radius, ty as u16);
     }
 
-    /// Vanilla `Mob.mobInteract` (`S_INTERACT`): spawn eggs, name tags, shears, milking,
-    /// water bucket pickup, dyeing, taming, sitting, breeding, iron golem repair, bartering, creeper ignition.
     pub fn interact_entity(&mut self, slot: usize, eid: i32, hand: i32, location: [f64; 3]) {
         use crate::item_use::{self, ItemUseKind as Uk};
         let Some((inv_slot, stack, eye, creative, spectator, is_op, player_uuid)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
             let inv_slot = if hand == 1 { 45 } else { 36 + p.held as usize };
             (inv_slot, p.inv.slots[inv_slot].clone(), p.eye(), p.gamemode == 1, p.gamemode == 3, self.op_level_of(&p.name) >= 2, p.uuid)
         }) else { return };
-        if spectator {
-            return;
-        }
+        if spectator { return; }
         let reach = if creative { 8.0 } else { 6.0 };
         if self.entities.get(eid).is_some_and(|e| matches!(e.kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ItemFrame(_)))) {
-            actions::interact_item_frame(self, slot, inv_slot, eid, eye, reach, &stack);
-            return;
+            actions::interact_item_frame(self, slot, inv_slot, eid, eye, reach, &stack); return;
         }
-        if !matches!(item_use::kind(stack.item), Uk::NameTag)
-            && self.entities.get(eid).is_some_and(|e| matches!(e.kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ArmorStand(_))))
-        {
-            actions::interact_armor_stand(self, slot, inv_slot, eid, eye, reach, location, creative);
-            return;
+        if !matches!(item_use::kind(stack.item), Uk::NameTag) && self.entities.get(eid).is_some_and(|e| matches!(e.kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ArmorStand(_)))) {
+            actions::interact_armor_stand(self, slot, inv_slot, eid, eye, reach, location, creative); return;
         }
-        if actions::interact_vehicle(self, slot, inv_slot, eid, eye, reach, &stack) {
-            return;
-        }
+        if actions::interact_vehicle(self, slot, inv_slot, eid, eye, reach, &stack) { return; }
         let Some((target_ty, pos, target_dim, target_alive, is_armor_stand)) = self.entities.get(eid).and_then(|e| {
             let m = e.mid();
             let d2 = (m[0] - eye[0]).powi(2) + (m[1] - eye[1]).powi(2) + (m[2] - eye[2]).powi(2);
-            let alive = match &e.kind {
-                entity::Kind::Mob(mob) => !mob.dead && mob.health > 0.0,
-                _ => false,
-            };
+            let alive = matches!(&e.kind, entity::Kind::Mob(mob) if !mob.dead && mob.health > 0.0);
             let stand = matches!(e.kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ArmorStand(_)));
             (d2 <= reach * reach).then_some((e.ty, e.pos, e.dim, alive, stand))
         }) else { return };
-
         if let Some(ty) = entity_data::spawn_egg_entity_type(&stack) {
-            if target_alive && target_ty == ty && self.spawn_from_egg(ty, pos, &stack, is_op, true).is_some() {
-                self.consume_one_slot(slot, inv_slot);
-            }
+            if target_alive && target_ty == ty && self.spawn_from_egg(ty, pos, &stack, is_op, true).is_some() { self.consume_one_slot(slot, inv_slot); }
             return;
         }
         if item_use::kind(stack.item) == Uk::NameTag && (target_alive || is_armor_stand) {
@@ -1933,36 +1948,22 @@ impl Game {
             if let Some(i) = self.entities.slot_of(eid) {
                 let meta = self.ent_meta.entry(eid).or_default();
                 meta.custom_name = Some(text);
-                if let entity::Kind::Mob(m) = &mut self.entities.list[i].kind {
-                    m.persistence_required = true;
-                    m.behavior.vindicator_set_johnny(plain == "Johnny");
-                }
+                if let entity::Kind::Mob(m) = &mut self.entities.list[i].kind { m.persistence_required = true; m.behavior.vindicator_set_johnny(plain == "Johnny"); }
                 let pkt = out::frame(out::Meta::new(eid).opt_text(2, meta.custom_name.as_ref()).finish());
                 self.entities.list[i].spawn_meta = Some(pkt.clone());
                 track::send_to_trackers(self, eid, &pkt);
             }
-            self.consume_one_slot(slot, inv_slot);
-            return;
+            self.consume_one_slot(slot, inv_slot); return;
         }
-        if !target_alive {
-            return;
-        }
+        if !target_alive { return; }
         let ent_name = rine_data::get().entities.get(target_ty as u32).map_or("", |e| e.name.as_str());
         let outcome = self.entities.slot_of(eid).and_then(|i| match &mut self.entities.list[i].kind {
-            entity::Kind::Mob(mob) => {
-                let res = entity::ai::interact_mob::interact_mob(mob, ent_name, player_uuid, &stack);
-                Some((res, mob.variant))
-            }
+            entity::Kind::Mob(mob) => Some((entity::ai::interact_mob::interact_mob(mob, ent_name, player_uuid, &stack), mob.variant)),
             _ => None,
         });
         let Some((res, mob_variant)) = outcome else { return };
-        if !res.handled {
-            return;
-        }
-        if res.open_merchant {
-            containers::open_merchant(self, slot, eid);
-            return;
-        }
+        if !res.handled { return; }
+        if res.open_merchant { containers::open_merchant(self, slot, eid); return; }
         let (tracker_pkts, particle_pkt) = entity::ai::interact_mob::apply_interact_to_entities(&mut self.entities, &mut self.next_eid, &mut self.ent_meta, eid, target_dim, pos, &res);
         for pkt in tracker_pkts { track::send_to_trackers(self, eid, &pkt); }
         if let Some(pkt) = particle_pkt { track::send_near_dim(self, target_dim, pos, 32.0, None, &pkt); }
@@ -1971,9 +1972,7 @@ impl Game {
         else if res.wear_amount > 0 { durability::wear(self, slot, inv_slot, res.wear_amount); }
         else if res.wear_tool { durability::wear(self, slot, inv_slot, 1); }
         else if res.consume_one { self.consume_one_slot(slot, inv_slot); }
-        if res.entity_event == Some(7) {
-            self.check_tame_animal_advancements(slot, target_ty, mob_variant);
-        }
+        if res.entity_event == Some(7) { self.check_tame_animal_advancements(slot, target_ty, mob_variant); }
     }
 }
 

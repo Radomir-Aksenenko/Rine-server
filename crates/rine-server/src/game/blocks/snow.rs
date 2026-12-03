@@ -11,7 +11,6 @@ use crate::game::redstone::engine::{self, fl, prio, Lvl, UPDATE_LIMIT};
 use crate::game::redstone::Rs;
 use rine_data::blocks::flag;
 use rine_protocol::BlockPos;
-use rine_world::{MAX_Y, MIN_Y};
 use std::sync::OnceLock;
 
 const F_SUPPORTS_SNOW: u8 = 1 << 0;
@@ -112,8 +111,9 @@ fn light_block(st: u16) -> i32 {
 }
 
 #[inline]
-fn in_build_height(y: i32) -> bool {
-    (MIN_Y..=MAX_Y).contains(&y)
+fn in_build_height<L: Lvl>(l: &L, y: i32) -> bool {
+    let dim = l.dim();
+    (dim.min_y()..=dim.max_y()).contains(&y)
 }
 
 /// `IceBlock.melt`: evaporates to air in ultra-warm dimensions, else turns to water.
@@ -190,7 +190,7 @@ fn should_freeze<L: Lvl>(l: &L, biome: u8, pos: BlockPos) -> bool {
     if l.temperature(biome, pos) >= 0.15 {
         return false;
     }
-    if !in_build_height(pos.y) || l.block_light(pos) >= 10 {
+    if !in_build_height(l, pos.y) || l.block_light(pos) >= 10 {
         return false;
     }
     let st = l.get(pos);
@@ -208,7 +208,7 @@ fn should_snow_state<L: Lvl>(l: &L, biome: u8, pos: BlockPos) -> Option<u16> {
     if precipitation_at(l, biome, pos) != Precip::Snow {
         return None;
     }
-    if !in_build_height(pos.y) || l.block_light(pos) >= 10 {
+    if !in_build_height(l, pos.y) || l.block_light(pos) >= 10 {
         return None;
     }
     let st = l.get(pos);

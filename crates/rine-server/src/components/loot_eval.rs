@@ -3,14 +3,109 @@
 //! Companion to [super::loot_cond] (20/20 conditions + context/providers).
 
 use super::loot_cond::{
-    ensure_ns, fields_list, json_to_tag, rand_bound, rand_f32, resolve_item_ids, short_id,
-    tpl_enchant_level, tpl_nbt, tpl_set_nbt,
+    ensure_ns, fields_list, get_nbt_path, json_to_tag, rand_bound, rand_f32, resolve_item_ids,
+    resolve_registry_names, short_id, tpl_enchant_level, tpl_nbt, tpl_set_nbt,
+    upsert_compound_field,
 };
 pub use super::loot_cond::{CompiledCondition, LootEvalCtx, NumProvider};
-use super::{ids, patch_from_nbt, ComponentPatch, ContainerContents, ItemTemplate, DYE_COLORS};
+use super::{
+    ids, patch_from_nbt, ComponentPatch, ComponentVal, ContainerContents, ItemListContents,
+    ItemTemplate, DYE_COLORS,
+};
 use rine_protocol::nbt::Tag;
 use serde_json::{Map, Value};
 use std::sync::{Arc, OnceLock};
+
+/// Vanilla `DyeColor.textureDiffuseColor` (RGB) indexed by `DyeColor.id` (`0..16`).
+const DYE_DIFFUSE: [u32; 16] = [
+    16383998, 16351261, 13061821, 3847130, 16701501, 8439583, 15961002, 4673362,
+    10329495, 1481884, 8991416, 3949738, 8606770, 6192150, 11546150, 1908001,
+];
+
+#[derive(Clone, Copy, Debug)]
+pub enum ListOp {
+    ReplaceAll,
+    ReplaceSection { offset: usize, size: Option<usize> },
+    Insert { offset: usize },
+    Append,
+}
+
+impl ListOp {
+    fn parse(o: &Map<String, Value>) -> Self {
+        match o.get("mode").and_then(Value::as_str).unwrap_or("replace_all") {
+            "replace_section" => Self::ReplaceSection {
+                offset: o.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                size: o.get("size").and_then(Value::as_u64).map(|x| x as usize),
+            },
+            "insert" => Self::Insert {
+                offset: o.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+            },
+            "append" => Self::Append,
+            _ => Self::ReplaceAll,
+        }
+    }
+
+    fn apply<T>(self, mut cur: Vec<T>, vals: Vec<T>) -> Vec<T> {
+        match self {
+            Self::ReplaceAll => vals,
+            Self::Append => {
+                cur.extend(vals);
+                cur
+            }
+            Self::Insert { offset } => {
+                let idx = offset.min(cur.len());
+                cur.splice(idx..idx, vals);
+                cur
+            }
+            Self::ReplaceSection { offset, size } => {
+                let start = offset.min(cur.len());
+                let end = start.saturating_add(size.unwrap_or(vals.len())).min(cur.len());
+                cur.splice(start..end, vals);
+                cur
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CopyCompSource {
+    BlockEntity,
+    This,
+    Tool,
+}
+
+#[derive(Clone, Debug)]
+pub enum CopyNbtSource {
+    BlockEntity,
+    This,
+    Attacker,
+    DirectAttacker,
+    Storage(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CopyNbtMerge {
+    Replace,
+    Append,
+    Merge,
+}
+
+#[derive(Clone, Debug)]
+pub struct CustomModelDataOp {
+    pub floats: Option<(Vec<NumProvider>, ListOp)>,
+    pub flags: Option<(Vec<bool>, ListOp)>,
+    pub strings: Option<(Vec<String>, ListOp)>,
+    pub colors: Option<(Vec<NumProvider>, ListOp)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FireworkExplosionOp {
+    pub shape: Option<String>,
+    pub colors: Option<Vec<i32>>,
+    pub fade_colors: Option<Vec<i32>>,
+    pub trail: Option<bool>,
+    pub twinkle: Option<bool>,
+}
 
 // ------------------------------------------------------------------ 42 LootItemFunctions
 
@@ -55,15 +150,15 @@ fn smelt_table() -> &'static ahash::AHashMap<u32, u32> {
 #[derive(Clone, Debug)]
 pub enum CompiledOp {
     ApplyBonus { enchant: String, formula: BonusFormula },
-    CopyComponents { include: Option<Vec<u32>>, exclude: Vec<u32> },
-    CopyCustomData { ops: Vec<(String, String)> },
+    CopyComponents { source: CopyCompSource, include: Option<Vec<u32>>, exclude: Vec<u32> },
+    CopyCustomData { source: CopyNbtSource, ops: Vec<(String, String, CopyNbtMerge)> },
     CopyName,
     CopyState { block: u32, properties: Vec<String> },
     Discard,
     EnchantRandomly { options: Vec<String>, include_additional_cost: bool },
     EnchantWithLevels { levels: NumProvider, options: Vec<String>, include_additional_cost: bool },
     EnchantedCountIncrease { enchant: String, count: NumProvider, limit: Option<i32> },
-    ExplorationMap { decoration: String },
+    ExplorationMap { destination: String, decoration: String, zoom: u8, search_radius: i32, skip_existing_chunks: bool },
     ExplosionDecay,
     FillPlayerHead,
     Filtered { item_filter: CompiledCondition, modifier: Box<CompiledFunction> },
@@ -78,12 +173,12 @@ pub enum CompiledOp {
     SetContents { component: u32, entries: Vec<CompiledEntry> },
     SetCount { count: NumProvider, add: bool },
     SetCustomData(Tag),
-    SetCustomModelData(Tag),
+    SetCustomModelData(CustomModelDataOp),
     SetDamage { damage: NumProvider, add: bool },
     SetEnchantments { enchants: Vec<(String, NumProvider)>, add: bool },
-    SetFireworkExplosion(Tag),
+    SetFireworkExplosion(FireworkExplosionOp),
     SetFireworks { flight_duration: Option<i32>, explosions: Option<Tag> },
-    SetInstrument(String),
+    SetInstrument(Vec<String>),
     SetItem(u32),
     SetLootTable { table_id: String, seed: i64 },
     SetLore { lore: Vec<Tag>, replace: bool },
@@ -103,6 +198,107 @@ pub enum CompiledOp {
 pub struct CompiledFunction {
     pub conds: Vec<CompiledCondition>,
     pub op: CompiledOp,
+}
+
+fn parse_color_provider(v: &Value) -> NumProvider {
+    if let Some(arr) = v.as_array() {
+        if arr.len() == 3 {
+            let ch = |i: usize| (arr[i].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as i32;
+            return NumProvider::Const(((ch(0) << 16) | (ch(1) << 8) | ch(2)) as f32);
+        }
+    }
+    NumProvider::parse(v)
+}
+
+fn parse_cmd_list<T>(v: &Value, f: impl Fn(&Value) -> Option<T>) -> (Vec<T>, ListOp) {
+    match v {
+        Value::Array(a) => (a.iter().filter_map(f).collect(), ListOp::ReplaceAll),
+        Value::Object(o) => {
+            let vals = o
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(f).collect())
+                .unwrap_or_default();
+            (vals, ListOp::parse(o))
+        }
+        _ => (Vec::new(), ListOp::ReplaceAll),
+    }
+}
+
+fn parse_int_color_list(v: &Value) -> Vec<i32> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|e| e.as_i64().map(|x| x as i32)).collect())
+        .unwrap_or_default()
+}
+
+fn merge_nbt_compound(dst: &mut Vec<(String, Tag)>, src: &[(String, Tag)]) {
+    for (k, sv) in src {
+        if let Tag::Compound(sf) = sv {
+            if let Some((_, Tag::Compound(df))) = dst.iter_mut().find(|(dk, _)| dk == k) {
+                merge_nbt_compound(df, sf);
+                continue;
+            }
+        }
+        upsert_compound_field(dst, k.clone(), sv.clone());
+    }
+}
+
+fn apply_nbt_path_op(root: &mut Vec<(String, Tag)>, target_path: &str, val: Tag, op: CopyNbtMerge) {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        if let Tag::Compound(sf) = val {
+            match op {
+                CopyNbtMerge::Replace => *root = sf,
+                CopyNbtMerge::Merge => merge_nbt_compound(root, &sf),
+                CopyNbtMerge::Append => {}
+            }
+        }
+        return;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    let mut cur = root;
+    for &seg in &parts[..parts.len() - 1] {
+        let idx = if let Some(pos) = cur.iter().position(|(k, _)| k == seg) {
+            if !matches!(cur[pos].1, Tag::Compound(_)) {
+                cur[pos].1 = Tag::Compound(Vec::new());
+            }
+            pos
+        } else {
+            cur.push((seg.to_string(), Tag::Compound(Vec::new())));
+            cur.len() - 1
+        };
+        if let Tag::Compound(ref mut next) = cur[idx].1 {
+            cur = next;
+        } else {
+            return;
+        }
+    }
+    let leaf = parts[parts.len() - 1].to_string();
+    match op {
+        CopyNbtMerge::Replace => upsert_compound_field(cur, leaf, val),
+        CopyNbtMerge::Append => {
+            if let Some((_, existing)) = cur.iter_mut().find(|(k, _)| *k == leaf) {
+                if let Tag::List(ref mut list) = existing {
+                    list.push(val);
+                } else {
+                    *existing = Tag::List(vec![val]);
+                }
+            } else {
+                cur.push((leaf, Tag::List(vec![val])));
+            }
+        }
+        CopyNbtMerge::Merge => {
+            if let Tag::Compound(sf) = val {
+                if let Some((_, Tag::Compound(ref mut df))) = cur.iter_mut().find(|(k, _)| *k == leaf) {
+                    merge_nbt_compound(df, &sf);
+                } else {
+                    upsert_compound_field(cur, leaf, Tag::Compound(sf));
+                }
+            } else {
+                upsert_compound_field(cur, leaf, val);
+            }
+        }
+    }
 }
 
 fn parse_enchant_options(v: Option<&Value>) -> Vec<String> {
@@ -157,6 +353,11 @@ impl CompiledFunction {
                 CompiledOp::ApplyBonus { enchant, formula }
             }
             "copy_components" => {
+                let source = match o.get("source").and_then(Value::as_str).unwrap_or("block_entity") {
+                    "this" => CopyCompSource::This,
+                    "tool" => CopyCompSource::Tool,
+                    _ => CopyCompSource::BlockEntity,
+                };
                 let include = o.get("include").and_then(Value::as_array).map(|a| {
                     a.iter().filter_map(Value::as_str).filter_map(|s| reg_comp.id_with_default_ns(s)).collect()
                 });
@@ -165,19 +366,48 @@ impl CompiledFunction {
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(Value::as_str).filter_map(|s| reg_comp.id_with_default_ns(s)).collect())
                     .unwrap_or_default();
-                CompiledOp::CopyComponents { include, exclude }
+                CompiledOp::CopyComponents { source, include, exclude }
             }
             "copy_custom_data" => {
+                let source = match o.get("source") {
+                    Some(Value::String(s)) => match s.as_str() {
+                        "this" => CopyNbtSource::This,
+                        "attacker" | "attacking_player" => CopyNbtSource::Attacker,
+                        "direct_attacker" => CopyNbtSource::DirectAttacker,
+                        _ => CopyNbtSource::BlockEntity,
+                    },
+                    Some(Value::Object(so)) => match so.get("type").and_then(Value::as_str).map(short_id).unwrap_or("") {
+                        "storage" => CopyNbtSource::Storage(
+                            so.get("source").and_then(Value::as_str).map(ensure_ns).unwrap_or_default(),
+                        ),
+                        _ => match so.get("target").and_then(Value::as_str).unwrap_or("block_entity") {
+                            "this" => CopyNbtSource::This,
+                            "attacker" | "attacking_player" => CopyNbtSource::Attacker,
+                            "direct_attacker" => CopyNbtSource::DirectAttacker,
+                            _ => CopyNbtSource::BlockEntity,
+                        },
+                    },
+                    _ => CopyNbtSource::BlockEntity,
+                };
                 let ops = o
                     .get("ops")
                     .and_then(Value::as_array)
                     .map(|a| {
                         a.iter()
-                            .filter_map(|e| Some((e.get("source")?.as_str()?.to_string(), e.get("target")?.as_str()?.to_string())))
+                            .filter_map(|e| {
+                                let s = e.get("source")?.as_str()?.to_string();
+                                let t = e.get("target")?.as_str()?.to_string();
+                                let op = match e.get("op").and_then(Value::as_str).unwrap_or("replace") {
+                                    "append" => CopyNbtMerge::Append,
+                                    "merge" => CopyNbtMerge::Merge,
+                                    _ => CopyNbtMerge::Replace,
+                                };
+                                Some((s, t, op))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
-                CompiledOp::CopyCustomData { ops }
+                CompiledOp::CopyCustomData { source, ops }
             }
             "copy_name" => CompiledOp::CopyName,
             "copy_state" => {
@@ -209,7 +439,18 @@ impl CompiledFunction {
                 limit: o.get("limit").and_then(Value::as_i64).map(|x| x as i32),
             },
             "exploration_map" => CompiledOp::ExplorationMap {
+                destination: o
+                    .get("destination")
+                    .and_then(|dv| match dv {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Array(a) => a.first().and_then(Value::as_str).map(str::to_string),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "#minecraft:on_woodland_mansions_maps".to_string()),
                 decoration: o.get("decoration").and_then(Value::as_str).unwrap_or("minecraft:mansion").to_string(),
+                zoom: o.get("zoom").and_then(Value::as_i64).unwrap_or(2).clamp(0, 4) as u8,
+                search_radius: o.get("search_radius").and_then(Value::as_i64).unwrap_or(50).clamp(1, 500) as i32,
+                skip_existing_chunks: o.get("skip_existing_chunks").and_then(Value::as_bool).unwrap_or(true),
             },
             "explosion_decay" => CompiledOp::ExplosionDecay,
             "fill_player_head" => CompiledOp::FillPlayerHead,
@@ -280,7 +521,12 @@ impl CompiledFunction {
                 add: o.get("add").and_then(Value::as_bool).unwrap_or(false),
             },
             "set_custom_data" => CompiledOp::SetCustomData(o.get("tag").map(json_to_tag).unwrap_or_else(Tag::compound)),
-            "set_custom_model_data" => CompiledOp::SetCustomModelData(json_to_tag(v)),
+            "set_custom_model_data" => CompiledOp::SetCustomModelData(CustomModelDataOp {
+                floats: o.get("floats").map(|fv| parse_cmd_list(fv, |x| Some(NumProvider::parse(x)))),
+                flags: o.get("flags").map(|fv| parse_cmd_list(fv, Value::as_bool)),
+                strings: o.get("strings").map(|sv| parse_cmd_list(sv, |x| x.as_str().map(str::to_string))),
+                colors: o.get("colors").map(|cv| parse_cmd_list(cv, |x| Some(parse_color_provider(x)))),
+            }),
             "set_damage" => CompiledOp::SetDamage {
                 damage: o.get("damage").map(NumProvider::parse).unwrap_or(NumProvider::Const(1.0)),
                 add: o.get("add").and_then(Value::as_bool).unwrap_or(false),
@@ -296,13 +542,21 @@ impl CompiledFunction {
                     add: o.get("add").and_then(Value::as_bool).unwrap_or(false),
                 }
             }
-            "set_firework_explosion" => CompiledOp::SetFireworkExplosion(json_to_tag(v)),
+            "set_firework_explosion" => CompiledOp::SetFireworkExplosion(FireworkExplosionOp {
+                shape: o.get("shape").and_then(Value::as_str).map(|s| short_id(s).to_string()),
+                colors: o.get("colors").map(parse_int_color_list),
+                fade_colors: o.get("fade_colors").map(parse_int_color_list),
+                trail: o.get("trail").and_then(Value::as_bool),
+                twinkle: o.get("twinkle").and_then(Value::as_bool),
+            }),
             "set_fireworks" => CompiledOp::SetFireworks {
                 flight_duration: o.get("flight_duration").and_then(Value::as_i64).map(|x| x as i32),
                 explosions: o.get("explosions").map(json_to_tag),
             },
             "set_instrument" => CompiledOp::SetInstrument(
-                o.get("options").and_then(Value::as_str).unwrap_or("minecraft:ponder_goat_horn").to_string(),
+                o.get("options")
+                    .map(|ov| resolve_registry_names("minecraft:instrument", ov))
+                    .unwrap_or_else(|| vec!["minecraft:ponder_goat_horn".to_string()]),
             ),
             "set_item" => {
                 let id = o
@@ -336,8 +590,7 @@ impl CompiledFunction {
             "set_random_potion" => CompiledOp::SetRandomPotion {
                 options: o
                     .get("options")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(ensure_ns).collect())
+                    .map(|ov| resolve_registry_names("minecraft:potion", ov))
                     .unwrap_or_default(),
             },
             "set_stew_effect" => {
@@ -380,9 +633,33 @@ impl CompiledFunction {
         };
         Self { conds, op }
     }
+}
 
+/// Zero-cost table-rolling hook so `CompiledFunction`/`CompiledEntry`/`CompiledPool` stay acyclic with `CompiledTable`.
+pub trait TableRoller {
+    fn roll_table(&self, id: &str, ctx: &LootEvalCtx<'_>, rng: &mut u64, out: &mut Vec<ItemTemplate>);
+}
+
+struct NoopRoller;
+impl TableRoller for NoopRoller {
+    #[inline]
+    fn roll_table(&self, _id: &str, _ctx: &LootEvalCtx<'_>, _rng: &mut u64, _out: &mut Vec<ItemTemplate>) {}
+}
+
+impl CompiledFunction {
     /// Applies this loot function to `item`. Returns `false` if the item is discarded.
     pub fn apply(&self, item: &mut ItemTemplate, ctx: &LootEvalCtx<'_>, rng: &mut u64) -> bool {
+        self.apply_with_roller(item, ctx, rng, &NoopRoller)
+    }
+
+    /// Applies this loot function with a loot-table roller (used by `set_contents`).
+    pub fn apply_with_roller<R: TableRoller>(
+        &self,
+        item: &mut ItemTemplate,
+        ctx: &LootEvalCtx<'_>,
+        rng: &mut u64,
+        roller: &R,
+    ) -> bool {
         if !self.conds.iter().all(|c| c.eval(ctx, rng)) {
             return true;
         }
@@ -462,20 +739,17 @@ impl CompiledFunction {
                 tpl_set_nbt(item, c.potion_contents, Tag::compound().with("potion", Tag::String(pot.clone())));
             }
             CompiledOp::SetRandomPotion { options } => {
-                const DEFAULT_POTIONS: [&str; 6] = [
-                    "minecraft:healing",
-                    "minecraft:swiftness",
-                    "minecraft:strength",
-                    "minecraft:regeneration",
-                    "minecraft:fire_resistance",
-                    "minecraft:night_vision",
-                ];
-                let pot = if !options.is_empty() {
-                    options[rand_bound(rng, options.len() as u32) as usize].clone()
+                let chosen = if !options.is_empty() {
+                    Some(options[rand_bound(rng, options.len() as u32) as usize].clone())
                 } else {
-                    DEFAULT_POTIONS[rand_bound(rng, DEFAULT_POTIONS.len() as u32) as usize].to_string()
+                    d.registries.find("minecraft:potion").and_then(|reg| {
+                        (!reg.entries.is_empty())
+                            .then(|| reg.entries[rand_bound(rng, reg.entries.len() as u32) as usize].clone())
+                    })
                 };
-                tpl_set_nbt(item, c.potion_contents, Tag::compound().with("potion", Tag::String(pot)));
+                if let Some(pot) = chosen {
+                    tpl_set_nbt(item, c.potion_contents, Tag::compound().with("potion", Tag::String(pot)));
+                }
             }
             CompiledOp::SetOminousBottleAmplifier(prov) => {
                 let amp = prov.sample_i32(ctx, rng).clamp(0, 4);
@@ -526,8 +800,13 @@ impl CompiledFunction {
                     apply_enchant_to_item(item, name, lvl, *add);
                 }
             }
-            CompiledOp::CopyComponents { include, exclude } => {
-                if let Some(src) = ctx.block_entity_components {
+            CompiledOp::CopyComponents { source, include, exclude } => {
+                let src_opt = match source {
+                    CopyCompSource::BlockEntity => ctx.block_entity_components,
+                    CopyCompSource::This => ctx.entity_components,
+                    CopyCompSource::Tool => ctx.tool.and_then(|t| t.patch.as_deref()),
+                };
+                if let Some(src) = src_opt {
                     let p = item.patch.get_or_insert_with(|| Arc::new(ComponentPatch::default()));
                     let dst = Arc::make_mut(p);
                     for &(ty, ref val) in &src.added {
@@ -560,7 +839,7 @@ impl CompiledFunction {
                         };
                         for prop in properties {
                             if let Some(val) = d.blocks.get_prop(st, prop) {
-                                comp.push((prop.clone(), Tag::String(val.to_string())));
+                                upsert_compound_field(&mut comp, prop.clone(), Tag::String(val.to_string()));
                             }
                         }
                         if !comp.is_empty() {
@@ -569,18 +848,31 @@ impl CompiledFunction {
                     }
                 }
             }
-            CompiledOp::CopyCustomData { ops } => {
-                if let Some(src) = ctx.block_entity_nbt {
+            CompiledOp::CopyCustomData { source, ops } => {
+                let owned_storage;
+                let src_opt: Option<&Tag> = match source {
+                    CopyNbtSource::BlockEntity => ctx.block_entity_nbt,
+                    CopyNbtSource::This => ctx.entity_nbt,
+                    CopyNbtSource::Attacker => ctx.attacker_nbt,
+                    CopyNbtSource::DirectAttacker => ctx.direct_attacker_nbt.or(ctx.attacker_nbt),
+                    CopyNbtSource::Storage(id) => {
+                        owned_storage = ctx.storage_lookup.and_then(|f| f(id));
+                        owned_storage.as_ref()
+                    }
+                };
+                if let Some(src) = src_opt {
                     let mut cd = match tpl_nbt(item, c.custom_data) {
                         Some(Tag::Compound(existing)) => existing.clone(),
                         _ => Vec::new(),
                     };
-                    for (skey, tkey) in ops {
-                        if let Some(val) = src.get(skey) {
-                            cd.push((tkey.clone(), val.clone()));
+                    let mut modified = false;
+                    for (skey, tkey, op) in ops {
+                        if let Some(val) = get_nbt_path(src, skey) {
+                            apply_nbt_path_op(&mut cd, tkey, val.clone(), *op);
+                            modified = true;
                         }
                     }
-                    if !cd.is_empty() {
+                    if modified {
                         tpl_set_nbt(item, c.custom_data, Tag::Compound(cd));
                     }
                 }
@@ -600,7 +892,7 @@ impl CompiledFunction {
                 let mut sub = LootEvalCtx::default();
                 sub.tool = Some(item);
                 if item_filter.eval(&sub, rng) {
-                    return modifier.apply(item, ctx, rng);
+                    return modifier.apply_with_roller(item, ctx, rng, roller);
                 }
             }
             CompiledOp::FurnaceSmelt => {
@@ -614,7 +906,7 @@ impl CompiledFunction {
                         let mut slots: Vec<Option<ItemTemplate>> = cc.slots().to_vec();
                         for opt in &mut slots {
                             if let Some(mut inner) = opt.take() {
-                                if modifier.apply(&mut inner, ctx, rng) && inner.count > 0 {
+                                if modifier.apply_with_roller(&mut inner, ctx, rng, roller) && inner.count > 0 {
                                     *opt = Some(inner);
                                 }
                             }
@@ -622,11 +914,26 @@ impl CompiledFunction {
                         let p = item.patch.get_or_insert_with(|| Arc::new(ComponentPatch::default()));
                         Arc::make_mut(p).set_container(c.container, Arc::new(ContainerContents::from_slots(slots)));
                     }
+                } else if *component == c.bundle_contents || *component == c.charged_projectiles {
+                    if let Some(il) = item.patch.as_deref().and_then(|p| p.get_item_list(*component)) {
+                        let sel = il.selected_item();
+                        let mut next = Vec::with_capacity(il.items().len());
+                        for mut inner in il.items().iter().cloned() {
+                            if modifier.apply_with_roller(&mut inner, ctx, rng, roller) && inner.count > 0 {
+                                next.push(inner);
+                            }
+                        }
+                        let p = item.patch.get_or_insert_with(|| Arc::new(ComponentPatch::default()));
+                        Arc::make_mut(p).set(
+                            *component,
+                            ComponentVal::ItemList(Arc::new(ItemListContents::from_items_selected(next, sel))),
+                        );
+                    }
                 }
             }
             CompiledOp::Sequence(funcs) => {
                 for f in funcs {
-                    if !f.apply(item, ctx, rng) {
+                    if !f.apply_with_roller(item, ctx, rng, roller) {
                         return false;
                     }
                 }
@@ -663,13 +970,13 @@ impl CompiledFunction {
                     _ => Vec::new(),
                 };
                 if let Some(t) = title {
-                    cur.push(("title".into(), Tag::compound().with("raw", Tag::String(t.clone()))));
+                    upsert_compound_field(&mut cur, "title".into(), Tag::compound().with("raw", Tag::String(t.clone())));
                 }
                 if let Some(a) = author {
-                    cur.push(("author".into(), Tag::String(a.clone())));
+                    upsert_compound_field(&mut cur, "author".into(), Tag::String(a.clone()));
                 }
                 if let Some(g) = generation {
-                    cur.push(("generation".into(), Tag::Int(*g)));
+                    upsert_compound_field(&mut cur, "generation".into(), Tag::Int(*g));
                 }
                 tpl_set_nbt(item, c.written_book_content, Tag::Compound(cur));
             }
@@ -691,19 +998,110 @@ impl CompiledFunction {
             }
             CompiledOp::SetContents { component, entries } => {
                 let mut generated = Vec::new();
-                let no_tbl = |_: &str| -> Option<&CompiledTable> { None };
                 for e in entries {
-                    e.expand_and_roll(ctx, rng, &no_tbl, &mut generated);
+                    e.expand_and_roll(ctx, rng, roller, &mut generated);
                 }
                 if *component == c.container {
                     let slots = generated.into_iter().map(Some).collect();
                     let p = item.patch.get_or_insert_with(|| Arc::new(ComponentPatch::default()));
                     Arc::make_mut(p).set_container(c.container, Arc::new(ContainerContents::from_slots(slots)));
+                } else if *component == c.bundle_contents || *component == c.charged_projectiles {
+                    let p = item.patch.get_or_insert_with(|| Arc::new(ComponentPatch::default()));
+                    Arc::make_mut(p).set(
+                        *component,
+                        ComponentVal::ItemList(Arc::new(ItemListContents::from_items(generated))),
+                    );
                 }
             }
             CompiledOp::SetCustomData(tag) => tpl_set_nbt(item, c.custom_data, tag.clone()),
-            CompiledOp::SetCustomModelData(tag) => tpl_set_nbt(item, c.custom_model_data, tag.clone()),
-            CompiledOp::SetFireworkExplosion(tag) => tpl_set_nbt(item, c.firework_explosion, tag.clone()),
+            CompiledOp::SetCustomModelData(op) => {
+                let cur = tpl_nbt(item, c.custom_model_data);
+                let mut floats: Vec<Tag> = cur
+                    .and_then(|t| match t.get("floats") {
+                        Some(Tag::List(l)) => Some(l.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut flags: Vec<Tag> = cur
+                    .and_then(|t| match t.get("flags") {
+                        Some(Tag::List(l)) => Some(l.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut strings: Vec<Tag> = cur
+                    .and_then(|t| match t.get("strings") {
+                        Some(Tag::List(l)) => Some(l.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut colors: Vec<i32> = cur
+                    .and_then(|t| match t.get("colors") {
+                        Some(Tag::IntArray(v)) => Some(v.clone()),
+                        Some(Tag::List(l)) => Some(l.iter().filter_map(Tag::as_int).collect()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if let Some((provs, lop)) = &op.floats {
+                    let vals = provs.iter().map(|p| Tag::Float(p.sample_f32(ctx, rng))).collect();
+                    floats = lop.apply(floats, vals);
+                }
+                if let Some((bs, lop)) = &op.flags {
+                    let vals = bs.iter().map(|&b| Tag::bool(b)).collect();
+                    flags = lop.apply(flags, vals);
+                }
+                if let Some((ss, lop)) = &op.strings {
+                    let vals = ss.iter().map(|s| Tag::String(s.clone())).collect();
+                    strings = lop.apply(strings, vals);
+                }
+                if let Some((provs, lop)) = &op.colors {
+                    let vals = provs.iter().map(|p| p.sample_i32(ctx, rng)).collect();
+                    colors = lop.apply(colors, vals);
+                }
+                let mut out = Tag::compound();
+                if !floats.is_empty() {
+                    out.put("floats", Tag::List(floats));
+                }
+                if !flags.is_empty() {
+                    out.put("flags", Tag::List(flags));
+                }
+                if !strings.is_empty() {
+                    out.put("strings", Tag::List(strings));
+                }
+                if !colors.is_empty() {
+                    out.put("colors", Tag::IntArray(colors));
+                }
+                tpl_set_nbt(item, c.custom_model_data, out);
+            }
+            CompiledOp::SetFireworkExplosion(op) => {
+                let cur = tpl_nbt(item, c.firework_explosion);
+                let shape = op
+                    .shape
+                    .clone()
+                    .or_else(|| cur.and_then(|t| t.get_str("shape")).map(str::to_string))
+                    .unwrap_or_else(|| "small_ball".to_string());
+                let extract_ints = |t: Option<&Tag>, key: &str| -> Vec<i32> {
+                    match t.and_then(|x| x.get(key)) {
+                        Some(Tag::IntArray(v)) => v.clone(),
+                        Some(Tag::List(l)) => l.iter().filter_map(Tag::as_int).collect(),
+                        _ => Vec::new(),
+                    }
+                };
+                let colors = op.colors.clone().unwrap_or_else(|| extract_ints(cur, "colors"));
+                let fade_colors = op.fade_colors.clone().unwrap_or_else(|| extract_ints(cur, "fade_colors"));
+                let has_trail = op
+                    .trail
+                    .unwrap_or_else(|| cur.is_some_and(|t| t.get_bool_or("has_trail", false)));
+                let has_twinkle = op
+                    .twinkle
+                    .unwrap_or_else(|| cur.is_some_and(|t| t.get_bool_or("has_twinkle", false)));
+                let fw = Tag::compound()
+                    .with("shape", Tag::String(shape))
+                    .with("colors", Tag::IntArray(colors))
+                    .with("fade_colors", Tag::IntArray(fade_colors))
+                    .with("has_trail", Tag::bool(has_trail))
+                    .with("has_twinkle", Tag::bool(has_twinkle));
+                tpl_set_nbt(item, c.firework_explosion, fw);
+            }
             CompiledOp::SetFireworks { flight_duration, explosions } => {
                 let mut fw = Tag::compound();
                 if let Some(fd) = flight_duration {
@@ -714,7 +1112,12 @@ impl CompiledFunction {
                 }
                 tpl_set_nbt(item, c.fireworks, fw);
             }
-            CompiledOp::SetInstrument(inst) => tpl_set_nbt(item, c.instrument, Tag::String(inst.clone())),
+            CompiledOp::SetInstrument(options) => {
+                if !options.is_empty() {
+                    let chosen = options[rand_bound(rng, options.len() as u32) as usize].clone();
+                    tpl_set_nbt(item, c.instrument, Tag::String(chosen));
+                }
+            }
             CompiledOp::SetItem(new_id) => {
                 if *new_id != 0 {
                     item.item = *new_id;
@@ -744,22 +1147,49 @@ impl CompiledFunction {
                 tpl_set_nbt(item, cid, name.clone());
             }
             CompiledOp::SetRandomDyes { rolls } => {
-                let n = rolls.sample_i32(ctx, rng).max(1);
-                let mut r_sum = 0u32;
-                let mut g_sum = 0u32;
-                let mut b_sum = 0u32;
-                const RGB: [u32; 16] = [
-                    0xF9FFFE, 0xF9801D, 0xC74EBD, 0x3AB3DA, 0xFED83D, 0x80C71F, 0xF38BAA, 0x474F52,
-                    0x9D9D97, 0x169C9C, 0x8932B8, 0x3C44AA, 0x835432, 0x5E7C16, 0xB02E26, 0x1D1D21,
-                ];
-                for _ in 0..n {
-                    let rgb = RGB[rand_bound(rng, DYE_COLORS.len() as u32) as usize];
-                    r_sum += (rgb >> 16) & 0xFF;
-                    g_sum += (rgb >> 8) & 0xFF;
-                    b_sum += rgb & 0xFF;
+                let n = rolls.sample_i32(ctx, rng).max(0);
+                if n > 0 {
+                    let mut r_total = 0u32;
+                    let mut g_total = 0u32;
+                    let mut b_total = 0u32;
+                    let mut intensity_total = 0u32;
+                    let mut count = 0u32;
+                    if let Some(cur) = tpl_nbt(item, c.dyed_color).and_then(|t| match t {
+                        Tag::Compound(_) => t.get("rgb").and_then(Tag::as_int),
+                        _ => t.as_int(),
+                    }) {
+                        let cur = cur as u32;
+                        let (r, g, b) = ((cur >> 16) & 0xFF, (cur >> 8) & 0xFF, cur & 0xFF);
+                        intensity_total += r.max(g).max(b);
+                        r_total += r;
+                        g_total += g;
+                        b_total += b;
+                        count += 1;
+                    }
+                    for _ in 0..n {
+                        let rgb = DYE_DIFFUSE[rand_bound(rng, DYE_COLORS.len() as u32) as usize];
+                        let (r, g, b) = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+                        intensity_total += r.max(g).max(b);
+                        r_total += r;
+                        g_total += g;
+                        b_total += b;
+                        count += 1;
+                    }
+                    if count > 0 {
+                        let mut r = r_total / count;
+                        let mut g = g_total / count;
+                        let mut b = b_total / count;
+                        let avg_intensity = intensity_total as f32 / count as f32;
+                        let res_intensity = r.max(g).max(b) as f32;
+                        if res_intensity > 0.0 {
+                            r = ((r as f32 * avg_intensity / res_intensity) as u32).min(255);
+                            g = ((g as f32 * avg_intensity / res_intensity) as u32).min(255);
+                            b = ((b as f32 * avg_intensity / res_intensity) as u32).min(255);
+                        }
+                        let rgb = (r << 16) | (g << 8) | b;
+                        tpl_set_nbt(item, c.dyed_color, Tag::Int(rgb as i32));
+                    }
                 }
-                let avg = ((r_sum / n as u32) << 16) | ((g_sum / n as u32) << 8) | (b_sum / n as u32);
-                tpl_set_nbt(item, c.dyed_color, Tag::Int(avg as i32));
             }
             CompiledOp::SetWritableBookPages { pages, replace } => {
                 let mut list = if *replace {
@@ -812,29 +1242,44 @@ impl CompiledFunction {
                         .with("hidden_components", Tag::List(hidden)),
                 );
             }
-            CompiledOp::ExplorationMap { decoration } => {
+            CompiledOp::ExplorationMap { destination, decoration, zoom, search_radius, skip_existing_chunks } => {
                 if let Some(fmap) = d.registries.id("minecraft:item", "minecraft:filled_map") {
-                    item.item = fmap;
-                    static NEXT_EXPLORATION_MAP_ID: std::sync::atomic::AtomicI32 =
-                        std::sync::atomic::AtomicI32::new(1);
-                    let map_id = NEXT_EXPLORATION_MAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let (tx, tz) = if let Some(origin) = ctx.origin {
-                        let dx = (rand_bound(rng, 512) as i32 - 256) as f64;
-                        let dz = (rand_bound(rng, 512) as i32 - 256) as f64;
-                        ((origin[0] + dx).round(), (origin[2] + dz).round())
+                    let target = if let Some(origin) = ctx.origin {
+                        if let Some(locator) = ctx.locate_structure {
+                            match locator(origin, destination, *search_radius, *skip_existing_chunks) {
+                                Some(pos) => Some(pos),
+                                None => None,
+                            }
+                        } else {
+                            let dx = rand_bound(rng, 512) as i32 - 256;
+                            let dz = rand_bound(rng, 512) as i32 - 256;
+                            Some(((origin[0].round() as i32) + dx, (origin[2].round() as i32) + dz))
+                        }
+                    } else if ctx.locate_structure.is_some() {
+                        None
                     } else {
-                        (0.0, 0.0)
+                        Some((0, 0))
                     };
-                    tpl_set_nbt(item, c.map_id, Tag::Int(map_id));
-                    let decs = Tag::compound().with(
-                        "+",
-                        Tag::compound()
-                            .with("type", Tag::String(ensure_ns(decoration)))
-                            .with("x", Tag::Double(tx))
-                            .with("z", Tag::Double(tz))
-                            .with("rotation", Tag::Float(180.0)),
-                    );
-                    tpl_set_nbt(item, c.map_decorations, decs);
+                    if let Some((tx, tz)) = target {
+                        item.item = fmap;
+                        // High non-colliding fallback range when no MapStorage allocator hook is provided.
+                        static NEXT_FALLBACK_EXPLORATION_MAP_ID: std::sync::atomic::AtomicI32 =
+                            std::sync::atomic::AtomicI32::new(1_000_000_000);
+                        let map_id = match ctx.create_exploration_map {
+                            Some(alloc) => alloc(tx, tz, *zoom),
+                            None => NEXT_FALLBACK_EXPLORATION_MAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        };
+                        tpl_set_nbt(item, c.map_id, Tag::Int(map_id));
+                        let decs = Tag::compound().with(
+                            "+",
+                            Tag::compound()
+                                .with("type", Tag::String(ensure_ns(decoration)))
+                                .with("x", Tag::Double(tx as f64))
+                                .with("z", Tag::Double(tz as f64))
+                                .with("rotation", Tag::Float(180.0)),
+                        );
+                        tpl_set_nbt(item, c.map_decorations, decs);
+                    }
                 }
             }
             CompiledOp::Noop => {}
@@ -940,9 +1385,10 @@ impl CompiledEntry {
         ((self.weight as f32 + self.quality as f32 * luck).floor() as i32).max(0)
     }
 
-    /// Expands this entry into leaf entries for weighted pool selection, enforcing exact
-    /// vanilla `Alternatives` (first passing), `Group` (all passing), and `Sequence` (stop on first fail).
-    fn expand<'a>(&'a self, ctx: &LootEvalCtx<'_>, rng: &mut u64, out: &mut Vec<&'a CompiledEntry>) -> bool {
+    /// Expands this entry into weighted leaf entries for pool selection, enforcing exact
+    /// vanilla `TagEntry` (`expand: true` = one weighted entry per tag item), `Alternatives`
+    /// (first passing), `Group` (all passing), and `Sequence` (stop on first fail).
+    fn expand<'a>(&'a self, ctx: &LootEvalCtx<'_>, rng: &mut u64, out: &mut Vec<ExpandedLeaf<'a>>) -> bool {
         if !self.conds.iter().all(|c| c.eval(ctx, rng)) {
             return false;
         }
@@ -974,67 +1420,74 @@ impl CompiledEntry {
                 }
                 any
             }
+            CompiledEntryKind::Tag { items, expand: true } => {
+                for &id in items {
+                    out.push(ExpandedLeaf { entry: self, tag_item: Some(id) });
+                }
+                !items.is_empty()
+            }
             _ => {
-                out.push(self);
+                out.push(ExpandedLeaf { entry: self, tag_item: None });
                 true
             }
         }
     }
 
-    fn expand_and_roll<'t, F: Fn(&str) -> Option<&'t CompiledTable>>(
+    fn expand_and_roll<R: TableRoller>(
         &self,
         ctx: &LootEvalCtx<'_>,
         rng: &mut u64,
-        table_lookup: &F,
+        roller: &R,
         out: &mut Vec<ItemTemplate>,
     ) {
         let mut leaves = Vec::new();
         self.expand(ctx, rng, &mut leaves);
         for leaf in leaves {
-            leaf.roll_leaf(ctx, rng, table_lookup, out);
+            leaf.entry.roll_leaf(leaf.tag_item, ctx, rng, roller, out);
         }
     }
 
-    fn roll_leaf<'t, F: Fn(&str) -> Option<&'t CompiledTable>>(
+    fn roll_leaf<R: TableRoller>(
         &self,
+        tag_item: Option<u32>,
         ctx: &LootEvalCtx<'_>,
         rng: &mut u64,
-        table_lookup: &F,
+        roller: &R,
         out: &mut Vec<ItemTemplate>,
     ) {
         let start = out.len();
-        match &self.kind {
-            CompiledEntryKind::Empty => {}
-            CompiledEntryKind::Item(id) => out.push(ItemTemplate { item: *id, count: 1, damage: 0, patch: None }),
-            CompiledEntryKind::Tag { items, expand } => {
-                if !items.is_empty() {
-                    if *expand {
-                        let pick = items[rand_bound(rng, items.len() as u32) as usize];
-                        out.push(ItemTemplate { item: pick, count: 1, damage: 0, patch: None });
-                    } else {
-                        for &id in items {
-                            out.push(ItemTemplate { item: id, count: 1, damage: 0, patch: None });
-                        }
+        if let Some(id) = tag_item {
+            out.push(ItemTemplate { item: id, count: 1, damage: 0, patch: None });
+        } else {
+            match &self.kind {
+                CompiledEntryKind::Empty => {}
+                CompiledEntryKind::Item(id) => out.push(ItemTemplate { item: *id, count: 1, damage: 0, patch: None }),
+                CompiledEntryKind::Tag { items, .. } => {
+                    for &id in items {
+                        out.push(ItemTemplate { item: id, count: 1, damage: 0, patch: None });
                     }
                 }
+                CompiledEntryKind::LootTable(id) => roller.roll_table(id, ctx, rng, out),
+                CompiledEntryKind::Dynamic(_) => out.extend(ctx.dynamic_drops.iter().cloned()),
+                CompiledEntryKind::Slots => out.extend(ctx.slot_items.iter().cloned()),
+                CompiledEntryKind::Alternatives(_) | CompiledEntryKind::Group(_) | CompiledEntryKind::Sequence(_) => {}
             }
-            CompiledEntryKind::LootTable(id) => {
-                if let Some(sub) = table_lookup(id) {
-                    sub.roll(ctx, rng, table_lookup, out);
-                }
-            }
-            CompiledEntryKind::Dynamic(_) => out.extend(ctx.dynamic_drops.iter().cloned()),
-            CompiledEntryKind::Slots => out.extend(ctx.slot_items.iter().cloned()),
-            CompiledEntryKind::Alternatives(_) | CompiledEntryKind::Group(_) | CompiledEntryKind::Sequence(_) => {}
         }
-        apply_funcs(&self.funcs, ctx, rng, out, start);
+        apply_funcs(&self.funcs, ctx, rng, roller, out, start);
     }
 }
 
-fn apply_funcs(
+#[derive(Clone, Copy)]
+struct ExpandedLeaf<'a> {
+    entry: &'a CompiledEntry,
+    tag_item: Option<u32>,
+}
+
+fn apply_funcs<R: TableRoller>(
     funcs: &[CompiledFunction],
     ctx: &LootEvalCtx<'_>,
     rng: &mut u64,
+    roller: &R,
     out: &mut Vec<ItemTemplate>,
     start: usize,
 ) {
@@ -1045,7 +1498,7 @@ fn apply_funcs(
     while i < out.len() {
         let mut keep = true;
         for f in funcs {
-            if !f.apply(&mut out[i], ctx, rng) {
+            if !f.apply_with_roller(&mut out[i], ctx, rng, roller) {
                 keep = false;
                 break;
             }
@@ -1091,11 +1544,11 @@ impl CompiledPool {
         }
     }
 
-    pub fn roll<'t, F: Fn(&str) -> Option<&'t CompiledTable>>(
+    pub fn roll<R: TableRoller>(
         &self,
         ctx: &LootEvalCtx<'_>,
         rng: &mut u64,
-        table_lookup: &F,
+        roller: &R,
         out: &mut Vec<ItemTemplate>,
     ) {
         if !self.conds.iter().all(|c| c.eval(ctx, rng)) {
@@ -1114,24 +1567,24 @@ impl CompiledPool {
             for e in &self.entries {
                 e.expand(ctx, rng, &mut leaves);
             }
-            let total_w: i32 = leaves.iter().map(|e| e.effective_weight(ctx.luck)).sum();
+            let total_w: i32 = leaves.iter().map(|e| e.entry.effective_weight(ctx.luck)).sum();
             if total_w <= 0 || leaves.is_empty() {
                 continue;
             }
             let mut pick_w = rand_bound(rng, total_w as u32) as i32;
             for leaf in &leaves {
-                let w = leaf.effective_weight(ctx.luck);
+                let w = leaf.entry.effective_weight(ctx.luck);
                 if w <= 0 {
                     continue;
                 }
                 if pick_w < w {
-                    leaf.roll_leaf(ctx, rng, table_lookup, out);
+                    leaf.entry.roll_leaf(leaf.tag_item, ctx, rng, roller, out);
                     break;
                 }
                 pick_w -= w;
             }
         }
-        apply_funcs(&self.funcs, ctx, rng, out, start);
+        apply_funcs(&self.funcs, ctx, rng, roller, out, start);
     }
 }
 
@@ -1139,6 +1592,16 @@ impl CompiledPool {
 pub struct CompiledTable {
     pub pools: Vec<CompiledPool>,
     pub funcs: Vec<CompiledFunction>,
+}
+
+struct LookupRoller<'a, 't, F: Fn(&str) -> Option<&'t CompiledTable>>(&'a F);
+
+impl<'t, F: Fn(&str) -> Option<&'t CompiledTable>> TableRoller for LookupRoller<'_, 't, F> {
+    fn roll_table(&self, id: &str, ctx: &LootEvalCtx<'_>, rng: &mut u64, out: &mut Vec<ItemTemplate>) {
+        if let Some(sub) = (self.0)(id) {
+            sub.roll(ctx, rng, self.0, out);
+        }
+    }
 }
 
 impl CompiledTable {
@@ -1161,11 +1624,12 @@ impl CompiledTable {
         table_lookup: &F,
         out: &mut Vec<ItemTemplate>,
     ) {
+        let roller = LookupRoller(table_lookup);
         let start = out.len();
         for p in &self.pools {
-            p.roll(ctx, rng, table_lookup, out);
+            p.roll(ctx, rng, &roller, out);
         }
-        apply_funcs(&self.funcs, ctx, rng, out, start);
+        apply_funcs(&self.funcs, ctx, rng, &roller, out, start);
     }
 }
 
@@ -1356,5 +1820,94 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].item, out[0].count), (diamond, 2));
         assert_eq!((out[1].item, out[1].count), (gold, 3));
+    }
+
+    #[test]
+    fn loot_eval_and_cond_parity_fixes_work() {
+        rine_data::init();
+        let (c, d) = (ids(), rine_data::get());
+        let stick = d.items.by_name("stick").unwrap().id;
+        let bundle = d.items.by_name("bundle").unwrap().id;
+        let (map_item, fmap_item) = (d.items.by_name("map").unwrap().id, d.items.by_name("filled_map").unwrap().id);
+        let mut rng = 99u64;
+
+        // 1. set_custom_model_data & set_firework_explosion strip wrapper fields
+        let mut item = ItemTemplate { item: stick, count: 1, damage: 0, patch: None };
+        let fn_cmd = CompiledFunction::parse(&json!({
+            "function": "minecraft:set_custom_model_data",
+            "conditions": [{"condition": "minecraft:random_chance", "chance": 1.0}],
+            "floats": {"values": [1.5], "mode": "replace_all"},
+            "strings": {"values": ["alpha"], "mode": "replace_all"}
+        }));
+        assert!(fn_cmd.apply(&mut item, &LootEvalCtx::default(), &mut rng));
+        let cmd_tag = tpl_nbt(&item, c.custom_model_data).unwrap();
+        assert!(cmd_tag.get("function").is_none() && cmd_tag.get("conditions").is_none() && cmd_tag.get("floats").is_some());
+
+        let fn_fw = CompiledFunction::parse(&json!({"function": "minecraft:set_firework_explosion", "shape": "star", "colors": [0xFF0000], "trail": true}));
+        assert!(fn_fw.apply(&mut item, &LootEvalCtx::default(), &mut rng));
+        let fw_tag = tpl_nbt(&item, c.firework_explosion).unwrap();
+        assert!(fw_tag.get("function").is_none() && fw_tag.get_str("shape") == Some("star") && fw_tag.get_bool_or("has_trail", false));
+
+        // 2. set_instrument resolves #minecraft:goat_horns & set_book_cover deduplicates keys
+        assert!(CompiledFunction::parse(&json!({"function": "minecraft:set_instrument", "options": "#minecraft:goat_horns"})).apply(&mut item, &LootEvalCtx::default(), &mut rng));
+        let inst = tpl_nbt(&item, c.instrument).and_then(Tag::as_str).unwrap();
+        assert!(!inst.starts_with('#') && inst.starts_with("minecraft:"));
+        assert!(CompiledFunction::parse(&json!({"function": "minecraft:set_book_cover", "title": "A", "author": "X"})).apply(&mut item, &LootEvalCtx::default(), &mut rng));
+        assert!(CompiledFunction::parse(&json!({"function": "minecraft:set_book_cover", "title": "B"})).apply(&mut item, &LootEvalCtx::default(), &mut rng));
+        let Tag::Compound(bc_fields) = tpl_nbt(&item, c.written_book_content).unwrap() else { panic!("book cover") };
+        assert_eq!(bc_fields.iter().filter(|(k, _)| k == "title").count(), 1);
+        assert_eq!(bc_fields.iter().find(|(k, _)| k == "title").and_then(|(_, v)| v.get_str("raw")), Some("B"));
+
+        // 3. set_contents & modify_contents support bundle_contents + table resolver
+        let sub_tbl = CompiledTable::parse(&json!({"pools": [{"rolls": 1, "entries": [{"type": "minecraft:item", "name": "minecraft:stick"}]}]}));
+        let lookup = |name: &str| (name == "test:sub").then_some(&sub_tbl);
+        let roller = LookupRoller(&lookup);
+        let mut b_item = ItemTemplate { item: bundle, count: 1, damage: 0, patch: None };
+        let fn_sc = CompiledFunction::parse(&json!({"function": "minecraft:set_contents", "component": "minecraft:bundle_contents", "entries": [{"type": "minecraft:loot_table", "value": "test:sub"}]}));
+        assert!(fn_sc.apply_with_roller(&mut b_item, &LootEvalCtx::default(), &mut rng, &roller));
+        assert_eq!(b_item.patch.as_deref().and_then(|p| p.get_item_list(c.bundle_contents)).unwrap().items()[0].item, stick);
+        let fn_mc = CompiledFunction::parse(&json!({"function": "minecraft:modify_contents", "component": "minecraft:bundle_contents", "modifier": {"function": "minecraft:set_count", "count": 5}}));
+        assert!(fn_mc.apply_with_roller(&mut b_item, &LootEvalCtx::default(), &mut rng, &roller));
+        assert_eq!(b_item.patch.as_deref().and_then(|p| p.get_item_list(c.bundle_contents)).unwrap().items()[0].count, 5);
+
+        // 4. copy_custom_data respects source + replace/append/merge & exploration_map uses hooks
+        let src_nbt = Tag::compound().with("k", Tag::Int(7)).with("e", Tag::String("hi".into())).with("sub", Tag::compound().with("a", Tag::Int(1)));
+        let fn_ccd = CompiledFunction::parse(&json!({
+            "function": "minecraft:copy_custom_data", "source": "this",
+            "ops": [{"source": "k", "target": "k", "op": "replace"}, {"source": "e", "target": "list", "op": "append"}, {"source": "sub", "target": "nested", "op": "merge"}]
+        }));
+        let mut d_item = ItemTemplate { item: stick, count: 1, damage: 0, patch: None };
+        assert!(fn_ccd.apply(&mut d_item, &LootEvalCtx { entity_nbt: Some(&src_nbt), ..Default::default() }, &mut rng));
+        let cd = tpl_nbt(&d_item, c.custom_data).unwrap();
+        assert_eq!(cd.get("k").and_then(Tag::as_int), Some(7));
+        assert!(matches!(cd.get("list"), Some(Tag::List(l)) if l.len() == 1));
+        assert_eq!(cd.get("nested").and_then(|t| t.get("a")).and_then(Tag::as_int), Some(1));
+
+        let mut m_item = ItemTemplate { item: map_item, count: 1, damage: 0, patch: None };
+        let loc_fn = |_o: [f64; 3], _d: &str, _r: i32, _s: bool| Some((320, -480));
+        let alloc_fn = |_x: i32, _z: i32, _z2: u8| 777;
+        let map_ctx = LootEvalCtx { origin: Some([0.0, 64.0, 0.0]), locate_structure: Some(&loc_fn), create_exploration_map: Some(&alloc_fn), ..Default::default() };
+        assert!(CompiledFunction::parse(&json!({"function": "minecraft:exploration_map", "destination": "minecraft:buried_treasure", "decoration": "minecraft:red_x", "zoom": 1})).apply(&mut m_item, &map_ctx, &mut rng));
+        assert_eq!((m_item.item, tpl_nbt(&m_item, c.map_id)), (fmap_item, Some(&Tag::Int(777))));
+
+        // 5. loot_cond: reference, expanded location_check, damage_source_properties, entity_properties, NumProvider storage + enchantment_level
+        let ref_target = CompiledCondition::parse(&json!({"condition": "minecraft:killed_by_player"}));
+        let pred_lookup = |id: &str| (id == "test:was_player").then_some(&ref_target);
+        let storage_fn = |id: &str| (id == "test:vars").then(|| Tag::compound().with("bonus", Tag::Int(9)));
+        let effects = [crate::components::loot_cond::EntityEffectInfo { id: "minecraft:speed", amplifier: 1, duration: 200, ambient: false, visible: true }];
+        let structs = ["minecraft:village_plains"];
+        let cond_ctx = LootEvalCtx {
+            killed_by_player: true, origin: Some([10.0, 60.0, 20.0]), entity_pos: Some([13.0, 60.0, 24.0]),
+            entity_effects: &effects, fishing_in_open_water: Some(true), structures: &structs, light_level: Some(12),
+            is_smokey: Some(false), can_see_sky: Some(true), damage_type: Some("arrow"), damage_is_direct: Some(false),
+            direct_attacker_entity_type: Some("minecraft:arrow"), enchantment_level: Some(3),
+            predicate_lookup: Some(&pred_lookup), storage_lookup: Some(&storage_fn), ..Default::default()
+        };
+        assert!(CompiledCondition::parse(&json!({"condition": "minecraft:reference", "name": "test:was_player"})).eval(&cond_ctx, &mut rng));
+        assert!(CompiledCondition::parse(&json!({"condition": "minecraft:location_check", "offsetX": 5, "predicate": {"position": {"x": {"min": 14, "max": 16}}, "structures": "minecraft:village_plains", "light": {"light": {"min": 10}}, "smokey": false, "can_see_sky": true}})).eval(&cond_ctx, &mut rng));
+        assert!(CompiledCondition::parse(&json!({"condition": "minecraft:damage_source_properties", "predicate": {"is_direct": false, "direct_entity": {"type": "minecraft:arrow"}}})).eval(&cond_ctx, &mut rng));
+        assert!(CompiledCondition::parse(&json!({"condition": "minecraft:entity_properties", "predicate": {"effects": {"minecraft:speed": {"amplifier": {"min": 1}}}, "distance": {"horizontal": {"min": 4.9, "max": 5.1}}, "minecraft:type_specific/fishing_hook": {"in_open_water": true}}})).eval(&cond_ctx, &mut rng));
+        assert_eq!(NumProvider::parse(&json!({"type": "minecraft:storage", "storage": "test:vars", "path": "bonus"})).sample_i32(&cond_ctx, &mut rng), 9);
+        assert_eq!(NumProvider::parse(&json!({"type": "minecraft:enchantment_level", "amount": {"type": "minecraft:levels_squared", "added": 1.0}})).sample_i32(&cond_ctx, &mut rng), 10);
     }
 }

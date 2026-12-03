@@ -252,10 +252,14 @@ struct T {
     flower_pot: u16,
     flower_pot_state: u16,
     cake_state: u16,
+    cave_vines: u16,
+    cave_vines_plant: u16,
     glowstone: u32,
     flint: u32,
     fire_charge: u32,
     bone_meal: u32,
+    sweet_berries: u32,
+    glow_berries: u32,
     floor: u8,
     ceiling: u8,
     single_wall: u8,
@@ -316,10 +320,14 @@ fn build() -> T {
         flower_pot: super::block_id("flower_pot"),
         flower_pot_state: state_of("flower_pot"),
         cake_state: state_of("cake"),
+        cave_vines: super::block_id("cave_vines"),
+        cave_vines_plant: super::block_id("cave_vines_plant"),
         glowstone: super::item_id("glowstone"),
         flint: super::item_id("flint_and_steel"),
         fire_charge: super::item_id("fire_charge"),
         bone_meal: super::item_id("bone_meal"),
+        sweet_berries: super::item_id("sweet_berries"),
+        glow_berries: super::item_id("glow_berries"),
         floor: vid("floor"),
         ceiling: vid("ceiling"),
         single_wall: vid("single_wall"),
@@ -350,7 +358,7 @@ fn shrink_one() -> Res {
 
 /// Composter chance of an item id, if it is compostable.
 #[inline]
-fn compost_chance(item: u32) -> Option<u8> {
+pub(crate) fn compost_chance(item: u32) -> Option<u8> {
     t().compost.get(item as usize).copied().filter(|&c| c > 0)
 }
 
@@ -365,6 +373,7 @@ pub fn use_item_on<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, ctx: 
         Beh::Candle => candle_use_item(rs, l, st, pos, ctx),
         Beh::CandleCake => candle_cake_use_item(rs, l, st, pos, ctx),
         Beh::RespawnAnchor => anchor_use_item(rs, l, st, pos, ctx),
+        Beh::SweetBerry => sweet_berry_use_item(st, ctx),
         _ => Res::TryEmptyHand,
     }
 }
@@ -378,6 +387,8 @@ pub fn use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, 
         Beh::Cake => cake_eat(rs, l, st, pos, ctx),
         Beh::CandleCake => candle_cake_use_without_item(rs, l, st, pos, ctx),
         Beh::RespawnAnchor => anchor_use_without_item(rs, l, st, pos),
+        Beh::SweetBerry => sweet_berry_use_without_item(rs, l, st, pos, rng),
+        Beh::GrowHead | Beh::GrowBody => cave_vines_use_without_item(rs, l, st, pos, rng),
         _ => Res::Pass,
     }
 }
@@ -694,6 +705,52 @@ fn anchor_use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPo
             crate::game::explosion::ExplosionKind::Block,
         );
     }
+    Res::swing()
+}
+
+/// `SweetBerryBushBlock.useItemOn`: bone meal on age < 3 falls through to item use instead of harvesting.
+fn sweet_berry_use_item(st: u16, ctx: &UseCtx) -> Res {
+    if geti(st, Pr::Age) < 3 && ctx.item == t().bone_meal {
+        Res::Pass
+    } else {
+        Res::TryEmptyHand
+    }
+}
+
+/// `SweetBerryBushBlock.useWithoutItem`: harvest berries at age 2 (1-2) or age 3 (2-3) and reset to age 1.
+fn sweet_berry_use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut Rng) -> Res {
+    let age = geti(st, Pr::Age);
+    if age <= 1 {
+        return Res::Pass;
+    }
+    let t = t();
+    let count = (if age == 3 { 2 } else { 1 }) + rng.next_int(2);
+    if t.sweet_berries != 0 {
+        l.pop_resource(pos, t.sweet_berries, count);
+    }
+    let pitch = 0.8 + rng.next_float() * 0.4;
+    l.sound("block.sweet_berry_bush.pick_berries", pos, 1.0, pitch, CAT_BLOCKS, false);
+    let ns = seti(st, Pr::Age, 1);
+    engine::set_block(rs, l, pos, ns, fl::CLIENTS, UPDATE_LIMIT);
+    l.game_event(super::sculk::GameEvent::BlockChange, pos, ns);
+    Res::swing()
+}
+
+/// `CaveVines.use`: harvest 1 glow berry when `berries=true` on `cave_vines` or `cave_vines_plant`.
+fn cave_vines_use_without_item<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, rng: &mut Rng) -> Res {
+    let t = t();
+    let blk = block_of(st);
+    if (blk != t.cave_vines && blk != t.cave_vines_plant) || !getb(st, Pr::Berries) {
+        return Res::Pass;
+    }
+    if t.glow_berries != 0 {
+        l.pop_resource(pos, t.glow_berries, 1);
+    }
+    let pitch = 0.8 + rng.next_float() * 0.4;
+    l.sound("block.cave_vines.pick_berries", pos, 1.0, pitch, CAT_BLOCKS, false);
+    let ns = setb(st, Pr::Berries, false);
+    engine::set_block(rs, l, pos, ns, fl::CLIENTS, UPDATE_LIMIT);
+    l.game_event(super::sculk::GameEvent::BlockChange, pos, ns);
     Res::swing()
 }
 

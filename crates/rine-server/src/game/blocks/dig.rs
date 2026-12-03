@@ -104,10 +104,16 @@ pub(crate) fn within_block_reach(g: &Game, p: &Player, pos: BlockPos) -> bool {
     aabb_dist_sq(player_eye(g, p), bmin, bmax) < max_range * max_range
 }
 
-/// Vanilla `WorldBorder.isWithinBounds(BlockPos)`.
+/// Vanilla `WorldBorder.isWithinBounds(BlockPos)` in Overworld.
 #[inline]
 pub(crate) fn within_world_border(g: &Game, pos: BlockPos) -> bool {
-    let (min_x, max_x, min_z, max_z) = g.cs.world.border.bounds_at(g.tick);
+    within_world_border_in(g, rine_world::DimensionId::Overworld, pos)
+}
+
+/// Vanilla `WorldBorder.isWithinBounds(BlockPos)` for `dim`.
+#[inline]
+pub(crate) fn within_world_border_in(g: &Game, dim: rine_world::DimensionId, pos: BlockPos) -> bool {
+    let (min_x, max_x, min_z, max_z) = g.cs.world.border_of(dim).bounds_at(g.tick);
     let x = pos.x as f64;
     let z = pos.z as f64;
     x >= min_x && x < max_x && z >= min_z && z < max_z
@@ -474,7 +480,7 @@ pub fn dig_tick(g: &mut Game) {
 pub fn player_action(g: &mut Game, slot: usize, action: i32, pos: BlockPos, dir: u8, seq: i32) {
     let tick = g.tick;
     let Some((gm, dim, in_reach, in_border)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
-        (p.gamemode, p.dim, within_block_reach(g, p, pos), within_world_border(g, pos))
+        (p.gamemode, p.dim, within_block_reach(g, p, pos), within_world_border_in(g, p.dim, pos))
     }) else {
         return;
     };
