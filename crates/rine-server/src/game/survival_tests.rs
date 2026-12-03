@@ -1032,4 +1032,53 @@ mod combat_batch1_tests {
         assert_eq!(g.player(slot).unwrap().inv.slots[36].count, 2, "useOn launch must consume 1 firework");
         assert!(g.entities.list.len() > before_count, "useOn on ground must spawn vertical FireworkRocketEntity");
     }
+
+    #[test]
+    fn undead_sunburn_and_player_fire_extinguished_in_daytime_rain() {
+        let mut g = crate::game::redstone::game_tests::setup("rain-extinguish");
+        let stone = rine_data::get().blocks.default_state("minecraft:stone");
+        let cp = rine_world::ChunkPos::new(0, 0);
+        g.world.ensure_chunk(cp, 0);
+        let plains = rine_data::get().registries.synced("minecraft:worldgen/biome").id("minecraft:plains").unwrap() as u8;
+        if let Some(cs) = g.world.chunks.get_mut(&cp) { cs.chunk.fill_biome(plains); }
+        for x in 0..16 {
+            for z in 0..16 {
+                g.world.set_block(BlockPos::new(x, 63, z), stone);
+                for y in 64..90 { g.world.set_block(BlockPos::new(x, y, z), 0); }
+            }
+        }
+        g.day_time = 6000;
+        g.cs.world.difficulty = Some(2);
+        let pslot = crate::game::redstone::game_tests::add_test_player(&mut g, "RainTest", [8.5, 64.0, 8.5]);
+        let zty = rine_data::get().entities.id("zombie").unwrap() as u16;
+        let zeid = crate::game::entity::spawn_mob(&mut g, zty, [6.5, 64.0, 6.5]);
+
+        // 1. Clear daytime sky: zombie catches fire.
+        g.cs.world.weather.raining = false;
+        g.cs.world.weather.rain_level = 0.0;
+        let mut burned = false;
+        for _ in 0..200 {
+            g.do_tick();
+            if let Some(e) = g.entities.get(zeid) {
+                if let crate::game::entity::Kind::Mob(m) = &e.kind {
+                    if m.fire_ticks > 0 { burned = true; break; }
+                }
+            }
+        }
+        assert!(burned, "zombie must catch fire in clear daytime Overworld sun");
+
+        // 2. Rain starts: both burning zombie and burning player extinguish and zombie does not reignite.
+        g.cs.world.weather.raining = true;
+        g.cs.world.weather.rain_level = 1.0;
+        g.player(pslot).unwrap().fire_ticks = 120;
+        for _ in 0..40 {
+            g.do_tick();
+            assert_eq!(g.player(pslot).unwrap().fire_ticks, 0, "rain must extinguish burning player");
+            if let Some(e) = g.entities.get(zeid) {
+                if let crate::game::entity::Kind::Mob(m) = &e.kind {
+                    assert_eq!(m.fire_ticks, 0, "daytime rain must extinguish and prevent undead sunburn");
+                }
+            }
+        }
+    }
 }

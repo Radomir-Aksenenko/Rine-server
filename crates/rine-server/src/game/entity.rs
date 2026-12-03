@@ -1136,7 +1136,7 @@ pub fn tick(g: &mut Game) {
         mob_griefing: g.rules.bool_at(super::cmd::rules::IDX_MOB_GRIEFING),
         in_nether: false,
         dim: rine_world::DimensionId::Overworld,
-        raining: g.cs.world.weather.raining,
+        raining: g.cs.world.weather.is_raining() || g.cs.world.weather.raining,
         has_rider: false,
     };
     let ent_meta = &g.ent_meta;

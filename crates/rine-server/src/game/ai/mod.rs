@@ -917,10 +917,10 @@ pub(crate) fn block_friction(block_id: u16) -> f32 {
 }
 
 #[inline]
-fn is_daytime(day_time: i64) -> bool {
-    let t = day_time.rem_euclid(24000);
-    t < 12000 || t >= 23460
-}
+fn is_daytime(day_time: i64) -> bool { let t = day_time.rem_euclid(24000); t < 12542 || t >= 23460 }
+
+#[inline]
+fn powder_snow_state() -> u16 { static ST: OnceLock<u16> = OnceLock::new(); *ST.get_or_init(|| rine_data::get().blocks.default_state("minecraft:powder_snow")) }
 
 #[inline]
 fn move_relative(vel: &mut [f64; 3], speed: f32, xxa: f32, zza: f32, y_rot: f32) {
@@ -1190,33 +1190,25 @@ pub fn tick_mob(
         mob.fire_ticks = 300;
         if !invulnerable && rules.fire_damage && tick % 10 == 0 {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 4.0, "lava", None, None, tick);
-            if hr.took_full {
-                out.hurt_event = Some("lava");
-            }
-            if hr.died {
-                out.died = true;
-                return out;
-            }
+            if hr.took_full { out.hurt_event = Some("lava"); }
+            if hr.died { out.died = true; return out; }
         }
     }
-    if mob.in_water && mob.fire_ticks > 0 {
-        mob.fire_ticks = 0;
-    }
-    let is_day = is_daytime(day_time);
-    let sun_eligible = if mob_name == "zombie_nautilus" {
-        mob.behavior.nautilus_burns_in_sun(equip::has_sun_helmet(mob.equip.as_deref()), rules.has_rider)
-    } else {
-        prof.burns_in_sun
+    let (is_day, raining_ow) = (is_daytime(day_time), rules.raining && rules.dim == rine_world::DimensionId::Overworld);
+    let in_rain = raining_ow && {
+        let ty_top = (pos[1] + height).floor() as i32;
+        (cache.can_see_sky(bx, by, bz) && systems::fishing::is_raining_at(true, cache.biome_at(bx, by, bz), by, true))
+            || (ty_top != by && cache.can_see_sky(bx, ty_top, bz) && systems::fishing::is_raining_at(true, cache.biome_at(bx, ty_top, bz), ty_top, true))
     };
-    if sun_eligible && is_day && !mob.in_water && cache.can_see_sky(bx, (pos[1] + eye_height as f64).floor() as i32, bz) {
+    let ps_st = powder_snow_state();
+    let in_powder_snow = ps_st != 0 && cache.get_block(bx, by, bz) == ps_st;
+    // Vanilla `Entity.baseTick` + `Mob.isSunBurnTick` + `WeatherAttributes.RAIN`:
+    if (mob.in_water || in_rain || in_powder_snow) && mob.fire_ticks > 0 { mob.fire_ticks = 0; }
+    let sun_eligible = if mob_name == "zombie_nautilus" { mob.behavior.nautilus_burns_in_sun(equip::has_sun_helmet(mob.equip.as_deref()), rules.has_rider) } else { prof.burns_in_sun };
+    if sun_eligible && rules.dim == rine_world::DimensionId::Overworld && is_day && !raining_ow && !mob.in_water && !in_rain && !in_powder_snow && cache.can_see_sky(bx, (pos[1] + eye_height as f64).floor() as i32, bz) {
         if next_f32(&mut mob.rng) * 30.0 < 1.2 {
-            // Exact vanilla `Mob.burnUndead`: head slot blocks sun and takes 0..=1 durability wear
             if equip::has_sun_helmet(mob.equip.as_deref()) {
-                if let Some(eq) = mob.equip.as_deref_mut() {
-                    if let Some(ev) = equip::wear_sun_helmet(eq, &mut mob.rng) {
-                        out.entity_event = Some(ev);
-                    }
-                }
+                if let Some(ev) = mob.equip.as_deref_mut().and_then(|eq| equip::wear_sun_helmet(eq, &mut mob.rng)) { out.entity_event = Some(ev); }
             } else {
                 mob.fire_ticks = mob.fire_ticks.max(160);
             }
@@ -1226,13 +1218,8 @@ pub fn tick_mob(
         mob.fire_ticks -= 1;
         if !fire_immune && (mob.fire_ticks % 20) == 0 && !invulnerable && rules.fire_damage {
             let hr = hurt_mob(mob, *pos, vel, *on_ground, invulnerable, 1.0, "on_fire", None, None, tick);
-            if hr.took_full && out.hurt_event.is_none() {
-                out.hurt_event = Some("on_fire");
-            }
-            if hr.died {
-                out.died = true;
-                return out;
-            }
+            if hr.took_full && out.hurt_event.is_none() { out.hurt_event = Some("on_fire"); }
+            if hr.died { out.died = true; return out; }
         }
     }
     if prof.can_swim_only {
@@ -1418,7 +1405,7 @@ pub fn tick_mob(
     }
 
     // 5d. Deep species-specific behavior state machine (`MobBehavior::tick`)
-    let in_rain_or_snow = rules.raining && cache.can_see_sky(bx, by + 1, bz);
+    let in_rain_or_snow = raining_ow && cache.can_see_sky(bx, by + 1, bz);
     let player_standing_on_top = mob_name == "happy_ghast"
         && players.nearest(*pos, 5.0).is_some_and(|(p, _)| {
             p.pos[1] >= pos[1] + height - 0.3 && (p.pos[0] - pos[0]).abs() <= width * 0.6 && (p.pos[2] - pos[2]).abs() <= width * 0.6
@@ -1488,7 +1475,7 @@ pub fn tick_mob(
     let creaking_frozen = prof.archetype == MobArchetype::Creaking && players.any_looking_at(*pos, 32.0);
     let armadillo_rolled = mob_name == "armadillo" && mob.armadillo_state == 2;
     if !mob.no_ai && !mob.sitting && !is_trading && !creaking_frozen && !armadillo_rolled && !bout.skip_goals && !(prof.archetype == MobArchetype::WitherBoss && mob.wither_invuln() > 0) {
-        mob.nav.avoid_sun = prof.burns_in_sun && is_day && !equip::has_sun_helmet(mob.equip.as_deref());
+        mob.nav.avoid_sun = prof.burns_in_sun && is_day && !raining_ow && !equip::has_sun_helmet(mob.equip.as_deref());
         let (weapon_dmg_bonus, _, _) = equip::mainhand_attack_bonus(mob.equip.as_deref());
         let (bow_power, _, _) = equip::bow_enchants(mob.equip.as_deref());
         let bow_power_bonus = if bow_power > 0 { 0.5 * (bow_power as f32) + 0.5 } else { 0.0 };

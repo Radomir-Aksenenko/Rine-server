@@ -1502,7 +1502,15 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
 
     // Fire ticks & extinguishment (`Entity.baseTick` + `BaseFireBlock` + `LavaFluid` + `PowderSnowBlock`)
     if gm != 3 {
-        let in_water_or_snow = probe.feet_in_water || probe.eye_in_water || in_powder_snow;
+        let rain_active = dim == rine_world::DimensionId::Overworld
+            && (g.cs.world.weather.is_raining() || g.cs.world.weather.raining);
+        let in_rain = rain_active && {
+            let (bx, by, bz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32);
+            let top_y = (pos[1] + 1.8).floor() as i32;
+            g.world.is_raining_at(rine_protocol::BlockPos::new(bx, by, bz), true)
+                || (top_y != by && g.world.is_raining_at(rine_protocol::BlockPos::new(bx, top_y, bz), true))
+        };
+        let in_water_or_snow = probe.feet_in_water || probe.eye_in_water || in_powder_snow || in_rain;
         let mut fire_burn_hit = false;
         let mut fire_flag_changed = false;
         let burn_mult = g
