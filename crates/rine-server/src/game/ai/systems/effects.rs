@@ -709,10 +709,10 @@ pub fn apply_all_fx<H: EffectHost>(h: &mut H, fx: EntityFx, spatial_grid: &MobSp
     }
     for (midx, dmg, kind, arrow_eid, owner_eid, pos, vel) in fx.arrow_hits_mob {
         if !super::effects_extra::handle_arrow_deflect_or_dodge(h, midx, arrow_eid, kind, pos, vel) {
-            let veid = h.entities().list.get(midx).map_or(0, |e| e.eid);
+            let (veid, vty) = h.entities().list.get(midx).map_or((0, 0), |e| (e.eid, e.ty));
             if hurt_mob_by_idx(h, midx, dmg, crate::game::projectile::arrow_damage_cause(kind), owner_eid, Some(pos)) {
                 if owner_eid != 0 {
-                    h.on_player_hurt_mob_proj(owner_eid, kind, dmg);
+                    h.on_player_hurt_mob_proj(owner_eid, vty, kind, dmg);
                 }
                 if owner_eid != 0 && veid != 0 {
                     trigger_mob_thorns(h, veid, owner_eid);

@@ -718,8 +718,22 @@ pub fn random_ticks_dim(
     });
 }
 
-/// Block events (pistons, note blocks), entities on pressure plates and
-/// the block entity tickers (moving pistons, daylight detectors) across all dimensions.
+/// Vanilla `ServerLevel.runBlockEvents`: executes queued block events (pistons, note blocks, etc.)
+/// after scheduled/fluid/random ticks and before entity & block-entity ticks.
+pub fn tick_block_events(g: &mut Game) {
+    process(g);
+    for dim in rine_world::DimensionId::ALL {
+        if dim != rine_world::DimensionId::Overworld && g.dim_world(dim).chunks.is_empty() {
+            continue;
+        }
+        with_engine_dim(g, dim, None, |rs, l| {
+            engine::run_block_events(rs, l);
+        });
+    }
+}
+
+/// Entities on pressure plates and block entity tickers (moving pistons, daylight detectors,
+/// conduits, bells, beehives, creaking hearts, sculk catalysts) across all dimensions.
 pub fn tick_late(g: &mut Game) {
     process(g);
     let inside = entities_on_plates(g);
@@ -728,7 +742,6 @@ pub fn tick_late(g: &mut Game) {
             continue;
         }
         with_engine_dim(g, dim, None, |rs, l| {
-            engine::run_block_events(rs, l);
             for &p in &inside[di] {
                 engine::entity_inside(rs, l, p);
             }

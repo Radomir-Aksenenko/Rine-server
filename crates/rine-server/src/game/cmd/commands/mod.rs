@@ -88,15 +88,43 @@ pub struct States {
     pub datapack: crate::game::cmd::datapack_store::DatapackStore,
 }
 
-/// Change a player's game mode (state, abilities, tab list), no message.
+/// Change a player's game mode (state, abilities, creative reach modifiers, tab list), no message.
 pub fn apply_gamemode(g: &mut Game, slot: usize, gm: u8) {
-    let Some(p) = g.player(slot) else { return };
-    p.gamemode = gm;
-    p.flying = false;
-    p.send(out::game_event(3, gm as f32));
-    let ab = p.abilities_packet();
-    p.send(ab);
-    let uuid = p.uuid;
+    let Some((eid, uuid)) = g.player(slot).map(|p| {
+        p.gamemode = gm;
+        p.flying = false;
+        p.send(out::game_event(3, gm as f32));
+        let ab = p.abilities_packet();
+        p.send(ab);
+        (p.eid, p.uuid)
+    }) else { return };
+    // Vanilla `ServerPlayer` creative reach attribute modifiers (`+0.5` block, `+2.0` entity).
+    let blk_amt = (gm == 1).then_some(0.5);
+    let ent_amt = (gm == 1).then_some(2.0);
+    let blk_chg = g.cs.effect.set_transient_mod(
+        eid,
+        crate::game::blocks::dig::ATTR_BLOCK_INTERACTION_RANGE,
+        "minecraft:creative_mode_block_range",
+        blk_amt,
+        0,
+    );
+    let ent_chg = g.cs.effect.set_transient_mod(
+        eid,
+        crate::game::blocks::dig::ATTR_ENTITY_INTERACTION_RANGE,
+        "minecraft:creative_mode_entity_range",
+        ent_amt,
+        0,
+    );
+    if blk_chg {
+        if let Some(f) = g.cs.effect.attr_frame(eid, crate::game::blocks::dig::ATTR_BLOCK_INTERACTION_RANGE) {
+            if let Some(p) = g.player(slot) { p.out.push(f); }
+        }
+    }
+    if ent_chg {
+        if let Some(f) = g.cs.effect.attr_frame(eid, crate::game::blocks::dig::ATTR_ENTITY_INTERACTION_RANGE) {
+            if let Some(p) = g.player(slot) { p.out.push(f); }
+        }
+    }
     let f = out::frame(out::info_gamemode(uuid, gm as i32));
     g.broadcast.push(f);
 }

@@ -38,6 +38,15 @@ pub const BACKLOG_SOFT: usize = 1 << 20;
 const PLAYER_RANGE: i32 = 32;
 const MAX_OFFSET_R: i32 = 32;
 
+#[inline]
+fn scale_range(chunks: i32, pct: u32) -> i32 {
+    if pct == 100 {
+        chunks
+    } else {
+        (((chunks.max(1) as u64) * (pct as u64)) / 100).max(1) as i32
+    }
+}
+
 fn lagging(p: &Player) -> bool {
     p.backlog.load(Ordering::Relaxed) > BACKLOG_SOFT
 }
@@ -116,6 +125,7 @@ pub fn spawn_fresh(g: &mut Game) {
     }
     let mut fresh = std::mem::take(&mut g.entities.fresh);
     fresh.truncate(FRESH_SCAN);
+    let broadcast_pct = g.shared.config.clamped_entity_broadcast_range_percentage();
     let Game { entities, players, .. } = g;
     for eid in fresh {
         let Some(i) = entities.slot_of(eid) else { continue };
@@ -125,7 +135,7 @@ pub fn spawn_fresh(g: &mut Game) {
         }
         let c = e.chunk();
         let edim = e.dim;
-        let range = e.track_range();
+        let range = scale_range(e.track_range(), broadcast_pct);
         let mut encoded: Option<Bytes> = None;
         for p in players.iter_mut().flatten() {
             if p.dim != edim || p.tracked.contains(&eid) || p.tracked.len() >= MAX_TRACKED || p.spawned_tick >= SPAWN_PER_TICK || lagging(p) {
@@ -449,6 +459,8 @@ pub fn tick(g: &mut Game) {
     let has_extra = !extra_ref.is_empty();
 
     // ---- 3. per-viewer pass (sequential below 128 players to avoid rayon barrier jitter)
+    let broadcast_pct = g.shared.config.clamped_entity_broadcast_range_percentage();
+    let player_range = scale_range(PLAYER_RANGE, broadcast_pct);
     let step_viewer = |p: &mut Player| {
         let mut despawn: Vec<i32> = Vec::new();
         // removed entities
@@ -472,11 +484,11 @@ pub fn tick(g: &mut Game) {
             if !p.tracked.is_empty() {
                 p.tracked.retain(|&e| {
                     let at = match player_chunk.get(&e) {
-                        Some(&(edim, pc, _)) if edim == pdim => Some((pc, PLAYER_RANGE)),
+                        Some(&(edim, pc, _)) if edim == pdim => Some((pc, player_range)),
                         Some(_) => None,
                         None => ents.slot_of(e).and_then(|i| {
                             let en = &ents.list[i];
-                            (en.dim == pdim).then(|| (en.chunk(), en.track_range()))
+                            (en.dim == pdim).then(|| (en.chunk(), scale_range(en.track_range(), broadcast_pct)))
                         }),
                     };
                     let keep = matches!(at, Some((q, r)) if in_view(q, c, view, r) && loaded.contains(&q));
@@ -490,17 +502,17 @@ pub fn tick(g: &mut Game) {
                 // players first: they are few and never count against the entity cap
                 if player_chunk.len() <= 64 {
                     for (&e, &(edim, pc, idx)) in player_chunk.iter() {
-                        if edim != pdim || e == p.eid || p.tracked.contains(&e) || !in_view(pc, c, view, PLAYER_RANGE) || !loaded.contains(&pc) {
+                        if edim != pdim || e == p.eid || p.tracked.contains(&e) || !in_view(pc, c, view, player_range) || !loaded.contains(&pc) {
                             continue;
                         }
                         p.out.push(player_snaps_ref[idx as usize].get_frame().clone());
                         p.tracked.insert(e);
                     }
                 } else {
-                    let p_offs = offsets(view.min(PLAYER_RANGE));
+                    let p_offs = offsets(view.min(player_range));
                     if player_grid_ref.len() < p_offs.len() {
                         for (&(gdim, q), list) in player_grid_ref {
-                            if gdim != pdim || !in_view(q, c, view, PLAYER_RANGE) || !loaded.contains(&q) {
+                            if gdim != pdim || !in_view(q, c, view, player_range) || !loaded.contains(&q) {
                                 continue;
                             }
                             p.out.reserve(list.len());
@@ -559,7 +571,7 @@ pub fn tick(g: &mut Game) {
                                     continue;
                                 }
                                 let ca = en.chunk();
-                                if !in_view(ca, c, view, en.track_range()) || !loaded.contains(&ca) {
+                                if !in_view(ca, c, view, scale_range(en.track_range(), broadcast_pct)) || !loaded.contains(&ca) {
                                     continue;
                                 }
                                 p.out.push(spawn_cache_ref.get_or_encode(ents, en));

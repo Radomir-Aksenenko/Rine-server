@@ -89,7 +89,7 @@ pub trait EffectHost {
     fn player_pos_in_dim_if_vulnerable(&self, slot: usize, dim: rine_world::DimensionId) -> Option<[f64; 3]>;
     fn spawn_lightning_bolt(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], visual_only: bool) -> i32;
     fn spawn_mob_in_dim(&mut self, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3]) -> i32;
-    fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, kind: crate::game::projectile::ArrowKind, dmg: f32);
+    fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, target_ty: u16, kind: crate::game::projectile::ArrowKind, dmg: f32);
     fn on_projectile_block_hit(&mut self, dim: rine_world::DimensionId, pos: BlockPos, face: u8, hit_pos: [f64; 3], is_arrow: bool) -> bool;
     fn send_near_dim(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], range: f64, frame: &bytes::Bytes);
     /// Chunk `inhabited_time` for Vanilla `DifficultyInstance` regional difficulty.

@@ -1031,7 +1031,19 @@ impl Game {
         self.flush_adv(slot, c);
     }
 
-    pub fn check_proj_hurt_mob_advancements(&mut self, owner_eid: i32, kind: super::projectile::ArrowKind, dmg: f32) {
+    pub fn check_started_riding_advancements(&mut self, slot: usize, vehicle_ty: u16) {
+        let Some((dim_id, pos)) = self.players.get(slot).and_then(|o| o.as_ref()).filter(|p| p.gamemode != 3).map(|p| (p.dim as u8, p.pos)) else { return };
+        let ctx = crate::advancements::PlayerLocationCtx {
+            dim: dim_id,
+            pos,
+            vehicle_ty: Some(vehicle_ty),
+            ..Default::default()
+        };
+        let completed = self.player(slot).map_or_else(Vec::new, |p| p.advancements.on_started_riding(&ctx));
+        self.flush_adv(slot, completed);
+    }
+
+    pub fn check_proj_hurt_mob_advancements(&mut self, owner_eid: i32, target_ty: u16, kind: super::projectile::ArrowKind, dmg: f32) {
         if let Some(&slot) = self.by_eid.get(&owner_eid) {
             let ename = match kind {
                 super::projectile::ArrowKind::Normal | super::projectile::ArrowKind::Tipped(_) => "arrow",
@@ -1039,7 +1051,7 @@ impl Game {
                 super::projectile::ArrowKind::Trident => "trident",
             };
             if let Some(ty) = rine_data::get().entities.id(ename) {
-                self.check_player_hurt_entity_advancements(slot, ty as u16, true, dmg, false);
+                self.check_player_hurt_entity_target_advancements(slot, Some(target_ty), ty as u16, true, dmg, false);
             }
         }
     }
@@ -1438,8 +1450,12 @@ pub fn interact_vehicle(g: &mut Game, slot: usize, inv_slot: usize, eid: i32, ey
         }
         _ => {}
     }
+    let vty = g.entities.get(eid).map(|e| e.ty);
     let players = &g.players;
-    super::entity::ai::systems::effects::mount_entity(&mut g.entities, |id| players.iter().flatten().any(|p| p.eid == id), peid, eid);
+    let mounted = super::entity::ai::systems::effects::mount_entity(&mut g.entities, |id| players.iter().flatten().any(|p| p.eid == id), peid, eid);
+    if mounted {
+        if let Some(ty) = vty { g.check_started_riding_advancements(slot, ty); }
+    }
     true
 }
 

@@ -532,7 +532,7 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn player_pos_in_dim_if_vulnerable(&self, slot: usize, dim: rine_world::DimensionId) -> Option<[f64; 3]> { self.players.get(slot)?.as_ref().and_then(|p| (p.dim == dim && !p.dead && p.gamemode != 1 && p.gamemode != 3).then_some(p.pos)) }
     #[inline] fn spawn_lightning_bolt(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], visual_only: bool) -> i32 { super::cmd::commands::world::spawn_lightning_bolt(self, dim, pos, visual_only) }
     #[inline] fn spawn_mob_in_dim(&mut self, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3]) -> i32 { spawn_mob_in(self, dim, ty, pos) }
-    #[inline] fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, kind: super::projectile::ArrowKind, dmg: f32) { self.check_proj_hurt_mob_advancements(owner_eid, kind, dmg); }
+    #[inline] fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, target_ty: u16, kind: super::projectile::ArrowKind, dmg: f32) { self.check_proj_hurt_mob_advancements(owner_eid, target_ty, kind, dmg); }
     #[inline] fn on_projectile_block_hit(&mut self, dim: rine_world::DimensionId, pos: BlockPos, face: u8, hit_pos: [f64; 3], is_arrow: bool) -> bool { super::redstone::on_projectile_block_hit_dim(self, dim, pos, face, hit_pos, is_arrow) }
     #[inline] fn send_near_dim(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], range: f64, frame: &bytes::Bytes) { super::track::send_near_dim(self, dim, pos, range, None, frame); }
     #[inline] fn chunk_inhabited_time(&self, dim: rine_world::DimensionId, x: i32, z: i32) -> i64 { self.dim_world(dim).chunks.get(&rine_world::ChunkPos::of_block(x, z)).map_or(0, |s| s.chunk.inhabited_time) }

@@ -1725,6 +1725,7 @@ fn beacon_tick(g: &mut Game, st: &mut State) {
     let mut activated: Vec<(DimPos, i32)> = Vec::new();
     let mut deactivated: Vec<DimPos> = Vec::new();
     let mut viewer_diffs: Vec<(DimPos, beacon::ViewerDiff)> = Vec::new();
+    let mut sync_beacons: Vec<(DimPos, Beacon)> = Vec::new();
 
     for (&dp @ (dim, pos), b) in st.beacons.iter_mut() {
         let w = g.dim_world(dim);
@@ -1753,6 +1754,9 @@ fn beacon_tick(g: &mut Game, st: &mut State) {
         }
         if out.changed {
             st_dirty.push(dp);
+        }
+        if out.changed || out.activated || out.deactivated {
+            sync_beacons.push((dp, b.clone()));
         }
         if let Some(diff) = b.take_viewer_diff() {
             st_dirty.push(dp);
@@ -1815,6 +1819,9 @@ fn beacon_tick(g: &mut Game, st: &mut State) {
                 }
             }
         }
+    }
+    for (dp, b) in sync_beacons {
+        beacon::broadcast_block_entity_data(g, dp.0, dp.1, &b);
     }
     for (dim, pos) in ambient_sounds {
         super::track::sound_near_dim(
@@ -1944,11 +1951,11 @@ pub fn set_beacon(g: &mut Game, slot: usize, primary: Option<i32>, secondary: Op
         super::cmd::commands::players::disconnect(g, slot, &rine_protocol::text::Text::key("multiplayer.disconnect.generic"));
         return;
     }
-    let (play_select, diff) = {
+    let (play_select, diff, b_snap) = {
         let b = st.beacons.entry(dp).or_default();
         let play = b.set_effects(prim, sec);
         let diff = b.take_viewer_diff();
-        (play, diff)
+        (play, diff, b.clone())
     };
     let (new_sid, new_slot0) = if let Some(o) = st.open.get_mut(&slot) {
         o.grid[0].count -= 1;
@@ -1991,6 +1998,7 @@ pub fn set_beacon(g: &mut Game, slot: usize, primary: Option<i32>, secondary: Op
             None,
         );
     }
+    beacon::broadcast_block_entity_data(g, bdim, pos, &b_snap);
 }
 
 /// A block was removed in Overworld: drop its container contents and close open windows.

@@ -649,12 +649,33 @@ mod tests {
         assert_eq!(hop_after[0].count, 4, "hopper must not push stone into jukebox");
         assert!(hop_after[1].is_empty(), "hopper must push music_disc_5 into jukebox");
 
-        // 5. Hopper below pulls music_disc_5 out of jukebox, clears has_record, stops playing.
+        // 5. Vanilla `JukeboxBlock.ownSignal = 15` while playing locks a hopper placed directly
+        //    below (`enabled=false`); once playback ends (signal drops to 0), the hopper unlocks
+        //    and pulls music_disc_5, clearing has_record.
         g.world.set_block(hop_in, 0);
         containers::block_removed(&mut g, hop_in, hop_st);
         let hop_out = o.offset(0, -1, 0);
         g.world.set_block(hop_out, hop_st);
         for _ in 0..4 {
+            g.do_tick();
+        }
+        assert!(has_record_state(g.world.get_block(o.x, o.y, o.z)), "hopper below playing jukebox must stay locked by signal 15");
+        // Reload chunk with ticks_since_song_started past song length so playback ends cleanly.
+        let snap = blockinv::snapshot_and_forget_chunk(base_cp);
+        if let Some(cs) = g.world.chunks.get_mut(&base_cp) {
+            blockinv::apply_chunk_snapshot(&mut cs.chunk, &snap);
+            for be in &mut cs.chunk.block_entities {
+                if be.x == (o.x & 15) as u8 && be.y == o.y as i16 && be.z == (o.z & 15) as u8 {
+                    if let Some(Tag::Compound(fields)) = be.nbt.as_mut() {
+                        for (k, v) in fields.iter_mut() {
+                            if k == "ticks_since_song_started" { *v = Tag::Long(3578); }
+                        }
+                    }
+                }
+            }
+        }
+        blockinv::chunk_loaded(&mut g, base_cp);
+        for _ in 0..12 {
             g.do_tick();
         }
         assert!(!has_record_state(g.world.get_block(o.x, o.y, o.z)));

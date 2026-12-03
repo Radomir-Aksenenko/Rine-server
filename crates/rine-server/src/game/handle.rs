@@ -411,6 +411,15 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             for _ in 0..4 {
                 lines.push(r.string(384)?.to_string());
             }
+            if lines.len() == 4 {
+                if let Some(tf) = g.net.as_ref().and_then(|n| n.text_filter()) {
+                    let arr: [String; 4] = [lines[0].clone(), lines[1].clone(), lines[2].clone(), lines[3].clone()];
+                    let filtered = tf.filter_sign_lines(&arr);
+                    for (dst, f) in lines.iter_mut().zip(filtered.iter()) {
+                        *dst = f.for_viewer(true).unwrap_or_default();
+                    }
+                }
+            }
             let side = r.varint()?;
             super::blocks::signs::handle_update(g, slot, pos, lines, side);
         }
@@ -425,11 +434,17 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             for _ in 0..n_pages {
                 pages.push(r.string(super::blocks::lectern::MAX_PAGE_EDIT_LENGTH)?.to_string());
             }
-            let title = if r.bool()? {
+            let mut title = if r.bool()? {
                 Some(r.string(super::blocks::lectern::MAX_TITLE_LENGTH)?.to_string())
             } else {
                 None
             };
+            if let Some(tf) = g.net.as_ref().and_then(|n| n.text_filter()) {
+                pages = tf.filter_book_pages(&pages).into_iter().map(|f| f.for_viewer(true).unwrap_or_default()).collect();
+                if let Some(ref mut t) = title {
+                    *t = tf.filter_item_name(t).for_viewer(true).unwrap_or_default();
+                }
+            }
             handle_edit_book(g, slot, book_slot, &pages, title.as_deref());
         }
         S_SET_CARRIED_ITEM => {
@@ -528,7 +543,12 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_RENAME_ITEM => {
             let name = r.string(32767)?;
-            super::containers::rename_item(g, slot, name);
+            let filtered = g
+                .net
+                .as_ref()
+                .and_then(|n| n.text_filter())
+                .map(|tf| tf.filter_item_name(name).for_viewer(true).unwrap_or_default());
+            super::containers::rename_item(g, slot, filtered.as_deref().unwrap_or(name));
         }
         S_SET_BEACON => {
             let primary = if r.bool()? { Some(r.varint()?) } else { None };
@@ -1068,6 +1088,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 p.info.locale = lang;
                 p.info.view_distance = vd;
                 p.info.chat_mode = chat;
+                p.net_session.set_chat_mode(chat);
                 p.info.chat_colors = colors;
                 p.info.skin_parts = skin;
                 p.info.main_hand = main_hand;

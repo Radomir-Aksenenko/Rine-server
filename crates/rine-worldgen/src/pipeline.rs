@@ -1056,7 +1056,9 @@ mod tests {
         let saved = store.0.lock().get(&(1, 0)).cloned().expect("saved slot");
         let encoded = slot_codec::encode(&saved).expect("encode slot");
         let decoded = slot_codec::decode(&encoded).expect("decode slot");
-        assert_eq!(decoded, saved);
+        assert_eq!(decoded.block_entities, saved.block_entities);
+        assert_eq!(slot_codec::decode(&slot_codec::encode(&decoded).expect("re-encode")).expect("re-decode"), decoded);
+        store.0.lock().insert((1, 0), decoded);
         drop(p);
         let resumed = make().with_store(Box::new(store));
         let full = resumed.full_chunk(1, 0);

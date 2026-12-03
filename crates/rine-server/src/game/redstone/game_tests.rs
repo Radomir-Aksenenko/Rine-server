@@ -336,8 +336,10 @@ fn game_crafter_end_to_end() {
     let cr_after = containers::block_items(cr_pos).unwrap();
     assert!(cr_after.iter().all(Stack::is_empty), "ingredients consumed");
 
-    // 5 ticks later still crafting=true; on the 6th tick crafting becomes false.
-    ticks(&mut g, 5);
+    // Vanilla `CrafterBlock.dispenseFrom` sets craftingTicksRemaining=6 in scheduled tick,
+    // then `CrafterBlockEntity.serverTick` decrements it to 5 in the same tick's BE phase:
+    // 4 ticks later still crafting=true (remaining=1); on the 5th tick it clears to false (0).
+    ticks(&mut g, 4);
     assert!(on(get_at(&g, cr_pos), P::Crafting), "still crafting on tick 5 of 6");
     ticks(&mut g, 1);
     assert!(!on(get_at(&g, cr_pos), P::Crafting), "crafting clears on tick 6");

@@ -546,7 +546,17 @@ impl Game {
             cmd::commands::world::disable_locator_bar(self);
         }
 
-        // 4. entities (items, TNT, falling blocks) + explosions + portals + End dragon fight
+        // 4a. Vanilla `ServerLevel.tick` order: scheduled/sculk/fluid/random ticks & block events before entities/BEs.
+        if runs {
+            redstone::tick_scheduled(self);
+            blocks::sculk::tick(self);
+            fluids::tick(self);
+            blocks::random::tick(self);
+            redstone::tick_block_events(self);
+        }
+        mark(5, &mut t);
+
+        // 4b. entities + explosions + portals + End dragon fight
         if runs {
             dimension::tick_chunk_times(self);
             cmd::commands::world::tick_thunder(self);
@@ -555,10 +565,12 @@ impl Game {
         }
         mark(1, &mut t);
 
+        // 4c. block entities (containers, spawners, signs, pistons, conduits, beehives) + survival + maps + dig
         super::game::containers::tick(self, runs);
         if runs {
             super::game::structures::tick(self);
             super::game::blocks::signs::tick(self);
+            redstone::tick_late(self);
         }
         super::game::survival::tick(self);
         self.tick_maps();
@@ -567,32 +579,16 @@ impl Game {
 
         // 5. chunk streaming (update per-dimension player anchors once per tick)
         self.sync_world_anchors();
-        for slot in 0..self.players.len() {
-            self.stream(slot);
-        }
+        for slot in 0..self.players.len() { self.stream(slot); }
         mark(3, &mut t);
 
-        // 6. movement + entity tracking
+        // 6. movement + entity tracking + dripleaf player tilt
         track::tick(self);
         entity::ai::wither::sync_boss_bars(&mut self.entities, &self.ent_meta, &mut self.players);
-        // players on dripleaf heads (`BigDripleafBlock.entityInside`)
-        if runs {
-            blocks::dripleaf::players_tilt(self);
-        }
+        if runs { blocks::dripleaf::players_tilt(self); }
         mark(4, &mut t);
 
-        // 7. scheduled block ticks (redstone), fluid ticks, random ticks, then block events,
-        // pressure plates and block entity tickers (pistons), then block
-        // changes this tick + acks. All of it stops under /tick freeze.
-        if runs {
-            redstone::tick_scheduled(self);
-            blocks::sculk::tick(self);
-            fluids::tick(self);
-            blocks::random::tick(self);
-            redstone::tick_late(self);
-        }
-
-        mark(5, &mut t);
+        // 7. settle block changes + relight + block_changed_ack
         self.settle_outputs();
         mark(6, &mut t);
 
@@ -1958,7 +1954,9 @@ impl Game {
         if let Some(pkt) = particle_pkt { track::send_near_dim(self, target_dim, pos, 32.0, None, &pkt); }
         if res.mount_mob {
             if let Some(peid) = self.player(slot).map(|p| p.eid) {
-                let _ = entity::ai::interact_mob::interact_mob_mount(&mut self.entities, peid, eid);
+                if entity::ai::interact_mob::interact_mob_mount(&mut self.entities, peid, eid) {
+                    self.check_started_riding_advancements(slot, target_ty);
+                }
             }
         }
         if res.leash_toggle {
