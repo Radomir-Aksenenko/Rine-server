@@ -1091,8 +1091,14 @@ pub fn encode_entity_chunk_nbt(pos: ChunkPos, entities: Vec<Tag>) -> Tag {
         .with("Entities", Tag::List(entities))
 }
 
-/// Extracts the `"Entities"` list from an Anvil entity chunk compound.
+/// Extracts the `"Entities"` list from an Anvil entity chunk compound,
+/// upgrading pre-26.3 entity chunks via `DataFixers::upgrade_entity_chunk_nbt`.
 pub fn decode_entity_chunk_nbt(tag: &Tag) -> Vec<Tag> {
+    if rine_world::saved::datafix::DataFixers::needs_upgrade(rine_world::saved::datafix::DataFixers::data_version(tag)) {
+        let mut upgraded = tag.clone();
+        rine_world::saved::datafix::DataFixers::upgrade_entity_chunk_nbt(&mut upgraded);
+        return upgraded.get_list("Entities").to_vec();
+    }
     tag.get_list("Entities").to_vec()
 }
 

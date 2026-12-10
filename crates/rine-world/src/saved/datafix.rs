@@ -95,20 +95,84 @@ impl DataFixers {
         if let Tag::Compound(entries) = root {
             if let Some((_, Tag::List(entities))) = entries.iter_mut().find(|(k, _)| k == "Entities") {
                 for ent in entities.iter_mut() {
-                    if let Tag::Compound(ef) = ent {
-                        if let Some((_, item)) = ef.iter_mut().find(|(k, _)| k == "Item") {
-                            upgrade_item_stack_nbt(item, from_ver);
-                        }
-                        if let Some((_, Tag::List(inv))) = ef.iter_mut().find(|(k, _)| k == "Inventory" || k == "Items") {
-                            for it in inv.iter_mut() {
-                                upgrade_item_stack_nbt(it, from_ver);
-                            }
-                        }
-                    }
+                    upgrade_entity_nbt(ent, from_ver, 0);
                 }
             }
             set_int_field(entries, "DataVersion", DATA_VERSION_26_3);
         }
+        true
+    }
+
+    /// Upgrades a legacy `playerdata/<uuid>.dat` NBT compound (`DataFixTypes.PLAYER`) to `DATA_VERSION_26_3`.
+    /// Migrates pre-1.16 numeric `Dimension`, pre-1.20.5 item `tag` -> `components`, and pre-1.21.5
+    /// `Inventory` armor/offhand slots (`100..=103`, `-106`) into 26.3 `equipment` (`PlayerEquipmentFix`).
+    pub fn upgrade_player_nbt(root: &mut Tag) -> bool {
+        let from_ver = Self::data_version(root);
+        if from_ver >= DATA_VERSION_26_3 {
+            return false;
+        }
+        let Tag::Compound(entries) = root else { return false };
+        let mut migrated_equipment: Vec<(String, Tag)> = Vec::new();
+        for (k, v) in entries.iter_mut() {
+            if k == "Dimension" {
+                if let Tag::Int(dim_i) = *v {
+                    let s = match dim_i {
+                        -1 => "minecraft:the_nether",
+                        1 => "minecraft:the_end",
+                        _ => "minecraft:overworld",
+                    };
+                    *v = Tag::String(s.into());
+                }
+            } else if k == "Inventory" {
+                if let Tag::List(items) = v {
+                    let mut kept = Vec::with_capacity(items.len());
+                    for mut it in items.drain(..) {
+                        upgrade_item_stack_nbt(&mut it, from_ver);
+                        if let Some(eq_slot) = legacy_player_equipment_slot(&it) {
+                            if let Tag::Compound(ref mut fields) = it {
+                                fields.retain(|(fk, _)| fk != "Slot");
+                            }
+                            migrated_equipment.push((eq_slot.to_string(), it));
+                        } else {
+                            kept.push(it);
+                        }
+                    }
+                    *items = kept;
+                }
+            } else if k == "EnderItems" {
+                if let Tag::List(items) = v {
+                    for it in items.iter_mut() {
+                        upgrade_item_stack_nbt(it, from_ver);
+                    }
+                }
+            } else if k == "equipment" {
+                if let Tag::Compound(eq_fields) = v {
+                    for (_, item) in eq_fields.iter_mut() {
+                        upgrade_item_stack_nbt(item, from_ver);
+                    }
+                }
+            } else if k == "SelectedItem" {
+                upgrade_item_stack_nbt(v, from_ver);
+            } else if k == "RootVehicle" {
+                if let Tag::Compound(rv) = v {
+                    if let Some((_, ent)) = rv.iter_mut().find(|(rk, _)| rk == "Entity") {
+                        upgrade_entity_nbt(ent, from_ver, 0);
+                    }
+                }
+            }
+        }
+        if !migrated_equipment.is_empty() {
+            if let Some((_, Tag::Compound(eq_fields))) = entries.iter_mut().find(|(k, _)| k == "equipment") {
+                for (ek, ev) in migrated_equipment {
+                    if !eq_fields.iter().any(|(k, _)| k == &ek) {
+                        eq_fields.push((ek, ev));
+                    }
+                }
+            } else {
+                entries.push(("equipment".to_string(), Tag::Compound(migrated_equipment)));
+            }
+        }
+        set_int_field(entries, "DataVersion", DATA_VERSION_26_3);
         true
     }
 
@@ -132,6 +196,95 @@ pub fn upgrade_item_stack_nbt(stack: &mut Tag, from_ver: i32) {
     upgrade_item_stack_nbt_in_place(stack, from_ver);
 }
 
+fn legacy_player_equipment_slot(item: &Tag) -> Option<&'static str> {
+    let slot = match item.get("Slot")? {
+        Tag::Byte(b) => i32::from(*b),
+        Tag::Short(s) => i32::from(*s),
+        Tag::Int(i) => *i,
+        _ => return None,
+    };
+    match slot {
+        100 => Some("feet"),
+        101 => Some("legs"),
+        102 => Some("chest"),
+        103 => Some("head"),
+        -106 => Some("offhand"),
+        _ => None,
+    }
+}
+
+fn upgrade_entity_nbt(ent: &mut Tag, from_ver: i32, depth: u8) {
+    if depth >= 16 {
+        return;
+    }
+    let Tag::Compound(ef) = ent else { return };
+    // Upgrade item stacks first so ThrownPotionSplitFix inspects canonical item IDs.
+    for (k, v) in ef.iter_mut() {
+        match k.as_str() {
+            "Item" => upgrade_item_stack_nbt(v, from_ver),
+            "Inventory" | "Items" | "ArmorItems" | "HandItems" => {
+                if let Tag::List(inv) = v {
+                    for it in inv.iter_mut() {
+                        upgrade_item_stack_nbt(it, from_ver);
+                    }
+                }
+            }
+            "equipment" => {
+                if let Tag::Compound(eq) = v {
+                    for (_, it) in eq.iter_mut() {
+                        upgrade_item_stack_nbt(it, from_ver);
+                    }
+                }
+            }
+            "Passengers" => {
+                if let Tag::List(passengers) = v {
+                    for p in passengers.iter_mut() {
+                        upgrade_entity_nbt(p, from_ver, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let potion_is_lingering = ef
+        .iter()
+        .find(|(k, _)| k == "Item")
+        .and_then(|(_, item)| item.get_str("id"))
+        .is_some_and(|s| s == "minecraft:lingering_potion" || s == "lingering_potion");
+    let boat_type = ef
+        .iter()
+        .find(|(k, _)| k == "Type")
+        .and_then(|(_, v)| match v {
+            Tag::String(s) => Some(s.clone()),
+            _ => None,
+        });
+    let mut consumed_boat_type = false;
+    if let Some((_, Tag::String(id))) = ef.iter_mut().find(|(k, _)| k == "id") {
+        let short = id.strip_prefix("minecraft:").unwrap_or(id.as_str());
+        if (short == "potion" || short == "ThrownPotion") && potion_is_lingering {
+            *id = "minecraft:lingering_potion".to_string();
+        } else if matches!(short, "Boat" | "boat" | "chest_boat") {
+            let chest = short == "chest_boat";
+            let wood = boat_type.as_deref().unwrap_or("oak");
+            *id = match (wood, chest) {
+                ("bamboo", false) => "minecraft:bamboo_raft".to_string(),
+                ("bamboo", true) => "minecraft:bamboo_chest_raft".to_string(),
+                (w, false) => format!("minecraft:{w}_boat"),
+                (w, true) => format!("minecraft:{w}_chest_boat"),
+            };
+            consumed_boat_type = boat_type.is_some();
+        } else {
+            let fixed = crate::legacy_datafix::fix_entity_id_ver(id);
+            if fixed != id.as_str() {
+                *id = fixed.to_string();
+            }
+        }
+    }
+    if consumed_boat_type {
+        ef.retain(|(k, _)| k != "Type");
+    }
+}
+
 fn set_int_field(entries: &mut Vec<(String, Tag)>, key: &str, val: i32) {
     if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == key) {
         *existing = Tag::Int(val);
@@ -150,6 +303,28 @@ impl FileFixerUpper {
     #[inline]
     pub const fn requires_file_fixing(level_data_version: i32) -> bool {
         level_data_version < FILE_FIXER_INTRODUCTION_VERSION
+    }
+
+    /// Detects whether `world_dir` is a pre-26.3 world layout and migrates it in-place if needed.
+    /// Returns `Ok(None)` with zero mutations for brand-new or already-26.3 worlds.
+    pub fn migrate_world_dir_if_needed(world_dir: &Path) -> std::io::Result<Option<UpgradeReport>> {
+        if !world_dir.is_dir() {
+            return Ok(None);
+        }
+        let level_path = world_dir.join("level.dat");
+        let needs_fix = if let Some(root) = crate::level::read_nbt_file(&level_path) {
+            Self::requires_file_fixing(DataFixers::data_version(&root))
+        } else {
+            !world_dir.join("dimensions").is_dir()
+                && (world_dir.join("region").is_dir()
+                    || world_dir.join("DIM-1").is_dir()
+                    || world_dir.join("DIM1").is_dir()
+                    || world_dir.join("playerdata").is_dir())
+        };
+        if !needs_fix {
+            return Ok(None);
+        }
+        Self::migrate_world_dir(world_dir).map(Some)
     }
 
     /// Migrates directory structure and splits legacy `level.dat` fields into 26.3 SavedData files.

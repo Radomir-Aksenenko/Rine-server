@@ -75,13 +75,13 @@ fn msg_keys(grant: bool, single: bool) -> (&'static str, &'static str, &'static 
 /// Players first (`EntityArgument.getPlayers`), then the advancement lookup.
 fn advancement(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let id = x.id("advancement").to_string();
+    let id = x.id("advancement")?.to_string();
     let target = lookup_adv(&id)?;
     let grant = action(x) == "grant";
     let reg = advancements::registry();
 
     if x.has("criterion") {
-        let crit_name = x.str("criterion").to_string();
+        let crit_name = x.str("criterion")?.to_string();
         let def = reg.get(target).ok_or_else(|| CmdError::tr("advancement.advancementNotFound", vec![Text::plain(id)]))?;
         let Some(cidx) = def.criteria_names.iter().position(|n| n == &crit_name) else {
             return Err(CmdError::tr("commands.advancement.criterionNotFound", vec![def.decorated_name(), Text::plain(crit_name)]));
@@ -671,7 +671,7 @@ fn collect_all_learnable_displays(g: &Game) -> Vec<(String, RecipeDisplayEntry)>
 
 fn recipe_give(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let id = x.id("recipe").to_string();
+    let id = x.id("recipe")?.to_string();
     let Some(display) = lookup_recipe_display(x.g, &id) else {
         return Err(CmdError::tr("recipe.notFound", vec![Text::plain(id)]));
     };
@@ -693,7 +693,7 @@ fn recipe_give(x: &mut Ctx) -> CmdResult<i32> {
 
 fn recipe_take(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let id = x.id("recipe").to_string();
+    let id = x.id("recipe")?.to_string();
     let Some(display) = lookup_recipe_display(x.g, &id) else {
         return Err(CmdError::tr("recipe.notFound", vec![Text::plain(id)]));
     };

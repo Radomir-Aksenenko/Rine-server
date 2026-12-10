@@ -1138,33 +1138,32 @@ impl Overworld {
         out
     }
 
-    /// Exact vanilla 26.3 `NoiseBasedChunkGenerator.getBaseHeight` / `iterateNoiseColumn` for a single `(x, z)` column.
-    /// Samples `final_density` over the clamped noise column (works for any cell size: Overworld 4x8, End 8x4, custom).
-    pub fn base_height(&self, x: i32, z: i32, kind: crate::feature::heightmap::Kind) -> i32 {
-        use crate::feature::heightmap::Kind;
-        if let Some(h) = self.flat_base_heights {
-            return h[kind as usize];
-        }
-        if self.noise_height <= 0 {
-            return self.min_y;
-        }
-        let include_fluid = !matches!(kind, Kind::OceanFloorWg | Kind::OceanFloor);
+    fn with_density_column<R>(&self, x: i32, z: i32, f: impl FnOnce(&[f32]) -> R) -> R {
         let vol = Vol::new(1, self.noise_height, 1, x, self.noise_min_y, z);
         let mut s = self.take_samplers();
         let mut buf = s.ctx.take_buf(vol.size());
         s.volume(self.router.final_density, &vol, &mut buf);
-        let mut result = self.min_y;
-        for iy in (0..self.noise_height as usize).rev() {
-            let y = self.noise_min_y + iy as i32;
-            let d = buf[iy];
-            if d > 0.0 || (include_fluid && self.global_fluid.compute(y).at(y) != AIR) {
-                result = y + 1;
-                break;
-            }
-        }
+        let out = f(&buf);
         s.ctx.put_buf(buf);
         self.put_samplers(s);
-        result
+        out
+    }
+
+    /// Exact vanilla 26.3 `NoiseBasedChunkGenerator.getBaseHeight` / `iterateNoiseColumn` for a single `(x, z)` column.
+    pub fn base_height(&self, x: i32, z: i32, kind: crate::feature::heightmap::Kind) -> i32 {
+        use crate::feature::heightmap::Kind;
+        if let Some(h) = self.flat_base_heights { return h[kind as usize]; }
+        if self.noise_height <= 0 { return self.min_y; }
+        let include_fluid = !matches!(kind, Kind::OceanFloorWg | Kind::OceanFloor);
+        self.with_density_column(x, z, |buf| {
+            for iy in (0..self.noise_height as usize).rev() {
+                let y = self.noise_min_y + iy as i32;
+                if buf[iy] > 0.0 || (include_fluid && self.global_fluid.compute(y).at(y) != AIR) {
+                    return y + 1;
+                }
+            }
+            self.min_y
+        })
     }
 
     #[inline]
@@ -1175,6 +1174,24 @@ impl Overworld {
     #[inline]
     pub fn first_occupied_height(&self, x: i32, z: i32, kind: crate::feature::heightmap::Kind) -> i32 {
         self.base_height(x, z, kind) - 1
+    }
+
+    /// Vanilla `NetherFossilStructure.findGenerationPoint` column scan against `getBaseColumn`.
+    pub fn find_nether_fossil_y(&self, x: i32, z: i32, start_y: i32) -> Option<i32> {
+        if self.noise_height <= 0 || start_y <= self.sea_level { return None; }
+        self.with_density_column(x, z, |buf| {
+            let (min_y, max_excl) = (self.noise_min_y, self.noise_min_y + self.noise_height);
+            let mut y = start_y;
+            while y > self.sea_level {
+                let cur_air = y < min_y || y >= max_excl
+                    || (buf[(y - min_y) as usize] <= 0.0 && self.global_fluid.compute(y).at(y) == AIR);
+                y -= 1;
+                if cur_air && y >= min_y && y < max_excl && buf[(y - min_y) as usize] > 0.0 {
+                    break;
+                }
+            }
+            (y > self.sea_level).then_some(y)
+        })
     }
 
     pub(crate) fn tree(&self) -> &Tree {

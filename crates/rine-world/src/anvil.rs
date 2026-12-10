@@ -473,6 +473,13 @@ impl AnvilStore {
         Self::new_store(dim, dirs)
     }
 
+    /// Opens an Anvil region/entities/poi store under an arbitrary custom dimension subpath
+    /// (e.g. `subpath = "dimensions/sky/aether"`, `leaf = "region" | "entities" | "poi"`).
+    pub fn open_subpath(world_dir: &str, subpath: &str, leaf: &str) -> Self {
+        let dir = PathBuf::from(world_dir).join(subpath).join(leaf);
+        Self::new_store(DimensionId::Overworld, vec![dir])
+    }
+
     /// Opens Anvil overworld POI region directories (`poi/r.<rx>.<rz>.mca`).
     pub fn open_poi(world_dir: &str) -> Self {
         Self::open_poi_dim(world_dir, DimensionId::Overworld)
@@ -1759,6 +1766,7 @@ fn upgrade_palette_entry_in_place(entry: &mut Tag, from_ver: i32) {
 /// Migrates a pre-26.3 item stack (`tag` -> `components`, enchantment list -> flat map, item renames).
 pub(crate) fn upgrade_item_stack_nbt_in_place(stack: &mut Tag, from_ver: i32) {
     let Tag::Compound(fields) = stack else { return };
+    crate::legacy_datafix::flatten_legacy_1_12_item(fields, from_ver);
     for (k, v) in fields.iter_mut() {
         if k == "id" {
             if let Tag::String(s) = v {
@@ -1776,6 +1784,7 @@ pub(crate) fn upgrade_item_stack_nbt_in_place(stack: &mut Tag, from_ver: i32) {
         if let Some(pos) = fields.iter().position(|(k, _)| k == "tag") {
             if let (_, Tag::Compound(legacy)) = fields.remove(pos) {
                 let mut comps = Vec::new();
+                let mut custom_data = Vec::new();
                 for (lk, lv) in legacy {
                     match lk.as_str() {
                         "Damage" => comps.push(("minecraft:damage".into(), lv)),
@@ -1787,12 +1796,35 @@ pub(crate) fn upgrade_item_stack_nbt_in_place(stack: &mut Tag, from_ver: i32) {
                             for (dk, dv) in disp {
                                 if dk == "Name" { comps.push(("minecraft:custom_name".into(), dv)); }
                                 else if dk == "Lore" { comps.push(("minecraft:lore".into(), dv)); }
+                                else if dk == "color" { comps.push(("minecraft:dyed_color".into(), Tag::compound().with("rgb", dv))); }
                             }
                         },
                         "Enchantments" => comps.push(("minecraft:enchantments".into(), convert_enchantment_list_to_map(lv, from_ver))),
                         "StoredEnchantments" => comps.push(("minecraft:stored_enchantments".into(), convert_enchantment_list_to_map(lv, from_ver))),
-                        _ => {}
+                        "AttributeModifiers" => comps.push(("minecraft:attribute_modifiers".into(), lv)),
+                        "SkullOwner" => comps.push(("minecraft:profile".into(), lv)),
+                        "BlockEntityTag" => {
+                            let mut bet = lv;
+                            if let Tag::Compound(ref mut bf) = bet {
+                                if let Some((_, Tag::List(items))) = bf.iter_mut().find(|(k, _)| k == "Items") {
+                                    for it in items.iter_mut() {
+                                        upgrade_item_stack_nbt_in_place(it, from_ver);
+                                    }
+                                }
+                            }
+                            comps.push(("minecraft:block_entity_data".into(), bet));
+                        }
+                        "EntityTag" => comps.push(("minecraft:entity_data".into(), lv)),
+                        "Trim" => comps.push(("minecraft:trim".into(), lv)),
+                        "ChargedProjectiles" => comps.push(("minecraft:charged_projectiles".into(), lv)),
+                        "Fireworks" => comps.push(("minecraft:fireworks".into(), lv)),
+                        "map" => comps.push(("minecraft:map_id".into(), lv)),
+                        "HideFlags" => comps.push(("minecraft:tooltip_display".into(), Tag::compound())),
+                        _ => custom_data.push((lk, lv)),
                     }
+                }
+                if !custom_data.is_empty() {
+                    comps.push(("minecraft:custom_data".into(), Tag::Compound(custom_data)));
                 }
                 if !comps.is_empty() && !fields.iter().any(|(k, _)| k == "components") {
                     fields.push(("components".into(), Tag::Compound(comps)));
@@ -1850,6 +1882,8 @@ pub(crate) fn upgrade_chunk_nbt_in_place(root: &mut Tag, erase_cache: bool) -> b
         if let Some((_, Tag::List(sections))) = entries.iter_mut().find(|(k, _)| k == "sections") {
             for sec in sections.iter_mut() {
                 if let Tag::Compound(sec_fields) = sec {
+                    crate::legacy_datafix::upgrade_legacy_1_12_section(sec_fields);
+                    crate::legacy_datafix::upgrade_legacy_1_13_to_1_17_section(sec_fields, from_ver);
                     if let Some((_, Tag::Compound(bs_fields))) = sec_fields.iter_mut().find(|(k, _)| k == "block_states") {
                         if let Some((_, Tag::List(pal))) = bs_fields.iter_mut().find(|(k, _)| k == "palette") {
                             for entry in pal.iter_mut() {
@@ -1863,9 +1897,16 @@ pub(crate) fn upgrade_chunk_nbt_in_place(root: &mut Tag, erase_cache: bool) -> b
                 }
             }
         }
+        crate::legacy_datafix::upgrade_legacy_biomes(entries);
         if let Some((_, Tag::List(bes))) = entries.iter_mut().find(|(k, _)| k == "block_entities") {
             for be in bes.iter_mut() {
                 if let Tag::Compound(be_fields) = be {
+                    if let Some((_, Tag::String(id))) = be_fields.iter_mut().find(|(k, _)| k == "id") {
+                        let fixed = crate::legacy_datafix::fix_block_entity_id_ver(id);
+                        if fixed != id.as_str() {
+                            *id = fixed.to_string();
+                        }
+                    }
                     if let Some((_, Tag::List(items))) = be_fields.iter_mut().find(|(k, _)| k == "Items") {
                         for item in items.iter_mut() {
                             upgrade_item_stack_nbt_in_place(item, from_ver);

@@ -201,7 +201,7 @@ fn list(x: &mut Ctx) -> CmdResult<i32> {
 
 fn set_team_color(x: &mut Ctx) -> CmdResult<i32> {
     let (eid, dim, uuid) = waypoint(x)?;
-    let idx = match x.arg("color") {
+    let idx = match x.arg("color")? {
         Arg::Color(v) => *v as usize,
         _ => return Err(super::stub(x)),
     };
@@ -213,7 +213,7 @@ fn set_team_color(x: &mut Ctx) -> CmdResult<i32> {
 
 fn set_hex_color(x: &mut Ctx) -> CmdResult<i32> {
     let (eid, dim, uuid) = waypoint(x)?;
-    let rgb = match x.arg("color") {
+    let rgb = match x.arg("color")? {
         Arg::HexColor(v) => *v & 0xFF_FFFF,
         _ => return Err(super::stub(x)),
     };
@@ -239,7 +239,7 @@ fn reset_style(x: &mut Ctx) -> CmdResult<i32> {
 
 fn set_style(x: &mut Ctx) -> CmdResult<i32> {
     let (eid, dim, uuid) = waypoint(x)?;
-    let style = x.id("style").to_string();
+    let style = x.id("style")?.to_string();
     apply(x, eid, dim, uuid, |i| i.style = style);
     x.success(Text::key("commands.waypoint.modify.style"), false);
     Ok(0)

@@ -17,18 +17,18 @@ use uuid::Uuid;
 pub fn register(c: &mut Commands) {
     c.exec("summon entity", |x| {
         let pos = x.src.pos;
-        let ty = x.id("entity").to_string();
+        let ty = x.id("entity")?.to_string();
         spawn(x, &ty, pos, Tag::compound(), true)
     });
     c.exec("summon entity pos", |x| {
-        let pos = x.vec3("pos");
-        let ty = x.id("entity").to_string();
+        let pos = x.vec3("pos")?;
+        let ty = x.id("entity")?.to_string();
         spawn(x, &ty, pos, Tag::compound(), true)
     });
     c.exec("summon entity pos nbt", |x| {
-        let pos = x.vec3("pos");
-        let ty = x.id("entity").to_string();
-        let nbt = x.nbt("nbt").clone();
+        let pos = x.vec3("pos")?;
+        let ty = x.id("entity")?.to_string();
+        let nbt = x.nbt("nbt")?.clone();
         spawn(x, &ty, pos, nbt, false)
     });
 }
@@ -100,6 +100,12 @@ pub fn create_entity(g: &mut Game, src: &Source, ty: &str, pos: [f64; 3], tag: &
             return Err(CmdError::key("commands.summon.failed.uuid"));
         }
         e.uuid = u;
+    }
+    if g.plugins.is_some() {
+        let et = format!("minecraft:{}", info.name);
+        if crate::game::plugins::emit_entity_spawn(g.plugins.as_ref(), eid, &et, e.dim, e.pos) {
+            return Err(CmdError::key("commands.summon.failed"));
+        }
     }
     g.entities.spawn(e);
     g.ent_meta.insert(eid, meta);

@@ -7,6 +7,7 @@
 
 pub mod crafting;
 pub mod enchant_data;
+pub mod enchant_effects;
 pub mod item_behavior;
 pub mod loot_catalog;
 pub mod loot_cond;

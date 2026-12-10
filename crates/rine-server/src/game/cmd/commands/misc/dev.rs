@@ -43,12 +43,12 @@ pub struct State {
 pub fn register_integrated(c: &mut Commands) {
     c.exec("publish", |x| publish(x, 0, false));
     c.exec("publish allowCommands", |x| {
-        let allow = x.bool("allowCommands");
+        let allow = x.bool("allowCommands")?;
         publish(x, 0, allow)
     });
     c.exec("publish allowCommands port", |x| {
-        let allow = x.bool("allowCommands");
-        let port = x.int("port");
+        let allow = x.bool("allowCommands")?;
+        let port = x.int("port")?;
         publish(x, port, allow)
     });
     c.exec("unpublish", unpublish);
@@ -58,38 +58,38 @@ pub fn register_dev(c: &mut Commands) {
     c.exec("chase stop", chase_stop);
     c.exec("chase lead", |x| chase_lead(x, "0.0.0.0".to_string(), 10000));
     c.exec("chase lead bind_address", |x| {
-        let addr = x.str("bind_address").to_string();
+        let addr = x.str("bind_address")?.to_string();
         chase_lead(x, addr, 10000)
     });
     c.exec("chase lead bind_address port", |x| {
-        let addr = x.str("bind_address").to_string();
-        let port = x.int("port");
+        let addr = x.str("bind_address")?.to_string();
+        let port = x.int("port")?;
         chase_lead(x, addr, port)
     });
     c.exec("chase follow", |x| chase_follow(x, "localhost".to_string(), 10000));
     c.exec("chase follow host", |x| {
-        let host = x.str("host").to_string();
+        let host = x.str("host")?.to_string();
         chase_follow(x, host, 10000)
     });
     c.exec("chase follow host port", |x| {
-        let host = x.str("host").to_string();
-        let port = x.int("port");
+        let host = x.str("host")?.to_string();
+        let port = x.int("port")?;
         chase_follow(x, host, port)
     });
 
     c.exec("serverpack push url", |x| {
-        let url = x.str("url").to_string();
+        let url = x.str("url")?.to_string();
         serverpack_push(x, url, None, String::new())
     });
     c.exec("serverpack push url uuid", |x| {
-        let url = x.str("url").to_string();
+        let url = x.str("url")?.to_string();
         let u = arg_uuid(x, "uuid");
         serverpack_push(x, url, u, String::new())
     });
     c.exec("serverpack push url uuid hash", |x| {
-        let url = x.str("url").to_string();
+        let url = x.str("url")?.to_string();
         let u = arg_uuid(x, "uuid");
-        let hash = x.str("hash").to_string();
+        let hash = x.str("hash")?.to_string();
         serverpack_push(x, url, u, hash)
     });
     c.exec("serverpack pop uuid", serverpack_pop);
@@ -127,7 +127,7 @@ pub fn register_dev(c: &mut Commands) {
 }
 
 fn arg_uuid(x: &Ctx, name: &str) -> Option<Uuid> {
-    match x.arg(name) {
+    match x.arg(name).ok()? {
         Arg::Uuid(u) => Some(Uuid::from_u128(*u)),
         _ => None,
     }
@@ -246,7 +246,7 @@ fn warden_clear(x: &mut Ctx) -> CmdResult<i32> {
 
 fn warden_set(x: &mut Ctx) -> CmdResult<i32> {
     let slot = x.source_player()?;
-    let level = x.int("warning_level").clamp(0, 4);
+    let level = x.int("warning_level")?.clamp(0, 4);
     if let Some(p) = x.g.player(slot) {
         p.warden_spawn_tracker.warning_level = level;
     }
@@ -291,7 +291,7 @@ fn debugconfig_dialog(x: &mut Ctx) -> CmdResult<i32> {
         x.failure(Text::plain("Can't find player to talk to"));
         return Ok(0);
     }
-    let _holder = match x.arg("dialog") {
+    let _holder = match x.arg("dialog")? {
         Arg::IdOrInline(v) => v.clone(),
         _ => return Err(CmdError::key("argument.id.invalid")),
     };
@@ -302,7 +302,7 @@ fn debugconfig_dialog(x: &mut Ctx) -> CmdResult<i32> {
 
 fn raid_start(x: &mut Ctx) -> CmdResult<i32> {
     let _slot = x.source_player()?;
-    let omen = x.int("omenlvl").clamp(0, 5);
+    let omen = x.int("omenlvl")?.clamp(0, 5);
     let pos = [
         x.src.pos[0].floor() as i32,
         x.src.pos[1].floor() as i32,
@@ -341,7 +341,7 @@ fn raid_check(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn raid_sound(x: &mut Ctx) -> CmdResult<i32> {
-    let msg = crate::game::cmd::render_plain(&crate::game::cmd::select::text_from_tag(x.nbt("type")));
+    let msg = crate::game::cmd::render_plain(&crate::game::cmd::select::text_from_tag(x.nbt("type")?));
     if msg == "local" {
         if let Some(sid) = rine_data::get().registries.id("minecraft:sound_event", "minecraft:event.raid.horn") {
             let pkt = out::frame(out::sound(
@@ -384,7 +384,7 @@ fn raid_spawnleader(x: &mut Ctx) -> CmdResult<i32> {
 
 fn raid_setomen(x: &mut Ctx) -> CmdResult<i32> {
     let _slot = x.source_player()?;
-    let level = x.int("level");
+    let level = x.int("level")?;
     let res = if let Some(r) = x.g.cs.dev.raid.as_mut() {
         if level > 5 {
             Err("Sorry, the max raid omen level you can set is 5")
@@ -602,7 +602,7 @@ fn spawn_armor_trims_all(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn spawn_armor_trims_one(x: &mut Ctx) -> CmdResult<i32> {
-    let pat = x.id("pattern").to_string();
+    let pat = x.id("pattern")?.to_string();
     let norm = if pat.contains(':') {
         pat.clone()
     } else {

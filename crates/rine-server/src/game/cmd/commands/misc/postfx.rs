@@ -42,7 +42,7 @@ fn push(x: &mut Ctx, slot: usize, uuid: Uuid) {
 
 fn add(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let id = x.id("posteffect").to_string();
+    let id = x.id("posteffect")?.to_string();
     let mut t = Tracker::new();
     for slot in slots {
         let Some(uuid) = uuid_of(x, slot) else { continue };
@@ -63,7 +63,7 @@ fn add(x: &mut Ctx) -> CmdResult<i32> {
 
 fn remove(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let id = x.id("posteffect").to_string();
+    let id = x.id("posteffect")?.to_string();
     let mut t = Tracker::new();
     for slot in slots {
         let Some(uuid) = uuid_of(x, slot) else { continue };

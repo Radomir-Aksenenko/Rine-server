@@ -434,6 +434,10 @@ fn file_of(world_dir: &str, uuid: Uuid) -> PathBuf {
     Path::new(world_dir).join("players").join("data").join(format!("{uuid}.dat"))
 }
 
+fn legacy_dat_file_of(world_dir: &str, uuid: Uuid) -> PathBuf {
+    Path::new(world_dir).join("playerdata").join(format!("{uuid}.dat"))
+}
+
 fn legacy_file_of(world_dir: &str, uuid: Uuid) -> PathBuf {
     Path::new(world_dir).join("playerdata").join(format!("{uuid}.json"))
 }
@@ -443,21 +447,33 @@ pub fn read_pending(uuid: Uuid) -> Option<PlayerData> {
     pending().get(&uuid).map(|p| (*p.data).clone())
 }
 
-/// Saved state for `uuid`, if any: `.dat`, else `.dat_old`, else the legacy
-/// JSON. An unreadable `.dat` is copied aside (`backup`, `_corrupted_`).
+/// Saved state for `uuid`, if any: 26.3 `players/data/<uuid>.dat` / `.dat_old`,
+/// else classic pre-26.3 `playerdata/<uuid>.dat` / `.dat_old`, else legacy Rine JSON.
+/// Pre-26.3 NBT files are upgraded via `DataFixers::upgrade_player_nbt` on load.
+/// An unreadable primary `.dat` is copied aside (`_corrupted_`).
 pub fn read(world_dir: &str, uuid: Uuid) -> Option<PlayerData> {
     if let Some(d) = read_pending(uuid) {
         return Some(d);
     }
     let path = file_of(world_dir, uuid);
-    for (i, f) in [path.clone(), path.with_extension("dat_old")].iter().enumerate() {
+    let legacy_dat = legacy_dat_file_of(world_dir, uuid);
+    let candidates = [
+        (&path, true),
+        (&path.with_extension("dat_old"), false),
+        (&legacy_dat, true),
+        (&legacy_dat.with_extension("dat_old"), false),
+    ];
+    for (f, backup_on_err) in candidates {
         match rine_protocol::nbt::io::read_file_compressed(f) {
-            Ok(t) => return Some(from_nbt(&t)),
+            Ok(mut t) => {
+                rine_world::saved::datafix::DataFixers::upgrade_player_nbt(&mut t);
+                return Some(from_nbt_upgraded(&t));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 tracing::warn!("playerdata {} is unreadable ({e})", f.display());
-                if i == 0 {
-                    let _ = fs::copy(f, path.with_extension(format!("dat_corrupted_{}", Uuid::new_v4().simple())));
+                if backup_on_err {
+                    let _ = fs::copy(f, f.with_extension(format!("dat_corrupted_{}", Uuid::new_v4().simple())));
                 }
             }
         }
@@ -741,7 +757,17 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
 }
 
 /// `Player.readAdditionalSaveData` for the modelled keys.
+/// Automatically upgrades pre-26.3 player NBT via `DataFixers::upgrade_player_nbt`.
 pub fn from_nbt(t: &Tag) -> PlayerData {
+    if rine_world::saved::datafix::DataFixers::needs_upgrade(rine_world::saved::datafix::DataFixers::data_version(t)) {
+        let mut upgraded = t.clone();
+        rine_world::saved::datafix::DataFixers::upgrade_player_nbt(&mut upgraded);
+        return from_nbt_upgraded(&upgraded);
+    }
+    from_nbt_upgraded(t)
+}
+
+fn from_nbt_upgraded(t: &Tag) -> PlayerData {
     let pos = t.get_doubles::<3>("Pos").unwrap_or([0.0; 3]);
     let rot = t.get_floats::<2>("Rotation").unwrap_or([0.0; 2]);
     let mut slots = Vec::new();
@@ -1275,5 +1301,179 @@ mod tests {
         assert_eq!(back.root_vehicle, d.root_vehicle);
         assert_eq!(back.shoulder_left, d.shoulder_left);
         assert_eq!(back.shoulder_right, d.shoulder_right);
+    }
+
+    #[test]
+    fn reads_classic_playerdata_dat_fallback_and_migrates_1_12_to_1_21_4_equipment_and_items() {
+        rine_data::init();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("playerdata-phase4-{}", Uuid::new_v4()));
+        let world = root.to_string_lossy().to_string();
+        fs::create_dir_all(root.join("playerdata")).unwrap();
+
+        // 1. 1.12.2 (DataVersion 1343) in classic `playerdata/<uuid>.dat`:
+        //    numeric Dimension (-1 -> the_nether), armor slots 100..=103, offhand -106,
+        //    numeric `tag.ench` on sword & helmet, legacy `wool` Damage=14 in EnderItems.
+        let uuid_112 = Uuid::new_v4();
+        let p112 = Tag::compound()
+            .with("DataVersion", Tag::Int(1343))
+            .with("Dimension", Tag::Int(-1))
+            .with("Health", Tag::Float(16.0))
+            .with("foodLevel", Tag::Int(18))
+            .with(
+                "Inventory",
+                Tag::List(vec![
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(0))
+                        .with("id", Tag::String("minecraft:diamond_sword".into()))
+                        .with("Count", Tag::Byte(1))
+                        .with(
+                            "tag",
+                            Tag::compound().with(
+                                "ench",
+                                Tag::List(vec![
+                                    Tag::compound().with("id", Tag::Short(16)).with("lvl", Tag::Short(5)),
+                                    Tag::compound().with("id", Tag::Short(70)).with("lvl", Tag::Short(1)),
+                                ]),
+                            ),
+                        ),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(100))
+                        .with("id", Tag::String("minecraft:diamond_boots".into()))
+                        .with("Count", Tag::Byte(1))
+                        .with("tag", Tag::compound().with("Damage", Tag::Int(12))),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(101))
+                        .with("id", Tag::String("minecraft:diamond_leggings".into()))
+                        .with("Count", Tag::Byte(1)),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(102))
+                        .with("id", Tag::String("minecraft:diamond_chestplate".into()))
+                        .with("Count", Tag::Byte(1)),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(103))
+                        .with("id", Tag::String("minecraft:diamond_helmet".into()))
+                        .with("Count", Tag::Byte(1))
+                        .with(
+                            "tag",
+                            Tag::compound().with(
+                                "ench",
+                                Tag::List(vec![Tag::compound()
+                                    .with("id", Tag::Short(0))
+                                    .with("lvl", Tag::Short(4))]),
+                            ),
+                        ),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(-106))
+                        .with("id", Tag::String("minecraft:shield".into()))
+                        .with("Count", Tag::Byte(1))
+                        .with("tag", Tag::compound().with("Unbreakable", Tag::Byte(1))),
+                ]),
+            )
+            .with(
+                "EnderItems",
+                Tag::List(vec![Tag::compound()
+                    .with("Slot", Tag::Byte(0))
+                    .with("id", Tag::String("minecraft:wool".into()))
+                    .with("Count", Tag::Byte(16))
+                    .with("Damage", Tag::Short(14))]),
+            );
+        fs::write(
+            legacy_dat_file_of(&world, uuid_112),
+            rine_protocol::nbt::io::write_compressed(&p112).unwrap(),
+        )
+        .unwrap();
+
+        let d112 = read(&world, uuid_112).expect("read classic 1.12.2 playerdata/<uuid>.dat");
+        assert_eq!(d112.dimension, "minecraft:the_nether");
+        let slot = |w: u8| d112.slots.iter().find(|s| s.slot == w).map(|s| &s.item);
+        // Hotbar 0 -> window slot 36, armor -> 5..=8, offhand -> 45
+        let sword = slot(36).expect("hotbar sword");
+        assert_eq!(sword.id, "minecraft:diamond_sword");
+        let sword_nbt = sword.stack().expect("sword stack").to_nbt();
+        let sword_enchs = sword_nbt
+            .get_compound("components")
+            .and_then(|c| c.get_compound("minecraft:enchantments"))
+            .expect("sword enchantments component");
+        assert_eq!(sword_enchs.get_int_or("minecraft:sharpness", 0), 5);
+        assert_eq!(sword_enchs.get_int_or("minecraft:mending", 0), 1);
+        assert_eq!(slot(8).expect("feet boots").id, "minecraft:diamond_boots");
+        assert_eq!(slot(8).unwrap().damage, 12);
+        assert_eq!(slot(7).expect("legs").id, "minecraft:diamond_leggings");
+        assert_eq!(slot(6).expect("chest").id, "minecraft:diamond_chestplate");
+        let helmet = slot(5).expect("head helmet");
+        assert_eq!(helmet.id, "minecraft:diamond_helmet");
+        let helmet_nbt = helmet.stack().expect("helmet stack").to_nbt();
+        assert_eq!(
+            helmet_nbt
+                .get_compound("components")
+                .and_then(|c| c.get_compound("minecraft:enchantments"))
+                .map(|e| e.get_int_or("minecraft:protection", 0)),
+            Some(4)
+        );
+        let offhand = slot(45).expect("offhand shield");
+        assert_eq!(offhand.id, "minecraft:shield");
+        let offhand_nbt = offhand.stack().expect("offhand stack").to_nbt();
+        assert!(offhand_nbt
+            .get_compound("components")
+            .and_then(|c| c.get("minecraft:unbreakable"))
+            .is_some());
+        assert_eq!(d112.ender.len(), 1);
+        assert_eq!(d112.ender[0].item.id, "minecraft:red_wool");
+        assert_eq!(d112.ender[0].item.count, 16);
+
+        // 2. 1.20.4 (DataVersion 3700) & 1.21.4 (DataVersion 4189):
+        //    pre-PlayerEquipmentFix armor/offhand slots + sweeping/scute/chain/explorer_map renames
+        let uuid_1214 = Uuid::new_v4();
+        let p1214 = Tag::compound()
+            .with("DataVersion", Tag::Int(4189))
+            .with("Dimension", Tag::String("minecraft:overworld".into()))
+            .with(
+                "Inventory",
+                Tag::List(vec![
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(0))
+                        .with("id", Tag::String("minecraft:chain".into()))
+                        .with("count", Tag::Int(8)),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(1))
+                        .with("id", Tag::String("minecraft:ocean_explorer_map".into()))
+                        .with("count", Tag::Int(1)),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(103))
+                        .with("id", Tag::String("minecraft:netherite_helmet".into()))
+                        .with("count", Tag::Int(1)),
+                    Tag::compound()
+                        .with("Slot", Tag::Byte(-106))
+                        .with("id", Tag::String("minecraft:totem_of_undying".into()))
+                        .with("count", Tag::Int(1)),
+                ]),
+            );
+        fs::write(
+            legacy_dat_file_of(&world, uuid_1214),
+            rine_protocol::nbt::io::write_compressed(&p1214).unwrap(),
+        )
+        .unwrap();
+
+        let d1214 = read(&world, uuid_1214).expect("read classic 1.21.4 playerdata/<uuid>.dat");
+        assert_eq!(
+            d1214.slots.iter().find(|s| s.slot == 36).map(|s| s.item.id.as_str()),
+            Some("minecraft:iron_chain")
+        );
+        assert_eq!(
+            d1214.slots.iter().find(|s| s.slot == 37).map(|s| s.item.id.as_str()),
+            Some("minecraft:ocean_monument_map")
+        );
+        assert_eq!(
+            d1214.slots.iter().find(|s| s.slot == 5).map(|s| s.item.id.as_str()),
+            Some("minecraft:netherite_helmet")
+        );
+        assert_eq!(
+            d1214.slots.iter().find(|s| s.slot == 45).map(|s| s.item.id.as_str()),
+            Some("minecraft:totem_of_undying")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

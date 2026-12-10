@@ -762,8 +762,14 @@ pub fn place_template(
     let blocks = &rine_data::get().blocks;
     let ids = common_ids();
     let apply_water = settings.should_apply_waterlogging();
+    let track_edges = !settings.known_shape;
     let mut to_fill: Vec<Pos> = Vec::new();
     let mut locked_fluids: AHashSet<Pos> = AHashSet::new();
+    let mut placed_set: AHashSet<Pos> = if track_edges {
+        AHashSet::with_capacity(processed.len())
+    } else {
+        AHashSet::new()
+    };
 
     for mut info in processed {
         let bpos = info.pos;
@@ -790,6 +796,9 @@ pub fn place_template(
         }
         if !world.set_block(bpos, st) {
             continue;
+        }
+        if track_edges {
+            placed_set.insert(bpos);
         }
         if let Some(mut nbt) = info.nbt.take() {
             if let Some(Tag::String(id)) = nbt.get("id") {
@@ -849,11 +858,122 @@ pub fn place_template(
         }
     }
 
+    if track_edges && !placed_set.is_empty() {
+        update_stair_shapes_at_edge(blocks, world, &placed_set, bb);
+    }
+
     if !settings.ignore_entities {
         place_entities(tpl, world, pos, settings.mirror, settings.rotation, settings.pivot, bb);
     }
 
     true
+}
+
+/// Vanilla `StructureTemplate.updateShapeAtEdge` for stairs (`StairBlock.updateShape`).
+fn update_stair_shapes_at_edge(
+    blocks: &rine_data::blocks::Blocks,
+    world: &mut dyn StructureAccess,
+    placed_set: &AHashSet<Pos>,
+    bb: Option<BoundingBox>,
+) {
+    const HORIZ: [Dir; 4] = [Dir::North, Dir::South, Dir::West, Dir::East];
+    for &p in placed_set {
+        for d in HORIZ {
+            let np = d.offset(p, 1);
+            if placed_set.contains(&np) {
+                continue;
+            }
+            let st = world.get_block(p);
+            if let Some(new_st) = updated_stair_state(blocks, world, p, st) {
+                if new_st != st {
+                    world.set_block(p, new_st);
+                }
+            }
+            if bb.is_none_or(|b| b.is_inside(np)) {
+                let nst = world.get_block(np);
+                if let Some(new_nst) = updated_stair_state(blocks, world, np, nst) {
+                    if new_nst != nst {
+                        world.set_block(np, new_nst);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn stair_props<'a>(blocks: &'a rine_data::blocks::Blocks, state: u16) -> Option<(Dir, &'a str)> {
+    let _shape = blocks.get_prop(state, "shape")?;
+    let half = blocks.get_prop(state, "half")?;
+    let facing = match blocks.get_prop(state, "facing")? {
+        "north" => Dir::North,
+        "south" => Dir::South,
+        "east" => Dir::East,
+        "west" => Dir::West,
+        _ => return None,
+    };
+    Some((facing, half))
+}
+
+#[inline]
+fn dir_ccw(d: Dir) -> Dir {
+    match d {
+        Dir::North => Dir::West,
+        Dir::West => Dir::South,
+        Dir::South => Dir::East,
+        Dir::East => Dir::North,
+        other => other,
+    }
+}
+
+#[inline]
+fn same_axis_xz(a: Dir, b: Dir) -> bool {
+    matches!(
+        (a, b),
+        (Dir::North | Dir::South, Dir::North | Dir::South)
+            | (Dir::East | Dir::West, Dir::East | Dir::West)
+    )
+}
+
+#[inline]
+fn stair_can_take_shape(
+    blocks: &rine_data::blocks::Blocks,
+    world: &dyn StructureAccess,
+    pos: Pos,
+    facing: Dir,
+    half: &str,
+    neighbour: Dir,
+) -> bool {
+    let nst = world.get_block(neighbour.offset(pos, 1));
+    match stair_props(blocks, nst) {
+        Some((nf, nh)) => nf != facing || nh != half,
+        None => true,
+    }
+}
+
+/// Vanilla `StairBlock.getStairsShape`.
+fn updated_stair_state(
+    blocks: &rine_data::blocks::Blocks,
+    world: &dyn StructureAccess,
+    pos: Pos,
+    state: u16,
+) -> Option<u16> {
+    let (facing, half) = stair_props(blocks, state)?;
+    let behind_st = world.get_block(facing.offset(pos, 1));
+    if let Some((bf, bh)) = stair_props(blocks, behind_st) {
+        if bh == half && !same_axis_xz(bf, facing) && stair_can_take_shape(blocks, world, pos, facing, half, bf.opposite()) {
+            let shape = if bf == dir_ccw(facing) { "outer_left" } else { "outer_right" };
+            return blocks.with_prop(state, "shape", shape);
+        }
+    }
+    let front_st = world.get_block(facing.opposite().offset(pos, 1));
+    if let Some((ff, fh)) = stair_props(blocks, front_st) {
+        if fh == half && !same_axis_xz(ff, facing) && stair_can_take_shape(blocks, world, pos, facing, half, ff) {
+            let shape = if ff == dir_ccw(facing) { "inner_left" } else { "inner_right" };
+            return blocks.with_prop(state, "shape", shape);
+        }
+    }
+    blocks.with_prop(state, "shape", "straight")
 }
 
 #[inline]

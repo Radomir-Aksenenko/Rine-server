@@ -138,30 +138,54 @@ impl Commands {
         self.dynamic_regs.as_ref()
     }
 
-    fn node_of(&self, path: &str) -> NodeId {
-        self.tree.find(path).unwrap_or_else(|| panic!("command path not in the vanilla tree: {path:?}"))
+    fn node_of(&self, path: &str) -> Option<NodeId> {
+        self.tree.find(path)
     }
 
     /// Attach an executor to an executable node.
     pub fn exec(&mut self, path: &str, f: SimpleFn) {
-        let id = self.node_of(path);
-        assert!(self.tree.node(id).executable, "not executable: {path:?}");
+        let Some(id) = self.node_of(path) else {
+            tracing::error!("command path not in the vanilla tree: {path:?}");
+            return;
+        };
+        if !self.tree.node(id).executable {
+            tracing::error!("command path not executable: {path:?}");
+            return;
+        }
         self.execs[id as usize] = Some(Executor::Simple(f));
     }
     pub fn exec_custom(&mut self, path: &str, f: CustomExecFn) {
-        let id = self.node_of(path);
-        assert!(self.tree.node(id).executable, "not executable: {path:?}");
+        let Some(id) = self.node_of(path) else {
+            tracing::error!("command path not in the vanilla tree: {path:?}");
+            return;
+        };
+        if !self.tree.node(id).executable {
+            tracing::error!("command path not executable: {path:?}");
+            return;
+        }
         self.execs[id as usize] = Some(Executor::Custom(f));
     }
     /// Attach a redirect modifier to a redirecting node.
     pub fn modifier(&mut self, path: &str, forks: bool, f: ModifierFn) {
-        let id = self.node_of(path);
-        assert!(self.tree.node(id).redirect.is_some(), "not a redirect: {path:?}");
+        let Some(id) = self.node_of(path) else {
+            tracing::error!("command path not in the vanilla tree: {path:?}");
+            return;
+        };
+        if self.tree.node(id).redirect.is_none() {
+            tracing::error!("command path not a redirect: {path:?}");
+            return;
+        }
         self.mods[id as usize] = Some(Modifier::Simple { forks, f });
     }
     pub fn modifier_custom(&mut self, path: &str, forks: bool, f: CustomModFn) {
-        let id = self.node_of(path);
-        assert!(self.tree.node(id).redirect.is_some(), "not a redirect: {path:?}");
+        let Some(id) = self.node_of(path) else {
+            tracing::error!("command path not in the vanilla tree: {path:?}");
+            return;
+        };
+        if self.tree.node(id).redirect.is_none() {
+            tracing::error!("command path not a redirect: {path:?}");
+            return;
+        }
         self.mods[id as usize] = Some(Modifier::Custom { forks, f });
     }
 
@@ -307,12 +331,17 @@ pub struct Ctx<'a> {
 }
 
 #[inline]
-fn ctx_arg<'s>(c: &'s Context, name: &str) -> &'s Arg {
-    &c.arg(name).unwrap_or_else(|| panic!("missing argument {name}")).value
+fn arg_err() -> CmdError {
+    CmdError::key("command.unknown.argument")
+}
+
+#[inline]
+fn ctx_arg<'s>(c: &'s Context, name: &str) -> CmdResult<&'s Arg> {
+    c.arg(name).map(|a| &a.value).ok_or_else(arg_err)
 }
 
 impl<'a> Ctx<'a> {
-    pub fn arg(&self, name: &str) -> &Arg {
+    pub fn arg(&self, name: &str) -> CmdResult<&Arg> {
         ctx_arg(self.c, name)
     }
     pub fn has(&self, name: &str) -> bool {
@@ -321,7 +350,7 @@ impl<'a> Ctx<'a> {
     /// Literal at position `i` in this stage's node list.
     #[inline]
     pub fn lit(&self, i: usize) -> &'static str {
-        let id = self.c.nodes[i].0;
+        let Some(&(id, _, _)) = self.c.nodes.get(i) else { return "" };
         self.g.cmds.tree.node(id).name
     }
     /// Path of the executing node.
@@ -330,99 +359,95 @@ impl<'a> Ctx<'a> {
         let Some(id) = self.c.command.or(self.c.last) else { return "" };
         self.g.cmds.tree.node(id).path
     }
-    pub fn int(&self, n: &str) -> i32 {
-        match self.arg(n) {
-            Arg::Int(v) => *v,
-            a => panic!("{n}: not an int: {a:?}"),
+    pub fn int(&self, n: &str) -> CmdResult<i32> {
+        match self.arg(n)? {
+            Arg::Int(v) => Ok(*v),
+            _ => Err(arg_err()),
         }
     }
     pub fn int_or(&self, n: &str, d: i32) -> i32 {
-        if self.has(n) {
-            self.int(n)
-        } else {
-            d
+        self.int(n).unwrap_or(d)
+    }
+    pub fn long(&self, n: &str) -> CmdResult<i64> {
+        match self.arg(n)? {
+            Arg::Long(v) => Ok(*v),
+            _ => Err(arg_err()),
         }
     }
-    pub fn long(&self, n: &str) -> i64 {
-        match self.arg(n) {
-            Arg::Long(v) => *v,
-            a => panic!("{n}: not a long: {a:?}"),
+    pub fn float(&self, n: &str) -> CmdResult<f32> {
+        match self.arg(n)? {
+            Arg::Float(v) => Ok(*v),
+            _ => Err(arg_err()),
         }
     }
-    pub fn float(&self, n: &str) -> f32 {
-        match self.arg(n) {
-            Arg::Float(v) => *v,
-            a => panic!("{n}: not a float: {a:?}"),
+    pub fn double(&self, n: &str) -> CmdResult<f64> {
+        match self.arg(n)? {
+            Arg::Double(v) => Ok(*v),
+            _ => Err(arg_err()),
         }
     }
-    pub fn double(&self, n: &str) -> f64 {
-        match self.arg(n) {
-            Arg::Double(v) => *v,
-            a => panic!("{n}: not a double: {a:?}"),
+    pub fn bool(&self, n: &str) -> CmdResult<bool> {
+        match self.arg(n)? {
+            Arg::Bool(v) => Ok(*v),
+            _ => Err(arg_err()),
         }
     }
-    pub fn bool(&self, n: &str) -> bool {
-        match self.arg(n) {
-            Arg::Bool(v) => *v,
-            a => panic!("{n}: not a bool: {a:?}"),
+    pub fn str(&self, n: &str) -> CmdResult<&str> {
+        match self.arg(n)? {
+            Arg::Str(v) => Ok(v),
+            Arg::Id(v) => Ok(v),
+            _ => Err(arg_err()),
         }
     }
-    pub fn str(&self, n: &str) -> &str {
-        match self.arg(n) {
-            Arg::Str(v) => v,
-            Arg::Id(v) => v,
-            a => panic!("{n}: not a string: {a:?}"),
+    pub fn id(&self, n: &str) -> CmdResult<&str> {
+        match self.arg(n)? {
+            Arg::Id(v) => Ok(v),
+            Arg::Str(v) => Ok(v),
+            _ => Err(arg_err()),
         }
     }
-    pub fn id(&self, n: &str) -> &str {
-        match self.arg(n) {
-            Arg::Id(v) => v,
-            Arg::Str(v) => v,
-            a => panic!("{n}: not an id: {a:?}"),
+    pub fn enum_(&self, n: &str) -> CmdResult<u8> {
+        match self.arg(n)? {
+            Arg::Enum(v) => Ok(*v),
+            _ => Err(arg_err()),
         }
     }
-    pub fn enum_(&self, n: &str) -> u8 {
-        match self.arg(n) {
-            Arg::Enum(v) => *v,
-            a => panic!("{n}: not an enum: {a:?}"),
+    pub fn nbt(&self, n: &str) -> CmdResult<&Tag> {
+        match self.arg(n)? {
+            Arg::Nbt(t) => Ok(t),
+            _ => Err(arg_err()),
         }
     }
-    pub fn nbt(&self, n: &str) -> &Tag {
-        match self.arg(n) {
-            Arg::Nbt(t) => t,
-            a => panic!("{n}: not nbt: {a:?}"),
-        }
-    }
-    pub fn coords(&self, n: &str) -> rine_command::args::Coords {
-        match self.arg(n) {
-            Arg::Coords(c) => *c,
-            a => panic!("{n}: not coordinates: {a:?}"),
+    pub fn coords(&self, n: &str) -> CmdResult<rine_command::args::Coords> {
+        match self.arg(n)? {
+            Arg::Coords(c) => Ok(*c),
+            _ => Err(arg_err()),
         }
     }
     pub fn pose(&self) -> rine_command::args::coords::SourcePose {
         select::pose(self.g, self.src)
     }
     /// vec3 position.
-    pub fn vec3(&self, n: &str) -> [f64; 3] {
+    pub fn vec3(&self, n: &str) -> CmdResult<[f64; 3]> {
         let p = self.pose();
-        self.coords(n).position(&p)
+        Ok(self.coords(n)?.position(&p))
     }
     /// vec2 (x, z).
-    pub fn vec2(&self, n: &str) -> [f32; 2] {
-        let p = self.coords(n).position(&self.pose());
-        [p[0] as f32, p[2] as f32]
+    pub fn vec2(&self, n: &str) -> CmdResult<[f32; 2]> {
+        let p = self.coords(n)?.position(&self.pose());
+        Ok([p[0] as f32, p[2] as f32])
     }
     /// rotation (xRot, yRot).
-    pub fn rotation(&self, n: &str) -> [f32; 2] {
-        self.coords(n).rotation(&self.pose())
+    pub fn rotation(&self, n: &str) -> CmdResult<[f32; 2]> {
+        Ok(self.coords(n)?.rotation(&self.pose()))
     }
     /// `BlockPosArgument.getBlockPos` (no checks).
-    pub fn block_pos_unchecked(&self, n: &str) -> [i32; 3] {
-        self.coords(n).block_pos(&self.pose())
+    pub fn block_pos_unchecked(&self, n: &str) -> CmdResult<[i32; 3]> {
+        Ok(self.coords(n)?.block_pos(&self.pose()))
     }
     /// `getLoadedBlockPos`: loaded chunk and inside build height of the source dimension.
     pub fn block_pos(&self, n: &str) -> CmdResult<[i32; 3]> {
-        let p = self.block_pos_unchecked(n);
+        let p = self.block_pos_unchecked(n)?;
         let dim = self.src.dim_id();
         if !self.g.dim_world(dim).is_loaded(p[0], p[2]) {
             return Err(CmdError::key("argument.pos.unloaded"));
@@ -434,16 +459,16 @@ impl<'a> Ctx<'a> {
     }
     /// `getSpawnablePos`: within ±30M horizontally and ±20M vertically.
     pub fn spawnable_pos(&self, n: &str) -> CmdResult<[i32; 3]> {
-        let p = self.block_pos_unchecked(n);
+        let p = self.block_pos_unchecked(n)?;
         if p[0].abs() >= 30_000_000 || p[2].abs() >= 30_000_000 || p[1].abs() >= 20_000_000 {
             return Err(CmdError::key("argument.pos.outofbounds"));
         }
         Ok(p)
     }
     /// `column_pos` (x, z).
-    pub fn column_pos(&self, n: &str) -> [i32; 2] {
-        let p = self.block_pos_unchecked(n);
-        [p[0], p[2]]
+    pub fn column_pos(&self, n: &str) -> CmdResult<[i32; 2]> {
+        let p = self.block_pos_unchecked(n)?;
+        Ok([p[0], p[2]])
     }
 
     /// `EntityArgument.getEntities` (error when empty).
@@ -456,17 +481,17 @@ impl<'a> Ctx<'a> {
     }
     /// `EntityArgument.getOptionalEntities`.
     pub fn optional_entities(&mut self, n: &str) -> CmdResult<Vec<i32>> {
-        let sel = match ctx_arg(self.c, n) {
+        let sel = match ctx_arg(self.c, n)? {
             Arg::Selector(s) => &**s,
-            a => panic!("{n}: not a selector: {a:?}"),
+            _ => return Err(arg_err()),
         };
         select::find_entities(self.g, self.src, sel)
     }
     /// `EntityArgument.getEntity` (exactly one).
     pub fn entity(&mut self, n: &str) -> CmdResult<i32> {
-        let sel = match ctx_arg(self.c, n) {
+        let sel = match ctx_arg(self.c, n)? {
             Arg::Selector(s) => &**s,
-            a => panic!("{n}: not a selector: {a:?}"),
+            _ => return Err(arg_err()),
         };
         select::find_single_entity(self.g, self.src, sel)
     }
@@ -479,41 +504,41 @@ impl<'a> Ctx<'a> {
         Ok(v)
     }
     pub fn optional_players(&mut self, n: &str) -> CmdResult<Vec<usize>> {
-        let sel = match ctx_arg(self.c, n) {
+        let sel = match ctx_arg(self.c, n)? {
             Arg::Selector(s) => &**s,
-            a => panic!("{n}: not a selector: {a:?}"),
+            _ => return Err(arg_err()),
         };
         select::find_players(self.g, self.src, sel)
     }
     /// `EntityArgument.getPlayer` (exactly one player slot).
     pub fn player(&mut self, n: &str) -> CmdResult<usize> {
-        let sel = match ctx_arg(self.c, n) {
+        let sel = match ctx_arg(self.c, n)? {
             Arg::Selector(s) => &**s,
-            a => panic!("{n}: not a selector: {a:?}"),
+            _ => return Err(arg_err()),
         };
         select::find_single_player(self.g, self.src, sel)
     }
     /// `GameProfileArgument.getGameProfiles`: (name, uuid).
     pub fn profiles(&mut self, n: &str) -> CmdResult<Vec<(String, uuid::Uuid)>> {
-        let arg = match ctx_arg(self.c, n) {
+        let arg = match ctx_arg(self.c, n)? {
             Arg::Profile(p) => &**p,
-            a => panic!("{n}: not a profile: {a:?}"),
+            _ => return Err(arg_err()),
         };
         select::resolve_profiles(self.g, self.src, arg)
     }
     /// `MessageArgument.getMessage` resolved (selectors expanded).
     pub fn message(&mut self, n: &str) -> CmdResult<Text> {
-        let m = match ctx_arg(self.c, n) {
+        let m = match ctx_arg(self.c, n)? {
             Arg::Message(m) => &**m,
-            a => panic!("{n}: not a message: {a:?}"),
+            _ => return Err(arg_err()),
         };
         select::resolve_message(self.g, self.src, m)
     }
     /// `ComponentArgument` resolved for this source.
     pub fn component(&mut self, n: &str) -> CmdResult<Text> {
-        let t = match ctx_arg(self.c, n) {
+        let t = match ctx_arg(self.c, n)? {
             Arg::Nbt(t) => &**t,
-            a => panic!("{n}: not nbt: {a:?}"),
+            _ => return Err(arg_err()),
         };
         select::resolve_component(self.g, self.src, t)
     }
@@ -625,9 +650,9 @@ impl<'a> Ctx<'a> {
     fn holders_with(&mut self, n: &str, wildcard: bool) -> CmdResult<Vec<commands::scoreboard::Holder>> {
         use commands::scoreboard::Holder;
         use rine_command::args::selector::ScoreHolderArg;
-        let arg = match ctx_arg(self.c, n) {
+        let arg = match ctx_arg(self.c, n)? {
             Arg::ScoreHolder(h) => &**h,
-            a => panic!("{n}: not a score holder: {a:?}"),
+            _ => return Err(arg_err()),
         };
         let v = match arg {
             ScoreHolderArg::Wildcard => {
@@ -655,12 +680,16 @@ impl<'a> Ctx<'a> {
     pub fn score_holder(&mut self, n: &str) -> CmdResult<commands::scoreboard::Holder> {
         use commands::scoreboard::Holder;
         use rine_command::args::selector::ScoreHolderArg;
-        if let Arg::ScoreHolder(h) = ctx_arg(self.c, n) {
+        if let Ok(Arg::ScoreHolder(h)) = ctx_arg(self.c, n) {
             if let ScoreHolderArg::Name(name) = &**h {
                 return Ok(Holder::named(name.clone()));
             }
         }
-        Ok(self.holders_with(n, false)?.swap_remove(0))
+        let mut holders = self.holders_with(n, false)?;
+        if holders.is_empty() {
+            return Err(CmdError::key("argument.entity.notfound.entity"));
+        }
+        Ok(holders.swap_remove(0))
     }
     /// `ScoreHolderArgument.getNames`.
     pub fn score_holders(&mut self, n: &str) -> CmdResult<Vec<commands::scoreboard::Holder>> {
@@ -672,21 +701,23 @@ impl<'a> Ctx<'a> {
     }
     /// `ObjectiveArgument.getObjective` (returns internal objective id).
     pub fn objective_id(&self, n: &str) -> CmdResult<u32> {
-        let name = self.str(n);
+        let name = self.str(n)?;
         commands::scoreboard::objective_id(self.g, name)
             .ok_or_else(|| CmdError::tr("arguments.objective.notFound", vec![lit(name)]))
     }
     /// `ObjectiveArgument.getWritableObjective` (returns internal objective id).
     pub fn writable_objective_id(&self, n: &str) -> CmdResult<u32> {
-        let oid = self.objective_id(n)?;
+        let name = self.str(n)?;
+        let oid = commands::scoreboard::objective_id(self.g, name)
+            .ok_or_else(|| CmdError::tr("arguments.objective.notFound", vec![lit(name)]))?;
         if !commands::scoreboard::objective_writable_id(self.g, oid) {
-            return Err(CmdError::tr("arguments.objective.readonly", vec![lit(self.str(n))]));
+            return Err(CmdError::tr("arguments.objective.readonly", vec![lit(name)]));
         }
         Ok(oid)
     }
     /// `ObjectiveArgument.getObjective`.
     pub fn objective(&self, n: &str) -> CmdResult<String> {
-        let name = self.str(n).to_string();
+        let name = self.str(n)?.to_string();
         if !commands::scoreboard::objective_exists(self.g, &name) {
             return Err(CmdError::tr("arguments.objective.notFound", vec![lit(&name)]));
         }
@@ -722,5 +753,30 @@ mod tests {
         }
         println!("executors: {}/{} paths", total - missing.len(), total);
         println!("missing: {by_cmd:?}");
+    }
+
+    #[test]
+    fn missing_command_paths_and_args_return_err_without_panicking() {
+        rine_data::init();
+        let mut c = super::Commands::new();
+        // Registering on unknown / non-executable paths must log & return, never panic.
+        c.exec("definitely_not_a_vanilla_command_path", |_| Ok(0));
+        c.modifier("definitely_not_a_redirect_path", false, |_| Ok(Vec::new()));
+
+        // ctx_arg on an empty parsed context must return Err(CmdError), never panic.
+        let empty = rine_command::Context {
+            input: std::sync::Arc::from(""),
+            args: Vec::new(),
+            nodes: Vec::new(),
+            start: 0,
+            end: 0,
+            command: None,
+            last: None,
+            child: None,
+        };
+        assert!(super::ctx_arg(&empty, "missing_arg").is_err());
+
+        // GameRules::index on an unknown rule must return None, never panic.
+        assert!(super::rules::GameRules::index("not_a_real_gamerule").is_none());
     }
 }

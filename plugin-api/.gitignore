@@ -1,2 +1,6 @@
 out/
+gen-src/
+paper-libs/
 examples/hello/out/
+examples/paper-demo/out/
+examples/nms-demo/out/

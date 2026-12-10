@@ -1,19 +1,18 @@
 //! Batched TNT explosions.
 //!
 //! Follows vanilla `ServerExplosion` semantics for a whole batch of centers at
-//! once: block rays run in parallel, knockback is summed per entity through a
-//! spatial hash, players get exposure-weighted knockback and damage, and the
-//! block changes, drops and chained TNT are applied on the game thread.
+//! once: block rays run in parallel, entity exposure uses exact vanilla
+//! `ServerExplosion.getSeenPercent` over the entity AABB with zero-allocation
+//! 3D DDA voxel traversal against a precomputed `ExplodeLut::solid_collider`
+//! table, knockback is summed per entity through a spatial hash, and block
+//! changes, drops and chained TNT are applied on the game thread.
 //!
-//! Approximations (deliberate, for batch speed):
-//! - Rays read the world as it was at the start of the batch. Vanilla resolves
-//!   explosions one after another, so a block removed by an earlier blast still
-//!   resists later ones. Overlapping blasts merge, so the visible result is close.
-//! - Items, primed TNT and falling blocks use exposure 1.0 (no shielding).
-//! - Player exposure is the share of 8 AABB-corner rays from the blast that
-//!   reach the player without hitting a solid block (vanilla casts many more).
-//! - Knockback sum per player is capped at `KNOCK_CAP` blocks per tick, and
-//!   damage is the largest single-blast value (vanilla i-frames do the same job).
+//! Notes on multi-blast same-tick batching (single explosions are exact):
+//! - When multiple explosions detonate in the same tick, rays read the world
+//!   as it was at the start of the batch so all blasts can evaluate in parallel.
+//! - Knockback sum per player in a multi-blast batch is capped at `KNOCK_CAP`
+//!   blocks per tick, and damage is the largest single-blast value (matching
+//!   vanilla invulnerability frames).
 
 use super::entity::{self, rand_f64};
 use super::loot;
@@ -39,8 +38,6 @@ const PACKET_RANGE: f64 = 64.0;
 const PACKETS_PER_PLAYER: usize = 32;
 /// Max knockback magnitude (blocks per tick) a player receives in one tick.
 const KNOCK_CAP: f64 = 4.0;
-const PLAYER_HALF_W: f64 = 0.3;
-const PLAYER_H: f64 = 1.8;
 const ITEM_DROP_DELAY: i32 = 10;
 
 /// Per-state data the ray march needs.
@@ -164,6 +161,8 @@ const CK_BEEHIVE: u8 = 4;
 
 struct ExplodeLut {
     props: Vec<BlockProps>,
+    /// Precomputed collider flag (`!AIR && !NO_COLLISION`) for O(1) DDA exposure raycasts.
+    solid_collider: Vec<bool>,
     container_kind: Vec<u8>,
     tnt_block: u16,
     air_state: u16,
@@ -175,12 +174,16 @@ static EXPLODE_LUT: OnceLock<ExplodeLut> = OnceLock::new();
 fn explode_lut() -> &'static ExplodeLut {
     EXPLODE_LUT.get_or_init(|| {
         let b = &rine_data::get().blocks;
+        let mut solid_collider = Vec::with_capacity(b.states.len());
         let props = b
             .states
             .iter()
             .enumerate()
             .map(|(sid, st)| {
                 let sid = sid as u16;
+                solid_collider.push(
+                    st.flags & (rine_data::blocks::flag::AIR | rine_data::blocks::flag::NO_COLLISION) == 0,
+                );
                 // `ExplosionDamageCalculator.getBlockExplosionResistance`: max(block, fluid); water & lava = 100.0.
                 let mut resistance = st.resistance;
                 if (st.flags & (rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA) != 0)
@@ -241,7 +244,7 @@ fn explode_lut() -> &'static ExplodeLut {
         let tnt_block = b.block("minecraft:tnt").map_or(u16::MAX, |bi| bi.id as u16);
         let air_state = b.default_state("minecraft:air");
         let nether_star_item = rine_data::get().items.by_name("minecraft:nether_star").map_or(0, |i| i.id);
-        ExplodeLut { props, container_kind, tnt_block, air_state, nether_star_item }
+        ExplodeLut { props, solid_collider, container_kind, tnt_block, air_state, nether_star_item }
     })
 }
 
@@ -287,38 +290,140 @@ impl Grid {
     }
 }
 
-/// Fraction of 8 AABB-corner rays from `c` that reach an entity box unobstructed.
-fn exposure_box(rd: &mut ChunkReader, c: [f64; 3], feet: [f64; 3], half_w: f64, height: f64) -> f64 {
-    let b = &rine_data::get().blocks;
-    let mut clear = 0u32;
-    for &x in &[feet[0] - half_w, feet[0] + half_w] {
-        for &y in &[feet[1], feet[1] + height] {
-            for &z in &[feet[2] - half_w, feet[2] + half_w] {
-                let d = [x - c[0], y - c[1], z - c[2]];
-                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                let n = ((len / 0.2).ceil() as i32).max(1);
-                let mut ok = true;
-                for k in 1..n {
-                    let t = k as f64 / n as f64;
-                    let p = [c[0] + d[0] * t, c[1] + d[1] * t, c[2] + d[2] * t];
-                    let st = rd.get(p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
-                    if !b.is_air(st) && !b.has(st, rine_data::blocks::flag::NO_COLLISION) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    clear += 1;
-                }
+/// Zero-allocation 3D DDA (`BlockGetter.traverseBlocks`) checking whether any solid
+/// collider block intersects the segment `from -> to`.
+#[inline]
+fn ray_hits_solid(
+    from: [f64; 3],
+    to: [f64; 3],
+    state_at: &mut impl FnMut(i32, i32, i32) -> u16,
+    solid: &[bool],
+) -> bool {
+    const EPS: f64 = 1.0e-7;
+    let dx_raw = to[0] - from[0];
+    let dy_raw = to[1] - from[1];
+    let dz_raw = to[2] - from[2];
+    if dx_raw == 0.0 && dy_raw == 0.0 && dz_raw == 0.0 {
+        // Match vanilla `BlockGetter.traverseBlocks`: `if (from.equals(to)) return miss`.
+        return false;
+    }
+
+    // Match vanilla `BlockGetter.traverseBlocks`: nudge endpoints inward by 1e-7.
+    let x0 = from[0] - dx_raw * EPS;
+    let y0 = from[1] - dy_raw * EPS;
+    let z0 = from[2] - dz_raw * EPS;
+    let x1 = to[0] + dx_raw * EPS;
+    let y1 = to[1] + dy_raw * EPS;
+    let z1 = to[2] + dz_raw * EPS;
+
+    let mut cx = x0.floor() as i32;
+    let mut cy = y0.floor() as i32;
+    let mut cz = z0.floor() as i32;
+
+    let st0 = state_at(cx, cy, cz);
+    if solid.get(st0 as usize).copied().unwrap_or(false) {
+        return true;
+    }
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dz = z1 - z0;
+
+    let sx = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
+    let sy = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+    let sz = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 };
+
+    let t_delta_x = if sx == 0 { f64::INFINITY } else { f64::from(sx) / dx };
+    let t_delta_y = if sy == 0 { f64::INFINITY } else { f64::from(sy) / dy };
+    let t_delta_z = if sz == 0 { f64::INFINITY } else { f64::from(sz) / dz };
+
+    let frac = |v: f64| v - v.floor();
+    let mut t_max_x = if sx == 0 { f64::INFINITY } else { t_delta_x * if sx > 0 { 1.0 - frac(x0) } else { frac(x0) } };
+    let mut t_max_y = if sy == 0 { f64::INFINITY } else { t_delta_y * if sy > 0 { 1.0 - frac(y0) } else { frac(y0) } };
+    let mut t_max_z = if sz == 0 { f64::INFINITY } else { t_delta_z * if sz > 0 { 1.0 - frac(z0) } else { frac(z0) } };
+
+    while t_max_x <= 1.0 || t_max_y <= 1.0 || t_max_z <= 1.0 {
+        if t_max_x < t_max_y {
+            if t_max_x < t_max_z {
+                cx += sx;
+                t_max_x += t_delta_x;
+            } else {
+                cz += sz;
+                t_max_z += t_delta_z;
             }
+        } else if t_max_y < t_max_z {
+            cy += sy;
+            t_max_y += t_delta_y;
+        } else {
+            cz += sz;
+            t_max_z += t_delta_z;
+        }
+
+        let st = state_at(cx, cy, cz);
+        if solid.get(st as usize).copied().unwrap_or(false) {
+            return true;
         }
     }
-    clear as f64 / 8.0
+    false
 }
 
-/// Fraction of 8 AABB-corner rays from `c` that reach the player unobstructed.
-fn exposure(rd: &mut ChunkReader, c: [f64; 3], feet: [f64; 3]) -> f64 {
-    exposure_box(rd, c, feet, PLAYER_HALF_W, PLAYER_H)
+/// Exact vanilla `ServerExplosion.getSeenPercent` over an entity's AABB.
+/// Pure function usable in hot paths and unit tests with zero heap allocations.
+pub(crate) fn seen_percent(
+    mut state_at: impl FnMut(i32, i32, i32) -> u16,
+    center: [f64; 3],
+    feet: [f64; 3],
+    half_w: f64,
+    height: f64,
+) -> f64 {
+    let min_x = feet[0] - half_w;
+    let max_x = feet[0] + half_w;
+    let min_y = feet[1];
+    let max_y = feet[1] + height;
+    let min_z = feet[2] - half_w;
+    let max_z = feet[2] + half_w;
+
+    let dx_box = max_x - min_x;
+    let dy_box = max_y - min_y;
+    let dz_box = max_z - min_z;
+    let xs = 1.0 / (dx_box * 2.0 + 1.0);
+    let ys = 1.0 / (dy_box * 2.0 + 1.0);
+    let zs = 1.0 / (dz_box * 2.0 + 1.0);
+    if xs < 0.0 || ys < 0.0 || zs < 0.0 {
+        return 0.0;
+    }
+    let x_offset = (1.0 - (1.0 / xs).floor() * xs) * 0.5;
+    let z_offset = (1.0 - (1.0 / zs).floor() * zs) * 0.5;
+    let solid = &explode_lut().solid_collider;
+
+    let mut hits = 0u32;
+    let mut count = 0u32;
+    let mut xx = 0.0;
+    while xx <= 1.0 {
+        let fx = min_x + xx * dx_box + x_offset;
+        let mut yy = 0.0;
+        while yy <= 1.0 {
+            let fy = min_y + yy * dy_box;
+            let mut zz = 0.0;
+            while zz <= 1.0 {
+                let fz = min_z + zz * dz_box + z_offset;
+                if !ray_hits_solid([fx, fy, fz], center, &mut state_at, solid) {
+                    hits += 1;
+                }
+                count += 1;
+                zz += zs;
+            }
+            yy += ys;
+        }
+        xx += xs;
+    }
+    if count == 0 { 0.0 } else { (hits as f32 / count as f32) as f64 }
+}
+
+/// Exact vanilla `ServerExplosion.getSeenPercent` for an entity box against `ChunkReader`.
+#[inline]
+fn exposure_box(rd: &mut ChunkReader, c: [f64; 3], feet: [f64; 3], half_w: f64, height: f64) -> f64 {
+    seen_percent(|x, y, z| rd.get(x, y, z), c, feet, half_w, height)
 }
 
 struct Ids {
@@ -476,14 +581,6 @@ pub fn explode_batch(g: &mut Game, centers: Vec<[f64; 3]>, power: f32) {
     explode_batch_kind(g, rine_world::DimensionId::Overworld, centers, power, false, ExplosionKind::Tnt);
 }
 
-pub fn explode_batch_in(g: &mut Game, dim: rine_world::DimensionId, centers: Vec<[f64; 3]>, power: f32) {
-    explode_batch_kind(g, dim, centers, power, false, ExplosionKind::Tnt);
-}
-
-pub fn explode_batch_in_fire(g: &mut Game, dim: rine_world::DimensionId, centers: Vec<[f64; 3]>, power: f32, fire: bool) {
-    explode_batch_kind(g, dim, centers, power, fire, ExplosionKind::Tnt);
-}
-
 pub fn explode_batch_kind(
     g: &mut Game,
     dim: rine_world::DimensionId,
@@ -537,7 +634,7 @@ pub fn explode_batch_wither_dangerous(
 fn explode_batch_impl(
     g: &mut Game,
     dim: rine_world::DimensionId,
-    centers: Vec<[f64; 3]>,
+    mut centers: Vec<[f64; 3]>,
     power: f32,
     fire: bool,
     kind: ExplosionKind,
@@ -547,6 +644,12 @@ fn explode_batch_impl(
 ) {
     if centers.is_empty() || !(power > 0.0) {
         return;
+    }
+    if g.plugins.is_some() {
+        centers.retain(|&c| !super::plugins::emit_explosion(g.plugins.as_ref(), dim, c, power, 0));
+        if centers.is_empty() {
+            return;
+        }
     }
     if !g.blocks.sculk.is_empty(dim) {
         for &c in &centers {
@@ -693,11 +796,7 @@ fn explode_batch_impl(
                         if dist > reach {
                             return;
                         }
-                        let exp = if takes_dmg {
-                            exposure_box(&mut rd, c, e.pos, half_w, height)
-                        } else {
-                            1.0
-                        };
+                        let exp = exposure_box(&mut rd, c, e.pos, half_w, height);
                         let impact = (1.0 - dist / reach) * exp;
                         if impact <= 0.0 {
                             return;
@@ -1817,4 +1916,45 @@ pub fn explode_wind_charge(
 
     super::blocks::sculk::emit_game_event(g, dim, super::blocks::sculk::GameEvent::Explode, center, Default::default());
     triggered_count
+}
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn seen_percent_matches_vanilla_unobstructed_occluded_and_axis_aligned() {
+        rine_data::init();
+        let stone = rine_data::get().blocks.default_state("minecraft:stone");
+        let air = rine_data::get().blocks.default_state("minecraft:air");
+
+        // 1. Unobstructed player AABB (0.6 wide x 1.8 tall) -> 1.0
+        let open = seen_percent(|_, _, _| air, [0.5, 64.5, 0.5], [3.5, 64.0, 0.5], 0.3, 1.8);
+        assert!((open - 1.0).abs() < 1e-6, "unobstructed exposure must be 1.0, got {open}");
+
+        // 2. Solid stone wall at x = 2 blocking all rays -> 0.0
+        let blocked = seen_percent(|x, _, _| if x == 2 { stone } else { air }, [0.5, 64.5, 0.5], [3.5, 64.0, 0.5], 0.3, 1.8);
+        assert!((blocked - 0.0).abs() < 1e-6, "fully occluded exposure must be 0.0, got {blocked}");
+
+        // 3. Partial cover (wall at x = 2, y <= 64, top face y = 65.0).
+        // Exact vanilla `ServerExplosion.getSeenPercent` samples 3x5x3 = 45 points;
+        // only the top row (yy = 4/4.6, fy = 65.5652) at the two nearer x columns
+        // clears y = 65.0 at x = 2.0 (6 / 45 = 2 / 15).
+        let partial = seen_percent(
+            |x, y, _| if x == 2 && y <= 64 { stone } else { air },
+            [0.5, 64.5, 0.5],
+            [3.5, 64.0, 0.5],
+            0.3,
+            1.8,
+        );
+        let expected_partial = (6.0f32 / 45.0f32) as f64;
+        assert!(
+            (partial - expected_partial).abs() < 1e-6,
+            "partial cover must match exact vanilla 6/45 ({expected_partial}), got {partial}"
+        );
+
+        // 4. Axis-aligned integer-coordinate ray (regression test for INF * 0.0 = NaN DDA hang)
+        let aligned = seen_percent(|_, _, _| air, [0.0, 64.0, 0.0], [3.0, 64.0, 0.0], 0.3, 1.8);
+        assert!((aligned - 1.0).abs() < 1e-6, "axis-aligned integer coords must return 1.0, got {aligned}");
+    }
 }

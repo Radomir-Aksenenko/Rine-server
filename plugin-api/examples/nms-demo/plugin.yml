@@ -1,0 +1,8 @@
+name: NmsDemo
+version: 1.0.0
+main: nmsdemo.NmsDemoPlugin
+api-version: "26.3"
+commands:
+  nmsdemo:
+    description: Exercises ProtocolLib/GrimAC Netty, FAWE LevelChunkSection, Citizens NPC packets, and CraftBukkit NMS
+    usage: /nmsdemo

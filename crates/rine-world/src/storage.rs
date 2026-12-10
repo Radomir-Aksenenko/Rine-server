@@ -379,6 +379,17 @@ impl RegionStore {
         }
     }
 
+    /// Opens a region store for an arbitrary custom datapack dimension (`dimensions/<ns>/<path>`).
+    pub fn open_subpath(dir: &str, subpath: &str) -> Self {
+        let root = PathBuf::from(dir).join(subpath).join("chunks");
+        Self {
+            dim: DimensionId::Overworld,
+            root: root.clone(),
+            pool: RegionPool::new(root, "rrg", REGION_MAGIC),
+            anvil: crate::anvil::AnvilStore::open_subpath(dir, subpath, "region"),
+        }
+    }
+
     pub fn anvil(&self) -> &crate::anvil::AnvilStore {
         &self.anvil
     }

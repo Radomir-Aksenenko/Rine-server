@@ -124,7 +124,7 @@ pub(super) fn can_use<L: BlockLookup>(
             target_pos.is_some()
         }
         GoalKind::Beg { look_dist, target_slot, .. } => {
-            if let Some(slot) = players.nearest_tempting(mob.pos, FOOD_WOLF_BEG, (*look_dist as f64) * (*look_dist as f64)) {
+            if let Some(slot) = players.nearest_tempting(mob.dim, mob.pos, FOOD_WOLF_BEG, (*look_dist as f64) * (*look_dist as f64)) {
                 *target_slot = Some(slot);
                 true
             } else {
@@ -135,7 +135,7 @@ pub(super) fn can_use<L: BlockLookup>(
             if !is_day || next_int(mob.rng, 8000) != 0 {
                 return false;
             }
-            if let Some((v, _)) = mobs.nearest_matching(mob.pos, 6.0, ROLE_VILLAGER, 0, mob.eid, None) {
+            if let Some((v, _)) = mobs.nearest_matching(mob.dim, mob.pos, 6.0, ROLE_VILLAGER, 0, mob.eid, None) {
                 *target_eid = Some(v.eid);
                 true
             } else {
@@ -143,7 +143,7 @@ pub(super) fn can_use<L: BlockLookup>(
             }
         }
         GoalKind::FollowCaravan { caravan_head, .. } => {
-            if let Some((head, d2)) = mobs.nearest_matching(mob.pos, 9.0, ROLE_LLAMA, 0, mob.eid, None) {
+            if let Some((head, d2)) = mobs.nearest_matching(mob.dim, mob.pos, 9.0, ROLE_LLAMA, 0, mob.eid, None) {
                 if d2 > 4.0 {
                     *caravan_head = Some(head.eid);
                     return true;

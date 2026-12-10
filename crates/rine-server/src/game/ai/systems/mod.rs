@@ -34,8 +34,8 @@ pub trait EffectHost {
     fn world_block(&self, x: i32, y: i32, z: i32) -> u16;
     fn set_block(&mut self, pos: BlockPos, st: u16);
     fn send_level_event_chunk(&mut self, ev: i32, pos: BlockPos, data: i32);
-    fn sound_near(&mut self, sound: &str, cat: i32, pos: [f64; 3], vol: f32, pitch: f32);
     fn broadcast_entity_damage(&mut self, eid: i32, cause: &str, attacker_eid: Option<i32>);
+    fn on_entity_death(&mut self, _eid: i32, _ty: u16) {}
     fn player_slot_of(&self, eid: i32) -> Option<usize>;
     fn player_count(&self) -> usize;
     fn player_pos_if_vulnerable(&self, slot: usize) -> Option<[f64; 3]>;
@@ -59,13 +59,9 @@ pub trait EffectHost {
     fn trigger_player_thorns(&mut self, victim_slot: usize, attacker_eid: i32);
     fn ignite_player_from_attack(&mut self, slot: usize, fire_aspect_lvl: u8);
     fn spawn_mob_at(&mut self, ty: u16, pos: [f64; 3]) -> i32;
-    fn spawn_item_at(&mut self, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32);
-    fn spawn_xp_at(&mut self, pos: [f64; 3], amount: i32, seed: u64);
     fn hurt_mob_idx(&mut self, midx: usize, dmg: f32, cause: &'static str, owner_eid: i32, from_pos: Option<[f64; 3]>) -> bool;
     fn hurt_mob_eid(&mut self, eid: i32, dmg: f32, cause: &'static str, attacker_eid: Option<i32>, from_pos: Option<[f64; 3]>);
     fn process_blasts(&mut self, blasts: Vec<[f64; 3]>);
-    fn process_mob_blasts(&mut self, blasts: Vec<[f64; 3]>);
-    fn process_mob_blasts_power(&mut self, blasts: Vec<[f64; 3]>, power: f32, wither_dangerous: bool);
     fn send_level_event_global(&mut self, ev: i32, pos: BlockPos, data: i32);
     fn boost_player_elytra(&mut self, slot: usize);
     fn knock_player(&mut self, slot: usize, dv: [f64; 3]);
@@ -115,10 +111,7 @@ pub trait EffectHost {
     fn insert_vehicle_container_item(&mut self, _vehicle_eid: i32, stack: Stack) -> Stack { stack }
     #[inline]
     fn biome_name_in(&self, _dim: rine_world::DimensionId, _x: i32, _y: i32, _z: i32) -> &'static str { "minecraft:plains" }
-    #[inline]
-    fn process_mob_blasts_in(&mut self, _dim: rine_world::DimensionId, blasts: Vec<[f64; 3]>, power: f32, wither_dangerous: bool) {
-        self.process_mob_blasts_power(blasts, power, wither_dangerous);
-    }
+    fn process_mob_blasts_in(&mut self, dim: rine_world::DimensionId, blasts: Vec<[f64; 3]>, power: f32, wither_dangerous: bool);
     #[inline]
     fn process_tnt_blasts_in(&mut self, _dim: rine_world::DimensionId, blasts: Vec<([f64; 3], f32)>) {
         self.process_blasts(blasts.into_iter().map(|(p, _)| p).collect());
@@ -167,4 +160,12 @@ pub trait EffectHost {
     fn is_raining_overworld(&self) -> bool { false }
     #[inline]
     fn is_thundering_overworld(&self) -> bool { false }
+    #[inline]
+    fn on_end_crystal_destroyed(&mut self, _dim: rine_world::DimensionId, _eid: i32, _pos: [f64; 3]) {}
+    #[inline]
+    fn is_in_swamp_hut_overworld(&self, _pos: BlockPos) -> bool { false }
+    #[inline]
+    fn local_difficulty_effective(&self, _dim: rine_world::DimensionId, _pos: BlockPos) -> f32 {
+        match self.difficulty() { 0 => 0.0, 1 => 0.75, 2 => 1.5, _ => 2.25 }
+    }
 }

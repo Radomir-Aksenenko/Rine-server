@@ -337,3 +337,22 @@ fn gen_queue_prioritizes_closest_and_cancels_stale() {
     assert_eq!(q.pop_next(&alive, &mut cancelled), None);
     assert_eq!(cancelled, vec![ChunkPos::new(20, 20)]);
 }
+
+#[test]
+fn poi_save_all_dispatches_dirty_snapshot_to_io_save_pool() {
+    rine_data::init();
+    let dir = std::env::temp_dir().join(format!("rine-poi-async-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir_s = dir.to_string_lossy().into_owned();
+    let pos = (4, 65, 5);
+    {
+        let mut w = World::new(11, &dir_s, false);
+        w.poi.add(pos, rine_world::poi::PoiType::NetherPortal);
+        w.save_all();
+        // Blocking shutdown waits for any in-flight IO_SAVE_POOL POI batch and flushes.
+        w.save_all_blocking();
+    }
+    let mut reopened = rine_world::PoiManager::open(&dir_s, rine_world::DimensionId::Overworld);
+    assert_eq!(reopened.get_type(pos), Some(rine_world::poi::PoiType::NetherPortal));
+    let _ = std::fs::remove_dir_all(&dir);
+}

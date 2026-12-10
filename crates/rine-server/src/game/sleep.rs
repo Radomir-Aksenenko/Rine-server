@@ -713,7 +713,10 @@ mod tests {
 
     fn make_sleep_game(dim: rine_world::DimensionId, pos: [f64; 3]) -> (Game, usize) {
         rine_data::init();
-        let cfg = crate::config::Config::default();
+        let mut cfg = crate::config::Config::default();
+        cfg.vanilla_vegetation = false;
+        cfg.generate_structures = false;
+        cfg.view_distance = 2;
         let (new_tx, new_rx) = crossbeam_channel::unbounded();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
         let shared = std::sync::Arc::new(crate::net::Shared {

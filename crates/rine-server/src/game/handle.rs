@@ -36,10 +36,32 @@ pub fn handle_edit_book(g: &mut Game, slot: usize, inv_index: i32, pages: &[Stri
 }
 
 pub fn process_inbound(g: &mut Game, slot: usize) {
+    let intercept = g.plugins.as_ref().is_some_and(|h| h.wants_inbound_packets());
     for _ in 0..MAX_PACKETS_PER_TICK {
         let Some(p) = g.player(slot) else { return };
+        if let Some(pk) = p.pop_injected_inbound() {
+            if let Err(e) = handle(g, slot, &pk) {
+                if let Some(p) = g.player(slot) {
+                    tracing::debug!("{}: bad plugin-injected packet: {e}", p.name);
+                }
+            }
+            continue;
+        }
         let Ok(pk) = p.inbound.try_recv() else { return };
-        if let Err(e) = handle(g, slot, &pk) {
+        let res = if intercept {
+            let verdict = g.players.get(slot).and_then(|o| o.as_ref()).map_or(
+                rine_plugin::PacketInterceptResult::Allow,
+                |p| super::plugins::intercept_inbound(g.plugins.as_ref(), &p.name, &pk),
+            );
+            match verdict {
+                rine_plugin::PacketInterceptResult::Allow => handle(g, slot, &pk),
+                rine_plugin::PacketInterceptResult::Cancel => Ok(()),
+                rine_plugin::PacketInterceptResult::Replace(modified) => handle(g, slot, &modified),
+            }
+        } else {
+            handle(g, slot, &pk)
+        };
+        if let Err(e) = res {
             if let Some(p) = g.player(slot) {
                 tracing::debug!("{}: bad packet: {e}", p.name);
                 p.kick = Some(format!("Ошибка протокола: {e}"));
@@ -571,6 +593,8 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_PUNCH => {
             let Some(p) = g.player(slot) else { return Ok(()) };
+            // Vanilla `ServerGamePacketListenerImpl.handleAnimate` (`ServerGamePacketListenerImpl.java:2759`)
+            p.attack_ticks = 0;
             let eid = p.eid;
             let f = out::frame_swing(eid, 0);
             super::track::send_to_trackers(g, eid, &f);
@@ -1240,6 +1264,35 @@ fn on_move(
         if !super::survival::validate_player_move(g, slot, [x, y, z], on_ground) {
             return;
         }
+        let has_plugins = g.plugins.is_some();
+        let Some(p) = g.player(slot) else { return };
+        let from_pos = p.pos;
+        let (pyaw, ppitch) = rot.unwrap_or((p.yaw, p.pitch));
+        let pname_for_plugin = if has_plugins && d2 > 1e-6 {
+            Some((p.name.clone(), p.dim))
+        } else {
+            None
+        };
+        if let Some((pname, pdim)) = pname_for_plugin {
+            let cancelled = super::plugins::check(
+                g,
+                rine_plugin::SyncKind::Move,
+                rine_plugin::Event::Move {
+                    name: pname,
+                    dim: pdim.key().to_string(),
+                    from: from_pos,
+                    to: [x, y, z],
+                    yaw: pyaw,
+                    pitch: ppitch,
+                },
+            );
+            if cancelled {
+                if let Some(p) = g.player(slot) {
+                    p.teleport(from_pos[0], from_pos[1], from_pos[2], pyaw, ppitch);
+                }
+                return;
+            }
+        }
         let Some(p) = g.player(slot) else { return };
         let was_on_ground = p.on_ground;
         let fall_dist = p.fall_distance;
@@ -1257,7 +1310,7 @@ fn on_move(
             super::item_behavior::frost_walker_tick(g, slot);
             super::item_behavior::soul_speed_tick(g, slot, moved_block);
         }
-        if !g.blocks.sculk.is_empty(dim) {
+        if !g.blocks.sculk.is_empty(dim) || g.entities.world_events.has_vibration_listeners() {
             let below = g.dim_world(dim).get_block(x.floor() as i32, (y - 0.2).floor() as i32, z.floor() as i32);
             let ctx = super::blocks::sculk::EventContext::from_player(g, slot, Some(below));
             if !was_on_ground && on_ground && fall_dist > 0.0 {

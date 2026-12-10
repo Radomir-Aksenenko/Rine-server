@@ -323,8 +323,8 @@ fn display_of(b: &Boss, id: &str) -> Text {
     Text::tr("chat.square_brackets", vec![b.name.clone().color(fmt).on_hover(hover_text(&Text::plain(id))).insertion(id)])
 }
 
-fn id_arg(x: &Ctx) -> String {
-    x.id("id").to_string()
+fn id_arg(x: &Ctx) -> CmdResult<String> {
+    Ok(x.id("id")?.to_string())
 }
 
 fn boss_of(x: &Ctx, id: &str) -> CmdResult<Boss> {
@@ -351,7 +351,7 @@ fn list(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn add(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let name = x.component("name")?;
     if x.g.cs.bossbar.events.contains_key(&id) {
         return Err(CmdError::tr("commands.bossbar.create.failed", vec![lit(&id)]));
@@ -367,7 +367,7 @@ fn add(x: &mut Ctx) -> CmdResult<i32> {
 
 /// `removeBar`: members get a remove packet, then the bar is dropped.
 fn remove(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     let msg = Text::tr("commands.bossbar.remove.success", vec![display_of(&b, &id)]);
     let slots = online_members(x.g, &b);
@@ -383,21 +383,21 @@ fn remove(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn get_value(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     x.success(Text::tr("commands.bossbar.get.value", vec![display_of(&b, &id), lit(b.value)]), true);
     Ok(b.value)
 }
 
 fn get_max(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     x.success(Text::tr("commands.bossbar.get.max", vec![display_of(&b, &id), lit(b.max)]), true);
     Ok(b.max)
 }
 
 fn get_visible(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     let (key, r) = if b.visible { ("commands.bossbar.get.visible.visible", 1) } else { ("commands.bossbar.get.visible.hidden", 0) };
     x.success(Text::tr(key, vec![display_of(&b, &id)]), true);
@@ -405,7 +405,7 @@ fn get_visible(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn get_players(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     let members = online_members(x.g, &b);
     let n = members.len();
@@ -421,7 +421,7 @@ fn get_players(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn set_name(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let name = x.component("name")?;
     let b = boss_of(x, &id)?;
     if b.name == name {
@@ -437,7 +437,7 @@ fn set_name(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn set_color(x: &mut Ctx, color: u8) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     if b.color == color {
         return Err(CmdError::key("commands.bossbar.set.color.unchanged"));
@@ -452,7 +452,7 @@ fn set_color(x: &mut Ctx, color: u8) -> CmdResult<i32> {
 }
 
 fn set_style(x: &mut Ctx, overlay: u8) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     if b.overlay == overlay {
         return Err(CmdError::key("commands.bossbar.set.style.unchanged"));
@@ -467,8 +467,8 @@ fn set_style(x: &mut Ctx, overlay: u8) -> CmdResult<i32> {
 }
 
 fn set_value_cmd(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
-    let v = x.int("value");
+    let id = id_arg(x)?;
+    let v = x.int("value")?;
     let b = boss_of(x, &id)?;
     if b.value == v {
         return Err(CmdError::key("commands.bossbar.set.value.unchanged"));
@@ -479,8 +479,8 @@ fn set_value_cmd(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn set_max_cmd(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
-    let v = x.int("max");
+    let id = id_arg(x)?;
+    let v = x.int("max")?;
     let b = boss_of(x, &id)?;
     if b.max == v {
         return Err(CmdError::key("commands.bossbar.set.max.unchanged"));
@@ -491,8 +491,8 @@ fn set_max_cmd(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn set_visible(x: &mut Ctx) -> CmdResult<i32> {
-    let id = id_arg(x);
-    let visible = x.bool("visible");
+    let id = id_arg(x)?;
+    let visible = x.bool("visible")?;
     let b = boss_of(x, &id)?;
     if b.visible == visible {
         let key = if visible { "commands.bossbar.set.visibility.unchanged.visible" } else { "commands.bossbar.set.visibility.unchanged.hidden" };
@@ -522,7 +522,7 @@ fn set_players(x: &mut Ctx) -> CmdResult<i32> {
 
 /// `CustomBossEvent.setPlayers` plus the feedback message.
 fn apply_players(x: &mut Ctx, targets: Vec<usize>) -> CmdResult<i32> {
-    let id = id_arg(x);
+    let id = id_arg(x)?;
     let b = boss_of(x, &id)?;
     let target_uuids: BTreeSet<u128> = targets.iter().filter_map(|s| x.g.players.get(*s).and_then(|p| p.as_ref()).map(|p| p.uuid.as_u128())).collect();
     let to_remove: Vec<u128> = b.players.iter().filter(|u| !target_uuids.contains(u)).copied().collect();

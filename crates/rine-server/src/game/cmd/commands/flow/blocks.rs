@@ -239,7 +239,7 @@ fn volume(lo: [i32; 3], hi: [i32; 3]) -> i64 {
 }
 
 fn resolve_dimension(x: &Ctx, arg: &str) -> CmdResult<DimensionId> {
-    let id = x.id(arg);
+    let id = x.id(arg)?;
     DimensionId::from_key(id).ok_or_else(|| CmdError::tr("argument.dimension.invalid", vec![lit(id)]))
 }
 
@@ -263,7 +263,7 @@ fn chunks_loaded(g: &Game, dim: DimensionId, lo: [i32; 3], hi: [i32; 3]) -> bool
 fn setblock(x: &mut Ctx, destroy: bool, keep: bool, strict: bool) -> CmdResult<i32> {
     let dim = x.src.dim_id();
     let pos = x.block_pos("pos")?;
-    let (state, nbt) = match x.arg("block") {
+    let (state, nbt) = match x.arg("block")? {
         Arg::Block(b) => (b.state, b.nbt.clone()),
         _ => return Err(CmdError::key("commands.setblock.failed")),
     };
@@ -321,7 +321,7 @@ fn fill_cmd(x: &mut Ctx) -> CmdResult<i32> {
     let filter = if path.contains(" keep") {
         FillFilter::Air
     } else if x.has("filter") {
-        match x.arg("filter") {
+        match x.arg("filter")? {
             Arg::BlockPredicate(p) => FillFilter::Block((**p).clone()),
             _ => FillFilter::None,
         }
@@ -330,7 +330,7 @@ fn fill_cmd(x: &mut Ctx) -> CmdResult<i32> {
     };
     let from = x.block_pos("from")?;
     let to = x.block_pos("to")?;
-    let (state, nbt) = match x.arg("block") {
+    let (state, nbt) = match x.arg("block")? {
         Arg::Block(b) => (b.state, b.nbt.clone()),
         _ => return Err(CmdError::key("commands.fill.failed")),
     };
@@ -437,16 +437,16 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
     } else {
         x.src.dim_id()
     };
-    let begin = x.block_pos_unchecked("begin");
-    let end = x.block_pos_unchecked("end");
+    let begin = x.block_pos_unchecked("begin")?;
+    let end = x.block_pos_unchecked("end")?;
     let dst_dim = if x.has("targetDimension") {
         resolve_dimension(x, "targetDimension")?
     } else {
         x.src.dim_id()
     };
-    let dest = x.block_pos_unchecked("destination");
+    let dest = x.block_pos_unchecked("destination")?;
     let filter = if filtered {
-        match x.arg("filter") {
+        match x.arg("filter")? {
             Arg::BlockPredicate(p) => Some((**p).clone()),
             _ => None,
         }
@@ -581,9 +581,9 @@ fn quantize(v: i32) -> i32 {
 fn fillbiome_cmd(x: &mut Ctx) -> CmdResult<i32> {
     let from = x.block_pos("from")?;
     let to = x.block_pos("to")?;
-    let biome = x.id("biome").to_string();
+    let biome = x.id("biome")?.to_string();
     let filter: Option<(bool, String)> = if x.has("filter") {
-        match x.arg("filter") {
+        match x.arg("filter")? {
             Arg::ResourceOrTag(r) => Some((r.tag, r.id.clone())),
             _ => None,
         }

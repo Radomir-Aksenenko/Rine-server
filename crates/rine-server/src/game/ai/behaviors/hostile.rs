@@ -655,7 +655,7 @@ impl PhantomBehavior {
         if self.phase == PhantomPhase::Swoop
             && ctx
                 .mobs
-                .nearest_matching(*ctx.pos, 16.0, ROLE_CAT_OCELOT, 0, ctx.eid, None)
+                .nearest_matching(ctx.dim, *ctx.pos, 16.0, ROLE_CAT_OCELOT, 0, ctx.eid, None)
                 .is_some()
         {
             self.phase = PhantomPhase::Circle;
@@ -667,7 +667,7 @@ impl PhantomBehavior {
         let target_snap = match *ctx.target {
             Some(MobTarget::Player(slot)) => ctx.players.by_slot(slot),
             _ => {
-                if let Some((p, _)) = ctx.players.nearest_visible_player(*ctx.pos, 64.0, ctx.mob_name) {
+                if let Some((p, _)) = ctx.players.nearest_visible_player(ctx.dim, *ctx.pos, 64.0, ctx.mob_name) {
                     *ctx.target = Some(MobTarget::Player(p.slot));
                     Some(p)
                 } else {
@@ -853,7 +853,7 @@ impl VindicatorBehavior {
             use crate::game::entity::ai::mobs::{ROLE_ILLAGER, ROLE_LIVING_ANY};
             if let Some((m, _)) = ctx
                 .mobs
-                .nearest_matching(*ctx.pos, 16.0, ROLE_LIVING_ANY, ROLE_ILLAGER, ctx.eid, None)
+                .nearest_matching(ctx.dim, *ctx.pos, 16.0, ROLE_LIVING_ANY, ROLE_ILLAGER, ctx.eid, None)
             {
                 *ctx.target = Some(MobTarget::Mob(m.eid));
             }
@@ -1052,7 +1052,7 @@ impl SpellcasterBehavior {
             && ctx.mob_griefing
             && ctx
                 .mobs
-                .nearest_matching(*ctx.pos, 16.0, ROLE_SHEEP, 0, ctx.eid, None)
+                .nearest_matching(ctx.dim, *ctx.pos, 16.0, ROLE_SHEEP, 0, ctx.eid, None)
                 .is_some()
         {
             self.current_spell = SPELL_WOLOLO;
@@ -1127,7 +1127,7 @@ impl RavagerBehavior {
             self.roar_tick -= 1;
             if self.roar_tick == 10 {
                 out.entity_event = Some(69); // EntityEvent.RAVAGER_ROARED
-                if let Some((p, d2)) = ctx.players.nearest(*ctx.pos, 4.5) {
+                if let Some((p, d2)) = ctx.players.nearest(ctx.dim, *ctx.pos, 4.5) {
                     if d2 <= 20.25 {
                         out.attack_player = Some((p.slot, 6.0));
                     }

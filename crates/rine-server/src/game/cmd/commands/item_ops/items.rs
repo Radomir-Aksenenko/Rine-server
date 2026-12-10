@@ -118,7 +118,7 @@ fn sync_inventory(g: &mut Game, slot: usize) {
 
 fn give(x: &mut Ctx) -> CmdResult<i32> {
     let targets = x.players("targets")?;
-    let (name, comps) = match x.arg("item") {
+    let (name, comps) = match x.arg("item")? {
         Arg::Item(i) => (i.item.clone(), i.components.clone()),
         _ => return Err(CmdError::key("argument.item.id.invalid")),
     };
@@ -525,12 +525,12 @@ fn clear_item(x: &mut Ctx) -> CmdResult<i32> {
 fn clear_item_max(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
     let f = predicate_arg(x)?;
-    let max = x.int("maxCount");
+    let max = x.int("maxCount")?;
     clear_inventory(x, &slots, f, max)
 }
 
 fn predicate_arg(x: &Ctx) -> CmdResult<Filter> {
-    match x.arg("item") {
+    match x.arg("item")? {
         Arg::ItemPredicate(p) => Ok(Filter::Pred((**p).clone())),
         _ => Err(CmdError::key("argument.item.id.invalid")),
     }
@@ -720,7 +720,7 @@ fn item_display_name(st: &Stack) -> Text {
 /// validating max level, item compatibility, and conflicting enchantments.
 fn enchant(x: &mut Ctx) -> CmdResult<i32> {
     let eids = x.entities("targets")?;
-    let ench_raw = x.id("enchantment").to_string();
+    let ench_raw = x.id("enchantment")?.to_string();
     let ench_full = norm_item(&ench_raw);
     let ench_reg = rine_data::get().registries.find("minecraft:enchantment");
     let custom_nbt = x

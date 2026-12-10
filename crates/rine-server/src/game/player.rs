@@ -153,6 +153,8 @@ pub struct Player {
     pub props: Vec<(String, String, Option<String>)>,
     pub info: ClientInfo,
     pub inbound: crossbeam_channel::Receiver<BytesMut>,
+    /// Synthetic inbound play packets injected by plugins, drained by `handle::process_inbound`.
+    pub injected_inbound: VecDeque<BytesMut>,
     pub outbound: UnboundedSender<Out>,
     pub alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Frames queued during this tick, flushed once at tick end.
@@ -340,6 +342,7 @@ impl Player {
             props: np.properties,
             info: np.info,
             inbound: np.inbound,
+            injected_inbound: VecDeque::new(),
             outbound: np.outbound,
             alive: np.alive,
             out: Vec::with_capacity(32),
@@ -605,6 +608,18 @@ impl Player {
         self.inv.state_id = self.inv.state_id.wrapping_add(1) & 0x7FFF;
         let pkt = crate::out::container_slot(0, self.inv.state_id, slot as i16, &self.inv.slots[slot]);
         self.send(pkt);
+    }
+
+    /// Enqueues a synthetic inbound play packet injected by a plugin.
+    #[inline]
+    pub fn push_injected_inbound(&mut self, data: BytesMut) {
+        self.injected_inbound.push_back(data);
+    }
+
+    /// Pops the next plugin-injected inbound play packet, if any.
+    #[inline]
+    pub fn pop_injected_inbound(&mut self) -> Option<BytesMut> {
+        self.injected_inbound.pop_front()
     }
 
     /// Vanilla `Player.getDesiredPose`.

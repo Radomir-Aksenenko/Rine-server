@@ -55,7 +55,7 @@ pub fn register(c: &mut Commands) {
             .collect())
     });
     c.modifier("execute positioned pos", false, |x| {
-        let p = x.vec3("pos");
+        let p = x.vec3("pos")?;
         Ok(vec![x.src.with_pos(p).with_anchor(false)])
     });
     c.modifier("execute positioned as targets", true, |x| {
@@ -69,11 +69,11 @@ pub fn register(c: &mut Commands) {
         if !x.g.dim_world(dim).is_loaded(bx, bz) {
             return Err(CmdError::key("argument.pos.unloaded"));
         }
-        let h = height_dim(x.g, dim, x.enum_("heightmap"), bx, bz);
+        let h = height_dim(x.g, dim, x.enum_("heightmap")?, bx, bz);
         Ok(vec![x.src.with_pos([p[0], h as f64, p[2]])])
     });
     c.modifier("execute rotated rot", false, |x| {
-        let r = x.rotation("rot");
+        let r = x.rotation("rot")?;
         Ok(vec![x.src.with_rot(r)])
     });
     c.modifier("execute rotated as targets", true, |x| {
@@ -81,12 +81,12 @@ pub fn register(c: &mut Commands) {
         Ok(ents.into_iter().map(|e| x.src.with_rot(select::entity_rot(x.g, e))).collect())
     });
     c.modifier("execute facing pos", false, |x| {
-        let to = x.vec3("pos");
+        let to = x.vec3("pos")?;
         let from = x.pose().anchor_pos;
         Ok(vec![x.src.with_rot(facing(from, to))])
     });
     c.modifier("execute facing entity targets anchor", true, |x| {
-        let eyes = x.enum_("anchor") == 1;
+        let eyes = x.enum_("anchor")? == 1;
         let ents = x.optional_entities("targets")?;
         let from = x.pose().anchor_pos;
         Ok(ents
@@ -101,7 +101,7 @@ pub fn register(c: &mut Commands) {
             .collect())
     });
     c.modifier("execute align axes", false, |x| {
-        let axes = match x.arg("axes") {
+        let axes = match x.arg("axes")? {
             Arg::Swizzle(s) => *s,
             _ => 0,
         };
@@ -114,18 +114,18 @@ pub fn register(c: &mut Commands) {
         Ok(vec![x.src.with_pos(p)])
     });
     c.modifier("execute anchored anchor", false, |x| {
-        let eyes = x.enum_("anchor") == 1;
+        let eyes = x.enum_("anchor")? == 1;
         Ok(vec![x.src.with_anchor(eyes)])
     });
     c.modifier("execute in dimension", false, |x| {
-        let d = x.id("dimension").to_string();
+        let d = x.id("dimension")?.to_string();
         match dimension(&d) {
             Some(dim) => Ok(vec![x.src.with_dim(dim)]),
             None => Err(CmdError::tr("argument.dimension.invalid", vec![lit(&d)])),
         }
     });
     c.modifier("execute summon entity", false, |x| {
-        let ty = x.id("entity").to_string();
+        let ty = x.id("entity")?.to_string();
         let pos = x.src.pos;
         let src = x.src.clone();
         let e = summon::create_entity(x.g, &src, &ty, pos, &Tag::compound(), true)?;
@@ -224,7 +224,7 @@ pub fn register(c: &mut Commands) {
     }
     for which in ["value", "max"] {
         c.modifier(&format!("execute store result bossbar id {which}"), false, |x| {
-            let id = x.id("id").to_string();
+            let id = x.id("id")?.to_string();
             if !bossbar::exists(x.g, &id) {
                 return Err(CmdError::tr("commands.bossbar.unknown", vec![lit(&id)]));
             }
@@ -298,7 +298,7 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
         "biome" => {
             let pos = x.block_pos("pos")?;
             let biome = biome_at_dim(x.g, dim, pos);
-            Ok(match x.arg("biome") {
+            Ok(match x.arg("biome")? {
                 Arg::ResourceOrTag(r) if r.tag => x.g.cs.datapack.tag_contains("minecraft:worldgen/biome", &r.id, biome),
                 Arg::ResourceOrTag(r) => r.id == biome,
                 _ => false,
@@ -306,14 +306,14 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
         }
         "loaded" => {
             // `isChunkLoaded`: the position must be inside the dimension
-            let p = x.block_pos_unchecked("pos");
+            let p = x.block_pos_unchecked("pos")?;
             if !(dim.min_y()..dim.min_y() + dim.height()).contains(&p[1]) {
                 return Err(CmdError::key("argument.pos.outofworld"));
             }
             Ok(x.g.dim_world(dim).is_loaded(p[0], p[2]))
         }
         "dimension" => {
-            let d = x.id("dimension");
+            let d = x.id("dimension")?;
             match dimension(d) {
                 Some(dim) => Ok(dim == x.src.dim),
                 None => Err(CmdError::tr("argument.dimension.invalid", vec![lit(d)])),
@@ -321,7 +321,7 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
         }
         "predicate" => {
             use rine_command::args::misc::IdOrInline;
-            match x.arg("predicate") {
+            match x.arg("predicate")? {
                 Arg::IdOrInline(IdOrInline::Id(id)) => {
                     let norm = if id.contains(':') { id.clone() } else { format!("minecraft:{id}") };
                     Ok(x.g.cs.predicates.get(&norm).is_some_and(|cond| {
@@ -343,8 +343,8 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
             }
         }
         "stopwatch" => {
-            let id = x.id("id");
-            let range = match x.arg("range") {
+            let id = x.id("id")?;
+            let range = match x.arg("range")? {
                 Arg::FloatRange(r) => *r,
                 _ => return Ok(false),
             };
@@ -375,7 +375,7 @@ fn score_test(x: &mut Ctx) -> CmdResult<bool> {
     };
     let t_val = scoreboard::score_by_id(x.g, t_name, toid);
     if op == "matches" {
-        let range = match x.arg("range") {
+        let range = match x.arg("range")? {
             Arg::IntRange(r) => *r,
             _ => return Ok(false),
         };
@@ -526,11 +526,11 @@ fn store_data(x: &mut Ctx) -> CmdResult<Vec<Source>> {
     let result = sub(x, 1) == "result";
     let kind = sub(x, 2);
     let ty = x.lit(x.c.nodes.len() - 2);
-    let scale = x.double("scale");
+    let scale = x.double("scale")?;
     let target = data::target(x, kind, "target")?;
-    let path = match x.arg("path") {
+    let path = match x.arg("path")? {
         Arg::NbtPath(p) => Arc::clone(p),
-        _ => unreachable!(),
+        _ => return Err(CmdError::key("command.unknown.argument")),
     };
     let cb: Callback = Some(Arc::new(move |g, ok, v| {
         let v = f64::from(if result { v } else { i32::from(ok) }) * scale;

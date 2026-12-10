@@ -33,6 +33,8 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 | Базовый срез | 2026-11-29 | 105 | 9 | 7 | 74 | 6 | 4 | 5 |
 | Волна 1 (ядро) | 2026-11-29 | **76** (-29) | **5** (-4) | **4** (-3) | **52** (-22) | 6 | 4 | 5 |
 | Волна 1.5 (26.3 паритет) | 2026-12-03 | **71** (-5) | 5 | **3** (-1) | **50** (-2) | 6 | **3** (-1) | **4** (-1) |
+| Фаза 0.2 (стабилизация CI) | 2026-12-06 | **71** (0 новых) | 5 (24 модуля) | 3 (1657 эл.) | 50 | 6 | 3 | 4 |
+| Фаза 3.3 (Волна 2.1 redstone) | 2026-12-06 | **69** (-2) | **4** (-1) | 3 (1656 эл.) | 50 | 6 | 3 | **3** (-1) |
 
 ### Волна 1 (2026-11-29): базовые слои и чистые границы (-29 диагностик)
 
@@ -90,11 +92,29 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 - **`long-file` `cmd/commands/scoreboard.rs`**: разделён на `scoreboard/{mod.rs,persist.rs,handlers.rs}` (`<= 1415` строк каждый).
 - **Дополнительные чистки (`rine-server`)**: устранён `shallow-module` в `components::stats` (`PlayerStats::reset` скрыт), из цикла `rine_server::game` выведены `ai::fluid`, `projectile` и `handle`.
 
+### Фаза 0.2 (2026-12-06): удержание границ `rine_server::game` (0 новых ошибок)
+
+Устранён регрессионный рост цикла `rine_server::game` (25 -> 24 модуля) и `tangle` `Game` (1660 -> 1657 элементов, строже baseline 1658):
+
+1. **`rine_server::game`: `plugins <-> handle` (инверсия `InjectInboundPacket`)**
+   ```text
+   ДО:     plugins ──(handle::handle_raw)──▶ handle ──(plugins::intercept_inbound(&Game))──▶ plugins
+   ПОСЛЕ:  plugins ──(Player::push_injected_inbound)──▶ player ◀── handle::process_inbound
+           handle  ──(plugins::intercept_inbound(Option<&PluginHost>, &str, &[u8]))──▶ plugins
+   ```
+   Вместо прямого обратного вызова `plugins -> handle::handle_raw` синтетические входящие пакеты складываются в `Player::injected_inbound` (`VecDeque<BytesMut>`, нулевые аллокации при пустой очереди) и разбираются в `handle::process_inbound` в том же тике. `plugins::{intercept_inbound, resend_chunk_to_viewers, sync_snapshot_parts}` переведены с `&Game`/`&mut Game` на узкие заимствования полей.
+2. **`crates/rine-server/src/game/mod.rs` (`long-file` 2007 -> 1980 строк)**: удалены 5 неиспользуемых методов (`save_ops`, `export_maps_to_store`, `send_chunk_viewers_except`, `broadcast_chat`, `spawn_placed_entity`).
+3. Baseline `.deslop-please.allow` сужен командой `deslop-please --lang rust --update-allow .deslop-please.allow` (tangle `Game`: 1658 -> 1657).
+
 ### Волна 2: локальные циклы без затрагивания `Game`-оркестратора
 
-- **`module-cycle` в `rine_server::game::redstone` (`engine, piston, rails`)**:
-  - `engine` одновременно определяет базовый контекст (`Lvl`, `Rs`, флаги обновлений) и диспетчеризует в `piston`/`rails`.
-  - План: вынести базовые типы (`Lvl`, `Rs`, константы флагов) в нижний слой `redstone::core` / `redstone`, сохранив точный ванильный порядок `CollectingNeighborUpdater` и `LevelTicks` в `engine`.
+- **`module-cycle` в `rine_server::game::redstone` (`engine, piston, rails`) + `long-file` `redstone/engine.rs` — ЗАКРЫТО (2026-12-06)**:
+  ```text
+  ДО:     engine (Lvl, Rs, сигналы + диспетчер) ◀──▶ {piston, rails}
+  ПОСЛЕ:  engine (диспетчер + Engine: EngineOps) ──▶ {piston, rails} ──▶ core (Lvl, Rs, сигналы, EngineOps)
+          engine ───────────────────────────────────────────────────────▶ core
+  ```
+  Базовые типы (`Lvl`, `Rs`, `fl`, `prio`, `Moving`, `Scratch`, сигналы, очереди тиков/обновлений) и zero-cost статический трейт `EngineOps` вынесены в нижний слой `redstone::core`; `piston` и `rails` параметризованы по `E: EngineOps` (нулевой оверхед, точный ванильный порядок `CollectingNeighborUpdater` и `LevelTicks`). Одновременно `redstone/engine.rs` сократился с 3122 до 1979 строк (ниже порога 2000), `Game` tangle сузился с 1657 до 1656 элементов, `.deslop-please.allow` сужен (-2 записи).
 - **`module-cycle` в `rine_server::game::cmd` (`cmdblock, commands, exec, feedback, select, source`)**:
   - `source` и `cmdblock` зависят от `exec::Callback`, а `exec` от `feedback`.
   - План: вынести `Callback` и `Source` на базовый уровень `cmd`, оставить `exec` и `commands` верхним слоем.

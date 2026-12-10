@@ -1,32 +1,70 @@
-//! End-to-end test: starts a real JVM and loads the bundled hello example plugin.
-//! If no JVM can be found, the test prints a skip message and passes.
+//! End-to-end test: starts a real JDK 25 JVM with official Paper 26.3 API (`paper-api-26.3.jar`
+//! + Adventure/MiniMessage/SnakeYAML/Guava/Gson) and loads BOTH `hello.jar` and `paper-demo.jar`
+//! simultaneously (testing multi-plugin loading, NativeBridge JNI callbacks, ServicesManager,
+//! YamlConfiguration, MiniMessage, BukkitScheduler, Commands, and real Paper HandlerList sync hooks).
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rine_plugin::{Action, Event, PluginHost, SyncKind};
+use rine_plugin::{
+    Action, Event, PacketDirection, PacketInterceptResult, PluginHost, Query, QueryResult, SyncKind,
+};
 
-fn collect_actions(host: &PluginHost, ticks: usize) -> Vec<Action> {
-    let mut out = Vec::new();
-    for _ in 0..ticks {
-        out.extend(host.tick());
-        std::thread::sleep(Duration::from_millis(50));
+fn encode_varint(mut v: i32, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v = ((v as u32) >> 7) as i32;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
     }
+}
+
+fn encode_move_pos(x: f64, y: f64, z: f64, flags: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(26);
+    encode_varint(30, &mut out); // S_MOVE_PLAYER_POS = 30
+    out.extend_from_slice(&x.to_be_bytes());
+    out.extend_from_slice(&y.to_be_bytes());
+    out.extend_from_slice(&z.to_be_bytes());
+    out.push(flags);
     out
 }
 
+fn wait_for_actions(
+    host: &PluginHost,
+    timeout: Duration,
+    ready: impl Fn(&[Action]) -> bool,
+) -> Vec<Action> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    loop {
+        out.extend(host.tick());
+        if ready(&out) || Instant::now() >= deadline {
+            return out;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
-fn hello_plugin_end_to_end() {
+fn paper_26_3_and_hello_plugins_end_to_end() {
     let hello_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/hello.jar");
-    assert!(
-        hello_jar.is_file(),
-        "missing {} - run plugin-api/build.ps1 first",
-        hello_jar.display()
-    );
+    let demo_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/paper-demo.jar");
+    let nms_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/nms-demo.jar");
+    assert!(hello_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", hello_jar.display());
+    assert!(demo_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", demo_jar.display());
+    assert!(nms_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", nms_jar.display());
 
     let dir = std::env::temp_dir().join(format!("rine-plugin-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     std::fs::copy(&hello_jar, dir.join("hello.jar")).expect("copy hello.jar");
+    std::fs::copy(&demo_jar, dir.join("paper-demo.jar")).expect("copy paper-demo.jar");
+    std::fs::copy(&nms_jar, dir.join("nms-demo.jar")).expect("copy nms-demo.jar");
 
     let host = match PluginHost::start(&dir) {
         Ok(Some(host)) => host,
@@ -38,56 +76,291 @@ fn hello_plugin_end_to_end() {
         Err(e) => panic!("PluginHost::start failed: {e:?}"),
     };
 
-    // Join: the plugin broadcasts a greeting containing the name.
+    // Allow extra scheduling headroom under parallel CI/build CPU contention.
+    host.set_sync_timeout(Duration::from_millis(500));
+
+    // Attach synchronous NativeBridge query handler & block state codec
+    host.set_query_handler(|q| match q {
+        Query::BlockAt { x: 0, y: 64, z: 0, .. } => QueryResult::Block {
+            state: "minecraft:emerald_block".into(),
+        },
+        _ => QueryResult::NotFound,
+    });
+    host.set_block_state_codec(
+        |spec| match spec {
+            "minecraft:air" => Some(0),
+            "minecraft:diamond_block" => Some(57),
+            _ => Some(1),
+        },
+        |id| match id {
+            0 => Some("minecraft:air".into()),
+            57 => Some("minecraft:diamond_block".into()),
+            _ => Some("minecraft:stone".into()),
+        },
+    );
+    // Before any player joins, no Netty handler is injected -> zero-overhead fast path!
+    assert!(!host.wants_inbound_packets());
+    assert!(!host.wants_outbound_packets());
+
+    // 1. Join: hello.jar emits Broadcast; paper-demo.jar emits MiniMessage + YamlConfiguration BroadcastComponent!
     host.post(Event::Join {
         name: "Tester".into(),
         uuid: "00000000-0000-0000-0000-000000000001".into(),
     });
-    let actions = collect_actions(&host, 10);
+    let actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Broadcast(_)))
+            && a.iter().any(|x| matches!(x, Action::BroadcastComponent { .. }))
+    });
     assert!(
         actions.iter().any(|a| matches!(a, Action::Broadcast(t) if t.contains("Tester"))),
-        "expected a Broadcast containing the name, got {actions:?}"
+        "expected hello.jar Broadcast containing Tester, got {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::BroadcastComponent { text_json }
+                if text_json.contains("Welcome from Paper 26.3 YamlConfiguration!")
+                && text_json.contains("Tester")
+        )),
+        "expected paper-demo.jar Adventure BroadcastComponent, got {actions:?}"
     );
 
-    // Command: /hello replies to the sender.
+    // 2. Command /hello -> hello.jar replies
     host.post(Event::Command {
         name: "Tester".into(),
         line: "/hello".into(),
     });
-    let actions = collect_actions(&host, 10);
+    let actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Message { .. }))
+    });
     assert!(
         actions.iter().any(|a| matches!(
             a,
             Action::Message { player, text } if player == "Tester" && text.contains("Привет")
         )),
-        "expected a Message reply to /hello, got {actions:?}"
+        "expected hello.jar Message reply to /hello, got {actions:?}"
     );
 
-    // Sync check: the plugin cancels diamond ore, and only diamond ore.
+    // 3. Command /demo -> ServicesManager (DemoEconomy=500) + NativeBridge.querySync (EMERALD_BLOCK) + BukkitScheduler!
+    host.post(Event::Command {
+        name: "Tester".into(),
+        line: "/demo".into(),
+    });
+    let actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::MessageComponent { .. }))
+            && a.iter().any(|x| matches!(x, Action::BroadcastComponent { .. }))
+    });
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::MessageComponent { player, text_json }
+                if player == "Tester"
+                && text_json.contains("Balance=500")
+                && text_json.contains("Block=EMERALD_BLOCK")
+                && text_json.contains("API5B=true")
+        )),
+        "expected paper-demo.jar MessageComponent with ServicesManager+NativeBridge+5B Core API result, got {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::ShowBossBar { player, .. } if player == "Tester"
+        )),
+        "expected BossBar.addPlayer to emit ShowBossBar, got {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::BroadcastComponent { text_json } if text_json.contains("ScheduledTaskRan")
+        )),
+        "expected BukkitScheduler runTaskLater BroadcastComponent, got {actions:?}"
+    );
+
+    // 4. Sync BlockBreakEvent & Paper AsyncChatEvent via real Paper HandlerList.
     assert!(host.wants_sync(SyncKind::BlockBreak), "plugin should register a BlockBreak listener");
-    let diamond = Event::BlockBreak {
+    assert!(host.wants_sync(SyncKind::Chat), "plugin should register an AsyncChatEvent listener");
+    assert!(host.sync_cancel(&Event::Chat {
+        name: "Tester".into(),
+        message: "this is forbidden_chat!".into(),
+    }));
+    assert!(!host.sync_cancel(&Event::Chat {
+        name: "Tester".into(),
+        message: "hello world".into(),
+    }));
+    assert!(host.sync_cancel(&Event::BlockBreak {
         name: "Tester".into(),
         x: 1,
         y: 2,
         z: 3,
         block: "minecraft:diamond_ore".into(),
-    };
-    assert!(host.sync_cancel(&diamond), "diamond ore break should be cancelled");
-
-    let stone = Event::BlockBreak {
+    }));
+    assert!(!host.sync_cancel(&Event::BlockBreak {
         name: "Tester".into(),
         x: 1,
         y: 2,
         z: 3,
         block: "minecraft:stone".into(),
-    };
-    assert!(!host.sync_cancel(&stone), "stone break should not be cancelled");
+    }));
 
-    // Commands registered by the plugin.
+    // 4b. Milestone 5B extended Paper events (AsyncPlayerPreLogin, PlayerInteractEntity, EntityDamageByEntity, PlayerTeleport, EntityExplode)
+    assert!(host.wants_sync(SyncKind::PlayerPreLogin));
+    assert!(host.sync_cancel(&Event::AsyncPlayerPreLogin {
+        name: "BannedBot".into(),
+        uuid: "00000000-0000-0000-0000-000000000099".into(),
+        address: "127.0.0.1".into(),
+    }));
+    assert!(!host.sync_cancel(&Event::AsyncPlayerPreLogin {
+        name: "GoodPlayer".into(),
+        uuid: "00000000-0000-0000-0000-000000000098".into(),
+        address: "127.0.0.1".into(),
+    }));
+    assert!(host.wants_sync(SyncKind::InteractEntity));
+    assert!(host.sync_cancel(&Event::PlayerInteractEntity {
+        name: "Tester".into(),
+        entity_id: 42,
+        entity_type: "minecraft:villager".into(),
+        hand: "main_hand".into(),
+    }));
+    assert!(host.sync_cancel(&Event::EntityDamage {
+        entity_id: 43,
+        entity_type: "minecraft:zombie".into(),
+        cause: "player".into(),
+        amount: 99.0,
+        attacker: Some("Tester".into()),
+    }));
+    assert!(host.sync_cancel(&Event::PlayerTeleport {
+        name: "Tester".into(),
+        from_dim: "minecraft:overworld".into(),
+        to_dim: "minecraft:overworld".into(),
+        x: 0.0,
+        y: -150.0,
+        z: 0.0,
+        cause: "plugin".into(),
+    }));
+    assert!(host.sync_cancel(&Event::Explosion {
+        dim: "minecraft:overworld".into(),
+        x: 999.0,
+        y: 64.0,
+        z: 0.0,
+        radius: 4.0,
+        block_count: 10,
+    }));
+
+    // 5. Commands registered by all plugins.
+    let cmds = host.commands();
+    assert!(cmds.iter().any(|c| c == "hello"), "commands() should contain hello, got {cmds:?}");
+    assert!(cmds.iter().any(|c| c == "demo"), "commands() should contain demo, got {cmds:?}");
+    assert!(cmds.iter().any(|c| c == "nmsdemo"), "commands() should contain nmsdemo, got {cmds:?}");
+
+    // 6. ProtocolLib / GrimAC Netty pipeline interception (injected on PlayerJoinEvent)
+    assert!(host.wants_inbound_packets(), "NmsDemoPlugin should have enabled inbound Netty interception");
+    assert!(host.wants_outbound_packets(), "NmsDemoPlugin should have enabled outbound Netty interception");
+
+    // 6a. GrimAC cancels suspicious move (y = 9500 > 9000)
+    let bad_move = encode_move_pos(1.0, 9500.0, 2.0, 1);
+    assert_eq!(
+        host.intercept_packet("Tester", PacketDirection::Inbound, &bad_move),
+        PacketInterceptResult::Cancel,
+        "GrimAC handler should cancel move with y > 9000"
+    );
+
+    // 6b. GrimAC rewrites move (y = 500 -> y = 64)
+    let rewrite_move = encode_move_pos(3.0, 500.0, 4.0, 1);
+    match host.intercept_packet("Tester", PacketDirection::Inbound, &rewrite_move) {
+        PacketInterceptResult::Replace(mod_bytes) => {
+            assert_eq!(mod_bytes[0], 30);
+            let y = f64::from_be_bytes(mod_bytes[9..17].try_into().unwrap());
+            assert_eq!(y, 64.0, "rewritten Y should be 64.0");
+        }
+        other => panic!("expected Replace with y=64.0, got {other:?}"),
+    }
+
+    // 6c. ProtocolLib cancels outbound packet id 999, allows id 45 (C_KEEP_ALIVE)
+    let mut out_cancel = Vec::new();
+    encode_varint(999, &mut out_cancel);
+    out_cancel.push(42);
+    assert_eq!(
+        host.intercept_packet("Tester", PacketDirection::Outbound, &out_cancel),
+        PacketInterceptResult::Cancel
+    );
+    let mut out_keepalive = Vec::new();
+    encode_varint(45, &mut out_keepalive);
+    out_keepalive.extend_from_slice(&123456789i64.to_be_bytes());
+    assert_eq!(
+        host.intercept_packet("Tester", PacketDirection::Outbound, &out_keepalive),
+        PacketInterceptResult::Allow
+    );
+
+    // 6d. Milestone 5C PacketEventsAdapter typed play packet cancel & rewrite
+    let mut carried_cancel = Vec::new();
+    encode_varint(54, &mut carried_cancel); // S_SET_CARRIED_ITEM = 54
+    carried_cancel.extend_from_slice(&7i16.to_be_bytes());
+    assert_eq!(
+        host.intercept_packet("Tester", PacketDirection::Inbound, &carried_cancel),
+        PacketInterceptResult::Cancel,
+        "PacketEventsAdapter should cancel S_SET_CARRIED_ITEM slot=7"
+    );
+    let mut carried_rewrite = Vec::new();
+    encode_varint(54, &mut carried_rewrite);
+    carried_rewrite.extend_from_slice(&4i16.to_be_bytes());
+    match host.intercept_packet("Tester", PacketDirection::Inbound, &carried_rewrite) {
+        PacketInterceptResult::Replace(bytes) => {
+            assert_eq!(bytes[0], 54);
+            let slot = i16::from_be_bytes([bytes[1], bytes[2]]);
+            assert_eq!(slot, 2, "PacketEventsAdapter should rewrite slot 4 -> 2");
+        }
+        other => panic!("expected Replace with slot=2, got {other:?}"),
+    }
+    let mut health_rewrite = Vec::new();
+    encode_varint(106, &mut health_rewrite); // C_SET_HEALTH = 106
+    health_rewrite.extend_from_slice(&1.0f32.to_be_bytes());
+    encode_varint(20, &mut health_rewrite);
+    health_rewrite.extend_from_slice(&5.0f32.to_be_bytes());
+    match host.intercept_packet("Tester", PacketDirection::Outbound, &health_rewrite) {
+        PacketInterceptResult::Replace(bytes) => {
+            assert_eq!(bytes[0], 106);
+            let hp = f32::from_be_bytes(bytes[1..5].try_into().unwrap());
+            assert_eq!(hp, 20.0, "PacketEventsAdapter should rewrite C_SET_HEALTH 1.0 -> 20.0");
+        }
+        other => panic!("expected Replace with health=20.0, got {other:?}"),
+    }
+
+    // 7. Command /nmsdemo -> FAWE LevelChunkSection binary JNI + Citizens NPC packets + CraftBukkit
+    host.post(Event::Command {
+        name: "Tester".into(),
+        line: "/nmsdemo".into(),
+    });
+    let nms_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Message { text, .. } if text.contains("NMS_OK")))
+            && a.iter().any(|x| matches!(x, Action::SetChunkSection { .. }))
+            && a.iter().filter(|x| matches!(x, Action::SendRawPacket { .. })).count() >= 3
+    });
     assert!(
-        host.commands().iter().any(|c| c == "hello"),
-        "commands() should contain hello, got {:?}",
-        host.commands()
+        nms_actions.iter().any(|a| matches!(
+            a,
+            Action::Message { player, text }
+                if player == "Tester" && text.contains("NMS_OK pkg=org.bukkit.craftbukkit ver=5023 tag=ok")
+        )),
+        "expected CraftBukkit NMS_OK message, got {nms_actions:?}"
+    );
+    assert!(
+        nms_actions.iter().any(|a| matches!(
+            a,
+            Action::SetChunkSection { dim, cx: 0, section_y: 4, cz: 0, states, .. }
+                if dim == "minecraft:overworld" && states.len() == 4096 && states[(0 << 8) | (2 << 4) | 1] == 57
+        )),
+        "expected FAWE binary SetChunkSection with diamond_block (57) at (1,0,2), got {nms_actions:?}"
+    );
+    let raw_ids: Vec<u8> = nms_actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SendRawPacket { player, data } if player == "Tester" && !data.is_empty() => Some(data[0]),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        raw_ids.contains(&71) && raw_ids.contains(&1) && raw_ids.contains(&85),
+        "expected Citizens NPC packets C_PLAYER_INFO_UPDATE(71), C_ADD_ENTITY(1), C_ROTATE_HEAD(85), got {raw_ids:?}"
     );
 
     host.shutdown();

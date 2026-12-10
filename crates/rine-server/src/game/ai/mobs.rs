@@ -1313,6 +1313,53 @@ pub fn voice_pitch(is_baby: bool, rng: &mut u64) -> f32 {
     (next_f32(rng) - next_f32(rng)) * 0.2 + base
 }
 
+/// Precomputed O(1) block-id -> vanilla `SoundType.getStepSound()` table (`Entity.playStepSound`).
+/// Built once on first use; zero allocations and zero string comparisons on the hot tick path.
+pub fn block_step_sound(state_id: u16) -> Option<&'static str> {
+    static LUT: OnceLock<Vec<Option<&'static str>>> = OnceLock::new();
+    let blocks = &rine_data::get().blocks;
+    let table = LUT.get_or_init(|| {
+        blocks
+            .blocks
+            .iter()
+            .map(|b| {
+                let n = b.name.strip_prefix("minecraft:").unwrap_or(&b.name);
+                if n == "air" || n == "cave_air" || n == "void_air" || n == "water" || n == "lava" {
+                    None
+                } else if n.contains("wool") || n.contains("carpet") {
+                    Some("minecraft:block.wool.step")
+                } else if n.contains("sand") && !n.contains("sandstone") {
+                    Some("minecraft:block.sand.step")
+                } else if n == "gravel" || n == "dirt" || n == "coarse_dirt" || n == "rooted_dirt" || n == "farmland" || n == "dirt_path" || n == "clay" || n == "mud" {
+                    Some("minecraft:block.gravel.step")
+                } else if n.contains("grass") || n.contains("leaves") || n.contains("moss") || n == "podzol" || n == "mycelium" {
+                    Some("minecraft:block.grass.step")
+                } else if n.contains("snow") {
+                    Some("minecraft:block.snow.step")
+                } else if n.contains("glass") || n.contains("ice") {
+                    Some("minecraft:block.glass.step")
+                } else if n.contains("plank") || n.contains("log") || n.contains("wood") || n.contains("fence") || n.contains("chest") || n.contains("barrel") || n.contains("crafting_table") || n.contains("bookshelf") {
+                    Some("minecraft:block.wood.step")
+                } else if n.contains("iron") || n.contains("gold") || n.contains("copper") || n.contains("anvil") || n.contains("chain") || n.contains("cauldron") {
+                    Some("minecraft:block.metal.step")
+                } else if n.contains("netherrack") || n.contains("nylium") {
+                    Some("minecraft:block.netherrack.step")
+                } else if n.contains("deepslate") {
+                    Some("minecraft:block.deepslate.step")
+                } else if n.contains("sculk") {
+                    Some("minecraft:block.sculk.step")
+                } else if n.contains("amethyst") {
+                    Some("minecraft:block.amethyst_block.step")
+                } else {
+                    Some("minecraft:block.stone.step")
+                }
+            })
+            .collect()
+    });
+    let bid = blocks.state(state_id).block as usize;
+    table.get(bid).copied().flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

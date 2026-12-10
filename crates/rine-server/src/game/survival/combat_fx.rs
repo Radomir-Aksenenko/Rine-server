@@ -125,6 +125,11 @@ pub(crate) fn respawn_player(g: &mut Game, slot: usize) {
         p.client_loaded_timeout = 60;
     }
     super::super::dimension::change_dimension(g, slot, rdim, spawn, spawn_yaw, spawn_pitch, 0, false, true);
+    if g.plugins.is_some() {
+        if let Some(pname) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()) {
+            super::super::plugins::emit_player_respawn(g.plugins.as_ref(), &pname, rdim, spawn);
+        }
+    }
     if g.cs.world.hardcore {
         super::super::cmd::commands::gamemode::set_self(g, slot, 3);
     }
@@ -599,7 +604,7 @@ pub(crate) fn trigger_player_thorns(g: &mut Game, victim_slot: usize, attacker_e
             }
         }
         if res.infested_silverfish > 0 {
-            entity::ai::systems::potion_fx::spawn_infested_silverfish(g, m_pos_exact, res.infested_silverfish, &mut rng_seed);
+            entity::ai::systems::potion_fx::spawn_infested_silverfish(g, mdim, m_pos_exact, res.infested_silverfish, &mut rng_seed);
         }
         if res.died {
             entity::ai::effects::handle_mob_death(g, attacker_eid, mty, m_pos_exact, &mut rng_seed, on_fire, true, slime_sz);
@@ -1477,6 +1482,9 @@ mod batch1_tests {
         let config = Config {
             world_dir: dir.to_string_lossy().into_owned(),
             plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            vanilla_vegetation: false,
+            generate_structures: false,
+            view_distance: 2,
             ..Config::default()
         };
         let (new_tx, new_rx) = crossbeam_channel::unbounded();

@@ -246,7 +246,7 @@ fn modify(g: &mut Game, slot: usize, f: impl FnOnce(&mut Xp, &mut Vec<i32>, i64)
 
 fn add(x: &mut Ctx, kind: Kind) -> CmdResult<i32> {
     let slots = x.players("target")?;
-    let amount = x.int("amount");
+    let amount = x.int("amount")?;
     for &slot in &slots {
         modify(x.g, slot, |xp, sounds, tick| {
             match kind {
@@ -269,7 +269,7 @@ fn add(x: &mut Ctx, kind: Kind) -> CmdResult<i32> {
 
 fn set(x: &mut Ctx, kind: Kind) -> CmdResult<i32> {
     let slots = x.players("target")?;
-    let amount = x.int("amount");
+    let amount = x.int("amount")?;
     let mut ok_slots = Vec::with_capacity(slots.len());
     for &slot in &slots {
         let ok = modify(x.g, slot, |xp, _, _| match kind {

@@ -7,7 +7,7 @@ use crate::dim::DimensionId;
 use crate::level::DATA_VERSION;
 use ahash::{AHashMap, AHashSet};
 use rine_protocol::nbt::Tag;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// All 21 Vanilla 26.3 `PoiTypes` (`net.minecraft.world.entity.ai.village.poi.PoiTypes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -331,10 +331,39 @@ impl PoiSection {
     }
 }
 
+/// Detached snapshot of dirty POI chunks ready for off-tick persistence on `IO_SAVE_POOL`.
+pub struct PoiSaveBatch {
+    store: Arc<AnvilStore>,
+    chunks: Vec<(ChunkPos, Tag)>,
+}
+
+impl PoiSaveBatch {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Writes all snapshotted dirty POI chunks to disk and flushes the region store.
+    pub fn write_all(self) -> std::io::Result<usize> {
+        let mut written = 0usize;
+        for (cpos, root) in self.chunks {
+            self.store.save_raw_nbt(cpos, &root)?;
+            written += 1;
+        }
+        self.store.flush();
+        Ok(written)
+    }
+}
+
 /// Vanilla 26.3 `PoiManager` + `SectionStorage` backed by `poi/r.<rx>.<rz>.mca`.
 pub struct PoiManager {
     dim: DimensionId,
-    store: Option<AnvilStore>,
+    store: Option<Arc<AnvilStore>>,
     /// Loaded sections keyed by `(chunk_x, section_y, chunk_z)`.
     sections: AHashMap<(i32, i32, i32), PoiSection>,
     /// Chunks already loaded from disk (so missing chunks are not re-read on every query).
@@ -348,7 +377,18 @@ impl PoiManager {
     pub fn open(world_dir: &str, dim: DimensionId) -> Self {
         Self {
             dim,
-            store: Some(AnvilStore::open_poi_dim(world_dir, dim)),
+            store: Some(Arc::new(AnvilStore::open_poi_dim(world_dir, dim))),
+            sections: AHashMap::new(),
+            loaded_chunks: AHashSet::new(),
+            dirty_chunks: AHashSet::new(),
+        }
+    }
+
+    /// Opens a POI manager under an arbitrary custom datapack dimension subpath (`dimensions/<ns>/<path>`).
+    pub fn open_subpath(world_dir: &str, subpath: &str) -> Self {
+        Self {
+            dim: DimensionId::Overworld,
+            store: Some(Arc::new(AnvilStore::open_subpath(world_dir, subpath, "poi"))),
             sections: AHashMap::new(),
             loaded_chunks: AHashSet::new(),
             dirty_chunks: AHashSet::new(),
@@ -623,16 +663,20 @@ impl PoiManager {
         records.into_iter().map(|r| r.pos).collect()
     }
 
-    /// Writes all dirty POI chunks to `dimensions/minecraft/<dim>/poi/r.<rx>.<rz>.mca`.
-    pub fn flush_all(&mut self) -> std::io::Result<usize> {
+    /// Snapshots all dirty POI chunks in memory without performing any disk I/O.
+    /// Returns `None` if there are no dirty chunks or no backing store.
+    pub fn take_dirty_snapshot(&mut self) -> Option<PoiSaveBatch> {
         let Some(store) = &self.store else {
             self.dirty_chunks.clear();
-            return Ok(0);
+            return None;
         };
+        if self.dirty_chunks.is_empty() {
+            return None;
+        }
         let min_sy = self.min_sec_y();
         let max_sy = self.max_sec_y();
         let dirty: Vec<ChunkPos> = self.dirty_chunks.drain().collect();
-        let mut written = 0usize;
+        let mut chunks = Vec::with_capacity(dirty.len());
         for cpos in dirty {
             let mut sec_entries = Vec::new();
             for sy in min_sy..=max_sy {
@@ -645,11 +689,17 @@ impl PoiManager {
             let root = Tag::compound()
                 .with("Sections", Tag::Compound(sec_entries))
                 .with("DataVersion", Tag::Int(DATA_VERSION));
-            store.save_raw_nbt(cpos, &root)?;
-            written += 1;
+            chunks.push((cpos, root));
         }
-        store.flush();
-        Ok(written)
+        Some(PoiSaveBatch { store: Arc::clone(store), chunks })
+    }
+
+    /// Writes all dirty POI chunks synchronously to `dimensions/minecraft/<dim>/poi/r.<rx>.<rz>.mca`.
+    pub fn flush_all(&mut self) -> std::io::Result<usize> {
+        match self.take_dirty_snapshot() {
+            Some(batch) => batch.write_all(),
+            None => Ok(0),
+        }
     }
 }
 

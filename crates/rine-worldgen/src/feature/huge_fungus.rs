@@ -24,7 +24,7 @@ impl HugeFungus {
         if rng.next_int_bound(12) == 0 {
             height *= 2;
         }
-        if !self.planted && y + height + 1 >= region.height() {
+        if !self.planted && y + height + 1 >= region.gen_depth() {
             return false;
         }
         let huge = !self.planted && rng.next_float() < 0.06;

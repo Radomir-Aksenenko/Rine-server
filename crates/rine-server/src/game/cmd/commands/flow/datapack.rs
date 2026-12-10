@@ -174,19 +174,19 @@ fn list_enabled(x: &mut Ctx) -> CmdResult<i32> {
 /// `datapack enable name [first|last|before existing|after existing]`.
 fn enable(x: &mut Ctx) -> CmdResult<i32> {
     let s = names(x);
-    let name = x.str("name").to_string();
+    let name = x.str("name")?.to_string();
     let pack = get_pack(x.g, &name, true)?;
     let mut sel = selected(x.g);
     let at = match s.get(3).copied() {
         Some("first") => 0,
         Some("last") => sel.len(),
         Some("before") => {
-            let existing = x.str("existing").to_string();
+            let existing = x.str("existing")?.to_string();
             let ex = get_pack(x.g, &existing, false)?;
             sel.iter().position(|p| p.id == ex.id).unwrap_or(0)
         }
         Some("after") => {
-            let existing = x.str("existing").to_string();
+            let existing = x.str("existing")?.to_string();
             let ex = get_pack(x.g, &existing, false)?;
             sel.iter().position(|p| p.id == ex.id).map_or(0, |i| i + 1)
         }
@@ -208,7 +208,7 @@ fn enable(x: &mut Ctx) -> CmdResult<i32> {
 
 /// `datapack disable name`.
 fn disable(x: &mut Ctx) -> CmdResult<i32> {
-    let name = x.str("name").to_string();
+    let name = x.str("name")?.to_string();
     let pack = get_pack(x.g, &name, false)?;
     let mut sel = selected(x.g);
     sel.retain(|p| p.id != pack.id);
@@ -220,7 +220,7 @@ fn disable(x: &mut Ctx) -> CmdResult<i32> {
 
 /// `datapack create <id> <description>`.
 fn create(x: &mut Ctx) -> CmdResult<i32> {
-    let id = x.str("id").to_string();
+    let id = x.str("id")?.to_string();
     let desc = x.component("description")?;
     if !valid_segment(&id) {
         return Err(CmdError::tr("commands.datapack.create.invalid_name", vec![lit(&id)]));

@@ -444,7 +444,7 @@ fn eval_provider(g: &Game, c: &mut ComputeCtx, tag: &Tag, int_mode: bool, depth:
 }
 
 fn resolve_provider_arg(x: &Ctx, int_mode: bool) -> CmdResult<(Option<String>, Tag)> {
-    match x.arg("provider") {
+    match x.arg("provider")? {
         Arg::IdOrInline(IdOrInline::Inline(t)) => Ok((None, t.clone())),
         Arg::IdOrInline(IdOrInline::Id(id)) => {
             // Bare numbers parse as Id (`minecraft:5` / `minecraft:1.5`) in `ResourceOrIdArgument`:
@@ -477,7 +477,7 @@ fn invalid_err(name: Option<&str>, msg: String) -> CmdError {
 fn exec_float(x: &mut Ctx, kind: ContextKind) -> CmdResult<i32> {
     let mut ctx = ComputeCtx::from_cmd(x, kind)?;
     let (name, tag) = resolve_provider_arg(x, false)?;
-    let scale = if x.has("scale") { x.float("scale") } else { 1.0 };
+    let scale = if x.has("scale") { x.float("scale")? } else { 1.0 };
     let val = eval_provider(x.g, &mut ctx, &tag, false, 0).map_err(|e| invalid_err(name.as_deref(), e))?;
     let original = val as f32;
     if !original.is_finite() {

@@ -120,8 +120,8 @@ fn register_feature_rules(c: &mut Commands) {
     c.clear_cache();
 }
 
-fn rule_index(x: &Ctx) -> usize {
-    GameRules::index(x.lit(1)).expect("gamerule literal")
+fn rule_index(x: &Ctx) -> CmdResult<usize> {
+    GameRules::index(x.lit(1)).ok_or_else(|| CmdError::key("command.unknown.argument"))
 }
 
 fn show(v: Value) -> String {
@@ -139,7 +139,7 @@ fn result(v: Value) -> i32 {
 }
 
 fn query(x: &mut Ctx) -> CmdResult<i32> {
-    let i = rule_index(x);
+    let i = rule_index(x)?;
     let Some(def) = rule_def(i) else {
         return Err(CmdError::key("command.unknown.argument"));
     };
@@ -152,7 +152,7 @@ fn query(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn set(x: &mut Ctx) -> CmdResult<i32> {
-    let i = rule_index(x);
+    let i = rule_index(x)?;
     let Some(def) = rule_def(i) else {
         return Err(CmdError::key("command.unknown.argument"));
     };
@@ -160,8 +160,8 @@ fn set(x: &mut Ctx) -> CmdResult<i32> {
         return Err(CmdError::key("command.unknown.argument"));
     }
     let v = match def.default {
-        Value::Bool(_) => Value::Bool(x.bool("value")),
-        Value::Int(_) => Value::Int(x.int("value").clamp(def.min, def.max)),
+        Value::Bool(_) => Value::Bool(x.bool("value")?),
+        Value::Int(_) => Value::Int(x.int("value")?.clamp(def.min, def.max)),
     };
     if x.g.rules.get(i) == v {
         return Err(CmdError::tr("commands.gamerule.not_set", vec![lit(def.name), lit(show(v))]));

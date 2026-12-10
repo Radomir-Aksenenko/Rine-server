@@ -2,19 +2,12 @@
 //! and the `PistonMovingBlockEntity` ticker. Entities are not pushed.
 
 use super::data::*;
-use super::engine::*;
-use rine_protocol::nbt::Tag;
+use super::core::*;
 use rine_protocol::BlockPos;
-use std::sync::OnceLock;
 
 const MAX_PUSH: usize = 12;
 
-/// Reused resolver lists.
-#[derive(Default)]
-pub struct Scratch {
-    to_push: Vec<BlockPos>,
-    to_destroy: Vec<BlockPos>,
-}
+pub use super::core::{moving_from_nbt, moving_to_nbt, write_moving_be, Scratch};
 
 fn is_base(st: u16) -> bool {
     matches!(kind(st), K::Piston { .. })
@@ -105,38 +98,38 @@ pub fn check_if_extend<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
 }
 
 /// `PistonBaseBlock.triggerEvent`.
-pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: u8, b: u8) -> bool {
+pub fn trigger_event<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: u8, b: u8) -> bool {
     let K::Piston { sticky } = kind(st) else { return false };
     let dir = get(st, P::Facing);
     let extended = setb(st, P::Extended, true);
     let extend = piston_signal(rs, l, pos, dir);
     if extend && (a == 1 || a == 2) {
-        set_block(rs, l, pos, extended, fl::CLIENTS, UPDATE_LIMIT);
+        E::set_block(rs, l, pos, extended, fl::CLIENTS, UPDATE_LIMIT);
         return false;
     }
     if !extend && a == 0 {
         return false;
     }
     if a == 0 {
-        if !move_blocks(rs, l, pos, dir, true) {
+        if !move_blocks::<L, E>(rs, l, pos, dir, true) {
             return false;
         }
-        set_block(rs, l, pos, extended, fl::ALL | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
+        E::set_block(rs, l, pos, extended, fl::ALL | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
         let pitch = l.rand() * 0.25 + 0.6;
         l.sound("block.piston.extend", pos, 0.5, pitch, CAT_BLOCKS, false);
         l.game_event(crate::game::blocks::sculk::GameEvent::BlockActivate, pos, extended);
     } else {
         let front = rel(pos, dir);
         if rs.moving.contains_key(&front) {
-            final_tick(rs, l, front);
+            final_tick::<L, E>(rs, l, front);
         }
         let ids = &t().ids;
         let moving = set(set(ids.moving_default, P::Facing, dir), P::Type, sticky as u8);
-        set_block(rs, l, pos, moving, fl::NONE | fl::KNOWN_SHAPE, UPDATE_LIMIT);
+        E::set_block(rs, l, pos, moving, fl::NONE | fl::KNOWN_SHAPE, UPDATE_LIMIT);
         let base_state = set(rine_data::get().blocks.blocks[block(st) as usize].default_state as u16, P::Facing, b & 7);
         add_moving(rs, l, pos, base_state, dir, false, true);
-        update_neighbors_at(rs, l, pos, ids.moving_piston);
-        neighbour_shapes(rs, l, moving, pos, fl::CLIENTS, UPDATE_LIMIT);
+        E::update_neighbors_at(rs, l, pos, ids.moving_piston);
+        E::neighbour_shapes(rs, l, moving, pos, fl::CLIENTS, UPDATE_LIMIT);
         if sticky {
             let two = rel_n(pos, dir, 2);
             let ms = l.get(two);
@@ -144,7 +137,7 @@ pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: 
             if kind(ms) == K::MovingPiston {
                 if let Some(m) = rs.moving.get(&two).copied() {
                     if m.dir == dir && m.extending {
-                        final_tick(rs, l, two);
+                        final_tick::<L, E>(rs, l, two);
                         piece = true;
                     }
                 }
@@ -152,13 +145,13 @@ pub fn trigger_event<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, a: 
             if !piece {
                 let (min_y, max_y) = (l.dim().min_y(), l.dim().max_y());
                 if a != 1 || is_air(ms) || !is_pushable(ms, two, opposite(dir), false, dir, min_y, max_y) || push_reaction(ms) != Push::Normal && !is_base(ms) {
-                    remove_block(rs, l, front, false);
+                    E::remove_block(rs, l, front, false);
                 } else {
-                    move_blocks(rs, l, pos, dir, false);
+                    move_blocks::<L, E>(rs, l, pos, dir, false);
                 }
             }
         } else {
-            remove_block(rs, l, front, false);
+            E::remove_block(rs, l, front, false);
         }
         let pitch = l.rand() * 0.15 + 0.6;
         l.sound("block.piston.contract", pos, 0.5, pitch, CAT_BLOCKS, false);
@@ -375,11 +368,11 @@ fn retain_del(arr: &mut [(BlockPos, u16); MAX_PUSH], len: &mut usize, q: BlockPo
 }
 
 /// `PistonBaseBlock.moveBlocks`.
-fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extending: bool) -> bool {
+fn move_blocks<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extending: bool) -> bool {
     let ids = &t().ids;
     let arm = rel(piston, dir);
     if !extending && block(l.get(arm)) == ids.piston_head {
-        set_block(rs, l, arm, ids.air_state, fl::NONE | fl::KNOWN_SHAPE, UPDATE_LIMIT);
+        E::set_block(rs, l, arm, ids.air_state, fl::NONE | fl::KNOWN_SHAPE, UPDATE_LIMIT);
     }
     let mut sc = std::mem::take(&mut rs.scratch);
     let ok = resolve(&mut sc, l, piston, dir, extending);
@@ -408,20 +401,20 @@ fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extend
     for &p in destroy_slice.iter().rev() {
         let st = l.get(p);
         drop_resources(l, st, p);
-        set_block(rs, l, p, ids.air_state, fl::CLIENTS | fl::KNOWN_SHAPE, UPDATE_LIMIT);
+        E::set_block(rs, l, p, ids.air_state, fl::CLIENTS | fl::KNOWN_SHAPE, UPDATE_LIMIT);
         to_update.push(st);
     }
     for &old in to_push[..push_len].iter().rev() {
         let pos = rel(old, push_dir);
         retain_del(&mut delete_after, &mut del_len, pos);
         let actual = set(ids.moving_default, P::Facing, dir);
-        set_block(rs, l, pos, actual, fl::NONE | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
+        E::set_block(rs, l, pos, actual, fl::NONE | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
         let bs = l.get(old);
         if let Some(e) = delete_after[..del_len].iter_mut().find(|(q, _)| *q == old) {
             e.1 = bs;
         }
         add_moving(rs, l, pos, bs, dir, extending, false);
-        set_block(rs, l, old, ids.air_state, fl::CLIENTS | fl::KNOWN_SHAPE | fl::MOVE_BY_PISTON | fl::SKIP_ON_PLACE, UPDATE_LIMIT);
+        E::set_block(rs, l, old, ids.air_state, fl::CLIENTS | fl::KNOWN_SHAPE | fl::MOVE_BY_PISTON | fl::SKIP_ON_PLACE, UPDATE_LIMIT);
         to_update.push(bs);
     }
     if extending {
@@ -429,7 +422,7 @@ fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extend
         let head = set(set(ids.head_default, P::Facing, dir), P::Type, sticky as u8);
         let ms = set(set(ids.moving_default, P::Facing, dir), P::Type, sticky as u8);
         retain_del(&mut delete_after, &mut del_len, arm);
-        set_block(rs, l, arm, ms, fl::NONE | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
+        E::set_block(rs, l, arm, ms, fl::NONE | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
         add_moving(rs, l, arm, head, dir, true, true);
     }
     let mut keys = [BlockPos::new(0, 0, 0); MAX_PUSH];
@@ -439,36 +432,36 @@ fn move_blocks<L: Lvl>(rs: &mut Rs, l: &mut L, piston: BlockPos, dir: u8, extend
     java_hash_order(&mut keys[..del_len], table);
     let air = ids.air_state;
     for &p in &keys[..del_len] {
-        set_block(rs, l, p, air, fl::MOVE_BY_PISTON | fl::CLIENTS | fl::KNOWN_SHAPE, UPDATE_LIMIT);
+        E::set_block(rs, l, p, air, fl::MOVE_BY_PISTON | fl::CLIENTS | fl::KNOWN_SHAPE, UPDATE_LIMIT);
     }
     for &p in &keys[..del_len] {
         let old = delete_after[..del_len].iter().find(|(q, _)| *q == p).map(|e| e.1).unwrap_or(air);
-        indirect_shapes(rs, l, old, p, fl::CLIENTS, UPDATE_LIMIT);
-        neighbour_shapes(rs, l, air, p, fl::CLIENTS, UPDATE_LIMIT);
-        indirect_shapes(rs, l, air, p, fl::CLIENTS, UPDATE_LIMIT);
+        E::indirect_shapes(rs, l, old, p, fl::CLIENTS, UPDATE_LIMIT);
+        E::neighbour_shapes(rs, l, air, p, fl::CLIENTS, UPDATE_LIMIT);
+        E::indirect_shapes(rs, l, air, p, fl::CLIENTS, UPDATE_LIMIT);
     }
     let upd = to_update.as_slice();
     let mut idx = 0;
     for &p in destroy_slice.iter().rev() {
         let st = upd[idx];
         idx += 1;
-        after_removal(rs, l, st, p, false);
-        indirect_shapes(rs, l, st, p, fl::CLIENTS, UPDATE_LIMIT);
-        update_neighbors_at(rs, l, p, block(st));
+        E::after_removal(rs, l, st, p, false);
+        E::indirect_shapes(rs, l, st, p, fl::CLIENTS, UPDATE_LIMIT);
+        E::update_neighbors_at(rs, l, p, block(st));
     }
     for &p in to_push[..push_len].iter().rev() {
         let st = upd[idx];
         idx += 1;
-        update_neighbors_at(rs, l, p, block(st));
+        E::update_neighbors_at(rs, l, p, block(st));
     }
     if extending {
-        update_neighbors_at(rs, l, arm, ids.piston_head);
+        E::update_neighbors_at(rs, l, arm, ids.piston_head);
     }
     true
 }
 
 /// `PistonMovingBlockEntity.finalTick`.
-pub fn final_tick<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
+pub fn final_tick<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
     let Some(m) = rs.moving.get(&pos).copied() else { return };
     if m.progress_o >= 1.0 {
         return;
@@ -479,14 +472,14 @@ pub fn final_tick<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos) {
     rs.moving.remove(&pos);
     l.save_moving_piston(pos, None);
     if kind(l.get(pos)) == K::MovingPiston {
-        let ns = if m.source { t().ids.air_state } else { update_from_neighbour_shapes(rs, l, m.state, pos) };
-        set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
-        neighbor_changed_at(rs, l, pos, block(ns));
+        let ns = if m.source { t().ids.air_state } else { E::update_from_neighbour_shapes(rs, l, m.state, pos) };
+        E::set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
+        E::neighbor_changed_at(rs, l, pos, block(ns));
     }
 }
 
 /// `PistonMovingBlockEntity.tick` for every moving block, in ticker order.
-pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
+pub fn tick_movers<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L) {
     if rs.movers.is_empty() {
         return;
     }
@@ -509,15 +502,15 @@ pub fn tick_movers<L: Lvl>(rs: &mut Rs, l: &mut L) {
             rs.moving.remove(&pos);
             l.save_moving_piston(pos, None);
             if kind(l.get(pos)) == K::MovingPiston {
-                let ns = update_from_neighbour_shapes(rs, l, m.state, pos);
+                let ns = E::update_from_neighbour_shapes(rs, l, m.state, pos);
                 if is_air(ns) {
-                    set_block(rs, l, pos, m.state, fl::INVISIBLE | fl::MOVE_BY_PISTON | fl::KNOWN_SHAPE, UPDATE_LIMIT);
+                    E::set_block(rs, l, pos, m.state, fl::INVISIBLE | fl::MOVE_BY_PISTON | fl::KNOWN_SHAPE, UPDATE_LIMIT);
                     let cur = l.get(pos);
-                    update_or_destroy(rs, l, cur, ns, pos, fl::ALL, UPDATE_LIMIT);
+                    E::update_or_destroy(rs, l, cur, ns, pos, fl::ALL, UPDATE_LIMIT);
                 } else {
                     let ns = if has(ns, P::Waterlogged) { setb(ns, P::Waterlogged, false) } else { ns };
-                    set_block(rs, l, pos, ns, fl::ALL | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
-                    neighbor_changed_at(rs, l, pos, block(ns));
+                    E::set_block(rs, l, pos, ns, fl::ALL | fl::MOVE_BY_PISTON, UPDATE_LIMIT);
+                    E::neighbor_changed_at(rs, l, pos, block(ns));
                 }
             }
         } else {
@@ -548,99 +541,6 @@ pub fn head_can_survive<L: Lvl>(l: &L, st: u16, pos: BlockPos) -> bool {
     fitting_base(st, base) || kind(base) == K::MovingPiston && get(base, P::Facing) == get(st, P::Facing)
 }
 
-/// Cached `minecraft:block_entity_type` registry id for `minecraft:piston`.
-#[inline]
-pub fn piston_be_type_id() -> Option<u32> {
-    static ID: OnceLock<Option<u32>> = OnceLock::new();
-    *ID.get_or_init(|| rine_data::get().registries.find("minecraft:block_entity_type").and_then(|r| r.id("minecraft:piston")))
-}
-
-fn state_to_vanilla_nbt(state: u16) -> Tag {
-    let b = &rine_data::get().blocks;
-    let info = b.block_of(state);
-    let name = if info.name.contains(':') { info.name.clone() } else { format!("minecraft:{}", info.name) };
-    if info.props.is_empty() {
-        return Tag::compound().with("Name", Tag::String(name));
-    }
-    let rel = state as u32 - info.min_state;
-    let props = info
-        .props
-        .iter()
-        .map(|p| {
-            let i = (rel / p.stride.max(1)) as usize % p.values.len().max(1);
-            (p.name.clone(), Tag::String(p.values.get(i).cloned().unwrap_or_default()))
-        })
-        .collect();
-    Tag::compound().with("Name", Tag::String(name)).with("Properties", Tag::Compound(props))
-}
-
-fn state_from_vanilla_nbt(tag: &Tag) -> Option<u16> {
-    if let Some(st) = crate::game::entity_data::block_state_from_tag(tag) {
-        return Some(st);
-    }
-    let name = tag.get_str("Name")?;
-    let b = &rine_data::get().blocks;
-    let info = b.block(name.strip_prefix("minecraft:").unwrap_or(name))?;
-    let mut state = info.default_state;
-    if let Some(props) = tag.get_compound("Properties") {
-        for (k, v) in props.entries() {
-            let Some(p) = info.props.iter().find(|p| p.name == *k) else { continue };
-            let Some(want) = v.as_str().and_then(|v| p.values.iter().position(|x| x == v)) else { continue };
-            let cur = ((state - info.min_state) / p.stride.max(1)) as usize % p.values.len().max(1);
-            state = state - cur as u32 * p.stride + want as u32 * p.stride;
-        }
-    }
-    Some(state as u16)
-}
-
-/// `PistonMovingBlockEntity.saveAdditional`: encodes `blockState`, `facing`, `progress`, `extending`, `source`.
-pub fn moving_to_nbt(m: Moving) -> Tag {
-    Tag::compound()
-        .with("blockState", state_to_vanilla_nbt(m.state))
-        .with("facing", Tag::Int(i32::from(m.dir)))
-        .with("progress", Tag::Float(m.progress_o))
-        .with("extending", Tag::Byte(i8::from(m.extending)))
-        .with("source", Tag::Byte(i8::from(m.source)))
-}
-
-/// `PistonMovingBlockEntity.loadAdditional`: decodes a persisted moving piston block entity.
-pub fn moving_from_nbt(tag: &Tag, uid: u64) -> Option<Moving> {
-    let state = tag.get("blockState").and_then(state_from_vanilla_nbt).unwrap_or(t().ids.air_state);
-    let dir = match tag.get("facing") {
-        Some(Tag::Int(v)) => (*v).clamp(0, 5) as u8,
-        Some(Tag::Byte(v)) => (*v).clamp(0, 5) as u8,
-        _ => DOWN,
-    };
-    let progress = match tag.get("progress") {
-        Some(Tag::Float(v)) if v.is_finite() => v.clamp(0.0, 1.0),
-        Some(Tag::Double(v)) if v.is_finite() => (*v as f32).clamp(0.0, 1.0),
-        _ => 0.0,
-    };
-    let extending = matches!(tag.get("extending"), Some(Tag::Byte(v)) if *v != 0);
-    let source = matches!(tag.get("source"), Some(Tag::Byte(v)) if *v != 0);
-    Some(Moving { state, dir, extending, source, progress, progress_o: progress, last_ticked: 0, uid })
-}
-
-/// Upserts or removes the `minecraft:piston` block entity NBT in `chunk` for `pos`.
-pub fn write_moving_be(chunk: &mut rine_world::Chunk, pos: BlockPos, moving: Option<Moving>) {
-    match moving {
-        Some(m) => {
-            if let Some(tid) = piston_be_type_id() {
-                crate::game::blockent::upsert_be(chunk, pos, tid, Some(moving_to_nbt(m)));
-            }
-        }
-        None => {
-            let (lx, lz) = ((pos.x & 15) as u8, (pos.z & 15) as u8);
-            let before = chunk.block_entities.len();
-            if let Some(tid) = piston_be_type_id() {
-                chunk.block_entities.retain(|b| !(b.x == lx && b.z == lz && b.y as i32 == pos.y && b.type_id == tid));
-                if chunk.block_entities.len() != before {
-                    chunk.dirty = true;
-                }
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

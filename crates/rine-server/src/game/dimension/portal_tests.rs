@@ -23,6 +23,8 @@ fn test_game(tag: &str) -> (Game, usize, UnboundedReceiver<Out>, PathBuf) {
         plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
         seed: 42,
         view_distance: 2,
+        vanilla_vegetation: false,
+        generate_structures: false,
         ..Config::default()
     };
     let (new_tx, new_rx) = crossbeam_channel::unbounded();

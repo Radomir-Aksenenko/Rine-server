@@ -1175,7 +1175,7 @@ fn path_tokens(x: &Ctx) -> Vec<&'static str> {
 
 fn resolve_clock_key(x: &Ctx, of: bool) -> CmdResult<String> {
     if of {
-        let id = x.id("clock");
+        let id = x.id("clock")?;
         if rine_data::get().registries.synced("minecraft:world_clock").id(id).is_none() {
             return Err(CmdError::tr("argument.resource.not_found", vec![lit(id), lit("minecraft:world_clock")]));
         }
@@ -1211,15 +1211,15 @@ fn time_cmd(x: &mut Ctx) -> CmdResult<i32> {
     match sub {
         "set" => {
             if toks[i + 1] == "time" {
-                let t = x.int("time") as i64;
+                let t = x.int("time")? as i64;
                 time_set_total(x, &clock_key, t)
             } else {
-                let id = x.id("timemarker").to_string();
+                let id = x.id("timemarker")?.to_string();
                 time_set_marker(x, &clock_key, &id)
             }
         }
         "add" => {
-            let t = x.int("time") as i64;
+            let t = x.int("time")? as i64;
             let g = &mut *x.g;
             let total = if clock_key == CLOCK {
                 g.day_time = (g.day_time + t).max(0);
@@ -1256,7 +1256,7 @@ fn time_cmd(x: &mut Ctx) -> CmdResult<i32> {
             Ok(1)
         }
         "rate" => {
-            let rate = x.float("rate");
+            let rate = x.float("rate")?;
             let g = &mut *x.g;
             let cur_rate = if clock_key == CLOCK {
                 g.cs.world.clock.rate
@@ -1289,7 +1289,7 @@ fn time_cmd(x: &mut Ctx) -> CmdResult<i32> {
                     Ok(wrap_time(t))
                 }
                 _ => {
-                    let id = x.id("timeline").to_string();
+                    let id = x.id("timeline")?.to_string();
                     let (tl_clock, period) = timeline_info(&id)?;
                     if tl_clock != clock_key {
                         return Err(CmdError::tr("commands.time.wrong_timeline_for_clock", vec![lit(&id), lit(&clock_key)]));
@@ -1367,13 +1367,17 @@ fn time_set_marker(x: &mut Ctx, clock_key: &str, id: &str) -> CmdResult<i32> {
 
 fn weather_cmd(x: &mut Ctx) -> CmdResult<i32> {
     let toks = path_tokens(x);
-    let input = if x.has("duration") { x.int("duration") } else { -1 };
+    let input = if x.has("duration") { x.int("duration")? } else { -1 };
     let w = &mut x.g.cs.world.weather;
     let (key, clear, rain, raining, thundering) = match toks[1] {
         "clear" => ("commands.weather.set.clear", if input == -1 { w.sample_range(RAIN_DELAY) } else { input }, 0, false, false),
         "rain" => ("commands.weather.set.rain", 0, if input == -1 { w.sample_range(RAIN_DURATION) } else { input }, true, false),
         _ => ("commands.weather.set.thunder", 0, if input == -1 { w.sample_range(THUNDER_DURATION) } else { input }, true, true),
     };
+    if crate::game::plugins::emit_weather_change(x.g.plugins.as_ref(), x.src.dim_id(), raining, thundering) {
+        return Ok(0);
+    }
+    let w = &mut x.g.cs.world.weather;
     w.clear = clear;
     w.rain = rain;
     w.thunder = rain;
@@ -1396,18 +1400,18 @@ fn worldborder_cmd(x: &mut Ctx) -> CmdResult<i32> {
             Ok((size + 0.5).floor() as i32)
         }
         "add" => {
-            let dist = x.double("distance");
+            let dist = x.double("distance")?;
             let cur = x.g.cs.world.border_of(dim).size_at(now);
-            let ticks = if toks.len() > 3 { x.g.cs.world.border_of(dim).remaining(now) + x.int("time") as i64 } else { 0 };
+            let ticks = if toks.len() > 3 { x.g.cs.world.border_of(dim).remaining(now) + x.int("time")? as i64 } else { 0 };
             set_size(x, dim, cur + dist, ticks)
         }
         "set" => {
-            let dist = x.double("distance");
-            let ticks = if toks.len() > 3 { x.int("time") as i64 } else { 0 };
+            let dist = x.double("distance")?;
+            let ticks = if toks.len() > 3 { x.int("time")? as i64 } else { 0 };
             set_size(x, dim, dist, ticks)
         }
         "center" => {
-            let [cx, cz] = x.vec2("pos");
+            let [cx, cz] = x.vec2("pos")?;
             let (cx, cz) = (cx as f64, cz as f64);
             let b = x.g.cs.world.border_of_mut(dim);
             if b.center[0] == cx && b.center[1] == cz {
@@ -1423,7 +1427,7 @@ fn worldborder_cmd(x: &mut Ctx) -> CmdResult<i32> {
         }
         "damage" => {
             if toks[2] == "amount" {
-                let v = x.float("damagePerBlock");
+                let v = x.float("damagePerBlock")?;
                 let b = x.g.cs.world.border_of_mut(dim);
                 if b.damage_per_block == v {
                     return Err(CmdError::key("commands.worldborder.damage.amount.failed"));
@@ -1432,7 +1436,7 @@ fn worldborder_cmd(x: &mut Ctx) -> CmdResult<i32> {
                 x.success(Text::tr("commands.worldborder.damage.amount.success", vec![lit(format!("{v:.2}"))]), true);
                 Ok(v as i32)
             } else {
-                let v = x.float("distance");
+                let v = x.float("distance")?;
                 let b = x.g.cs.world.border_of_mut(dim);
                 if b.safe_zone == v {
                     return Err(CmdError::key("commands.worldborder.damage.buffer.failed"));
@@ -1445,7 +1449,7 @@ fn worldborder_cmd(x: &mut Ctx) -> CmdResult<i32> {
         _ => {
             // warning
             if toks[2] == "distance" {
-                let d = x.int("distance");
+                let d = x.int("distance")?;
                 let b = x.g.cs.world.border_of_mut(dim);
                 if b.warning_blocks == d {
                     return Err(CmdError::key("commands.worldborder.warning.distance.failed"));
@@ -1455,7 +1459,7 @@ fn worldborder_cmd(x: &mut Ctx) -> CmdResult<i32> {
                 x.success(Text::tr("commands.worldborder.warning.distance.success", vec![lit(d)]), true);
                 Ok(d)
             } else {
-                let t = x.int("time");
+                let t = x.int("time")?;
                 let b = x.g.cs.world.border_of_mut(dim);
                 if b.warning_time == t {
                     return Err(CmdError::key("commands.worldborder.warning.time.failed"));
@@ -1536,8 +1540,8 @@ fn forceload_cmd(x: &mut Ctx) -> CmdResult<i32> {
     match toks[1] {
         "remove" if toks.get(2) == Some(&"all") => remove_all(x),
         "add" | "remove" => {
-            let from = x.column_pos("from");
-            let to = if x.has("to") { x.column_pos("to") } else { from };
+            let from = x.column_pos("from")?;
+            let to = if x.has("to") { x.column_pos("to")? } else { from };
             change_forceload(x, from, to, toks[1] == "add")
         }
         "query" => {
@@ -1650,7 +1654,7 @@ fn list_forceload(x: &mut Ctx) -> CmdResult<i32> {
 fn query_forceload(x: &mut Ctx) -> CmdResult<i32> {
     let dim = x.src.dim_id();
     let dim_key = dim.key();
-    let [bx, bz] = x.column_pos("pos");
+    let [bx, bz] = x.column_pos("pos")?;
     let cp = ChunkPos::of_block(bx, bz);
     let s = chunk_str(cp.x, cp.z);
     if is_forced_in(x.g, dim, cp) {
@@ -1666,7 +1670,7 @@ fn query_forceload(x: &mut Ctx) -> CmdResult<i32> {
 fn setworldspawn_cmd(x: &mut Ctx) -> CmdResult<i32> {
     let (pos, rot) = if x.has("pos") {
         let p = x.spawnable_pos("pos")?;
-        let r = if x.has("rotation") { x.rotation("rotation") } else { [0.0, 0.0] };
+        let r = if x.has("rotation") { x.rotation("rotation")? } else { [0.0, 0.0] };
         (p, r)
     } else {
         let s = x.src.pos;
@@ -1698,7 +1702,7 @@ fn spawnpoint_cmd(x: &mut Ctx) -> CmdResult<i32> {
         let s = x.src.pos;
         [s[0].floor() as i32, s[1].floor() as i32, s[2].floor() as i32]
     };
-    let rot = if x.has("rotation") { x.rotation("rotation") } else { [0.0, 0.0] };
+    let rot = if x.has("rotation") { x.rotation("rotation")? } else { [0.0, 0.0] };
     let yaw = wrap_degrees(rot[1]);
     let pitch = rot[0].clamp(-90.0, 90.0);
     let dim = x.src.dim_id();
@@ -1736,7 +1740,7 @@ fn tick_cmd(x: &mut Ctx) -> CmdResult<i32> {
     match toks[1] {
         "query" => tick_query(x),
         "rate" => {
-            let rate = x.float("rate");
+            let rate = x.float("rate")?;
             if !(MIN_TICK_RATE..=MAX_TICK_RATE).contains(&rate) || !rate.is_finite() {
                 if rate < MIN_TICK_RATE {
                     return Err(CmdError::tr("argument.float.low", vec![lit(java_float(MIN_TICK_RATE)), lit(java_float(rate))]));
@@ -1818,7 +1822,7 @@ fn tick_step(x: &mut Ctx, toks: &[&str]) -> CmdResult<i32> {
         x.success(Text::tr("commands.tick.step.stop.success", vec![]), true);
         return Ok(1);
     }
-    let advance = if toks.get(2) == Some(&"time") { x.int("time") } else { 1 };
+    let advance = if toks.get(2) == Some(&"time") { x.int("time")? } else { 1 };
     if !x.g.cs.world.tick.frozen {
         return Err(CmdError::key("commands.tick.step.fail"));
     }
@@ -1838,7 +1842,7 @@ fn tick_sprint(x: &mut Ctx, toks: &[&str]) -> CmdResult<i32> {
         x.success(Text::tr("commands.tick.sprint.stop.success", vec![]), true);
         return Ok(1);
     }
-    let time = x.int("time") as i64;
+    let time = x.int("time")? as i64;
     let t = &mut x.g.cs.world.tick;
     let interrupted = t.sprint_left > 0;
     t.sprint_time_ns = 0;

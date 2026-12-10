@@ -1,0 +1,314 @@
+package rine.paper;
+
+import com.google.gson.JsonObject;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.state.BlockState;
+import org.bukkit.Chunk;
+import org.bukkit.ChunkSnapshot;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Registry;
+import org.bukkit.World;
+import org.bukkit.block.Biome;
+import org.bukkit.block.Block;
+import org.bukkit.block.Chest;
+import org.bukkit.block.Container;
+import org.bukkit.block.Sign;
+import org.bukkit.block.TileState;
+import org.bukkit.block.data.BlockData;
+import org.bukkit.craftbukkit.CraftChunk;
+import org.bukkit.craftbukkit.CraftWorld;
+import org.bukkit.craftbukkit.block.CraftBlock;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.EntityType;
+import org.bukkit.persistence.PersistentDataContainer;
+
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+
+/** Live Bukkit World + Block backed by Rine's NativeBridge. */
+public final class RineWorld {
+    private final String name;
+    private final String dimKey;
+    private final UUID uid;
+    private final World bukkitWorld;
+    private final ServerLevel nmsLevel;
+    private long time = 1000L;
+    private boolean storm = false;
+    private boolean thundering = false;
+    private final java.util.concurrent.ConcurrentHashMap<Long, RinePersistentDataContainer> blockPdcs =
+        new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static long packPos(int x, int y, int z) {
+        return (((long) (x & 0x3FFFFFF)) << 38) | (((long) (z & 0x3FFFFFF)) << 12) | ((long) (y & 0xFFF));
+    }
+
+    RinePersistentDataContainer pdcForBlock(int x, int y, int z) {
+        return blockPdcs.computeIfAbsent(packPos(x, y, z), k -> new RinePersistentDataContainer());
+    }
+
+    public RineWorld(String name, String dimKey) {
+        this.name = name;
+        this.dimKey = dimKey;
+        this.uid = UUID.nameUUIDFromBytes(("rine:world:" + dimKey).getBytes(StandardCharsets.UTF_8));
+        this.nmsLevel = new ServerLevel(MinecraftServer.getServer(), this);
+        World proxy = Proxies.implement(World.class, this);
+        this.bukkitWorld = new CraftWorld(proxy, nmsLevel);
+    }
+
+    public World asBukkit() { return bukkitWorld; }
+    public ServerLevel nmsLevel() { return nmsLevel; }
+    public String getName() { return name; }
+    public String getDimKey() { return dimKey; }
+    public UUID getUID() { return uid; }
+    public long getTime() { return time; }
+    public long getFullTime() { return time; }
+
+    public int getMinHeight() {
+        return "minecraft:overworld".equals(dimKey) ? -64 : 0;
+    }
+
+    public int getMaxHeight() {
+        return "minecraft:overworld".equals(dimKey) ? 320 : 256;
+    }
+
+    public int getLogicalHeight() {
+        return "minecraft:the_nether".equals(dimKey) ? 128 : getMaxHeight();
+    }
+
+    public World.Environment getEnvironment() {
+        if ("minecraft:the_nether".equals(dimKey)) return World.Environment.NETHER;
+        if ("minecraft:the_end".equals(dimKey)) return World.Environment.THE_END;
+        return World.Environment.NORMAL;
+    }
+
+    public Biome getBiome(int x, int y, int z) {
+        JsonObject res = RineJson.parseObject(
+            NativeBridge.querySync(RineJson.query("biome_at", "dim", dimKey, "x", x, "y", y, "z", z))
+        );
+        if (res.has("name")) {
+            String raw = res.get("name").getAsString();
+            NamespacedKey key = NamespacedKey.fromString(raw);
+            if (key != null) {
+                Biome b = Registry.BIOME.get(key);
+                if (b != null) return b;
+            }
+        }
+        if ("minecraft:the_nether".equals(dimKey)) return Biome.NETHER_WASTES;
+        if ("minecraft:the_end".equals(dimKey)) return Biome.THE_END;
+        return Biome.PLAINS;
+    }
+
+    public Biome getBiome(Location loc) {
+        return loc == null ? Biome.PLAINS : getBiome(loc.getBlockX(), loc.getBlockY(), loc.getBlockZ());
+    }
+
+    public void setTime(long time) {
+        this.time = time;
+        NativeBridge.pushAction(RineJson.action("set_world_time", "dim", dimKey, "time", time));
+    }
+
+    public boolean hasStorm() { return storm; }
+    public void setStorm(boolean storm) {
+        this.storm = storm;
+        NativeBridge.pushAction(RineJson.action("set_world_weather", "dim", dimKey, "raining", storm, "thundering", thundering, "duration_ticks", 6000));
+    }
+
+    public boolean isThundering() { return thundering; }
+    public void setThundering(boolean thundering) {
+        this.thundering = thundering;
+        NativeBridge.pushAction(RineJson.action("set_world_weather", "dim", dimKey, "raining", storm, "thundering", thundering, "duration_ticks", 6000));
+    }
+
+    public Block getBlockAt(int x, int y, int z) {
+        return createBlock(x, y, z, null);
+    }
+
+    public Block getBlockAt(Location loc) {
+        return createBlock(loc.getBlockX(), loc.getBlockY(), loc.getBlockZ(), null);
+    }
+
+    public Block createBlock(int x, int y, int z, String knownState) {
+        Block proxy = Proxies.implement(Block.class, new BlockDelegate(this, x, y, z, knownState));
+        BlockState nms = knownState != null ? BlockState.ofSpec(knownState) : BlockState.AIR;
+        return new CraftBlock(proxy, new BlockPos(x, y, z), nms);
+    }
+
+    public Chunk getChunkAt(int x, int z) {
+        Chunk proxy = Proxies.implement(Chunk.class, new Object() {
+            public World getWorld() { return bukkitWorld; }
+            public int getX() { return x; }
+            public int getZ() { return z; }
+            public boolean isLoaded() {
+                JsonObject res = RineJson.parseObject(
+                    NativeBridge.querySync(RineJson.query("chunk_loaded", "dim", dimKey, "cx", x, "cz", z))
+                );
+                return res.has("value") && res.get("value").getAsBoolean();
+            }
+            public ChunkSnapshot getChunkSnapshot() {
+                return getChunkSnapshot(true, false, false);
+            }
+            public ChunkSnapshot getChunkSnapshot(boolean includeMaxblocky, boolean includeBiome, boolean includeBiomeTempRain) {
+                return createChunkSnapshot(x, z);
+            }
+        });
+        return new CraftChunk(proxy, nmsLevel.getChunk(x, z));
+    }
+
+    private ChunkSnapshot createChunkSnapshot(int cx, int cz) {
+        int minSec = getMinHeight() >> 4;
+        int maxSec = getMaxHeight() >> 4;
+        short[][] sections = new short[maxSec - minSec][];
+        for (int sy = minSec; sy < maxSec; sy++) {
+            sections[sy - minSec] = NativeBridge.getSectionBlocks(dimKey, cx, sy, cz);
+        }
+        return Proxies.implement(ChunkSnapshot.class, new Object() {
+            public int getX() { return cx; }
+            public int getZ() { return cz; }
+            public String getWorldName() { return name; }
+            public boolean isSectionEmpty(int sy) {
+                int idx = sy;
+                if (idx < 0 || idx >= sections.length) return true;
+                short[] arr = sections[idx];
+                if (arr == null) return true;
+                for (short s : arr) if (s != 0) return false;
+                return true;
+            }
+            public BlockData getBlockData(int lx, int y, int lz) {
+                int sy = (y >> 4) - minSec;
+                if (sy < 0 || sy >= sections.length || sections[sy] == null) return RineBlockData.of(Material.AIR);
+                int id = sections[sy][((y & 15) << 8) | ((lz & 15) << 4) | (lx & 15)] & 0xFFFF;
+                return RineBlockData.ofSpec(NativeBridge.blockStateName(id));
+            }
+            public Material getBlockType(int lx, int y, int lz) {
+                return getBlockData(lx, y, lz).getMaterial();
+            }
+            public int getHighestBlockYAt(int lx, int lz) {
+                for (int y = getMaxHeight() - 1; y >= getMinHeight(); y--) {
+                    if (getBlockType(lx, y, lz) != Material.AIR) return y;
+                }
+                return getMinHeight();
+            }
+            public Biome getBiome(int lx, int y, int lz) {
+                return RineWorld.this.getBiome((cx << 4) + lx, y, (cz << 4) + lz);
+            }
+        });
+    }
+
+    public Entity spawnEntity(Location loc, EntityType type) {
+        String et = "minecraft:" + type.name().toLowerCase();
+        NativeBridge.pushAction(RineJson.action("spawn_entity",
+            "entity_type", et, "dim", dimKey, "x", loc.getX(), "y", loc.getY(), "z", loc.getZ()));
+        return RineEntity.create(this, 0, et, loc.getX(), loc.getY(), loc.getZ());
+    }
+
+    public static Material materialFromState(String state) {
+        if (state == null || state.isEmpty()) return Material.AIR;
+        String base = state;
+        int br = base.indexOf('[');
+        if (br >= 0) base = base.substring(0, br);
+        if (base.startsWith("minecraft:")) base = base.substring("minecraft:".length());
+        Material m = Material.matchMaterial(base);
+        return m != null ? m : Material.AIR;
+    }
+
+    public static final class BlockDelegate {
+        private final RineWorld world;
+        private final int x, y, z;
+        private String cachedState;
+
+        BlockDelegate(RineWorld world, int x, int y, int z, String knownState) {
+            this.world = world;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.cachedState = knownState;
+        }
+
+        public World getWorld() { return world.asBukkit(); }
+        public int getX() { return x; }
+        public int getY() { return y; }
+        public int getZ() { return z; }
+        public Location getLocation() { return new Location(world.asBukkit(), x, y, z); }
+
+        public Material getType() {
+            if (cachedState == null) {
+                JsonObject res = RineJson.parseObject(
+                    NativeBridge.querySync(RineJson.query("block_at", "dim", world.dimKey, "x", x, "y", y, "z", z))
+                );
+                if (res.has("state")) {
+                    cachedState = res.get("state").getAsString();
+                } else {
+                    cachedState = "minecraft:air";
+                }
+            }
+            return materialFromState(cachedState);
+        }
+
+        public void setType(Material type) {
+            setType(type, true);
+        }
+
+        public void setType(Material type, boolean applyPhysics) {
+            String blockId = "minecraft:" + type.name().toLowerCase();
+            this.cachedState = blockId;
+            NativeBridge.pushAction(RineJson.action("set_block_in",
+                "dim", world.dimKey, "x", x, "y", y, "z", z, "block", blockId));
+        }
+
+        public boolean isEmpty() { return getType() == Material.AIR; }
+
+        public BlockData getBlockData() {
+            getType();
+            return RineBlockData.ofSpec(cachedState);
+        }
+
+        public void setBlockData(BlockData data) { setBlockData(data, true); }
+
+        public void setBlockData(BlockData data, boolean applyPhysics) {
+            if (data == null) return;
+            this.cachedState = data.getAsString();
+            NativeBridge.pushAction(RineJson.action("set_block_in",
+                "dim", world.dimKey, "x", x, "y", y, "z", z, "block", cachedState));
+        }
+
+        public org.bukkit.block.BlockState getState() {
+            BlockData snapData = getBlockData();
+            RinePersistentDataContainer pdc = world.pdcForBlock(x, y, z);
+            Material mat = snapData.getMaterial();
+            String mn = mat != null ? mat.name() : "";
+            Class<? extends org.bukkit.block.BlockState> iface = TileState.class;
+            if (mn.equals("CHEST") || mn.equals("TRAPPED_CHEST")) {
+                iface = Chest.class;
+            } else if (mn.endsWith("_SIGN")) {
+                iface = Sign.class;
+            } else if (mn.equals("BARREL") || mn.equals("HOPPER") || mn.equals("DISPENSER")
+                || mn.equals("DROPPER") || mn.equals("FURNACE") || mn.equals("BLAST_FURNACE")
+                || mn.equals("SMOKER") || mn.endsWith("SHULKER_BOX")) {
+                iface = Container.class;
+            }
+            return Proxies.implement(iface, new Object() {
+                private BlockData stateData = snapData;
+                public World getWorld() { return world.asBukkit(); }
+                public int getX() { return x; }
+                public int getY() { return y; }
+                public int getZ() { return z; }
+                public Location getLocation() { return new Location(world.asBukkit(), x, y, z); }
+                public Material getType() { return stateData.getMaterial(); }
+                public void setType(Material m) { if (m != null) stateData = RineBlockData.of(m); }
+                public BlockData getBlockData() { return stateData; }
+                public void setBlockData(BlockData d) { if (d != null) stateData = d; }
+                public PersistentDataContainer getPersistentDataContainer() { return pdc.asBukkit(); }
+                public boolean update() { return update(false, true); }
+                public boolean update(boolean force) { return update(force, true); }
+                public boolean update(boolean force, boolean applyPhysics) {
+                    BlockDelegate.this.setBlockData(stateData, applyPhysics);
+                    return true;
+                }
+            });
+        }
+    }
+}

@@ -9,11 +9,11 @@ pub const NAMES: [&str; 4] = ["survival", "creative", "adventure", "spectator"];
 pub fn register(c: &mut Commands) {
     c.exec("gamemode gamemode", |x| {
         let slot = x.source_player()?;
-        let mode = x.enum_("gamemode");
+        let mode = x.enum_("gamemode")?;
         Ok(set_mode(x, &[slot], mode))
     });
     c.exec("gamemode gamemode target", |x| {
-        let mode = x.enum_("gamemode");
+        let mode = x.enum_("gamemode")?;
         let targets = x.players("target")?;
         Ok(set_mode(x, &targets, mode))
     });
@@ -78,7 +78,7 @@ fn set_mode(x: &mut Ctx, slots: &[usize], mode: u8) -> i32 {
 
 /// `DefaultGameModeCommands.setMode` + `MinecraftServer.enforceGameTypeForPlayers`.
 fn default_mode(x: &mut Ctx) -> CmdResult<i32> {
-    let mode = x.enum_("gamemode");
+    let mode = x.enum_("gamemode")?;
     x.g.default_gamemode = mode;
     let mut count = 0i32;
     if x.g.shared.config.force_gamemode {

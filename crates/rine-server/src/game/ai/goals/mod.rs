@@ -23,6 +23,7 @@ impl MobQuery for MobSpatialGrid {
     #[inline]
     fn nearest_matching(
         &self,
+        dim: rine_world::DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -30,7 +31,7 @@ impl MobQuery for MobSpatialGrid {
         exclude_eid: i32,
         same_ty: Option<u16>,
     ) -> Option<(MobProbe, f64)> {
-        MobSpatialGrid::nearest_matching(self, pos, max_dist, req_mask, forbid_mask, exclude_eid, same_ty).map(
+        MobSpatialGrid::nearest_matching(self, dim, pos, max_dist, req_mask, forbid_mask, exclude_eid, same_ty).map(
             |(s, d2)| {
                 (
                     MobProbe {
@@ -49,6 +50,7 @@ impl MobQuery for MobSpatialGrid {
     #[inline]
     fn nearest_matching_all(
         &self,
+        dim: rine_world::DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -56,7 +58,7 @@ impl MobQuery for MobSpatialGrid {
         exclude_eid: i32,
         same_ty: Option<u16>,
     ) -> Option<(MobProbe, f64)> {
-        MobSpatialGrid::nearest_matching_all(self, pos, max_dist, req_mask, forbid_mask, exclude_eid, same_ty).map(
+        MobSpatialGrid::nearest_matching_all(self, dim, pos, max_dist, req_mask, forbid_mask, exclude_eid, same_ty).map(
             |(s, d2)| {
                 (
                     MobProbe {
@@ -82,6 +84,11 @@ impl MobQuery for MobSpatialGrid {
             role_mask: s.role_mask,
         })
     }
+
+    #[inline]
+    fn end_crystal_count(&self, dim: rine_world::DimensionId) -> u32 {
+        MobSpatialGrid::end_crystal_count(self, dim)
+    }
 }
 
 impl GoalMob<'_> {
@@ -90,7 +97,7 @@ impl GoalMob<'_> {
         match tgt {
             MobTarget::Player(slot) => {
                 let p = players.by_slot(slot)?;
-                if p.dead || p.gamemode == 1 || p.gamemode == 3 {
+                if p.dim != self.dim || p.dead || p.gamemode == 1 || p.gamemode == 3 {
                     return None;
                 }
                 Some(TargetSnap {
@@ -101,6 +108,9 @@ impl GoalMob<'_> {
             }
             MobTarget::Mob(eid) => {
                 let s = mobs.by_eid(eid)?;
+                if s.dim != self.dim {
+                    return None;
+                }
                 Some(TargetSnap {
                     pos: s.pos,
                     eye_y: s.eye_y,
@@ -120,13 +130,16 @@ impl GoalMob<'_> {
         match (*self.target)? {
             MobTarget::Player(slot) => {
                 let p = players.by_slot(slot)?;
-                if p.dead || p.gamemode == 1 || p.gamemode == 3 {
+                if p.dim != self.dim || p.dead || p.gamemode == 1 || p.gamemode == 3 {
                     return None;
                 }
                 Some((p.eid, TargetSnap { pos: p.pos, eye_y: p.eye_y, width: p.width }))
             }
             MobTarget::Mob(eid) => {
                 let s = mobs.by_eid(eid)?;
+                if s.dim != self.dim {
+                    return None;
+                }
                 Some((s.eid, TargetSnap { pos: s.pos, eye_y: s.eye_y, width: s.hw * 2.0 }))
             }
         }
@@ -137,6 +150,7 @@ impl GoalMob<'_> {
 #[inline]
 pub fn find_breed_partner(
     mobs: &MobSpatialGrid,
+    dim: rine_world::DimensionId,
     eid: i32,
     ty: u16,
     mob_name: &str,
@@ -158,7 +172,7 @@ pub fn find_breed_partner(
     } else if mob_name == "cat" {
         req |= ROLE_TAMED;
     }
-    mobs.nearest_matching_all(pos, 8.0, req, forbid, eid, Some(ty)).map(|(s, _)| s.eid)
+    mobs.nearest_matching_all(dim, pos, 8.0, req, forbid, eid, Some(ty)).map(|(s, _)| s.eid)
 }
 
 /// Resolves an entity id into a `MobTarget` that a tamed `Wolf` is willing to attack (`Wolf.wantsToAttack`).
@@ -311,9 +325,9 @@ fn can_use<L: BlockLookup>(
                 return false;
             }
             let found = if *avoid_players {
-                players.nearest_player(mob.pos, *max_dist as f64, true).map(|(p, _)| p.pos)
+                players.nearest_player(mob.dim, mob.pos, *max_dist as f64, true).map(|(p, _)| p.pos)
             } else {
-                mobs.nearest_matching(mob.pos, *max_dist as f64, *req_mask, 0, mob.eid, None)
+                mobs.nearest_matching(mob.dim, mob.pos, *max_dist as f64, *req_mask, 0, mob.eid, None)
                     .map(|(s, _)| s.pos)
             };
             let Some(tp) = found else { return false };
@@ -447,7 +461,7 @@ fn can_use<L: BlockLookup>(
             if mob.is_baby || mob.in_love <= 0 || mob.sitting {
                 return false;
             }
-            if let Some(peid) = find_breed_partner(mobs, mob.eid, mob.ty, mob.mob_name, mob.pos, mob.tamed, mob.sitting) {
+            if let Some(peid) = find_breed_partner(mobs, mob.dim, mob.eid, mob.ty, mob.mob_name, mob.pos, mob.tamed, mob.sitting) {
                 *partner_eid = Some(peid);
                 true
             } else {
@@ -458,7 +472,7 @@ fn can_use<L: BlockLookup>(
             if !mob.is_baby {
                 return false;
             }
-            if let Some((p, d2)) = mobs.nearest_matching_parent(mob.pos, 8.0, 4.0, ROLE_ADULT, mob.eid, mob.ty) {
+            if let Some((p, d2)) = mobs.nearest_matching_parent(mob.dim, mob.pos, 8.0, 4.0, ROLE_ADULT, mob.eid, mob.ty) {
                 if d2 >= 9.0 {
                     *parent_eid = Some(p.eid);
                     return true;
@@ -479,7 +493,7 @@ fn can_use<L: BlockLookup>(
                 *calm_down = (*calm_down - 2).max(0);
                 return false;
             }
-            if let Some(slot) = players.nearest_tempting(mob.pos, *food_mask, 100.0) {
+            if let Some(slot) = players.nearest_tempting(mob.dim, mob.pos, *food_mask, 100.0) {
                 *target_slot = Some(slot);
                 true
             } else {
@@ -502,7 +516,7 @@ fn can_use<L: BlockLookup>(
             }
             *next_start_tick = 200 + next_int(mob.rng, 200);
             if let Some((leader, d2)) =
-                mobs.nearest_matching(mob.pos, 8.0, ROLE_SCHOOLING_FISH, 0, mob.eid, Some(mob.ty))
+                mobs.nearest_matching(mob.dim, mob.pos, 8.0, ROLE_SCHOOLING_FISH, 0, mob.eid, Some(mob.ty))
             {
                 if d2 > 4.0 && leader.eid < mob.eid {
                     *leader_eid = Some(leader.eid);
@@ -550,7 +564,7 @@ fn can_use<L: BlockLookup>(
             if !mob.in_water {
                 return false;
             }
-            if let Some((p, _)) = players.nearest_swimming_player(mob.pos, 10.0) {
+            if let Some((p, _)) = players.nearest_swimming_player(mob.dim, mob.pos, 10.0) {
                 *target_slot = Some(p.slot);
                 true
             } else {
@@ -604,7 +618,7 @@ fn can_use<L: BlockLookup>(
             if next_f32(mob.rng) >= *probability * 2.0 {
                 return false;
             }
-            if let Some((p, _)) = players.nearest_player(mob.pos, *look_distance as f64, false) {
+            if let Some((p, _)) = players.nearest_player(mob.dim, mob.pos, *look_distance as f64, false) {
                 *target_slot = Some(p.slot);
                 true
             } else {
@@ -662,7 +676,7 @@ fn can_use<L: BlockLookup>(
                 return false;
             }
             let viewer_name = rine_data::get().entities.list.get(mob.ty as usize).map_or("", |e| e.name.as_str());
-            let Some((p, _)) = players.nearest_visible_player(mob.pos, mob.prof.follow_range as f64, viewer_name) else {
+            let Some((p, _)) = players.nearest_visible_player(mob.dim, mob.pos, mob.prof.follow_range as f64, viewer_name) else {
                 return false;
             };
             // Vanilla `GuardianAttackSelector`: only targets > 3 blocks away (`d2 > 9.0`)
@@ -694,7 +708,7 @@ fn can_use<L: BlockLookup>(
             if next_int(mob.rng, chance) != 0 {
                 return false;
             }
-            let Some((s, _)) = mobs.nearest_matching(mob.pos, mob.prof.follow_range as f64, *req_mask, *forbid_mask, mob.eid, None) else {
+            let Some((s, _)) = mobs.nearest_matching(mob.dim, mob.pos, mob.prof.follow_range as f64, *req_mask, *forbid_mask, mob.eid, None) else {
                 return false;
             };
             if mob.prof.archetype == MobArchetype::Guardian && dist_sq(mob.pos, s.pos) <= 9.0 {

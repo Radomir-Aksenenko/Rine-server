@@ -118,6 +118,9 @@ pub struct DatapackStore {
 
     /// Per-player granted criteria for custom datapack advancements (`player_uuid -> adv_id -> criteria`).
     pub custom_adv_progress: AHashMap<uuid::Uuid, AHashMap<String, AHashSet<String>>>,
+
+    /// Compiled `EnchantmentEffectComponents` registry when any datapack defines/overrides `enchantment/*.json`.
+    pub enchant_effects: Option<Arc<crate::components::enchant_effects::DynamicEnchantRegistry>>,
 }
 
 impl DatapackStore {
@@ -159,6 +162,15 @@ impl DatapackStore {
         snap_store.pending_reload = None;
         snap_store.custom_adv_progress = std::mem::take(&mut self.custom_adv_progress);
         *self = snap_store;
+    }
+
+    /// Returns the active `DynamicEnchantRegistry` (vanilla 26.3 baseline + datapack overrides).
+    #[inline]
+    pub fn enchant_effects(&self) -> &crate::components::enchant_effects::DynamicEnchantRegistry {
+        match self.enchant_effects.as_deref() {
+            Some(r) => r,
+            None => crate::components::enchant_effects::vanilla_effects_registry(),
+        }
     }
 
     /// Returns resolved members of a dynamically loaded datapack tag (`data/<ns>/tags/<reg>/<id>.json`),
@@ -796,11 +808,18 @@ pub fn load_snapshot(world_dir: &str, data_packs: Option<&Tag>) -> DatapackSnaps
                     let Some(after) = rest.strip_prefix(reg_path) else { continue };
                     let Some(p) = after.strip_prefix('/').and_then(|s| s.strip_suffix(".json")) else { continue };
                     if let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) {
+                        let entry_id = format!("{ns}:{p}");
+                        if reg_path == "enchantment" {
+                            let reg = Arc::make_mut(store.enchant_effects.get_or_insert_with(|| {
+                                Arc::new(crate::components::enchant_effects::DynamicEnchantRegistry::vanilla())
+                            }));
+                            reg.insert_json(&entry_id, &j);
+                        }
                         store
                             .dynamic_registries
                             .entry(format!("minecraft:{reg_path}"))
                             .or_default()
-                            .insert(format!("{ns}:{p}"), json_to_tag(&j));
+                            .insert(entry_id, json_to_tag(&j));
                     }
                     break;
                 }

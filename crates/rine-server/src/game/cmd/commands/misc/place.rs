@@ -236,7 +236,7 @@ fn feature(x: &mut Ctx) -> CmdResult<i32> {
     let pos = pos_or_source(x, "pos")?;
     let c = chunk_of(pos);
     check_loaded(x, dim, ChunkPos::new(c.x - 1, c.z - 1), ChunkPos::new(c.x + 1, c.z + 1))?;
-    let holder = match x.arg("feature") {
+    let holder = match x.arg("feature")? {
         Arg::IdOrInline(v) => v.clone(),
         _ => return Err(CmdError::key("commands.place.feature.failed")),
     };
@@ -311,7 +311,7 @@ fn feature(x: &mut Ctx) -> CmdResult<i32> {
 fn structure(x: &mut Ctx) -> CmdResult<i32> {
     let dim = x.src.dim_id();
     let pos = pos_or_source(x, "pos")?;
-    let raw_id = x.id("structure").to_string();
+    let raw_id = x.id("structure")?.to_string();
     let sid = if raw_id.contains(':') { raw_id } else { format!("minecraft:{raw_id}") };
     let cx = pos[0].div_euclid(16);
     let cz = pos[2].div_euclid(16);
@@ -374,9 +374,9 @@ fn jigsaw(x: &mut Ctx) -> CmdResult<i32> {
     let pos = pos_or_source(x, "position")?;
     let c = chunk_of(pos);
     check_loaded(x, dim, c, c)?;
-    let pool = x.id("pool").to_string();
-    let target = x.id("target").to_string();
-    let max_depth = x.int("max_depth").clamp(1, 20);
+    let pool = x.id("pool")?.to_string();
+    let target = x.id("target")?.to_string();
+    let max_depth = x.int("max_depth")?.clamp(1, 20);
     let mut rng = rine_worldgen::random::Legacy::new(x.g.shared.config.seed ^ (x.g.tick as i64));
     let mut access = crate::game::structures::LiveWorldAccess::new_in(x.g, dim);
     let Some((_, pieces)) = rine_worldgen::structure::jigsaw::add_pieces(
@@ -425,19 +425,19 @@ fn jigsaw(x: &mut Ctx) -> CmdResult<i32> {
 fn template(x: &mut Ctx) -> CmdResult<i32> {
     let dim = x.src.dim_id();
     let pos = pos_or_source(x, "pos")?;
-    let id = x.id("template").to_string();
+    let id = x.id("template")?.to_string();
     let rot = if x.has("rotation") {
-        rine_worldgen::structure::geom::Rotation::from_u8(x.enum_("rotation"))
+        rine_worldgen::structure::geom::Rotation::from_u8(x.enum_("rotation")?)
     } else {
         rine_worldgen::structure::geom::Rotation::None
     };
     let mirror = if x.has("mirror") {
-        rine_worldgen::structure::geom::Mirror::from_u8(x.enum_("mirror"))
+        rine_worldgen::structure::geom::Mirror::from_u8(x.enum_("mirror")?)
     } else {
         rine_worldgen::structure::geom::Mirror::None
     };
-    let integrity = if x.has("integrity") { x.float("integrity").clamp(0.0, 1.0) } else { 1.0 };
-    let seed = if x.has("seed") { x.int("seed") as i64 } else { x.g.tick as i64 };
+    let integrity = if x.has("integrity") { x.float("integrity")?.clamp(0.0, 1.0) } else { 1.0 };
+    let seed = if x.has("seed") { x.int("seed")? as i64 } else { x.g.tick as i64 };
     let strict = x.path().ends_with(" strict");
     let Some(tpl) = crate::game::structures::resolve_template(&x.g.shared.config.world_dir, &id) else {
         return Err(CmdError::tr("commands.place.template.invalid", vec![Text::plain(id)]));

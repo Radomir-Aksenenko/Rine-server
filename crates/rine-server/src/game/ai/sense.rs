@@ -422,7 +422,7 @@ impl PlayerSnap {
 /// Fast spatial lookup of alive non-spectator players for AI targeting and despawn checks.
 pub struct PlayerIndex {
     list: Vec<PlayerSnap>,
-    grid: Option<AHashMap<ChunkPos, Vec<usize>>>,
+    grid: Option<AHashMap<(rine_world::DimensionId, ChunkPos), Vec<usize>>>,
 }
 
 impl PlayerIndex {
@@ -479,10 +479,10 @@ impl PlayerIndex {
             });
         }
         let grid = if list.len() > 32 {
-            let mut g: AHashMap<ChunkPos, Vec<usize>> = AHashMap::with_capacity(list.len());
+            let mut g: AHashMap<(rine_world::DimensionId, ChunkPos), Vec<usize>> = AHashMap::with_capacity(list.len());
             for (idx, p) in list.iter().enumerate() {
                 let cp = ChunkPos::of_block(p.pos[0].floor() as i32, p.pos[2].floor() as i32);
-                g.entry(cp).or_default().push(idx);
+                g.entry((p.dim, cp)).or_default().push(idx);
             }
             Some(g)
         } else {
@@ -491,7 +491,7 @@ impl PlayerIndex {
         Self { list, grid }
     }
 
-    pub fn nearest_tempting(&self, pos: [f64; 3], food_mask: u32, max_dist_sq: f64) -> Option<usize> {
+    pub fn nearest_tempting(&self, dim: rine_world::DimensionId, pos: [f64; 3], food_mask: u32, max_dist_sq: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         if let Some(grid) = &self.grid {
             let r = (max_dist_sq.sqrt() / 16.0).ceil() as i32 + 1;
@@ -499,10 +499,10 @@ impl PlayerIndex {
             let cz = pos[2].floor() as i32 >> 4;
             for dx in -r..=r {
                 for dz in -r..=r {
-                    if let Some(bucket) = grid.get(&ChunkPos::new(cx + dx, cz + dz)) {
+                    if let Some(bucket) = grid.get(&(dim, ChunkPos::new(cx + dx, cz + dz))) {
                         for &i in bucket {
                             let p = &self.list[i];
-                            if p.dead || p.gamemode == 3 {
+                            if p.dim != dim || p.dead || p.gamemode == 3 {
                                 continue;
                             }
                             let held = tempt_food_mask(p.held_main) | tempt_food_mask(p.held_off);
@@ -519,7 +519,7 @@ impl PlayerIndex {
             }
         } else {
             for p in &self.list {
-                if p.dead || p.gamemode == 3 {
+                if p.dim != dim || p.dead || p.gamemode == 3 {
                     continue;
                 }
                 let held = tempt_food_mask(p.held_main) | tempt_food_mask(p.held_off);
@@ -537,6 +537,7 @@ impl PlayerIndex {
 
     pub fn raycast_player(
         &self,
+        dim: rine_world::DimensionId,
         start: [f64; 3],
         vel: [f64; 3],
         max_t: f64,
@@ -553,10 +554,10 @@ impl PlayerIndex {
             let z1 = (start[2].max(ez) + 1.0).floor() as i32 >> 4;
             for cx in x0..=x1 {
                 for cz in z0..=z1 {
-                    if let Some(bucket) = grid.get(&ChunkPos::new(cx, cz)) {
+                    if let Some(bucket) = grid.get(&(dim, ChunkPos::new(cx, cz))) {
                         for &i in bucket {
                             let p = &self.list[i];
-                            if p.dead || p.gamemode == 3 || (skip_eid != 0 && p.eid == skip_eid) {
+                            if p.dim != dim || p.dead || p.gamemode == 3 || (skip_eid != 0 && p.eid == skip_eid) {
                                 continue;
                             }
                             let bb = [p.pos[0] - 0.6, p.pos[1] - 0.3, p.pos[2] - 0.6, p.pos[0] + 0.6, p.pos[1] + 2.1, p.pos[2] + 0.6];
@@ -571,7 +572,7 @@ impl PlayerIndex {
             }
         } else {
             for p in &self.list {
-                if p.dead || p.gamemode == 3 || (skip_eid != 0 && p.eid == skip_eid) {
+                if p.dim != dim || p.dead || p.gamemode == 3 || (skip_eid != 0 && p.eid == skip_eid) {
                     continue;
                 }
                 let bb = [p.pos[0] - 0.6, p.pos[1] - 0.3, p.pos[2] - 0.6, p.pos[0] + 0.6, p.pos[1] + 2.1, p.pos[2] + 0.6];
@@ -592,9 +593,10 @@ impl PlayerIndex {
 
     /// Visits alive, non-creative/spectator players inside the axis-aligned box around `center`.
     #[inline]
-    pub fn for_each_attackable_in_box(&self, center: [f64; 3], half: [f64; 3], mut f: impl FnMut(&PlayerSnap)) {
+    pub fn for_each_attackable_in_box(&self, dim: rine_world::DimensionId, center: [f64; 3], half: [f64; 3], mut f: impl FnMut(&PlayerSnap)) {
         for p in &self.list {
-            if !p.dead
+            if p.dim == dim
+                && !p.dead
                 && p.gamemode != 1
                 && p.gamemode != 3
                 && (p.pos[0] - center[0]).abs() <= half[0]
@@ -615,11 +617,11 @@ impl PlayerIndex {
     }
 
     #[inline]
-    pub fn nearest(&self, pos: [f64; 3], max_dist: f64) -> Option<(&PlayerSnap, f64)> {
-        self.nearest_player(pos, max_dist, true)
+    pub fn nearest(&self, dim: rine_world::DimensionId, pos: [f64; 3], max_dist: f64) -> Option<(&PlayerSnap, f64)> {
+        self.nearest_player(dim, pos, max_dist, true)
     }
 
-    pub fn nearest_player(&self, pos: [f64; 3], max_dist: f64, targetable_only: bool) -> Option<(&PlayerSnap, f64)> {
+    pub fn nearest_player(&self, dim: rine_world::DimensionId, pos: [f64; 3], max_dist: f64, targetable_only: bool) -> Option<(&PlayerSnap, f64)> {
         let max_sq = max_dist * max_dist;
         let mut best: Option<(usize, f64)> = None;
         if let Some(grid) = &self.grid {
@@ -628,10 +630,10 @@ impl PlayerIndex {
             let cz = pos[2].floor() as i32 >> 4;
             for dx in -r..=r {
                 for dz in -r..=r {
-                    if let Some(bucket) = grid.get(&ChunkPos::new(cx + dx, cz + dz)) {
+                    if let Some(bucket) = grid.get(&(dim, ChunkPos::new(cx + dx, cz + dz))) {
                         for &i in bucket {
                             let p = &self.list[i];
-                            if p.gamemode == 3 || (targetable_only && (p.dead || p.gamemode == 1)) {
+                            if p.dim != dim || p.gamemode == 3 || (targetable_only && (p.dead || p.gamemode == 1)) {
                                 continue;
                             }
                             let d2 = dist_sq(pos, p.pos);
@@ -644,7 +646,7 @@ impl PlayerIndex {
             }
         } else {
             for (i, p) in self.list.iter().enumerate() {
-                if p.gamemode == 3 || (targetable_only && (p.dead || p.gamemode == 1)) {
+                if p.dim != dim || p.gamemode == 3 || (targetable_only && (p.dead || p.gamemode == 1)) {
                     continue;
                 }
                 let d2 = dist_sq(pos, p.pos);
@@ -658,10 +660,10 @@ impl PlayerIndex {
 
     /// Nearest targetable player within `base_dist * p.visibility_percent(viewer_entity_name)`
     /// (`TargetingConditions.test` + `LivingEntity.getVisibilityPercent`).
-    pub fn nearest_visible_player(&self, pos: [f64; 3], base_dist: f64, viewer_entity_name: &str) -> Option<(&PlayerSnap, f64)> {
+    pub fn nearest_visible_player(&self, dim: rine_world::DimensionId, pos: [f64; 3], base_dist: f64, viewer_entity_name: &str) -> Option<(&PlayerSnap, f64)> {
         let mut best: Option<(usize, f64)> = None;
         for (i, p) in self.list.iter().enumerate() {
-            if p.gamemode == 3 || p.dead || p.gamemode == 1 {
+            if p.dim != dim || p.gamemode == 3 || p.dead || p.gamemode == 1 {
                 continue;
             }
             let eff_dist = (base_dist * p.visibility_percent(viewer_entity_name)).max(2.0);
@@ -673,7 +675,7 @@ impl PlayerIndex {
         best.map(|(i, d2)| (&self.list[i], d2))
     }
 
-    pub fn nearest_any_player_d2(&self, pos: [f64; 3]) -> Option<f64> {
+    pub fn nearest_any_player_d2(&self, dim: rine_world::DimensionId, pos: [f64; 3]) -> Option<f64> {
         if self.list.is_empty() {
             return None;
         }
@@ -683,10 +685,10 @@ impl PlayerIndex {
             let mut best: Option<f64> = None;
             for dx in -8..=8 {
                 for dz in -8..=8 {
-                    if let Some(bucket) = grid.get(&ChunkPos::new(cx + dx, cz + dz)) {
+                    if let Some(bucket) = grid.get(&(dim, ChunkPos::new(cx + dx, cz + dz))) {
                         for &i in bucket {
                             let p = &self.list[i];
-                            if p.gamemode == 3 {
+                            if p.dim != dim || p.gamemode == 3 {
                                 continue;
                             }
                             let d2 = dist_sq(pos, p.pos);
@@ -700,11 +702,11 @@ impl PlayerIndex {
             if best.is_some() {
                 return best;
             }
-            return self.list.iter().any(|p| p.gamemode != 3).then_some(129.0 * 129.0);
+            return self.list.iter().any(|p| p.dim == dim && p.gamemode != 3).then_some(129.0 * 129.0);
         }
         let mut best: Option<f64> = None;
         for p in &self.list {
-            if p.gamemode == 3 {
+            if p.dim != dim || p.gamemode == 3 {
                 continue;
             }
             let d2 = dist_sq(pos, p.pos);
@@ -715,10 +717,10 @@ impl PlayerIndex {
         best
     }
     /// True if any alive non-creative/non-spectator player within `max_dist` is looking toward `pos` (`Creaking.checkCanMove`).
-    pub fn any_looking_at(&self, pos: [f64; 3], max_dist: f64) -> bool {
+    pub fn any_looking_at(&self, dim: rine_world::DimensionId, pos: [f64; 3], max_dist: f64) -> bool {
         let max_sq = max_dist * max_dist;
         for p in &self.list {
-            if p.dead || p.gamemode == 1 || p.gamemode == 3 || p.wearing_pumpkin {
+            if p.dim != dim || p.dead || p.gamemode == 1 || p.gamemode == 3 || p.wearing_pumpkin {
                 continue;
             }
             let dx = pos[0] - p.pos[0];
@@ -737,11 +739,11 @@ impl PlayerIndex {
     }
 
     /// Nearest alive non-spectator swimming player within `max_dist` (`Dolphin.DolphinSwimWithPlayerGoal`).
-    pub fn nearest_swimming_player(&self, pos: [f64; 3], max_dist: f64) -> Option<(&PlayerSnap, f64)> {
+    pub fn nearest_swimming_player(&self, dim: rine_world::DimensionId, pos: [f64; 3], max_dist: f64) -> Option<(&PlayerSnap, f64)> {
         let max_sq = max_dist * max_dist;
         let mut best: Option<(usize, f64)> = None;
         for (i, p) in self.list.iter().enumerate() {
-            if p.dead || p.gamemode == 3 || !p.swimming {
+            if p.dim != dim || p.dead || p.gamemode == 3 || !p.swimming {
                 continue;
             }
             let d2 = dist_sq(pos, p.pos);
@@ -753,9 +755,9 @@ impl PlayerIndex {
     }
 
     /// True if any non-spectator sprinting player is within `(7.0, 2.0, 7.0)` (`Armadillo.isScaredBy`).
-    pub fn any_scary_to_armadillo(&self, pos: [f64; 3]) -> bool {
+    pub fn any_scary_to_armadillo(&self, dim: rine_world::DimensionId, pos: [f64; 3]) -> bool {
         for p in &self.list {
-            if p.dead || p.gamemode == 3 || !p.sprinting {
+            if p.dim != dim || p.dead || p.gamemode == 3 || !p.sprinting {
                 continue;
             }
             if (p.pos[0] - pos[0]).abs() <= 7.0
@@ -769,11 +771,11 @@ impl PlayerIndex {
     }
 
     /// Nearest alive non-spectator player within `max_dist` whose held item matches `food_mask`.
-    pub fn nearest_holding(&self, pos: [f64; 3], food_mask: u32, max_dist: f64) -> Option<(&PlayerSnap, f64)> {
+    pub fn nearest_holding(&self, dim: rine_world::DimensionId, pos: [f64; 3], food_mask: u32, max_dist: f64) -> Option<(&PlayerSnap, f64)> {
         let max_sq = max_dist * max_dist;
         let mut best: Option<(usize, f64)> = None;
         for (i, p) in self.list.iter().enumerate() {
-            if p.dead || p.gamemode == 3 {
+            if p.dim != dim || p.dead || p.gamemode == 3 {
                 continue;
             }
             if ((tempt_food_mask(p.held_main) | tempt_food_mask(p.held_off)) & food_mask) == 0 {

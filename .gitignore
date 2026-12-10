@@ -5,4 +5,7 @@ vanilla-data/
 world/
 /run/
 /stress-suite/
+logs/
+tools/cmdtree/golden-out/
+tools/noise-golden/build/
 

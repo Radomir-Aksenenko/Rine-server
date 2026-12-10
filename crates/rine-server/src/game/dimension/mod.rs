@@ -185,9 +185,13 @@ pub fn write_login_body_with(
 ) {
     b.w_i32(eid);
     b.w_bool(flags.is_hardcore);
-    b.w_varint(DimensionId::COUNT as i32);
+    let custom_keys = meta.world_dimensions.custom_keys();
+    b.w_varint((DimensionId::COUNT + custom_keys.len()) as i32);
     for d in DimensionId::ALL {
         b.w_str(d.key());
+    }
+    for key in custom_keys {
+        b.w_str(key);
     }
     b.w_varint(max_players);
     b.w_varint(view);
@@ -672,6 +676,34 @@ pub fn tick(g: &mut Game) {
 }
 
 /// Polls finished chunk loads, entity spawns, and cross-chunk lighting across all 3 dimensions.
+/// Instantiates live `World`s for all custom datapack dimensions (`data/<ns>/dimension/*.json`).
+pub(super) fn init_custom_worlds(
+    dim_meta: &DimMeta,
+    world_seed: i64,
+    cfg: &crate::config::Config,
+    wopts: rine_world::gen::presets::WorldOptions,
+    region_comp: rine_world::anvil::RegionCompression,
+    overlay: Option<std::sync::Arc<rine_worldgen::datapack::WorldgenOverlay>>,
+) -> ahash::AHashMap<String, super::world::World> {
+    let mut custom_worlds = ahash::AHashMap::new();
+    for key in dim_meta.world_dimensions.custom_keys() {
+        if let Some((stem, dim_type)) = dim_meta.world_dimensions.get(key) {
+            let mut cw = super::world::World::new_custom(
+                world_seed,
+                &cfg.world_dir,
+                cfg.vanilla_vegetation,
+                stem,
+                dim_type,
+                wopts,
+                overlay.clone(),
+            );
+            cw.apply_server_io_config(region_comp, cfg.sync_chunk_writes, cfg.max_chained_neighbor_updates);
+            custom_worlds.insert(key.to_owned(), cw);
+        }
+    }
+    custom_worlds
+}
+
 pub fn poll_worlds(g: &mut Game) {
     let spawn_mobs = g.rules.bool("spawn_mobs");
     let tick = g.tick;
@@ -681,6 +713,7 @@ pub fn poll_worlds(g: &mut Game) {
         for &cp in &loaded {
             super::blocks::sculk::on_chunk_loaded(g, dim, cp);
             super::blockinv::chunk_loaded_in(g, dim, cp);
+            super::plugins::emit_chunk_load(g.plugins.as_ref(), dim, cp.x, cp.z, false);
         }
         let (world, entities, next_eid, ent_meta) = match dim {
             DimensionId::Overworld => (&mut g.world, &mut g.entities, &mut g.next_eid, &mut g.ent_meta),
@@ -692,6 +725,10 @@ pub fn poll_worlds(g: &mut Game) {
         for (frame, cp) in lit {
             g.send_chunk_viewers_dim(dim, cp, &frame);
         }
+    }
+    for cw in g.custom_worlds.values_mut() {
+        let _ = cw.collect_loaded(tick);
+        let _ = cw.pump_light();
     }
 }
 
@@ -717,10 +754,18 @@ pub fn unload_extra_worlds(g: &mut Game) {
             forced.is_some_and(|set| set.contains(&cp.pack()))
         });
         if !unloaded.is_empty() {
+            if g.plugins.is_some() {
+                for &cp in &unloaded {
+                    super::plugins::emit_chunk_unload(g.plugins.as_ref(), dim, cp.x, cp.z);
+                }
+            }
             for (cp, tags) in super::entity_data::unload_chunk_entities_in(&mut g.entities, &g.ent_meta, dim, &unloaded) {
                 g.extra_worlds[idx].queue_entity_save(cp, tags);
             }
         }
+    }
+    for cw in g.custom_worlds.values_mut() {
+        let _ = cw.unload_idle(tick, |_| false);
     }
 }
 
@@ -732,6 +777,9 @@ pub fn save_all_worlds(g: &mut Game) {
             g.dim_world_mut(dim).queue_entity_save(cp, tags);
         }
         g.dim_world_mut(dim).save_all();
+    }
+    for cw in g.custom_worlds.values_mut() {
+        cw.save_all();
     }
 }
 

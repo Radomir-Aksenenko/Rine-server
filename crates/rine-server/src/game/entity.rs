@@ -420,12 +420,10 @@ impl ai::effects::EffectHost for Game {
         let f = out::frame(out::level_event(ev, pos, data));
         self.send_chunk_viewers(ChunkPos::new(pos.x >> 4, pos.z >> 4), &f);
     }
-    #[inline] fn sound_near(&mut self, sound: &str, cat: i32, pos: [f64; 3], vol: f32, pitch: f32) {
-        super::track::sound_near(self, sound, cat, pos, vol, pitch, None);
-    }
     #[inline] fn broadcast_entity_damage(&mut self, eid: i32, cause: &str, attacker_eid: Option<i32>) {
         super::interact::broadcast_entity_damage(self, eid, cause, attacker_eid);
     }
+    #[inline] fn on_entity_death(&mut self, eid: i32, ty: u16) { if let Some(h) = self.plugins.as_ref() { super::plugins::emit_entity_death(Some(h), eid, rine_data::get().entities.list.get(ty as usize).map_or("pig", |et| et.name.as_str()), None); } }
     #[inline] fn player_slot_of(&self, eid: i32) -> Option<usize> { self.by_eid.get(&eid).copied() }
     #[inline] fn player_count(&self) -> usize { self.players.len() }
     #[inline] fn player_pos_if_vulnerable(&self, slot: usize) -> Option<[f64; 3]> {
@@ -449,8 +447,6 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn trigger_player_thorns(&mut self, victim_slot: usize, attacker_eid: i32) { super::interact::trigger_player_thorns(self, victim_slot, attacker_eid); }
     #[inline] fn ignite_player_from_attack(&mut self, slot: usize, fire_aspect_lvl: u8) { super::interact::ignite_player_from_attack(self, slot, fire_aspect_lvl); }
     #[inline] fn spawn_mob_at(&mut self, ty: u16, pos: [f64; 3]) -> i32 { spawn_mob(self, ty, pos) }
-    #[inline] fn spawn_item_at(&mut self, pos: [f64; 3], vel: [f64; 3], stack: Stack, pickup_delay: i32) { spawn_item(self, pos, vel, stack, pickup_delay); }
-    #[inline] fn spawn_xp_at(&mut self, pos: [f64; 3], amount: i32, seed: u64) { if !super::redstone::on_entity_die_near_catalyst(self, rine_world::DimensionId::Overworld, pos, amount, None, None) { self.entities.spawn_xp_orbs(&mut self.next_eid, pos, amount, seed); } }
     #[inline] fn hurt_mob_idx(&mut self, midx: usize, dmg: f32, cause: &'static str, owner_eid: i32, from_pos: Option<[f64; 3]>) -> bool {
         ai::systems::effects::hurt_mob_by_idx(self, midx, dmg, cause, owner_eid, from_pos)
     }
@@ -458,8 +454,6 @@ impl ai::effects::EffectHost for Game {
         ai::systems::effects::hurt_mob_by_eid(self, eid, dmg, cause, attacker_eid, from_pos);
     }
     #[inline] fn process_blasts(&mut self, blasts: Vec<[f64; 3]>) { self.pending_blasts.extend(blasts); super::explosion::process_pending(self); }
-    #[inline] fn process_mob_blasts(&mut self, blasts: Vec<[f64; 3]>) { super::explosion::explode_batch_kind(self, rine_world::DimensionId::Overworld, blasts, 4.0, false, super::explosion::ExplosionKind::Mob); }
-    #[inline] fn process_mob_blasts_power(&mut self, blasts: Vec<[f64; 3]>, power: f32, wd: bool) { if wd { super::explosion::explode_batch_wither_dangerous(self, rine_world::DimensionId::Overworld, blasts, power); } else { super::explosion::explode_batch_kind(self, rine_world::DimensionId::Overworld, blasts, power, false, super::explosion::ExplosionKind::Mob); } }
     #[inline] fn send_level_event_global(&mut self, ev: i32, pos: BlockPos, data: i32) { if self.rules.bool("global_sound_events") { let pkt = out::frame(out::level_event_global(ev, pos, data)); for p in self.players.iter_mut().flatten() { p.out.push(pkt.clone()); } } else { self.send_chunk_viewers(ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::level_event(ev, pos, data))); } }
     #[inline] fn boost_player_elytra(&mut self, slot: usize) { if let Some(p) = self.player(slot) { if p.fall_flying { p.vel = crate::item_use::firework_boost_velocity(p.vel, p.yaw, p.pitch); } } }
     #[inline] fn knock_player(&mut self, slot: usize, dv: [f64; 3]) {
@@ -578,6 +572,9 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn is_near_village_bed(&self, dim: rine_world::DimensionId, pos: [f64; 3]) -> Option<BlockPos> { let (bx, by, bz) = (pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32); let (w, blocks) = (self.dim_world(dim), &rine_data::get().blocks); for dx in (-16..=16).step_by(2) { for dz in (-16..=16).step_by(2) { for dy in -4..=4 { let st = w.get_block(bx + dx, by + dy, bz + dz); if st != 0 && blocks.block_of(st).name.ends_with("_bed") { return Some(BlockPos::new(bx + dx, by + dy, bz + dz)); } }}} None }
     #[inline] fn is_raining_overworld(&self) -> bool { self.cs.world.weather.raining }
     #[inline] fn is_thundering_overworld(&self) -> bool { self.cs.world.weather.thundering }
+    #[inline] fn on_end_crystal_destroyed(&mut self, dim: rine_world::DimensionId, eid: i32, pos: [f64; 3]) { super::explosion::explode_batch_kind(self, dim, vec![pos], 6.0, false, super::explosion::ExplosionKind::Block); if dim == rine_world::DimensionId::End { super::dimension::dragon::on_crystal_destroyed(self, eid, pos); } }
+    #[inline] fn is_in_swamp_hut_overworld(&self, pos: BlockPos) -> bool { self.world.chunks.get(&ChunkPos::of_block(pos.x, pos.z)).is_some_and(|s| { let mut b = Vec::new(); ai::systems::world_events::spawners::collect_chunk_structure_boxes(&s.chunk, &mut b); b.iter().any(|x| x.kind == ai::systems::world_events::spawners::StructureOverrideKind::SwampHut && x.is_piece && x.contains(pos.x, pos.y, pos.z)) }) }
+    #[inline] fn local_difficulty_effective(&self, dim: rine_world::DimensionId, pos: BlockPos) -> f32 { super::cmd::commands::world::local_difficulty_at(self, dim, pos).effective }
 }
 
 /// Updates boat paddle metadata from `ServerboundPaddleBoatPacket` (`BoatState::set_paddles`).
@@ -1141,7 +1138,7 @@ pub fn tick(g: &mut Game) {
     let passengers_ref = &g.entities.passengers;
 
     let mut spatial_grid = std::mem::take(&mut g.entities.spatial_grid);
-    if g.entities.mob_total > 0 {
+    if !g.entities.list.is_empty() {
         spatial_grid.rebuild(&g.entities.list);
     } else {
         spatial_grid.rebuild(&[]);
@@ -1249,8 +1246,8 @@ pub fn tick(g: &mut Game) {
                         *owner_eid, *kind, *damage, in_ground, in_ground_time, crit, tick_num,
                         |x, y, z| cache.get_block(x, y, z),
                         |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
-                        |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
-                        |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
+                        |s, v, mt, skip| player_idx.raycast_player(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t),
+                        |s, v, mt, skip| spatial_grid.raycast_mob(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
                     );
                     match out {
                         ArrowStepOut::None if !e.removed && !*in_ground => {
@@ -1281,8 +1278,8 @@ pub fn tick(g: &mut Game) {
                         e.eid, e.age, e.no_gravity, &mut e.pos, &mut e.vel, &mut e.removed, kind, owner_eid, tick_num,
                         |x, y, z| cache.get_block(x, y, z),
                         |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
-                        |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
-                        |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
+                        |s, v, mt, skip| player_idx.raycast_player(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t),
+                        |s, v, mt, skip| spatial_grid.raycast_mob(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
                     ) {
                         fx.throwable_hits.push(hit);
                     } else if !e.removed {
@@ -1298,8 +1295,8 @@ pub fn tick(g: &mut Game) {
                         e.eid, e.age, &mut e.pos, &mut e.vel, &mut e.removed, kind, owner_eid,
                         |x, y, z| cache.get_block(x, y, z),
                         |st| (ai::path_type::table().flags(st) & ai::path_type::PT_WATER) != 0,
-                        |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
-                        |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
+                        |s, v, mt, skip| player_idx.raycast_player(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t),
+                        |s, v, mt, skip| spatial_grid.raycast_mob(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
                     ) {
                         fx.hurting_hits.push(hit);
                     } else if !e.removed {
@@ -1333,11 +1330,11 @@ pub fn tick(g: &mut Game) {
                                 ai::fluid::step_bubble_column(cache, pos_before, e.pos, 0.25, 0.25, ai::fluid::BubbleMode::Projectile, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
                             }
                             if !bob_out.is_empty() {
-                                fx.special_outs.push(super::projectile::SpecialProjOut::FishingTick {
+                                fx.special_outs.push((e.dim, super::projectile::SpecialProjOut::FishingTick {
                                     eid: e.eid,
                                     owner_eid: oeid,
                                     out: bob_out,
-                                });
+                                }));
                             }
                             return;
                         }
@@ -1362,14 +1359,14 @@ pub fn tick(g: &mut Game) {
                                     None
                                 }
                             },
-                            |s, v, mt, skip| player_idx.raycast_player(s, v, mt, skip, super::projectile::ray_aabb_t),
-                            |s, v, mt, skip| spatial_grid.raycast_mob(s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
+                            |s, v, mt, skip| player_idx.raycast_player(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t),
+                            |s, v, mt, skip| spatial_grid.raycast_mob(e.dim, s, v, mt, skip, super::projectile::ray_aabb_t).map(|(idx, _, t)| (idx, t)),
                         );
                         if !e.removed && apply_bubble {
                             ai::fluid::step_bubble_column(cache, pos_before, e.pos, w, h, ai::fluid::BubbleMode::Projectile, &mut e.vel, e.dim, &mut fx.bubble_surface_particles);
                         }
                         if !matches!(out, super::projectile::SpecialProjOut::None) {
-                            fx.special_outs.push(out);
+                            fx.special_outs.push((e.dim, out));
                         }
                     }
                     return;
@@ -1405,7 +1402,7 @@ pub fn tick(g: &mut Game) {
                         if let Some(w) = dirty_wait { m = m.boolean(9, w); }
                         fx.meta_frames.push((e.eid, out::frame(m.finish())));
                     }
-                    if let Some(pulse) = pulse { fx.cloud_pulses.push(pulse); }
+                    if let Some(pulse) = pulse { fx.cloud_pulses.push((e.dim, pulse)); }
                     return;
                 }
                 if let Kind::Utility(uk) = &mut e.kind {
@@ -1413,7 +1410,7 @@ pub fn tick(g: &mut Game) {
                     match uout {
                         ai::misc_ent::UtilityTickOut::None => {}
                         ai::misc_ent::UtilityTickOut::BubbleSurface { dim, pos } => fx.bubble_surface_particles.push((dim, pos)),
-                        other => fx.utility_outs.push(other),
+                        other => fx.utility_outs.push((e.dim, other)),
                     }
                     return;
                 }
@@ -1438,7 +1435,7 @@ pub fn tick(g: &mut Game) {
                 if let Kind::XpOrb { .. } = e.kind {
                     let fluid = ai::fluid::sample_entity_fluids(cache, e.pos, 0.5, 0.5, 0.25, true);
                     fluid.apply_currents(&mut e.vel, false);
-                    let near = player_idx.nearest_player(e.pos, 8.0, false).map(|(ps, _)| ps.pos);
+                    let near = player_idx.nearest_player(e.dim, e.pos, 8.0, false).map(|(ps, _)| ps.pos);
                     crate::item_drops::apply_xp_orb_accel(e.pos, &mut e.vel, fluid.eye_in_water, e.no_gravity, near);
                     let (prev_pos, fall_speed) = (e.pos, e.vel[1]);
                     let _ = move_box_cached_opt(cache, &mut e.pos, &mut e.vel, 0.5, 0.5, &mut e.on_ground, 0.0, true);
@@ -1493,7 +1490,7 @@ pub fn tick(g: &mut Game) {
                             if let Kind::Item { stack, health, .. } = &mut e.kind {
                                 *health = health.saturating_sub(dmg);
                                 if lava_hurt && (*health <= 0 || e.age % 10 == 0) {
-                                    fx.sounds.push(("minecraft:entity.generic.burn", 3, e.pos, 0.4, 2.0 + (rand_f64(tick_num ^ (e.eid as u64)) as f32) * 0.4));
+                                    fx.sounds.push((e.dim, "minecraft:entity.generic.burn", 3, e.pos, 0.4, 2.0 + (rand_f64(tick_num ^ (e.eid as u64)) as f32) * 0.4));
                                 }
                                 if *health <= 0 {
                                     e.removed = true;
@@ -1706,9 +1703,7 @@ pub fn tick(g: &mut Game) {
     }
     let gone = g.entities.removed.len();
     g.entities.compact();
-    for eid in &g.entities.removed[gone..] {
-        g.ent_meta.remove(eid);
-    }
+    for eid in &g.entities.removed[gone..] { g.ent_meta.remove(eid); g.entities.world_events.unregister_vibration_listener(*eid); }
     ai::spawn::tick_spawner(g);
     pf.push(("compact", lap_ms(&mut pt)));
     let total: f64 = pf.iter().map(|x| x.1).sum();
@@ -1754,12 +1749,13 @@ fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize
             if !full_pass || ents.list[i].removed {
                 continue;
             }
+            let dim_i = ents.list[i].dim;
             let pos = ents.list[i].pos;
             let eidi = ents.list[i].eid;
             scratch.clear();
             idx.range(item_cell([pos[0] - 0.5, pos[1] - 0.5, pos[2] - 0.5]), item_cell([pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5]), |j| scratch.push(j));
             for &j in scratch.iter() {
-                if j <= i || ents.list[i].removed || ents.list[j].removed { continue; }
+                if j <= i || ents.list[i].removed || ents.list[j].removed || ents.list[j].dim != dim_i { continue; }
                 let Kind::XpOrb { value: vj, count: cj } = ents.list[j].kind else { continue };
                 if vi != vj || (ents.list[j].eid - eidi).rem_euclid(40) != 0 { continue; }
                 let pj = ents.list[j].pos;
@@ -1772,6 +1768,7 @@ fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize
             continue;
         }
         let Some((_, _, _, pos)) = mergeable(&ents.list[i]) else { continue };
+        let dim_i = ents.list[i].dim;
         if !full_pass {
             let e = &ents.list[i];
             if e.on_ground && (e.vel[0] * e.vel[0] + e.vel[2] * e.vel[2]) <= 1e-6 && e.age >= 40 { continue; }
@@ -1779,7 +1776,7 @@ fn merge_items(ents: &mut Entities, idx: &ItemIndex<'_>, scratch: &mut Vec<usize
         scratch.clear();
         idx.range(item_cell([pos[0] - 0.5, pos[1] - 0.25, pos[2] - 0.5]), item_cell([pos[0] + 0.5, pos[1] + 0.25, pos[2] + 0.5]), |j| scratch.push(j));
         for &j in scratch.iter() {
-            if j == i { continue; }
+            if j == i || ents.list[j].dim != dim_i { continue; }
             let Some((si, _, _, pi)) = mergeable(&ents.list[i]) else { break };
             let Some((sj, _, _, pj)) = mergeable(&ents.list[j]) else { continue };
             if !si.same_kind(&sj) || (pj[0] - pi[0]).abs() > 0.5 || (pj[2] - pi[2]).abs() > 0.5 || (pj[1] - pi[1]).abs() >= 0.25 || si.count + sj.count > max_stack(si.item) { continue; }
@@ -1820,7 +1817,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
             let hi = item_cell([p.pos[0] + 1.425, p.pos[1] + 2.4, p.pos[2] + 1.425]);
             idx.range(lo, hi, |i| {
                 let e = &ents.list[i];
-                if e.removed {
+                if e.removed || e.dim != p.dim {
                     return;
                 }
                 match &e.kind {

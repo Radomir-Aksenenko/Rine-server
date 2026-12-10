@@ -981,44 +981,44 @@ pub fn register(c: &mut Commands) {
     });
     c.exec("effect clear targets effect", |x| {
         let e = x.entities("targets")?;
-        let id = x.id("effect").to_string();
+        let id = x.id("effect")?.to_string();
         clear_one(x, e, id)
     });
     c.exec("effect give targets effect", |x| give(x, None, 0, true));
     c.exec("effect give targets effect seconds", |x| {
-        let s = x.int("seconds");
+        let s = x.int("seconds")?;
         give(x, Some(s), 0, true)
     });
     c.exec("effect give targets effect seconds amplifier", |x| {
-        let s = x.int("seconds");
-        let a = x.int("amplifier");
+        let s = x.int("seconds")?;
+        let a = x.int("amplifier")?;
         give(x, Some(s), a, true)
     });
     c.exec("effect give targets effect seconds amplifier hideParticles", |x| {
-        let s = x.int("seconds");
-        let a = x.int("amplifier");
-        let hide = x.bool("hideParticles");
+        let s = x.int("seconds")?;
+        let a = x.int("amplifier")?;
+        let hide = x.bool("hideParticles")?;
         give(x, Some(s), a, !hide)
     });
     c.exec("effect give targets effect infinite", |x| give(x, Some(-1), 0, true));
     c.exec("effect give targets effect infinite amplifier", |x| {
-        let a = x.int("amplifier");
+        let a = x.int("amplifier")?;
         give(x, Some(-1), a, true)
     });
     c.exec("effect give targets effect infinite amplifier hideParticles", |x| {
-        let a = x.int("amplifier");
-        let hide = x.bool("hideParticles");
+        let a = x.int("amplifier")?;
+        let hide = x.bool("hideParticles")?;
         give(x, Some(-1), a, !hide)
     });
 
     c.exec("attribute target attribute get", |x| get_value(x, 1.0));
     c.exec("attribute target attribute get scale", |x| {
-        let s = x.double("scale");
+        let s = x.double("scale")?;
         get_value(x, s)
     });
     c.exec("attribute target attribute base get", |x| base_get(x, 1.0));
     c.exec("attribute target attribute base get scale", |x| {
-        let s = x.double("scale");
+        let s = x.double("scale")?;
         base_get(x, s)
     });
     c.exec("attribute target attribute base set value", base_set);
@@ -1029,7 +1029,7 @@ pub fn register(c: &mut Commands) {
     c.exec("attribute target attribute modifier remove id", remove_mod);
     c.exec("attribute target attribute modifier value get id", |x| mod_get(x, 1.0));
     c.exec("attribute target attribute modifier value get id scale", |x| {
-        let s = x.double("scale");
+        let s = x.double("scale")?;
         mod_get(x, s)
     });
 }
@@ -1631,7 +1631,7 @@ fn clear_one(x: &mut Ctx, eids: Vec<i32>, id: String) -> CmdResult<i32> {
 /// `EffectCommands.giveEffect`.
 fn give(x: &mut Ctx, seconds: Option<i32>, amp: i32, particles: bool) -> CmdResult<i32> {
     let eids = x.entities("targets")?;
-    let id = x.id("effect").to_string();
+    let id = x.id("effect")?.to_string();
     let duration = duration_ticks(seconds, is_instant(&id));
     let mut hit = Vec::new();
     for eid in eids {
@@ -1862,7 +1862,7 @@ fn need_attr(x: &Ctx, eid: i32, attr: &str) -> CmdResult<usize> {
 /// Target entity, attribute name and index, as the executors need them.
 fn target_attr(x: &mut Ctx) -> CmdResult<(i32, String, usize)> {
     let eid = x.entity("target")?;
-    let attr = x.id("attribute").to_string();
+    let attr = x.id("attribute")?.to_string();
     let idx = need_attr(x, eid, &attr)?;
     Ok((eid, attr, idx))
 }
@@ -1908,7 +1908,7 @@ fn base_get(x: &mut Ctx, scale: f64) -> CmdResult<i32> {
 
 fn base_set(x: &mut Ctx) -> CmdResult<i32> {
     let (eid, attr, idx) = target_attr(x)?;
-    let v = x.double("value");
+    let v = x.double("value")?;
     let changed = {
         let inst = &mut attrs_mut(x.g, eid)[idx];
         let differs = inst.base != v;
@@ -1944,8 +1944,8 @@ fn base_reset(x: &mut Ctx) -> CmdResult<i32> {
 
 fn add_mod(x: &mut Ctx, op: u8) -> CmdResult<i32> {
     let (eid, attr, idx) = target_attr(x)?;
-    let id = x.id("id").to_string();
-    let amount = x.double("value");
+    let id = x.id("id")?.to_string();
+    let amount = x.double("value")?;
     if attrs_mut(x.g, eid)[idx].mods.iter().any(|m| m.id == id) {
         return Err(CmdError::tr(
             "commands.attribute.failed.modifier_already_present",
@@ -1962,7 +1962,7 @@ fn add_mod(x: &mut Ctx, op: u8) -> CmdResult<i32> {
 
 fn remove_mod(x: &mut Ctx) -> CmdResult<i32> {
     let (eid, attr, idx) = target_attr(x)?;
-    let id = x.id("id").to_string();
+    let id = x.id("id")?.to_string();
     let removed = {
         let mods = &mut attrs_mut(x.g, eid)[idx].mods;
         let before = mods.len();
@@ -1981,7 +1981,7 @@ fn remove_mod(x: &mut Ctx) -> CmdResult<i32> {
 
 fn mod_get(x: &mut Ctx, scale: f64) -> CmdResult<i32> {
     let (eid, attr, idx) = target_attr(x)?;
-    let id = x.id("id").to_string();
+    let id = x.id("id")?.to_string();
     let found = attrs_mut(x.g, eid)[idx].mods.iter().find(|m| m.id == id).map(|m| m.amount);
     let Some(v) = found else {
         return Err(CmdError::tr("commands.attribute.failed.no_modifier", vec![attr_desc(&attr), x.name_of(eid), Text::plain(id)]));

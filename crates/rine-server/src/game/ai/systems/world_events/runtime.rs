@@ -113,7 +113,7 @@ impl<H: EffectHost> CustomSpawnerView for HostSpawnerView<'_, H> {
         let b = self.h.biome_name_in(DimensionId::Overworld, pos.x, pos.y, pos.z);
         b.ends_with("the_void")
     }
-    fn is_in_swamp_hut(&self, _pos: BlockPos) -> bool { false }
+    fn is_in_swamp_hut(&self, pos: BlockPos) -> bool { self.h.is_in_swamp_hut_overworld(pos) }
     fn count_cats_in_box(&self, center: BlockPos, horiz: f64, vert: f64) -> usize {
         let cat_ty = rine_data::get().entities.id("cat").map_or(u16::MAX, |v| v as u16);
         let cx = center.x as f64 + 0.5;
@@ -133,8 +133,8 @@ impl<H: EffectHost> CustomSpawnerView for HostSpawnerView<'_, H> {
             })
             .count()
     }
-    fn effective_difficulty_at(&self, _pos: BlockPos) -> f32 {
-        match self.h.difficulty() { 0 => 0.0, 1 => 0.75, 2 => 1.5, _ => 2.25 }
+    fn effective_difficulty_at(&self, pos: BlockPos) -> f32 {
+        self.h.local_difficulty_effective(DimensionId::Overworld, pos)
     }
     fn players(&self) -> &[SpawnerPlayer] { &self.players }
 }
@@ -144,12 +144,42 @@ pub fn tick_world_events<H: EffectHost>(h: &mut H) {
     let mut we = std::mem::take(&mut h.entities_mut().world_events);
     let tick = h.tick_now();
 
-    // 1. Deliver arrived sculk/warden vibrations
+    // 0. Keep Warden & Allay dynamic vibration listeners synced to live entity positions.
+    {
+        let ents_data = &rine_data::get().entities;
+        let warden_ty = ents_data.id("warden").map_or(u16::MAX, |v| v as u16);
+        let allay_ty = ents_data.id("allay").map_or(u16::MAX, |v| v as u16);
+        for e in &h.entities().list {
+            let kind = if e.ty == warden_ty {
+                Some(super::super::super::behaviors::brain::VibrationListenerKind::Warden)
+            } else if e.ty == allay_ty {
+                Some(super::super::super::behaviors::brain::VibrationListenerKind::Allay)
+            } else {
+                None
+            };
+            if let Some(k) = kind {
+                if e.removed {
+                    we.unregister_vibration_listener(e.eid);
+                } else {
+                    we.register_vibration_listener(e.eid, e.dim, e.pos, k);
+                }
+            }
+        }
+    }
+
+    // 1. Deliver arrived sculk/warden/allay vibrations
     let delivered: Vec<_> = we.tick_vibrations(tick as i64).to_vec();
     for dv in delivered {
         if let Some(si) = h.entities().slot_of(dv.listener_eid) {
             if let Kind::Mob(m) = &mut h.entities_mut().list[si].kind {
                 m.behavior.warden_on_vibration(&dv.info);
+                if dv.info.event == super::super::super::behaviors::brain::GameEvent::NoteBlockPlay {
+                    m.behavior.allay_set_noteblock([
+                        dv.info.pos[0].floor() as i32,
+                        dv.info.pos[1].floor() as i32,
+                        dv.info.pos[2].floor() as i32,
+                    ]);
+                }
             }
         }
     }
@@ -324,5 +354,222 @@ fn execute_custom_spawns<H: EffectHost>(h: &mut H, cmds: &[CustomSpawnCmd]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod phase1_2_tests {
+    use super::*;
+    use crate::game::entity::ai::behaviors::brain::{GameEvent, GameEventContext};
+    use crate::game::entity::ai::misc_ent::UtilityKind;
+    use crate::game::entity::ai::mobs::block_step_sound;
+    use crate::game::entity::ai::sense::{PlayerIndex, PlayerSnap};
+    use crate::game::entity::ai::spatial::MobSpatialGrid;
+    use crate::game::entity::ai::systems::effects::{apply_all_fx, EntityFx};
+    use crate::game::entity::ai::MobState;
+    use crate::game::entity::{Ent, Entities, Kind};
+    use crate::game::projectile::{ArrowKind, SpecialProjOut, ThrowableHit, ThrowableKind};
+    use crate::stack::Stack;
+    use rine_protocol::BlockPos;
+    use rine_world::DimensionId;
+    use uuid::Uuid;
+
+    struct MockHost {
+        entities: Entities,
+        tick: u64,
+        next_eid: i32,
+        destroyed_crystals: Vec<(DimensionId, i32, [f64; 3])>,
+        sounds: Vec<(DimensionId, String, [f64; 3])>,
+        level_events: Vec<(DimensionId, i32, BlockPos, i32)>,
+        in_swamp_hut: bool,
+        local_diff: f32,
+    }
+
+    impl MockHost {
+        fn new() -> Self {
+            Self {
+                entities: Entities::default(),
+                tick: 100,
+                next_eid: 1000,
+                destroyed_crystals: Vec::new(),
+                sounds: Vec::new(),
+                level_events: Vec::new(),
+                in_swamp_hut: false,
+                local_diff: 2.75,
+            }
+        }
+    }
+
+    impl EffectHost for MockHost {
+        fn entities(&self) -> &Entities { &self.entities }
+        fn entities_mut(&mut self) -> &mut Entities { &mut self.entities }
+        fn alloc_eid(&mut self) -> i32 { self.next_eid += 1; self.next_eid }
+        fn tick_now(&self) -> u64 { self.tick }
+        fn difficulty(&self) -> u8 { 2 }
+        fn rule_bool(&self, _name: &str) -> bool { true }
+        fn rule_int(&self, _name: &str) -> i32 { 24 }
+        fn is_invulnerable(&self, _eid: i32) -> bool { false }
+        fn register_meta(&mut self, _eid: i32) {}
+        fn world_block(&self, _x: i32, _y: i32, _z: i32) -> u16 { 0 }
+        fn set_block(&mut self, _pos: BlockPos, _st: u16) {}
+        fn send_level_event_chunk(&mut self, _ev: i32, _pos: BlockPos, _data: i32) {}
+        fn broadcast_entity_damage(&mut self, _eid: i32, _cause: &str, _attacker_eid: Option<i32>) {}
+        fn player_slot_of(&self, _eid: i32) -> Option<usize> { None }
+        fn player_count(&self) -> usize { 0 }
+        fn player_pos_if_vulnerable(&self, _slot: usize) -> Option<[f64; 3]> { None }
+        fn player_pose_if_alive(&self, _slot: usize) -> Option<([f64; 3], f32, f32)> { None }
+        fn player_info_for_potion(&self, _slot: usize) -> Option<(i32, [f64; 3], bool)> { None }
+        fn player_uuid(&self, _slot: usize) -> Option<Uuid> { None }
+        fn extinguish_player(&mut self, _slot: usize) {}
+        fn heal_player(&mut self, _slot: usize, _amt: f32) {}
+        fn feed_player(&mut self, _slot: usize, _nutrition: i32, _sat_mod: f32) {}
+        fn apply_effect_player(&mut self, _slot: usize, _id: &'static str, _dur: i32, _amp: i32, _amb: bool, _vis: bool, _icon: bool) {}
+        fn teleport_player(&mut self, _slot: usize, _pos: [f64; 3], _yaw: f32, _pitch: f32) {}
+        fn damage_player(&mut self, _slot: usize, _dmg: f32, _cause: &'static str) {}
+        fn damage_player_from_mob(&mut self, _slot: usize, _dmg: f32, _mob_eid: i32, _mob_pos: [f64; 3]) -> bool { true }
+        fn damage_player_from_indirect_magic(&mut self, _slot: usize, _dmg: f32, _mob_eid: i32, _mob_pos: [f64; 3]) -> bool { false }
+        fn damage_player_from_proj(&mut self, _slot: usize, _dmg: f32, _owner_eid: i32, _pos: [f64; 3]) -> bool { false }
+        fn damage_player_from_proj_ex(&mut self, _slot: usize, _dmg: f32, _cause: &'static str, _s: i32, _d: i32, _pos: [f64; 3]) -> bool { false }
+        fn damage_player_from_sonic_boom(&mut self, _slot: usize, _dmg: f32, _w: i32, _p: [f64; 3]) -> bool { false }
+        fn on_wind_charge_player_knock(&mut self, _slot: usize, _pos: [f64; 3]) {}
+        fn apply_elder_guardian_effect(&mut self, _dim: DimensionId, _pos: [f64; 3], _silent: bool) {}
+        fn damage_player_from_thorns(&mut self, _slot: usize, _dmg: f32, _s: i32, _p: [f64; 3]) {}
+        fn trigger_player_thorns(&mut self, _slot: usize, _attacker_eid: i32) {}
+        fn ignite_player_from_attack(&mut self, _slot: usize, _lvl: u8) {}
+        fn spawn_mob_at(&mut self, _ty: u16, _pos: [f64; 3]) -> i32 { 0 }
+        fn hurt_mob_idx(&mut self, _midx: usize, _dmg: f32, _cause: &'static str, _o: i32, _fp: Option<[f64; 3]>) -> bool { false }
+        fn hurt_mob_eid(&mut self, _eid: i32, _dmg: f32, _cause: &'static str, _a: Option<i32>, _fp: Option<[f64; 3]>) {}
+        fn process_blasts(&mut self, _blasts: Vec<[f64; 3]>) {}
+        fn send_level_event_global(&mut self, _ev: i32, _pos: BlockPos, _data: i32) {}
+        fn boost_player_elytra(&mut self, _slot: usize) {}
+        fn knock_player(&mut self, _slot: usize, _dv: [f64; 3]) {}
+        fn apply_splash_effect_player(&mut self, _slot: usize, _code: u8, _mult: f32) {}
+        fn send_entity_event_to_player(&mut self, _slot: usize, _eid: i32, _ev: i8) {}
+        fn clear_player_fishing_bobber(&mut self, _slot: usize, _eid: i32) {}
+        fn spawn_item_in(&mut self, _dim: DimensionId, _pos: [f64; 3], _vel: [f64; 3], _stack: Stack, _delay: i32) {}
+        fn spawn_xp_in(&mut self, _dim: DimensionId, _pos: [f64; 3], _amt: i32, _seed: u64) {}
+        fn broadcast_entity_event_trackers(&mut self, _eid: i32, _ev: i8) {}
+        fn sound_near_dim(&mut self, dim: DimensionId, sound: &str, _cat: i32, pos: [f64; 3], _vol: f32, _pitch: f32) {
+            self.sounds.push((dim, sound.to_string(), pos));
+        }
+        fn custom_name_nbt(&self, _eid: i32) -> Option<rine_protocol::nbt::Tag> { None }
+        fn notify_comparators(&mut self, _dim: DimensionId, _pos: BlockPos) {}
+        fn day_time(&self) -> i64 { 0 }
+        fn world_block_in(&self, _dim: DimensionId, _x: i32, _y: i32, _z: i32) -> u16 { 0 }
+        fn set_block_in(&mut self, _dim: DimensionId, _pos: BlockPos, _st: u16) {}
+        fn send_level_event_chunk_in(&mut self, dim: DimensionId, ev: i32, pos: BlockPos, data: i32) {
+            self.level_events.push((dim, ev, pos, data));
+        }
+        fn locate_structure_2d(&self, _dim: DimensionId, _origin: [f64; 3], _query: &str) -> Option<(i32, i32)> { None }
+        fn refresh_merchant_offers(&mut self, _eid: i32) {}
+        fn apply_lightning_strike_blocks(&mut self, _dim: DimensionId, _pos: [f64; 3], _i: bool, _v: bool, _f: Option<usize>, _s: u64) {}
+        fn ignite_player_lightning(&mut self, _slot: usize) {}
+        fn player_pos_in_dim_if_vulnerable(&self, _slot: usize, _dim: DimensionId) -> Option<[f64; 3]> { None }
+        fn spawn_lightning_bolt(&mut self, _dim: DimensionId, _pos: [f64; 3], _v: bool) -> i32 { 0 }
+        fn spawn_mob_in_dim(&mut self, _dim: DimensionId, _ty: u16, _pos: [f64; 3]) -> i32 { 0 }
+        fn on_player_hurt_mob_proj(&mut self, _o: i32, _t: u16, _k: ArrowKind, _d: f32) {}
+        fn on_projectile_block_hit(&mut self, _dim: DimensionId, _pos: BlockPos, _face: u8, _hp: [f64; 3], _a: bool) -> bool { false }
+        fn send_near_dim(&mut self, _dim: DimensionId, _pos: [f64; 3], _range: f64, _frame: &bytes::Bytes) {}
+        fn on_end_crystal_destroyed(&mut self, dim: DimensionId, eid: i32, pos: [f64; 3]) {
+            self.destroyed_crystals.push((dim, eid, pos));
+        }
+        fn process_mob_blasts_in(&mut self, _dim: DimensionId, _blasts: Vec<[f64; 3]>, _power: f32, _wd: bool) {}
+        fn is_in_swamp_hut_overworld(&self, _pos: BlockPos) -> bool { self.in_swamp_hut }
+        fn local_difficulty_effective(&self, _dim: DimensionId, _pos: BlockPos) -> f32 { self.local_diff }
+    }
+
+    #[test]
+    fn phase1_2_crystals_warden_allay_swamp_hut_swing_eye_shatter_and_steps() {
+        rine_data::init();
+        let ents_data = &rine_data::get().entities;
+        let crystal_ty = ents_data.id("end_crystal").unwrap() as u16;
+        let warden_ty = ents_data.id("warden").unwrap() as u16;
+        let allay_ty = ents_data.id("allay").unwrap() as u16;
+
+        let mut h = MockHost::new();
+
+        // 1. EndCrystal shot by arrow & snowball triggers destruction + explosion callback.
+        let mut c1 = Ent::new(10, Uuid::nil(), crystal_ty, Kind::Utility(UtilityKind::EndCrystal { show_bottom: true, beam_target: None }), [5.0, 64.0, 0.0], [0.0; 3]);
+        c1.dim = DimensionId::End;
+        let mut c2 = Ent::new(11, Uuid::nil(), crystal_ty, Kind::Utility(UtilityKind::EndCrystal { show_bottom: true, beam_target: None }), [15.0, 64.0, 0.0], [0.0; 3]);
+        c2.dim = DimensionId::End;
+        h.entities.spawn(c1);
+        h.entities.spawn(c2);
+
+        let grid = MobSpatialGrid::new();
+        let mut fx = EntityFx::default();
+        fx.arrow_hits_mob.push((0, 6.0, ArrowKind::Normal, 99, 1, [5.0, 65.0, 0.0], [1.0, 0.0, 0.0]));
+        fx.throwable_hits.push(ThrowableHit {
+            eid: 98, kind: ThrowableKind::Snowball, owner_eid: 1, old_pos: [14.0, 65.0, 0.0],
+            hit_pos: [15.0, 65.0, 0.0], hit_player: None, hit_mob: Some(1), hit_block: None, age: 5, seed: 1,
+        });
+        // 2. Mob melee attack emits C_SWING_ANIMATION (`frame_swing`).
+        fx.mob_attacks_player.push((0, 4.0, 777, [0.0, 64.0, 0.0]));
+        // 3. Eye of Ender shatter (`survive == false`) emits `entity.ender_eye.death` + LevelEvent 2003.
+        fx.special_outs.push((DimensionId::Overworld, SpecialProjOut::EyeDrop { pos: [12.5, 70.0, -4.5], survive: false }));
+
+        apply_all_fx(&mut h, fx, &grid);
+
+        assert_eq!(h.destroyed_crystals.len(), 2, "arrow and snowball must both destroy End Crystals");
+        assert!(h.entities.list[0].removed && h.entities.list[1].removed);
+        assert!(h.entities.extra.iter().any(|(eid, f)| *eid == 777 && *f == crate::out::frame_swing(777, 0)), "mob melee must emit C_SWING_ANIMATION");
+        assert!(h.sounds.iter().any(|(d, s, _)| *d == DimensionId::Overworld && s == "minecraft:entity.ender_eye.death"), "Eye shatter must play ender_eye.death");
+        assert!(h.level_events.iter().any(|(d, ev, _, _)| *d == DimensionId::Overworld && *ev == 2003), "Eye shatter must send LevelEvent 2003");
+
+        // 4. Warden emerging + Warden/Allay vibration listener registration & delivery.
+        let mut w_state = MobState::new(warden_ty);
+        w_state.behavior.warden_start_emerging();
+        assert!(w_state.behavior.warden_is_emerging());
+        let w_ent = Ent::new(50, Uuid::nil(), warden_ty, Kind::Mob(Box::new(w_state)), [0.5, 64.0, 0.5], [0.0; 3]);
+        let a_ent = Ent::new(51, Uuid::nil(), allay_ty, Kind::Mob(Box::new(MobState::new(allay_ty))), [0.5, 64.0, 0.5], [0.0; 3]);
+        h.entities.spawn(w_ent);
+        h.entities.spawn(a_ent);
+        tick_world_events(&mut h);
+        assert!(h.entities.world_events.has_vibration_listeners());
+
+        let player_uuid = Uuid::from_u128(0xABCD);
+        let accepted = h.entities.world_events.emit_game_event(
+            h.tick as i64,
+            DimensionId::Overworld,
+            [3.5, 64.0, 0.5],
+            GameEvent::NoteBlockPlay,
+            GameEventContext { source_uuid: Some(player_uuid), ..Default::default() },
+            |_, _, _| 0,
+        );
+        assert_eq!(accepted, 2, "both Warden and Allay must accept NoteBlockPlay vibration");
+
+        // 5. HostSpawnerView delegates swamp hut & local difficulty.
+        h.in_swamp_hut = true;
+        h.local_diff = 3.25;
+        let view = HostSpawnerView { h: &h, players: Vec::new() };
+        assert!(view.is_in_swamp_hut(BlockPos::new(0, 64, 0)));
+        assert_eq!(view.effective_difficulty_at(BlockPos::new(0, 64, 0)), 3.25);
+
+        // 6. Server-side O(1) block_step_sound LUT.
+        let blocks = &rine_data::get().blocks;
+        assert_eq!(block_step_sound(0), None);
+        assert_eq!(block_step_sound(blocks.default_state("stone")), Some("minecraft:block.stone.step"));
+        assert_eq!(block_step_sound(blocks.default_state("grass_block")), Some("minecraft:block.grass.step"));
+        assert_eq!(block_step_sound(blocks.default_state("oak_planks")), Some("minecraft:block.wood.step"));
+        assert_eq!(block_step_sound(blocks.default_state("sand")), Some("minecraft:block.sand.step"));
+        assert_eq!(block_step_sound(blocks.default_state("white_wool")), Some("minecraft:block.wool.step"));
+        assert_eq!(block_step_sound(blocks.default_state("sculk")), Some("minecraft:block.sculk.step"));
+
+        // 7. PlayerIndex cross-dimension isolation.
+        let pidx = PlayerIndex::from_snaps(vec![PlayerSnap {
+            slot: 0, eid: 42, uuid: player_uuid, pos: [2.0, 64.0, 2.0], eye_y: 65.62,
+            look_dir: [-1.0, 0.0, 0.0], width: 0.6, gamemode: 0, dead: false,
+            held_main: rine_data::get().items.by_name("wheat").unwrap().id, held_off: 0,
+            dim: DimensionId::Nether, wearing_gold: false, wearing_pumpkin: false, invisible: false,
+            armor_cover: 0.0, head_stack: Stack::EMPTY, sprinting: true, sneaking: false,
+            swimming: true, sleeping: false, last_hurt_by_eid: None, last_hurt_by_ts: 0,
+            last_hurt_by_no_retaliate: false, last_hurt_target_eid: None, last_hurt_target_ts: 0,
+        }]);
+        assert!(pidx.nearest_player(DimensionId::Overworld, [2.0, 64.0, 2.0], 16.0, true).is_none());
+        assert!(pidx.nearest_player(DimensionId::Nether, [2.0, 64.0, 2.0], 16.0, true).is_some());
+        assert!(pidx.nearest_any_player_d2(DimensionId::Overworld, [2.0, 64.0, 2.0]).is_none());
+        assert!(pidx.nearest_swimming_player(DimensionId::Overworld, [2.0, 64.0, 2.0], 16.0).is_none());
+        assert!(!pidx.any_scary_to_armadillo(DimensionId::Overworld, [2.0, 64.0, 2.0]));
+        assert!(pidx.any_scary_to_armadillo(DimensionId::Nether, [2.0, 64.0, 2.0]));
     }
 }

@@ -473,6 +473,7 @@ fn flush_saved_data() {
 }
 
 /// Exports all live maps in `g.maps` into `g.cs.world.maps` so `MapStore::save` persists them.
+#[cfg(test)]
 pub fn export_maps_to_store(g: &mut Game) {
     g.export_maps_to_store();
 }
@@ -766,6 +767,8 @@ mod level_persistence_tests {
         let mut cfg = crate::config::Config::default();
         cfg.world_dir = world_dir.to_string();
         cfg.seed = 777;
+        cfg.vanilla_vegetation = false;
+        cfg.view_distance = 2;
         let (new_tx, new_rx) = crossbeam_channel::unbounded();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         let shared = Arc::new(Shared {

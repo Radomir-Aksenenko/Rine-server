@@ -396,10 +396,6 @@ fn block_event(g: &mut Game, dim: DimensionId, p: BlockPos, block: u16, a: u8, b
 /// `ContainerOpenersCounter` callbacks for one block: open / close sound on
 /// the first opener and the last closer, the lid block event on every
 /// change, the barrel `open` property.
-pub fn lid(g: &mut Game, p: BlockPos, before: usize, after: usize) {
-    lid_in(g, DimensionId::Overworld, p, before, after);
-}
-
 pub fn lid_in(g: &mut Game, dim: DimensionId, p: BlockPos, before: usize, after: usize) {
     if before == after {
         return;
@@ -613,10 +609,6 @@ pub(super) fn mark_dirty_game(st: &mut State, g: &mut Game) {
 }
 
 /// Marks chunks of all dirty containers without serializing NBT (safe to call on the tick thread).
-pub fn mark_dirty_all<W: ChunkAccess>(world: &mut W) {
-    mark_dirty_all_in(DimensionId::Overworld, world);
-}
-
 pub fn mark_dirty_all_in<W: ChunkAccess>(dim: DimensionId, world: &mut W) {
     let mut st = lock_state();
     mark_dirty_chunks_in(&mut st, dim, world);
@@ -637,9 +629,7 @@ fn collect_chunk_snap(st: &State, dim: DimensionId, cp: ChunkPos) -> ChunkContai
     snap
 }
 
-/// Captures a cheap `Arc`-shared snapshot of all live containers in chunk `cp` (Overworld).
-pub fn snapshot_chunk(cp: ChunkPos) -> ChunkContainerSnap { snapshot_chunk_in(DimensionId::Overworld, cp) }
-
+/// Captures a cheap `Arc`-shared snapshot of all live containers in chunk `cp`.
 pub fn snapshot_chunk_in(dim: DimensionId, cp: ChunkPos) -> ChunkContainerSnap { collect_chunk_snap(&lock_state(), dim, cp) }
 
 /// Captures all live containers in chunk `cp` and forgets them as the chunk unloads (Overworld).
@@ -1646,10 +1636,6 @@ fn suck(
 // ------------------------------------------------------------------ dispensers
 
 /// `DispenserBlock.dispenseFrom` / `DropperBlock.dispenseFrom` / `CrafterBlock.dispenseFrom`.
-pub fn dispense(g: &mut Game, pos: BlockPos, state: u16) {
-    dispense_in(g, DimensionId::Overworld, pos, state);
-}
-
 pub fn dispense_in(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16) {
     if let Some(dir_id) = crafter::front_dir(state) {
         containers::dispense_crafter_in(g, dim, pos, state, dir_id);
@@ -1956,10 +1942,6 @@ pub fn chest_placement_in(g: &Game, dim: DimensionId, state: u16, pos: BlockPos,
 }
 
 /// `ChestBlock.updateShape` for every horizontal neighbour at once.
-pub fn chest_update(g: &Game, pos: BlockPos, state: u16) -> Option<u16> {
-    chest_update_in(g, DimensionId::Overworld, pos, state)
-}
-
 pub fn chest_update_in(g: &Game, dim: DimensionId, pos: BlockPos, state: u16) -> Option<u16> {
     let b = blocks();
     if !is_chest(short(state)) { return None; }

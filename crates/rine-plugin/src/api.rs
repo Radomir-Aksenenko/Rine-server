@@ -102,6 +102,24 @@ pub enum Event {
     WeatherChange { dim: String, raining: bool, thundering: bool },
     ServerTick { tick: u64 },
     CustomClickAction { name: String, action_id: String, payload_snbt: Option<String> },
+    PlayerRespawn { name: String, dim: String, x: f64, y: f64, z: f64 },
+    PlayerTeleport { name: String, from_dim: String, to_dim: String, x: f64, y: f64, z: f64, cause: String },
+    PlayerDropItem { name: String, item: String, count: i32 },
+    PlayerPickupItem { name: String, item: String, count: i32 },
+    PlayerToggleSneak { name: String, sneaking: bool },
+    PlayerToggleSprint { name: String, sprinting: bool },
+    PlayerGameModeChange { name: String, gamemode: String },
+    PlayerExpChange { name: String, amount: i32 },
+    InventoryOpen { name: String, title: String, size: usize },
+    InventoryClose { name: String, title: String },
+    SignChange { name: String, dim: String, x: i32, y: i32, z: i32, lines: [String; 4] },
+    ProjectileLaunch { entity_id: i32, entity_type: String, shooter: Option<String>, dim: String },
+    ProjectileHit { entity_id: i32, entity_type: String, hit_entity: Option<i32>, hit_block: Option<[i32; 3]> },
+    ServerListPing { address: String, motd: String, online: usize, max: usize },
+    PluginMessage { player: String, channel: String, payload_b64: String },
+    AsyncPlayerPreLogin { name: String, uuid: String, address: String },
+    PlayerLogin { name: String, uuid: String, hostname: String, address: String },
+    PlayerInteractEntity { name: String, entity_id: i32, entity_type: String, hand: String },
 }
 
 /// Plugins -> game actions. Applied by the game at the start of the next tick.
@@ -157,6 +175,49 @@ pub enum Action {
         nbt_snbt: Option<String>,
     },
     SetScore { holder: String, objective: String, score: i32 },
+    SendTitle { player: String, title_json: String, subtitle_json: String, fade_in: i32, stay: i32, fade_out: i32 },
+    SendActionBar { player: String, text_json: String },
+    SetGameMode { player: String, gamemode: String },
+    AddPotionEffect { player: String, effect: String, duration_ticks: i32, amplifier: u8, ambient: bool, particles: bool },
+    ClearPotionEffects { player: String },
+    SetPlayerExp { player: String, level: i32, progress: f32 },
+    SetWorldTime { dim: String, time: i64 },
+    SetWorldWeather { dim: String, raining: bool, thundering: bool, duration_ticks: i32 },
+    RemoveEntity { entity_id: i32 },
+    SetEntityVelocity { entity_id: i32, vx: f64, vy: f64, vz: f64 },
+    SendPluginMessage { player: String, channel: String, payload_b64: String },
+    SetInventorySlot { player: String, slot: usize, item: String, count: i32 },
+    ClearInventory { player: String },
+    ShowBossBar { id: String, player: String, title_json: String, progress: f32, color: String, style: String },
+    HideBossBar { id: String, player: String },
+    /// Raw uncompressed play packet (`[varint id][payload]`) injected by NMS/Netty plugins (ProtocolLib, Citizens, GrimAC).
+    SendRawPacket { player: String, data: Vec<u8> },
+    /// Synthetic inbound play packet injected into server handling (`ProtocolLib.receiveClientPacket`).
+    InjectInboundPacket { player: String, data: Vec<u8> },
+    /// Fast bulk 16x16x16 chunk section write (`[u16; 4096]` YZX layout) from FAWE / WorldEdit NMS adapter.
+    SetChunkSection { dim: String, cx: i32, section_y: i32, cz: i32, states: Vec<u16>, notify_clients: bool },
+    /// Fast bulk scatter block write (`coords[i] -> states[i]`) from FAWE / WorldEdit NMS adapter.
+    SetBlocksBulk { dim: String, coords: Vec<[i32; 3]>, states: Vec<u16>, notify_clients: bool },
+    /// Forces a chunk resend to viewers after NMS direct section edits.
+    RefreshChunk { dim: String, cx: i32, cz: i32 },
+}
+
+/// Direction of a Netty-intercepted play packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketDirection {
+    Inbound,
+    Outbound,
+}
+
+/// Result of passing a raw play packet through a player's virtual Netty pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PacketInterceptResult {
+    /// Deliver the original packet unchanged.
+    Allow,
+    /// Drop the packet (cancelled by a Netty handler).
+    Cancel,
+    /// Deliver modified raw uncompressed packet bytes (`[varint id][payload]`).
+    Replace(Vec<u8>),
 }
 
 /// Event kinds that the game may check synchronously (cancellable).
@@ -174,12 +235,21 @@ pub enum SyncKind {
     Explosion,
     WeatherChange,
     CustomClickAction,
+    PlayerTeleport,
+    PlayerDropItem,
+    PlayerGameModeChange,
+    InventoryOpen,
+    SignChange,
+    ProjectileLaunch,
+    PlayerPreLogin,
+    PlayerLogin,
+    InteractEntity,
 }
 
 impl SyncKind {
-    /// Bit in the mask published by the plugin thread. Bits 0..=3 match `rine.host.Host.MASK_*`.
+    /// Bit in the 64-bit mask published by the plugin thread. Bits 0..=4 match `rine.host.Host.MASK_*`.
     #[inline]
-    pub fn bit(self) -> u32 {
+    pub fn bit(self) -> u64 {
         match self {
             SyncKind::Chat => 1 << 0,
             SyncKind::BlockBreak => 1 << 1,
@@ -193,6 +263,15 @@ impl SyncKind {
             SyncKind::Explosion => 1 << 9,
             SyncKind::WeatherChange => 1 << 10,
             SyncKind::CustomClickAction => 1 << 11,
+            SyncKind::PlayerTeleport => 1 << 12,
+            SyncKind::PlayerDropItem => 1 << 13,
+            SyncKind::PlayerGameModeChange => 1 << 14,
+            SyncKind::InventoryOpen => 1 << 15,
+            SyncKind::SignChange => 1 << 16,
+            SyncKind::ProjectileLaunch => 1 << 17,
+            SyncKind::PlayerPreLogin => 1 << 18,
+            SyncKind::PlayerLogin => 1 << 19,
+            SyncKind::InteractEntity => 1 << 20,
         }
     }
 }
@@ -208,6 +287,9 @@ pub enum Query {
     Score { holder: String, objective: String },
     WorldInfo { dim: String },
     HasPermission { subject: String, permission: String },
+    ServerStats,
+    ChunkLoaded { dim: String, cx: i32, cz: i32 },
+    BiomeAt { dim: String, x: i32, y: i32, z: i32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -250,6 +332,8 @@ pub enum QueryResult {
         loaded_chunks: usize,
     },
     Bool { value: bool },
+    Biome { name: String },
+    ServerStats { tps: f32, mspt: f32, online: usize, max_players: usize, tick: u64 },
 }
 
 // ---------------------------------------------------------------------------
@@ -689,5 +773,65 @@ mod tests {
         assert_eq!(cfg.get_str("server.motd"), Some("Rine 26.3"));
         assert_eq!(cfg.get_i64("server.max_players"), Some(42));
         assert_eq!(cfg.get_bool("server.hardcore"), Some(true));
+    }
+
+    #[test]
+    fn milestone_5b_events_and_sync_bits_roundtrip() {
+        let events = [
+            Event::AsyncPlayerPreLogin {
+                name: "Steve".into(),
+                uuid: "00000000-0000-0000-0000-000000000001".into(),
+                address: "127.0.0.1".into(),
+            },
+            Event::PlayerLogin {
+                name: "Steve".into(),
+                uuid: "00000000-0000-0000-0000-000000000001".into(),
+                hostname: "play.example.com".into(),
+                address: "127.0.0.1".into(),
+            },
+            Event::Interact {
+                name: "Steve".into(),
+                action: "right_click_block".into(),
+                x: 1,
+                y: 64,
+                z: 2,
+                item: "minecraft:stick".into(),
+                hand: "main_hand".into(),
+            },
+            Event::PlayerInteractEntity {
+                name: "Steve".into(),
+                entity_id: 42,
+                entity_type: "minecraft:villager".into(),
+                hand: "main_hand".into(),
+            },
+            Event::PlayerTeleport {
+                name: "Steve".into(),
+                from_dim: "minecraft:overworld".into(),
+                to_dim: "minecraft:the_nether".into(),
+                x: 10.0,
+                y: 70.0,
+                z: -5.0,
+                cause: "plugin".into(),
+            },
+            Event::PlayerRespawn {
+                name: "Steve".into(),
+                dim: "minecraft:overworld".into(),
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+            },
+            Event::InventoryOpen { name: "Steve".into(), title: "Chest".into(), size: 27 },
+            Event::InventoryClose { name: "Steve".into(), title: "Chest".into() },
+        ];
+        for ev in &events {
+            let encoded = encode_event_for_jvm(ev);
+            assert!(encoded.starts_with('{'), "extended event must serialize as JSON: {encoded}");
+            assert_eq!(decode_event_json(&encoded).as_ref(), Some(ev));
+        }
+        assert_eq!(SyncKind::PlayerPreLogin.bit(), 1 << 18);
+        assert_eq!(SyncKind::PlayerLogin.bit(), 1 << 19);
+        assert_eq!(SyncKind::InteractEntity.bit(), 1 << 20);
+        assert_eq!(SyncKind::PlayerTeleport.bit(), 1 << 12);
+        assert_eq!(SyncKind::InventoryOpen.bit(), 1 << 15);
     }
 }

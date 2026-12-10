@@ -295,6 +295,7 @@ pub fn tick_wither_step<L: BlockLookup>(
     cache: &mut L,
     w: &mut WitherState,
     eid: i32,
+    dim: rine_world::DimensionId,
     pos: [f64; 3],
     vel: &mut [f64; 3],
     rot: &mut [f32; 2],
@@ -389,13 +390,13 @@ pub fn tick_wither_step<L: BlockLookup>(
                 // Reservoir-sample 1 random valid target within inflate(20, 8, 20) with zero heap allocations.
                 let mut picked = 0i32;
                 let mut seen = 0i32;
-                players.for_each_attackable_in_box(pos, [20.5, 11.5, 20.5], |p| {
+                players.for_each_attackable_in_box(dim, pos, [20.5, 11.5, 20.5], |p| {
                     seen += 1;
                     if next_int(rng, seen) == 0 {
                         picked = p.eid;
                     }
                 });
-                mobs_grid.for_each_in_radius(pos, 20.5, u64::MAX, eid, |s, _| {
+                mobs_grid.for_each_in_radius(dim, pos, 20.5, u64::MAX, eid, |s, _| {
                     if !is_wither_friend(s.ty)
                         && (s.pos[0] - pos[0]).abs() <= 20.5
                         && (s.pos[1] - pos[1]).abs() <= 11.5
@@ -760,6 +761,7 @@ mod tests {
                 &mut lookup,
                 w,
                 10,
+                rine_world::DimensionId::Overworld,
                 [0.0, 64.0, 0.0],
                 &mut vel,
                 &mut rot,
@@ -802,6 +804,7 @@ mod tests {
                 &mut lookup,
                 w,
                 10,
+                rine_world::DimensionId::Overworld,
                 [0.0, 64.0, 0.0],
                 &mut vel,
                 &mut rot,
@@ -845,6 +848,7 @@ mod tests {
             &mut lookup,
             w,
             10,
+            rine_world::DimensionId::Overworld,
             [0.0, 64.0, 0.0],
             &mut vel,
             &mut rot,

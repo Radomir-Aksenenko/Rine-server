@@ -10,6 +10,7 @@ struct TestMobs {
 impl MobQuery for TestMobs {
     fn nearest_matching(
         &self,
+        _dim: rine_world::DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -41,6 +42,7 @@ impl MobQuery for TestMobs {
 
     fn nearest_matching_all(
         &self,
+        _dim: rine_world::DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -134,6 +136,7 @@ fn run_tick(
     let mut ctx = BehaviorTickCtx {
         lookup: grid,
         eid: 1,
+        dim: rine_world::DimensionId::Overworld,
         ty: 0,
         mob_name: name,
         pos,
@@ -583,7 +586,7 @@ fn panda_genetics_wolf_armor_strider_lava_and_golems() {
     let mut move_ctrl = MoveControl::default();
     let mut look_ctrl = LookControl::default();
     let mut wctx = BehaviorTickCtx {
-        lookup: &mut lgrid, eid: 1, ty: 0, mob_name: "wandering_trader",
+        lookup: &mut lgrid, eid: 1, dim: rine_world::DimensionId::Overworld, ty: 0, mob_name: "wandering_trader",
         pos: &mut pos, vel: &mut vel, rot: &mut rot, y_head_rot: &mut head, y_body_rot: &mut body,
         on_ground: &mut og, in_water: false, in_lava: false, is_baby: false, no_ai: false,
         health: &mut hp, max_health: 20.0, air_supply: &mut air, variant: 0, sheared: false,
@@ -615,7 +618,7 @@ fn panda_genetics_wolf_armor_strider_lava_and_golems() {
     };
     let near_p = PlayerIndex::from_snaps(vec![make_player([3.0, 64.0, 0.5], false, false)]);
     let mut pb_ctx = BehaviorTickCtx {
-        lookup: &mut lgrid, eid: 1, ty: 0, mob_name: "polar_bear",
+        lookup: &mut lgrid, eid: 1, dim: rine_world::DimensionId::Overworld, ty: 0, mob_name: "polar_bear",
         pos: &mut pos, vel: &mut vel, rot: &mut rot, y_head_rot: &mut head, y_body_rot: &mut body,
         on_ground: &mut og, in_water: false, in_lava: false, is_baby: false, no_ai: false,
         health: &mut hp, max_health: 30.0, air_supply: &mut air, variant: 0, sheared: false,

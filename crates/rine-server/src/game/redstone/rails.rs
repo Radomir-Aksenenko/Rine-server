@@ -3,7 +3,7 @@
 //! detector rail minecart sensing & comparator output (`DetectorRailBlock`).
 
 use super::data::*;
-use super::engine::*;
+use super::core::*;
 use rine_protocol::BlockPos;
 
 const NS: u8 = 0;
@@ -179,7 +179,7 @@ impl RailConn {
     }
 
     /// Vanilla `RailState.connectTo`.
-    fn connect_to<L: Lvl>(&mut self, rs: &mut Rs, l: &mut L, rail: &Self) {
+    fn connect_to<L: Lvl, E: EngineOps>(&mut self, rs: &mut Rs, l: &mut L, rail: &Self) {
         if (self.len as usize) < self.conns.len() {
             self.conns[self.len as usize] = rail.pos;
             self.len += 1;
@@ -231,11 +231,11 @@ impl RailConn {
         }
         let shape = shape.unwrap_or(NS);
         self.state = set(self.state, P::Shape, shape);
-        set_block(rs, l, self.pos, self.state, fl::ALL, UPDATE_LIMIT);
+        E::set_block(rs, l, self.pos, self.state, fl::ALL, UPDATE_LIMIT);
     }
 
     /// Vanilla `RailState.place`.
-    fn place<L: Lvl>(&mut self, rs: &mut Rs, l: &mut L, has_signal: bool, first: bool, default_shape: u8) -> u16 {
+    fn place<L: Lvl, E: EngineOps>(&mut self, rs: &mut Rs, l: &mut L, has_signal: bool, first: bool, default_shape: u8) -> u16 {
         let north = rel(self.pos, NORTH);
         let south = rel(self.pos, SOUTH);
         let west = rel(self.pos, WEST);
@@ -329,12 +329,12 @@ impl RailConn {
         self.update_connections(shape);
         self.state = set(self.state, P::Shape, shape);
         if first || l.get(self.pos) != self.state {
-            set_block(rs, l, self.pos, self.state, fl::ALL, UPDATE_LIMIT);
+            E::set_block(rs, l, self.pos, self.state, fl::ALL, UPDATE_LIMIT);
             for i in 0..self.len as usize {
                 if let Some(mut neighbor) = Self::get_rail(l, self.conns[i]) {
                     neighbor.remove_soft_connections(l);
                     if neighbor.can_connect_to(self) {
-                        neighbor.connect_to(rs, l, self);
+                        neighbor.connect_to::<L, E>(rs, l, self);
                     }
                 }
             }
@@ -344,86 +344,79 @@ impl RailConn {
 }
 
 /// Vanilla `BaseRailBlock.updateDir`.
-fn update_dir<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16, first: bool) -> u16 {
+fn update_dir<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16, first: bool) -> u16 {
     let current = get(st, P::Shape);
     let sig = has_neighbor_signal(rs, l, pos);
-    RailConn::new(pos, st).place(rs, l, sig, first, current)
+    RailConn::new(pos, st).place::<L, E>(rs, l, sig, first, current)
 }
 
 /// Vanilla `BaseRailBlock.neighborChanged` + subclass `updateState`.
-pub fn neighbor_changed<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, from: u16, piston: bool) {
+pub fn neighbor_changed<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, from: u16, piston: bool) {
     if block(l.get(pos)) != block(st) {
         return;
     }
     if should_be_removed(l, pos, get(st, P::Shape)) {
         drop_resources(l, st, pos);
-        remove_block(rs, l, pos, piston);
+        E::remove_block(rs, l, pos, piston);
     } else {
         match kind(st) {
             K::Rail => {
                 // Vanilla `RailBlock.updateState`: switch T-junction on signal-source neighbor updates.
                 if is_block_signal_source(rs, from) && RailConn::count_potential_connections(l, pos) == 3 {
-                    update_dir(rs, l, pos, st, false);
+                    update_dir::<L, E>(rs, l, pos, st, false);
                 }
             }
-            K::PoweredRail | K::ActivatorRail => update_powered_state(rs, l, st, pos),
+            K::PoweredRail | K::ActivatorRail => update_powered_state::<L, E>(rs, l, st, pos),
             _ => {}
         }
     }
 }
 
 /// Vanilla `BaseRailBlock.onPlace` + `DetectorRailBlock.onPlace`.
-pub fn on_place<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, piston: bool) {
-    let updated = update_dir(rs, l, pos, st, true);
+pub fn on_place<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, piston: bool) {
+    let updated = update_dir::<L, E>(rs, l, pos, st, true);
     if straight(updated) {
-        neighbor_changed_full(rs, l, updated, pos, block(updated), piston);
+        E::neighbor_changed_full(rs, l, updated, pos, block(updated), piston);
     }
     if kind(updated) == K::DetectorRail {
-        detector_check_pressed(rs, l, pos, updated);
+        detector_check_pressed::<L, E>(rs, l, pos, updated);
     }
 }
 
 /// Vanilla `BaseRailBlock.affectNeighborsAfterRemoval`.
-pub fn after_removal<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, piston: bool) {
+pub fn after_removal<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos, piston: bool) {
     if piston {
         return;
     }
     if is_slope(get(st, P::Shape)) {
-        update_neighbors_at(rs, l, rel(pos, UP), block(st));
+        E::update_neighbors_at(rs, l, rel(pos, UP), block(st));
     }
     if straight(st) {
-        update_neighbors_at(rs, l, pos, block(st));
-        update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+        E::update_neighbors_at(rs, l, pos, block(st));
+        E::update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
     }
 }
 
-/// Vanilla `DetectorRailBlock.getSearchBB`.
-#[inline]
-pub fn detector_search_bb(pos: BlockPos) -> ([f64; 3], [f64; 3]) {
-    (
-        [pos.x as f64 + 0.2, pos.y as f64, pos.z as f64 + 0.2],
-        [pos.x as f64 + 0.8, pos.y as f64 + 0.8, pos.z as f64 + 0.8],
-    )
-}
+pub use super::core::detector_search_bb;
 
 /// Vanilla `DetectorRailBlock.entityInside`.
 #[inline]
-pub fn detector_entity_inside<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
+pub fn detector_entity_inside<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     if !on(st, P::Powered) {
-        detector_check_pressed(rs, l, pos, st);
+        detector_check_pressed::<L, E>(rs, l, pos, st);
     }
 }
 
 /// Vanilla `DetectorRailBlock.tick`.
 #[inline]
-pub fn detector_tick<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
+pub fn detector_tick<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     if on(st, P::Powered) {
-        detector_check_pressed(rs, l, pos, st);
+        detector_check_pressed::<L, E>(rs, l, pos, st);
     }
 }
 
 /// Vanilla `DetectorRailBlock.checkPressed`.
-fn detector_check_pressed<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
+fn detector_check_pressed<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     if !sturdy_rigid(l.get(rel(pos, DOWN)), UP) || block(l.get(pos)) != block(st) {
         return;
     }
@@ -432,36 +425,36 @@ fn detector_check_pressed<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16
     let should_be_pressed = l.has_minecart(min, max);
     if should_be_pressed != was_pressed {
         let ns = setb(st, P::Powered, should_be_pressed);
-        set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
-        update_power_to_connected(rs, l, pos, ns);
-        update_neighbors_at(rs, l, pos, block(st));
-        update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+        E::set_block(rs, l, pos, ns, fl::ALL, UPDATE_LIMIT);
+        update_power_to_connected::<L, E>(rs, l, pos, ns);
+        E::update_neighbors_at(rs, l, pos, block(st));
+        E::update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
     }
     if should_be_pressed {
         schedule(rs, l, pos, block(st), 20, prio::NORMAL);
     }
-    update_comparators(rs, l, pos, block(st));
+    E::update_comparators(rs, l, pos, block(st));
 }
 
 /// Vanilla `DetectorRailBlock.updatePowerToConnected`.
-fn update_power_to_connected<L: Lvl>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
+fn update_power_to_connected<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, pos: BlockPos, st: u16) {
     let rail = RailConn::new(pos, st);
     for i in 0..rail.len as usize {
         let cpos = rail.conns[i];
         let cst = l.get(cpos);
-        neighbor_changed_full(rs, l, cst, cpos, block(cst), false);
+        E::neighbor_changed_full(rs, l, cst, cpos, block(cst), false);
     }
 }
 
 /// `PoweredRailBlock.updateState`.
-fn update_powered_state<L: Lvl>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
+fn update_powered_state<L: Lvl, E: EngineOps>(rs: &mut Rs, l: &mut L, st: u16, pos: BlockPos) {
     let is = on(st, P::Powered);
     let should = has_neighbor_signal(rs, l, pos) || find_signal(rs, l, pos, st, true, 0) || find_signal(rs, l, pos, st, false, 0);
     if should != is {
-        set_block(rs, l, pos, setb(st, P::Powered, should), fl::ALL, UPDATE_LIMIT);
-        update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
+        E::set_block(rs, l, pos, setb(st, P::Powered, should), fl::ALL, UPDATE_LIMIT);
+        E::update_neighbors_at(rs, l, rel(pos, DOWN), block(st));
         if is_slope(get(st, P::Shape)) {
-            update_neighbors_at(rs, l, rel(pos, UP), block(st));
+            E::update_neighbors_at(rs, l, rel(pos, UP), block(st));
         }
     }
 }

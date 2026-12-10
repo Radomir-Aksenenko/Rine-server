@@ -82,8 +82,18 @@ fn tnt_alive(g: &Game) -> usize {
 
 /// A game with the spawn area generated.
 fn setup(dir: &std::path::Path) -> Game {
+    setup_with_veg(dir, true)
+}
+
+fn setup_with_veg(dir: &std::path::Path, vanilla_vegetation: bool) -> Game {
     rine_data::init();
-    let config = Config { world_dir: dir.to_string_lossy().into_owned(), plugins_dir: dir.join("plugins").to_string_lossy().into_owned(), ..Config::default() };
+    let config = Config {
+        world_dir: dir.to_string_lossy().into_owned(),
+        plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+        vanilla_vegetation,
+        generate_structures: vanilla_vegetation,
+        ..Config::default()
+    };
     let (new_tx, new_rx) = crossbeam_channel::unbounded();
     let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
     let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });
@@ -347,7 +357,7 @@ fn bench_tnt() {
 #[test]
 fn streaming_picks_up_late_chunks_without_global_dirty() {
     let dir = temp_world("late-stream");
-    let mut game = setup(&dir);
+    let mut game = setup_with_veg(&dir, false);
     let sc = rine_world::ChunkPos::of_block(game.spawn[0] as i32, game.spawn[2] as i32);
     let target = rine_world::ChunkPos::new(sc.x + 9, sc.z);
     assert!(!game.world.chunks.contains_key(&target));

@@ -70,17 +70,17 @@ pub fn register(c: &mut Commands) {
     });
     for p in ["schedule function function time", "schedule function function time append", "schedule function function time replace"] {
         c.exec(p, |x| {
-            let f = match x.arg("function") {
+            let f = match x.arg("function")? {
                 Arg::Function(f) => f.clone(),
-                _ => unreachable!(),
+                _ => return Err(CmdError::key("command.unknown.argument")),
             };
-            let time = x.int("time");
+            let time = x.int("time")?;
             let replace = x.lit(x.c.nodes.len() - 1) != "append";
             schedule(x, &f, time, replace)
         });
     }
     c.exec("schedule clear function", |x| {
-        let id = x.id("function").to_string();
+        let id = x.id("function")?.to_string();
         let n = x.g.cs.function.timers.remove(&id);
         if n == 0 {
             return Err(CmdError::tr("commands.schedule.cleared.failure", vec![lit(&id)]));

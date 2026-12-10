@@ -515,19 +515,19 @@ pub fn register(c: &mut Commands) {
     c.exec("help", help_all);
     c.exec("help command", help_cmd);
     c.exec("transfer hostname", |x| {
-        let host = x.str("hostname").to_string();
+        let host = x.str("hostname")?.to_string();
         let slot = x.source_player()?;
         transfer_to(x, host, 25565, vec![slot])
     });
     c.exec("transfer hostname port", |x| {
-        let host = x.str("hostname").to_string();
-        let port = x.int("port");
+        let host = x.str("hostname")?.to_string();
+        let port = x.int("port")?;
         let slot = x.source_player()?;
         transfer_to(x, host, port, vec![slot])
     });
     c.exec("transfer hostname port players", |x| {
-        let host = x.str("hostname").to_string();
-        let port = x.int("port");
+        let host = x.str("hostname")?.to_string();
+        let port = x.int("port")?;
         let slots = x.players("players")?;
         transfer_to(x, host, port, slots)
     });
@@ -636,7 +636,7 @@ fn ban_players(x: &mut Ctx, reason: Option<String>) -> CmdResult<i32> {
 }
 
 fn ban_ip_or_name(x: &mut Ctx) -> CmdResult<i32> {
-    let target = x.str("target").to_string();
+    let target = x.str("target")?.to_string();
     let reason = reason_arg(x)?;
     if target.parse::<IpAddr>().is_ok() {
         return ban_ip(x, target, reason);
@@ -734,7 +734,7 @@ fn pardon_players(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn pardon_ip(x: &mut Ctx) -> CmdResult<i32> {
-    let ip = x.str("target").to_string();
+    let ip = x.str("target")?.to_string();
     if ip.parse::<IpAddr>().is_err() {
         return Err(CmdError::key("commands.pardonip.invalid"));
     }
@@ -917,7 +917,11 @@ fn save_all(x: &mut Ctx, flush: bool) -> CmdResult<i32> {
         }
     }
     let world_dir = x.g.shared.config.world_dir.clone();
-    super::scoreboard::save(x.g, &world_dir);
+    if flush {
+        super::scoreboard::save(x.g, &world_dir);
+    } else {
+        super::scoreboard::save_async(x.g, &world_dir, |job| crate::game::world::spawn_background(job));
+    }
     playerdata::save_level_data(x.g, flush);
     x.success(Text::key("commands.save.success"), true);
     Ok(1)
@@ -949,7 +953,7 @@ fn save_on(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn setidletimeout(x: &mut Ctx) -> CmdResult<i32> {
-    let t = x.int("minutes");
+    let t = x.int("minutes")?;
     with(x.g, |st| st.idle_timeout = t);
     if t > 0 {
         x.success(Text::tr("commands.setidletimeout.success", vec![lit(t)]), true);
@@ -1002,7 +1006,7 @@ fn help_all(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn help_cmd(x: &mut Ctx) -> CmdResult<i32> {
-    let input = x.str("command").to_string();
+    let input = x.str("command")?.to_string();
     let tree = x.g.cmds.tree.clone();
     let res = rine_command::parse(&tree, &input, &ParseEnv::new(x.src.level));
     let Some(&(last, _, _)) = res.context.nodes.last() else {

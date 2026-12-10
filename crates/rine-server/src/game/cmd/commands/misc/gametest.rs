@@ -606,7 +606,7 @@ fn run_batch(x: &mut Ctx, targets: Vec<(Option<(DimensionId, [i32; 3])>, TestIns
 }
 
 fn run_selected(x: &mut Ctx) -> CmdResult<i32> {
-    let sel = x.id("tests").to_string();
+    let sel = x.id("tests")?.to_string();
     let ids = resolve_selector_ids(x.g, &sel);
     let mut targets = Vec::new();
     for id in ids {
@@ -626,8 +626,8 @@ fn run_selected(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn run_multiple(x: &mut Ctx) -> CmdResult<i32> {
-    let sel = x.id("tests").to_string();
-    let amount = if x.has("amount") { x.int("amount").clamp(1, 100) } else { 1 };
+    let sel = x.id("tests")?.to_string();
+    let amount = if x.has("amount") { x.int("amount")?.clamp(1, 100) } else { 1 };
     let ids = resolve_selector_ids(x.g, &sel);
     let mut targets = Vec::new();
     for id in ids {
@@ -675,7 +675,7 @@ fn run_that(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn run_failed(x: &mut Ctx) -> CmdResult<i32> {
-    let only_req = x.has("onlyRequiredTests") && x.bool("onlyRequiredTests");
+    let only_req = x.has("onlyRequiredTests") && x.bool("onlyRequiredTests")?;
     let failed: Vec<String> = x.g.cs.gametest.failed_tests.iter().cloned().collect();
     let mut targets = Vec::new();
     for id in failed {
@@ -765,7 +765,7 @@ fn clear_these(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn clear_all(x: &mut Ctx) -> CmdResult<i32> {
-    let radius = if x.has("radius") { x.int("radius").clamp(0, MAX_CLEAR_RADIUS) } else { TEST_FULL_RADIUS };
+    let radius = if x.has("radius") { x.int("radius")?.clamp(0, MAX_CLEAR_RADIUS) } else { TEST_FULL_RADIUS };
     let keys = find_blocks_within(x.g, x.src.dim_id(), src_block_pos(x), radius);
     clear_blocks(x, keys)
 }
@@ -777,7 +777,7 @@ fn stop(x: &mut Ctx) -> CmdResult<i32> {
 
 fn pos(x: &mut Ctx) -> CmdResult<i32> {
     let slot = x.source_player()?;
-    let var_name = if x.has("var") { x.str("var").to_string() } else { "pos".to_string() };
+    let var_name = if x.has("var") { x.str("var")?.to_string() } else { "pos".to_string() };
     let dim = x.src.dim_id();
     let target = src_block_pos(x);
     let found = x
@@ -815,7 +815,7 @@ fn pos(x: &mut Ctx) -> CmdResult<i32> {
 
 fn locate(x: &mut Ctx) -> CmdResult<i32> {
     x.system(Text::key("commands.test.locate.started"));
-    let pat = x.id("tests").to_string();
+    let pat = x.id("tests")?.to_string();
     let selected: AHashSet<String> = resolve_selector_ids(x.g, &pat).into_iter().collect();
     let src_pos = src_block_pos(x);
     let src_dim = x.src.dim_id();
@@ -863,11 +863,11 @@ fn locate(x: &mut Ctx) -> CmdResult<i32> {
 /// `TestCommand.createNewStructure`: validates `<= 48`, places `test_instance_block`
 /// and a bedrock floor at `structure_pos`, and registers the test instance.
 fn create(x: &mut Ctx) -> CmdResult<i32> {
-    let id = x.id("id").to_string();
+    let id = x.id("id")?.to_string();
     let (w, h, d) = if x.has("width") {
-        let w = x.int("width");
+        let w = x.int("width")?;
         if x.has("height") {
-            (w, x.int("height"), x.int("depth"))
+            (w, x.int("height")?, x.int("depth")?)
         } else {
             (w, w, w)
         }

@@ -33,7 +33,7 @@ fn printable(r: &ResourceOrTag) -> String {
 }
 
 fn target(x: &Ctx, name: &str) -> CmdResult<ResourceOrTag> {
-    match x.arg(name) {
+    match x.arg(name)? {
         Arg::ResourceOrTag(r) => Ok(r.clone()),
         _ => Err(super::stub(x)),
     }

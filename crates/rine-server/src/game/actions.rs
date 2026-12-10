@@ -894,7 +894,9 @@ impl Game {
     pub fn save_all_advancements(&mut self, sync: bool) {
         let dir = self.shared.config.world_dir.clone();
         for p in self.players.iter_mut().flatten() {
-            crate::advancements::save_for(&dir, p.uuid, &mut p.advancements, sync, false);
+            crate::advancements::save_for(&dir, p.uuid, &mut p.advancements, sync, false, |job| {
+                super::world::spawn_background(job)
+            });
         }
     }
 

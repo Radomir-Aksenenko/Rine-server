@@ -27,6 +27,14 @@ fn run_cmd(g: &mut Game, src: Source, line: &str) -> bool {
 }
 
 fn test_game(tag: &str) -> (Game, usize, tokio::sync::mpsc::UnboundedReceiver<Out>, std::path::PathBuf) {
+    test_game_opts(tag, false, false)
+}
+
+fn test_game_opts(
+    tag: &str,
+    vanilla_vegetation: bool,
+    generate_structures: bool,
+) -> (Game, usize, tokio::sync::mpsc::UnboundedReceiver<Out>, std::path::PathBuf) {
     rine_data::init();
     let dir = std::env::temp_dir().join(format!("rine-dim-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -35,6 +43,9 @@ fn test_game(tag: &str) -> (Game, usize, tokio::sync::mpsc::UnboundedReceiver<Ou
         world_dir: dir.to_string_lossy().into_owned(),
         plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
         seed: 12345,
+        view_distance: 2,
+        vanilla_vegetation,
+        generate_structures,
         ..Config::default()
     };
     let (new_tx, new_rx) = crossbeam_channel::unbounded();
@@ -1061,7 +1072,7 @@ fn end_gateway_linear_step_and_end_credits_return_flow() {
 
 #[test]
 fn locate_structure_in_nether_and_end_and_ensure_chunk_light_incomplete() {
-    let (mut g, _slot, _rx, dir) = test_game("locate_light");
+    let (mut g, _slot, _rx, dir) = test_game_opts("locate_light", true, true);
     assert!(
         g.dim_world(DimensionId::Nether).locate_structure_2d([0.0, 64.0, 0.0], "minecraft:fortress").is_some(),
         "Nether locate_structure_2d must find minecraft:fortress"
@@ -1298,6 +1309,9 @@ fn multidim_data_place_playsound_and_defaultgamemode_force() {
     // 4. /defaultgamemode enforces mode on online players when config.force_gamemode == true.
     let mut cfg = crate::config::Config::default();
     cfg.force_gamemode = true;
+    cfg.vanilla_vegetation = false;
+    cfg.generate_structures = false;
+    cfg.view_distance = 2;
     let dir2 = std::env::temp_dir().join(format!("rine-forcegm-{}", uuid::Uuid::new_v4()));
     cfg.world_dir = dir2.to_string_lossy().into_owned();
     cfg.plugins_dir = dir2.join("plugins").to_string_lossy().into_owned();
@@ -1625,6 +1639,9 @@ fn world_saved_data_forceload_dragon_hardcore_spawn_dim_and_extras_persist() {
         cfg.seed = 4242;
         cfg.hardcore = true;
         cfg.difficulty = "easy".into();
+        cfg.vanilla_vegetation = false;
+        cfg.generate_structures = false;
+        cfg.view_distance = 2;
         let (tx, rx) = crossbeam_channel::unbounded();
         let (wtx, wrx) = crossbeam_channel::bounded(1);
         let shared = Arc::new(Shared {
@@ -1669,6 +1686,9 @@ fn world_saved_data_forceload_dragon_hardcore_spawn_dim_and_extras_persist() {
         cfg.world_dir = dir_s.clone();
         cfg.seed = 4242;
         cfg.hardcore = false;
+        cfg.vanilla_vegetation = false;
+        cfg.generate_structures = false;
+        cfg.view_distance = 2;
         let (tx, rx) = crossbeam_channel::unbounded();
         let (wtx, wrx) = crossbeam_channel::bounded(1);
         let shared = Arc::new(Shared {
@@ -1707,6 +1727,9 @@ fn world_saved_data_forceload_dragon_hardcore_spawn_dim_and_extras_persist() {
         let mut cfg = crate::config::Config::default();
         cfg.world_dir = dir_s.clone();
         cfg.seed = 4242;
+        cfg.vanilla_vegetation = false;
+        cfg.generate_structures = false;
+        cfg.view_distance = 2;
         let (tx, rx) = crossbeam_channel::unbounded();
         let (wtx, wrx) = crossbeam_channel::bounded(1);
         let shared = Arc::new(Shared {

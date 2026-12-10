@@ -62,17 +62,9 @@ pub struct MobState {
     pub left_handed: bool,
     pub is_baby: bool,
     pub no_action_time: i32,
-    pub fall_distance: f64,
-    pub fire_ticks: i16,
-    pub air_supply: i16,
-    pub in_water: bool,
-    pub in_lava: bool,
-    pub horizontal_collision: bool,
-    pub jump_ticks: i32,
-    pub jumping: bool,
-    pub zza: f32,
-    pub xxa: f32,
-    pub speed: f32,
+    pub fall_distance: f64, pub step_dist: f32, pub fire_ticks: i16, pub air_supply: i16,
+    pub in_water: bool, pub in_lava: bool, pub horizontal_collision: bool,
+    pub jump_ticks: i32, pub jumping: bool, pub zza: f32, pub xxa: f32, pub speed: f32,
     pub target: Option<MobTarget>,
     pub last_hurt_by: Option<MobTarget>,
     pub last_hurt_by_timestamp: i32,
@@ -207,17 +199,9 @@ impl MobState {
             left_handed: false,
             is_baby: false,
             no_action_time: 0,
-            fall_distance: 0.0,
-            fire_ticks: 0,
-            air_supply: 300,
-            in_water: false,
-            in_lava: false,
-            horizontal_collision: false,
-            jump_ticks: 0,
-            jumping: false,
-            zza: 0.0,
-            xxa: 0.0,
-            speed: p.movement_speed,
+            fall_distance: 0.0, step_dist: 0.0, fire_ticks: 0, air_supply: 300,
+            in_water: false, in_lava: false, horizontal_collision: false,
+            jump_ticks: 0, jumping: false, zza: 0.0, xxa: 0.0, speed: p.movement_speed,
             target: None,
             last_hurt_by: None,
             last_hurt_by_timestamp: 0,
@@ -688,7 +672,7 @@ pub struct MobTickOut {
     pub trigger_skeleton_trap: bool,
     pub wither_spawn_explode: Option<[f64; 3]>, pub wither_spawn_sound: bool, pub wither_break_blocks: bool, pub wither_side_shots: [Option<([f64; 3], [f64; 3], bool)>; 2], pub bubble_surface_pos: Option<[i32; 3]>,
     pub drop_item: Option<(&'static str, u8)>, pub set_block: Option<([i32; 3], u16)>, pub grant_player_effect: Option<(usize, u8, i32, u8)>, pub level_event: Option<(i32, [i32; 3], i32)>,
-    pub enter_hive: Option<[i32; 3]>, pub barter_complete: bool, pub explode_power: Option<f32>, pub dragon_breath_cloud: Option<[f64; 3]>, pub warden_darkness: bool, pub warden_sonic_boom: Option<uuid::Uuid>,
+    pub enter_hive: Option<[i32; 3]>, pub barter_complete: bool, pub explode_power: Option<f32>, pub dragon_breath_cloud: Option<[f64; 3]>, pub break_blocks: Vec<[i32; 3]>, pub warden_darkness: bool, pub warden_sonic_boom: Option<uuid::Uuid>,
     pub allay_drop: Option<(uuid::Uuid, [i32; 3], u32, u8)>,
     pub copper_golem_sort: bool,
 }
@@ -745,7 +729,8 @@ pub fn hurt_mob_with_breach(
 
     let prof = profile(mob.ty);
     // Vanilla `WitherBoss.hurtServer`: immune to drown/wither/wither_skull and while invuln > 0.
-    if prof.archetype == MobArchetype::WitherBoss && (matches!(cause, "drown" | "wither" | "wither_skull") || (mob.wither_invuln() > 0 && !crate::combat_data::bypasses_invulnerability(cause))) {
+    if prof.archetype == MobArchetype::WitherBoss && (matches!(cause, "drown" | "wither" | "wither_skull") || (mob.wither_invuln() > 0 && !crate::combat_data::bypasses_invulnerability(cause)))
+        || mob.behavior.ender_dragon_is_dying() || (mob.behavior.ender_dragon_is_sitting() && matches!(cause, "arrow" | "trident")) {
         return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel };
     }
     let mut took_full = true;
@@ -802,8 +787,8 @@ pub fn hurt_mob_with_breach(
     }
     final_dmg = (final_dmg - hb.damage_sub).max(0.0) * hb.damage_mult;
     let is_arrow = matches!(cause, "arrow" | "trident");
-    let is_head = attacker_pos.is_none_or(|ap| ap[1] >= pos[1] + 1.5);
-    if let Some(ddmg) = mob.behavior.ender_dragon_part_damage(is_head, final_dmg, is_arrow, mob.max_health) {
+    if let Some(ddmg) = mob.behavior.ender_dragon_part_damage_at(pos, attacker_pos, final_dmg, is_arrow, mob.max_health) {
+        if ddmg < 0.01 { return HurtMobResult { applied: false, took_full: false, died: false, squirt_ink: false, infested_silverfish: 0, wake_silverfish: false, knock_vel: *vel }; }
         final_dmg = ddmg;
     }
     if let Some((e, d, a)) = hb.grant_self_effect { mob.add_effect(e, d, a); }
@@ -1039,7 +1024,7 @@ pub fn tick_mob(
         && !prof.category.is_persistent()
         && systems::world_events::can_despawn_far_away(mob.ty, mob.persistence_required, mob.tamed, mob.behavior.is_from_bucket(), false)
     {
-        if let Some(d2) = players.nearest_any_player_d2(*pos) {
+        if let Some(d2) = players.nearest_any_player_d2(rules.dim, *pos) {
             let max_d = prof.category.despawn_distance() as f64;
             if d2 > max_d * max_d {
                 *removed = true;
@@ -1143,7 +1128,7 @@ pub fn tick_mob(
             }
         } else if prof.archetype == MobArchetype::WitherBoss {
             if let Some(w) = mob.wither.as_deref_mut() {
-                let wout = wither::tick_wither_step(cache, w, eid, *pos, vel, rot, mob.y_body_rot, eye_height as f64, &mut mob.health, mob.max_health, mob.target, &mut mob.rng, players, mobs_grid, tick, difficulty, rules.mob_griefing);
+                let wout = wither::tick_wither_step(cache, w, eid, rules.dim, *pos, vel, rot, mob.y_body_rot, eye_height as f64, &mut mob.health, mob.max_health, mob.target, &mut mob.rng, players, mobs_grid, tick, difficulty, rules.mob_griefing);
                 out.wither_spawn_explode = wout.spawn_explode;
                 out.wither_spawn_sound = wout.spawn_sound;
                 out.wither_break_blocks = wout.break_blocks;
@@ -1153,8 +1138,8 @@ pub fn tick_mob(
             let needed = if mob.panic_ticks > 0 && tick % 20 == 0 { 3 } else if tick % 200 == 0 { 5 } else { 0 };
             if needed > 0 {
                 let mut nearby = 1usize;
-                mobs_grid.for_each_in_radius(*pos, 10.0, ROLE_VILLAGER, eid, |_, _| nearby += 1);
-                if nearby >= needed && mobs_grid.nearest_matching(*pos, 16.0, ROLE_IRON_GOLEM, 0, eid, None).is_none() {
+                mobs_grid.for_each_in_radius(rules.dim, *pos, 10.0, ROLE_VILLAGER, eid, |_, _| nearby += 1);
+                if nearby >= needed && mobs_grid.nearest_matching(rules.dim, *pos, 16.0, ROLE_IRON_GOLEM, 0, eid, None).is_none() {
                     out.summon_golem = true;
                     mob.golem_cooldown = 600;
                 }
@@ -1382,7 +1367,7 @@ pub fn tick_mob(
                     return out;
                 }
             }
-            if !mob.no_ai && players.nearest_player(*pos, 10.0, false).is_some() {
+            if !mob.no_ai && players.nearest_player(rules.dim, *pos, 10.0, false).is_some() {
                 out.trigger_skeleton_trap = true;
             }
         }
@@ -1422,7 +1407,7 @@ pub fn tick_mob(
     // 5d. Deep species-specific behavior state machine (`MobBehavior::tick`)
     let in_rain_or_snow = raining_ow && cache.can_see_sky(bx, by + 1, bz);
     let player_standing_on_top = mob_name == "happy_ghast"
-        && players.nearest(*pos, 5.0).is_some_and(|(p, _)| {
+        && players.nearest(rules.dim, *pos, 5.0).is_some_and(|(p, _)| {
             p.pos[1] >= pos[1] + height - 0.3 && (p.pos[0] - pos[0]).abs() <= width * 0.6 && (p.pos[2] - pos[2]).abs() <= width * 0.6
         });
     if let Some(w) = mob.behavior.copper_golem_weather_state() {
@@ -1431,7 +1416,7 @@ pub fn tick_mob(
         }
     }
     let bout = mob.behavior.tick(&mut behaviors::BehaviorTickCtx {
-        lookup: cache, eid, ty: mob.ty, mob_name, pos, vel, rot,
+        lookup: cache, eid, dim: rules.dim, ty: mob.ty, mob_name, pos, vel, rot,
         y_head_rot: &mut mob.y_head_rot, y_body_rot: &mut mob.y_body_rot,
         on_ground, in_water: mob.in_water, in_lava: mob.in_lava,
         is_baby: mob.is_baby, no_ai: mob.no_ai,
@@ -1466,6 +1451,14 @@ pub fn tick_mob(
     if bout.barter_complete { out.barter_complete = true; }
     if bout.explode_power.is_some() { out.explode_power = bout.explode_power; }
     if bout.dragon_breath_cloud.is_some() { out.dragon_breath_cloud = bout.dragon_breath_cloud; }
+    if let Some(tp) = bout.dragon_fireball_target {
+        let rad = (rot[0] as f64).to_radians();
+        let start = [pos[0] + rad.sin() * 6.5, pos[1] + 1.0, pos[2] - rad.cos() * 6.5];
+        let (dx, dy, dz) = (tp[0] - start[0], tp[1] + 0.5 - start[1], tp[2] - start[2]);
+        let inv = 0.5 / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+        out.shot = Some(ProjectileShot::DragonFireball { start, vel: [dx * inv, dy * inv, dz * inv] });
+    }
+    if !bout.break_blocks.is_empty() { out.break_blocks = bout.break_blocks; }
     if bout.warden_darkness { out.warden_darkness = true; }
     if bout.warden_sonic_boom.is_some() { out.warden_sonic_boom = bout.warden_sonic_boom; }
     if bout.allay_drop.is_some() { out.allay_drop = bout.allay_drop; }
@@ -1489,7 +1482,7 @@ pub fn tick_mob(
             mob.look_ctrl.set_look_at(ps.pos[0], ps.pos[1] + 1.62, ps.pos[2], 30.0, 30.0);
         }
     }
-    let creaking_frozen = prof.archetype == MobArchetype::Creaking && players.any_looking_at(*pos, 32.0);
+    let creaking_frozen = prof.archetype == MobArchetype::Creaking && players.any_looking_at(rules.dim, *pos, 32.0);
     let armadillo_rolled = mob_name == "armadillo" && mob.armadillo_state == 2;
     if !mob.no_ai && !mob.sitting && !is_trading && !creaking_frozen && !armadillo_rolled && !bout.skip_goals && !(prof.archetype == MobArchetype::WitherBoss && mob.wither_invuln() > 0) {
         mob.nav.avoid_sun = prof.burns_in_sun && is_day && !raining_ow && !equip::has_sun_helmet(mob.equip.as_deref());
@@ -1784,6 +1777,16 @@ pub fn tick_mob(
             vel[1] *= 0.6;
         }
         let effect_pos = [pos[0].floor() as i32, (pos[1] - 0.2).floor() as i32, pos[2].floor() as i32];
+        if *on_ground && !mob.dead && out.sound.is_none() {
+            let hdist = (delta[0] * delta[0] + delta[2] * delta[2]).sqrt() as f32;
+            if hdist > 1e-4 {
+                mob.step_dist += hdist * 0.6;
+                if mob.step_dist >= 1.0 {
+                    mob.step_dist -= 1.0;
+                    if let Some(snd) = mobs::block_step_sound(cache.get_block(effect_pos[0], effect_pos[1], effect_pos[2])) { out.sound = Some((snd, mobs::mob_sounds(mob.ty).category, 0.15, 1.0)); }
+                }
+            }
+        }
         let effect_state = cache.get_block(effect_pos[0], effect_pos[1], effect_pos[2]);
         if *on_ground && !prev_ground {
             let safe = mob.eff_safe_fall_distance(prof) as f64;

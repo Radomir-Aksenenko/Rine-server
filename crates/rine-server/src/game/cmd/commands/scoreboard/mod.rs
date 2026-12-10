@@ -99,7 +99,7 @@ mod handlers;
 mod persist;
 
 pub use handlers::register;
-pub use persist::{load, on_join, save};
+pub use persist::{load, on_join, save, save_async};
 
 // ---------------------------------------------------------------------------
 // Public types and hooks
@@ -654,7 +654,9 @@ impl Game {
     pub fn save_all_stats(&mut self, sync: bool) {
         let dir = self.shared.config.world_dir.clone();
         for p in self.players.iter_mut().flatten() {
-            crate::stats::save_for(&dir, p.uuid, &mut p.stats, sync, false);
+            crate::stats::save_for(&dir, p.uuid, &mut p.stats, sync, false, |job| {
+                crate::game::world::spawn_background(job)
+            });
         }
     }
 

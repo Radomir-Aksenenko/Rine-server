@@ -5,8 +5,8 @@
 //! (hanging stage only) and `SporeBlossomBlock` (survival only).
 //!
 //! Random ticks, scheduled ticks and `updateShape` follow the vanilla
-//! classes. Entities that vanilla spawns (turtles, sniffers, happy ghasts)
-//! are marked `TODO(entities)`. Falling stalactites use `entity::spawn_falling`
+//! classes. Hatching eggs spawn baby turtles, snifflets, and happy ghasts via
+//! the entity spawner, and falling stalactites use `entity::spawn_falling`
 //! when the level has a game behind it.
 
 use super::props::{geti, getb, getv, seti, setb, setv, vid, Pr};

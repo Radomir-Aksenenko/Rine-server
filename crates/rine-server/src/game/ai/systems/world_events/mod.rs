@@ -102,6 +102,11 @@ impl WorldEventsState {
     }
 
     #[inline]
+    pub fn has_vibration_listeners(&self) -> bool {
+        self.vibrations.listener_count() > 0
+    }
+
+    #[inline]
     pub fn register_vibration_listener(&mut self, eid: i32, dim: DimensionId, pos: [f64; 3], kind: VibrationListenerKind) {
         self.vibrations.upsert_entity(eid, dim, pos, kind);
     }

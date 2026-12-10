@@ -1,10 +1,9 @@
-# Builds the Rine plugin API jar and the example plugin.
+# Builds the Rine Paper 26.3 plugin API jar and example plugins.
 # Outputs:
-#   plugin-api/rine-api.jar        embedded into crates/rine-plugin with include_bytes!
-#   plugin-api/examples/hello.jar  example Bukkit-style plugin used by the integration test
-#
-# The JDK is taken from $env:RINE_JDK, then the default install, then PATH.
-# Run this before `cargo build -p rine-plugin` whenever a Java source changes.
+#   plugin-api/paper-libs/*.jar         official Paper 26.3 paper-api + runtime deps
+#   plugin-api/rine-api.jar             embedded into crates/rine-plugin with include_bytes!
+#   plugin-api/examples/hello.jar       classic Bukkit-style plugin
+#   plugin-api/examples/paper-demo.jar  full Paper 26.3 plugin (MiniMessage, YamlConfig, ServicesManager, Scheduler)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -22,30 +21,91 @@ function Invoke-Checked([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed with exit code $LASTEXITCODE" }
 }
 
-# 1. rine-api: compile src/ into out/, then pack rine-api.jar
+# 0. Ensure official paper-api-26.3.jar + runtime libs are exported
+$paperLibs = Join-Path $root 'paper-libs'
+if (-not (Test-Path (Join-Path $paperLibs 'paper-api-26.3.jar'))) {
+    & (Join-Path $root 'export-paper-libs.ps1')
+}
+$paperCp = (Get-ChildItem -Path $paperLibs -Filter '*.jar' | ForEach-Object { $_.FullName }) -join [IO.Path]::PathSeparator
+
+# 1. Generate CraftBukkit forwarding base classes from official paper-api-26.3.jar
+$genDir = Join-Path $root 'gen-src'
+$toolsOut = Join-Path $root 'out-tools'
+if (Test-Path $genDir) { Remove-Item -Recurse -Force $genDir }
+if (Test-Path $toolsOut) { Remove-Item -Recurse -Force $toolsOut }
+New-Item -ItemType Directory -Force $genDir | Out-Null
+New-Item -ItemType Directory -Force $toolsOut | Out-Null
+
+$javaExe = Join-Path $jdk 'bin\java.exe'
+if (-not (Test-Path $javaExe)) { $javaExe = 'java' }
+Invoke-Checked $javac @('-encoding', 'UTF-8', '--release', '21', '-cp', $paperCp, '-d', $toolsOut, (Join-Path $root 'tools\CraftBaseGen.java'))
+Invoke-Checked $javaExe @('-cp', "$toolsOut$([IO.Path]::PathSeparator)$paperCp", 'CraftBaseGen', $genDir)
+Remove-Item -Recurse -Force $toolsOut
+
+# 2. rine-api: compile src/rine/api/*.java + gen-src/**/*.java + paper-bridge/src/**/*.java against paper-libs
 $out = Join-Path $root 'out'
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
 
-$sources = @(Get-ChildItem -Path (Join-Path $root 'src') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
-Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-Xlint:-options', '-d', $out) + $sources)
+$rineApiSources = @(Get-ChildItem -Path (Join-Path $root 'src\rine\api') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+$genSources = @(Get-ChildItem -Path $genDir -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+$bridgeSources = @(Get-ChildItem -Path (Join-Path $root 'paper-bridge\src') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-Xlint:-options', '-cp', $paperCp, '-d', $out) + $rineApiSources + $genSources + $bridgeSources)
+
+$resDir = Join-Path $root 'paper-bridge\resources'
+if (Test-Path $resDir) {
+    Copy-Item -Recurse -Force (Join-Path $resDir '*') $out
+}
 
 $apiJar = Join-Path $root 'rine-api.jar'
 if (Test-Path $apiJar) { Remove-Item -Force $apiJar }
 Invoke-Checked $jar @('--create', '--file', $apiJar, '-C', $out, '.')
 Write-Host "built $apiJar"
 
-# 2. example plugin: compile against rine-api.jar, copy plugin.yml, pack hello.jar
+$fullCp = "$apiJar$([IO.Path]::PathSeparator)$paperCp"
+
+# 2. hello example plugin
 $helloDir = Join-Path $root 'examples\hello'
 $helloOut = Join-Path $helloDir 'out'
 if (Test-Path $helloOut) { Remove-Item -Recurse -Force $helloOut }
 New-Item -ItemType Directory -Force $helloOut | Out-Null
 
 $helloSources = @(Get-ChildItem -Path (Join-Path $helloDir 'src') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
-Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-cp', $apiJar, '-d', $helloOut) + $helloSources)
+Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-cp', $fullCp, '-d', $helloOut) + $helloSources)
 Copy-Item (Join-Path $helloDir 'plugin.yml') $helloOut
 
 $helloJar = Join-Path $root 'examples\hello.jar'
 if (Test-Path $helloJar) { Remove-Item -Force $helloJar }
 Invoke-Checked $jar @('--create', '--file', $helloJar, '-C', $helloOut, '.')
 Write-Host "built $helloJar"
+
+# 3. paper-demo example plugin
+$demoDir = Join-Path $root 'examples\paper-demo'
+$demoOut = Join-Path $demoDir 'out'
+if (Test-Path $demoOut) { Remove-Item -Recurse -Force $demoOut }
+New-Item -ItemType Directory -Force $demoOut | Out-Null
+
+$demoSources = @(Get-ChildItem -Path (Join-Path $demoDir 'src') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-cp', $fullCp, '-d', $demoOut) + $demoSources)
+Copy-Item (Join-Path $demoDir 'plugin.yml') $demoOut
+Copy-Item (Join-Path $demoDir 'config.yml') $demoOut
+
+$demoJar = Join-Path $root 'examples\paper-demo.jar'
+if (Test-Path $demoJar) { Remove-Item -Force $demoJar }
+Invoke-Checked $jar @('--create', '--file', $demoJar, '-C', $demoOut, '.')
+Write-Host "built $demoJar"
+
+# 4. nms-demo example plugin (ProtocolLib/GrimAC Netty, FAWE LevelChunkSection, Citizens NPC, CraftBukkit)
+$nmsDir = Join-Path $root 'examples\nms-demo'
+$nmsOut = Join-Path $nmsDir 'out'
+if (Test-Path $nmsOut) { Remove-Item -Recurse -Force $nmsOut }
+New-Item -ItemType Directory -Force $nmsOut | Out-Null
+
+$nmsSources = @(Get-ChildItem -Path (Join-Path $nmsDir 'src') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-cp', $fullCp, '-d', $nmsOut) + $nmsSources)
+Copy-Item (Join-Path $nmsDir 'plugin.yml') $nmsOut
+
+$nmsJar = Join-Path $root 'examples\nms-demo.jar'
+if (Test-Path $nmsJar) { Remove-Item -Force $nmsJar }
+Invoke-Checked $jar @('--create', '--file', $nmsJar, '-C', $nmsOut, '.')
+Write-Host "built $nmsJar"

@@ -182,11 +182,11 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
     else {
         return;
     };
-    if gm == 3 || !in_reach || !in_border {
-        if let Some(p) = g.player(slot) {
-            p.ack(seq);
-        }
-        return;
+    if gm == 3 || !in_reach || !in_border { if let Some(p) = g.player(slot) { p.ack(seq); } return; }
+    if let Some(pl) = g.plugins.as_ref() {
+        let pn = g.players.get(slot).and_then(|o| o.as_ref()).map_or("", |p| p.name.as_str());
+        let it = if stack.is_empty() { "minecraft:air" } else { rine_data::get().items.get(stack.item).map_or("minecraft:air", |i| i.name.as_str()) };
+        if super::plugins::emit_player_interact(Some(pl), pn, "RIGHT_CLICK_BLOCK", pos.x, pos.y, pos.z, it, if hand == 1 { "OFF_HAND" } else { "HAND" }) { if let Some(p) = g.player(slot) { p.ack(seq); } return; }
     }
     let clicked = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     let b = &rine_data::get().blocks;
@@ -616,15 +616,16 @@ pub fn broadcast_entity_damage_ex(
 ) {
     let ty = super::survival::combat_fx::damage_type_id(cause);
     let hurt_f = encode_damage_event(eid, ty, cause_eid, direct_eid, source_pos);
+    let hurt_yaw = match (
+        source_pos.or_else(|| cause_eid.and_then(|ae| g.by_eid.get(&ae).and_then(|&s| g.players[s].as_ref().map(|p| p.pos)).or_else(|| g.entities.get(ae).map(|e| e.pos)))),
+        g.by_eid.get(&eid).and_then(|&s| g.players[s].as_ref().map(|p| (p.pos, p.yaw))).or_else(|| g.entities.get(eid).map(|e| (e.pos, e.rot[0]))),
+    ) { (Some(sp), Some((tp, tyaw))) => ((sp[2] - tp[2]).atan2(sp[0] - tp[0]).to_degrees() as f32) - tyaw - 90.0, _ => 0.0 };
+    let anim_f = out::frame(out::hurt_animation(eid, hurt_yaw));
     g.entities.extra.push((eid, hurt_f.clone()));
+    g.entities.extra.push((eid, anim_f.clone()));
+    if let Some(&psi) = g.by_eid.get(&eid) { if let Some(p) = g.players[psi].as_mut() { p.out.push(anim_f); } }
     if let Some(ae) = cause_eid {
-        if let Some(&si) = g.by_eid.get(&ae) {
-            if let Some(a) = g.players[si].as_mut() {
-                if !a.tracked.contains(&eid) {
-                    a.out.push(hurt_f);
-                }
-            }
-        }
+        if let Some(&si) = g.by_eid.get(&ae) { if let Some(a) = g.players[si].as_mut() { if !a.tracked.contains(&eid) { a.out.push(hurt_f); } } }
     }
     if !g.ent_meta.get(&eid).is_some_and(|m| m.silent) {
         let snd = g.entities.get(eid).and_then(|e| {
@@ -1259,7 +1260,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             }
         }
         if res.infested_silverfish > 0 {
-            entity::ai::systems::potion_fx::spawn_infested_silverfish(g, m_pos_exact, res.infested_silverfish, &mut rng_seed);
+            entity::ai::systems::potion_fx::spawn_infested_silverfish(g, mdim, m_pos_exact, res.infested_silverfish, &mut rng_seed);
         }
         if weapon_ench.bane_of_arthropods() > 0 && (vuln & crate::combat_data::VULN_ARTHROPOD) != 0 {
             apply_bane_slowness_mob(g, mid, idx, weapon_ench.bane_of_arthropods());
@@ -1512,7 +1513,7 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
                 }
             }
             if res.infested_silverfish > 0 {
-                entity::ai::systems::potion_fx::spawn_infested_silverfish(g, m_pos_exact, res.infested_silverfish, &mut rng_seed);
+                entity::ai::systems::potion_fx::spawn_infested_silverfish(g, adim, m_pos_exact, res.infested_silverfish, &mut rng_seed);
             }
             if weapon_ench.bane_of_arthropods() > 0 && (vuln & crate::combat_data::VULN_ARTHROPOD) != 0 {
                 apply_bane_slowness_mob(g, mid, idx, weapon_ench.bane_of_arthropods());
@@ -1649,6 +1650,14 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
     let mut amount = amount.max(0.0);
     if amount <= 0.0 {
         return false;
+    }
+    if g.plugins.is_some() {
+        let att_name = ctx
+            .cause_eid
+            .and_then(|ae| g.by_eid.get(&ae).and_then(|&s| g.players.get(s).and_then(|o| o.as_ref()).map(|p| p.name.as_str())));
+        if super::plugins::emit_entity_damage(g.plugins.as_ref(), eid, "minecraft:player", cause, amount, att_name) {
+            return false;
+        }
     }
 
     let attacker = ctx.cause_eid.and_then(|e| ctx.knock_from.map(|pos| (e, pos)));
@@ -1815,12 +1824,13 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
 
     super::survival::exhaust(g, slot, super::survival::EXHAUSTION_DAMAGE);
     let Some(p) = g.player(slot) else { return true };
-    let (h, f, s, eid) = (p.health, p.food, p.saturation, p.eid);
+    let (h, f, s, eid, pyaw) = (p.health, p.food, p.saturation, p.eid, p.yaw);
     p.send(out::set_health(h, f, s));
-    let ty = super::survival::combat_fx::damage_type_id(cause);
-    let hurt_f = encode_damage_event(eid, ty, ctx.cause_eid, ctx.direct_eid, ctx.source_pos);
-    p.out.push(hurt_f.clone());
-    super::track::send_to_trackers(g, eid, &hurt_f);
+    let hurt_f = encode_damage_event(eid, super::survival::combat_fx::damage_type_id(cause), ctx.cause_eid, ctx.direct_eid, ctx.source_pos);
+    let sp = ctx.source_pos.or_else(|| ctx.cause_eid.and_then(|ae| g.by_eid.get(&ae).and_then(|&si| g.players[si].as_ref().map(|ap| ap.pos)).or_else(|| g.entities.get(ae).map(|e| e.pos))));
+    let anim_f = out::frame(out::hurt_animation(eid, sp.map_or(0.0, |sp| ((sp[2] - ppos[2]).atan2(sp[0] - ppos[0]).to_degrees() as f32) - pyaw - 90.0)));
+    if let Some(p) = g.player(slot) { p.out.push(hurt_f.clone()); p.out.push(anim_f.clone()); }
+    super::track::send_to_trackers(g, eid, &hurt_f); super::track::send_to_trackers(g, eid, &anim_f);
     if let Some(ae) = ctx.cause_eid {
         if let Some(&si) = g.by_eid.get(&ae) {
             if let Some(a) = g.players[si].as_mut() {
@@ -1897,6 +1907,10 @@ fn hurt_ctx(g: &mut Game, slot: usize, amount: f32, cause: &str, ctx: DamageCtx)
             p.absorption = 0.0;
             p.last_death_location = Some((dim, death_bp));
             p.send(out::combat_kill(eid, &death_msg));
+        }
+        if g.plugins.is_some() {
+            let plain = super::cmd::render_plain(&death_msg);
+            super::plugins::emit_player_death(g.plugins.as_ref(), &name, &plain, att_name.as_deref());
         }
         // Vanilla `ServerPlayer.die`: deathCount, ENTITY_KILLED_BY, awardKillScore, DEATHS, reset timers.
         super::cmd::commands::scoreboard::on_player_death(g, &name, eid);

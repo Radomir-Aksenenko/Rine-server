@@ -422,7 +422,7 @@ struct SlotName {
 }
 
 fn slot_arg(x: &Ctx, n: &str) -> CmdResult<SlotName> {
-    let raw = match x.arg(n) {
+    let raw = match x.arg(n)? {
         Arg::IdOrInline(IdOrInline::Id(s)) => s.clone(),
         Arg::IdOrInline(IdOrInline::Inline(t)) => {
             if let Some(s) = t.get("slots").and_then(|v| v.as_str()) {
@@ -522,7 +522,7 @@ fn stack_with_comps(name: &str, comps: &[(String, Option<Tag>)], count: i32) -> 
 }
 
 fn with_item(x: &Ctx) -> CmdResult<Stack> {
-    let (name, comps) = match x.arg("item") {
+    let (name, comps) = match x.arg("item")? {
         Arg::Item(i) => (i.item.clone(), i.components.clone()),
         _ => return Err(CmdError::key("argument.item.id.invalid")),
     };
@@ -567,7 +567,7 @@ fn compile_modifier_tag(t: &Tag) -> CompiledFunction {
 }
 
 fn modifier_arg(x: &Ctx) -> CmdResult<CompiledFunction> {
-    match x.arg("modifier") {
+    match x.arg("modifier")? {
         Arg::IdOrInline(IdOrInline::Inline(t)) => Ok(compile_modifier_tag(t)),
         Arg::IdOrInline(IdOrInline::Id(id)) => x
             .g
@@ -860,7 +860,7 @@ fn item_set(x: &mut Ctx, verb: &str, kind: &str, from: Option<&str>) -> CmdResul
 
 /// `ItemCommands.getItems`: copies of the `sourceSlots` source range/slot-source, with optional modifier.
 fn source_items(x: &mut Ctx, kind: &str) -> CmdResult<Vec<Stack>> {
-    let slot_name = match x.arg("sourceSlots") {
+    let slot_name = match x.arg("sourceSlots")? {
         Arg::IdOrInline(IdOrInline::Id(raw)) => Some(raw.strip_prefix("minecraft:").unwrap_or(raw).to_string()),
         _ => None,
     };
@@ -1040,7 +1040,7 @@ fn roll_table_arg(x: &Ctx, dim: DimensionId, pos: [f64; 3], tool: Option<&Stack>
     let backing = EvalBacking::from_game(x.g, dim, pos, x.src.entity, tool);
     let score_refs: Vec<(&str, i32)> = backing.score_pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let ctx = backing.as_ctx(x.g, &score_refs);
-    match x.arg("loot_table") {
+    match x.arg("loot_table")? {
         Arg::IdOrInline(IdOrInline::Id(id)) => {
             let drops = match lookup_loot_table(x.g, id) {
                 Some(table) => loot::roll_compiled_table(table, &ctx, &mut rng, &|sub| lookup_loot_table(x.g, sub)),
@@ -1061,7 +1061,7 @@ fn roll_table_arg(x: &Ctx, dim: DimensionId, pos: [f64; 3], tool: Option<&Stack>
 /// The tool argument, or the hand named by a literal after `pos` (`pos_i`).
 fn tool_arg(x: &mut Ctx, w: &[&str], pos_i: usize) -> CmdResult<Stack> {
     if x.has("tool") {
-        let (name, comps) = match x.arg("tool") {
+        let (name, comps) = match x.arg("tool")? {
             Arg::Item(i) => (i.item.clone(), i.components.clone()),
             _ => return Err(CmdError::key("argument.item.id.invalid")),
         };
@@ -1115,24 +1115,24 @@ fn loot_output(x: &mut Ctx, w: &[&str], drops: &[Stack]) -> CmdResult<Tracker<St
         ("replace", _) => replace_block(x, drops, &mut tr)?,
         ("insert", _) => insert_block(x, drops, &mut tr)?,
         ("give", _) => give_players(x, drops, &mut tr)?,
-        _ => spawn_drops(x, drops, &mut tr),
+        _ => spawn_drops(x, drops, &mut tr)?,
     }
     Ok(tr)
 }
 
-fn slot_int(x: &Ctx, n: &str) -> i32 {
-    match x.arg(n) {
-        Arg::Slot(s) => *s,
-        Arg::Int(i) => *i,
-        _ => 0,
+fn slot_int(x: &Ctx, n: &str) -> CmdResult<i32> {
+    match x.arg(n)? {
+        Arg::Slot(s) => Ok(*s),
+        Arg::Int(i) => Ok(*i),
+        _ => Ok(0),
     }
 }
 
 /// `LootCommand.entityReplace` / `setSlots`.
 fn replace_entity(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdResult<()> {
     let eids = x.entities("entities")?;
-    let start = slot_int(x, "slot");
-    let count = if x.has("count") { x.int("count") } else { drops.len() as i32 };
+    let start = slot_int(x, "slot")?;
+    let count = if x.has("count") { x.int("count")? } else { drops.len() as i32 };
     for eid in eids {
         for i in 0..count {
             let item = drops.get(i as usize).cloned().unwrap_or(Stack::EMPTY);
@@ -1151,8 +1151,8 @@ fn replace_entity(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdR
 fn replace_block(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdResult<()> {
     let dim = x.src.dim_id();
     let pos = x.block_pos("targetPos")?;
-    let start = slot_int(x, "slot");
-    let count = if x.has("count") { x.int("count") } else { drops.len() as i32 };
+    let start = slot_int(x, "slot")?;
+    let count = if x.has("count") { x.int("count")? } else { drops.len() as i32 };
     let size = container_size_at(x.g, dim, pos, NOT_CONTAINER_TARGET)?;
     if start < 0 || start as usize >= size {
         return Err(CmdError::tr("commands.item.target.no_such_slot", vec![lit(start)]));
@@ -1359,7 +1359,7 @@ fn eval_slot_source(x: &mut Ctx, kind: &str) -> CmdResult<Vec<Stack>> {
 }
 
 fn eval_slot_source_arg(x: &mut Ctx, kind: &str, arg_name: &str) -> CmdResult<Vec<Stack>> {
-    let slot_src = match x.arg(arg_name) {
+    let slot_src = match x.arg(arg_name)? {
         Arg::IdOrInline(v) => v.clone(),
         _ => return Ok(Vec::new()),
     };
@@ -1449,15 +1449,16 @@ fn give_players(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdRes
 }
 
 /// `LootCommand.dropInWorld`: item entities with the default pickup delay.
-fn spawn_drops(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) {
+fn spawn_drops(x: &mut Ctx, drops: &[Stack], tr: &mut Tracker<Stack>) -> CmdResult<()> {
     let dim = x.src.dim_id();
-    let pos = x.vec3("targetPos");
+    let pos = x.vec3("targetPos")?;
     let mut rng = rng_seed(x.g);
     for d in drops {
         let vel = [rnd(&mut rng) * 0.2 - 0.1, 0.2, rnd(&mut rng) * 0.2 - 0.1];
         entity::spawn_item_in(x.g, dim, pos, vel, d.clone(), 10);
         tr.track(d.clone(), 1);
     }
+    Ok(())
 }
 
 #[cfg(test)]

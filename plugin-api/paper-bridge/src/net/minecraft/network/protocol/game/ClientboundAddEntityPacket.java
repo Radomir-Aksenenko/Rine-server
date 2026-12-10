@@ -1,0 +1,59 @@
+package net.minecraft.network.protocol.game;
+
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.Packet;
+
+import java.util.UUID;
+
+/** Protocol 777 `ClientboundAddEntityPacket` (`C_ADD_ENTITY = 1`), used by Citizens & hologram plugins. */
+public class ClientboundAddEntityPacket implements Packet<Object> {
+    private final int id;
+    private final UUID uuid;
+    private final int typeId;
+    private final double x, y, z;
+    private final byte xRot, yRot, yHeadRot;
+    private final int data;
+    private final short xa, ya, za;
+
+    public ClientboundAddEntityPacket(
+        int id, UUID uuid, int typeId,
+        double x, double y, double z,
+        float xRot, float yRot, float yHeadRot,
+        int data
+    ) {
+        this.id = id;
+        this.uuid = uuid;
+        this.typeId = typeId;
+        this.x = x; this.y = y; this.z = z;
+        this.xRot = (byte) Math.floor(xRot * 256.0f / 360.0f);
+        this.yRot = (byte) Math.floor(yRot * 256.0f / 360.0f);
+        this.yHeadRot = (byte) Math.floor(yHeadRot * 256.0f / 360.0f);
+        this.data = data;
+        this.xa = 0; this.ya = 0; this.za = 0;
+    }
+
+    @Override public int packetId() { return PacketIds.C_ADD_ENTITY; }
+    public int getId() { return id; }
+    public UUID getUUID() { return uuid; }
+    public int getTypeId() { return typeId; }
+    public double getX() { return x; }
+    public double getY() { return y; }
+    public double getZ() { return z; }
+
+    @Override
+    public void write(FriendlyByteBuf buf) {
+        buf.writeVarInt(id);
+        buf.writeUUID(uuid);
+        buf.writeVarInt(typeId);
+        buf.writeDouble(x);
+        buf.writeDouble(y);
+        buf.writeDouble(z);
+        buf.writeByte(xRot);
+        buf.writeByte(yRot);
+        buf.writeByte(yHeadRot);
+        buf.writeVarInt(data);
+        buf.writeShort(xa);
+        buf.writeShort(ya);
+        buf.writeShort(za);
+    }
+}

@@ -1,0 +1,11 @@
+name: PaperDemo
+version: 1.0.0
+main: demo.PaperDemoPlugin
+api-version: '1.21'
+commands:
+  demo:
+    description: Paper 26.3 demo command
+    usage: /demo
+permissions:
+  paperdemo.use:
+    default: true

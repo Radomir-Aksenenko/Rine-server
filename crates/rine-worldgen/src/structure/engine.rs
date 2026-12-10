@@ -240,7 +240,8 @@ fn catalog() -> &'static StructureCatalog {
                 },
                 "minecraft:ruined_portal" => StructureSpec::RuinedPortal(v.clone()),
                 "minecraft:nether_fossil" => StructureSpec::NetherFossil {
-                    height: HeightRange::parse(&v["height"], 0, 128),
+                    // Nether gen_depth=128, min_y=0 -> inclusive max_y = 127 (VerticalAnchor.BelowTop = genDepth - 1 + minGenY - offset).
+                    height: HeightRange::parse(&v["height"], 0, 127),
                 },
                 "minecraft:end_city" => StructureSpec::EndCity,
                 "minecraft:mineshaft" => StructureSpec::Mineshaft {
@@ -831,6 +832,7 @@ fn generate_structure_with_provider<'a>(
         cs.biomes.contains(bname)
     };
 
+    // Matches Structure.getLowestYIn5by5Box -> getCornerHeights -> getFirstOccupiedHeight (first_free - 1).
     let lowest_5x5 = |bx: i32, bz: i32, rot: Rotation| -> i32 {
         let (ox, oz) = match rot {
             Rotation::None => (5, 5),
@@ -838,10 +840,10 @@ fn generate_structure_with_provider<'a>(
             Rotation::Cw180 => (-5, -5),
             Rotation::Ccw90 => (5, -5),
         };
-        let h0 = heights.first_free_height(bx, bz, HmKind::WorldSurfaceWg);
-        let h1 = heights.first_free_height(bx, bz + oz, HmKind::WorldSurfaceWg);
-        let h2 = heights.first_free_height(bx + ox, bz, HmKind::WorldSurfaceWg);
-        let h3 = heights.first_free_height(bx + ox, bz + oz, HmKind::WorldSurfaceWg);
+        let h0 = heights.first_free_height(bx, bz, HmKind::WorldSurfaceWg) - 1;
+        let h1 = heights.first_free_height(bx, bz + oz, HmKind::WorldSurfaceWg) - 1;
+        let h2 = heights.first_free_height(bx + ox, bz, HmKind::WorldSurfaceWg) - 1;
+        let h3 = heights.first_free_height(bx + ox, bz + oz, HmKind::WorldSurfaceWg) - 1;
         h0.min(h1).min(h2).min(h3)
     };
 
@@ -924,8 +926,15 @@ fn generate_structure_with_provider<'a>(
             (gp, vec![StructurePiece::RuinedPortal(pc)])
         }
         StructureSpec::NetherFossil { height } => {
-            let y = height.sample(rng);
-            let pos = (cx * 16 + rng.next_int_bound(16), y, cz * 16 + rng.next_int_bound(16));
+            // Vanilla NetherFossilStructure.findGenerationPoint: sample x, z, then height, then scan baseColumn down.
+            let bx = cx * 16 + rng.next_int_bound(16);
+            let bz = cz * 16 + rng.next_int_bound(16);
+            let start_y = height.sample(rng);
+            let y = match overworld {
+                Some(ow) => ow.find_nether_fossil_y(bx, bz, start_y)?,
+                None => start_y,
+            };
+            let pos = (bx, y, bz);
             if !valid_biome_at(pos) { return None; }
             (pos, vec![StructurePiece::NetherFossil(coastal::NetherFossilPiece::generate(pos, rng))])
         }

@@ -255,7 +255,7 @@ impl FoxBehavior {
         let is_day = tod < 12000;
         let threat_near = ctx
             .players
-            .nearest(*ctx.pos, 12.0)
+            .nearest(ctx.dim, *ctx.pos, 12.0)
             .is_some_and(|(p, _)| !self.trusts(p.uuid) && !p.sneaking);
         if self.is_sleeping() {
             if !is_day || threat_near || ctx.hurt_time > 0 || ctx.in_water || ctx.target.is_some() {
@@ -452,7 +452,7 @@ impl GoatBehavior {
                     self.ram_charging = false;
                     self.ram_target = None;
                     out.entity_event = Some(59);
-                    if let Some((p, d2)) = ctx.players.nearest(*ctx.pos, 2.2) {
+                    if let Some((p, d2)) = ctx.players.nearest(ctx.dim, *ctx.pos, 2.2) {
                         if d2 <= 4.84 {
                             out.attack_player = Some((p.slot, 2.0));
                             let s = if self.screaming {
@@ -493,7 +493,7 @@ impl GoatBehavior {
         }
         self.ram_cooldown -= 1;
         if self.ram_cooldown <= 0 && *ctx.on_ground && !ctx.in_water {
-            if let Some((p, d2)) = ctx.players.nearest(*ctx.pos, 16.0) {
+            if let Some((p, d2)) = ctx.players.nearest(ctx.dim, *ctx.pos, 16.0) {
                 if d2 >= 16.0 {
                     self.ram_target = Some(p.pos);
                     self.ram_prep_ticks = 20;
@@ -753,7 +753,7 @@ impl PandaBehavior {
                 out.skip_goals = true;
                 return out;
             }
-            if let Some((p, _)) = ctx.players.nearest_player(*ctx.pos, 8.0, true) {
+            if let Some((p, _)) = ctx.players.nearest_player(ctx.dim, *ctx.pos, 8.0, true) {
                 let dx = ctx.pos[0] - p.pos[0];
                 let dz = ctx.pos[2] - p.pos[2];
                 let len = (dx * dx + dz * dz).sqrt().max(1e-3);
@@ -937,7 +937,7 @@ impl ParrotBehavior {
         if self.imitate_cooldown <= 0 {
             self.imitate_cooldown = 400;
             if next_int(ctx.rng, 2) == 0 {
-                if let Some((m, _)) = ctx.mobs.nearest_matching(*ctx.pos, 20.0, ROLE_MONSTER, 0, ctx.eid, None) {
+                if let Some((m, _)) = ctx.mobs.nearest_matching(ctx.dim, *ctx.pos, 20.0, ROLE_MONSTER, 0, ctx.eid, None) {
                     if let Some(snd) = parrot_imitate_sound_by_ty(m.ty) {
                         let pitch = 1.0 + (next_f32(ctx.rng) - next_f32(ctx.rng)) * 0.2;
                         out.sound = Some((snd, 6, 0.7, pitch));
@@ -998,10 +998,10 @@ impl PolarBearBehavior {
         if ctx.target.is_none() && (ctx.tick & 7) == 0 {
             let has_cub = ctx
                 .mobs
-                .nearest_matching_all(*ctx.pos, 8.0, ROLE_POLAR_BEAR | ROLE_BABY, 0, ctx.eid, None)
+                .nearest_matching_all(ctx.dim, *ctx.pos, 8.0, ROLE_POLAR_BEAR | ROLE_BABY, 0, ctx.eid, None)
                 .is_some();
             if has_cub {
-                if let Some((p, _)) = ctx.players.nearest(*ctx.pos, 8.0) {
+                if let Some((p, _)) = ctx.players.nearest(ctx.dim, *ctx.pos, 8.0) {
                     *ctx.target = Some(MobTarget::Player(p.slot));
                     self.start_anger(ctx.rng);
                     self.standing = true;
@@ -1130,7 +1130,7 @@ impl WolfBehavior {
             }
         }
         if !ctx.no_ai {
-            self.interested = ctx.players.nearest_tempting(*ctx.pos, FOOD_WOLF_BEG, 64.0).is_some();
+            self.interested = ctx.players.nearest_tempting(ctx.dim, *ctx.pos, FOOD_WOLF_BEG, 64.0).is_some();
         }
         out
     }
@@ -1256,7 +1256,7 @@ impl IronGolemBehavior {
             if self.offer_flower_ticks == 0 { out.entity_event = Some(34); }
         } else if ctx.day_time.rem_euclid(24000) < 12000
             && next_int(ctx.rng, 8000) == 0
-            && ctx.mobs.nearest_matching(*ctx.pos, 6.0, ROLE_VILLAGER, 0, ctx.eid, None).is_some()
+            && ctx.mobs.nearest_matching(ctx.dim, *ctx.pos, 6.0, ROLE_VILLAGER, 0, ctx.eid, None).is_some()
         {
             self.offer_flower_ticks = 400;
             out.entity_event = Some(11);

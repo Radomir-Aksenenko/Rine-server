@@ -102,20 +102,21 @@ fn opposite_dir(dir: u8) -> u8 {
     dir ^ 1
 }
 
-fn douse_fire<H: EffectHost>(h: &mut H, pos: BlockPos) {
-    let st = h.world_block(pos.x, pos.y, pos.z);
+fn douse_fire<H: EffectHost>(h: &mut H, dim: rine_world::DimensionId, pos: BlockPos) {
+    let st = h.world_block_in(dim, pos.x, pos.y, pos.z);
     let kind = block_lut().douse_by_state.get(st as usize).copied().unwrap_or(DouseKind::None);
     match kind {
         DouseKind::None => {}
         DouseKind::Fire => {
-            h.set_block(pos, 0);
+            h.set_block_in(dim, pos, 0);
         }
         DouseKind::Extinguish { next_state, is_campfire } => {
-            h.set_block(pos, next_state);
+            h.set_block_in(dim, pos, next_state);
             if is_campfire {
-                h.send_level_event_chunk(1009, pos, 0);
+                h.send_level_event_chunk_in(dim, 1009, pos, 0);
             } else {
-                h.sound_near(
+                h.sound_near_dim(
+                    dim,
                     "minecraft:block.candle.extinguish",
                     4,
                     [pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5],
@@ -242,6 +243,7 @@ fn apply_resolved_to_mob<H: EffectHost>(
 /// and `ThrownLingeringPotion.onHitAsPotion`.
 pub(super) fn apply_thrown_potion<H: EffectHost>(
     h: &mut H,
+    dim: rine_world::DimensionId,
     hit: &ThrowableHit,
     pref: PotionRef,
     is_lingering: bool,
@@ -258,12 +260,12 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
                 bpos[1] + dir_step(hit_dir)[1],
                 bpos[2] + dir_step(hit_dir)[2],
             );
-            douse_fire(h, eff_pos);
+            douse_fire(h, dim, eff_pos);
             let opp = dir_step(opposite_dir(hit_dir));
-            douse_fire(h, eff_pos.offset(opp[0], opp[1], opp[2]));
+            douse_fire(h, dim, eff_pos.offset(opp[0], opp[1], opp[2]));
             for horiz in [2u8, 3, 4, 5] {
                 let s = dir_step(horiz);
-                douse_fire(h, eff_pos.offset(s[0], s[1], s[2]));
+                douse_fire(h, dim, eff_pos.offset(s[0], s[1], s[2]));
             }
         }
     }
@@ -271,7 +273,7 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
     // `AbstractThrownPotion.affectEntitiesAround`: water extinguishes entities & hurts water-sensitive mobs
     if contents.is_water_tag() {
         let mut water_mobs = Vec::new();
-        spatial_grid.for_each_in_radius(hit.hit_pos, 4.5, u64::MAX, 0, |s, _| water_mobs.push((s.eid, s.pos)));
+        spatial_grid.for_each_in_radius(dim, hit.hit_pos, 4.5, u64::MAX, 0, |s, _| water_mobs.push((s.eid, s.pos)));
         for (meid, mpos) in water_mobs {
             if dist_sq(mpos, hit.hit_pos) < 16.0 {
                 let mut hurts_water = false;
@@ -311,7 +313,7 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
             };
             let owner_uuid = h.player_slot_of(hit.owner_eid).and_then(|s| h.player_uuid(s));
             let cloud = AreaEffectCloudState::lingering(contents.clone(), duration_scale, hit.owner_eid, owner_uuid);
-            spawn_area_effect_cloud(h, spawn_pos, cloud);
+            spawn_area_effect_cloud_in(h, dim, spawn_pos, cloud);
         } else {
             let potion_aabb = [
                 hit.hit_pos[0] - 0.125,
@@ -339,7 +341,7 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
             }
 
             let mut mob_eids = Vec::new();
-            spatial_grid.for_each_in_radius(hit.hit_pos, 4.5 + margin, u64::MAX, 0, |s, _| mob_eids.push(s.eid));
+            spatial_grid.for_each_in_radius(dim, hit.hit_pos, 4.5 + margin, u64::MAX, 0, |s, _| mob_eids.push(s.eid));
             for meid in mob_eids {
                 let Some(si) = h.entities().slot_of(meid) else { continue };
                 let ebb = {
@@ -396,7 +398,7 @@ pub(super) fn spawn_area_effect_cloud_in<H: EffectHost>(
 
 /// Vanilla `AreaEffectCloud.serverTick` application pass on main thread.
 pub(super) fn apply_area_cloud_pulse<H: EffectHost>(h: &mut H, pulse: AreaCloudPulse, spatial_grid: &MobSpatialGrid) {
-    let (age, owner_eid, mut effects_buf) = {
+    let (dim, age, owner_eid, mut effects_buf) = {
         let Some(si) = h.entities().slot_of(pulse.eid) else { return };
         let e = &h.entities().list[si];
         if e.removed {
@@ -408,7 +410,7 @@ pub(super) fn apply_area_cloud_pulse<H: EffectHost>(h: &mut H, pulse: AreaCloudP
         }
         let mut buf = Vec::new();
         cloud.potion.collect_scaled(cloud.duration_scale, &mut buf);
-        (e.age, cloud.owner_eid, buf)
+        (e.dim, e.age, cloud.owner_eid, buf)
     };
     if effects_buf.is_empty() {
         return;
@@ -459,7 +461,7 @@ pub(super) fn apply_area_cloud_pulse<H: EffectHost>(h: &mut H, pulse: AreaCloudP
 
     // Mobs
     let mut mob_eids = Vec::new();
-    spatial_grid.for_each_in_radius(pulse.pos, r + 1.5, u64::MAX, 0, |s, _| mob_eids.push(s.eid));
+    spatial_grid.for_each_in_radius(dim, pulse.pos, r + 1.5, u64::MAX, 0, |s, _| mob_eids.push(s.eid));
     for meid in mob_eids {
         let Some(si) = h.entities().slot_of(meid) else { continue };
         let (mpos, mbb, mname, is_undead) = {
@@ -582,13 +584,13 @@ pub(super) fn apply_arrow_effects_mob<H: EffectHost>(
 }
 
 /// Vanilla `InfestedMobEffect.onMobHurt`: spawns 1-2 silverfish near hurt mob.
-pub(crate) fn spawn_infested_silverfish<H: EffectHost>(h: &mut H, mob_pos: [f64; 3], count: u8, seed: &mut u64) {
+pub(crate) fn spawn_infested_silverfish<H: EffectHost>(h: &mut H, dim: rine_world::DimensionId, mob_pos: [f64; 3], count: u8, seed: &mut u64) {
     let Some(sf_ty) = rine_data::get().entities.id("silverfish").map(|v| v as u16) else { return };
     for _ in 0..count {
         let sx = mob_pos[0];
         let sy = mob_pos[1] + 0.5;
         let sz = mob_pos[2];
-        let sid = h.spawn_mob_at(sf_ty, [sx, sy, sz]);
+        let sid = h.spawn_mob_in_dim(dim, sf_ty, [sx, sy, sz]);
         if let Some(si) = h.entities().slot_of(sid) {
             let angle = (rand_f64(*seed) * std::f64::consts::PI - std::f64::consts::FRAC_PI_2) as f32;
             *seed = seed.wrapping_add(1);
@@ -598,7 +600,7 @@ pub(crate) fn spawn_infested_silverfish<H: EffectHost>(h: &mut H, mob_pos: [f64;
             e.rot[0] = yaw;
             e.vel = [angle.sin() as f64 * 0.3, 0.45, angle.cos() as f64 * 0.3];
         }
-        h.sound_near("minecraft:entity.silverfish.hurt", 6, mob_pos, 1.0, 1.0);
+        h.sound_near_dim(dim, "minecraft:entity.silverfish.hurt", 6, mob_pos, 1.0, 1.0);
     }
 }
 
@@ -609,11 +611,12 @@ pub(super) fn apply_mob_death_effects<H: EffectHost>(
     pos: [f64; 3],
     seed: &mut u64,
 ) {
-    let (has_oozing, has_weaving, has_wind) = {
+    let (dim, has_oozing, has_weaving, has_wind) = {
         let Some(si) = h.entities().slot_of(mob_eid) else { return };
         let Some(e) = h.entities().list.get(si) else { return };
         let Kind::Mob(m) = &e.kind else { return };
         (
+            e.dim,
             m.has_effect(EFF_OOZING),
             m.has_effect(EFF_WEAVING),
             m.has_effect(EFF_WIND_CHARGED),
@@ -628,7 +631,7 @@ pub(super) fn apply_mob_death_effects<H: EffectHost>(
             } else {
                 let mut nearby = 0i32;
                 for e in &h.entities().list {
-                    if !e.removed && e.eid != mob_eid && e.ty == slime_ty {
+                    if !e.removed && e.dim == dim && e.eid != mob_eid && e.ty == slime_ty {
                         if (e.pos[0] - pos[0]).abs() <= 2.5
                             && (e.pos[1] - pos[1]).abs() <= 2.5
                             && (e.pos[2] - pos[2]).abs() <= 2.5
@@ -643,7 +646,7 @@ pub(super) fn apply_mob_death_effects<H: EffectHost>(
                 (max_cram - nearby).clamp(0, 2)
             };
             for _ in 0..to_spawn {
-                let sid = h.spawn_mob_at(slime_ty, [pos[0], pos[1] + 0.5, pos[2]]);
+                let sid = h.spawn_mob_in_dim(dim, slime_ty, [pos[0], pos[1] + 0.5, pos[2]]);
                 if let Some(si) = h.entities().slot_of(sid) {
                     let yaw = rand_f64(*seed) as f32 * 360.0;
                     *seed = seed.wrapping_add(1);
@@ -671,14 +674,14 @@ pub(super) fn apply_mob_death_effects<H: EffectHost>(
                 let bx = ox + next_int(seed, 3) - 1;
                 let by = oy + next_int(seed, 3) - 1;
                 let bz = oz + next_int(seed, 3) - 1;
-                let cur = h.world_block(bx, by, bz);
-                let below = h.world_block(bx, by - 1, bz);
+                let cur = h.world_block_in(dim, bx, by, bz);
+                let below = h.world_block_in(dim, bx, by - 1, bz);
                 if lut.replaceable.get(cur as usize).copied().unwrap_or(false)
                     && lut.sturdy_below.get(below as usize).copied().unwrap_or(false)
                 {
                     let bp = BlockPos::new(bx, by, bz);
-                    h.set_block(bp, lut.cobweb_state);
-                    h.send_level_event_chunk(3018, bp, 0);
+                    h.set_block_in(dim, bp, lut.cobweb_state);
+                    h.send_level_event_chunk_in(dim, 3018, bp, 0);
                     placed += 1;
                 }
             }
@@ -690,7 +693,7 @@ pub(super) fn apply_mob_death_effects<H: EffectHost>(
         *seed = seed.wrapping_add(1);
         let p_rad = radius as f64;
         for pslot in 0..h.player_count() {
-            if let Some((_, ppos, _)) = h.player_info_for_potion(pslot) {
+            if let Some(ppos) = h.player_pos_in_dim_if_vulnerable(pslot, dim) {
                 let (dx, dy, dz) = (ppos[0] - pos[0], ppos[1] + 0.5 - pos[1], ppos[2] - pos[2]);
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                 if dist <= p_rad {
@@ -700,6 +703,6 @@ pub(super) fn apply_mob_death_effects<H: EffectHost>(
                 }
             }
         }
-        h.sound_near("minecraft:entity.breeze.wind_burst", 7, pos, 1.0, 1.0);
+        h.sound_near_dim(dim, "minecraft:entity.breeze.wind_burst", 7, pos, 1.0, 1.0);
     }
 }

@@ -18,7 +18,15 @@ pub(crate) fn setup(tag: &str) -> Game {
     rine_data::init();
     let dir = std::env::temp_dir().join(format!("rine-rs-{tag}-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    let config = Config { world_dir: dir.to_string_lossy().into_owned(), plugins_dir: dir.join("plugins").to_string_lossy().into_owned(), enable_command_block: true, ..Config::default() };
+    let config = Config {
+        world_dir: dir.to_string_lossy().into_owned(),
+        plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+        enable_command_block: true,
+        vanilla_vegetation: false,
+        generate_structures: false,
+        view_distance: 2,
+        ..Config::default()
+    };
     let (new_tx, new_rx) = crossbeam_channel::unbounded();
     let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
     let shared = Arc::new(Shared { config, online: AtomicUsize::new(0), new_players: new_tx, wake: wake_tx, config_frames: Vec::new() });

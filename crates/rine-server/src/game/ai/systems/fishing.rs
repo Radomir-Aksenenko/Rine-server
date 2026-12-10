@@ -3,12 +3,10 @@
 //! `EnchantmentHelper.enchantItem` for fishing treasure (`#minecraft:on_random_loot`).
 
 use super::EffectHost;
-use crate::components;
 use crate::game::entity::Kind;
 use crate::game::projectile::{FishingBobberState, FishingStepOut};
 use crate::out;
 use crate::stack::Stack;
-use rine_protocol::nbt::Tag;
 use rine_world::DimensionId;
 use std::sync::OnceLock;
 
@@ -90,112 +88,16 @@ const BIOMES: &[(&str, bool, f32, bool)] = &[
 struct BiomeInfo {
     precip: bool,
     temp: f32,
-    is_jungle: bool,
 }
 
-const NO_BIOME: BiomeInfo = BiomeInfo { precip: true, temp: 0.8, is_jungle: false };
-
-const MASK_BOW: u8 = 1 << 0;
-const MASK_FISHING: u8 = 1 << 1;
-const MASK_DURABILITY: u8 = 1 << 2;
-const MASK_VANISHING: u8 = 1 << 3;
-
-const EX_NONE: u8 = 0;
-const EX_ARMOR: u8 = 1;
-const EX_BOOTS: u8 = 2;
-const EX_DAMAGE: u8 = 3;
-const EX_MINING: u8 = 4;
-const EX_BOW: u8 = 5;
-const EX_RIPTIDE: u8 = 6;
-const EX_CROSSBOW: u8 = 7;
-
-struct EnchDef {
-    id: &'static str,
-    weight: i32,
-    max_level: i32,
-    min_base: i32,
-    min_step: i32,
-    max_base: i32,
-    max_step: i32,
-    exclusive: u8,
-    item_mask: u8,
-}
-
-/// All 40 `#minecraft:on_random_loot` enchantments from vanilla 26.3 datagen JSONs.
-const RANDOM_LOOT_ENCHANTS: &[EnchDef] = &[
-    EnchDef { id: "minecraft:protection", weight: 10, max_level: 4, min_base: 1, min_step: 11, max_base: 12, max_step: 11, exclusive: EX_ARMOR, item_mask: 0 },
-    EnchDef { id: "minecraft:fire_protection", weight: 5, max_level: 4, min_base: 10, min_step: 8, max_base: 18, max_step: 8, exclusive: EX_ARMOR, item_mask: 0 },
-    EnchDef { id: "minecraft:feather_falling", weight: 5, max_level: 4, min_base: 5, min_step: 6, max_base: 11, max_step: 6, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:blast_protection", weight: 2, max_level: 4, min_base: 5, min_step: 8, max_base: 13, max_step: 8, exclusive: EX_ARMOR, item_mask: 0 },
-    EnchDef { id: "minecraft:projectile_protection", weight: 5, max_level: 4, min_base: 3, min_step: 6, max_base: 9, max_step: 6, exclusive: EX_ARMOR, item_mask: 0 },
-    EnchDef { id: "minecraft:respiration", weight: 2, max_level: 3, min_base: 10, min_step: 10, max_base: 40, max_step: 10, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:aqua_affinity", weight: 2, max_level: 1, min_base: 1, min_step: 0, max_base: 41, max_step: 0, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:thorns", weight: 1, max_level: 3, min_base: 10, min_step: 20, max_base: 60, max_step: 20, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:depth_strider", weight: 2, max_level: 3, min_base: 10, min_step: 10, max_base: 25, max_step: 10, exclusive: EX_BOOTS, item_mask: 0 },
-    EnchDef { id: "minecraft:sharpness", weight: 10, max_level: 5, min_base: 1, min_step: 11, max_base: 21, max_step: 11, exclusive: EX_DAMAGE, item_mask: 0 },
-    EnchDef { id: "minecraft:smite", weight: 5, max_level: 5, min_base: 5, min_step: 8, max_base: 25, max_step: 8, exclusive: EX_DAMAGE, item_mask: 0 },
-    EnchDef { id: "minecraft:bane_of_arthropods", weight: 5, max_level: 5, min_base: 5, min_step: 8, max_base: 25, max_step: 8, exclusive: EX_DAMAGE, item_mask: 0 },
-    EnchDef { id: "minecraft:knockback", weight: 5, max_level: 2, min_base: 5, min_step: 20, max_base: 55, max_step: 20, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:fire_aspect", weight: 2, max_level: 2, min_base: 10, min_step: 20, max_base: 60, max_step: 20, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:looting", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:sweeping_edge", weight: 2, max_level: 3, min_base: 5, min_step: 9, max_base: 20, max_step: 9, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:efficiency", weight: 10, max_level: 5, min_base: 1, min_step: 10, max_base: 51, max_step: 10, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:silk_touch", weight: 1, max_level: 1, min_base: 15, min_step: 0, max_base: 65, max_step: 0, exclusive: EX_MINING, item_mask: 0 },
-    EnchDef { id: "minecraft:unbreaking", weight: 5, max_level: 3, min_base: 5, min_step: 8, max_base: 55, max_step: 8, exclusive: EX_NONE, item_mask: MASK_DURABILITY },
-    EnchDef { id: "minecraft:fortune", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, exclusive: EX_MINING, item_mask: 0 },
-    EnchDef { id: "minecraft:power", weight: 10, max_level: 5, min_base: 1, min_step: 10, max_base: 16, max_step: 10, exclusive: EX_NONE, item_mask: MASK_BOW },
-    EnchDef { id: "minecraft:punch", weight: 2, max_level: 2, min_base: 12, min_step: 20, max_base: 37, max_step: 20, exclusive: EX_NONE, item_mask: MASK_BOW },
-    EnchDef { id: "minecraft:flame", weight: 2, max_level: 1, min_base: 20, min_step: 0, max_base: 50, max_step: 0, exclusive: EX_NONE, item_mask: MASK_BOW },
-    EnchDef { id: "minecraft:infinity", weight: 1, max_level: 1, min_base: 20, min_step: 0, max_base: 50, max_step: 0, exclusive: EX_BOW, item_mask: MASK_BOW },
-    EnchDef { id: "minecraft:luck_of_the_sea", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, exclusive: EX_NONE, item_mask: MASK_FISHING },
-    EnchDef { id: "minecraft:lure", weight: 2, max_level: 3, min_base: 15, min_step: 9, max_base: 65, max_step: 9, exclusive: EX_NONE, item_mask: MASK_FISHING },
-    EnchDef { id: "minecraft:loyalty", weight: 5, max_level: 3, min_base: 12, min_step: 7, max_base: 50, max_step: 0, exclusive: EX_RIPTIDE, item_mask: 0 },
-    EnchDef { id: "minecraft:impaling", weight: 2, max_level: 5, min_base: 1, min_step: 8, max_base: 21, max_step: 8, exclusive: EX_DAMAGE, item_mask: 0 },
-    EnchDef { id: "minecraft:riptide", weight: 2, max_level: 3, min_base: 17, min_step: 7, max_base: 50, max_step: 0, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:channeling", weight: 1, max_level: 1, min_base: 25, min_step: 0, max_base: 50, max_step: 0, exclusive: EX_RIPTIDE, item_mask: 0 },
-    EnchDef { id: "minecraft:multishot", weight: 2, max_level: 1, min_base: 20, min_step: 0, max_base: 50, max_step: 0, exclusive: EX_CROSSBOW, item_mask: 0 },
-    EnchDef { id: "minecraft:quick_charge", weight: 5, max_level: 3, min_base: 12, min_step: 20, max_base: 50, max_step: 0, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:piercing", weight: 10, max_level: 4, min_base: 1, min_step: 10, max_base: 50, max_step: 0, exclusive: EX_CROSSBOW, item_mask: 0 },
-    EnchDef { id: "minecraft:density", weight: 5, max_level: 5, min_base: 5, min_step: 8, max_base: 25, max_step: 8, exclusive: EX_DAMAGE, item_mask: 0 },
-    EnchDef { id: "minecraft:breach", weight: 2, max_level: 4, min_base: 15, min_step: 9, max_base: 65, max_step: 9, exclusive: EX_DAMAGE, item_mask: 0 },
-    EnchDef { id: "minecraft:lunge", weight: 5, max_level: 3, min_base: 5, min_step: 8, max_base: 25, max_step: 8, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:binding_curse", weight: 1, max_level: 1, min_base: 25, min_step: 0, max_base: 50, max_step: 0, exclusive: EX_NONE, item_mask: 0 },
-    EnchDef { id: "minecraft:vanishing_curse", weight: 1, max_level: 1, min_base: 25, min_step: 0, max_base: 50, max_step: 0, exclusive: EX_NONE, item_mask: MASK_VANISHING },
-    EnchDef { id: "minecraft:frost_walker", weight: 2, max_level: 2, min_base: 10, min_step: 10, max_base: 25, max_step: 10, exclusive: EX_BOOTS, item_mask: 0 },
-    EnchDef { id: "minecraft:mending", weight: 2, max_level: 1, min_base: 25, min_step: 25, max_base: 75, max_step: 25, exclusive: EX_BOW, item_mask: MASK_DURABILITY },
-];
+const NO_BIOME: BiomeInfo = BiomeInfo { precip: true, temp: 0.8 };
 
 struct FishingLut {
     biomes: Vec<BiomeInfo>,
     particle_bubble: u32,
     particle_fishing: u32,
     particle_splash: u32,
-    cod: u32,
-    salmon: u32,
-    tropical_fish: u32,
-    pufferfish: u32,
-    lily_pad: u32,
-    leather_boots: u32,
-    leather: u32,
-    bone: u32,
-    potion: u32,
-    string: u32,
     fishing_rod: u32,
-    bowl: u32,
-    stick: u32,
-    ink_sac: u32,
-    tripwire_hook: u32,
-    rotten_flesh: u32,
-    bamboo: u32,
-    name_tag: u32,
-    saddle: u32,
-    bow: u32,
-    book: u32,
-    enchanted_book: u32,
-    nautilus_shell: u32,
-    leather_boots_max_dmg: i32,
-    fishing_rod_max_dmg: i32,
-    bow_max_dmg: i32,
 }
 
 fn lut() -> &'static FishingLut {
@@ -204,76 +106,24 @@ fn lut() -> &'static FishingLut {
         let d = rine_data::get();
         let biome_reg = d.registries.synced("minecraft:worldgen/biome");
         let mut biomes = vec![NO_BIOME; biome_reg.entries.len().max(1)];
-        for &(name, precip, temp, is_jungle) in BIOMES {
+        for &(name, precip, temp, _is_jungle) in BIOMES {
             let full = format!("minecraft:{name}");
             if let Some(id) = biome_reg.id(&full) {
                 if let Some(slot) = biomes.get_mut(id as usize) {
-                    *slot = BiomeInfo { precip, temp, is_jungle };
+                    *slot = BiomeInfo { precip, temp };
                 }
             }
         }
         let item = |name: &str| d.items.by_name(name).map_or(0, |i| i.id);
-        let max_dmg = |id: u32| d.items.get(id).map_or(0, |i| i.max_damage);
         let pid = |name: &str| d.registries.id("minecraft:particle_type", name).unwrap_or(0);
-        let leather_boots = item("minecraft:leather_boots");
-        let fishing_rod = item("minecraft:fishing_rod");
-        let bow = item("minecraft:bow");
         FishingLut {
             biomes,
             particle_bubble: pid("minecraft:bubble"),
             particle_fishing: pid("minecraft:fishing"),
             particle_splash: pid("minecraft:splash"),
-            cod: item("minecraft:cod"),
-            salmon: item("minecraft:salmon"),
-            tropical_fish: item("minecraft:tropical_fish"),
-            pufferfish: item("minecraft:pufferfish"),
-            lily_pad: item("minecraft:lily_pad"),
-            leather_boots,
-            leather: item("minecraft:leather"),
-            bone: item("minecraft:bone"),
-            potion: item("minecraft:potion"),
-            string: item("minecraft:string"),
-            fishing_rod,
-            bowl: item("minecraft:bowl"),
-            stick: item("minecraft:stick"),
-            ink_sac: item("minecraft:ink_sac"),
-            tripwire_hook: item("minecraft:tripwire_hook"),
-            rotten_flesh: item("minecraft:rotten_flesh"),
-            bamboo: item("minecraft:bamboo"),
-            name_tag: item("minecraft:name_tag"),
-            saddle: item("minecraft:saddle"),
-            bow,
-            book: item("minecraft:book"),
-            enchanted_book: item("minecraft:enchanted_book"),
-            nautilus_shell: item("minecraft:nautilus_shell"),
-            leather_boots_max_dmg: max_dmg(leather_boots),
-            fishing_rod_max_dmg: max_dmg(fishing_rod),
-            bow_max_dmg: max_dmg(bow),
+            fishing_rod: item("minecraft:fishing_rod"),
         }
     })
-}
-
-#[inline]
-fn next_u64(state: &mut u64) -> u64 {
-    let mut z = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    *state = z;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-#[inline]
-fn next_f32(state: &mut u64) -> f32 {
-    ((next_u64(state) >> 40) as f32) / ((1u32 << 24) as f32)
-}
-
-#[inline]
-fn next_int(state: &mut u64, bound: i32) -> i32 {
-    if bound <= 0 {
-        0
-    } else {
-        ((next_u64(state) >> 32) % (bound as u64)) as i32
-    }
 }
 
 /// Vanilla `Level.isRainingAt`: rain falls as rain (not snow) at `(biome_id, y)` when sky is visible.
@@ -293,106 +143,6 @@ pub fn is_raining_at(global_rain: bool, biome_id: u8, y: i32, can_see_sky: bool)
     temp >= 0.15
 }
 
-/// Vanilla `EnchantmentHelper.enchantItem` for `enchant_with_levels(30)` on `bow`, `fishing_rod`, or `book`.
-fn enchant_treasure(stack: &mut Stack, is_bow: bool, is_rod: bool, is_book: bool, rng: &mut u64) {
-    let l = lut();
-    // enchantable == 1 for bow, fishing_rod, book -> + 1 + nextInt(1) + nextInt(1) == +1
-    let mut cost = 31_i32;
-    let span = (next_f32(rng) + next_f32(rng) - 1.0) * 0.15;
-    cost = ((cost as f32) + (cost as f32) * span).round().max(1.0) as i32;
-
-    let item_mask = if is_bow {
-        MASK_BOW | MASK_DURABILITY | MASK_VANISHING
-    } else if is_rod {
-        MASK_FISHING | MASK_DURABILITY | MASK_VANISHING
-    } else {
-        0xFF
-    };
-
-    let mut cands: [(usize, i32, i32, u8); 40] = [(0, 0, 0, 0); 40];
-    let mut n = 0usize;
-    for (idx, e) in RANDOM_LOOT_ENCHANTS.iter().enumerate() {
-        if !is_book && (e.item_mask & item_mask) == 0 {
-            continue;
-        }
-        for lvl in (1..=e.max_level).rev() {
-            let min_c = e.min_base + (lvl - 1) * e.min_step;
-            let max_c = e.max_base + (lvl - 1) * e.max_step;
-            if cost >= min_c && cost <= max_c {
-                cands[n] = (idx, lvl, e.weight, e.exclusive);
-                n += 1;
-                break;
-            }
-        }
-    }
-    if n == 0 {
-        return;
-    }
-
-    let mut chosen: [(usize, i32); 8] = [(0, 0); 8];
-    let mut c_len = 0usize;
-
-    let pick_weighted = |cands: &[(usize, i32, i32, u8)], count: usize, rng: &mut u64| -> Option<(usize, i32, u8)> {
-        let total_w: i32 = cands[..count].iter().map(|c| c.2).sum();
-        if total_w <= 0 {
-            return None;
-        }
-        let mut roll = next_int(rng, total_w);
-        for &(idx, lvl, w, ex) in &cands[..count] {
-            roll -= w;
-            if roll < 0 {
-                return Some((idx, lvl, ex));
-            }
-        }
-        None
-    };
-
-    let Some((first_idx, first_lvl, mut last_ex)) = pick_weighted(&cands, n, rng) else {
-        return;
-    };
-    chosen[c_len] = (first_idx, first_lvl);
-    c_len += 1;
-
-    while next_int(rng, 50) <= cost && c_len < chosen.len() {
-        let last_idx = chosen[c_len - 1].0;
-        let mut write = 0usize;
-        for read in 0..n {
-            let (idx, lvl, w, ex) = cands[read];
-            let compat = idx != last_idx && (last_ex == EX_NONE || ex != last_ex);
-            if compat {
-                cands[write] = (idx, lvl, w, ex);
-                write += 1;
-            }
-        }
-        n = write;
-        if n == 0 {
-            break;
-        }
-        let Some((idx, lvl, ex)) = pick_weighted(&cands, n, rng) else {
-            break;
-        };
-        chosen[c_len] = (idx, lvl);
-        c_len += 1;
-        last_ex = ex;
-        cost /= 2;
-    }
-
-    let c = components::ids();
-    let comp_id = if is_book {
-        if l.enchanted_book != 0 {
-            stack.item = l.enchanted_book;
-        }
-        c.stored_enchantments
-    } else {
-        c.enchantments
-    };
-    let mut map = Tag::compound();
-    for &(idx, lvl) in &chosen[..c_len] {
-        map = map.with(RANDOM_LOOT_ENCHANTS[idx].id, Tag::Int(lvl));
-    }
-    stack.set_component_nbt(comp_id, map);
-}
-
 /// Evaluates vanilla `minecraft:gameplay/fishing` loot table (`fish`, `junk`, `treasure`)
 /// via the unified Vanilla 26.3 `components::loot_catalog` engine.
 pub fn roll_fishing_loot(luck: i32, open_water: bool, biome_id: u8, seed: u64) -> Stack {
@@ -407,105 +157,6 @@ pub fn roll_fishing_loot(luck: i32, open_water: bool, biome_id: u8, seed: u64) -
         .next()
         .map(crate::game::loot::template_to_stack)
         .unwrap_or(Stack::EMPTY)
-}
-
-fn roll_fish(l: &FishingLut, rng: &mut u64) -> Stack {
-    let r = next_int(rng, 100);
-    let id = if r < 60 {
-        l.cod
-    } else if r < 85 {
-        l.salmon
-    } else if r < 87 {
-        l.tropical_fish
-    } else {
-        l.pufferfish
-    };
-    if id == 0 { Stack::EMPTY } else { Stack::new(id, 1) }
-}
-
-fn roll_junk(l: &FishingLut, biome_id: u8, rng: &mut u64) -> Stack {
-    let is_jungle = l.biomes.get(biome_id as usize).is_some_and(|b| b.is_jungle);
-    let total = 100 + if is_jungle { 10 } else { 0 };
-    let mut r = next_int(rng, total);
-    let entries: [(u32, i32); 13] = [
-        (l.lily_pad, 17),
-        (l.leather_boots, 10),
-        (l.leather, 10),
-        (l.bone, 10),
-        (l.potion, 10),
-        (l.string, 5),
-        (l.fishing_rod, 2),
-        (l.bowl, 10),
-        (l.stick, 5),
-        (l.ink_sac, 1),
-        (l.tripwire_hook, 10),
-        (l.rotten_flesh, 10),
-        (l.bamboo, if is_jungle { 10 } else { 0 }),
-    ];
-    for (idx, &(id, w)) in entries.iter().enumerate() {
-        if w <= 0 {
-            continue;
-        }
-        if r < w {
-            if id == 0 {
-                return Stack::EMPTY;
-            }
-            let mut st = Stack::new(id, if idx == 9 { 10 } else { 1 });
-            if idx == 1 && l.leather_boots_max_dmg > 0 {
-                let frac = 1.0 - next_f32(rng) * 0.9;
-                st.damage = (frac * l.leather_boots_max_dmg as f32).floor().clamp(0.0, u16::MAX as f32) as u16;
-            } else if idx == 6 && l.fishing_rod_max_dmg > 0 {
-                let frac = 1.0 - next_f32(rng) * 0.9;
-                st.damage = (frac * l.fishing_rod_max_dmg as f32).floor().clamp(0.0, u16::MAX as f32) as u16;
-            } else if idx == 4 {
-                let c = components::ids();
-                st.set_component_nbt(c.potion_contents, Tag::compound().with("potion", Tag::String("minecraft:water".to_string())));
-            }
-            return st;
-        }
-        r -= w;
-    }
-    Stack::EMPTY
-}
-
-fn roll_treasure(l: &FishingLut, rng: &mut u64) -> Stack {
-    match next_int(rng, 6) {
-        0 => if l.name_tag != 0 { Stack::new(l.name_tag, 1) } else { Stack::EMPTY },
-        1 => if l.saddle != 0 { Stack::new(l.saddle, 1) } else { Stack::EMPTY },
-        2 => {
-            if l.bow == 0 {
-                return Stack::EMPTY;
-            }
-            let mut st = Stack::new(l.bow, 1);
-            if l.bow_max_dmg > 0 {
-                let frac = 1.0 - next_f32(rng) * 0.25;
-                st.damage = (frac * l.bow_max_dmg as f32).floor().clamp(0.0, u16::MAX as f32) as u16;
-            }
-            enchant_treasure(&mut st, true, false, false, rng);
-            st
-        }
-        3 => {
-            if l.fishing_rod == 0 {
-                return Stack::EMPTY;
-            }
-            let mut st = Stack::new(l.fishing_rod, 1);
-            if l.fishing_rod_max_dmg > 0 {
-                let frac = 1.0 - next_f32(rng) * 0.25;
-                st.damage = (frac * l.fishing_rod_max_dmg as f32).floor().clamp(0.0, u16::MAX as f32) as u16;
-            }
-            enchant_treasure(&mut st, false, true, false, rng);
-            st
-        }
-        4 => {
-            if l.book == 0 {
-                return Stack::EMPTY;
-            }
-            let mut st = Stack::new(l.book, 1);
-            enchant_treasure(&mut st, false, false, true, rng);
-            st
-        }
-        _ => if l.nautilus_shell != 0 { Stack::new(l.nautilus_shell, 1) } else { Stack::EMPTY },
-    }
 }
 
 /// Collects live `ItemEntity` snapshots only when a non-bobbing `FishingBobber` needs them.
@@ -599,10 +250,10 @@ pub fn step_bobber_ent(
         &mut fw,
         |s, v, mt, skip| {
             let mut best: Option<(i32, f64)> = player_idx
-                .raycast_player(s, v, mt, skip, crate::game::projectile::ray_aabb_t)
+                .raycast_player(edim, s, v, mt, skip, crate::game::projectile::ray_aabb_t)
                 .and_then(|(ps, t)| player_idx.by_slot(ps).map(|p| (p.eid, t)));
             let cur_mt = best.map_or(mt, |(_, t)| t);
-            if let Some((_, meid, t)) = spatial_grid.raycast_mob(s, v, cur_mt, skip, crate::game::projectile::ray_aabb_t) {
+            if let Some((_, meid, t)) = spatial_grid.raycast_mob(edim, s, v, cur_mt, skip, crate::game::projectile::ray_aabb_t) {
                 if best.is_none_or(|(_, bt)| t < bt) {
                     best = Some((meid, t));
                 }
@@ -677,8 +328,8 @@ pub fn apply_fishing_tick<H: EffectHost>(h: &mut H, eid: i32, owner_eid: i32, st
         }
     }
     if let Some(pitch) = step.splash_sound_pitch {
-        if let Some(bpos) = h.entities().get(eid).map(|e| e.pos) {
-            h.sound_near("minecraft:entity.fishing_bobber.splash", 6, bpos, 0.25, pitch);
+        if let Some((bdim, bpos)) = h.entities().get(eid).map(|e| (e.dim, e.pos)) {
+            h.sound_near_dim(bdim, "minecraft:entity.fishing_bobber.splash", 6, bpos, 0.25, pitch);
         }
     }
     if step.particle_count > 0 {
@@ -917,36 +568,43 @@ mod tests {
     #[test]
     fn fishing_loot_tables_and_luck_treasure_gating() {
         rine_data::init();
-        let l = lut();
+        let d = rine_data::get();
+        let item = |name: &str| d.items.by_name(name).map_or(0, |i| i.id);
+        let name_tag = item("minecraft:name_tag");
+        let saddle = item("minecraft:saddle");
+        let nautilus_shell = item("minecraft:nautilus_shell");
+        let enchanted_book = item("minecraft:enchanted_book");
+        let bow = item("minecraft:bow");
+        let fishing_rod = item("minecraft:fishing_rod");
+        let bamboo_id = item("minecraft:bamboo");
         let mut open_treasures = 0usize;
         let mut closed_treasures = 0usize;
         let mut saw_enchanted_treasure = false;
         let mut saw_bamboo_jungle = false;
         let mut saw_bamboo_plains = false;
 
-        let bamboo_id = l.bamboo;
-        let plains_id = rine_data::get().registries.synced("minecraft:worldgen/biome").id("minecraft:plains").unwrap_or(0) as u8;
-        let jungle_id = rine_data::get().registries.synced("minecraft:worldgen/biome").id("minecraft:jungle").unwrap_or(0) as u8;
+        let plains_id = d.registries.synced("minecraft:worldgen/biome").id("minecraft:plains").unwrap_or(0) as u8;
+        let jungle_id = d.registries.synced("minecraft:worldgen/biome").id("minecraft:jungle").unwrap_or(0) as u8;
 
         for seed in 1..=600u64 {
             let st_open = roll_fishing_loot(3, true, plains_id, seed);
             assert!(!st_open.is_empty());
-            if st_open.item == l.name_tag
-                || st_open.item == l.saddle
-                || st_open.item == l.nautilus_shell
-                || st_open.item == l.enchanted_book
-                || st_open.item == l.bow
-                || st_open.item == l.fishing_rod
+            if st_open.item == name_tag
+                || st_open.item == saddle
+                || st_open.item == nautilus_shell
+                || st_open.item == enchanted_book
+                || st_open.item == bow
+                || st_open.item == fishing_rod
             {
-                if st_open.item == l.enchanted_book {
-                    assert!(st_open.component_nbt(components::ids().stored_enchantments).is_some());
+                if st_open.item == enchanted_book {
+                    assert!(st_open.component_nbt(crate::components::ids().stored_enchantments).is_some());
                     saw_enchanted_treasure = true;
                 }
-                if st_open.item == l.bow {
-                    assert!(st_open.component_nbt(components::ids().enchantments).is_some());
+                if st_open.item == bow {
+                    assert!(st_open.component_nbt(crate::components::ids().enchantments).is_some());
                     saw_enchanted_treasure = true;
                 }
-                if st_open.item != l.fishing_rod || st_open.component_nbt(components::ids().enchantments).is_some() {
+                if st_open.item != fishing_rod || st_open.component_nbt(crate::components::ids().enchantments).is_some() {
                     open_treasures += 1;
                 }
             }
@@ -955,11 +613,11 @@ mod tests {
             }
 
             let st_closed = roll_fishing_loot(3, false, jungle_id, seed);
-            if st_closed.item == l.name_tag
-                || st_closed.item == l.saddle
-                || st_closed.item == l.nautilus_shell
-                || st_closed.item == l.enchanted_book
-                || st_closed.item == l.bow
+            if st_closed.item == name_tag
+                || st_closed.item == saddle
+                || st_closed.item == nautilus_shell
+                || st_closed.item == enchanted_book
+                || st_closed.item == bow
             {
                 closed_treasures += 1;
             }

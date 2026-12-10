@@ -351,3 +351,516 @@ fn bench_multidim_throughput() {
     let flat_pipe = Pipeline::for_flat(seed, flat_spec, true, None).unwrap();
     bench_pipe("flat classic+villages", &flat_pipe, &grid_32);
 }
+
+#[test]
+fn nether_3x3_pipeline_parity_and_structures() {
+    let seed = 1592598566i64;
+    let pipe_a = Pipeline::vanilla(Arc::new(Overworld::nether(seed))).expect("nether pipeline a");
+    assert!(
+        pipe_a.skipped().is_empty(),
+        "nether pipeline should have 0 skipped features, got: {:?}",
+        pipe_a.skipped()
+    );
+
+    let mut seen_blocks = std::collections::HashSet::new();
+    let mut chunks_a = Vec::new();
+    for cz in -1..=1 {
+        for cx in -1..=1 {
+            let full = pipe_a.full_chunk(cx, cz);
+            assert_eq!(full.blocks.min_y, 0);
+            assert_eq!(full.blocks.height, 256);
+            for &id in &full.blocks.blocks {
+                let name = full.blocks.palette[id as usize].split('[').next().unwrap_or("");
+                seen_blocks.insert(name.to_owned());
+            }
+            chunks_a.push((cx, cz, full));
+        }
+    }
+    assert!(seen_blocks.contains("minecraft:netherrack"), "nether should have netherrack");
+    assert!(seen_blocks.contains("minecraft:lava"), "nether should have lava");
+    assert!(
+        seen_blocks.contains("minecraft:nether_quartz_ore")
+            || seen_blocks.contains("minecraft:nether_gold_ore")
+            || seen_blocks.contains("minecraft:glowstone")
+            || seen_blocks.contains("minecraft:basalt")
+            || seen_blocks.contains("minecraft:soul_sand")
+            || seen_blocks.contains("minecraft:crimson_nylium")
+            || seen_blocks.contains("minecraft:warped_nylium"),
+        "nether 3x3 decoration should place vanilla features/ores, saw: {:?}",
+        seen_blocks
+    );
+
+    // Determinism: fresh pipeline with same request order produces byte-for-byte identical chunks.
+    let pipe_b = Pipeline::vanilla(Arc::new(Overworld::nether(seed))).expect("nether pipeline b");
+    for (cx, cz, fa) in &chunks_a {
+        let fb = pipe_b.full_chunk(*cx, *cz);
+        assert_eq!(fa.blocks.palette, fb.blocks.palette, "nether ({cx},{cz}) palette determinism");
+        assert_eq!(fa.blocks.blocks, fb.blocks.blocks, "nether ({cx},{cz}) blocks determinism");
+        assert_eq!(fa.block_entities.len(), fb.block_entities.len(), "nether ({cx},{cz}) block_entities determinism");
+        assert_eq!(fa.entities.len(), fb.entities.len(), "nether ({cx},{cz}) entities determinism");
+    }
+
+    // Structures: locate_structure finds fortress and bastion_remnant, and generating places structure blocks.
+    let (fort_id, (fx, _fy, fz)) = pipe_a
+        .locate_structure(&["minecraft:fortress".to_string()], (0, 64, 0), 100)
+        .expect("locate minecraft:fortress in nether");
+    assert_eq!(fort_id, "minecraft:fortress");
+    let fcx = fx >> 4;
+    let fcz = fz >> 4;
+    let mut found_fortress_block = false;
+    'fort: for dz in -1..=1 {
+        for dx in -1..=1 {
+            let fc = pipe_a.full_chunk(fcx + dx, fcz + dz);
+            if fc.blocks.palette.iter().any(|s| s.starts_with("minecraft:nether_bricks")) {
+                found_fortress_block = true;
+                break 'fort;
+            }
+        }
+    }
+    assert!(found_fortress_block, "located fortress near ({fx},{fz}) should place nether_bricks");
+
+    let (bast_id, (bx, _by, bz)) = pipe_a
+        .locate_structure(&["minecraft:bastion_remnant".to_string()], (0, 64, 0), 100)
+        .expect("locate minecraft:bastion_remnant in nether");
+    assert_eq!(bast_id, "minecraft:bastion_remnant");
+    let bcx = bx >> 4;
+    let bcz = bz >> 4;
+    let mut found_bastion_block = false;
+    'bast: for dz in -1..=1 {
+        for dx in -1..=1 {
+            let bc = pipe_a.full_chunk(bcx + dx, bcz + dz);
+            if bc.blocks.palette.iter().any(|s| {
+                s.starts_with("minecraft:polished_blackstone_bricks")
+                    || s.starts_with("minecraft:blackstone")
+                    || s.starts_with("minecraft:gilded_blackstone")
+            }) {
+                found_bastion_block = true;
+                break 'bast;
+            }
+        }
+    }
+    assert!(found_bastion_block, "located bastion_remnant near ({bx},{bz}) should place blackstone blocks");
+}
+
+#[test]
+fn end_3x3_pipeline_parity_and_structures() {
+    let seed = 1592598566i64;
+    let pipe_a = Pipeline::vanilla(Arc::new(Overworld::the_end(seed))).expect("end pipeline a");
+    assert!(
+        pipe_a.skipped().is_empty(),
+        "end pipeline should have 0 skipped features, got: {:?}",
+        pipe_a.skipped()
+    );
+
+    // Main island: check obsidian pillars (end_spike) and end_stone.
+    let mut main_blocks = std::collections::HashSet::new();
+    let mut main_chunks = Vec::new();
+    for cz in -3..=3 {
+        for cx in -3..=3 {
+            let full = pipe_a.full_chunk(cx, cz);
+            assert_eq!(full.blocks.min_y, 0);
+            assert_eq!(full.blocks.height, 256);
+            for &id in &full.blocks.blocks {
+                let name = full.blocks.palette[id as usize].split('[').next().unwrap_or("");
+                main_blocks.insert(name.to_owned());
+            }
+            if (-1..=1).contains(&cx) && (-1..=1).contains(&cz) {
+                main_chunks.push((cx, cz, full));
+            }
+        }
+    }
+    assert!(main_blocks.contains("minecraft:end_stone"), "end main island should have end_stone");
+    assert!(main_blocks.contains("minecraft:obsidian"), "end main island should have obsidian pillars (end_spike)");
+
+    // Void ring chunk should be empty air.
+    let void_chunk = pipe_a.full_chunk(15, 0);
+    assert!(
+        void_chunk.blocks.blocks.iter().all(|&id| void_chunk.blocks.palette[id as usize] == "minecraft:air"),
+        "end void ring (15,0) should be air"
+    );
+
+    // Determinism on fresh pipeline.
+    let pipe_b = Pipeline::vanilla(Arc::new(Overworld::the_end(seed))).expect("end pipeline b");
+    for (cx, cz, fa) in &main_chunks {
+        let fb = pipe_b.full_chunk(*cx, *cz);
+        assert_eq!(fa.blocks.palette, fb.blocks.palette, "end ({cx},{cz}) palette determinism");
+        assert_eq!(fa.blocks.blocks, fb.blocks.blocks, "end ({cx},{cz}) blocks determinism");
+    }
+
+    // Outer islands: locate end_city and verify purpur/end_stone_bricks placement.
+    let (city_id, (ex, _ey, ez)) = pipe_a
+        .locate_structure(&["minecraft:end_city".to_string()], (1200, 64, 0), 100)
+        .expect("locate minecraft:end_city in the end");
+    assert_eq!(city_id, "minecraft:end_city");
+    let ecx = ex >> 4;
+    let ecz = ez >> 4;
+    let mut found_city_block = false;
+    'city: for dz in -1..=1 {
+        for dx in -1..=1 {
+            let ec = pipe_a.full_chunk(ecx + dx, ecz + dz);
+            if ec.blocks.palette.iter().any(|s| {
+                s.starts_with("minecraft:purpur_block")
+                    || s.starts_with("minecraft:end_stone_bricks")
+                    || s.starts_with("minecraft:purpur_pillar")
+            }) {
+                found_city_block = true;
+                break 'city;
+            }
+        }
+    }
+    assert!(found_city_block, "located end_city near ({ex},{ez}) should place purpur/end_stone_bricks");
+}
+
+#[derive(serde::Deserialize)]
+struct MultiDimStructureGolden {
+    nether: DimStructureGolden,
+    end: DimStructureGolden,
+}
+
+#[derive(serde::Deserialize)]
+struct DimStructureGolden {
+    placements: std::collections::BTreeMap<String, Vec<[i32; 2]>>,
+    #[serde(default)]
+    nether_complexes_starts: Vec<StartRecord>,
+    #[serde(default)]
+    end_cities_starts: Vec<StartRecord>,
+}
+
+#[derive(serde::Deserialize)]
+struct StartRecord {
+    cx: i32,
+    cz: i32,
+    structure: Option<String>,
+    pieces: Vec<[i32; 6]>,
+}
+
+#[test]
+fn nether_and_end_structures_match_vanilla_26_3_golden() {
+    use rine_worldgen::structure::engine::StructureEngine;
+    use rine_worldgen::structure::placement::{all_structure_sets, PlacementKind};
+
+    let golden_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/noise-golden/multidim_structure_golden.json");
+    let raw = std::fs::read_to_string(&golden_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", golden_path.display()));
+    let golden: std::collections::BTreeMap<String, MultiDimStructureGolden> =
+        serde_json::from_str(&raw).expect("valid multidim_structure_golden.json");
+
+    let sets = all_structure_sets();
+    let mut mismatches: Vec<String> = Vec::new();
+    let mut checked_starts = 0usize;
+    let mut checked_pieces = 0usize;
+
+    for (seed_str, dim_data) in &golden {
+        let seed: i64 = seed_str.parse().expect("seed i64");
+
+        // --- Nether ---
+        let nether_ow = Overworld::nether(seed);
+        let nether_engine = StructureEngine::for_overworld(&nether_ow);
+        let nether_pl = nether_engine.placement();
+        let mut active_nether: Vec<String> = nether_pl
+            .active_sets()
+            .iter()
+            .map(|&idx| sets[idx].id.clone())
+            .collect();
+        active_nether.sort();
+        let expected_nether: Vec<String> = dim_data.nether.placements.keys().cloned().collect();
+        if active_nether != expected_nether {
+            mismatches.push(format!(
+                "nether seed={seed}: active sets actual={active_nether:?} expected={expected_nether:?}"
+            ));
+        }
+
+        for (set_id, expected_positions) in &dim_data.nether.placements {
+            let set_idx = sets.iter().position(|s| &s.id == set_id).expect("set in bundle");
+            if let PlacementKind::RandomSpread { .. } = sets[set_idx].placement.kind {
+                let mut actual = Vec::new();
+                for cx in -64..=64 {
+                    for cz in -64..=64 {
+                        if nether_pl.is_structure_chunk(set_idx, cx, cz) {
+                            actual.push([cx, cz]);
+                        }
+                    }
+                }
+                if &actual != expected_positions {
+                    mismatches.push(format!(
+                        "nether seed={seed} placement {set_id}: actual_len={} expected_len={}",
+                        actual.len(),
+                        expected_positions.len()
+                    ));
+                }
+            }
+        }
+
+        let complexes_idx = sets
+            .iter()
+            .position(|s| s.id == "minecraft:nether_complexes")
+            .expect("nether_complexes set");
+        for rec in &dim_data.nether.nether_complexes_starts {
+            checked_starts += 1;
+            let got = nether_engine.start_at(&nether_ow, complexes_idx, rec.cx, rec.cz);
+            let got_id = got.as_ref().map(|s| s.structure_id.clone());
+            if got_id != rec.structure {
+                mismatches.push(format!(
+                    "nether seed={seed} ({},{}): structure actual={got_id:?} expected={:?}",
+                    rec.cx, rec.cz, rec.structure
+                ));
+                continue;
+            }
+            if let Some(start) = got {
+                let got_boxes: Vec<[i32; 6]> = start
+                    .pieces
+                    .iter()
+                    .map(|p| {
+                        let bb = p.bounding_box();
+                        [bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.max_y, bb.max_z]
+                    })
+                    .collect();
+                checked_pieces += rec.pieces.len();
+                if got_boxes != rec.pieces {
+                    let first_diff = (0..got_boxes.len().max(rec.pieces.len()))
+                        .find(|&i| got_boxes.get(i) != rec.pieces.get(i))
+                        .map(|i| format!("first diff @ piece {i}: actual={:?} expected={:?}", got_boxes.get(i), rec.pieces.get(i)))
+                        .unwrap_or_default();
+                    mismatches.push(format!(
+                        "nether seed={seed} ({},{}) {}: pieces actual_len={} expected_len={} ({first_diff})",
+                        rec.cx,
+                        rec.cz,
+                        start.structure_id,
+                        got_boxes.len(),
+                        rec.pieces.len()
+                    ));
+                }
+            }
+        }
+
+        // --- The End ---
+        let end_ow = Overworld::the_end(seed);
+        let end_engine = StructureEngine::for_overworld(&end_ow);
+        let end_pl = end_engine.placement();
+        let mut active_end: Vec<String> = end_pl
+            .active_sets()
+            .iter()
+            .map(|&idx| sets[idx].id.clone())
+            .collect();
+        active_end.sort();
+        let expected_end: Vec<String> = dim_data.end.placements.keys().cloned().collect();
+        if active_end != expected_end {
+            mismatches.push(format!(
+                "end seed={seed}: active sets actual={active_end:?} expected={expected_end:?}"
+            ));
+        }
+
+        for (set_id, expected_positions) in &dim_data.end.placements {
+            let set_idx = sets.iter().position(|s| &s.id == set_id).expect("set in bundle");
+            if let PlacementKind::RandomSpread { .. } = sets[set_idx].placement.kind {
+                let mut actual = Vec::new();
+                for cx in 64..=128 {
+                    for cz in -64..=64 {
+                        if end_pl.is_structure_chunk(set_idx, cx, cz) {
+                            actual.push([cx, cz]);
+                        }
+                    }
+                }
+                if &actual != expected_positions {
+                    mismatches.push(format!(
+                        "end seed={seed} placement {set_id}: actual_len={} expected_len={}",
+                        actual.len(),
+                        expected_positions.len()
+                    ));
+                }
+            }
+        }
+
+        let end_city_idx = sets
+            .iter()
+            .position(|s| s.id == "minecraft:end_cities")
+            .expect("end_cities set");
+        for rec in &dim_data.end.end_cities_starts {
+            checked_starts += 1;
+            let got = end_engine.start_at(&end_ow, end_city_idx, rec.cx, rec.cz);
+            let got_id = got.as_ref().map(|s| s.structure_id.clone());
+            if got_id != rec.structure {
+                mismatches.push(format!(
+                    "end seed={seed} ({},{}): structure actual={got_id:?} expected={:?}",
+                    rec.cx, rec.cz, rec.structure
+                ));
+                continue;
+            }
+            if let Some(start) = got {
+                let got_boxes: Vec<[i32; 6]> = start
+                    .pieces
+                    .iter()
+                    .map(|p| {
+                        let bb = p.bounding_box();
+                        [bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.max_y, bb.max_z]
+                    })
+                    .collect();
+                checked_pieces += rec.pieces.len();
+                if got_boxes != rec.pieces {
+                    let first_diff = (0..got_boxes.len().max(rec.pieces.len()))
+                        .find(|&i| got_boxes.get(i) != rec.pieces.get(i))
+                        .map(|i| format!("first diff @ piece {i}: actual={:?} expected={:?}", got_boxes.get(i), rec.pieces.get(i)))
+                        .unwrap_or_default();
+                    mismatches.push(format!(
+                        "end seed={seed} ({},{}) {}: pieces actual_len={} expected_len={} ({first_diff})",
+                        rec.cx,
+                        rec.cz,
+                        start.structure_id,
+                        got_boxes.len(),
+                        rec.pieces.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "multidim_structure_golden: checked {checked_starts} starts ({checked_pieces} pieces), mismatches={}",
+        mismatches.len()
+    );
+    assert!(
+        mismatches.is_empty(),
+        "Vanilla 26.3 Nether/End structure parity mismatches:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+struct LeCursor<'a>(&'a [u8]);
+
+impl<'a> LeCursor<'a> {
+    fn u16(&mut self) -> u16 {
+        let v = u16::from_le_bytes([self.0[0], self.0[1]]);
+        self.0 = &self.0[2..];
+        v
+    }
+    fn u32(&mut self) -> u32 {
+        let v = u32::from_le_bytes([self.0[0], self.0[1], self.0[2], self.0[3]]);
+        self.0 = &self.0[4..];
+        v
+    }
+    fn i32(&mut self) -> i32 {
+        self.u32() as i32
+    }
+    fn i64(&mut self) -> i64 {
+        let v = i64::from_le_bytes(self.0[..8].try_into().unwrap());
+        self.0 = &self.0[8..];
+        v
+    }
+    fn string(&mut self) -> String {
+        let n = self.u16() as usize;
+        let s = std::str::from_utf8(&self.0[..n]).unwrap().to_owned();
+        self.0 = &self.0[n..];
+        s
+    }
+}
+
+/// Resolve a block state string to its canonical vanilla 26.3 state ID via `rine_data`.
+/// Vanilla 26.3 MCA omits default properties (e.g. `minecraft:lava` == `minecraft:lava[level=0]`),
+/// so comparing via `rine_data` state IDs compares exact block + every property value.
+fn canonical_state_id(blocks: &rine_data::blocks::Blocks, s: &str) -> u16 {
+    if let Some((name, rest)) = s.split_once('[') {
+        let mut id = blocks.default_state(name);
+        let inner = rest.trim_end_matches(']');
+        for kv in inner.split(',').filter(|p| !p.is_empty()) {
+            if let Some((k, v)) = kv.split_once('=') {
+                if let Some(next) = blocks.with_prop(id, k, v) {
+                    id = next;
+                }
+            }
+        }
+        id
+    } else {
+        blocks.default_state(s)
+    }
+}
+
+#[test]
+fn nether_and_end_full_decoration_and_structures_match_vanilla_26_3() {
+    let blocks_data = &rine_data::init().blocks;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/multidim_full_golden.bin");
+    let data = std::fs::read(&path).expect("tests/multidim_full_golden.bin present");
+    let mut cur = LeCursor(&data);
+    let magic = cur.u32();
+    assert_eq!(magic, 0x4D44_4647, "bad magic in multidim_full_golden.bin");
+    let seed = cur.i64();
+    let dim_count = cur.u32() as usize;
+
+    let mut total_blocks = 0usize;
+    let mut failures = Vec::new();
+
+    for _ in 0..dim_count {
+        let dim_name = cur.string();
+        let min_y = cur.i32();
+        let height = cur.i32();
+        let chunk_count = cur.u32() as usize;
+
+        let ow = match dim_name.as_str() {
+            "nether" => Overworld::nether(seed),
+            "end" => Overworld::the_end(seed),
+            other => panic!("unknown dim {other}"),
+        };
+        let pipe = Pipeline::vanilla(Arc::new(ow)).expect("vanilla pipeline");
+
+        for _ in 0..chunk_count {
+            let cx = cur.i32();
+            let cz = cur.i32();
+            let pal_len = cur.u32() as usize;
+            let exp_pal_str: Vec<String> = (0..pal_len).map(|_| cur.string()).collect();
+            let exp_pal_id: Vec<u16> = exp_pal_str.iter().map(|s| canonical_state_id(blocks_data, s)).collect();
+            let n_blocks = (height as usize) * 256;
+            let exp_blocks: Vec<u16> = (0..n_blocks).map(|_| cur.u16()).collect();
+
+            let got = pipe.full_chunk(cx, cz);
+            assert_eq!(got.blocks.min_y, min_y);
+            assert_eq!(got.blocks.height, height);
+            let got_pal_id: Vec<u16> = got.blocks.palette.iter().map(|s| canonical_state_id(blocks_data, s)).collect();
+
+            let mut state_diffs = 0usize;
+            let mut block_diffs = 0usize;
+            let mut sample_diffs = Vec::new();
+            let mut pair_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+
+            for i in 0..n_blocks {
+                let ei = exp_blocks[i] as usize;
+                let gi = got.blocks.blocks[i] as usize;
+                if exp_pal_id[ei] != got_pal_id[gi] {
+                    state_diffs += 1;
+                    let es = &exp_pal_str[ei];
+                    let gs = &got.blocks.palette[gi];
+                    let eb = es.split('[').next().unwrap_or(es);
+                    let gb = gs.split('[').next().unwrap_or(gs);
+                    if eb != gb {
+                        block_diffs += 1;
+                        *pair_counts.entry((eb.to_owned(), gb.to_owned())).or_insert(0) += 1;
+                    }
+                    if sample_diffs.len() < 8 {
+                        let y = (i / 256) as i32 + min_y;
+                        let z = ((i % 256) / 16) as i32;
+                        let x = (i % 16) as i32;
+                        sample_diffs.push(format!("({},{},{}): exp={es} got={gs}", cx * 16 + x, y, cz * 16 + z));
+                    }
+                }
+            }
+            total_blocks += n_blocks;
+            let mut top_pairs: Vec<_> = pair_counts.into_iter().collect();
+            top_pairs.sort_by(|a, b| b.1.cmp(&a.1));
+            top_pairs.truncate(10);
+            eprintln!(
+                "full_golden {dim_name} ({cx},{cz}): state_diffs={state_diffs} block_diffs={block_diffs} top={top_pairs:?}"
+            );
+            if state_diffs > 0 {
+                failures.push(format!(
+                    "{dim_name} ({cx},{cz}): state_diffs={state_diffs} block_diffs={block_diffs} top={top_pairs:?} samples=[{}]",
+                    sample_diffs.join("; ")
+                ));
+            }
+        }
+    }
+    assert!(cur.0.is_empty(), "trailing {} bytes in multidim_full_golden.bin", cur.0.len());
+    assert!(
+        failures.is_empty(),
+        "Vanilla 26.3 Nether/End full decoration+structure mismatches ({total_blocks} blocks checked):\n{}",
+        failures.join("\n")
+    );
+}

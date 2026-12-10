@@ -136,7 +136,7 @@ pub(super) fn tick_creaking<L: BlockLookup, M: MobQuery>(
     ctx: &mut BehaviorTickCtx<'_, L, M>,
 ) -> BehaviorTickOut {
     let mut out = BehaviorTickOut::default();
-    let looking = ctx.players.any_looking_at(*ctx.pos, 32.0);
+    let looking = ctx.players.any_looking_at(ctx.dim, *ctx.pos, 32.0);
     st.is_active = ctx.target.is_some();
     if st.tick(looking, ctx.day_time) {
         out.discard = true;
@@ -363,13 +363,14 @@ pub(super) fn tick_ender_dragon<L: BlockLookup, M: MobQuery>(
     if ctx.no_ai {
         return out;
     }
-    let near_p = ctx.players.nearest(*ctx.pos, 150.0).map(|(p, _)| p.pos);
+    let near_p = ctx.players.nearest(ctx.dim, *ctx.pos, 150.0).map(|(p, _)| p.pos);
+    let alive_crystals = ctx.mobs.end_crystal_count(ctx.dim) as i32;
     let mut dout = DragonTickOut::default();
     st.tick(
         ctx.eid,
         *ctx.pos,
         ctx.rot[0],
-        0,
+        alive_crystals,
         near_p,
         ctx.mob_griefing,
         |x, y, z| ctx.lookup.get_block(x, y, z),
@@ -390,8 +391,11 @@ pub(super) fn tick_ender_dragon<L: BlockLookup, M: MobQuery>(
         ctx.vel[2] += (dz / len * 0.6 - ctx.vel[2]) * 0.15;
         ctx.rot[0] = (dz.atan2(dx).to_degrees() as f32) - 90.0;
     }
-    if let Some(bp) = dout.break_blocks.first() {
-        out.set_block = Some(([bp.x, bp.y, bp.z], 0));
+    if !dout.break_blocks.is_empty() {
+        out.break_blocks = dout.break_blocks.into_iter().map(|bp| [bp.x, bp.y, bp.z]).collect();
+    }
+    if let Some(fb) = dout.spawn_fireball_at_player {
+        out.dragon_fireball_target = Some(fb);
     }
     if let Some(bc) = dout.spawn_breath_cloud {
         out.dragon_breath_cloud = Some(bc);
@@ -459,12 +463,13 @@ mod tests {
     use super::super::super::mobs::profile;
     use super::super::super::path_type::tests::TestGrid;
     use super::super::super::sense::PlayerIndex;
+    use super::super::bosses::{DragonPhase, DragonTickOut, EnderDragonState};
     use super::super::*;
 
     struct EmptyMobs;
     impl MobQuery for EmptyMobs {
-        fn nearest_matching(&self, _: [f64; 3], _: f64, _: u64, _: u64, _: i32, _: Option<u16>) -> Option<(MobProbe, f64)> { None }
-        fn nearest_matching_all(&self, _: [f64; 3], _: f64, _: u64, _: u64, _: i32, _: Option<u16>) -> Option<(MobProbe, f64)> { None }
+        fn nearest_matching(&self, _: rine_world::DimensionId, _: [f64; 3], _: f64, _: u64, _: u64, _: i32, _: Option<u16>) -> Option<(MobProbe, f64)> { None }
+        fn nearest_matching_all(&self, _: rine_world::DimensionId, _: [f64; 3], _: f64, _: u64, _: u64, _: i32, _: Option<u16>) -> Option<(MobProbe, f64)> { None }
         fn by_eid(&self, _: i32) -> Option<MobProbe> { None }
     }
 
@@ -493,7 +498,7 @@ mod tests {
             ([0.5, 64.0, 0.5], [0.0; 3], [0.0; 2], 0.0, 0.0, true, 8.0, 300i16, 0, None);
         let (mut nav, mut mc, mut lc) = (Default::default(), Default::default(), Default::default());
         let out = mite.tick(&mut BehaviorTickCtx {
-            lookup: &mut grid, eid: 1, ty: 0, mob_name: "endermite",
+            lookup: &mut grid, eid: 1, dim: rine_world::DimensionId::Overworld, ty: 0, mob_name: "endermite",
             pos: &mut pos, vel: &mut vel, rot: &mut rot, y_head_rot: &mut yh, y_body_rot: &mut yb,
             on_ground: &mut og, in_water: false, in_lava: false, is_baby: false, no_ai: false,
             health: &mut hp, max_health: 8.0, air_supply: &mut air, variant: 0, sheared: false,
@@ -530,6 +535,51 @@ mod tests {
         assert_eq!(dr.ender_dragon_part_damage(false, 10.0, false, 200.0), Some(3.5));
         assert!(dr.ender_dragon_start_dying());
         assert!(dr.ender_dragon_is_dying());
+    }
+
+    #[test]
+    fn phase1_dragon_sitting_arrow_immunity_takeoff_and_multiblock() {
+        rine_data::init();
+        let dragon_ty = rine_data::get().entities.id("ender_dragon").unwrap() as u16;
+        let mut mob = super::super::super::MobState::new(dragon_ty);
+        mob.behavior.ender_dragon_set_phase(DragonPhase::SittingFlaming);
+        assert!(mob.behavior.ender_dragon_is_sitting());
+
+        // Sitting Ender Dragon is immune to arrows (`EnderDragon.java:546` -> applied == false).
+        let mut vel = [0.0; 3];
+        let arrow_res = super::super::super::hurt_mob_with_breach(
+            &mut mob, [0.0, 64.0, 0.0], &mut vel, false, false, 10.0, "arrow", None, Some([0.0, 66.0, 0.0]), 10, 0,
+        );
+        assert!(!arrow_res.applied, "sitting dragon must be immune to arrows");
+        assert_eq!(mob.health, 200.0);
+
+        // Non-head (tail) hit deals reduced 1/4x + min(dmg, 1) damage (10 -> 3.5).
+        let tail_res = super::super::super::hurt_mob_with_breach(
+            &mut mob, [0.0, 64.0, 0.0], &mut vel, false, false, 10.0, "player_attack", Some(0), Some([0.0, 65.0, 5.5]), 15, 0,
+        );
+        assert!(tail_res.applied);
+        assert!((mob.health - 196.5).abs() < 0.01, "tail hit must take 3.5 dmg, health={}", mob.health);
+
+        // Melee head hits (yaw=0 -> head at [0, 64.5..65.5, -6.5]) > 25% max HP (> 50.0) force Takeoff!
+        mob.hurt_cooldown = 0;
+        let melee_res = super::super::super::hurt_mob_with_breach(
+            &mut mob, [0.0, 64.0, 0.0], &mut vel, false, false, 55.0, "player_attack", Some(0), Some([0.0, 65.0, -6.5]), 35, 0,
+        );
+        assert!(melee_res.applied);
+        assert_eq!(mob.behavior.ender_dragon_phase(), Some(DragonPhase::Takeoff));
+
+        // Multi-block breaking in `tick_ender_dragon` is not capped to 1 block/tick, and fireball target forwards.
+        let stone = rine_data::get().blocks.default_state("stone");
+        let mut st = EnderDragonState::new([0.0, 64.0, 0.0]);
+        st.set_phase(DragonPhase::StrafePlayer);
+        let mut rng = 42u64;
+        let mut dout = DragonTickOut::default();
+        for _ in 0..40 {
+            dout = DragonTickOut::default();
+            st.tick(1, [0.0, 70.0, 0.0], 0.0, 3, Some([10.0, 64.0, 0.0]), true, |_, _, _| stone, &mut rng, &mut dout);
+        }
+        assert!(dout.break_blocks.len() > 1, "dragon must break more than 1 block/tick, got {}", dout.break_blocks.len());
+        assert!(dout.spawn_fireball_at_player.is_some(), "StrafePlayer tick 40 must emit fireball target");
     }
 }
 

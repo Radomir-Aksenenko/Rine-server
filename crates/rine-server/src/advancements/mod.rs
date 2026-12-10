@@ -936,14 +936,21 @@ pub fn preload(world_dir: &str, uuid: Uuid) {
     cache().insert(uuid, loaded);
 }
 
-/// Saves dirty advancements either synchronously (shutdown) or on a background thread.
-pub fn save_for(world_dir: &str, uuid: Uuid, pa: &mut PlayerAdvancements, sync: bool, keep_in_cache: bool) {
+/// Saves dirty advancements either synchronously (shutdown) or via `spawn` (`IO_SAVE_POOL`).
+pub fn save_for(
+    world_dir: &str,
+    uuid: Uuid,
+    pa: &mut PlayerAdvancements,
+    sync: bool,
+    keep_in_cache: bool,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>),
+) {
     let Some(json) = pa.snapshot_for_save(uuid, keep_in_cache) else { return };
     if sync {
         save_json_to_disk(world_dir, uuid, &json);
     } else {
         let dir = world_dir.to_string();
-        std::thread::spawn(move || save_json_to_disk(&dir, uuid, &json));
+        spawn(Box::new(move || save_json_to_disk(&dir, uuid, &json)));
     }
 }
 
@@ -1374,5 +1381,28 @@ mod tests {
         assert!(!pa.is_done(all_potions));
         assert!(!pa.on_effects_changed(u64::MAX).is_empty());
         assert!(pa.is_done(all_potions));
+    }
+
+    #[test]
+    fn save_for_dispatches_to_spawn_callback_off_tick() {
+        rine_data::init();
+        let uuid = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("rine-adv-async-{}-{uuid}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wdir = dir.to_string_lossy().to_string();
+
+        let mut pa = PlayerAdvancements::new();
+        let root = registry().by_id("minecraft:story/root").unwrap();
+        let _ = pa.grant_all(root);
+
+        let mut queued: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
+        save_for(&wdir, uuid, &mut pa, false, false, |job| queued.push(job));
+        assert_eq!(queued.len(), 1, "async save_for must enqueue 1 job on the save pool");
+        assert!(!file_path(&wdir, uuid).exists(), "disk write must not occur synchronously on tick");
+
+        queued.pop().unwrap()();
+        assert!(file_path(&wdir, uuid).exists(), "running the queued job must persist advancements JSON");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

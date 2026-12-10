@@ -29,12 +29,12 @@ pub fn register(c: &mut Commands) {
 
     c.exec("tag targets add name", |x| {
         let targets = x.entities("targets")?;
-        let name = x.str("name").to_string();
+        let name = x.str("name")?.to_string();
         tag_add(x, targets, &name)
     });
     c.exec("tag targets remove name", |x| {
         let targets = x.entities("targets")?;
-        let name = x.str("name").to_string();
+        let name = x.str("name")?.to_string();
         tag_remove(x, targets, &name)
     });
     c.exec("tag targets list", |x| {
@@ -44,23 +44,23 @@ pub fn register(c: &mut Commands) {
 
     c.exec("damage target amount", |x| do_damage(x, "generic", None, None, None));
     c.exec("damage target amount damageType", |x| {
-        let cause = damage_cause(x);
+        let cause = damage_cause(x)?;
         do_damage(x, &cause, None, None, None)
     });
     c.exec("damage target amount damageType at location", |x| {
-        let loc = x.vec3("location");
-        let cause = damage_cause(x);
+        let loc = x.vec3("location")?;
+        let cause = damage_cause(x)?;
         do_damage(x, &cause, Some(loc), None, None)
     });
     c.exec("damage target amount damageType by entity", |x| {
         let direct = x.entity("entity")?;
-        let cause = damage_cause(x);
+        let cause = damage_cause(x)?;
         do_damage(x, &cause, None, Some(direct), Some(direct))
     });
     c.exec("damage target amount damageType by entity from cause", |x| {
         let direct = x.entity("entity")?;
         let attacker = x.entity("cause")?;
-        let cause = damage_cause(x);
+        let cause = damage_cause(x)?;
         do_damage(x, &cause, None, Some(direct), Some(attacker))
     });
 
@@ -96,24 +96,24 @@ pub fn register(c: &mut Commands) {
     });
     c.exec("swing targets mainhand animation", |x| {
         let targets = x.entities("targets")?;
-        let anim = x.enum_("animation");
+        let anim = x.enum_("animation")?;
         swing(x, targets, 0, anim, 6)
     });
     c.exec("swing targets offhand animation", |x| {
         let targets = x.entities("targets")?;
-        let anim = x.enum_("animation");
+        let anim = x.enum_("animation")?;
         swing(x, targets, 1, anim, 6)
     });
     c.exec("swing targets mainhand animation duration", |x| {
         let targets = x.entities("targets")?;
-        let anim = x.enum_("animation");
-        let dur = x.int("duration");
+        let anim = x.enum_("animation")?;
+        let dur = x.int("duration")?;
         swing(x, targets, 0, anim, dur)
     });
     c.exec("swing targets offhand animation duration", |x| {
         let targets = x.entities("targets")?;
-        let anim = x.enum_("animation");
-        let dur = x.int("duration");
+        let anim = x.enum_("animation")?;
+        let dur = x.int("duration")?;
         swing(x, targets, 1, anim, dur)
     });
 }
@@ -267,9 +267,9 @@ fn tag_list(x: &mut Ctx, targets: Vec<i32>) -> CmdResult<i32> {
 }
 
 /// Damage type name (`namespace:path` without the `minecraft:` prefix).
-fn damage_cause(x: &Ctx) -> String {
-    let id = x.id("damageType");
-    id.strip_prefix("minecraft:").unwrap_or(id).to_string()
+fn damage_cause(x: &Ctx) -> CmdResult<String> {
+    let id = x.id("damageType")?;
+    Ok(id.strip_prefix("minecraft:").unwrap_or(id).to_string())
 }
 
 pub(crate) fn static_damage_cause(cause: &str) -> &'static str {
@@ -354,7 +354,7 @@ fn do_damage(
     cause_eid: Option<i32>,
 ) -> CmdResult<i32> {
     let target = x.entity("target")?;
-    let amount = x.float("amount");
+    let amount = x.float("amount")?;
     let effective_pos = source_pos
         .or_else(|| direct_eid.and_then(|id| crate::game::cmd::select::entity_pos(x.g, id)))
         .or_else(|| cause_eid.and_then(|id| crate::game::cmd::select::entity_pos(x.g, id)));

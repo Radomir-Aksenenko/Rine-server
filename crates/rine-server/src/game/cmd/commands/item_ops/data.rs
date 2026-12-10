@@ -55,7 +55,7 @@ pub fn target(x: &mut Ctx, kind: &str, arg: &str) -> CmdResult<DataTarget> {
             }
             Ok(DataTarget::Block(dim, p))
         }
-        _ => Ok(DataTarget::Storage(x.id(arg).to_string())),
+        _ => Ok(DataTarget::Storage(x.id(arg)?.to_string())),
     }
 }
 
@@ -424,7 +424,7 @@ fn get(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
         }
         return Ok(1);
     }
-    let scale = (s.len() != 5).then(|| x.double("scale"));
+    let scale = if s.len() != 5 { Some(x.double("scale")?) } else { None };
     let silent = x.src.silent;
     let path = path_ref(x.c, "path")?;
     enum GetOut {
@@ -464,7 +464,7 @@ fn get(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
 /// `data merge <kind> target nbt`.
 fn merge(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
     let t = target(x, s[2], "target")?;
-    let nbt = nbt_ref(x.c, "nbt");
+    let nbt = nbt_ref(x.c, "nbt")?;
     if too_deep(nbt, 0) {
         return Err(CmdError::key("arguments.nbtpath.too_deep"));
     }
@@ -563,11 +563,11 @@ fn modify(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
         "append" => (Op::Append, 6),
         "set" => (Op::Set, 6),
         "merge" => (Op::Merge, 6),
-        _ => (Op::Insert(x.int("index")), 7),
+        _ => (Op::Insert(x.int("index")?), 7),
     };
     // Sources are resolved before the target, as in `manipulateData`.
     let source: ModifySource<'_> = match s[i] {
-        "value" => ModifySource::Slice(std::slice::from_ref(nbt_ref(x.c, "value"))),
+        "value" => ModifySource::Slice(std::slice::from_ref(nbt_ref(x.c, "value")?)),
         "from" => {
             let src = target(x, s[i + 1], "source")?;
             if s.len() > i + 3 {
@@ -579,8 +579,8 @@ fn modify(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
         }
         "string" => {
             let src = target(x, s[i + 1], "source")?;
-            let start = (s.len() > i + 4).then(|| x.int("start"));
-            let end = (s.len() > i + 5).then(|| x.int("end"));
+            let start = if s.len() > i + 4 { Some(x.int("start")?) } else { None };
+            let end = if s.len() > i + 5 { Some(x.int("end")?) } else { None };
             let slice_text = |tag: &Tag| -> CmdResult<Tag> {
                 let text = as_text(tag)?;
                 let v = match (start, end) {
@@ -617,7 +617,7 @@ fn modify(x: &mut Ctx, s: &[&str]) -> CmdResult<i32> {
                 _ => {}
             }
             i = s.len() - 2;
-            let value = match x.arg("provider") {
+            let value = match x.arg("provider")? {
                 Arg::IdOrInline(IdOrInline::Inline(t)) => constant(t),
                 _ => None,
             };
@@ -729,10 +729,10 @@ fn path_ref<'a>(c: &'a Context, name: &str) -> CmdResult<&'a NbtPath> {
 }
 
 #[inline]
-fn nbt_ref<'a>(c: &'a Context, name: &str) -> &'a Tag {
+fn nbt_ref<'a>(c: &'a Context, name: &str) -> CmdResult<&'a Tag> {
     match c.arg(name).map(|a| &a.value) {
-        Some(Arg::Nbt(t)) => t,
-        a => panic!("{name}: not nbt: {a:?}"),
+        Some(Arg::Nbt(t)) => Ok(t),
+        _ => Err(CmdError::key("command.unknown.argument")),
     }
 }
 

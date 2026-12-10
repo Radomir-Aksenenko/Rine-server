@@ -1182,6 +1182,19 @@ pub fn emit_game_event(g: &mut Game, dim: DimensionId, event: GameEvent, pos: [f
         }
     }
     sync_changes(g, dim);
+    if g.entities.world_events.has_vibration_listeners() {
+        if let Some(bev) = to_brain_event(event) {
+            let bctx = crate::game::entity::ai::behaviors::brain::GameEventContext {
+                source_eid: ctx.source_player_slot.and_then(|s| g.players.get(s).and_then(|o| o.as_ref()).map(|p| p.eid)),
+                source_uuid: ctx.source_uuid,
+                projectile_owner_eid: None,
+                projectile_owner_uuid: ctx.projectile_owner_uuid,
+                dampened: ctx.stepping_carefully || ctx.dampens_vibrations,
+            };
+            let w = match dim { DimensionId::Overworld => &g.world, DimensionId::Nether => &g.extra_worlds[0], DimensionId::End => &g.extra_worlds[1] };
+            g.entities.world_events.emit_game_event(g.tick as i64, dim, pos, bev, bctx, |x, y, z| w.get_block(x, y, z));
+        }
+    }
     if g.blocks.sculk.is_empty(dim) {
         return;
     }
@@ -1727,21 +1740,36 @@ fn try_summon_warden(g: &mut Game, dim: DimensionId, pos: BlockPos) -> bool {
         }
         let Some(y) = spawn_y else { continue };
         let eid = g.alloc_eid();
-        let kind = crate::game::entity_data::other_kind(warden_ty);
-        let mut ent = crate::game::entity::Ent::new(
-            eid,
-            Uuid::new_v4(),
-            warden_ty,
-            kind,
-            [x as f64 + 0.5, y as f64, z as f64 + 0.5],
-            [0.0; 3],
-        );
+        let mut kind = crate::game::entity_data::other_kind(warden_ty);
+        if let crate::game::entity::Kind::Mob(m) = &mut kind {
+            m.behavior.warden_start_emerging();
+        }
+        let wpos = [x as f64 + 0.5, y as f64, z as f64 + 0.5];
+        let mut ent = crate::game::entity::Ent::new(eid, Uuid::new_v4(), warden_ty, kind, wpos, [0.0; 3]);
         ent.dim = dim;
         g.entities.spawn(ent);
+        g.entities.world_events.register_vibration_listener(eid, dim, wpos, crate::game::entity::ai::behaviors::brain::VibrationListenerKind::Warden);
+        crate::game::track::sound_near_dim(g, dim, "minecraft:entity.warden.emerge", SOUND_CAT_HOSTILE, wpos, 5.0, 1.0, None);
         g.ent_meta.insert(eid, Default::default());
         return true;
     }
     false
+}
+
+fn to_brain_event(ev: GameEvent) -> Option<crate::game::entity::ai::behaviors::brain::GameEvent> {
+    use crate::game::entity::ai::behaviors::brain::GameEvent as B;
+    use GameEvent as S;
+    Some(match ev {
+        S::Step => B::Step, S::Swim => B::Swim, S::Flap => B::Flap, S::ProjectileLand => B::ProjectileLand, S::HitGround => B::HitGround, S::Splash => B::Splash, S::Bounce => B::Bounce,
+        S::ItemInteractFinish => B::ItemInteractFinish, S::ProjectileShoot => B::ProjectileShoot, S::InstrumentPlay => B::InstrumentPlay, S::EntityAction => B::EntityAction, S::ElytraGlide => B::ElytraGlide, S::Unequip => B::Unequip, S::EntityDismount => B::EntityDismount,
+        S::Equip => B::Equip, S::EntityInteract => B::EntityInteract, S::Shear => B::Shear, S::EntityMount => B::EntityMount, S::EntityDamage => B::EntityDamage, S::Drink => B::Drink, S::Eat => B::Eat,
+        S::ContainerClose => B::ContainerClose, S::BlockClose => B::BlockClose, S::BlockDeactivate => B::BlockDeactivate, S::BlockDetach => B::BlockDetach, S::ContainerOpen => B::ContainerOpen, S::BlockOpen => B::BlockOpen, S::BlockActivate => B::BlockActivate,
+        S::BlockAttach => B::BlockAttach, S::PrimeFuse => B::PrimeFuse, S::NoteBlockPlay => B::NoteBlockPlay, S::BlockChange => B::BlockChange, S::BlockDestroy => B::BlockDestroy, S::FluidPickup => B::FluidPickup, S::BlockPlace => B::BlockPlace,
+        S::FluidPlace => B::FluidPlace, S::EntityPlace => B::EntityPlace, S::LightningStrike => B::LightningStrike, S::Teleport => B::Teleport, S::EntityDie => B::EntityDie, S::Explode => B::Explode, S::SculkSensorTendrilsClicking => B::SculkSensorTendrilsClicking,
+        S::Shriek => B::Shriek, S::Resonate1 => B::Resonate1, S::Resonate2 => B::Resonate2, S::Resonate3 => B::Resonate3, S::Resonate4 => B::Resonate4, S::Resonate5 => B::Resonate5, S::Resonate6 => B::Resonate6, S::Resonate7 => B::Resonate7,
+        S::Resonate8 => B::Resonate8, S::Resonate9 => B::Resonate9, S::Resonate10 => B::Resonate10, S::Resonate11 => B::Resonate11, S::Resonate12 => B::Resonate12, S::Resonate13 => B::Resonate13, S::Resonate14 => B::Resonate14, S::Resonate15 => B::Resonate15,
+        S::ItemInteractStart | S::JukeboxPlay | S::JukeboxStopPlay => return None,
+    })
 }
 
 /// `Warden.applyDarknessAround` (`MobEffectUtil.addEffectToPlayersAround`).

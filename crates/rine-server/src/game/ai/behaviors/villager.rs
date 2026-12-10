@@ -382,7 +382,7 @@ impl VillagerBehavior {
                     }
                 }
                 if ctx.nav.is_done() && ctx.tick % 30 == 0 {
-                    if let Some((peer, d2)) = ctx.mobs.nearest_matching(*ctx.pos, 10.0, ROLE_VILLAGER, 0, ctx.eid, None) {
+                    if let Some((peer, d2)) = ctx.mobs.nearest_matching(ctx.dim, *ctx.pos, 10.0, ROLE_VILLAGER, 0, ctx.eid, None) {
                         if d2 > 4.0 {
                             ctx.nav.move_to(
                                 [peer.pos[0].floor() as i32, peer.pos[1].floor() as i32, peer.pos[2].floor() as i32],

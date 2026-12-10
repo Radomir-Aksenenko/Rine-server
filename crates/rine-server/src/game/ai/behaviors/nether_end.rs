@@ -445,7 +445,7 @@ impl HoglinBehavior {
         }
         // Baby hoglin flees attacking players when hurt.
         if ctx.is_baby && ctx.hurt_time > 0 {
-            if let Some((p, _)) = ctx.players.nearest(*ctx.pos, 12.0) {
+            if let Some((p, _)) = ctx.players.nearest(ctx.dim, *ctx.pos, 12.0) {
                 let dx = ctx.pos[0] - p.pos[0];
                 let dz = ctx.pos[2] - p.pos[2];
                 let len = (dx * dx + dz * dz).sqrt().max(1e-3);

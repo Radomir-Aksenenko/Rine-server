@@ -187,14 +187,14 @@ fn objectives_list(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn objectives_add(x: &mut Ctx) -> CmdResult<i32> {
-    let name = x.str("objective").to_string();
-    let crit = x.str("criteria").to_string();
+    let name = x.str("objective")?.to_string();
+    let crit = x.str("criteria")?.to_string();
     add_objective(x, name, crit, None)
 }
 
 fn objectives_add_named(x: &mut Ctx) -> CmdResult<i32> {
-    let name = x.str("objective").to_string();
-    let crit = x.str("criteria").to_string();
+    let name = x.str("objective")?.to_string();
+    let crit = x.str("criteria")?.to_string();
     let display = x.component("displayName")?;
     add_objective(x, name, crit, Some(display))
 }
@@ -270,7 +270,7 @@ fn modify_rendertype(x: &mut Ctx, render: u8) -> CmdResult<i32> {
 
 fn modify_autoupdate(x: &mut Ctx) -> CmdResult<i32> {
     let name = x.objective("objective")?;
-    let value = x.bool("value");
+    let value = x.bool("value")?;
     let oid = oid_of(x.g, &name)?;
     let msg = {
         let o = obj_of(x.g, &name)?;
@@ -316,19 +316,19 @@ fn objective_format_fixed(x: &mut Ctx) -> CmdResult<i32> {
 
 fn objective_format_styled(x: &mut Ctx) -> CmdResult<i32> {
     let name = x.objective("objective")?;
-    let t = x.nbt("style").clone();
+    let t = x.nbt("style")?.clone();
     set_objective_format(x, &name, Some(NumFmt::Styled(t)))
 }
 
-fn slot_of(x: &Ctx) -> usize {
-    match x.arg("slot") {
-        Arg::ScoreboardSlot(i) => (*i).clamp(0, 18) as usize,
-        _ => 0,
+fn slot_of(x: &Ctx) -> CmdResult<usize> {
+    match x.arg("slot")? {
+        Arg::ScoreboardSlot(i) => Ok((*i).clamp(0, 18) as usize),
+        _ => Ok(0),
     }
 }
 
 fn display_clear(x: &mut Ctx) -> CmdResult<i32> {
-    let slot = slot_of(x);
+    let slot = slot_of(x)?;
     if x.g.cs.scoreboard.displays[slot].is_none() {
         return Err(CmdError::key("commands.scoreboard.objectives.display.alreadyEmpty"));
     }
@@ -338,7 +338,7 @@ fn display_clear(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn display_set(x: &mut Ctx) -> CmdResult<i32> {
-    let slot = slot_of(x);
+    let slot = slot_of(x)?;
     let name = x.objective("objective")?;
     let oid = oid_of(x.g, &name)?;
     if x.g.cs.scoreboard.displays[slot] == Some(oid) {
@@ -444,7 +444,7 @@ fn players_set(x: &mut Ctx) -> CmdResult<i32> {
     if let Some(name) = named_holder(x.c, "targets") {
         let hname = name.to_string();
         let oid = x.writable_objective_id("objective")?;
-        let value = x.int("score");
+        let value = x.int("score")?;
         set_named_score(x.g, &hname, oid, value);
         if !x.src.silent {
             let msg = Text::tr(
@@ -457,7 +457,7 @@ fn players_set(x: &mut Ctx) -> CmdResult<i32> {
     }
     let hs = x.score_holders_wild("targets")?;
     let oid = x.writable_objective_id("objective")?;
-    let value = x.int("score");
+    let value = x.int("score")?;
     let mut t = Track::default();
     for (i, h) in hs.iter().enumerate() {
         put_value(x.g, h, oid, value);
@@ -481,7 +481,7 @@ fn change_score(x: &mut Ctx, add: bool) -> CmdResult<i32> {
     if let Some(name) = named_holder(x.c, "targets") {
         let hname = name.to_string();
         let oid = x.writable_objective_id("objective")?;
-        let value = x.int("score");
+        let value = x.int("score")?;
         let new = add_named_score(x.g, &hname, oid, value, add);
         if !x.src.silent {
             let msg = Text::tr(key_single, vec![lit(value), fmt_obj_id(x.g, oid), Holder::named(hname).display(x.g), lit(new)]);
@@ -491,7 +491,7 @@ fn change_score(x: &mut Ctx, add: bool) -> CmdResult<i32> {
     }
     let hs = x.score_holders_wild("targets")?;
     let oid = x.writable_objective_id("objective")?;
-    let value = x.int("score");
+    let value = x.int("score")?;
     let mut t = Track::default();
     for (i, h) in hs.iter().enumerate() {
         let mut a = acc(x.g, h, oid);
@@ -525,7 +525,7 @@ fn players_get(x: &mut Ctx) -> CmdResult<i32> {
         h_owned = Some(x.score_holder("target")?);
     }
     let oid = x.objective_id("objective")?;
-    let oname = x.str("objective");
+    let oname = x.str("objective")?;
     let h_name = h_owned.as_ref().map(|h| h.name.as_str()).or_else(|| named_holder(x.c, "target")).unwrap_or("");
     let val = score_by_id(x.g, h_name, oid);
     match val {
@@ -689,7 +689,7 @@ fn score_format_fixed(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn score_format_styled(x: &mut Ctx) -> CmdResult<i32> {
-    let t = x.nbt("style").clone();
+    let t = x.nbt("style")?.clone();
     set_score_format(x, Some(NumFmt::Styled(t)))
 }
 
@@ -698,7 +698,7 @@ fn players_operation(x: &mut Ctx) -> CmdResult<i32> {
         let tname = tn.to_string();
         let sname = sn.to_string();
         let toid = x.writable_objective_id("targetObjective")?;
-        let op = match x.arg("operation") {
+        let op = match x.arg("operation")? {
             Arg::Operation(o) => *o,
             _ => Operation::Assign,
         };
@@ -715,7 +715,7 @@ fn players_operation(x: &mut Ctx) -> CmdResult<i32> {
     }
     let targets = x.score_holders_wild("targets")?;
     let toid = x.writable_objective_id("targetObjective")?;
-    let op = match x.arg("operation") {
+    let op = match x.arg("operation")? {
         Arg::Operation(o) => *o,
         _ => Operation::Assign,
     };
@@ -752,7 +752,7 @@ fn players_operation(x: &mut Ctx) -> CmdResult<i32> {
 // ---------------------------------------------------------------------------
 
 fn team_arg(x: &Ctx, n: &str) -> CmdResult<u32> {
-    let name = x.str(n);
+    let name = x.str(n)?;
     x.g.cs.scoreboard.team_by_name(name).ok_or_else(|| CmdError::tr("team.notFound", vec![lit(name)]))
 }
 
@@ -811,12 +811,12 @@ fn create_team(x: &mut Ctx, name: String, display: Option<Text>) -> CmdResult<i3
 }
 
 fn team_add(x: &mut Ctx) -> CmdResult<i32> {
-    let name = x.str("team").to_string();
+    let name = x.str("team")?.to_string();
     create_team(x, name, None)
 }
 
 fn team_add_named(x: &mut Ctx) -> CmdResult<i32> {
-    let name = x.str("team").to_string();
+    let name = x.str("team")?.to_string();
     let d = x.component("displayName")?;
     create_team(x, name, Some(d))
 }
@@ -927,7 +927,7 @@ fn team_clear_color(x: &mut Ctx) -> CmdResult<i32> {
 
 fn team_set_color(x: &mut Ctx) -> CmdResult<i32> {
     let tid = team_arg(x, "team")?;
-    let color = match x.arg("value") {
+    let color = match x.arg("value")? {
         Arg::Color(c) => *c & 15,
         _ => 15,
     };
@@ -942,7 +942,7 @@ fn team_set_color(x: &mut Ctx) -> CmdResult<i32> {
 
 fn team_friendly_fire(x: &mut Ctx) -> CmdResult<i32> {
     let tid = team_arg(x, "team")?;
-    let allowed = x.bool("allowed");
+    let allowed = x.bool("allowed")?;
     let t = team_at(x, tid)?;
     if t.friendly_fire == allowed {
         let key = if allowed { "commands.team.option.friendlyfire.alreadyEnabled" } else { "commands.team.option.friendlyfire.alreadyDisabled" };
@@ -956,7 +956,7 @@ fn team_friendly_fire(x: &mut Ctx) -> CmdResult<i32> {
 
 fn team_see_invisibles(x: &mut Ctx) -> CmdResult<i32> {
     let tid = team_arg(x, "team")?;
-    let allowed = x.bool("allowed");
+    let allowed = x.bool("allowed")?;
     let t = team_at(x, tid)?;
     if t.see_invisibles == allowed {
         let key = if allowed { "commands.team.option.seeFriendlyInvisibles.alreadyEnabled" } else { "commands.team.option.seeFriendlyInvisibles.alreadyDisabled" };
@@ -1058,7 +1058,7 @@ fn trigger_simple(x: &mut Ctx) -> CmdResult<i32> {
 
 fn trigger_add(x: &mut Ctx) -> CmdResult<i32> {
     let name = x.objective("objective")?;
-    let amount = x.int("value");
+    let amount = x.int("value")?;
     let (h, oid, cur) = trigger_score(x, &name)?;
     let new = cur.wrapping_add(amount);
     put_value(x.g, &h, oid, new);
@@ -1069,7 +1069,7 @@ fn trigger_add(x: &mut Ctx) -> CmdResult<i32> {
 
 fn trigger_set(x: &mut Ctx) -> CmdResult<i32> {
     let name = x.objective("objective")?;
-    let amount = x.int("value");
+    let amount = x.int("value")?;
     let (h, oid, _) = trigger_score(x, &name)?;
     put_value(x.g, &h, oid, amount);
     let msg = Text::tr("commands.trigger.set.success", vec![fmt_obj(obj_of(x.g, &name)?), lit(amount)]);

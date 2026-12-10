@@ -37,6 +37,7 @@ pub(super) fn handle_arrow_deflect_or_dodge<H: EffectHost>(
                 Some((1u8, e.dim, e.eid, e.pos, mob.rng))
             } else if (arch == MobArchetype::WitherBoss && mob.health <= mob.max_health * 0.5)
                 || (arch == MobArchetype::Shulker && mob.shulker_peek == 0)
+                || mob.behavior.ender_dragon_is_sitting()
             {
                 Some((2u8, e.dim, e.eid, e.pos, mob.rng))
             } else {
@@ -152,7 +153,7 @@ pub(super) fn duplicate_shulker_in_dim<H: EffectHost>(
     spatial_grid: &MobSpatialGrid,
 ) {
     let mut count = 0usize;
-    spatial_grid.for_each_in_radius(spos, 8.0, ROLE_SHULKER, 0, |_, _| count += 1);
+    spatial_grid.for_each_in_radius(dim, spos, 8.0, ROLE_SHULKER, 0, |_, _| count += 1);
     if next_f32(&mut rng) < (count.saturating_sub(1)) as f32 / 5.0 {
         return;
     }

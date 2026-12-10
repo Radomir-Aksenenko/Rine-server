@@ -56,6 +56,7 @@ pub struct Game {
     pub ops: Vec<String>,
     pub world: World,
     extra_worlds: [World; 2],
+    custom_worlds: AHashMap<String, World>,
     pub dim_meta: dimension::DimMeta,
     pub dragon_fight: dimension::dragon::DragonFight,
     pub players: Vec<Option<Player>>,
@@ -130,6 +131,14 @@ impl Game {
         running: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         let cfg = &shared.config;
+        match rine_world::saved::datafix::FileFixerUpper::migrate_world_dir_if_needed(std::path::Path::new(&cfg.world_dir)) {
+            Ok(Some(rep)) => tracing::info!(
+                "Migrated legacy world '{}' from DataVersion {} to {} ({} files moved, saved_data_extracted={})",
+                cfg.world_dir, rep.source_version, rep.target_version, rep.files_moved, rep.saved_data_extracted
+            ),
+            Ok(None) => {}
+            Err(e) => tracing::error!("Legacy world migration failed for '{}': {e}", cfg.world_dir),
+        }
         let level_meta = rine_world::level::LevelMeta::load(&cfg.world_dir);
         let world_seed = level_meta.as_ref().and_then(|m| m.seed).unwrap_or(cfg.seed);
         let wopts = rine_world::gen::presets::WorldOptions { generate_structures: cfg.generate_structures, bonus_chest: cfg.bonus_chest };
@@ -141,18 +150,15 @@ impl Game {
         let overlay = (!dp_overlay.is_empty()).then(|| Arc::new(dp_overlay));
         let mut world = World::new_overworld_with_overlay(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, &cfg.level_type, &cfg.generator_settings, wopts, overlay.clone());
         let mut nether = World::new_dim_with_overlay(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, rine_world::DimensionId::Nether, wopts, overlay.clone());
-        let mut the_end = World::new_dim_with_overlay(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, rine_world::DimensionId::End, wopts, overlay);
+        let mut the_end = World::new_dim_with_overlay(world_seed, &cfg.world_dir, cfg.vanilla_vegetation, rine_world::DimensionId::End, wopts, overlay.clone());
         world.apply_server_io_config(region_comp, cfg.sync_chunk_writes, cfg.max_chained_neighbor_updates);
         nether.apply_server_io_config(region_comp, cfg.sync_chunk_writes, cfg.max_chained_neighbor_updates);
         the_end.apply_server_io_config(region_comp, cfg.sync_chunk_writes, cfg.max_chained_neighbor_updates);
         let jmx_monitoring_enabled = cfg.enable_jmx_monitoring;
-        if jmx_monitoring_enabled {
-            tracing::info!("JMX monitoring enabled (tickTimes[100] & averageTickTime metrics active)");
-        }
-        if !cfg.use_native_transport {
-            tracing::info!("use-native-transport=false noted (Tokio always uses native OS reactor)");
-        }
+        if jmx_monitoring_enabled { tracing::info!("JMX monitoring enabled (tickTimes[100] & averageTickTime metrics active)"); }
+        if !cfg.use_native_transport { tracing::info!("use-native-transport=false noted (Tokio always uses native OS reactor)"); }
         let dim_meta = dimension::DimMeta::for_world(world_seed, &cfg.world_dir);
+        let custom_worlds = dimension::init_custom_worlds(&dim_meta, world_seed, &cfg, wopts, region_comp, overlay);
         let dragon_fight = dimension::dragon::DragonFight::new(world_seed);
         let (sx, sy, sz) = level_meta.as_ref().and_then(|m| m.spawn).unwrap_or_else(|| world.find_spawn());
         let day_time = level_meta.as_ref().and_then(|m| m.day_time).unwrap_or(1000);
@@ -186,6 +192,7 @@ impl Game {
             shared,
             world,
             extra_worlds: [nether, the_end],
+            custom_worlds,
             dim_meta,
             dragon_fight,
             players: Vec::new(),
@@ -387,17 +394,6 @@ impl Game {
         self.ops.iter().any(|o| o.eq_ignore_ascii_case(name))
     }
 
-    pub fn save_ops(&self) {
-        let mut t = String::from("# operators, one nickname per line\n");
-        for o in &self.ops {
-            t.push_str(o);
-            t.push('\n');
-        }
-        if let Err(e) = std::fs::write(OPS_FILE, t) {
-            tracing::warn!("cannot write {OPS_FILE}: {e}");
-        }
-    }
-
     pub fn alloc_eid(&mut self) -> i32 {
         let e = self.next_eid;
         self.next_eid += 1;
@@ -407,6 +403,11 @@ impl Game {
     pub fn run(mut self) {
         let pdir = self.shared.config.plugins_dir.clone();
         self.plugins = plugins::start(&pdir);
+        for spec in plugins::command_specs(self.plugins.as_ref()) {
+            let aliases: Vec<&str> = spec.aliases.iter().map(String::as_str).collect();
+            let subs: Vec<&str> = spec.subcommands.iter().map(String::as_str).collect();
+            self.cmds.add_plugin_command_full(&spec.name, spec.min_op_level, &aliases, &subs);
+        }
         let wdir = self.shared.config.world_dir.clone();
         cmd::commands::scoreboard::load(&mut self, &wdir);
         // pre-generate the spawn area so the first join is instant
@@ -626,7 +627,7 @@ impl Game {
         }
         if self.tick % (20 * 60 * 5) == 0 && cmd::commands::players::is_autosave_enabled_in(self) {
             dimension::save_all_worlds(self);
-            cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
+            cmd::commands::scoreboard::save_async(self, &self.shared.config.world_dir, |job| world::spawn_background(job));
         }
 
         // 9. debug MSPT telemetry + JMX tickTimes ring + disconnects + flush
@@ -745,6 +746,7 @@ impl Game {
             if !bc.is_empty() {
                 p.out.extend(bc.iter().cloned());
             }
+            plugins::maybe_intercept_outbound(self.plugins.as_ref(), &p.name, &mut p.out);
             if let Some(reason) = p.kick.take() {
                 let pk = out::disconnect(&Text::plain(reason));
                 p.send(pk);
@@ -819,6 +821,7 @@ impl Game {
 
     #[inline] pub fn world_dir(&self) -> &str { &self.shared.config.world_dir }
     pub(super) fn import_maps_from_store(&mut self, world_dir: &str, max_id: i32) { self.maps.import_from_store(&mut self.cs.world.maps, world_dir, max_id, self.tick); }
+    #[cfg(test)]
     pub(super) fn export_maps_to_store(&mut self) { self.maps.export_to_store(&mut self.cs.world.maps); }
     pub(super) fn collect_dirty_maps_for_save(&self, last: &mut Option<i32>, dirty: &mut Vec<(i32, rine_world::level::MapSavedData)>) {
         self.maps.collect_dirty_for_save(&self.cs.world.maps, last, dirty);
@@ -831,6 +834,11 @@ impl Game {
             ((p.x - spawn.x).abs() <= 4 && (p.z - spawn.z).abs() <= 4) || forced_ow.is_some_and(|set| set.contains(&p.pack()))
         });
         if !unloaded.is_empty() {
+            if self.plugins.is_some() {
+                for &cp in &unloaded {
+                    plugins::emit_chunk_unload(self.plugins.as_ref(), rine_world::DimensionId::Overworld, cp.x, cp.z);
+                }
+            }
             for (cp, tags) in entity_data::unload_chunk_entities_in(&mut self.entities, &self.ent_meta, rine_world::DimensionId::Overworld, &unloaded) {
                 self.world.queue_entity_save(cp, tags);
             }
@@ -840,11 +848,12 @@ impl Game {
 
     fn join(&mut self, mut np: NewPlayer) {
         // `PlayerList.canPlayerLogin`: bans and whitelist
-        if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &np.addr.ip().to_string()) {
+        let ip_str = np.addr.ip().to_string();
+        if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &ip_str)
+            .or_else(|| plugins::check_login_hooks(self.plugins.as_ref(), &np.name, np.uuid, &self.shared.config.bind, &ip_str).then(|| Text::plain("Disconnected by plugin")))
+        {
             tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
-            let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))]));
-            let _ = np.outbound.send(crate::net::Out::Close);
-            return;
+            let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close); return;
         }
         let slot = match self.players.iter().position(|p| p.is_none()) {
             Some(s) => s,
@@ -1035,7 +1044,10 @@ impl Game {
         let enforce_secure = online_mode && self.shared.config.enforce_secure_profile;
         let mut online_count = prev_slots.len();
         for mut np in batch {
-            if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &np.addr.ip().to_string()) {
+            let ip_str = np.addr.ip().to_string();
+            if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &ip_str)
+                .or_else(|| plugins::check_login_hooks(self.plugins.as_ref(), &np.name, np.uuid, &self.shared.config.bind, &ip_str).then(|| Text::plain("Disconnected by plugin")))
+            {
                 tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
                 let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close); continue;
             }
@@ -1245,8 +1257,8 @@ impl Game {
         self.award_custom_stat(slot, crate::stats::custom::LEAVE_GAME, 1);
         let Some(mut p) = self.players.get_mut(slot).and_then(|p| p.take()) else { return };
         crate::playerdata::store_async(&self.shared.config.world_dir, p.uuid, playerdata::capture_for_game(self, &p), |job| world::spawn_background(job));
-        crate::advancements::save_for(&self.shared.config.world_dir, p.uuid, &mut p.advancements, false, true);
-        crate::stats::save_for(&self.shared.config.world_dir, p.uuid, &mut p.stats, false, true);
+        crate::advancements::save_for(&self.shared.config.world_dir, p.uuid, &mut p.advancements, false, true, |job| world::spawn_background(job));
+        crate::stats::save_for(&self.shared.config.world_dir, p.uuid, &mut p.stats, false, true, |job| world::spawn_background(job));
         tracing::info!("{} left", p.name);
         plugins::post(self, rine_plugin::Event::Quit { name: p.name.clone() });
         self.by_eid.remove(&p.eid);
@@ -1442,6 +1454,8 @@ impl Game {
     }
 
     #[inline]
+    pub fn world_by_key(&self, key: &str) -> Option<&World> { rine_world::DimensionId::from_key(key).map(|d| self.dim_world(d)).or_else(|| self.custom_worlds.get(key)) }
+    #[inline]
     pub fn dim_world(&self, dim: rine_world::DimensionId) -> &World {
         match dim {
             rine_world::DimensionId::Overworld => &self.world,
@@ -1486,11 +1500,6 @@ impl Game {
         }
     }
 
-    /// Send a frame to every viewer of chunk `c` except `skip`.
-    pub fn send_chunk_viewers_except(&mut self, c: ChunkPos, f: &Bytes, skip: Option<usize>) {
-        self.send_chunk_viewers_except_dim(rine_world::DimensionId::Overworld, c, f, skip);
-    }
-
     /// Send a frame to every player in `dim` that has chunk `c` loaded.
     pub fn send_chunk_viewers_dim(&mut self, dim: rine_world::DimensionId, c: ChunkPos, f: &Bytes) {
         self.send_chunk_viewers_except_dim(dim, c, f, None);
@@ -1505,12 +1514,6 @@ impl Game {
     /// (`acceptsSystemMessages(false)`) and `chat_colors`.
     pub fn broadcast_msg(&mut self, t: &Text) {
         self.broadcast_text(t, false);
-    }
-
-    /// Broadcasts a player chat message, respecting each player's `ClientInfo.chat_mode`
-    /// (`acceptsChatMessages()` == `FULL` only) and `chat_colors`.
-    pub fn broadcast_chat(&mut self, t: &Text) {
-        self.broadcast_text(t, true);
     }
 
     fn broadcast_text(&mut self, t: &Text, chat_only: bool) {
@@ -1722,10 +1725,6 @@ impl Game {
         self.check_inventory_advancements(slot);
     }
 
-    fn spawn_placed_entity(&mut self, ty: u16, at: [f64; 3], yaw: f32, spawn_data: i32) -> i32 {
-        self.spawn_placed_entity_in(rine_world::DimensionId::Overworld, ty, at, yaw, spawn_data)
-    }
-
     fn spawn_placed_entity_in(&mut self, dim: rine_world::DimensionId, ty: u16, at: [f64; 3], yaw: f32, spawn_data: i32) -> i32 {
         let id = self.alloc_eid();
         let mut e = entity::Ent::new(id, uuid::Uuid::new_v4(), ty, entity_data::other_kind(ty), at, [0.0; 3]);
@@ -1881,6 +1880,10 @@ impl Game {
             (inv_slot, p.inv.slots[inv_slot].clone(), p.eye(), p.gamemode == 1, p.gamemode == 3, self.op_level_of(&p.name) >= 2, p.uuid)
         }) else { return };
         if spectator { return; }
+        if let Some(pl) = self.plugins.as_ref() {
+            let (pn, et) = (self.players.get(slot).and_then(|o| o.as_ref()).map_or("", |p| p.name.as_str()), self.entities.get(eid).and_then(|e| rine_data::get().entities.get(e.ty as u32)).map_or("unknown", |e| e.name.as_str()));
+            if plugins::emit_player_interact_entity(Some(pl), pn, eid, et, if hand == 1 { "OFF_HAND" } else { "HAND" }) { return; }
+        }
         let reach = if creative { 8.0 } else { 6.0 };
         if self.entities.get(eid).is_some_and(|e| matches!(e.kind, entity::Kind::Utility(entity::ai::misc_ent::UtilityKind::ItemFrame(_)))) {
             actions::interact_item_frame(self, slot, inv_slot, eid, eye, reach, &stack); return;

@@ -316,10 +316,10 @@ impl ArmadilloBehavior {
 
         // Scare detection: sprinting/mounted player, nearby undead (7x2x7), or recent living attacker.
         let threatened = self.danger_ticks > 0
-            || ctx.players.any_scary_to_armadillo(*ctx.pos)
+            || ctx.players.any_scary_to_armadillo(ctx.dim, *ctx.pos)
             || ctx
                 .mobs
-                .nearest_matching(*ctx.pos, 7.0, ROLE_UNDEAD, 0, ctx.eid, None)
+                .nearest_matching(ctx.dim, *ctx.pos, 7.0, ROLE_UNDEAD, 0, ctx.eid, None)
                 .is_some_and(|(s, _)| (s.pos[1] - ctx.pos[1]).abs() <= 2.0);
         if threatened {
             self.danger_ticks = self.danger_ticks.max(80);
@@ -444,7 +444,7 @@ impl BatBehavior {
                 if next_int(ctx.rng, 200) == 0 {
                     *ctx.y_head_rot = next_int(ctx.rng, 360) as f32;
                 }
-                if ctx.players.nearest_player(*ctx.pos, 4.0, false).is_some() {
+                if ctx.players.nearest_player(ctx.dim, *ctx.pos, 4.0, false).is_some() {
                     self.resting = false;
                     out.level_event = Some((1025, [bx, by, bz], 0)); // LevelEvent.SOUND_BAT_LIFTOFF
                 }
@@ -895,10 +895,10 @@ impl RabbitBehavior {
         if is_evil {
             // Killer Bunny (`Rabbit.Variant.EVIL`): targets players & wolves, deals 8 dmg (base 3 + 5).
             if ctx.target.is_none() {
-                if let Some((p, _)) = ctx.players.nearest_player(*ctx.pos, 16.0, true) {
+                if let Some((p, _)) = ctx.players.nearest_player(ctx.dim, *ctx.pos, 16.0, true) {
                     *ctx.target = Some(crate::game::entity::ai::sense::MobTarget::Player(p.slot));
                 } else if let Some((w, _)) =
-                    ctx.mobs.nearest_matching(*ctx.pos, 16.0, crate::game::entity::ai::mobs::ROLE_WOLF, 0, ctx.eid, None)
+                    ctx.mobs.nearest_matching(ctx.dim, *ctx.pos, 16.0, crate::game::entity::ai::mobs::ROLE_WOLF, 0, ctx.eid, None)
                 {
                     *ctx.target = Some(crate::game::entity::ai::sense::MobTarget::Mob(w.eid));
                 }

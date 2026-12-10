@@ -259,7 +259,7 @@ impl DolphinBehavior {
 
         // `DolphinSwimWithPlayerGoal`: grant `Dolphin's Grace` (effect id 30, 100 ticks) to nearby swimming players.
         if ctx.in_water {
-            if let Some((p, d2)) = ctx.players.nearest_swimming_player(*ctx.pos, 10.0) {
+            if let Some((p, d2)) = ctx.players.nearest_swimming_player(ctx.dim, *ctx.pos, 10.0) {
                 if d2 <= 100.0 {
                     out.grant_player_effect = Some((p.slot, 30, 100, 0)); // EFF_DOLPHINS_GRACE = 30
                 }
@@ -458,7 +458,7 @@ impl FrogBehavior {
                     self.pose = POSE_STANDING;
                 }
                 if ctx.hurt_time == 0 && *ctx.in_love == 0 && self.croak_ticks == 0 {
-                    if let Some((prey, d2)) = ctx.mobs.nearest_matching(*ctx.pos, 10.0, ROLE_SMALL_SLIME, 0, ctx.eid, None) {
+                    if let Some((prey, d2)) = ctx.mobs.nearest_matching(ctx.dim, *ctx.pos, 10.0, ROLE_SMALL_SLIME, 0, ctx.eid, None) {
                         if !self.is_unreachable(prey.eid, ctx.tick) {
                             self.tongue_target = Some(prey.eid);
                             self.tongue_phase = TonguePhase::MoveToTarget;
@@ -665,10 +665,10 @@ impl PufferfishBehavior {
             return out;
         }
         // Vanilla `PufferfishPuffGoal`: detect non-creative/spectator players OR non-aquatic mobs within ~2.5 blocks.
-        let near_player = ctx.players.nearest_player(*ctx.pos, 2.5, true);
+        let near_player = ctx.players.nearest_player(ctx.dim, *ctx.pos, 2.5, true);
         let near_mob = ctx
             .mobs
-            .nearest_matching(*ctx.pos, 2.5, 0, ROLE_NOT_SCARY_PUFFERFISH, ctx.eid, None);
+            .nearest_matching(ctx.dim, *ctx.pos, 2.5, 0, ROLE_NOT_SCARY_PUFFERFISH, ctx.eid, None);
         let threat_present = near_player.is_some() || near_mob.is_some();
 
         if threat_present {

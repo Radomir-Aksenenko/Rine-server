@@ -115,34 +115,34 @@ fn play_targets(x: &mut Ctx) -> CmdResult<i32> {
 fn play_pos(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
     let cat = category_of(x);
-    let pos = x.vec3("pos");
+    let pos = x.vec3("pos")?;
     play(x, &slots, cat, pos, 1.0, 1.0, 0.0)
 }
 
 fn play_volume(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
     let cat = category_of(x);
-    let pos = x.vec3("pos");
-    let volume = x.float("volume");
+    let pos = x.vec3("pos")?;
+    let volume = x.float("volume")?;
     play(x, &slots, cat, pos, volume, 1.0, 0.0)
 }
 
 fn play_pitch(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
     let cat = category_of(x);
-    let pos = x.vec3("pos");
-    let volume = x.float("volume");
-    let pitch = x.float("pitch");
+    let pos = x.vec3("pos")?;
+    let volume = x.float("volume")?;
+    let pitch = x.float("pitch")?;
     play(x, &slots, cat, pos, volume, pitch, 0.0)
 }
 
 fn play_min_volume(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
     let cat = category_of(x);
-    let pos = x.vec3("pos");
-    let volume = x.float("volume");
-    let pitch = x.float("pitch");
-    let min_volume = x.float("minVolume");
+    let pos = x.vec3("pos")?;
+    let volume = x.float("volume")?;
+    let pitch = x.float("pitch")?;
+    let min_volume = x.float("minVolume")?;
     play(x, &slots, cat, pos, volume, pitch, min_volume)
 }
 
@@ -150,7 +150,7 @@ fn play_min_volume(x: &mut Ctx) -> CmdResult<i32> {
 /// at `pos`; a player beyond the range hears `minVolume` two blocks away from
 /// themselves, towards the source, when `minVolume` is positive.
 fn play(x: &mut Ctx, slots: &[usize], category: u8, pos: [f64; 3], volume: f32, pitch: f32, min_volume: f32) -> CmdResult<i32> {
-    let sound = x.id("sound").to_string();
+    let sound = x.id("sound")?.to_string();
     // `SoundEvent.getRange` for a variable-range event, squared in float.
     let range = if volume > 1.0 { 16.0 * volume } else { 16.0 };
     let max_sqr = (range * range) as f64;
@@ -222,7 +222,7 @@ fn stop_all(x: &mut Ctx) -> CmdResult<i32> {
 /// `stopsound <targets> <source> [sound]` and `stopsound <targets> * <sound>`.
 fn stop_source(x: &mut Ctx) -> CmdResult<i32> {
     let source = if x.lit(2) == "*" { None } else { category(x.lit(2)) };
-    let sound = if x.has("sound") { Some(x.id("sound").to_string()) } else { None };
+    let sound = if x.has("sound") { Some(x.id("sound")?.to_string()) } else { None };
     stop(x, source, sound)
 }
 
@@ -267,16 +267,16 @@ fn particle_plain(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn particle_at(x: &mut Ctx) -> CmdResult<i32> {
-    let pos = x.vec3("pos");
+    let pos = x.vec3("pos")?;
     emit(x, pos, [0.0; 3], 0.0, 0, false, None)
 }
 
 /// `/particle <name> <pos> <delta> <speed> <count> [force|normal] [viewers]`.
 fn particle_full(x: &mut Ctx, force: bool) -> CmdResult<i32> {
-    let pos = x.vec3("pos");
-    let delta = x.vec3("delta");
-    let speed = x.float("speed");
-    let count = x.int("count");
+    let pos = x.vec3("pos")?;
+    let delta = x.vec3("delta")?;
+    let speed = x.float("speed")?;
+    let count = x.int("count")?;
     let viewers = if x.has("viewers") { Some(x.players("viewers")?) } else { None };
     emit(x, pos, delta, speed, count, force, viewers)
 }
@@ -292,7 +292,7 @@ fn emit(
     force: bool,
     viewers: Option<Vec<usize>>,
 ) -> CmdResult<i32> {
-    let (type_id, extra, name) = match x.arg("name") {
+    let (type_id, extra, name) = match x.arg("name")? {
         Arg::Particle(p) => {
             let (id, extra) = encode_particle_options(p)?;
             (id, extra, p.id.clone())

@@ -42,7 +42,7 @@ pub fn register(c: &mut Commands) {
 
 fn show(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let holder = match x.arg("dialog") {
+    let holder = match x.arg("dialog")? {
         Arg::IdOrInline(v) => v.clone(),
         _ => return Err(super::stub(x)),
     };

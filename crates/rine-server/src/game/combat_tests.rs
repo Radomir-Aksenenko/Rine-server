@@ -22,6 +22,9 @@ fn make_game(
     let config = Config {
         world_dir: dir.to_string_lossy().into_owned(),
         plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+        vanilla_vegetation: false,
+        generate_structures: false,
+        view_distance: 2,
         ..Config::default()
     };
     let (new_tx, new_rx) = crossbeam_channel::unbounded();

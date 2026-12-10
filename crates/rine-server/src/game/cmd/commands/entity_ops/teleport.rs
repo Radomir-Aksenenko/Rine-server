@@ -51,8 +51,8 @@ enum Look {
 pub fn register(c: &mut Commands) {
     c.exec("teleport location", |x| {
         let eid = x.source_entity()?;
-        let dest = x.vec3("location");
-        let rel = pos_relatives(x, "location", None);
+        let dest = x.vec3("location")?;
+        let rel = pos_relatives(x, "location", None)?;
         teleport_pos(x, vec![eid], dest, rel, None, None)
     });
     c.exec("teleport destination", |x| {
@@ -62,37 +62,37 @@ pub fn register(c: &mut Commands) {
     });
     c.exec("teleport targets location", |x| {
         let targets = x.entities("targets")?;
-        let dest = x.vec3("location");
-        let rel = pos_relatives(x, "location", None);
+        let dest = x.vec3("location")?;
+        let rel = pos_relatives(x, "location", None)?;
         teleport_pos(x, targets, dest, rel, None, None)
     });
     c.exec("teleport targets location rotation", |x| {
         let targets = x.entities("targets")?;
-        let dest = x.vec3("location");
-        let rot = x.rotation("rotation");
-        let rel = pos_relatives(x, "location", Some("rotation"));
+        let dest = x.vec3("location")?;
+        let rot = x.rotation("rotation")?;
+        let rel = pos_relatives(x, "location", Some("rotation"))?;
         teleport_pos(x, targets, dest, rel, Some(rot), None)
     });
     c.exec("teleport targets location facing entity facingEntity", |x| {
         let targets = x.entities("targets")?;
-        let dest = x.vec3("location");
-        let rel = pos_relatives(x, "location", None);
+        let dest = x.vec3("location")?;
+        let rel = pos_relatives(x, "location", None)?;
         let ent = x.entity("facingEntity")?;
         teleport_pos(x, targets, dest, rel, None, Some(Look::Entity(ent, 0)))
     });
     c.exec("teleport targets location facing entity facingEntity facingAnchor", |x| {
         let targets = x.entities("targets")?;
-        let dest = x.vec3("location");
-        let rel = pos_relatives(x, "location", None);
+        let dest = x.vec3("location")?;
+        let rel = pos_relatives(x, "location", None)?;
         let ent = x.entity("facingEntity")?;
-        let anchor = x.enum_("facingAnchor");
+        let anchor = x.enum_("facingAnchor")?;
         teleport_pos(x, targets, dest, rel, None, Some(Look::Entity(ent, anchor)))
     });
     c.exec("teleport targets location facing facingLocation", |x| {
         let targets = x.entities("targets")?;
-        let dest = x.vec3("location");
-        let rel = pos_relatives(x, "location", None);
-        let p = x.vec3("facingLocation");
+        let dest = x.vec3("location")?;
+        let rel = pos_relatives(x, "location", None)?;
+        let p = x.vec3("facingLocation")?;
         teleport_pos(x, targets, dest, rel, None, Some(Look::Pos(p)))
     });
     c.exec("teleport targets destination", |x| {
@@ -104,8 +104,8 @@ pub fn register(c: &mut Commands) {
 
     c.exec("rotate target rotation", |x| {
         let target = x.entity("target")?;
-        let rot = x.rotation("rotation");
-        let coords = x.coords("rotation");
+        let rot = x.rotation("rotation")?;
+        let coords = x.coords("rotation")?;
         // rotation coords: [xRot, yRot]; relative flags per component
         let rel_y = coords.is_relative(1);
         let rel_x = coords.is_relative(0);
@@ -123,13 +123,13 @@ pub fn register(c: &mut Commands) {
     c.exec("rotate target facing entity facingEntity facingAnchor", |x| {
         let target = x.entity("target")?;
         let ent = x.entity("facingEntity")?;
-        let anchor = x.enum_("facingAnchor");
+        let anchor = x.enum_("facingAnchor")?;
         look_at(x.g, x.src, target, Look::Entity(ent, anchor));
         rotate_done(x, target)
     });
     c.exec("rotate target facing facingLocation", |x| {
         let target = x.entity("target")?;
-        let p = x.vec3("facingLocation");
+        let p = x.vec3("facingLocation")?;
         look_at(x.g, x.src, target, Look::Pos(p));
         rotate_done(x, target)
     });
@@ -154,15 +154,15 @@ pub fn register(c: &mut Commands) {
         spread_cmd(x, x.src.dim_id().max_y() + 1)
     });
     c.exec("spreadplayers center spreadDistance maxRange under maxHeight respectTeams targets", |x| {
-        let max_height = x.int("maxHeight");
+        let max_height = x.int("maxHeight")?;
         spread_cmd(x, max_height)
     });
 }
 
 /// Relative flags of a destination (`getRelatives`, same dimension).
 /// `rot_arg` names the rotation argument, `None` when there is none.
-fn pos_relatives(x: &Ctx, name: &str, rot_arg: Option<&str>) -> u32 {
-    let c = x.coords(name);
+fn pos_relatives(x: &Ctx, name: &str, rot_arg: Option<&str>) -> CmdResult<u32> {
+    let c = x.coords(name)?;
     let mut rel = 0;
     for (i, bit) in REL_POSITION.iter().enumerate() {
         if c.is_relative(i) {
@@ -173,11 +173,11 @@ fn pos_relatives(x: &Ctx, name: &str, rot_arg: Option<&str>) -> u32 {
     rel |= match rot_arg {
         None => REL_ROTATION,
         Some(r) => {
-            let rc = x.coords(r);
+            let rc = x.coords(r)?;
             (if rc.is_relative(1) { REL_Y_ROT } else { 0 }) | (if rc.is_relative(0) { REL_X_ROT } else { 0 })
         }
     };
-    rel
+    Ok(rel)
 }
 
 /// `TeleportCommand.teleportToPos`.
@@ -254,6 +254,19 @@ fn perform_teleport(
     }
     let y = if rel & REL_Y_ROT != 0 { y_rot - cur_rot[1] } else { y_rot };
     let xr = if rel & REL_X_ROT != 0 { x_rot - cur_rot[0] } else { x_rot };
+    if g.plugins.is_some() {
+        if let Some(&slot) = g.by_eid.get(&eid) {
+            if let Some(pname) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()) {
+                let mut abs_tp = [0.0f64; 3];
+                for i in 0..3 {
+                    abs_tp[i] = if rel & REL_POSITION[i] != 0 { cur[i] + change[i] } else { change[i] };
+                }
+                if crate::game::plugins::emit_player_teleport(g.plugins.as_ref(), &pname, cur_dim, target_dim, abs_tp, "COMMAND") {
+                    return Ok(());
+                }
+            }
+        }
+    }
     if cur_dim != target_dim {
         let mut abs = [0.0f64; 3];
         for i in 0..3 {
@@ -622,10 +635,10 @@ fn spread_positions(g: &Game, dim: rine_world::DimensionId, pos: &mut [Pos], spr
 /// `SpreadPlayersCommand.spreadPlayers` plus its argument wiring.
 fn spread_cmd(x: &mut Ctx, max_height: i32) -> CmdResult<i32> {
     let dim = x.src.dim_id();
-    let center = x.vec2("center");
-    let spread = x.float("spreadDistance") as f64;
-    let max_range = x.float("maxRange") as f64;
-    let respect = x.bool("respectTeams");
+    let center = x.vec2("center")?;
+    let spread = x.float("spreadDistance")? as f64;
+    let max_range = x.float("maxRange")? as f64;
+    let respect = x.bool("respectTeams")?;
     let eids = x.entities("targets")?;
     let min_y = dim.min_y();
     if max_height < min_y {

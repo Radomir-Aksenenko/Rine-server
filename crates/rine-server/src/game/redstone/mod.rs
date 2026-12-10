@@ -15,6 +15,7 @@
 //! - `schedule_tick(g, pos, delay, priority)`: vanilla `scheduleTick`.
 
 pub(crate) mod be_runtime;
+pub mod core;
 pub mod data;
 pub mod engine;
 pub mod experimental;
@@ -114,11 +115,6 @@ pub fn has_neighbor_signal(g: &Game, pos: BlockPos) -> bool {
     engine::has_neighbor_signal(&g.world.redstone, &View { g, dim: rine_world::DimensionId::Overworld }, pos)
 }
 
-/// Vanilla `Level.getBestNeighborSignal(pos)`.
-pub fn best_neighbor_signal(g: &Game, pos: BlockPos) -> u8 {
-    engine::best_neighbor_signal(&g.world.redstone, &View { g, dim: rine_world::DimensionId::Overworld }, pos)
-}
-
 /// Vanilla `Level.getSignal(pos, direction)`; `dir` is a protocol direction
 /// id pointing from the asking block to `pos`.
 pub fn signal(g: &Game, pos: BlockPos, dir: u8) -> u8 {
@@ -136,12 +132,6 @@ pub fn schedule_tick(g: &mut Game, pos: BlockPos, delay: u32, priority: i8) {
     }
 }
 
-/// Vanilla `getBlockTicks().hasScheduledTick(pos, block)` for the block now at `pos`.
-pub fn has_scheduled_tick(g: &Game, pos: BlockPos) -> bool {
-    let st = g.world.get_block(pos.x, pos.y, pos.z);
-    engine::has_scheduled(&g.world.redstone, pos, block(st))
-}
-
 /// Set a block with vanilla `UPDATE_ALL` side effects, run right away.
 pub fn set_block(g: &mut Game, pos: BlockPos, st: u16) {
     with_engine(g, None, |rs, l| {
@@ -150,10 +140,6 @@ pub fn set_block(g: &mut Game, pos: BlockPos, st: u16) {
 }
 
 /// `LecternBlock.resetBookState`.
-pub fn lectern_reset_book_state(g: &mut Game, pos: BlockPos, has_book: bool) {
-    lectern_reset_book_state_dim(g, rine_world::DimensionId::Overworld, pos, has_book);
-}
-
 pub fn lectern_reset_book_state_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, has_book: bool) {
     with_engine_dim(g, dim, None, |rs, l| {
         engine::lectern_reset_book_state(rs, l, pos, has_book);
@@ -161,10 +147,6 @@ pub fn lectern_reset_book_state_dim(g: &mut Game, dim: rine_world::DimensionId, 
 }
 
 /// `LecternBlock.signalPageChange`.
-pub fn lectern_signal_page_change(g: &mut Game, pos: BlockPos) {
-    lectern_signal_page_change_dim(g, rine_world::DimensionId::Overworld, pos);
-}
-
 pub fn lectern_signal_page_change_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos) {
     with_engine_dim(g, dim, None, |rs, l| {
         engine::lectern_signal_page_change(rs, l, pos);
@@ -280,10 +262,6 @@ pub fn blocks_use(g: &mut Game, slot: usize, pos: BlockPos, ctx: &crate::game::b
 
 /// Placement corrections (`getStateForPlacement`) for a block about to be
 /// placed by a player.
-pub fn placement_state(g: &Game, pos: BlockPos, st: u16) -> u16 {
-    placement_state_dim(g, rine_world::DimensionId::Overworld, pos, st)
-}
-
 pub fn placement_state_dim(g: &Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16) -> u16 {
     if kind(st) == K::None {
         return st;
@@ -291,18 +269,9 @@ pub fn placement_state_dim(g: &Game, dim: rine_world::DimensionId, pos: BlockPos
     engine::placement_state(&g.dim_world(dim).redstone, &View { g, dim }, pos, st)
 }
 
-/// Players on the ground above big dripleaf heads (`BigDripleafBlock.entityInside`).
-pub(crate) fn dripleaf_feet(g: &mut Game, hits: &[(BlockPos, f64)]) {
-    with_engine(g, None, |rs, l| crate::game::blocks::dripleaf::tilt_feet(rs, l, hits));
-}
-
 /// Placement corrections of the block behaviour families
 /// (`blocks::placement`): connections, shapes, persistence. None when the
 /// block cannot be placed there.
-pub fn blocks_placement(g: &Game, pos: BlockPos, st: u16, ctx: &crate::game::blocks::PlaceCtx) -> Option<u16> {
-    blocks_placement_dim(g, rine_world::DimensionId::Overworld, pos, st, ctx)
-}
-
 pub fn blocks_placement_dim(g: &Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16, ctx: &crate::game::blocks::PlaceCtx) -> Option<u16> {
     let view = View { g, dim };
     if kind(st) == K::TripwireHook {
@@ -676,13 +645,6 @@ fn chunks_loaded_dim(g: &mut Game, dim: rine_world::DimensionId) {
             }
         }
     });
-}
-
-/// Run random ticks for sampled positions (see `blocks::random`), in order.
-/// A position is skipped when its block changed since it was sampled
-/// (vanilla reads the state at the moment of the tick).
-pub fn random_ticks(g: &mut Game, hits: &[crate::game::blocks::random::Hit], rng: &mut crate::game::blocks::Rng) {
-    random_ticks_dim(g, rine_world::DimensionId::Overworld, hits, rng);
 }
 
 /// Run random ticks for sampled positions in the specified dimension.

@@ -11,11 +11,13 @@
 //! Because every 8x8 cell caches the bitwise OR of all `role_mask`s inside it, cells that
 //! contain no matching entity type are skipped in a single bitwise AND instruction.
 
+use super::misc_ent::UtilityKind;
 use super::mobs::{
     profile, ROLE_ADULT, ROLE_ANGRY, ROLE_BABY, ROLE_BREEDING, ROLE_LIVING_ANY, ROLE_PANICKING, ROLE_SITTING,
     ROLE_SMALL_SLIME, ROLE_TAMED,
 };
 use crate::game::entity::{Ent, Kind};
+use rine_world::DimensionId;
 
 const CELL_SHIFT: i32 = 3; // 8x8 blocks per horizontal cell
 const NO_CELL: u32 = u32::MAX;
@@ -24,11 +26,14 @@ const NO_CELL: u32 = u32::MAX;
 pub struct MobSnap {
     pub ent_idx: u32,
     pub eid: i32,
+    pub dim: DimensionId,
     pub ty: u16,
     pub pos: [f64; 3],
     pub eye_y: f64,
     pub hw: f32,
     pub h: f32,
+    pub yaw: f32,
+    pub is_dragon: bool,
     pub role_mask: u64,
 }
 
@@ -47,7 +52,7 @@ struct GridCell {
     role_mask: u64,
 }
 
-/// Generation-stamped open-addressed CSR spatial index for all alive mobs.
+/// Generation-stamped open-addressed CSR spatial index for all alive mobs and targetable End Crystals.
 pub struct MobSpatialGrid {
     snaps: Vec<MobSnap>,
     snap_cell: Vec<u32>,
@@ -56,6 +61,8 @@ pub struct MobSpatialGrid {
     buckets: Vec<BucketSlot>,
     mask: usize,
     gen: u32,
+    end_crystal_count: [u32; 3],
+    has_dragon: [bool; 3],
 }
 
 impl Default for MobSpatialGrid {
@@ -82,7 +89,14 @@ impl MobSpatialGrid {
             ],
             mask: cap - 1,
             gen: 0,
+            end_crystal_count: [0; 3],
+            has_dragon: [false; 3],
         }
+    }
+
+    #[inline]
+    pub fn end_crystal_count(&self, dim: DimensionId) -> u32 {
+        self.end_crystal_count[dim.index()]
     }
 
     #[allow(dead_code)]
@@ -98,8 +112,10 @@ impl MobSpatialGrid {
     }
 
     #[inline]
-    fn pack_cell(cx: i32, cz: i32) -> u64 {
-        ((cx as u32 as u64) << 32) | (cz as u32 as u64)
+    fn pack_cell(dim: DimensionId, cx: i32, cz: i32) -> u64 {
+        ((dim.index() as u64) << 62)
+            | (((cx as u32 as u64) & 0x7FFF_FFFF) << 31)
+            | ((cz as u32 as u64) & 0x7FFF_FFFF)
     }
 
     #[inline]
@@ -168,8 +184,8 @@ impl MobSpatialGrid {
     }
 
     #[inline]
-    fn find_cell(&self, cx: i32, cz: i32) -> Option<&GridCell> {
-        let key = Self::pack_cell(cx, cz);
+    fn find_cell(&self, dim: DimensionId, cx: i32, cz: i32) -> Option<&GridCell> {
+        let key = Self::pack_cell(dim, cx, cz);
         let mut idx = Self::hash_key(key) & self.mask;
         let gen = self.gen;
         loop {
@@ -189,62 +205,77 @@ impl MobSpatialGrid {
         self.snaps.clear();
         self.snap_cell.clear();
         self.cells.clear();
+        self.end_crystal_count = [0; 3];
+        self.has_dragon = [false; 3];
 
         let ents = &rine_data::get().entities;
-        // Count live mobs to size hash table cleanly (avoiding rehash mid-pass).
-        let mut live_mobs = 0usize;
+        // Count live mobs + end crystals to size hash table cleanly (avoiding rehash mid-pass).
+        let mut live_entries = 0usize;
         for e in list {
             if !e.removed {
-                if let Kind::Mob(m) = &e.kind {
-                    if !m.dead && m.health > 0.0 {
-                        live_mobs += 1;
+                match &e.kind {
+                    Kind::Mob(m) if !m.dead && m.health > 0.0 => live_entries += 1,
+                    Kind::Utility(UtilityKind::EndCrystal { .. }) => {
+                        live_entries += 1;
+                        self.end_crystal_count[e.dim.index()] += 1;
                     }
+                    _ => {}
                 }
             }
         }
-        if live_mobs == 0 {
+        if live_entries == 0 {
             return;
         }
-        self.clear_table(live_mobs);
+        self.clear_table(live_entries);
 
         // Pass 1: collect snapshots & accumulate per-cell counts + role bitmasks.
         for (idx, e) in list.iter().enumerate() {
             if e.removed {
                 continue;
             }
-            let Kind::Mob(m) = &e.kind else { continue };
-            if m.dead || m.health <= 0.0 {
-                continue;
-            }
-            let info = &ents.list[e.ty as usize];
-            let prof = profile(e.ty);
-            let mut rm = prof.role_mask | ROLE_LIVING_ANY;
-            if m.is_baby {
-                rm |= ROLE_BABY;
-            } else {
-                rm |= ROLE_ADULT;
-            }
-            if m.target.is_some() {
-                rm |= ROLE_ANGRY;
-            }
-            if m.slime_size == 1 {
-                rm |= ROLE_SMALL_SLIME;
-            }
-            if m.in_love > 0 {
-                rm |= ROLE_BREEDING;
-            }
-            if m.tamed {
-                rm |= ROLE_TAMED;
-            }
-            if m.panic_ticks > 0 || m.fire_ticks > 0 {
-                rm |= ROLE_PANICKING;
-            }
-            if m.sitting {
-                rm |= ROLE_SITTING;
-            }
+            let (rm, eye_y, hw, h, is_dragon) = match &e.kind {
+                Kind::Mob(m) if !m.dead && m.health > 0.0 => {
+                    let info = &ents.list[e.ty as usize];
+                    let prof = profile(e.ty);
+                    let mut rm = prof.role_mask | ROLE_LIVING_ANY;
+                    if m.is_baby {
+                        rm |= ROLE_BABY;
+                    } else {
+                        rm |= ROLE_ADULT;
+                    }
+                    if m.target.is_some() {
+                        rm |= ROLE_ANGRY;
+                    }
+                    if m.slime_size == 1 {
+                        rm |= ROLE_SMALL_SLIME;
+                    }
+                    if m.in_love > 0 {
+                        rm |= ROLE_BREEDING;
+                    }
+                    if m.tamed {
+                        rm |= ROLE_TAMED;
+                    }
+                    if m.panic_ticks > 0 || m.fire_ticks > 0 {
+                        rm |= ROLE_PANICKING;
+                    }
+                    if m.sitting {
+                        rm |= ROLE_SITTING;
+                    }
+                    let dr = m.behavior.ender_dragon_phase().is_some();
+                    if dr {
+                        self.has_dragon[e.dim.index()] = true;
+                    }
+                    (rm, e.pos[1] + info.eye_height as f64, info.width * 0.5, info.height, dr)
+                }
+                Kind::Utility(UtilityKind::EndCrystal { .. }) => {
+                    // role_mask = 0 so mob-AI queries ignore End Crystals, while projectile raycast hits them.
+                    (0, e.pos[1] + 1.0, 1.0, 2.0, false)
+                }
+                _ => continue,
+            };
             let cx = (e.pos[0].floor() as i32) >> CELL_SHIFT;
             let cz = (e.pos[2].floor() as i32) >> CELL_SHIFT;
-            let ci = self.get_or_insert_cell(Self::pack_cell(cx, cz));
+            let ci = self.get_or_insert_cell(Self::pack_cell(e.dim, cx, cz));
             let cell = &mut self.cells[ci as usize];
             cell.count += 1;
             cell.role_mask |= rm;
@@ -252,11 +283,14 @@ impl MobSpatialGrid {
             self.snaps.push(MobSnap {
                 ent_idx: idx as u32,
                 eid: e.eid,
+                dim: e.dim,
                 ty: e.ty,
                 pos: e.pos,
-                eye_y: e.pos[1] + info.eye_height as f64,
-                hw: info.width * 0.5,
-                h: info.height,
+                eye_y,
+                hw,
+                h,
+                yaw: e.rot[0],
+                is_dragon,
                 role_mask: rm,
             });
             self.snap_cell.push(ci);
@@ -290,6 +324,7 @@ impl MobSpatialGrid {
     /// Cells whose aggregate bitmask does not intersect `req_mask` are skipped in O(1).
     pub fn nearest_matching(
         &self,
+        dim: DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -309,14 +344,14 @@ impl MobSpatialGrid {
         let mut best: Option<(usize, f64)> = None;
         for cx in x0..=x1 {
             for cz in z0..=z1 {
-                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                let Some(cell) = self.find_cell(dim, cx, cz) else { continue };
                 if (cell.role_mask & req_mask) == 0 {
                     continue;
                 }
                 let end = (cell.start + cell.count) as usize;
                 for &si in &self.order[cell.start as usize..end] {
                     let s = &self.snaps[si as usize];
-                    if s.eid == exclude_eid {
+                    if s.dim != dim || s.eid == exclude_eid {
                         continue;
                     }
                     if (s.role_mask & req_mask) == 0 || (s.role_mask & forbid_mask) != 0 {
@@ -344,6 +379,7 @@ impl MobSpatialGrid {
     /// (`(role_mask & req_mask) == req_mask`) and `(role_mask & forbid_mask) == 0`.
     pub fn nearest_matching_all(
         &self,
+        dim: DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -363,14 +399,14 @@ impl MobSpatialGrid {
         let mut best: Option<(usize, f64)> = None;
         for cx in x0..=x1 {
             for cz in z0..=z1 {
-                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                let Some(cell) = self.find_cell(dim, cx, cz) else { continue };
                 if (cell.role_mask & req_mask) != req_mask {
                     continue;
                 }
                 let end = (cell.start + cell.count) as usize;
                 for &si in &self.order[cell.start as usize..end] {
                     let s = &self.snaps[si as usize];
-                    if s.eid == exclude_eid {
+                    if s.dim != dim || s.eid == exclude_eid {
                         continue;
                     }
                     if (s.role_mask & req_mask) != req_mask || (s.role_mask & forbid_mask) != 0 {
@@ -398,6 +434,7 @@ impl MobSpatialGrid {
     /// matching `FollowParentGoal`'s `boundingBox.inflate(8.0, 4.0, 8.0)`.
     pub fn nearest_matching_parent(
         &self,
+        dim: DimensionId,
         pos: [f64; 3],
         horiz_dist: f64,
         vert_dist: f64,
@@ -416,14 +453,14 @@ impl MobSpatialGrid {
         let mut best: Option<(usize, f64)> = None;
         for cx in x0..=x1 {
             for cz in z0..=z1 {
-                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                let Some(cell) = self.find_cell(dim, cx, cz) else { continue };
                 if (cell.role_mask & req_mask) == 0 {
                     continue;
                 }
                 let end = (cell.start + cell.count) as usize;
                 for &si in &self.order[cell.start as usize..end] {
                     let s = &self.snaps[si as usize];
-                    if s.eid == exclude_eid || s.ty != same_ty || (s.role_mask & req_mask) == 0 {
+                    if s.dim != dim || s.eid == exclude_eid || s.ty != same_ty || (s.role_mask & req_mask) == 0 {
                         continue;
                     }
                     let dx = s.pos[0] - pos[0];
@@ -445,6 +482,7 @@ impl MobSpatialGrid {
     /// Visits every mob within `max_dist` matching `req_mask` (with 1-cycle empty-cell skip).
     pub fn for_each_in_radius(
         &self,
+        dim: DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -462,14 +500,14 @@ impl MobSpatialGrid {
 
         for cx in x0..=x1 {
             for cz in z0..=z1 {
-                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                let Some(cell) = self.find_cell(dim, cx, cz) else { continue };
                 if (cell.role_mask & req_mask) == 0 {
                     continue;
                 }
                 let end = (cell.start + cell.count) as usize;
                 for &si in &self.order[cell.start as usize..end] {
                     let s = &self.snaps[si as usize];
-                    if s.eid == exclude_eid || (s.role_mask & req_mask) == 0 {
+                    if s.dim != dim || s.eid == exclude_eid || (s.role_mask & req_mask) == 0 {
                         continue;
                     }
                     let dx = s.pos[0] - pos[0];
@@ -487,6 +525,7 @@ impl MobSpatialGrid {
     /// Visits every mob whose bounding box intersects `[min, max]` and matches `req_mask`.
     pub fn for_each_in_aabb(
         &self,
+        dim: DimensionId,
         min: [f64; 3],
         max: [f64; 3],
         req_mask: u64,
@@ -502,14 +541,14 @@ impl MobSpatialGrid {
 
         for cx in x0..=x1 {
             for cz in z0..=z1 {
-                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                let Some(cell) = self.find_cell(dim, cx, cz) else { continue };
                 if (cell.role_mask & req_mask) == 0 {
                     continue;
                 }
                 let end = (cell.start + cell.count) as usize;
                 for &si in &self.order[cell.start as usize..end] {
                     let s = &self.snaps[si as usize];
-                    if (s.role_mask & req_mask) == 0 {
+                    if s.dim != dim || (s.role_mask & req_mask) == 0 {
                         continue;
                     }
                     let hw = f64::from(s.hw);
@@ -528,10 +567,11 @@ impl MobSpatialGrid {
         }
     }
 
-    /// O(1) spatial raycast against alive mob hitboxes (inflated by 0.3 like vanilla `ProjectileUtil`).
+    /// O(1) spatial raycast against alive mob & End Crystal hitboxes (inflated by 0.3 like vanilla `ProjectileUtil`).
     /// Only inspects the 8x8 cells overlapped by the ray's bounding box.
     pub fn raycast_mob(
         &self,
+        dim: DimensionId,
         start: [f64; 3],
         vel: [f64; 3],
         max_t: f64,
@@ -543,7 +583,7 @@ impl MobSpatialGrid {
         }
         let end_x = start[0] + vel[0] * max_t;
         let end_z = start[2] + vel[2] * max_t;
-        let pad = 2.0;
+        let pad = if self.has_dragon[dim.index()] { 10.0 } else { 2.0 };
         let x0 = (start[0].min(end_x) - pad).floor() as i32 >> CELL_SHIFT;
         let x1 = (start[0].max(end_x) + pad).floor() as i32 >> CELL_SHIFT;
         let z0 = (start[2].min(end_z) - pad).floor() as i32 >> CELL_SHIFT;
@@ -552,11 +592,29 @@ impl MobSpatialGrid {
         let mut best: Option<(usize, i32, f64)> = None;
         for cx in x0..=x1 {
             for cz in z0..=z1 {
-                let Some(cell) = self.find_cell(cx, cz) else { continue };
+                let Some(cell) = self.find_cell(dim, cx, cz) else { continue };
                 let end = (cell.start + cell.count) as usize;
                 for &si in &self.order[cell.start as usize..end] {
                     let s = &self.snaps[si as usize];
-                    if skip_eid != 0 && s.eid == skip_eid {
+                    if s.dim != dim || (skip_eid != 0 && s.eid == skip_eid) {
+                        continue;
+                    }
+                    if s.is_dragon {
+                        for part in super::behaviors::bosses::EnderDragonState::compute_parts(s.pos, s.yaw) {
+                            let bb = [
+                                part.min[0] - 0.3,
+                                part.min[1] - 0.3,
+                                part.min[2] - 0.3,
+                                part.max[0] + 0.3,
+                                part.max[1] + 0.3,
+                                part.max[2] + 0.3,
+                            ];
+                            if let Some(t) = ray_aabb_t(start, vel, bb) {
+                                if t <= max_t && best.is_none_or(|(_, _, bt)| t < bt) {
+                                    best = Some((s.ent_idx as usize, s.eid, t));
+                                }
+                            }
+                        }
                         continue;
                     }
                     let hw = s.hw as f64 + 0.3;
@@ -618,14 +676,62 @@ mod tests {
         grid.rebuild(&list);
         assert_eq!(grid.len(), 51);
 
-        let cat = grid.nearest_matching([0.5, 64.0, 0.5], 8.0, ROLE_CAT_OCELOT, 0, 0, None);
+        let cat = grid.nearest_matching(DimensionId::Overworld, [0.5, 64.0, 0.5], 8.0, ROLE_CAT_OCELOT, 0, 0, None);
         assert_eq!(cat.map(|(s, _)| s.eid), Some(999));
 
-        let no_wolf = grid.nearest_matching([0.5, 64.0, 0.5], 16.0, ROLE_WOLF, 0, 0, None);
+        let no_wolf = grid.nearest_matching(DimensionId::Overworld, [0.5, 64.0, 0.5], 16.0, ROLE_WOLF, 0, 0, None);
         assert!(no_wolf.is_none());
 
-        let hit = grid.raycast_mob([-1.0, 65.0, 0.5], [2.0, 0.0, 0.0], 1.0, 0, crate::game::projectile::ray_aabb_t);
+        let hit = grid.raycast_mob(DimensionId::Overworld, [-1.0, 65.0, 0.5], [2.0, 0.0, 0.0], 1.0, 0, crate::game::projectile::ray_aabb_t);
         assert!(hit.is_some());
         assert_eq!(hit.unwrap().1, 100);
+    }
+
+    #[test]
+    fn phase1_cross_dimension_isolation_and_end_crystal_raycast() {
+        rine_data::init();
+        let ents = &rine_data::get().entities;
+        let z_ty = ents.id("zombie").unwrap() as u16;
+        let crystal_ty = ents.id("end_crystal").unwrap() as u16;
+
+        let mut nether_zombie = Ent::new(201, Uuid::nil(), z_ty, Kind::Mob(Box::new(MobState::new(z_ty))), [2.0, 64.0, 0.5], [0.0; 3]);
+        nether_zombie.dim = DimensionId::Nether;
+
+        let mut end_crystal = Ent::new(
+            301,
+            Uuid::nil(),
+            crystal_ty,
+            Kind::Utility(UtilityKind::EndCrystal { show_bottom: true, beam_target: None }),
+            [5.0, 64.0, 0.5],
+            [0.0; 3],
+        );
+        end_crystal.dim = DimensionId::End;
+
+        let mut end_crystal_2 = Ent::new(
+            302,
+            Uuid::nil(),
+            crystal_ty,
+            Kind::Utility(UtilityKind::EndCrystal { show_bottom: true, beam_target: None }),
+            [15.0, 64.0, 0.5],
+            [0.0; 3],
+        );
+        end_crystal_2.dim = DimensionId::End;
+
+        let list = vec![nether_zombie, end_crystal, end_crystal_2];
+        let mut grid = MobSpatialGrid::new();
+        grid.rebuild(&list);
+
+        // Cross-dimension isolation: Nether zombie is invisible to Overworld queries, visible in Nether.
+        assert!(grid.nearest_matching(DimensionId::Overworld, [2.0, 64.0, 0.5], 16.0, ROLE_LIVING_ANY, 0, 0, None).is_none());
+        assert_eq!(grid.nearest_matching(DimensionId::Nether, [2.0, 64.0, 0.5], 16.0, ROLE_LIVING_ANY, 0, 0, None).map(|(s, _)| s.eid), Some(201));
+        assert!(grid.raycast_mob(DimensionId::Overworld, [0.0, 65.0, 0.5], [5.0, 0.0, 0.0], 1.0, 0, crate::game::projectile::ray_aabb_t).is_none());
+        assert_eq!(grid.raycast_mob(DimensionId::Nether, [0.0, 65.0, 0.5], [5.0, 0.0, 0.0], 1.0, 0, crate::game::projectile::ray_aabb_t).map(|(_, eid, _)| eid), Some(201));
+
+        // End crystal count per dimension + projectile raycast hits EndCrystal in End (not Overworld).
+        assert_eq!(grid.end_crystal_count(DimensionId::End), 2);
+        assert_eq!(grid.end_crystal_count(DimensionId::Overworld), 0);
+        assert!(grid.raycast_mob(DimensionId::Overworld, [2.0, 65.0, 0.5], [6.0, 0.0, 0.0], 1.0, 0, crate::game::projectile::ray_aabb_t).is_none());
+        let crystal_hit = grid.raycast_mob(DimensionId::End, [2.0, 65.0, 0.5], [6.0, 0.0, 0.0], 1.0, 0, crate::game::projectile::ray_aabb_t);
+        assert_eq!(crystal_hit.map(|(_, eid, _)| eid), Some(301));
     }
 }

@@ -150,6 +150,7 @@ pub struct EnderDragonState {
     orbit_angle: f64,
     clockwise: bool,
     charge_target: Option<[f64; 3]>,
+    last_yaw: f32,
 }
 
 impl Default for EnderDragonState {
@@ -171,6 +172,7 @@ impl EnderDragonState {
             orbit_angle: 0.0,
             clockwise: false,
             charge_target: None,
+            last_yaw: 0.0,
         }
     }
 
@@ -223,6 +225,36 @@ impl EnderDragonState {
             mk(DragonPartKind::Wing1, right_x * 4.5, 2.0, right_z * 4.5, 4.0, 2.0),
             mk(DragonPartKind::Wing2, -right_x * 4.5, 2.0, -right_z * 4.5, 4.0, 2.0),
         ]
+    }
+
+    /// Picks the closest of the 8 `EnderDragonPart` world-space AABBs to `point`.
+    pub fn closest_part(pos: [f64; 3], yaw_deg: f32, point: [f64; 3]) -> DragonPartKind {
+        let parts = Self::compute_parts(pos, yaw_deg);
+        let mut best = DragonPartKind::Body;
+        let mut best_d2 = f64::INFINITY;
+        for b in &parts {
+            let dx = if point[0] < b.min[0] { b.min[0] - point[0] } else if point[0] > b.max[0] { point[0] - b.max[0] } else { 0.0 };
+            let dy = if point[1] < b.min[1] { b.min[1] - point[1] } else if point[1] > b.max[1] { point[1] - b.max[1] } else { 0.0 };
+            let dz = if point[2] < b.min[2] { b.min[2] - point[2] } else if point[2] > b.max[2] { point[2] - b.max[2] } else { 0.0 };
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = b.kind;
+            }
+        }
+        best
+    }
+
+    pub fn part_damage_at(
+        &mut self,
+        pos: [f64; 3],
+        attacker_pos: Option<[f64; 3]>,
+        raw_damage: f32,
+        is_arrow: bool,
+        max_health: f32,
+    ) -> f32 {
+        let part = attacker_pos.map_or(DragonPartKind::Head, |ap| Self::closest_part(pos, self.last_yaw, ap));
+        self.compute_part_damage(part, raw_damage, is_arrow, max_health)
     }
 
     /// Exact Vanilla `EnderDragon.hurt(EnderDragonPart, DamageSource, float)`:
@@ -278,6 +310,7 @@ impl EnderDragonState {
     ) where
         F: FnMut(i32, i32, i32) -> u16,
     {
+        self.last_yaw = yaw_deg;
         self.phase_ticks += 1;
 
         match self.phase {

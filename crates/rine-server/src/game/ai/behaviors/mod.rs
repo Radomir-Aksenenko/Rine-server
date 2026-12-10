@@ -37,6 +37,7 @@ pub struct MobProbe {
 pub trait MobQuery {
     fn nearest_matching(
         &self,
+        dim: rine_world::DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -47,6 +48,7 @@ pub trait MobQuery {
 
     fn nearest_matching_all(
         &self,
+        dim: rine_world::DimensionId,
         pos: [f64; 3],
         max_dist: f64,
         req_mask: u64,
@@ -56,6 +58,10 @@ pub trait MobQuery {
     ) -> Option<(MobProbe, f64)>;
 
     fn by_eid(&self, eid: i32) -> Option<MobProbe>;
+
+    fn end_crystal_count(&self, _dim: rine_world::DimensionId) -> u32 {
+        0
+    }
 }
 
 /// Vanilla 26.3 `net.minecraft.world.entity.Pose` ordinals.
@@ -82,6 +88,7 @@ pub const POSE_INHALING: u8 = 17;
 pub struct BehaviorTickCtx<'a, L: BlockLookup, M: MobQuery> {
     pub lookup: &'a mut L,
     pub eid: i32,
+    pub dim: rine_world::DimensionId,
     pub ty: u16,
     pub mob_name: &'static str,
     pub pos: &'a mut [f64; 3],
@@ -150,6 +157,8 @@ pub struct BehaviorTickOut {
     pub barter_complete: bool,
     pub explode_power: Option<f32>,
     pub dragon_breath_cloud: Option<[f64; 3]>,
+    pub dragon_fireball_target: Option<[f64; 3]>,
+    pub break_blocks: Vec<[i32; 3]>,
     pub warden_darkness: bool,
     pub warden_sonic_boom: Option<Uuid>,
     pub allay_drop: Option<(Uuid, [i32; 3], u32, u8)>,
@@ -1195,6 +1204,12 @@ impl MobBehavior {
     pub fn creaking_begin_tear_down(&mut self) {
         if let Some(BehaviorState::Creaking(b)) = self.inner.as_deref_mut() { b.begin_tear_down(); }
     }
+    pub fn warden_start_emerging(&mut self) {
+        if let Some(BehaviorState::Warden(b)) = self.inner.as_deref_mut() { b.start_emerging(); }
+    }
+    pub fn warden_is_emerging(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::Warden(b)) if b.pose() == bosses::WardenPose::Emerging)
+    }
     pub fn warden_on_vibration(&mut self, info: &brain::VibrationInfo) {
         if let Some(BehaviorState::Warden(b)) = self.inner.as_deref_mut() { b.on_vibration(info); }
     }
@@ -1331,6 +1346,19 @@ impl MobBehavior {
             _ => None,
         }
     }
+    pub fn ender_dragon_part_damage_at(
+        &mut self,
+        pos: [f64; 3],
+        attacker_pos: Option<[f64; 3]>,
+        dmg: f32,
+        is_arrow: bool,
+        max_hp: f32,
+    ) -> Option<f32> {
+        match self.inner.as_deref_mut() {
+            Some(BehaviorState::EnderDragon(b)) => Some(b.part_damage_at(pos, attacker_pos, dmg, is_arrow, max_hp)),
+            _ => None,
+        }
+    }
     pub fn ender_dragon_start_dying(&mut self) -> bool {
         if let Some(BehaviorState::EnderDragon(b)) = self.inner.as_deref_mut() {
             if b.phase() != bosses::DragonPhase::Dying { b.start_dying(); return true; }
@@ -1339,6 +1367,20 @@ impl MobBehavior {
     }
     pub fn ender_dragon_is_dying(&self) -> bool {
         matches!(self.inner.as_deref(), Some(BehaviorState::EnderDragon(b)) if b.phase() == bosses::DragonPhase::Dying)
+    }
+    pub fn ender_dragon_is_sitting(&self) -> bool {
+        matches!(self.inner.as_deref(), Some(BehaviorState::EnderDragon(b)) if b.phase().is_sitting())
+    }
+    pub fn ender_dragon_phase(&self) -> Option<bosses::DragonPhase> {
+        match self.inner.as_deref() {
+            Some(BehaviorState::EnderDragon(b)) => Some(b.phase()),
+            _ => None,
+        }
+    }
+    pub fn ender_dragon_set_phase(&mut self, next: bosses::DragonPhase) {
+        if let Some(BehaviorState::EnderDragon(b)) = self.inner.as_deref_mut() {
+            b.set_phase(next);
+        }
     }
 }
 

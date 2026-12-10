@@ -231,7 +231,7 @@ fn world_seed(x: &Ctx) -> i64 {
 }
 
 fn sample(x: &mut Ctx, announce: bool) -> CmdResult<i32> {
-    let range = match x.arg("range") {
+    let range = match x.arg("range")? {
         Arg::IntRange(r) => *r,
         _ => IntRange::default(),
     };
@@ -240,11 +240,11 @@ fn sample(x: &mut Ctx, announce: bool) -> CmdResult<i32> {
 }
 
 fn sample_seq(x: &mut Ctx, announce: bool) -> CmdResult<i32> {
-    let range = match x.arg("range") {
+    let range = match x.arg("range")? {
         Arg::IntRange(r) => *r,
         _ => IntRange::default(),
     };
-    let id = x.id("sequence").to_string();
+    let id = x.id("sequence")?.to_string();
     let seed = world_seed(x);
     roll(range, Some((id, seed)), announce, x)
 }
@@ -287,15 +287,15 @@ fn reset_all(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn reset_all_with(x: &mut Ctx, inc_world: Option<bool>) -> CmdResult<i32> {
-    let salt = x.int("seed");
+    let salt = x.int("seed")?;
     let n = x.g.cs.random.clear_with_defaults(Some((salt, inc_world.unwrap_or(true), true)));
     reset_done(x, n)
 }
 
 fn reset_all_full(x: &mut Ctx) -> CmdResult<i32> {
-    let salt = x.int("seed");
-    let w = x.bool("includeWorldSeed");
-    let q = x.bool("includeSequenceId");
+    let salt = x.int("seed")?;
+    let w = x.bool("includeWorldSeed")?;
+    let q = x.bool("includeSequenceId")?;
     let n = x.g.cs.random.clear_with_defaults(Some((salt, w, q)));
     reset_done(x, n)
 }
@@ -306,33 +306,33 @@ fn reset_seq_msg(x: &mut Ctx, id: &str) -> CmdResult<i32> {
 }
 
 fn reset_seq(x: &mut Ctx) -> CmdResult<i32> {
-    let id = x.id("sequence").to_string();
+    let id = x.id("sequence")?.to_string();
     let seed = world_seed(x);
     x.g.cs.random.reset_sequence(&id, seed);
     reset_seq_msg(x, &id)
 }
 
 fn reset_seq_custom(x: &mut Ctx, salt: i32, inc_world: bool, inc_seq: bool) -> CmdResult<i32> {
-    let id = x.id("sequence").to_string();
+    let id = x.id("sequence")?.to_string();
     let seed = world_seed(x);
     x.g.cs.random.reset_sequence_custom(&id, seed, salt, inc_world, inc_seq);
     reset_seq_msg(x, &id)
 }
 
 fn reset_seq_with(x: &mut Ctx) -> CmdResult<i32> {
-    let salt = x.int("seed");
+    let salt = x.int("seed")?;
     reset_seq_custom(x, salt, true, true)
 }
 
 fn reset_seq_world(x: &mut Ctx) -> CmdResult<i32> {
-    let salt = x.int("seed");
-    let w = x.bool("includeWorldSeed");
+    let salt = x.int("seed")?;
+    let w = x.bool("includeWorldSeed")?;
     reset_seq_custom(x, salt, w, true)
 }
 
 fn reset_seq_full(x: &mut Ctx) -> CmdResult<i32> {
-    let salt = x.int("seed");
-    let w = x.bool("includeWorldSeed");
-    let q = x.bool("includeSequenceId");
+    let salt = x.int("seed")?;
+    let w = x.bool("includeWorldSeed")?;
+    let q = x.bool("includeSequenceId")?;
     reset_seq_custom(x, salt, w, q)
 }

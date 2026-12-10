@@ -69,7 +69,7 @@ pub fn elapsed_seconds(g: &Game, id: &str) -> Option<f64> {
 }
 
 fn create(x: &mut Ctx) -> CmdResult<i32> {
-    let id = x.id("id").to_string();
+    let id = x.id("id")?.to_string();
     if x.g.cs.stopwatch.watches.contains_key(&id) {
         return Err(CmdError::tr("commands.stopwatch.already_exists", vec![lit(&id)]));
     }
@@ -80,7 +80,7 @@ fn create(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn query(x: &mut Ctx, scale: f64) -> CmdResult<i32> {
-    let id = x.id("id").to_string();
+    let id = x.id("id")?.to_string();
     let Some(elapsed) = elapsed_seconds(x.g, &id) else {
         return Err(CmdError::tr("commands.stopwatch.does_not_exist", vec![lit(&id)]));
     };
@@ -89,12 +89,12 @@ fn query(x: &mut Ctx, scale: f64) -> CmdResult<i32> {
 }
 
 fn query_scaled(x: &mut Ctx) -> CmdResult<i32> {
-    let scale = x.double("scale");
+    let scale = x.double("scale")?;
     query(x, scale)
 }
 
 fn restart(x: &mut Ctx) -> CmdResult<i32> {
-    let id = x.id("id").to_string();
+    let id = x.id("id")?.to_string();
     let Some(slot) = x.g.cs.stopwatch.watches.get_mut(&id) else {
         return Err(CmdError::tr("commands.stopwatch.does_not_exist", vec![lit(&id)]));
     };
@@ -105,7 +105,7 @@ fn restart(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn remove(x: &mut Ctx) -> CmdResult<i32> {
-    let id = x.id("id").to_string();
+    let id = x.id("id")?.to_string();
     if x.g.cs.stopwatch.watches.remove(&id).is_none() {
         return Err(CmdError::tr("commands.stopwatch.does_not_exist", vec![lit(&id)]));
     }

@@ -26,9 +26,8 @@ pub fn on_join(g: &mut Game, slot: usize) {
     }
 }
 
-/// Write `data/scoreboard.dat` (gzip NBT, vanilla `ScoreboardSaveData`).
-pub fn save(g: &Game, world_dir: &str) {
-    let sb = &g.cs.scoreboard;
+/// Serialize `data/scoreboard.dat` payload in memory (vanilla `ScoreboardSaveData`).
+fn snapshot_nbt(sb: &State) -> Vec<u8> {
     let objectives: Vec<Tag> = sb.objectives().map(|(_, o)| objective_tag(o)).collect();
     let mut scores: Vec<Tag> = Vec::new();
     for ((hid, oid), s) in &sb.scores {
@@ -60,8 +59,24 @@ pub fn save(g: &Game, world_dir: &str) {
         .with("PlayerScores", Tag::List(scores))
         .with("DisplaySlots", Tag::Compound(slots))
         .with("Teams", Tag::List(teams));
-    let raw = nbt_root(&[("data", data), ("DataVersion", Tag::Int(DATA_VERSION))]);
+    nbt_root(&[("data", data), ("DataVersion", Tag::Int(DATA_VERSION))])
+}
+
+/// Write `data/scoreboard.dat` synchronously (shutdown / `save-all flush`).
+pub fn save(g: &Game, world_dir: &str) {
+    let raw = snapshot_nbt(&g.cs.scoreboard);
     write_gzip(&Path::new(world_dir).join("data").join("scoreboard.dat"), &raw);
+}
+
+/// Snapshot `data/scoreboard.dat` in memory and write asynchronously via `spawn` (`IO_SAVE_POOL`).
+pub fn save_async(g: &Game, world_dir: &str, spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>)) {
+    save_state_async(&g.cs.scoreboard, world_dir, spawn);
+}
+
+fn save_state_async(sb: &State, world_dir: &str, spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'static>)) {
+    let raw = snapshot_nbt(sb);
+    let path = Path::new(world_dir).join("data").join("scoreboard.dat");
+    spawn(Box::new(move || write_gzip(&path, &raw)));
 }
 
 /// Read `data/scoreboard.dat` if present, replacing the board.
@@ -501,4 +516,44 @@ fn inflate(d: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod async_save_tests {
+    use super::*;
+
+    #[test]
+    fn save_async_dispatches_to_spawn_callback_off_tick() {
+        rine_data::init();
+        let dir = std::env::temp_dir().join(format!("rine-sb-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wdir = dir.to_string_lossy().to_string();
+
+        let mut sb = State::default();
+        sb.insert_objective(Objective {
+            name: "test_obj".into(),
+            criteria: criteria_of("dummy"),
+            display: Text::plain("Test"),
+            render: 0,
+            auto_update: false,
+            format: None,
+        });
+
+        let mut queued: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
+        save_state_async(&sb, &wdir, |job| queued.push(job));
+        assert_eq!(queued.len(), 1, "save_async must enqueue 1 background job");
+        let path = Path::new(&wdir).join("data").join("scoreboard.dat");
+        assert!(!path.exists(), "save_async must not write synchronously on tick");
+
+        queued.pop().unwrap()();
+        assert!(path.exists(), "running the queued job must persist scoreboard.dat");
+
+        let root = read_root_file(&path).expect("saved scoreboard.dat readable");
+        let (_, data) = root.iter().find(|(k, _)| k == "data").expect("data compound");
+        let objs = list_of(data, "Objectives");
+        assert!(objs.iter().any(|o| str_of(o, "Name").as_deref() == Some("test_obj")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 

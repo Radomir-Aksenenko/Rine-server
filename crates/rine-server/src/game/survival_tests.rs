@@ -205,6 +205,9 @@ mod tests {
         let cfg = crate::config::Config {
             world_dir: dir.to_string_lossy().into_owned(),
             plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            vanilla_vegetation: false,
+            generate_structures: false,
+            view_distance: 2,
             ..crate::config::Config::default()
         };
         let (new_tx, new_rx) = crossbeam_channel::unbounded();
@@ -282,6 +285,9 @@ mod pose_and_hazard_tests {
         let cfg = crate::config::Config {
             world_dir: dir.to_string_lossy().into_owned(),
             plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            vanilla_vegetation: false,
+            generate_structures: false,
+            view_distance: 2,
             ..crate::config::Config::default()
         };
         let (new_tx, new_rx) = crossbeam_channel::unbounded();
@@ -577,6 +583,9 @@ mod combat_batch1_tests {
         let cfg = crate::config::Config {
             world_dir: dir.to_string_lossy().into_owned(),
             plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
+            vanilla_vegetation: false,
+            generate_structures: false,
+            view_distance: 2,
             ..crate::config::Config::default()
         };
         let (new_tx, new_rx) = crossbeam_channel::unbounded();

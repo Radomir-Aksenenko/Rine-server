@@ -2,6 +2,8 @@
 
 pub mod dim;
 pub mod chunk;
+#[path = "saved/legacy_datafix.rs"]
+pub mod legacy_datafix;
 pub mod anvil;
 pub mod level;
 pub mod encode;

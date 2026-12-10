@@ -108,7 +108,7 @@ pub fn format_profile_reply(reply: ProfileReply) -> (Option<usize>, Text) {
 
 /// Vanilla lookup is asynchronous and returns `SINGLE_SUCCESS` immediately.
 fn by_name(x: &mut Ctx) -> CmdResult<i32> {
-    let name = x.str("name").to_string();
+    let name = x.str("name")?.to_string();
     let target_slot = x.src.entity.and_then(|eid| x.g.by_eid.get(&eid).copied());
     if !x.g.request_profile_lookup(target_slot, ProfileQuery::Name(name.clone())) {
         x.failure(Text::tr("commands.fetchprofile.name.failure", vec![lit(name)]));
@@ -117,7 +117,7 @@ fn by_name(x: &mut Ctx) -> CmdResult<i32> {
 }
 
 fn by_id(x: &mut Ctx) -> CmdResult<i32> {
-    let id = match x.arg("id") {
+    let id = match x.arg("id")? {
         Arg::Uuid(v) => Uuid::from_u128(*v),
         _ => return Err(super::stub(x)),
     };

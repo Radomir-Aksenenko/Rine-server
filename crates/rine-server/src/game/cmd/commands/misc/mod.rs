@@ -36,8 +36,11 @@ pub fn register(c: &mut Commands) {
 
 /// Error for a command path whose feature Rine does not have yet.
 pub fn stub(x: &Ctx) -> CmdError {
-    let id = x.g.cmds.tree.find(x.path()).expect("command path in tree");
-    crate::game::cmd::unimplemented_error(&*x.g, id)
+    if let Some(id) = x.g.cmds.tree.find(x.path()) {
+        crate::game::cmd::unimplemented_error(&*x.g, id)
+    } else {
+        CmdError::new(Text::key("command.failed"))
+    }
 }
 
 /// Colour as `#RRGGBB` (the form the chat colour field takes).

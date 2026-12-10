@@ -259,6 +259,8 @@ pub struct World {
     brushable: AHashMap<BlockPos, super::structures::brush::BrushState>,
     /// Vanilla `PoiManager` backed by `dimensions/minecraft/<dim>/poi/r.<rx>.<rz>.mca`.
     poi: rine_world::PoiManager,
+    /// Number of in-flight asynchronous POI save batches running on `IO_SAVE_POOL`.
+    poi_saving: Arc<std::sync::atomic::AtomicUsize>,
     /// Vanilla 26.3 `TicketStorage` + `DistanceManager` (`FULL` / `BLOCK_TICKING` / `ENTITY_TICKING`).
     tickets: rine_world::DistanceManager,
     simulation_distance: i32,
@@ -467,6 +469,25 @@ impl World {
         Self::with_generator(Generator::for_dim_with_overlay(seed, vanilla_vegetation, Some(dir), dim, options, overlay), dir, dim)
     }
 
+    /// Creates a live `World` for an arbitrary custom datapack dimension (`data/<ns>/dimension/<path>.json`).
+    pub fn new_custom(
+        seed: i64,
+        dir: &str,
+        vanilla_vegetation: bool,
+        stem: &rine_world::dim::LevelStem,
+        dim_type: &rine_world::dim::DimensionTypeDef,
+        options: rine_world::gen::presets::WorldOptions,
+        overlay: Option<Arc<rine_worldgen::datapack::WorldgenOverlay>>,
+    ) -> Self {
+        let subpath = stem.storage_subpath();
+        let generator = Generator::for_custom_dimension(seed, stem, dim_type, vanilla_vegetation, Some(dir), options, overlay);
+        let mut w = Self::with_generator(generator, dir, DimensionId::Overworld);
+        w.store = Arc::new(RegionStore::open_subpath(dir, &subpath));
+        w.entity_store = Arc::new(rine_world::anvil::AnvilStore::open_subpath(dir, &subpath, "entities"));
+        w.poi = rine_world::PoiManager::open_subpath(dir, &subpath);
+        w
+    }
+
     fn with_generator(generator: Generator, dir: &str, dim: DimensionId) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (light_tx, light_rx) = crossbeam_channel::unbounded();
@@ -484,6 +505,7 @@ impl World {
             rs_events: Vec::new(), be_removed: Vec::new(), be_added: Vec::new(), sculk_changed: Vec::new(),
             rs_mute: false, rs_time: 0, rs_loaded: Vec::new(), lightning_rods: AHashMap::new(),
             brushable: AHashMap::new(), poi: rine_world::PoiManager::open(dir, dim),
+            poi_saving: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tickets: rine_world::DistanceManager::new(), simulation_distance: 10, empty_time: 0,
             raids: rine_world::saved::RaidsStore::default(), end_gateways: AHashMap::new(),
             light_engine: rine_world::light_engine::LevelLightEngine::new(), inc_light_chunks: AHashSet::new(),
@@ -1527,10 +1549,17 @@ impl World {
         enqueue_chunk_save(snap, false, self.store.clone(), self.saving.clone(), self.generator.clone());
     }
 
-    /// Saves the changed chunks, flushes POIs, and writes the decoration frontier on `IO_SAVE_POOL`.
+    /// Saves the changed chunks, snapshots dirty POIs, and writes the decoration frontier on `IO_SAVE_POOL`.
     pub fn save_all(&mut self) {
         self.save_chunks();
-        let _ = self.poi.flush_all();
+        if let Some(poi_batch) = self.poi.take_dirty_snapshot() {
+            let in_flight = self.poi_saving.clone();
+            in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            io_save_pool().spawn(move || {
+                let _ = poi_batch.write_all();
+                in_flight.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            });
+        }
         if self.persisting.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
@@ -1555,6 +1584,9 @@ impl World {
         }
         let saving_ents = self.saving_entities.clone();
         while !saving_ents.lock().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while self.poi_saving.load(std::sync::atomic::Ordering::Acquire) != 0 {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         self.store.flush();

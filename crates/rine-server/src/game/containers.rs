@@ -82,6 +82,24 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
         resync(g, slot, &mut st);
         return Ok(());
     }
+    if g.plugins.is_some() {
+        let pname = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone());
+        if let Some(pname) = pname {
+            let item_name = if let Some(s) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| p.inv.slots.get(sslot as usize)) {
+                if s.is_empty() {
+                    "minecraft:air".to_string()
+                } else {
+                    rine_data::get().items.get(s.item).map(|i| i.name.clone()).unwrap_or_else(|| "minecraft:air".to_string())
+                }
+            } else {
+                "minecraft:air".to_string()
+            };
+            if super::plugins::emit_inventory_click(g.plugins.as_ref(), &pname, window, sslot as i16, button as i8, &item_name) {
+                resync(g, slot, &mut st);
+                return Ok(());
+            }
+        }
+    }
     if matches!(lay, Lay::Merchant(_)) {
         click_merchant(g, slot, client_state, cur, sslot, button, mode, creative, &pred, st);
         return Ok(());
@@ -526,6 +544,14 @@ pub fn open_block(g: &mut Game, slot: usize, pos: BlockPos, state: u16) -> bool 
     };
     if !check_open_access(g, slot, src, &title) {
         return true;
+    }
+    if g.plugins.is_some() {
+        if let Some(pname) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()) {
+            let inv_sz = match lay { Lay::Store { n, .. } => n as usize, _ => 0 };
+            if super::plugins::emit_inventory_open(g.plugins.as_ref(), &pname, &title.plain_string(), inv_sz) {
+                return true;
+            }
+        }
     }
     let dp = (dim, pos);
     let spectator_open = g.player(slot).is_some_and(|p| p.gamemode == 3);
@@ -2727,10 +2753,6 @@ pub(super) fn is_fuel(item: u32) -> bool {
 }
 
 #[inline]
-pub(super) fn is_fuel_stack(stack: &Stack) -> bool {
-    fuel_time_for_stack(stack) > 0
-}
-
 /// Drops entries whose player slot no longer holds the same entity.
 fn sweep(st: &mut State, g: &Game) {
     st.open.retain(|slot, o| g.players.get(*slot).and_then(|p| p.as_ref()).is_some_and(|p| p.eid == o.eid));
@@ -2926,10 +2948,6 @@ pub fn set_crafter_slot_state(g: &mut Game, slot: usize, container_id: i32, slot
 }
 
 /// `CrafterBlock.setBlockEntityTriggered` -> syncs `ContainerData` slot 9 to open viewers.
-pub(super) fn crafter_set_triggered(g: &mut Game, pos: BlockPos, triggered: bool) {
-    crafter_set_triggered_in(g, DimensionId::Overworld, pos, triggered);
-}
-
 pub(super) fn crafter_set_triggered_in(g: &mut Game, dim: DimensionId, pos: BlockPos, triggered: bool) {
     let dp = (dim, pos);
     let mut st = lock_state();
@@ -3009,6 +3027,11 @@ fn close_open(g: &mut Game, slot: usize, st: &mut State, notify: bool) {
     let lids = st.open.get(&slot).map(|o| blockinv::lid_blocks((o.dim, o.pos), o.src)).unwrap_or_default();
     let before: Vec<usize> = lids.iter().map(|b| openers(&st.open, *b)).collect();
     let Some(o) = st.open.remove(&slot) else { return };
+    if g.plugins.is_some() {
+        if let Some(pname) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()) {
+            super::plugins::emit_inventory_close(g.plugins.as_ref(), &pname, "");
+        }
+    }
     if let Src::Virtual(vslot) = o.src {
         st.virtual_stores.remove(&vslot);
     } else if let Lay::Store { .. } = o.lay {
@@ -3574,7 +3597,9 @@ fn build_recipe(r: &Value) -> Option<Recipe> {
 fn recipes() -> &'static [Recipe] {
     static RECIPES: OnceLock<Vec<Recipe>> = OnceLock::new();
     RECIPES.get_or_init(|| {
-        let root: Value = serde_json::from_str(rine_data::raw::RECIPES).expect("recipes.json");
+        let Ok(root) = serde_json::from_str::<Value>(rine_data::raw::RECIPES) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         if let Some(map) = root.as_object() {
             for (_, r) in map {
@@ -3707,7 +3732,9 @@ struct Smelting {
 fn smelting() -> &'static Smelting {
     static S: OnceLock<Smelting> = OnceLock::new();
     S.get_or_init(|| {
-        let root: Value = serde_json::from_str(rine_data::raw::RECIPES).expect("recipes.json");
+        let Ok(root) = serde_json::from_str::<Value>(rine_data::raw::RECIPES) else {
+            return Smelting::default();
+        };
         let mut s = Smelting::default();
         let Some(map) = root.as_object() else { return s };
         for (_, r) in map {
@@ -6286,18 +6313,6 @@ pub fn set_ender(uuid: Uuid, items: Vec<Stack>) {
     lock_state().ender.insert(uuid, items);
 }
 
-/// Serializes a player's 27-slot ender chest as Vanilla `playerdata/<uuid>.dat` `EnderItems` NBT.
-pub fn ender_items_nbt(uuid: Uuid) -> rine_protocol::nbt::Tag {
-    let items = ender_items(uuid);
-    super::blockent::items_tag(&items)
-}
-
-/// Restores a player's 27-slot ender chest from Vanilla `playerdata/<uuid>.dat` `EnderItems` NBT.
-pub fn load_ender_items_nbt(uuid: Uuid, tag: &rine_protocol::nbt::Tag) {
-    let items = super::blockent::items_from_tag(tag, 27);
-    set_ender(uuid, items);
-}
-
 /// Returns a copy of an entity container/mount inventory (`chest_minecart`, `hopper_minecart`,
 /// `chest_boat`, `copper_golem`, `horse`/`donkey`/`mule`/`llama`/`nautilus`/`happy_ghast`).
 pub fn entity_store_items(eid: i32, default_len: usize) -> Vec<Stack> {
@@ -6374,10 +6389,6 @@ pub fn set_entity_store_items(eid: i32, items: Vec<Stack>) {
 }
 
 /// Removes and returns an entity's stored items (e.g. when a chest_minecart/chest_boat/mount dies).
-pub fn remove_entity_store(eid: i32) -> Vec<Stack> {
-    lock_state().entity_stores.remove(&eid).unwrap_or_default()
-}
-
 /// Closes any open screens viewing entity `eid` and removes + returns its stored items.
 pub fn close_and_remove_entity_store(g: &mut Game, eid: i32) -> Vec<Stack> {
     let mut st = lock_state();
@@ -6748,10 +6759,6 @@ pub fn place_recipe(
 /// Slot contents of the container block at `pos` (`None` when it holds
 /// none), for `/data`, `/item` and `/loot`.
 /// `CrafterBlock.dispenseFrom` + `CrafterBlock.dispenseItem`.
-pub(super) fn dispense_crafter(g: &mut Game, pos: BlockPos, state: u16, dir_id: u8) {
-    dispense_crafter_in(g, DimensionId::Overworld, pos, state, dir_id);
-}
-
 pub(super) fn dispense_crafter_in(g: &mut Game, dim: DimensionId, pos: BlockPos, state: u16, dir_id: u8) {
     let dp = (dim, pos);
     let mut st = lock_state();
@@ -6929,10 +6936,6 @@ pub fn set_block_items_in(g: &mut Game, dim: DimensionId, pos: BlockPos, items: 
 }
 
 /// Live Crafter state `(disabled_slots, triggered, crafting_ticks_remaining)` for `/data get block`.
-pub fn crafter_data(pos: BlockPos) -> Option<(Vec<i32>, i32, i32)> {
-    crafter_data_in(DimensionId::Overworld, pos)
-}
-
 pub fn crafter_data_in(dim: DimensionId, pos: BlockPos) -> Option<(Vec<i32>, i32, i32)> {
     let st = lock_state();
     let cr = st.crafters.get(&(dim, pos))?;
@@ -6946,10 +6949,6 @@ pub fn crafter_data_in(dim: DimensionId, pos: BlockPos) -> Option<(Vec<i32>, i32
 }
 
 /// Applies `/data merge block` NBT fields onto a live Crafter block entity.
-pub fn set_crafter_data(g: &mut Game, pos: BlockPos, nbt: &rine_protocol::nbt::Tag) {
-    set_crafter_data_in(g, DimensionId::Overworld, pos, nbt);
-}
-
 pub fn set_crafter_data_in(g: &mut Game, dim: DimensionId, pos: BlockPos, nbt: &rine_protocol::nbt::Tag) {
     let dp = (dim, pos);
     let state = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
@@ -6985,19 +6984,11 @@ pub fn set_crafter_data_in(g: &mut Game, dim: DimensionId, pos: BlockPos, nbt: &
 }
 
 /// Live Lectern `(book_nbt, page)` for `/data get block`.
-pub fn lectern_data(pos: BlockPos) -> Option<(Option<rine_protocol::nbt::Tag>, i32)> {
-    lectern_data_in(DimensionId::Overworld, pos)
-}
-
 pub fn lectern_data_in(dim: DimensionId, pos: BlockPos) -> Option<(Option<rine_protocol::nbt::Tag>, i32)> {
     lock_state().lecterns.get(&(dim, pos)).map(Lectern::book_nbt)
 }
 
 /// Applies `/data merge block` NBT fields onto a live Lectern block entity.
-pub fn set_lectern_data(g: &mut Game, pos: BlockPos, nbt: &rine_protocol::nbt::Tag) {
-    set_lectern_data_in(g, DimensionId::Overworld, pos, nbt);
-}
-
 pub fn set_lectern_data_in(g: &mut Game, dim: DimensionId, pos: BlockPos, nbt: &rine_protocol::nbt::Tag) {
     let dp = (dim, pos);
     let state = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
@@ -7042,10 +7033,6 @@ pub fn bookshelf_last_slot_in(dim: DimensionId, pos: BlockPos) -> Option<i32> {
 }
 
 /// Sets `last_interacted_slot` on a chiseled bookshelf (`/data merge block`).
-pub fn set_bookshelf_last_slot(g: &mut Game, pos: BlockPos, slot: i32) {
-    set_bookshelf_last_slot_in(g, DimensionId::Overworld, pos, slot);
-}
-
 pub fn set_bookshelf_last_slot_in(g: &mut Game, dim: DimensionId, pos: BlockPos, slot: i32) {
     let dp = (dim, pos);
     let state = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);

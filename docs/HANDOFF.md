@@ -28,7 +28,6 @@ Rine: сервер Minecraft Java 26.3 на Rust. Наблюдаемое пов�
 
 ## Отслеживание паритета и долгов
 
-- Детальный аудит паритета 26.3 по доменам: `docs/audit/gap-26.3/` (`VANILLA-26.3-CHECKLIST.md`, `proto-net.md`, `world-gen.md`, `blocks-redstone.md`, `entities-ai.md`, `items-inv.md`, `player-combat.md`, `cmds-data.md`).
 - Архитектурный долг (`deslop-please`, волны рефакторинга): [docs/ARCH-DEBT.md](ARCH-DEBT.md).
 - Долги производительности: [docs/PERF-DEBT.md](PERF-DEBT.md).
 - Философия и отступления от ванилы: [docs/PHILOSOPHY.md](PHILOSOPHY.md).

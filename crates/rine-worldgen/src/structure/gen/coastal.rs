@@ -758,7 +758,7 @@ impl NetherFossilPiece {
             let y = self.bb.min_y;
             let z = self.bb.min_z + prng.next_int_bound(self.bb.z_span().max(1));
             let b = &rine_data::get().blocks;
-            if b.is_air(world.get_block((x, y, z))) && chunk_bb.is_inside((x, y, z)) {
+            if b.is_air(world.get_block((x, y, z))) && full_bb.is_inside((x, y, z)) {
                 let dg = b.default_state("minecraft:dried_ghast");
                 let r = Rotation::random(&mut prng);
                 world.set_block((x, y, z), b.rotate_state(dg, r.as_u8()));

@@ -319,6 +319,45 @@ impl Generator {
         }
     }
 
+    /// Builds a generator for an arbitrary custom datapack dimension (`LevelStem` + `DimensionTypeDef`).
+    pub fn for_custom_dimension(
+        seed: i64,
+        stem: &crate::dim::LevelStem,
+        dim_type: &crate::dim::DimensionTypeDef,
+        vanilla_vegetation: bool,
+        world_dir: Option<&str>,
+        options: presets::WorldOptions,
+        overlay: Option<Arc<rine_worldgen::datapack::WorldgenOverlay>>,
+    ) -> Self {
+        let disk_dir = world_dir.filter(|d| !d.is_empty());
+        if let Some(ref raw) = stem.raw_json {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+                match rine_worldgen::datapack::parse_generator_spec(
+                    &val,
+                    dim_type.min_y,
+                    dim_type.height,
+                    overlay.as_deref(),
+                ) {
+                    Ok(spec) => {
+                        if let Ok(gen) = Self::from_datapack_spec(
+                            seed,
+                            DimensionId::Overworld,
+                            spec,
+                            vanilla_vegetation,
+                            disk_dir,
+                            overlay.clone(),
+                            options,
+                        ) {
+                            return gen;
+                        }
+                    }
+                    Err(e) => eprintln!("worldgen: invalid custom dimension {} ({e}), falling back to default", stem.key),
+                }
+            }
+        }
+        Self::build(seed, vanilla_vegetation, disk_dir, rine_worldgen::WorldPreset::Normal, stem.fixed_biome.as_deref(), options, overlay)
+    }
+
     /// Builds a generator for any parsed Vanilla 26.3 / datapack `GeneratorSpec` (`noise`, `flat`, or `debug`).
     pub fn from_datapack_spec(
         seed: i64,

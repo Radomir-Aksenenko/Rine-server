@@ -191,7 +191,7 @@ fn msg(x: &mut Ctx) -> CmdResult<i32> {
 /// `TellRawCommand`: the component is resolved for each target.
 fn tellraw(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let raw = select::text_from_tag(x.nbt("message"));
+    let raw = select::text_from_tag(x.nbt("message")?);
     for &slot in &slots {
         let Some(eid) = x.g.players[slot].as_ref().map(|p| p.eid) else { continue };
         let t = select::resolve_text(x.g, x.src, &raw, Some(eid), 0)?;
@@ -231,7 +231,7 @@ fn send_all(x: &mut Ctx, slots: &[usize], pk: BytesMut) {
 /// `/title <targets> title|subtitle|actionbar <text>`.
 fn show(x: &mut Ctx, what: Shown) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let raw = select::text_from_tag(x.nbt("title"));
+    let raw = select::text_from_tag(x.nbt("title")?);
     for &slot in &slots {
         let Some(eid) = x.g.players[slot].as_ref().map(|p| p.eid) else { continue };
         let t = select::resolve_text(x.g, x.src, &raw, Some(eid), 0)?;
@@ -275,7 +275,7 @@ fn reset(x: &mut Ctx) -> CmdResult<i32> {
 /// `/title <targets> times <fadeIn> <stay> <fadeOut>`.
 fn times(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
-    let (fade_in, stay, fade_out) = (x.int("fadeIn"), x.int("stay"), x.int("fadeOut"));
+    let (fade_in, stay, fade_out) = (x.int("fadeIn")?, x.int("stay")?, x.int("fadeOut")?);
     send_all(x, &slots, packet(C_SET_TITLES_ANIMATION, |b| {
         b.w_i32(fade_in);
         b.w_i32(stay);
