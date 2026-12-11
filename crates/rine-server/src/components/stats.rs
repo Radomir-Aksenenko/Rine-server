@@ -515,7 +515,9 @@ impl PlayerStats {
 
     fn load_from_disk(world_dir: &str, uuid: Uuid) -> Self {
         let path = file_path(world_dir, uuid);
-        match fs::read_to_string(&path) {
+        let raw = fs::read_to_string(&path)
+            .or_else(|_| fs::read_to_string(legacy_file_path(world_dir, uuid)));
+        match raw {
             Ok(raw) => Self::from_json_str(&raw),
             Err(_) => Self::default(),
         }
@@ -550,6 +552,10 @@ fn cache() -> parking_lot::MutexGuard<'static, AHashMap<Uuid, PlayerStats>> {
 }
 
 fn file_path(world_dir: &str, uuid: Uuid) -> PathBuf {
+    Path::new(world_dir).join("players").join("stats").join(format!("{uuid}.json"))
+}
+
+fn legacy_file_path(world_dir: &str, uuid: Uuid) -> PathBuf {
     Path::new(world_dir).join("stats").join(format!("{uuid}.json"))
 }
 

@@ -92,7 +92,13 @@ fn is_alive(g: &Game, eid: i32) -> bool {
     if let Some(&slot) = g.by_eid.get(&eid) {
         return g.players[slot].as_ref().is_some_and(|p| !p.dead);
     }
-    g.entities.get(eid).is_some_and(|e| !e.removed)
+    g.entities.get(eid).is_some_and(|e| {
+        !e.removed
+            && match &e.kind {
+                crate::game::entity::Kind::Mob(m) => !m.dead && m.health > 0.0,
+                _ => true,
+            }
+    })
 }
 
 /// `Entity.getScoreboardName()`: player name or entity UUID string.

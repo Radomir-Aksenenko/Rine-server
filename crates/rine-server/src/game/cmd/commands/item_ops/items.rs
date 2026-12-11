@@ -845,7 +845,8 @@ fn enchant(x: &mut Ctx) -> CmdResult<i32> {
     if enchanted == 0 {
         return Err(CmdError::key("commands.enchant.failed"));
     }
-    let base_name = custom_nbt
+    let is_curse = x.g.cs.datapack.tag_contains("minecraft:enchantment", "curse", &ench_full);
+    let mut base_name = custom_nbt
         .as_ref()
         .and_then(|t| t.get("description"))
         .map(select::text_from_tag)
@@ -853,12 +854,15 @@ fn enchant(x: &mut Ctx) -> CmdResult<i32> {
             let (ns, path) = ench_full.split_once(':').unwrap_or(("minecraft", ench_full.as_str()));
             Text::key(format!("enchantment.{ns}.{path}"))
         });
-    let ench_name = if level == 1 {
-        base_name
-    } else {
+    if base_name.color.is_none() {
+        base_name = base_name.color(if is_curse { "red" } else { "gray" });
+    }
+    let ench_name = if level != 1 || max_level != 1 {
         base_name
             .push(Text::plain(" "))
             .push(Text::key(format!("enchantment.level.{level}")))
+    } else {
+        base_name
     };
     let msg = if enchanted == 1 {
         Text::tr("commands.enchant.success.single", vec![ench_name, x.name_of(last_eid)])

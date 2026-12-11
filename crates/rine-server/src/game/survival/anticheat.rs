@@ -351,9 +351,11 @@ fn moved_wrongly_into_wall(
     let dz = target[2] - start[2];
     let dist_sq = dx * dx + dy * dy + dz * dz;
     if dist_sq <= MOVED_WRONGLY_SQ {
-        // Tiny sub-0.25 move: still reject if target AABB directly clips into a new solid block.
-        let new_min = [target[0] - hw, target[1], target[2] - hw];
-        let new_max = [target[0] + hw, target[1] + h, target[2] + hw];
+        // Vanilla `hasNewCollision` deflates the target box by 1.0E-5 so flush contact on
+        // ground/walls does not false-trigger `moved wrongly!`.
+        const DEFLATE: f64 = 1.0E-5;
+        let new_min = [target[0] - hw + DEFLATE, target[1] + DEFLATE, target[2] - hw + DEFLATE];
+        let new_max = [target[0] + hw - DEFLATE, target[1] + h - DEFLATE, target[2] + hw - DEFLATE];
         return aabb_intersects_solid(world, new_min, new_max);
     }
     let steps = (dist_sq.sqrt() / 0.25).ceil().clamp(1.0, 32.0) as usize;

@@ -477,6 +477,71 @@ fn strip_nbt_keys(be: &mut rine_world::chunk::BlockEntity, keys: &[&str]) {
     }
 }
 
+fn load_one_be(
+    st: &mut State,
+    dim: DimensionId,
+    pos: BlockPos,
+    state: u16,
+    be: &mut rine_world::chunk::BlockEntity,
+) {
+    let dp = (dim, pos);
+    let name = short(state);
+    if let Some((n, _)) = store_size(name) {
+        let nbt = be.nbt.as_ref();
+        let items = nbt.and_then(|t| t.get("Items")).map(|t| blockent::items_from_tag(t, n)).unwrap_or_else(|| vec![Stack::EMPTY; n]);
+        st.chests.insert(dp, items);
+        if name == "hopper" {
+            let cd = nbt.and_then(|t| blockent::int_of(t, "TransferCooldown")).unwrap_or(-1);
+            add_hopper(st, dp, Hopper { cooldown: cd, ticked: 0 });
+        }
+        strip_nbt_keys(be, &["Items"]);
+    } else if let Some(fk) = furnace_kind(name) {
+        let mut f = Furnace::new(fk);
+        if let Some(t) = be.nbt.as_ref() {
+            if let Some(items) = t.get("Items") {
+                let v = blockent::items_from_tag(items, 3);
+                f.items.clone_from_slice(&v);
+            }
+            f.burn_left = blockent::int_of(t, "lit_time_remaining").unwrap_or(0);
+            f.burn_total = blockent::int_of(t, "lit_total_time").unwrap_or(0);
+            f.cook = blockent::int_of(t, "cooking_time_spent").unwrap_or(0);
+            f.cook_total = blockent::int_of(t, "cooking_total_time").unwrap_or(0);
+        }
+        if f.burn_left > 0 || f.items.iter().any(|s| !s.is_empty()) {
+            st.furnaces.insert(dp, f);
+        }
+        strip_nbt_keys(be, &["Items", "lit_time_remaining", "lit_total_time", "cooking_time_spent", "cooking_total_time"]);
+    } else if name == "chiseled_bookshelf" {
+        let bs = Bookshelf::from_nbt(be.nbt.as_ref());
+        if !bs.is_default() {
+            st.bookshelves.insert(dp, bs);
+        }
+        strip_nbt_keys(be, &["Items", "last_interacted_slot"]);
+    } else if name == "crafter" {
+        let cr = Crafter::from_nbt(be.nbt.as_ref(), crafter::triggered_of(state));
+        if cr.is_crafting_active() && !st.active_crafters.contains(&dp) {
+            st.active_crafters.push(dp);
+        }
+        if !cr.is_default() {
+            st.crafters.insert(dp, cr);
+        }
+        strip_nbt_keys(be, &["Items", "disabled_slots", "triggered", "crafting_ticks_remaining"]);
+    } else if name == "lectern" {
+        let l = Lectern::from_nbt(be.nbt.as_ref()); if !l.is_default() { st.lecterns.insert(dp, l); }
+        strip_nbt_keys(be, &["Book", "Page"]);
+    } else if name == "brewing_stand" {
+        let bs = BrewingStand::from_nbt(be.nbt.as_ref()); if !bs.is_default() { st.brewing_stands.insert(dp, bs); }
+        strip_nbt_keys(be, &["Items", "BrewTime", "total_brew_time", "Fuel", "total_fuel", "speed_multiplier"]);
+    } else if name == "beacon" { st.beacons.insert(dp, Beacon::from_nbt(be.nbt.as_ref()));
+    } else if name == "jukebox" {
+        let jb = Jukebox::from_nbt(be.nbt.as_ref()); if !jb.is_default() { st.jukeboxes.insert(dp, jb); }
+        strip_nbt_keys(be, &["RecordItem", "ticks_since_song_started"]);
+    } else if matches!(name, "campfire" | "soul_campfire") {
+        let cf = Campfire::from_nbt(be.nbt.as_ref()); if !cf.is_default() { st.campfires.insert(dp, cf); }
+        strip_nbt_keys(be, &["CookingTimes", "CookingTotalTimes"]);
+    }
+}
+
 /// Loads the containers of a freshly loaded chunk into the typed state and strips
 /// duplicate `Items` NBT from the in-memory chunk so `Chunk::clone` never deep-clones
 /// container trees on the tick thread.
@@ -498,65 +563,26 @@ pub fn chunk_loaded_in(g: &mut Game, dim: DimensionId, cp: ChunkPos) {
             (be.x as i32, be.y as i32, be.z as i32)
         };
         let pos = BlockPos::new(ch_pos.x * 16 + bx, by, ch_pos.z * 16 + bz);
-        let dp = (dim, pos);
         let state = ch.get(bx, by, bz);
-        let name = short(state);
         let be = &mut ch.block_entities[i];
-        if let Some((n, _)) = store_size(name) {
-            let nbt = be.nbt.as_ref();
-            let items = nbt.and_then(|t| t.get("Items")).map(|t| blockent::items_from_tag(t, n)).unwrap_or_else(|| vec![Stack::EMPTY; n]);
-            st.chests.insert(dp, items);
-            if name == "hopper" {
-                let cd = nbt.and_then(|t| blockent::int_of(t, "TransferCooldown")).unwrap_or(-1);
-                add_hopper(&mut st, dp, Hopper { cooldown: cd, ticked: 0 });
-            }
-            strip_nbt_keys(be, &["Items"]);
-        } else if let Some(fk) = furnace_kind(name) {
-            let mut f = Furnace::new(fk);
-            if let Some(t) = be.nbt.as_ref() {
-                if let Some(items) = t.get("Items") {
-                    let v = blockent::items_from_tag(items, 3);
-                    f.items.clone_from_slice(&v);
-                }
-                f.burn_left = blockent::int_of(t, "lit_time_remaining").unwrap_or(0);
-                f.burn_total = blockent::int_of(t, "lit_total_time").unwrap_or(0);
-                f.cook = blockent::int_of(t, "cooking_time_spent").unwrap_or(0);
-                f.cook_total = blockent::int_of(t, "cooking_total_time").unwrap_or(0);
-            }
-            if f.burn_left > 0 || f.items.iter().any(|s| !s.is_empty()) {
-                st.furnaces.insert(dp, f);
-            }
-            strip_nbt_keys(be, &["Items", "lit_time_remaining", "lit_total_time", "cooking_time_spent", "cooking_total_time"]);
-        } else if name == "chiseled_bookshelf" {
-            let bs = Bookshelf::from_nbt(be.nbt.as_ref());
-            if !bs.is_default() {
-                st.bookshelves.insert(dp, bs);
-            }
-            strip_nbt_keys(be, &["Items", "last_interacted_slot"]);
-        } else if name == "crafter" {
-            let cr = Crafter::from_nbt(be.nbt.as_ref(), crafter::triggered_of(state));
-            if cr.is_crafting_active() && !st.active_crafters.contains(&dp) {
-                st.active_crafters.push(dp);
-            }
-            if !cr.is_default() {
-                st.crafters.insert(dp, cr);
-            }
-            strip_nbt_keys(be, &["Items", "disabled_slots", "triggered", "crafting_ticks_remaining"]);
-        } else if name == "lectern" {
-            let l = Lectern::from_nbt(be.nbt.as_ref()); if !l.is_default() { st.lecterns.insert(dp, l); }
-            strip_nbt_keys(be, &["Book", "Page"]);
-        } else if name == "brewing_stand" {
-            let bs = BrewingStand::from_nbt(be.nbt.as_ref()); if !bs.is_default() { st.brewing_stands.insert(dp, bs); }
-            strip_nbt_keys(be, &["Items", "BrewTime", "total_brew_time", "Fuel", "total_fuel", "speed_multiplier"]);
-        } else if name == "beacon" { st.beacons.insert(dp, Beacon::from_nbt(be.nbt.as_ref()));
-        } else if name == "jukebox" {
-            let jb = Jukebox::from_nbt(be.nbt.as_ref()); if !jb.is_default() { st.jukeboxes.insert(dp, jb); }
-            strip_nbt_keys(be, &["RecordItem", "ticks_since_song_started"]);
-        } else if matches!(name, "campfire" | "soul_campfire") {
-            let cf = Campfire::from_nbt(be.nbt.as_ref()); if !cf.is_default() { st.campfires.insert(dp, cf); }
-            strip_nbt_keys(be, &["CookingTimes", "CookingTotalTimes"]);
-        }
+        load_one_be(&mut st, dim, pos, state, be);
     }
+}
+
+/// Syncs a newly placed/cloned block entity at `pos` into the live container state
+/// and notifies adjacent comparators.
+pub fn block_entity_placed_in(world: &mut super::world::World, dim: DimensionId, pos: BlockPos, state: u16) {
+    let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+    let (lx, lz, y) = ((pos.x & 15) as u8, (pos.z & 15) as u8, pos.y as i16);
+    {
+        let Some(slot) = world.chunks.get_mut(&cp) else { return };
+        let Some(be) = slot.chunk.block_entities.iter_mut().find(|b| b.x == lx && b.z == lz && b.y == y) else {
+            return;
+        };
+        let mut st = lock_state();
+        load_one_be(&mut st, dim, pos, state, be);
+    }
+    super::redstone::container_changed(world, pos);
 }
 
 pub(super) fn add_hopper(st: &mut State, dp: DimPos, h: Hopper) {

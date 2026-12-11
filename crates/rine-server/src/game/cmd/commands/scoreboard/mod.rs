@@ -120,7 +120,7 @@ impl Holder {
     /// `getFeedbackDisplayName()`: entity display name or the literal name.
     pub fn display(&self, g: &Game) -> Text {
         match self.entity {
-            Some(e) => feedback::display_name(g, e),
+            Some(e) => feedback::display_name(g, e).on_hover(hover_text(&Text::plain(self.name.clone()))),
             None => Text::plain(self.name.clone()),
         }
     }

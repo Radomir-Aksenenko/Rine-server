@@ -730,9 +730,7 @@ impl Game {
         let mut announcements = Vec::new();
         let mut reward_list: Vec<crate::advancements::AdvancementRewards> = Vec::new();
 
-        let Some(pname) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()) else {
-            return;
-        };
+        if self.players.get(slot).and_then(|o| o.as_ref()).is_none() { return; }
         for c in completed {
             if let Some(def) = reg.get(c.adv_idx) {
                 if def.reward_xp > 0
@@ -748,7 +746,7 @@ impl Game {
                     });
                 }
                 if c.announce && show_msgs {
-                    announcements.push(def.announcement(rine_protocol::text::Text::plain(pname.clone())));
+                    announcements.push(def.announcement(super::cmd::feedback::player_display_name(self, slot)));
                 }
             } else if c.xp_reward > 0 {
                 reward_list.push(crate::advancements::AdvancementRewards {

@@ -320,7 +320,10 @@ pub fn register(c: &mut Commands) {
 /// `[name]` with the colour, hover (id) and insertion (id), as `getDisplayName`.
 fn display_of(b: &Boss, id: &str) -> Text {
     let fmt = COLOR_FORMAT[b.color as usize % 7];
-    Text::tr("chat.square_brackets", vec![b.name.clone().color(fmt).on_hover(hover_text(&Text::plain(id))).insertion(id)])
+    Text::tr("chat.square_brackets", vec![b.name.clone()])
+        .color(fmt)
+        .on_hover(hover_text(&Text::plain(id)))
+        .insertion(id)
 }
 
 fn id_arg(x: &Ctx) -> CmdResult<String> {

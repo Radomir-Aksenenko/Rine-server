@@ -56,7 +56,10 @@ fn write_props<W: Writer + ?Sized>(w: &mut W, parser: &str, props: Option<&serde
 pub fn commands_packet_body<W: Writer + ?Sized>(tree: &Tree, level: u8, w: &mut W) {
     // BFS over visible nodes; redirect targets are always visible when the
     // redirecting node is (root, execute, or a sibling command).
-    let visible = |id: NodeId| tree.node(id).level <= level;
+    let visible = |id: NodeId| {
+        let n = tree.node(id);
+        n.enabled && n.level <= level
+    };
     let mut order: Vec<NodeId> = Vec::new();
     let mut index: AHashMap<NodeId, i32> = AHashMap::new();
     let mut q = VecDeque::from([0u32]);

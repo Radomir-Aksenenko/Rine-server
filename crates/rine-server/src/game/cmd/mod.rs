@@ -273,6 +273,42 @@ impl Commands {
         self.clear_cache();
     }
 
+    /// Updates feature-flagged command nodes (`rules::FEATURE_RULES`) to match `enabled_features`.
+    pub fn sync_feature_rules(&mut self, enabled_features: rine_data::flags::FeatureFlagSet) {
+        let Some(gamerule_id) = self.tree.find("gamerule") else {
+            return;
+        };
+        let mut tree = (*self.tree).clone();
+        let mut changed = false;
+        let lit_ids: Vec<(&'static str, NodeId)> = tree.nodes[gamerule_id as usize]
+            .literals
+            .iter()
+            .map(|(&name, &id)| (name, id))
+            .collect();
+        for r in rules::FEATURE_RULES {
+            let enabled = rine_data::flags::FeatureFlags::is_gamerule_enabled(r.name, enabled_features);
+            for &(lit_name, lit_id) in &lit_ids {
+                if lit_name.strip_prefix("minecraft:").unwrap_or(lit_name) == r.name {
+                    if tree.nodes[lit_id as usize].enabled != enabled {
+                        tree.nodes[lit_id as usize].enabled = enabled;
+                        changed = true;
+                    }
+                    if let Some(&val_id) = tree.nodes[lit_id as usize].arguments.first() {
+                        if tree.nodes[val_id as usize].enabled != enabled {
+                            tree.nodes[val_id as usize].enabled = enabled;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.tree = Arc::new(tree);
+            self.packets = Default::default();
+            self.clear_cache();
+        }
+    }
+
     /// Runs tab completion over this command tree using `env`.
     pub fn complete_with(&self, command: &str, env: &rine_command::suggest::SuggestEnv<'_>) -> rine_command::suggest::SuggestOut {
         rine_command::suggest::complete(&self.tree, command, env)

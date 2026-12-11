@@ -37,6 +37,7 @@ pub struct Node {
     /// Minimum op level that can see and use the node.
     pub level: u8,
     pub restricted: bool,
+    pub enabled: bool,
     /// Raw parser id and properties, for re-serialising the packet.
     pub parser: Option<&'static str>,
     pub props: Option<serde_json::Value>,
@@ -92,6 +93,7 @@ impl Tree {
                 suggest: r.suggest.map(leak),
                 level: r.level,
                 restricted: r.restricted,
+                enabled: true,
                 parser: r.parser.map(leak),
                 props: r.props,
             });
@@ -407,6 +409,7 @@ impl Tree {
             suggest: None,
             level,
             restricted: false,
+            enabled: true,
             parser: None,
             props: None,
         });
@@ -447,6 +450,7 @@ impl Tree {
             suggest,
             level,
             restricted: false,
+            enabled: true,
             parser: Some(parser),
             props,
         });

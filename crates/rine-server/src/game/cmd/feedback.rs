@@ -40,6 +40,13 @@ pub fn entity_plain_name(g: &Game, eid: i32) -> Text {
             let block = block.strip_prefix("minecraft:").unwrap_or(block);
             Text::tr("entity.minecraft.falling_block_type", vec![Text::key(format!("block.minecraft.{block}"))])
         }
+        Kind::Mob(m) if crate::game::entity_data::type_key(e.ty) == "minecraft:villager" => {
+            let key = m
+                .merchant
+                .as_ref()
+                .map_or("entity.minecraft.villager.none", |mr| crate::trading::profession_display_key(mr.data.prof));
+            Text::key(key)
+        }
         _ => Text::key(crate::game::entity_data::name_key(e.ty)),
     }
 }

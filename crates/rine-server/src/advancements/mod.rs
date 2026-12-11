@@ -827,11 +827,13 @@ impl PlayerAdvancements {
 
     // --------------------------------------------------------- persistence
 
-    /// Loads `<world_dir>/advancements/<uuid>.json` (vanilla format).
+    /// Loads `<world_dir>/players/advancements/<uuid>.json` (with fallback to legacy `<world_dir>/advancements/`).
     pub fn load_from_disk(world_dir: &str, uuid: Uuid) -> Self {
         let mut state = Self::new();
         let path = file_path(world_dir, uuid);
-        let Ok(text) = fs::read_to_string(&path) else {
+        let text = fs::read_to_string(&path)
+            .or_else(|_| fs::read_to_string(legacy_file_path(world_dir, uuid)));
+        let Ok(text) = text else {
             return state;
         };
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
@@ -955,6 +957,10 @@ pub fn save_for(
 }
 
 fn file_path(world_dir: &str, uuid: Uuid) -> PathBuf {
+    Path::new(world_dir).join("players").join("advancements").join(format!("{uuid}.json"))
+}
+
+fn legacy_file_path(world_dir: &str, uuid: Uuid) -> PathBuf {
     Path::new(world_dir).join("advancements").join(format!("{uuid}.json"))
 }
 

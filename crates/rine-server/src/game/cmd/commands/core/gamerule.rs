@@ -46,14 +46,17 @@ fn register_feature_rules(c: &mut Commands) {
     let mut tree = (*c.tree).clone();
     let mut added: Vec<(NodeId, Executor)> = Vec::new();
     for r in FEATURE_RULES {
+        let enabled = FeatureFlags::is_gamerule_enabled(r.name, FeatureFlags::DEFAULT_FLAGS);
         let (ns_name, path_short, path_short_val, path_ns, path_ns_val) = feature_rule_static_strs(r.name);
         for (lit_name, lit_path, val_path) in [
             (r.name, path_short, path_short_val),
             (ns_name, path_ns, path_ns_val),
         ] {
             if let Some(&existing) = tree.nodes[gamerule_id as usize].literals.get(lit_name) {
+                tree.nodes[existing as usize].enabled = enabled;
                 added.push((existing, Executor::Simple(query)));
                 if let Some(&val_id) = tree.nodes[existing as usize].arguments.first() {
+                    tree.nodes[val_id as usize].enabled = enabled;
                     added.push((val_id, Executor::Simple(set)));
                 }
                 continue;
@@ -81,6 +84,7 @@ fn register_feature_rules(c: &mut Commands) {
                 suggest: None,
                 level: 2,
                 restricted: false,
+                enabled,
                 parser: None,
                 props: None,
             });
@@ -97,6 +101,7 @@ fn register_feature_rules(c: &mut Commands) {
                 suggest: None,
                 level: 2,
                 restricted: false,
+                enabled,
                 parser: Some(parser),
                 props,
             });
@@ -198,11 +203,13 @@ mod tests {
     fn max_minecart_speed_gated_by_minecart_improvements_feature_flag() {
         let mut g = crate::game::redstone::game_tests::setup("gamerule-minecart-flag");
         g.enabled_features = FeatureFlags::DEFAULT_FLAGS;
+        g.cmds.sync_feature_rules(g.enabled_features);
         assert!(!run_console(&mut g, "gamerule max_minecart_speed").0);
         assert!(!run_console(&mut g, "gamerule max_minecart_speed 25").0);
         assert_eq!(g.rules.max_minecart_speed(), 8);
 
         g.enabled_features = FeatureFlags::DEFAULT_FLAGS.join(FeatureFlagSet::of(FeatureFlags::MINECART_IMPROVEMENTS));
+        g.cmds.sync_feature_rules(g.enabled_features);
         assert_eq!(run_console(&mut g, "gamerule max_minecart_speed"), (true, 8));
         assert_eq!(run_console(&mut g, "gamerule max_minecart_speed 50"), (true, 50));
         assert_eq!(g.rules.max_minecart_speed(), 50);

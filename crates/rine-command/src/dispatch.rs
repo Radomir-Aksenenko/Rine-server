@@ -177,7 +177,7 @@ fn parse_nodes(tree: &Tree, node: NodeId, original: &Reader, mut so_far: Context
     if children.len() == 1 {
         let child = children[0];
         let cn = tree.node(child);
-        if cn.level > env.level {
+        if !cn.enabled || cn.level > env.level {
             return ParseResults { context: so_far, reader: original.clone(), errors: Vec::new() };
         }
         let start = original.cursor;
@@ -230,7 +230,7 @@ fn parse_nodes(tree: &Tree, node: NodeId, original: &Reader, mut so_far: Context
     let mut extra_pots: Vec<ParseResults> = Vec::new();
     for &child in children {
         let cn = tree.node(child);
-        if cn.level > env.level {
+        if !cn.enabled || cn.level > env.level {
             continue;
         }
         let mut ctx = so_far.clone();

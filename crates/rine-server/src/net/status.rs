@@ -262,14 +262,19 @@ pub fn build_status_json_with_secure(
     if !hide_online {
         let (snap_count, sample) = snapshot.sample_json(false);
         let online = snap_count.max(online_fallback);
-        json.push_str(&format!(
-            ",\"players\":{{\"max\":{max_players},\"online\":{online},\"sample\":{sample}}}"
-        ));
+        if sample == "[]" {
+            json.push_str(&format!(",\"players\":{{\"max\":{max_players},\"online\":{online}}}"));
+        } else {
+            json.push_str(&format!(
+                ",\"players\":{{\"max\":{max_players},\"online\":{online},\"sample\":{sample}}}"
+            ));
+        }
     }
     json.push_str(",\"description\":");
     json.push_str(&description_json);
-    json.push_str(",\"enforcesSecureChat\":");
-    json.push_str(if enforces_secure_chat { "true" } else { "false" });
+    if enforces_secure_chat {
+        json.push_str(",\"enforcesSecureChat\":true");
+    }
     if let Some(icon) = icon {
         json.push_str(",\"favicon\":");
         json.push_str(&json_str(icon.data_uri()));
@@ -342,7 +347,13 @@ mod tests {
         let hv: serde_json::Value = serde_json::from_str(&hidden).expect("valid json");
         assert!(hv.get("players").is_none(), "players key must be omitted when hide_online_players=true");
         assert!(hv.get("favicon").is_none());
-        assert_eq!(hv["enforcesSecureChat"], false);
+        assert!(hv.get("enforcesSecureChat").is_none(), "enforcesSecureChat=false must be omitted per vanilla CODEC");
+
+        let empty_snap = PlayerSnapshot::default();
+        let empty_json = build_status_json_with_secure("Hello", 20, 0, false, true, &empty_snap, None);
+        let ev: serde_json::Value = serde_json::from_str(&empty_json).expect("valid json");
+        assert!(ev["players"].get("sample").is_none(), "empty sample must be omitted per vanilla CODEC");
+        assert_eq!(ev["enforcesSecureChat"], true);
     }
 
     #[test]

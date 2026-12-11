@@ -612,9 +612,13 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
         .with("Health", Tag::Float(d.health))
         .with("HurtTime", Tag::Short(d.hurt_time))
         .with("DeathTime", Tag::Short(d.death_time))
-        .with("HurtByTimestamp", Tag::Int(d.hurt_by_timestamp))
         .with("SleepTimer", Tag::Short(d.sleep_timer))
         .with("AbsorptionAmount", Tag::Float(d.absorption.max(0.0)))
+        .with("FallFlying", Tag::bool(false))
+        .with("current_impulse_context_reset_grace_time", Tag::Int(0))
+        .with("Brain", Tag::compound().with("memories", Tag::compound()))
+        .with("spawn_extra_particles_on_fall", Tag::bool(d.spawn_extra_particles_on_fall))
+        .with("post_effects", Tag::List(Vec::new()))
         .with("Score", Tag::Int(d.score))
         .with("XpLevel", Tag::Int(d.xp_level))
         .with("XpP", Tag::Float(d.xp_progress))
@@ -665,8 +669,8 @@ pub fn to_nbt(uuid: Uuid, d: &PlayerData) -> Tag {
     if let Some(imp) = d.last_explosion_impact_pos {
         t.put("current_explosion_impact_pos", Tag::doubles(&imp));
     }
-    if d.spawn_extra_particles_on_fall {
-        t.put("spawn_extra_particles_on_fall", Tag::bool(true));
+    if d.hurt_by_timestamp != 0 {
+        t.put("HurtByTimestamp", Tag::Int(d.hurt_by_timestamp));
     }
     if let Some(rp) = d.raid_omen_position {
         t.put("raid_omen_position", Tag::IntArray(rp.to_vec()));

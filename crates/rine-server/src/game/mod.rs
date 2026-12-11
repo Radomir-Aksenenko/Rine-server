@@ -252,6 +252,7 @@ impl Game {
         if let Some(meta) = &level_meta {
             playerdata::apply_level_meta(&mut g, meta);
         }
+        g.cmds.sync_feature_rules(g.enabled_features);
         let world_dir = g.shared.config.world_dir.clone();
         playerdata::apply_world_saved_data(&mut g, &world_dir);
         g.cs.world.locator_bar_enabled = g.rules.bool_at(cmd::rules::IDX_LOCATOR_BAR);
@@ -928,19 +929,11 @@ impl Game {
         p.send_frame(cmd::commands::world::ticking_state_frame(self));
 
         p.send_frame(cmd::commands::world::ticking_step_frame(self));
-        let view = p.view;
-        p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_RADIUS, |b| {
-            use rine_protocol::Writer;
-            b.w_varint(view);
-        }));
-        p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_SIMULATION_DISTANCE, |b| {
-            use rine_protocol::Writer;
-            b.w_varint(sim_dist);
-        }));
         let c = p.chunk();
         p.center = c;
         p.send(out::chunk_center(c.x, c.z));
         p.send_inventory();
+        p.send(out::post_effects(&[]));
         p.send(out::set_health(p.health, p.food, p.saturation));
         p.op = self.is_op(&p.name);
         let level = self.op_level_of(&p.name);
@@ -979,9 +972,18 @@ impl Game {
             survival::set_food_tick_timer(slot, eid, d.food_tick_timer.max(0) as u32);
             let xp_pkt = cmd::commands::experience::restore(self, eid, d.xp_level, d.xp_progress, d.xp_total);
             p.send(xp_pkt);
+        } else {
+            p.send(cmd::commands::experience::restore(self, eid, 0, 0.0, 0));
         }
         self.by_eid.insert(eid, slot);
         self.players[slot] = Some(p);
+        if saved.is_some() {
+            if let Some(attr_f) = self.cs.effect.all_synced_attrs_frame(eid) {
+                if let Some(pl) = self.player(slot) {
+                    pl.out.push(attr_f);
+                }
+            }
+        }
         self.sync_player_snapshot();
         sleep::update_status(self);
         cmd::commands::world::on_join(self, slot);
@@ -1017,23 +1019,14 @@ impl Game {
         let f_ge = game_event_chunks_frame();
         let f_tick_state = cmd::commands::world::ticking_state_frame(self);
         let f_tick_step = cmd::commands::world::ticking_step_frame(self);
+        let f_post_effects = out::frame(out::post_effects(&[]));
         let base_hardcore = self.cs.world.hardcore;
         let base_reduced_debug = self.rules.bool("reduced_debug_info");
         let base_show_death = !self.rules.bool("immediate_respawn");
         let base_limited_craft = self.rules.bool("limited_crafting");
-        let f_sim = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_SET_SIMULATION_DISTANCE, th, |b| {
-            use rine_protocol::Writer;
-            b.w_varint(sim_dist);
-        })
-        .0;
         let f_center_spawn = cached_chunk_center(&mut self.center_cache, spawn_chunk, th);
         let f_held0 = out::frame(out::set_held_slot(0));
         let f_tp_default = out::frame(out::player_position(1, spawn[0], spawn[1], spawn[2], 0.0, 0.0));
-        let f_view_default = rine_protocol::frame::encode_packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_RADIUS, th, |b| {
-            use rine_protocol::Writer;
-            b.w_varint(view_dist);
-        })
-        .0;
         let mut f_abilities_default: Option<(u8, Bytes)> = None;
 
         let prev_slots: Vec<usize> = self.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|_| i)).collect();
@@ -1143,15 +1136,6 @@ impl Game {
             p.send_frame(f_ge.clone());
             p.send_frame(f_tick_state.clone());
             p.send_frame(f_tick_step.clone());
-            if p_view == view_dist {
-                p.send_frame(f_view_default.clone());
-            } else {
-                p.send(rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_CHUNK_CACHE_RADIUS, |b| {
-                    use rine_protocol::Writer;
-                    b.w_varint(p_view);
-                }));
-            }
-            p.send_frame(f_sim.clone());
 
             let c = p.chunk();
             p.center = c;
@@ -1163,6 +1147,7 @@ impl Game {
             }
 
             p.send_inventory();
+            p.send_frame(f_post_effects.clone());
             p.send(out::set_health(p.health, p.food, p.saturation));
 
             p.op = self.is_op(&p.name);
@@ -1183,6 +1168,8 @@ impl Game {
             if let Some(d) = &saved {
                 let xp_pkt = cmd::commands::experience::restore(self, eid, d.xp_level, d.xp_progress, d.xp_total);
                 p.send(xp_pkt);
+            } else {
+                p.send(cmd::commands::experience::restore(self, eid, 0, 0.0, 0));
             }
             accepted.push((slot, eid, saved));
             self.by_eid.insert(eid, slot);
@@ -1233,6 +1220,11 @@ impl Game {
             cmd::commands::world::on_join(self, slot);
             track::equipment_changed(self, slot);
             if let Some(d) = &saved {
+                if let Some(attr_f) = self.cs.effect.all_synced_attrs_frame(eid) {
+                    if let Some(pl) = self.player(slot) {
+                        pl.out.push(attr_f);
+                    }
+                }
                 for e in &d.effects {
                     cmd::commands::effect::add_effect(self, eid, playerdata::effect_from_data(e));
                 }

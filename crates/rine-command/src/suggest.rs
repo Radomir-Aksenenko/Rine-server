@@ -284,7 +284,7 @@ pub fn complete(tree: &Tree, command: &str, env: &SuggestEnv<'_>) -> SuggestOut 
 
     for &cid in &parent.children {
         let child = tree.node(cid);
-        if child.level > env.level {
+        if !child.enabled || child.level > env.level {
             continue;
         }
         match child.kind {

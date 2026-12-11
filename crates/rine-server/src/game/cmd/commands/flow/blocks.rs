@@ -49,41 +49,16 @@ struct Lut {
     air: u16,
     water: u16,
     barrier: u16,
-    be_type: Vec<Option<u32>>,
 }
 
 fn lut() -> &'static Lut {
     static LUT: std::sync::OnceLock<Lut> = std::sync::OnceLock::new();
     LUT.get_or_init(|| {
-        let d = rine_data::get();
-        let blocks = &d.blocks;
-        let reg = d.registries.find("minecraft:block_entity_type");
-        let mut be_type = Vec::with_capacity(blocks.blocks.len());
-        for b in &blocks.blocks {
-            let s = b.name.strip_prefix("minecraft:").unwrap_or(&b.name);
-            let ty = if s.ends_with("hanging_sign") {
-                "hanging_sign"
-            } else if s.ends_with("_sign") {
-                "sign"
-            } else if s.ends_with("_banner") {
-                "banner"
-            } else if s.ends_with("_bed") {
-                "bed"
-            } else if s.ends_with("shulker_box") {
-                "shulker_box"
-            } else {
-                s
-            };
-            let id = reg.and_then(|r| {
-                r.id_with_default_ns(ty).or_else(|| r.id_with_default_ns(s))
-            });
-            be_type.push(id);
-        }
+        let blocks = &rine_data::get().blocks;
         Lut {
             air: blocks.default_state("minecraft:air"),
             water: blocks.default_state("minecraft:water"),
             barrier: blocks.default_state("minecraft:barrier"),
-            be_type,
         }
     })
 }
@@ -112,7 +87,7 @@ fn air_state() -> u16 {
 /// block entity types that exist in the registry are returned.
 #[inline]
 fn be_type_id(state: u16) -> Option<u32> {
-    lut().be_type[rine_data::get().blocks.states[state as usize].block as usize]
+    crate::game::blockent::type_of_block(rine_data::get().blocks.states[state as usize].block as u32)
 }
 
 /// Drop the keys `BlockEntity.loadCustomOnly` ignores (position and id).
@@ -170,18 +145,30 @@ fn set_state(g: &mut Game, dim: DimensionId, p: [i32; 3], state: u16) -> bool {
     if old == state {
         return false;
     }
+    containers::block_removed_in(g, dim, bp(p), old);
     remove_be(g, dim, p);
     true
 }
 
 /// `BlockInput.place`: the state, then the block entity NBT when the block
-/// has one. False when nothing changed.
+/// has one (empty compound when no explicit tag was given, matching `EntityBlock`).
 fn place(g: &mut Game, dim: DimensionId, p: [i32; 3], state: u16, nbt: Option<&Tag>) -> bool {
-    if !set_state(g, dim, p, state) {
-        return false;
-    }
-    if let (Some(t), Some(ty)) = (nbt, be_type_id(state)) {
+    let changed = set_state(g, dim, p, state);
+    if !changed {
+        let Some(t) = nbt else { return false };
+        let Some(ty) = be_type_id(state) else { return false };
+        if !in_world_y(dim, p[1]) || !g.dim_world(dim).is_loaded(p[0], p[2]) {
+            return false;
+        }
+        containers::block_removed_in(g, dim, bp(p), state);
         set_be(g, dim, p, ty, clean_nbt(t));
+        crate::game::blockinv::block_entity_placed_in(g.dim_world_mut(dim), dim, bp(p), state);
+        return true;
+    }
+    if let Some(ty) = be_type_id(state) {
+        let tag = nbt.map(clean_nbt).unwrap_or_else(Tag::compound);
+        set_be(g, dim, p, ty, tag);
+        crate::game::blockinv::block_entity_placed_in(g.dim_world_mut(dim), dim, bp(p), state);
     }
     true
 }
@@ -558,6 +545,7 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
     for (dst, st, ty, nbt) in with_be {
         if be_type_id(st).is_some() {
             set_be(g, dst_dim, dst, ty, nbt);
+            crate::game::blockinv::block_entity_placed_in(g.dim_world_mut(dst_dim), dst_dim, bp(dst), st);
         }
     }
     if strict {

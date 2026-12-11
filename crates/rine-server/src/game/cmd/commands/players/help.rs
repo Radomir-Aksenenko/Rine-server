@@ -15,7 +15,8 @@ pub fn usage_text(t: &Tree, id: NodeId) -> String {
 
 /// `CommandNode.canUse`: the node's minimum op level is reached.
 fn can_use(t: &Tree, id: NodeId, level: u8) -> bool {
-    t.node(id).level <= level
+    let n = t.node(id);
+    n.enabled && n.level <= level
 }
 
 fn smart(t: &Tree, id: NodeId, level: u8, optional: bool, deep: bool) -> Option<String> {

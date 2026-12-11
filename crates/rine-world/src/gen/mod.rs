@@ -956,6 +956,7 @@ impl Generator {
     }
 
     /// `find_spawn` reading already saved chunks through `load` (a generated chunk is never generated twice).
+    /// Follows `MinecraftServer.setInitialSpawn` + `PlayerSpawnFinder.getSpawnPosInChunk`.
     pub fn find_spawn_with(&self, load: impl Fn(ChunkPos) -> Option<Chunk>) -> (i32, i32, i32) {
         match self.dim {
             DimensionId::End => return (100, 49, 0),
@@ -971,46 +972,99 @@ impl Generator {
         let (target_x, target_z) = self.find_spawn_xz();
         let base_cx = target_x >> 4;
         let base_cz = target_z >> 4;
-        let pref_lx = target_x & 15;
-        let pref_lz = target_z & 15;
         let b = &rine_data::get().blocks;
-        for r in 0..=16i32 {
+        // Vanilla 11x11 clockwise spiral (`MinecraftServer.java:835-857`).
+        let (mut dx_off, mut dz_off) = (0i32, 0i32);
+        let (mut step_x, mut step_z) = (0i32, -1i32);
+        for _ in 0..121 {
+            if (-5..=5).contains(&dx_off) && (-5..=5).contains(&dz_off) {
+                let chunk = self.spawn_probe(ChunkPos::new(base_cx + dx_off, base_cz + dz_off), &load);
+                if let Some(pos) = get_spawn_pos_in_chunk(&chunk, b) {
+                    return pos;
+                }
+            }
+            if dx_off == dz_off || (dx_off < 0 && dx_off == -dz_off) || (dx_off > 0 && dx_off == 1 - dz_off) {
+                let old = step_x;
+                step_x = -step_z;
+                step_z = old;
+            }
+            dx_off += step_x;
+            dz_off += step_z;
+        }
+        // Fallback outside the 11x11 box if the initial area is pure ocean.
+        for r in 6..=16i32 {
             for dz in -r..=r {
                 for dx in -r..=r {
                     if dx.abs() != r && dz.abs() != r {
                         continue;
                     }
-                    let cx = base_cx + dx;
-                    let cz = base_cz + dz;
-                    let pos = ChunkPos::new(cx, cz);
-                    let chunk = self.spawn_probe(pos, &load);
-                    let xs = if r == 0 { [pref_lx, 8, 4, 12, 0, 15] } else { [8, 4, 12, 0, 15, 8] };
-                    let zs = if r == 0 { [pref_lz, 8, 4, 12, 0, 15] } else { [8, 4, 12, 0, 15, 8] };
-                    let n_probe = if r == 0 { 6 } else { 5 };
-                    for &lz in &zs[..n_probe] {
-                        for &lx in &xs[..n_probe] {
-                            let mut y = crate::chunk::MAX_Y - 1;
-                            while y > SEA_LEVEL && b.is_air(chunk.get(lx, y, lz)) {
-                                y -= 1;
-                            }
-                            let below = chunk.get(lx, y, lz);
-                            if y <= SEA_LEVEL || b.is_air(below) || b.has(below, rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA | rine_data::blocks::flag::NO_COLLISION) {
-                                continue;
-                            }
-                            let n = &b.block_of(below).name;
-                            if n.ends_with("leaves") || n.ends_with("_log") {
-                                continue;
-                            }
-                            if b.is_air(chunk.get(lx, y + 1, lz)) && b.is_air(chunk.get(lx, y + 2, lz)) {
-                                return (cx * 16 + lx, y + 1, cz * 16 + lz);
-                            }
-                        }
+                    let chunk = self.spawn_probe(ChunkPos::new(base_cx + dx, base_cz + dz), &load);
+                    if let Some(pos) = get_spawn_pos_in_chunk(&chunk, b) {
+                        return pos;
                     }
                 }
             }
         }
         (target_x, 100, target_z)
     }
+}
+
+/// `PlayerSpawnFinder.getLevelRespawnPos` for a single column `(lx, lz)` inside `chunk`.
+pub fn level_respawn_pos_in_chunk(chunk: &Chunk, lx: usize, lz: usize, b: &rine_data::blocks::Blocks) -> Option<i32> {
+    use rine_data::blocks::flag;
+    let min_y = chunk.min_y();
+    let max_y = chunk.max_y();
+    let col = lx + lz * 16;
+    let top_y = min_y + chunk.motion_blocking[col] as i32 - 1;
+    if top_y < min_y {
+        return None;
+    }
+    let surface = min_y + chunk.world_surface[col] as i32 - 1;
+    let ocean_floor = min_y + chunk.ocean_floor[col] as i32 - 1;
+    if surface <= top_y && surface > ocean_floor {
+        return None;
+    }
+    let has_fluid = |st: u16| b.has(st, flag::WATER | flag::LAVA) || b.state(st).fluid_level > 0;
+    let is_face_full_up = |st: u16| {
+        let sh = b.state(st).shape as usize;
+        sh == 1 || (sh > 0 && b.shapes[sh].iter().any(|bx| {
+            bx[0] <= 0.0 && bx[2] <= 0.0 && bx[3] >= 1.0 && bx[5] >= 1.0 && (bx[4] - 1.0).abs() < 1e-4
+        }))
+    };
+    let mut y = (top_y + 1).min(max_y);
+    while y >= min_y {
+        let st = chunk.get(lx as i32, y, lz as i32);
+        if has_fluid(st) {
+            break;
+        }
+        if is_face_full_up(st) {
+            let spawn_y = y + 1;
+            if spawn_y + 1 <= max_y {
+                let s1 = chunk.get(lx as i32, spawn_y, lz as i32);
+                let s2 = chunk.get(lx as i32, spawn_y + 1, lz as i32);
+                if b.state(s1).shape == 0 && b.state(s2).shape == 0 && !has_fluid(s1) && !has_fluid(s2) {
+                    return Some(spawn_y);
+                }
+            }
+            return Some(spawn_y);
+        }
+        y -= 1;
+    }
+    None
+}
+
+/// `PlayerSpawnFinder.getSpawnPosInChunk`: scans `(lx, lz)` in `0..16` order.
+fn get_spawn_pos_in_chunk(chunk: &Chunk, b: &rine_data::blocks::Blocks) -> Option<(i32, i32, i32)> {
+    let base_x = chunk.pos.x * 16;
+    let base_z = chunk.pos.z * 16;
+    for lx in 0..16 {
+        for lz in 0..16 {
+            if let Some(y) = level_respawn_pos_in_chunk(chunk, lx, lz, b) {
+                return Some((base_x + lx as i32, y, base_z + lz as i32));
+            }
+        }
+    }
+    None
 }
 
 /// Precomputes `rine-worldgen` palette -> live state IDs and biome palette -> synced biome IDs.

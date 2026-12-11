@@ -721,7 +721,6 @@ pub fn adjust_spawn_location(g: &Game, dim: DimensionId, base: [i32; 3], respawn
     let offset = hash % area;
     let w = g.dim_world(dim);
     let bdata = &rine_data::get().blocks;
-    let max_y = dim.min_y() + dim.height() - 2;
     for i in 0..area.min(64) {
         let val = ((offset + coprime * i) % area) as i64;
         let tx = bx + (val % side) as i32 - radius;
@@ -730,16 +729,16 @@ pub fn adjust_spawn_location(g: &Game, dim: DimensionId, base: [i32; 3], respawn
             continue;
         }
         let Some(slot) = w.chunks.get(&ChunkPos::of_block(tx, tz)) else { continue };
-        let (lx, lz) = (tx & 15, tz & 15);
-        for y in (dim.min_y() + 1..=max_y).rev() {
-            let below = slot.chunk.get(lx, y - 1, lz);
-            if bdata.is_air(below) || bdata.has(below, rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA | rine_data::blocks::flag::NO_COLLISION) {
-                continue;
-            }
-            if bdata.is_air(slot.chunk.get(lx, y, lz)) && bdata.is_air(slot.chunk.get(lx, y + 1, lz)) {
+        let (lx, lz) = ((tx & 15) as usize, (tz & 15) as usize);
+        if let Some(y) = rine_world::gen::level_respawn_pos_in_chunk(&slot.chunk, lx, lz, bdata) {
+            let s1 = slot.chunk.get(lx as i32, y, lz as i32);
+            let s2 = slot.chunk.get(lx as i32, y + 1, lz as i32);
+            let no_coll = bdata.state(s1).shape == 0 && bdata.state(s2).shape == 0
+                && !bdata.has(s1, rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA)
+                && !bdata.has(s2, rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA);
+            if no_coll {
                 return [tx as f64 + 0.5, y as f64, tz as f64 + 0.5];
             }
-            break;
         }
     }
     [bx as f64 + 0.5, by as f64, bz as f64 + 0.5]
@@ -805,7 +804,9 @@ pub fn respawn_point(g: &Game, uuid: Uuid) -> Option<Respawn> {
 /// in place of the inline border packet.
 pub fn on_join(g: &mut Game, slot: usize) {
     sync_border_to(g, slot);
-    if g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| dim_can_have_weather(p.dim)) {
+    if g.cs.world.weather.raining
+        && g.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| dim_can_have_weather(p.dim))
+    {
         sync_weather_to(g, slot);
     }
 }
