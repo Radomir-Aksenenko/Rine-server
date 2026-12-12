@@ -21,13 +21,16 @@ const FACES: [(i32, i32, i32); 6] = [(-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 0, 1
 impl Spring {
     /// Returns whether the source was placed.
     pub fn place(&self, region: &mut Region, origin: (i32, i32, i32)) -> bool {
+        let tags = region.tags;
+        if tags.is_air(self.state) {
+            return false;
+        }
         let (x, y, z) = origin;
         if !self.valid.test(region, x, y + 1, z) {
             return false;
         }
         let mut rock = 0;
         let mut hole = 0;
-        let tags = region.tags;
         if !region.is_live() {
             if let Some((c, idx)) = region.interior_slot(x, y, z) {
                 if let (Some(below_v), Some(center_v)) = (
@@ -102,10 +105,10 @@ impl Spring {
 /// fluids (`Fluids.WATER`, `Fluids.LAVA`) with `falling=true`; `FlowingFluid.getLegacyLevel` returns 0 for
 /// any `isSource()` state, and the source classes return true, so the legacy block is the default state.
 pub fn legacy_state(fluid_id: &str, pal: &mut Palette) -> u16 {
-    let block = match fluid_id {
-        "minecraft:water" => "minecraft:water",
-        "minecraft:lava" => "minecraft:lava",
-        other => panic!("spring fluid {other} is not ported"),
+    let block = match fluid_id.strip_prefix("minecraft:").unwrap_or(fluid_id) {
+        "water" | "flowing_water" => "minecraft:water",
+        "lava" | "flowing_lava" => "minecraft:lava",
+        _ => return pal.default_state("minecraft:air"),
     };
     pal.default_state(block)
 }

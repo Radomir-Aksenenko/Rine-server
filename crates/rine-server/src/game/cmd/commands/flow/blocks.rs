@@ -5,7 +5,7 @@
 //! per section. Neighbour updates run from the settle pass of the tick, so
 //! `strict` only drops the positions this command queued for that pass.
 
-use crate::game::cmd::commands::execute::block_test_dim;
+use crate::game::cmd::commands::execute::{block_test_dim, block_test_in_world};
 use crate::game::cmd::{lit, Commands, Ctx};
 use crate::game::{containers, entity, loot, Game};
 use crate::out;
@@ -225,14 +225,90 @@ fn volume(lo: [i32; 3], hi: [i32; 3]) -> i64 {
     (hi[0] - lo[0] + 1) as i64 * (hi[1] - lo[1] + 1) as i64 * (hi[2] - lo[2] + 1) as i64
 }
 
-fn resolve_dimension(x: &Ctx, arg: &str) -> CmdResult<DimensionId> {
+fn resolve_dimension(x: &Ctx, arg: &str) -> CmdResult<String> {
     let id = x.id(arg)?;
-    DimensionId::from_key(id).ok_or_else(|| CmdError::tr("argument.dimension.invalid", vec![lit(id)]))
+    let norm = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
+    if DimensionId::from_key(&norm).is_some() || x.g.world_by_key(&norm).is_some() {
+        Ok(norm)
+    } else {
+        Err(CmdError::tr("argument.dimension.invalid", vec![lit(id)]))
+    }
 }
 
-/// `ChunkMap` loaded check for the chunks spanned by `lo..=hi` in `dim`.
-fn chunks_loaded(g: &Game, dim: DimensionId, lo: [i32; 3], hi: [i32; 3]) -> bool {
-    let w = g.dim_world(dim);
+fn set_state_world(w: &mut crate::game::world::World, p: [i32; 3], state: u16) -> bool {
+    if !(w.min_y()..w.min_y() + w.height()).contains(&p[1]) || !w.is_loaded(p[0], p[2]) {
+        return false;
+    }
+    let old = w.set_block(bp(p), state);
+    if old == state {
+        return false;
+    }
+    if let Some(slot) = w.chunks.get_mut(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) {
+        if !slot.chunk.block_entities.is_empty() {
+            let (lx, lz, y) = ((p[0] & 15) as u8, (p[2] & 15) as u8, p[1] as i16);
+            let before = slot.chunk.block_entities.len();
+            slot.chunk.block_entities.retain(|b| !(b.x == lx && b.z == lz && b.y == y));
+            if slot.chunk.block_entities.len() != before {
+                slot.chunk.version += 1;
+                slot.chunk.dirty = true;
+            }
+        }
+    }
+    true
+}
+
+fn set_be_world(w: &mut crate::game::world::World, p: [i32; 3], type_id: u32, nbt: Tag) {
+    let Some(slot) = w.chunks.get_mut(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return };
+    let (lx, lz, y) = ((p[0] & 15) as u8, (p[2] & 15) as u8, p[1] as i16);
+    slot.chunk.block_entities.retain(|b| !(b.x == lx && b.z == lz && b.y == y));
+    slot.chunk.block_entities.push(BlockEntity { x: lx, y, z: lz, type_id, nbt: Some(nbt) });
+    slot.chunk.version += 1;
+    slot.chunk.dirty = true;
+}
+
+fn place_world(w: &mut crate::game::world::World, p: [i32; 3], state: u16, nbt: Option<&Tag>) -> bool {
+    let changed = set_state_world(w, p, state);
+    if !changed {
+        let Some(t) = nbt else { return false };
+        let Some(ty) = be_type_id(state) else { return false };
+        if !(w.min_y()..w.min_y() + w.height()).contains(&p[1]) || !w.is_loaded(p[0], p[2]) {
+            return false;
+        }
+        set_be_world(w, p, ty, clean_nbt(t));
+        return true;
+    }
+    if let Some(ty) = be_type_id(state) {
+        let tag = nbt.map(clean_nbt).unwrap_or_else(Tag::compound);
+        set_be_world(w, p, ty, tag);
+    }
+    true
+}
+
+fn destroy_block_world(w: &mut crate::game::world::World, p: [i32; 3]) -> Option<(bytes::Bytes, Vec<usize>)> {
+    if !w.is_loaded(p[0], p[2]) {
+        return None;
+    }
+    let st = w.get_block(p[0], p[1], p[2]);
+    if rine_data::get().blocks.is_air(st) {
+        return None;
+    }
+    let cp = ChunkPos::new(p[0] >> 4, p[2] >> 4);
+    let viewers: Vec<usize> = w.chunks.get(&cp).map(|s| s.viewers.iter().copied().collect()).unwrap_or_default();
+    let water = crate::game::blocks::props::getb(st, crate::game::blocks::props::Pr::Waterlogged);
+    let l = lut();
+    let new = if water { l.water } else { l.air };
+    let f = out::frame_packet(rine_protocol::ids::play::C_LEVEL_EVENT, |b| {
+        use rine_protocol::Writer;
+        b.w_i32(2001);
+        b.w_pos(bp(p));
+        b.w_i32(st as i32);
+        b.w_bool(false);
+    });
+    set_state_world(w, p, new);
+    Some((f, viewers))
+}
+
+fn chunks_loaded_world(w: &crate::game::world::World, lo: [i32; 3], hi: [i32; 3]) -> bool {
     for cz in (lo[2] >> 4)..=(hi[2] >> 4) {
         for cx in (lo[0] >> 4)..=(hi[0] >> 4) {
             if !w.chunks.contains_key(&ChunkPos::new(cx, cz)) {
@@ -248,26 +324,57 @@ fn chunks_loaded(g: &Game, dim: DimensionId, lo: [i32; 3], hi: [i32; 3]) -> bool
 /// `SetBlockCommand.setBlock`. `keep` tests the target is air, `destroy`
 /// breaks the old block first, `strict` skips the neighbour pass.
 fn setblock(x: &mut Ctx, destroy: bool, keep: bool, strict: bool) -> CmdResult<i32> {
-    let dim = x.src.dim_id();
+    let dim_key = x.src.dim;
     let pos = x.block_pos("pos")?;
     let (state, nbt) = match x.arg("block")? {
         Arg::Block(b) => (b.state, b.nbt.clone()),
         _ => return Err(CmdError::key("commands.setblock.failed")),
     };
     let g = &mut *x.g;
-    if keep && !is_air(g.dim_world(dim).get_block(pos[0], pos[1], pos[2])) {
-        return Err(CmdError::key("commands.setblock.failed"));
-    }
-    let mut place_needed = true;
-    if destroy {
-        destroy_block(g, dim, pos);
-        place_needed = !is_air(state) || !is_air(g.dim_world(dim).get_block(pos[0], pos[1], pos[2]));
-    }
-    let mark = g.dim_world(dim).touched.len();
-    let placed = !place_needed || place(g, dim, pos, state, nbt.as_ref());
-    if strict {
-        g.dim_world_mut(dim).touched.truncate(mark);
-    }
+    let placed = if let Some(dim) = DimensionId::from_key(dim_key) {
+        if keep && !is_air(g.dim_world(dim).get_block(pos[0], pos[1], pos[2])) {
+            return Err(CmdError::key("commands.setblock.failed"));
+        }
+        let mut place_needed = true;
+        if destroy {
+            destroy_block(g, dim, pos);
+            place_needed = !is_air(state) || !is_air(g.dim_world(dim).get_block(pos[0], pos[1], pos[2]));
+        }
+        let mark = g.dim_world(dim).touched.len();
+        let placed = !place_needed || place(g, dim, pos, state, nbt.as_ref());
+        if strict {
+            g.dim_world_mut(dim).touched.truncate(mark);
+        }
+        placed
+    } else {
+        let mut fx_out = None;
+        let placed = if let Some(w) = g.world_by_key_mut(dim_key) {
+            if keep && !is_air(w.get_block(pos[0], pos[1], pos[2])) {
+                return Err(CmdError::key("commands.setblock.failed"));
+            }
+            let mut place_needed = true;
+            if destroy {
+                fx_out = destroy_block_world(w, pos);
+                place_needed = !is_air(state) || !is_air(w.get_block(pos[0], pos[1], pos[2]));
+            }
+            let mark = w.touched.len();
+            let placed = !place_needed || place_world(w, pos, state, nbt.as_ref());
+            if strict {
+                w.touched.truncate(mark);
+            }
+            placed
+        } else {
+            false
+        };
+        if let Some((f, viewers)) = fx_out {
+            for v in viewers {
+                if let Some(Some(pl)) = g.players.get_mut(v) {
+                    pl.out.push(f.clone());
+                }
+            }
+        }
+        placed
+    };
     if !placed {
         return Err(CmdError::key("commands.setblock.failed"));
     }
@@ -327,13 +434,110 @@ fn fill_cmd(x: &mut Ctx) -> CmdResult<i32> {
     if area > limit as i64 {
         return Err(CmdError::tr("commands.fill.toobig", vec![lit(limit), lit(area)]));
     }
-    let dim = x.src.dim_id();
-    let count = fill_blocks(&mut *x.g, dim, lo, hi, state, nbt.as_ref(), mode, &filter, strict);
+    let dim_key = x.src.dim;
+    let count = if let Some(dim) = DimensionId::from_key(dim_key) {
+        fill_blocks(&mut *x.g, dim, lo, hi, state, nbt.as_ref(), mode, &filter, strict)
+    } else {
+        let g = &mut *x.g;
+        let mut fx = Vec::new();
+        let cnt = if let Some(w) = g.custom_worlds.get_mut(dim_key) {
+            fill_blocks_world(w, &g.cs.datapack, lo, hi, state, nbt.as_ref(), mode, &filter, strict, &mut fx)
+        } else {
+            0
+        };
+        for (f, viewers) in fx {
+            for v in viewers {
+                if let Some(Some(pl)) = g.players.get_mut(v) {
+                    pl.out.push(f.clone());
+                }
+            }
+        }
+        cnt
+    };
     if count == 0 {
         return Err(CmdError::key("commands.fill.failed"));
     }
     x.success(Text::tr("commands.fill.success", vec![lit(count)]), true);
     Ok(count)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_blocks_world(
+    w: &mut crate::game::world::World,
+    dp: &crate::game::cmd::datapack_store::DatapackStore,
+    lo: [i32; 3],
+    hi: [i32; 3],
+    state: u16,
+    nbt: Option<&Tag>,
+    mode: FillMode,
+    filter: &FillFilter,
+    strict: bool,
+    fx: &mut Vec<(bytes::Bytes, Vec<usize>)>,
+) -> i32 {
+    let mark = w.touched.len();
+    let air = air_state();
+    let (min_y, max_y) = (w.min_y(), w.min_y() + w.height());
+    let mut count = 0;
+    for z in lo[2]..=hi[2] {
+        for y in lo[1]..=hi[1] {
+            if !(min_y..max_y).contains(&y) {
+                continue;
+            }
+            let mut last_cx = i32::MIN;
+            let mut chunk_loaded = false;
+            for x in lo[0]..=hi[0] {
+                let cx = x >> 4;
+                if cx != last_cx {
+                    last_cx = cx;
+                    chunk_loaded = w.is_loaded(x, z);
+                }
+                if !chunk_loaded {
+                    continue;
+                }
+                let p = [x, y, z];
+                let pass = match filter {
+                    FillFilter::None => true,
+                    FillFilter::Air => is_air(w.get_block(x, y, z)),
+                    FillFilter::Block(pred) => block_test_in_world(w, None, dp, pred, p),
+                };
+                if !pass {
+                    continue;
+                }
+                let interior = x != lo[0] && x != hi[0] && y != lo[1] && y != hi[1] && z != lo[2] && z != hi[2];
+                let affected = if mode == FillMode::Destroy {
+                    if let Some(ev) = destroy_block_world(w, p) {
+                        fx.push(ev);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let target = match mode {
+                    FillMode::Outline if interior => None,
+                    FillMode::Hollow if interior => Some((air, None)),
+                    _ => Some((state, nbt)),
+                };
+                match target {
+                    None => {
+                        if affected {
+                            count += 1;
+                        }
+                    }
+                    Some((st, t)) => {
+                        if place_world(w, p, st, t) || affected {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if strict {
+        w.touched.truncate(mark);
+    }
+    count
 }
 
 /// `FillCommand.fillBlocks` loop: x fastest, then y, then z (`betweenClosed`).
@@ -419,17 +623,17 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
     let masked = path.split(' ').any(|t| t == "masked");
     let filtered = path.split(' ').any(|t| t == "filtered");
 
-    let src_dim = if x.has("sourceDimension") {
+    let src_key = if x.has("sourceDimension") {
         resolve_dimension(x, "sourceDimension")?
     } else {
-        x.src.dim_id()
+        x.src.dim.to_string()
     };
     let begin = x.block_pos_unchecked("begin")?;
     let end = x.block_pos_unchecked("end")?;
-    let dst_dim = if x.has("targetDimension") {
+    let dst_key = if x.has("targetDimension") {
         resolve_dimension(x, "targetDimension")?
     } else {
-        x.src.dim_id()
+        x.src.dim.to_string()
     };
     let dest = x.block_pos_unchecked("destination")?;
     let filter = if filtered {
@@ -441,9 +645,30 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
         None
     };
 
+    let Some(sw) = x.g.world_by_key(&src_key) else {
+        return Err(CmdError::key("argument.pos.unloaded"));
+    };
+    for p in [begin, end] {
+        if !sw.is_loaded(p[0], p[2]) {
+            return Err(CmdError::key("argument.pos.unloaded"));
+        }
+        if !(sw.min_y()..sw.min_y() + sw.height()).contains(&p[1]) {
+            return Err(CmdError::key("argument.pos.outofworld"));
+        }
+    }
+    let Some(dw) = x.g.world_by_key(&dst_key) else {
+        return Err(CmdError::key("argument.pos.unloaded"));
+    };
+    if !dw.is_loaded(dest[0], dest[2]) {
+        return Err(CmdError::key("argument.pos.unloaded"));
+    }
+    if !(dw.min_y()..dw.min_y() + dw.height()).contains(&dest[1]) {
+        return Err(CmdError::key("argument.pos.outofworld"));
+    }
+
     let (from_lo, from_hi) = min_max(begin, end);
     let dest_hi = [dest[0] + from_hi[0] - from_lo[0], dest[1] + from_hi[1] - from_lo[1], dest[2] + from_hi[2] - from_lo[2]];
-    let overlaps = src_dim == dst_dim
+    let overlaps = src_key == dst_key
         && dest[0] <= from_hi[0]
         && from_lo[0] <= dest_hi[0]
         && dest[1] <= from_hi[1]
@@ -459,99 +684,228 @@ fn clone_cmd(x: &mut Ctx) -> CmdResult<i32> {
         return Err(CmdError::tr("commands.clone.toobig", vec![lit(limit), lit(area)]));
     }
     let g = &mut *x.g;
-    if !chunks_loaded(g, src_dim, from_lo, from_hi) || !chunks_loaded(g, dst_dim, dest, dest_hi) {
-        return Err(CmdError::key("argument.pos.unloaded"));
-    }
+    let count = if let (Some(src_dim), Some(dst_dim)) = (DimensionId::from_key(&src_key), DimensionId::from_key(&dst_key)) {
+        if !chunks_loaded_world(g.dim_world(src_dim), from_lo, from_hi) || !chunks_loaded_world(g.dim_world(dst_dim), dest, dest_hi) {
+            return Err(CmdError::key("argument.pos.unloaded"));
+        }
 
-    let l = lut();
-    let blocks = &rine_data::get().blocks;
-    let barrier = l.barrier;
-    let air = l.air;
-    let offset = [dest[0] - from_lo[0], dest[1] - from_lo[1], dest[2] - from_lo[2]];
+        let l = lut();
+        let blocks = &rine_data::get().blocks;
+        let barrier = l.barrier;
+        let air = l.air;
+        let offset = [dest[0] - from_lo[0], dest[1] - from_lo[1], dest[2] - from_lo[2]];
 
-    // (destination, state, block entity) in vanilla order: solid, block
-    // entities, other blocks; `clear` lists the sources to empty for `move`.
-    let mut solid: Vec<([i32; 3], u16)> = Vec::new();
-    let mut with_be: Vec<([i32; 3], u16, u32, Tag)> = Vec::new();
-    let mut other: Vec<([i32; 3], u16)> = Vec::new();
-    let mut clear: Vec<[i32; 3]> = Vec::new();
-    let mut last_cp = ChunkPos::new(i32::MIN, i32::MIN);
-    let mut chunk_has_be = false;
-    for z in from_lo[2]..=from_hi[2] {
-        for y in from_lo[1]..=from_hi[1] {
-            for x in from_lo[0]..=from_hi[0] {
-                let src = [x, y, z];
-                let dst = [x + offset[0], y + offset[1], z + offset[2]];
-                let st = g.dim_world(src_dim).get_block(x, y, z);
-                let pass = match (masked, &filter) {
-                    (true, _) => !is_air(st),
-                    (false, Some(pred)) => block_test_dim(g, src_dim, pred, src),
-                    (false, None) => true,
-                };
-                if !pass {
-                    continue;
-                }
-                if mode == CloneMode::Move {
-                    clear.push(src);
-                }
-                let cp = ChunkPos::new(x >> 4, z >> 4);
-                if cp != last_cp {
-                    last_cp = cp;
-                    chunk_has_be = g.dim_world(src_dim).chunks.get(&cp).is_some_and(|s| !s.chunk.block_entities.is_empty());
-                }
-                if chunk_has_be {
-                    if let Some((ty, nbt)) = be_at(g, src_dim, src) {
-                        with_be.push((dst, st, ty, nbt));
+        // (destination, state, block entity) in vanilla order: solid, block
+        // entities, other blocks; `clear` lists the sources to empty for `move`.
+        let mut solid: Vec<([i32; 3], u16)> = Vec::new();
+        let mut with_be: Vec<([i32; 3], u16, u32, Tag)> = Vec::new();
+        let mut other: Vec<([i32; 3], u16)> = Vec::new();
+        let mut clear: Vec<[i32; 3]> = Vec::new();
+        let mut last_cp = ChunkPos::new(i32::MIN, i32::MIN);
+        let mut chunk_has_be = false;
+        for z in from_lo[2]..=from_hi[2] {
+            for y in from_lo[1]..=from_hi[1] {
+                for x in from_lo[0]..=from_hi[0] {
+                    let src = [x, y, z];
+                    let dst = [x + offset[0], y + offset[1], z + offset[2]];
+                    let st = g.dim_world(src_dim).get_block(x, y, z);
+                    let pass = match (masked, &filter) {
+                        (true, _) => !is_air(st),
+                        (false, Some(pred)) => block_test_dim(g, src_dim, pred, src),
+                        (false, None) => true,
+                    };
+                    if !pass {
                         continue;
                     }
-                }
-                if !blocks.has(st, rine_data::blocks::flag::OPAQUE) && !blocks.has(st, rine_data::blocks::flag::FULL_CUBE) {
-                    other.push((dst, st));
-                } else {
-                    solid.push((dst, st));
+                    if mode == CloneMode::Move {
+                        clear.push(src);
+                    }
+                    let cp = ChunkPos::new(x >> 4, z >> 4);
+                    if cp != last_cp {
+                        last_cp = cp;
+                        chunk_has_be = g.dim_world(src_dim).chunks.get(&cp).is_some_and(|s| !s.chunk.block_entities.is_empty());
+                    }
+                    if chunk_has_be {
+                        if let Some((ty, nbt)) = be_at(g, src_dim, src) {
+                            with_be.push((dst, st, ty, nbt));
+                            continue;
+                        }
+                    }
+                    if !blocks.has(st, rine_data::blocks::flag::OPAQUE) && !blocks.has(st, rine_data::blocks::flag::FULL_CUBE) {
+                        other.push((dst, st));
+                    } else {
+                        solid.push((dst, st));
+                    }
                 }
             }
         }
-    }
 
-    let mark_src = g.dim_world(src_dim).touched.len();
-    let mark_dst = g.dim_world(dst_dim).touched.len();
-    if mode == CloneMode::Move {
-        for p in clear {
-            set_state(g, src_dim, p, air);
+        let mark_src = g.dim_world(src_dim).touched.len();
+        let mark_dst = g.dim_world(dst_dim).touched.len();
+        if mode == CloneMode::Move {
+            for p in clear {
+                set_state(g, src_dim, p, air);
+            }
         }
-    }
-    // vanilla counts a position when the copy differs from the barrier it
-    // placed first, so a barrier copy is not counted
-    let mut count = 0;
-    for &(dst, st) in &solid {
-        if st != barrier {
-            count += 1;
+        let (dst_min_y, dst_max_y) = {
+            let dw = g.dim_world(dst_dim);
+            (dw.min_y(), dw.min_y() + dw.height())
+        };
+        let mut count = 0;
+        for &(dst, st) in &solid {
+            if (dst_min_y..dst_max_y).contains(&dst[1]) && st != barrier {
+                count += 1;
+            }
+            set_state(g, dst_dim, dst, st);
         }
-        set_state(g, dst_dim, dst, st);
-    }
-    for &(dst, st, _, _) in &with_be {
-        if st != barrier {
-            count += 1;
+        for &(dst, st, _, _) in &with_be {
+            if (dst_min_y..dst_max_y).contains(&dst[1]) && st != barrier {
+                count += 1;
+            }
+            set_state(g, dst_dim, dst, st);
         }
-        set_state(g, dst_dim, dst, st);
-    }
-    for &(dst, st) in &other {
-        if st != barrier {
-            count += 1;
+        for &(dst, st) in &other {
+            if (dst_min_y..dst_max_y).contains(&dst[1]) && st != barrier {
+                count += 1;
+            }
+            set_state(g, dst_dim, dst, st);
         }
-        set_state(g, dst_dim, dst, st);
-    }
-    for (dst, st, ty, nbt) in with_be {
-        if be_type_id(st).is_some() {
-            set_be(g, dst_dim, dst, ty, nbt);
-            crate::game::blockinv::block_entity_placed_in(g.dim_world_mut(dst_dim), dst_dim, bp(dst), st);
+        for (dst, st, ty, nbt) in with_be {
+            if (dst_min_y..dst_max_y).contains(&dst[1]) && be_type_id(st).is_some() {
+                set_be(g, dst_dim, dst, ty, nbt);
+                crate::game::blockinv::block_entity_placed_in(g.dim_world_mut(dst_dim), dst_dim, bp(dst), st);
+            }
         }
-    }
-    if strict {
-        g.dim_world_mut(src_dim).touched.truncate(mark_src);
-        g.dim_world_mut(dst_dim).touched.truncate(mark_dst);
-    }
+        if strict {
+            g.dim_world_mut(src_dim).touched.truncate(mark_src);
+            g.dim_world_mut(dst_dim).touched.truncate(mark_dst);
+        }
+        count
+    } else {
+        if !g.world_by_key(&src_key).is_some_and(|w| chunks_loaded_world(w, from_lo, from_hi))
+            || !g.world_by_key(&dst_key).is_some_and(|w| chunks_loaded_world(w, dest, dest_hi))
+        {
+            return Err(CmdError::key("argument.pos.unloaded"));
+        }
+        let l = lut();
+        let blocks = &rine_data::get().blocks;
+        let barrier = l.barrier;
+        let air = l.air;
+        let offset = [dest[0] - from_lo[0], dest[1] - from_lo[1], dest[2] - from_lo[2]];
+        let src_vanilla = DimensionId::from_key(&src_key);
+        let dst_vanilla = DimensionId::from_key(&dst_key);
+
+        let mut solid: Vec<([i32; 3], u16)> = Vec::new();
+        let mut with_be: Vec<([i32; 3], u16, u32, Tag)> = Vec::new();
+        let mut other: Vec<([i32; 3], u16)> = Vec::new();
+        let mut clear: Vec<[i32; 3]> = Vec::new();
+        let mut last_cp = ChunkPos::new(i32::MIN, i32::MIN);
+        let mut chunk_has_be = false;
+        for z in from_lo[2]..=from_hi[2] {
+            for y in from_lo[1]..=from_hi[1] {
+                for x in from_lo[0]..=from_hi[0] {
+                    let src = [x, y, z];
+                    let dst = [x + offset[0], y + offset[1], z + offset[2]];
+                    let Some(sw) = g.world_by_key(&src_key) else { continue };
+                    let st = sw.get_block(x, y, z);
+                    let pass = match (masked, &filter) {
+                        (true, _) => !is_air(st),
+                        (false, Some(pred)) => block_test_in_world(sw, src_vanilla, &g.cs.datapack, pred, src),
+                        (false, None) => true,
+                    };
+                    if !pass {
+                        continue;
+                    }
+                    if mode == CloneMode::Move {
+                        clear.push(src);
+                    }
+                    let cp = ChunkPos::new(x >> 4, z >> 4);
+                    if cp != last_cp {
+                        last_cp = cp;
+                        chunk_has_be = sw.chunks.get(&cp).is_some_and(|s| !s.chunk.block_entities.is_empty());
+                    }
+                    if chunk_has_be {
+                        let be = if let Some(sd) = src_vanilla {
+                            be_at(g, sd, src)
+                        } else {
+                            sw.chunks.get(&cp).and_then(|slot| {
+                                let (lx, lz, by) = ((src[0] & 15) as u8, (src[2] & 15) as u8, src[1] as i16);
+                                slot.chunk
+                                    .block_entities
+                                    .iter()
+                                    .find(|b| b.x == lx && b.z == lz && b.y == by)
+                                    .map(|b| (b.type_id, b.nbt.clone().unwrap_or_else(Tag::compound)))
+                            })
+                        };
+                        if let Some((ty, nbt)) = be {
+                            with_be.push((dst, st, ty, nbt));
+                            continue;
+                        }
+                    }
+                    if !blocks.has(st, rine_data::blocks::flag::OPAQUE) && !blocks.has(st, rine_data::blocks::flag::FULL_CUBE) {
+                        other.push((dst, st));
+                    } else {
+                        solid.push((dst, st));
+                    }
+                }
+            }
+        }
+
+        let mark_src = g.world_by_key(&src_key).map_or(0, |w| w.touched.len());
+        let mark_dst = g.world_by_key(&dst_key).map_or(0, |w| w.touched.len());
+        if mode == CloneMode::Move {
+            for p in clear {
+                if let Some(d) = src_vanilla {
+                    set_state(g, d, p, air);
+                } else if let Some(w) = g.world_by_key_mut(&src_key) {
+                    set_state_world(w, p, air);
+                }
+            }
+        }
+        let (dst_min_y, dst_max_y) = g
+            .world_by_key(&dst_key)
+            .map_or((0, 0), |dw| (dw.min_y(), dw.min_y() + dw.height()));
+        let mut count = 0;
+        for &(dst, st) in solid.iter().chain(other.iter()) {
+            if (dst_min_y..dst_max_y).contains(&dst[1]) && st != barrier {
+                count += 1;
+            }
+            if let Some(d) = dst_vanilla {
+                set_state(g, d, dst, st);
+            } else if let Some(w) = g.world_by_key_mut(&dst_key) {
+                set_state_world(w, dst, st);
+            }
+        }
+        for &(dst, st, _, _) in &with_be {
+            if (dst_min_y..dst_max_y).contains(&dst[1]) && st != barrier {
+                count += 1;
+            }
+            if let Some(d) = dst_vanilla {
+                set_state(g, d, dst, st);
+            } else if let Some(w) = g.world_by_key_mut(&dst_key) {
+                set_state_world(w, dst, st);
+            }
+        }
+        for (dst, st, ty, nbt) in with_be {
+            if (dst_min_y..dst_max_y).contains(&dst[1]) && be_type_id(st).is_some() {
+                if let Some(dd) = dst_vanilla {
+                    set_be(g, dd, dst, ty, nbt);
+                    crate::game::blockinv::block_entity_placed_in(g.dim_world_mut(dd), dd, bp(dst), st);
+                } else if let Some(w) = g.world_by_key_mut(&dst_key) {
+                    set_be_world(w, dst, ty, nbt);
+                }
+            }
+        }
+        if strict {
+            if let Some(w) = g.world_by_key_mut(&src_key) {
+                w.touched.truncate(mark_src);
+            }
+            if let Some(w) = g.world_by_key_mut(&dst_key) {
+                w.touched.truncate(mark_dst);
+            }
+        }
+        count
+    };
     if count == 0 {
         return Err(CmdError::key("commands.clone.failed"));
     }

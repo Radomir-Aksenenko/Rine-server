@@ -404,6 +404,8 @@ impl CachedAnvilRegion {
 /// Thread-safe bounded cache of open vanilla Anvil `.mca` region files.
 pub struct AnvilStore {
     dim: DimensionId,
+    min_y: i32,
+    n_sec: usize,
     dirs: Vec<PathBuf>,
     regions: RwLock<AHashMap<(i32, i32), Option<Arc<CachedAnvilRegion>>>>,
     clock: AtomicU64,
@@ -415,6 +417,8 @@ impl AnvilStore {
     fn new_store(dim: DimensionId, dirs: Vec<PathBuf>) -> Self {
         Self {
             dim,
+            min_y: dim.min_y(),
+            n_sec: dim.sections(),
             dirs,
             regions: RwLock::new(AHashMap::new()),
             clock: AtomicU64::new(0),
@@ -476,8 +480,20 @@ impl AnvilStore {
     /// Opens an Anvil region/entities/poi store under an arbitrary custom dimension subpath
     /// (e.g. `subpath = "dimensions/sky/aether"`, `leaf = "region" | "entities" | "poi"`).
     pub fn open_subpath(world_dir: &str, subpath: &str, leaf: &str) -> Self {
-        let dir = PathBuf::from(world_dir).join(subpath).join(leaf);
-        Self::new_store(DimensionId::Overworld, vec![dir])
+        Self::open_subpath_with_bounds(world_dir, subpath, leaf, -64, 384)
+    }
+
+    /// Opens an Anvil store under an arbitrary custom dimension subpath with explicit vertical bounds.
+    pub fn open_subpath_with_bounds(world_dir: &str, subpath: &str, leaf: &str, min_y: i32, height: i32) -> Self {
+        Self::open_subpath_with_dim_bounds(world_dir, subpath, leaf, DimensionId::Overworld, min_y, height)
+    }
+
+    /// Opens an Anvil store under a custom dimension subpath with explicit `dim` (skylight policy) and vertical bounds.
+    pub fn open_subpath_with_dim_bounds(world_dir: &str, subpath: &str, leaf: &str, dim: DimensionId, min_y: i32, height: i32) -> Self {
+        let mut store = Self::new_store(dim, vec![PathBuf::from(world_dir).join(subpath).join(leaf)]);
+        store.min_y = min_y;
+        store.n_sec = (height.max(16) / 16) as usize;
+        store
     }
 
     /// Opens Anvil overworld POI region directories (`poi/r.<rx>.<rz>.mca`).
@@ -591,7 +607,7 @@ impl AnvilStore {
             if (dv > 0 && dv < DATA_VERSION_26_3) || root.get("Level").is_some() {
                 upgrade_chunk_nbt_in_place(&mut root, false);
             }
-            import_chunk_nbt_with(pos, self.dim, &root, sc)
+            import_chunk_nbt_with(pos, self.dim, self.min_y, self.n_sec, &root, sc)
         })
     }
 
@@ -669,10 +685,10 @@ pub fn import_chunk_nbt(pos: ChunkPos, root: &Tag) -> Option<Chunk> {
 
 /// Decodes a parsed Anvil chunk root NBT compound for `dim` into a `Chunk`.
 pub fn import_chunk_nbt_dim(pos: ChunkPos, dim: DimensionId, root: &Tag) -> Option<Chunk> {
-    with_anvil_scratch(|sc| import_chunk_nbt_with(pos, dim, root, sc))
+    with_anvil_scratch(|sc| import_chunk_nbt_with(pos, dim, dim.min_y(), dim.sections(), root, sc))
 }
 
-fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut AnvilScratch) -> Option<Chunk> {
+fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, min_y: i32, n_sec: usize, root: &Tag, sc: &mut AnvilScratch) -> Option<Chunk> {
     let mut upgraded_owned: Option<Tag> = None;
     let dv = nbt_data_version(root);
     if (dv > 0 && dv < DATA_VERSION_26_3) || root.get("Level").is_some() {
@@ -696,10 +712,9 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
         return None;
     }
 
-    let n_sec = dim.sections();
-    let min_sec_y = dim.min_section_y();
-    let min_y = dim.min_y();
-    let max_y = dim.max_y();
+    let n_sec = n_sec.max(1);
+    let min_sec_y = min_y >> 4;
+    let max_y = min_y + (n_sec as i32) * 16 - 1;
     let plains = lut().plains_biome;
     let mut sections = Vec::with_capacity(n_sec);
     for _ in 0..n_sec {
@@ -808,6 +823,7 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
     let mut chunk = Chunk {
         pos,
         dim,
+        min_y,
         sections,
         motion_blocking: [0; 256],
         world_surface: [0; 256],
@@ -835,7 +851,7 @@ fn import_chunk_nbt_with(pos: ChunkPos, dim: DimensionId, root: &Tag, sc: &mut A
         upgrade_data: root.get("UpgradeData").cloned(),
     };
 
-    let height = dim.height() as u64;
+    let height = (n_sec as u64) * 16;
     let hm_ok = if let Some(hm_tag) = root.get("Heightmaps") {
         unpack_heightmap(hm_tag, "WORLD_SURFACE", height, &mut chunk.world_surface)
             && unpack_heightmap(hm_tag, "MOTION_BLOCKING", height, &mut chunk.motion_blocking)
@@ -1676,33 +1692,16 @@ pub(crate) fn nbt_data_version(tag: &Tag) -> i32 {
     }
 }
 
-/// Renames pre-26.3 block ids to Vanilla 26.3 canonical ids (1.17–1.21.x -> 26.3).
+/// Renames pre-26.3 block ids to Vanilla 26.3 canonical ids (1.13–26.3).
+#[inline]
 pub(crate) fn fix_block_id_ver(id: &str, from_version: i32) -> &str {
-    let short = id.strip_prefix("minecraft:").unwrap_or(id);
-    if from_version < 2680 && short == "grass_path" { return "minecraft:dirt_path"; }
-    if from_version < 3698 && short == "grass" { return "minecraft:short_grass"; }
-    if from_version < 4541 && short == "chain" { return "minecraft:iron_chain"; }
-    id
+    crate::legacy_datafix::fix_block_id_ver(id, from_version)
 }
 
-/// Renames pre-26.3 item ids to Vanilla 26.3 canonical ids (1.17–1.21.x -> 26.3).
+/// Renames pre-26.3 item ids to Vanilla 26.3 canonical ids (1.13–26.3).
+#[inline]
 pub(crate) fn fix_item_id_ver(id: &str, from_version: i32) -> &str {
-    let short = id.strip_prefix("minecraft:").unwrap_or(id);
-    if from_version < 2680 && short == "grass_path" { return "minecraft:dirt_path"; }
-    if from_version < 3698 && short == "grass" { return "minecraft:short_grass"; }
-    if from_version < 3837 && short == "scute" { return "minecraft:turtle_scute"; }
-    if from_version < 4541 && short == "chain" { return "minecraft:iron_chain"; }
-    if from_version < 5012 {
-        return match short {
-            "ocean_explorer_map" => "minecraft:ocean_monument_map",
-            "swamp_explorer_map" => "minecraft:swamp_hut_map",
-            "trial_explorer_map" => "minecraft:buried_trial_chambers_map",
-            "woodland_explorer_map" => "minecraft:woodland_mansion_map",
-            "jungle_explorer_map" => "minecraft:jungle_pyramid_map",
-            _ => id,
-        };
-    }
-    id
+    crate::legacy_datafix::fix_item_id_ver(id, from_version)
 }
 
 fn fix_enchantment_id_ver(id: &str, from_version: i32) -> &str {
@@ -1763,15 +1762,30 @@ fn upgrade_palette_entry_in_place(entry: &mut Tag, from_ver: i32) {
     }
 }
 
+#[inline]
+fn custom_model_data_float(t: &Tag) -> Option<f32> {
+    match t {
+        Tag::Byte(v) => Some(f32::from(*v)),
+        Tag::Short(v) => Some(f32::from(*v)),
+        Tag::Int(v) => Some(*v as f32),
+        Tag::Long(v) => Some(*v as f32),
+        Tag::Float(v) => Some(*v),
+        Tag::Double(v) => Some(*v as f32),
+        _ => None,
+    }
+}
+
 /// Migrates a pre-26.3 item stack (`tag` -> `components`, enchantment list -> flat map, item renames).
 pub(crate) fn upgrade_item_stack_nbt_in_place(stack: &mut Tag, from_ver: i32) {
     let Tag::Compound(fields) = stack else { return };
-    crate::legacy_datafix::flatten_legacy_1_12_item(fields, from_ver);
-    for (k, v) in fields.iter_mut() {
-        if k == "id" {
-            if let Tag::String(s) = v {
-                let fixed = fix_item_id_ver(s, from_ver);
-                if fixed != s.as_str() { *s = fixed.to_string(); }
+    let flattened = crate::legacy_datafix::flatten_legacy_1_12_item(fields, from_ver);
+    if !flattened {
+        for (k, v) in fields.iter_mut() {
+            if k == "id" {
+                if let Tag::String(s) = v {
+                    let fixed = fix_item_id_ver(s, from_ver);
+                    if fixed != s.as_str() { *s = fixed.to_string(); }
+                }
             }
         }
     }
@@ -1789,7 +1803,14 @@ pub(crate) fn upgrade_item_stack_nbt_in_place(stack: &mut Tag, from_ver: i32) {
                     match lk.as_str() {
                         "Damage" => comps.push(("minecraft:damage".into(), lv)),
                         "RepairCost" => comps.push(("minecraft:repair_cost".into(), lv)),
-                        "CustomModelData" => comps.push(("minecraft:custom_model_data".into(), lv)),
+                        "CustomModelData" => {
+                            let val = if let Some(f) = custom_model_data_float(&lv) {
+                                Tag::compound().with("floats", Tag::List(vec![Tag::Float(f)]))
+                            } else {
+                                lv
+                            };
+                            comps.push(("minecraft:custom_model_data".into(), val));
+                        }
                         "Potion" => if let Tag::String(p) = lv { comps.push(("minecraft:potion_contents".into(), Tag::compound().with("potion", Tag::String(p)))); },
                         "Unbreakable" => if matches!(lv, Tag::Byte(b) if b != 0) || matches!(lv, Tag::Int(i) if i != 0) { comps.push(("minecraft:unbreakable".into(), Tag::compound())); },
                         "display" => if let Tag::Compound(disp) = lv {
@@ -1837,6 +1858,10 @@ pub(crate) fn upgrade_item_stack_nbt_in_place(stack: &mut Tag, from_ver: i32) {
             if ck == "minecraft:enchantments" || ck == "minecraft:stored_enchantments" {
                 let taken = std::mem::replace(cv, Tag::compound());
                 *cv = convert_enchantment_list_to_map(taken, from_ver);
+            } else if ck == "minecraft:custom_model_data" && from_ver < 4175 {
+                if let Some(f) = custom_model_data_float(cv) {
+                    *cv = Tag::compound().with("floats", Tag::List(vec![Tag::Float(f)]));
+                }
             }
         }
     }

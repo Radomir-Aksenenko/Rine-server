@@ -12,13 +12,16 @@ import java.lang.reflect.Method;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.util.logging.Logger;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Paper 26.3 `ConfiguredPluginClassLoader` for loading real `JavaPlugin` JARs
  * with cross-plugin class resolution via `RineClassLoaderStorage`.
  */
 public final class RinePluginClassLoader extends URLClassLoader implements ConfiguredPluginClassLoader {
+    private static final ThreadLocal<Set<String>> RESOLVING_GLOBAL = ThreadLocal.withInitial(HashSet::new);
+
     private final PluginDescriptionFile description;
     private final File dataFolder;
     private final File file;
@@ -65,27 +68,74 @@ public final class RinePluginClassLoader extends URLClassLoader implements Confi
         return description;
     }
 
+    public Class<?> findClassLocal(String name) throws ClassNotFoundException {
+        return findClassLocal(name, false);
+    }
+
+    public Class<?> findClassLocal(String name, boolean resolve) throws ClassNotFoundException {
+        synchronized (getClassLoadingLock(name)) {
+            Class<?> c = findLoadedClass(name);
+            if (c == null) {
+                c = super.findClass(name);
+            }
+            if (resolve) {
+                resolveClass(c);
+            }
+            return c;
+        }
+    }
+
     @Override
     public Class<?> loadClass(String name, boolean resolve, boolean checkGlobal, boolean checkLibraries) throws ClassNotFoundException {
-        try {
-            Class<?> c = super.loadClass(name, resolve);
-            if (c != null) return c;
-        } catch (ClassNotFoundException ignored) {
+        Class<?> c = findLoadedClass(name);
+        if (c == null) {
+            ClassLoader parent = getParent();
+            if (parent != null) {
+                try {
+                    c = parent.loadClass(name);
+                } catch (ClassNotFoundException ignored) {
+                }
+            }
         }
-        if (checkGlobal) {
-            Class<?> other = RineClassLoaderStorage.findAcrossPlugins(name, this);
-            if (other != null) return other;
+        if (c == null) {
+            try {
+                c = findClassLocal(name, false);
+            } catch (ClassNotFoundException ignored) {
+            }
         }
-        throw new ClassNotFoundException(name);
+        if (c == null && checkGlobal) {
+            Set<String> active = RESOLVING_GLOBAL.get();
+            if (active.add(name)) {
+                try {
+                    c = RineClassLoaderStorage.findAcrossPlugins(name, this);
+                } finally {
+                    active.remove(name);
+                }
+            }
+        }
+        if (c == null) {
+            throw new ClassNotFoundException(name);
+        }
+        if (resolve) {
+            resolveClass(c);
+        }
+        return c;
     }
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
         try {
-            return super.findClass(name);
+            return findClassLocal(name, false);
         } catch (ClassNotFoundException e) {
-            Class<?> other = RineClassLoaderStorage.findAcrossPlugins(name, this);
-            if (other != null) return other;
+            Set<String> active = RESOLVING_GLOBAL.get();
+            if (active.add(name)) {
+                try {
+                    Class<?> other = RineClassLoaderStorage.findAcrossPlugins(name, this);
+                    if (other != null) return other;
+                } finally {
+                    active.remove(name);
+                }
+            }
             throw e;
         }
     }

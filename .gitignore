@@ -8,4 +8,5 @@ world/
 logs/
 tools/cmdtree/golden-out/
 tools/noise-golden/build/
+__pycache__/
 

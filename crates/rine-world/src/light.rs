@@ -36,10 +36,10 @@ const OCC_DOWN: u8 = 1 << 4;  // -Y
 const OCC_UP: u8 = 1 << 5;    // +Y
 
 struct LightScratch {
-    absorb: Box<[u8; VOL]>,
-    occ: Box<[u8; VOL]>,
-    sky: Box<[u8; VOL]>,
-    block: Box<[u8; VOL]>,
+    absorb: Vec<u8>,
+    occ: Vec<u8>,
+    sky: Vec<u8>,
+    block: Vec<u8>,
     emitters: Vec<(u32, u8)>,
     buckets: [Vec<u32>; 16],
 }
@@ -47,21 +47,34 @@ struct LightScratch {
 impl Default for LightScratch {
     fn default() -> Self {
         Self {
-            absorb: Box::new([0u8; VOL]),
-            occ: Box::new([0u8; VOL]),
-            sky: Box::new([0u8; VOL]),
-            block: Box::new([0u8; VOL]),
+            absorb: vec![0u8; VOL],
+            occ: vec![0u8; VOL],
+            sky: vec![0u8; VOL],
+            block: vec![0u8; VOL],
             emitters: Vec::with_capacity(256),
             buckets: std::array::from_fn(|i| if i >= 2 { Vec::with_capacity(1024) } else { Vec::new() }),
         }
     }
 }
 
+impl LightScratch {
+    #[inline]
+    fn ensure_sections(&mut self, n_sec: usize) {
+        let needed = n_sec * SECTION_CELLS;
+        if needed > self.absorb.len() {
+            self.absorb.resize(needed, 0);
+            self.occ.resize(needed, 0);
+            self.sky.resize(needed, 0);
+            self.block.resize(needed, 0);
+        }
+    }
+}
+
 struct HaloScratch {
-    absorb: Box<[u8; HALO_VOL]>,
-    occ: Box<[u8; HALO_VOL]>,
-    sky: Box<[u8; HALO_VOL]>,
-    block: Box<[u8; HALO_VOL]>,
+    absorb: Vec<u8>,
+    occ: Vec<u8>,
+    sky: Vec<u8>,
+    block: Vec<u8>,
     emitters: Vec<(u32, u8)>,
     buckets: [Vec<u32>; 16],
     out_sec: [u8; SECTION_CELLS],
@@ -70,13 +83,26 @@ struct HaloScratch {
 impl Default for HaloScratch {
     fn default() -> Self {
         Self {
-            absorb: Box::new([0u8; HALO_VOL]),
-            occ: Box::new([0u8; HALO_VOL]),
-            sky: Box::new([0u8; HALO_VOL]),
-            block: Box::new([0u8; HALO_VOL]),
+            absorb: vec![0u8; HALO_VOL],
+            occ: vec![0u8; HALO_VOL],
+            sky: vec![0u8; HALO_VOL],
+            block: vec![0u8; HALO_VOL],
             emitters: Vec::with_capacity(512),
             buckets: std::array::from_fn(|i| if i >= 2 { Vec::with_capacity(2048) } else { Vec::new() }),
             out_sec: [0u8; SECTION_CELLS],
+        }
+    }
+}
+
+impl HaloScratch {
+    #[inline]
+    fn ensure_sections(&mut self, n_sec: usize) {
+        let needed = n_sec * 16 * HALO_AREA;
+        if needed > self.absorb.len() {
+            self.absorb.resize(needed, 0);
+            self.occ.resize(needed, 0);
+            self.sky.resize(needed, 0);
+            self.block.resize(needed, 0);
         }
     }
 }
@@ -474,7 +500,7 @@ pub fn update_sky_light_sources(chunk: &mut Chunk, lx: usize, y: i32, lz: usize)
 /// Creates a lightweight block-only shallow snapshot of `c` for off-tick neighbor halo lighting.
 #[inline]
 pub fn light_snapshot(c: &Chunk) -> Chunk {
-    let mut tmp = Chunk::new_for(c.pos, c.dim);
+    let mut tmp = Chunk::new_with_bounds(c.pos, c.dim, c.min_y, c.sections.len());
     for (dst, src) in tmp.sections.iter_mut().zip(&c.sections) {
         dst.blocks = src.blocks.clone();
         dst.single = src.single;
@@ -565,6 +591,7 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all
         return;
     }
 
+    sc.ensure_sections(n_sec);
     sc.emitters.clear();
     let mut has_occ = false;
     let grid_chunks: [Option<&Chunk>; 9] = [
@@ -574,12 +601,15 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all
     ];
 
     // Fill 44x44 horizontal slice per row `[0..top*16]`, leaving padding `[44..64]` untouched.
-    // Missing neighbor chunks are filled with absorb=15 (vanilla `LightEngine.getState` -> BEDROCK).
+    // Missing neighbor chunks or sections are filled with absorb=15 (vanilla `LightEngine.getState` -> BEDROCK).
     for sy in 0..top {
         let mut all_uniform_air = all_present;
         if all_uniform_air {
             for c in grid_chunks.iter().flatten() {
-                let s = &c.sections[sy];
+                let Some(s) = c.sections.get(sy) else {
+                    all_uniform_air = false;
+                    break;
+                };
                 if s.blocks.is_some() || lut.get(s.single as usize).copied().unwrap_or(0) != 0 {
                     all_uniform_air = false;
                     break;
@@ -608,7 +638,7 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all
             };
             let nx = lx1 - lx0;
             let nz = lz1 - lz0;
-            let Some(c) = grid_chunks[g_idx] else {
+            let Some(s) = grid_chunks[g_idx].and_then(|c| c.sections.get(sy)) else {
                 for ly in 0..16usize {
                     let rbase = (sy * 16 + ly) * HALO_AREA;
                     for dz in 0..nz {
@@ -621,7 +651,6 @@ fn light_chunk_halo_with(chunk: &mut Chunk, neighbors: &[Option<&Chunk>; 8], all
                 }
                 continue;
             };
-            let s = &c.sections[sy];
             match &s.blocks {
                 None => {
                     let v = lut.get(s.single as usize).copied().unwrap_or(0);
@@ -1029,6 +1058,7 @@ fn light_chunk_with(chunk: &mut Chunk, sc: &mut LightScratch) {
         return;
     }
 
+    sc.ensure_sections(n_sec);
     sc.emitters.clear();
     let mut has_occ = false;
     for sy in 0..top {
@@ -1612,3 +1642,52 @@ fn pack_nibbles(vals: &[u8]) -> Option<Arc<[u8; 2048]>> {
 #[cfg(test)]
 #[path = "light_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod custom_dim_tests {
+    use super::*;
+    use crate::chunk::{Chunk, ChunkPos};
+    use crate::dim::DimensionId;
+
+    fn nibble(arr: &[u8; 2048], i: usize) -> u8 {
+        let b = arr[i >> 1];
+        if i & 1 == 0 { b & 15 } else { b >> 4 }
+    }
+
+    fn sec_light(sec: Option<&Arc<[u8; 2048]>>, x: usize, ly: usize, z: usize) -> u8 {
+        sec.map_or(0, |a| nibble(a, (ly << 8) | (z << 4) | x))
+    }
+
+    #[test]
+    fn tall_48_section_chunk_single_and_halo_lighting() {
+        rine_data::init();
+        let stone = rine_data::get().blocks.default_state("stone");
+        let glow = rine_data::get().blocks.default_state("glowstone");
+
+        let mut chunk = Chunk::new_with_bounds(ChunkPos::new(0, 0), DimensionId::Overworld, -64, 48);
+        chunk.set(8, 660, 8, glow);
+        chunk.set(8, 662, 8, stone);
+
+        light_chunk(&mut chunk);
+        assert!(!chunk.light_complete);
+        let ly_660 = (660 - (-64)) as usize & 15;
+        let ly_661 = (661 - (-64)) as usize & 15;
+        let s45 = &chunk.sections[45];
+        assert_eq!(sec_light(s45.block_light.as_ref(), 9, ly_660, 8), 14);
+        assert_eq!(sec_light(s45.sky.as_ref(), 9, ly_660, 8), 15);
+        assert_eq!(sec_light(s45.sky.as_ref(), 8, ly_661, 8), 14);
+
+        let mut nb = Chunk::new_with_bounds(ChunkPos::new(1, 0), DimensionId::Overworld, -64, 48);
+        nb.set(0, 660, 8, stone);
+        let nbs: [Option<&Chunk>; 8] = [None, None, None, None, Some(&nb), None, None, None];
+        let mut chunk2 = Chunk::new_with_bounds(ChunkPos::new(0, 0), DimensionId::Overworld, -64, 48);
+        chunk2.set(8, 660, 8, glow);
+        chunk2.set(8, 662, 8, stone);
+
+        light_chunk_with_neighbors(&mut chunk2, &nbs);
+        let s45_halo = &chunk2.sections[45];
+        assert_eq!(sec_light(s45_halo.block_light.as_ref(), 9, ly_660, 8), 14);
+        assert_eq!(sec_light(s45_halo.sky.as_ref(), 9, ly_660, 8), 15);
+        assert_eq!(sec_light(s45_halo.sky.as_ref(), 8, ly_661, 8), 14);
+    }
+}

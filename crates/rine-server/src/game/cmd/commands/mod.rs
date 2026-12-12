@@ -187,23 +187,156 @@ pub fn plugin_command(x: &mut crate::game::cmd::Ctx) -> CmdResult<i32> {
     };
     if let Some(host) = &x.g.plugins {
         if let Some(spec) = host.command_spec(root_word) {
-            if sender.op_level() < spec.min_op_level {
+            if spec.min_op_level > 0 && sender.op_level() < spec.min_op_level {
                 return Err(rine_command::CmdError::key("commands.help.failed"));
-            }
-            if let Some(perm) = &spec.permission {
-                let is_op = sender.op_level() >= 2;
-                if !host.has_permission(sender.name(), is_op, perm) {
-                    return Err(rine_command::CmdError::key("commands.help.failed"));
-                }
             }
         }
     }
-    let name = sender.name().to_string();
-    let cancelled = crate::game::plugins::check(
-        x.g,
-        rine_plugin::SyncKind::Command,
-        rine_plugin::Event::Command { name, line: line.clone() },
-    );
-    crate::game::plugins::post(x.g, rine_plugin::Event::CommandFrom { sender, line });
+    let cancelled = if matches!(sender, rine_plugin::CommandSender::Player { .. }) {
+        crate::game::plugins::check(
+            x.g.plugins.as_ref(),
+            rine_plugin::SyncKind::Command,
+            rine_plugin::Event::Command { name: sender.name().to_string(), line },
+        )
+    } else {
+        crate::game::plugins::check(
+            x.g.plugins.as_ref(),
+            rine_plugin::SyncKind::Command,
+            rine_plugin::Event::CommandFrom { sender, line },
+        )
+    };
     Ok(if cancelled { 0 } else { 1 })
+}
+
+impl super::select::SelectQuery for Game {
+    #[inline]
+    fn sq_team_of(&self, holder: &str) -> Option<String> {
+        scoreboard::team_of(self, holder)
+    }
+    #[inline]
+    fn sq_level_of(&self, eid: i32) -> i32 {
+        experience::level_of(self, eid)
+    }
+    #[inline]
+    fn sq_score(&self, holder: &str, objective: &str) -> Option<i32> {
+        scoreboard::score(self, holder, objective)
+    }
+    #[inline]
+    fn sq_format_score(&self, holder: &str, objective: &str) -> rine_protocol::text::Text {
+        scoreboard::format_score(self, holder, objective)
+    }
+    #[inline]
+    fn sq_entity_nbt(&self, eid: i32) -> rine_protocol::nbt::Tag {
+        data::entity_nbt(self, eid)
+    }
+    #[inline]
+    fn sq_compare_nbt(&self, expected: &rine_protocol::nbt::Tag, actual: &rine_protocol::nbt::Tag, partial_lists: bool) -> bool {
+        data::compare_nbt(expected, actual, partial_lists)
+    }
+    #[inline]
+    fn sq_block_entity_nbt_in(&self, dim: rine_world::DimensionId, pos: [i32; 3]) -> Option<rine_protocol::nbt::Tag> {
+        data::block_entity_nbt_in(self, dim, pos)
+    }
+    #[inline]
+    fn sq_cached_profile(&self, name: &str) -> Option<(String, uuid::Uuid)> {
+        players::cached_profile(self, name)
+    }
+    #[inline]
+    fn sq_resolve_nbt_component(
+        &self,
+        src: &super::source::Source,
+        fields: &[(String, rine_protocol::nbt::Tag)],
+        entity: Option<i32>,
+        depth: u32,
+    ) -> CmdResult<rine_protocol::text::Text> {
+        data::resolve_nbt_component(self, src, fields, entity, depth)
+    }
+    #[inline]
+    fn sq_datapack_tag_contains(&self, registry: &str, tag: &str, entry: &str) -> bool {
+        self.cs.datapack.tag_contains(registry, tag, entry)
+    }
+    #[inline]
+    fn sq_is_custom_adv_done(&self, uuid: uuid::Uuid, adv_id: &str) -> Option<bool> {
+        self.cs.datapack.is_custom_adv_done(uuid, adv_id)
+    }
+    #[inline]
+    fn sq_has_custom_advancement(&self, adv_id: &str) -> bool {
+        self.cs.datapack.has_custom_advancement(adv_id)
+    }
+    #[inline]
+    fn sq_has_custom_criterion(&self, uuid: uuid::Uuid, adv_id: &str, crit: &str) -> Option<bool> {
+        self.cs.datapack.has_custom_criterion(uuid, adv_id, crit)
+    }
+    #[inline]
+    fn sq_predicate(&self, name: &str) -> Option<&crate::components::loot_cond::CompiledCondition> {
+        if let Some(c) = self.cs.datapack.predicates.get(name).or_else(|| self.cs.predicates.get(name)) {
+            return Some(c);
+        }
+        if !name.contains(':') {
+            let full = format!("minecraft:{name}");
+            return self.cs.datapack.predicates.get(&full).or_else(|| self.cs.predicates.get(&full));
+        }
+        None
+    }
+    #[inline]
+    fn sq_objective_names(&self) -> Vec<String> {
+        self.cs.scoreboard.objective_names().into_iter().map(str::to_string).collect()
+    }
+    #[inline]
+    fn sq_storage(&self, id: &str) -> Option<rine_protocol::nbt::Tag> {
+        if let Some(t) = self.cs.storage.get(id) {
+            return Some(t.clone());
+        }
+        if !id.contains(':') {
+            return self.cs.storage.get(&format!("minecraft:{id}")).cloned();
+        }
+        None
+    }
+    #[inline]
+    fn sq_weather(&self) -> (bool, bool) {
+        (self.cs.world.weather.is_raining(), self.cs.world.weather.is_thundering())
+    }
+    #[inline]
+    fn sq_next_world_u32(&self) -> u32 {
+        self.cs.random.next_world_u32(self.world_seed, self.tick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn recursive_reference_predicates_and_datapack_advancements_in_selectors() {
+        use crate::components::loot_cond::CompiledCondition;
+        use crate::game::cmd::select::eval_predicate;
+        let mut g = crate::game::redstone::game_tests::setup("select-dp-pred-adv");
+        g.cs.datapack.predicates.insert(
+            "demo:is_rain".into(),
+            CompiledCondition::parse(&serde_json::json!({
+                "condition": "minecraft:weather_check",
+                "raining": true
+            })),
+        );
+        g.cs.datapack.predicates.insert(
+            "demo:outer_ref".into(),
+            CompiledCondition::parse(&serde_json::json!({
+                "condition": "minecraft:reference",
+                "name": "demo:is_rain"
+            })),
+        );
+        let outer = g.cs.datapack.predicates.get("demo:outer_ref").unwrap().clone();
+        g.cs.world.weather.rain_level = 0.0;
+        assert!(!eval_predicate(&g, rine_world::DimensionId::Overworld, [0.0, 64.0, 0.0], None, &outer));
+        g.cs.world.weather.rain_level = 1.0;
+        assert!(eval_predicate(&g, rine_world::DimensionId::Overworld, [0.0, 64.0, 0.0], None, &outer));
+
+        let uid = uuid::Uuid::new_v4();
+        g.cs.datapack.advancements.insert(
+            "demo:custom_root".into(),
+            serde_json::json!({ "criteria": { "step": { "trigger": "minecraft:tick" } } }),
+        );
+        assert_eq!(g.cs.datapack.is_custom_adv_done(uid, "demo:custom_root"), Some(false));
+        assert!(g.cs.datapack.grant_custom_criterion(uid, "demo:custom_root", "step"));
+        assert_eq!(g.cs.datapack.is_custom_adv_done(uid, "demo:custom_root"), Some(true));
+        assert_eq!(g.cs.datapack.has_custom_criterion(uid, "demo:custom_root", "step"), Some(true));
+    }
 }

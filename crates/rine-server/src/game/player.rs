@@ -152,6 +152,7 @@ pub struct Player {
     pub uuid: Uuid,
     pub props: Vec<(String, String, Option<String>)>,
     pub info: ClientInfo,
+    pub addr: std::net::SocketAddr,
     pub inbound: crossbeam_channel::Receiver<BytesMut>,
     /// Synthetic inbound play packets injected by plugins, drained by `handle::process_inbound`.
     pub injected_inbound: VecDeque<BytesMut>,
@@ -341,6 +342,7 @@ impl Player {
             uuid: np.uuid,
             props: np.properties,
             info: np.info,
+            addr: np.addr,
             inbound: np.inbound,
             injected_inbound: VecDeque::new(),
             outbound: np.outbound,

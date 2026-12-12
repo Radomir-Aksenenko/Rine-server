@@ -4,7 +4,9 @@ import io.papermc.paper.plugin.provider.classloader.ClassLoaderAccess;
 import io.papermc.paper.plugin.provider.classloader.ConfiguredPluginClassLoader;
 import io.papermc.paper.plugin.provider.classloader.PaperClassLoaderStorage;
 import io.papermc.paper.plugin.provider.classloader.PluginClassLoaderGroup;
+import rine.paper.RinePluginClassLoader;
 
+import java.io.Closeable;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -23,8 +25,20 @@ public final class RineClassLoaderStorage implements PaperClassLoaderStorage {
         return GLOBAL_GROUP;
     }
 
-    public static void clearLoaders() {
+    public static void closeAllLoaders() {
+        for (ConfiguredPluginClassLoader cl : LOADERS) {
+            if (cl instanceof Closeable c) {
+                try {
+                    c.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         LOADERS.clear();
+    }
+
+    public static void clearLoaders() {
+        closeAllLoaders();
     }
 
     public static Class<?> findAcrossPlugins(String name, ConfiguredPluginClassLoader requester) {
@@ -70,6 +84,9 @@ public final class RineClassLoaderStorage implements PaperClassLoaderStorage {
             for (ConfiguredPluginClassLoader cl : LOADERS) {
                 if (cl == requester) continue;
                 try {
+                    if (cl instanceof RinePluginClassLoader rpcl) {
+                        return rpcl.findClassLocal(name, resolve);
+                    }
                     return cl.loadClass(name, resolve, false, true);
                 } catch (ClassNotFoundException ignored) {
                 }

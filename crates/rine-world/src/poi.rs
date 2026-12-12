@@ -362,7 +362,8 @@ impl PoiSaveBatch {
 
 /// Vanilla 26.3 `PoiManager` + `SectionStorage` backed by `poi/r.<rx>.<rz>.mca`.
 pub struct PoiManager {
-    dim: DimensionId,
+    min_sec_y: i32,
+    max_sec_y: i32,
     store: Option<Arc<AnvilStore>>,
     /// Loaded sections keyed by `(chunk_x, section_y, chunk_z)`.
     sections: AHashMap<(i32, i32, i32), PoiSection>,
@@ -375,8 +376,10 @@ pub struct PoiManager {
 impl PoiManager {
     /// Opens POI storage for `dim` under `world_dir` (`dimensions/minecraft/<dim>/poi/r.<rx>.<rz>.mca`).
     pub fn open(world_dir: &str, dim: DimensionId) -> Self {
+        let min_sec_y = dim.min_y() >> 4;
         Self {
-            dim,
+            min_sec_y,
+            max_sec_y: min_sec_y + dim.sections() as i32 - 1,
             store: Some(Arc::new(AnvilStore::open_poi_dim(world_dir, dim))),
             sections: AHashMap::new(),
             loaded_chunks: AHashSet::new(),
@@ -386,9 +389,16 @@ impl PoiManager {
 
     /// Opens a POI manager under an arbitrary custom datapack dimension subpath (`dimensions/<ns>/<path>`).
     pub fn open_subpath(world_dir: &str, subpath: &str) -> Self {
+        Self::open_subpath_with_bounds(world_dir, subpath, -64, 384)
+    }
+
+    /// Opens a POI manager under an arbitrary custom dimension subpath with explicit vertical bounds.
+    pub fn open_subpath_with_bounds(world_dir: &str, subpath: &str, min_y: i32, height: i32) -> Self {
+        let min_sec_y = min_y >> 4;
         Self {
-            dim: DimensionId::Overworld,
-            store: Some(Arc::new(AnvilStore::open_subpath(world_dir, subpath, "poi"))),
+            min_sec_y,
+            max_sec_y: min_sec_y + (height.max(16) / 16) - 1,
+            store: Some(Arc::new(AnvilStore::open_subpath_with_bounds(world_dir, subpath, "poi", min_y, height))),
             sections: AHashMap::new(),
             loaded_chunks: AHashSet::new(),
             dirty_chunks: AHashSet::new(),
@@ -397,8 +407,10 @@ impl PoiManager {
 
     /// Creates an in-memory `PoiManager` without disk backing (useful for tests).
     pub fn in_memory(dim: DimensionId) -> Self {
+        let min_sec_y = dim.min_y() >> 4;
         Self {
-            dim,
+            min_sec_y,
+            max_sec_y: min_sec_y + dim.sections() as i32 - 1,
             store: None,
             sections: AHashMap::new(),
             loaded_chunks: AHashSet::new(),
@@ -406,12 +418,14 @@ impl PoiManager {
         }
     }
 
+    #[inline]
     fn min_sec_y(&self) -> i32 {
-        self.dim.min_y() >> 4
+        self.min_sec_y
     }
 
+    #[inline]
     fn max_sec_y(&self) -> i32 {
-        self.min_sec_y() + self.dim.sections() as i32 - 1
+        self.max_sec_y
     }
 
     fn ensure_chunk_loaded(&mut self, pos: ChunkPos) {
@@ -788,6 +802,24 @@ mod tests {
             .expect("closest portal");
         assert_eq!(closest.pos, (50, 68, 8));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_bounds_poi_above_vanilla_height() {
+        let dir = temp_dir("custom-bounds");
+        let wdir = dir.to_string_lossy().to_string();
+        {
+            let mut mgr = PoiManager::open_subpath_with_bounds(&wdir, "dimensions/custom/sky", -64, 768);
+            assert!(mgr.add((4, 500, 6), PoiType::NetherPortal));
+            assert_eq!(mgr.get_type((4, 500, 6)), Some(PoiType::NetherPortal));
+            let found = mgr.in_range(|t| t == PoiType::NetherPortal, (4, 500, 6), 16, PoiOccupancy::Any);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].pos, (4, 500, 6));
+            assert_eq!(mgr.flush_all().expect("flush custom poi"), 1);
+        }
+        let mut mgr2 = PoiManager::open_subpath_with_bounds(&wdir, "dimensions/custom/sky", -64, 768);
+        assert_eq!(mgr2.get_type((4, 500, 6)), Some(PoiType::NetherPortal));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

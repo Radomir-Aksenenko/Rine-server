@@ -9,6 +9,7 @@ use rine_protocol::BlockPos;
 use rine_world::{gen::Generator, storage::RegionStore, Chunk, ChunkPos, DimensionId};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub struct ChunkSlot {
@@ -157,7 +158,11 @@ impl GenQueue {
         g.dirty = true;
     }
 
-    fn pop_next(&self, alive: &std::sync::atomic::AtomicBool, cancelled: &mut Vec<ChunkPos>) -> Option<ChunkPos> {
+    fn pop_next(
+        &self,
+        alive: &std::sync::atomic::AtomicBool,
+        cancelled: &mut Vec<ChunkPos>,
+    ) -> Option<ChunkPos> {
         let mut g = self.state.lock();
         if !alive.load(std::sync::atomic::Ordering::Relaxed) {
             g.heap.clear();
@@ -193,10 +198,90 @@ impl GenQueue {
         g.active_workers = g.active_workers.saturating_sub(1);
         None
     }
+
+    fn pop_next_guarded(
+        &self,
+        alive: &std::sync::atomic::AtomicBool,
+        cancelled: &mut Vec<ChunkPos>,
+        guard: &mut GenQueueGuard,
+    ) -> Option<ChunkPos> {
+        let res = self.pop_next(alive, cancelled);
+        guard.armed = res.is_some();
+        res
+    }
+
+    fn finish_worker(&self) {
+        let mut g = self.state.lock();
+        g.active_workers = g.active_workers.saturating_sub(1);
+    }
+
+    fn drain_cancellable(&self, pending: &mut AHashSet<ChunkPos>) {
+        let mut g = self.state.lock();
+        if g.heap.is_empty() {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut g.scratch);
+        scratch.clear();
+        while let Some(Reverse((_, seq, x, z, cancellable))) = g.heap.pop() {
+            let pos = ChunkPos::new(x, z);
+            if cancellable {
+                pending.remove(&pos);
+            } else {
+                scratch.push((seq, pos, false));
+            }
+        }
+        for &(seq, pos, cancellable) in &scratch {
+            let (d2, _) = anchor_priority(pos, &g.anchors);
+            g.heap.push(Reverse((d2, seq, pos.x, pos.z, cancellable)));
+        }
+        g.scratch = scratch;
+    }
+}
+
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct GenQueueGuard {
+    queue: Arc<GenQueue>,
+    armed: bool,
+}
+
+impl GenQueueGuard {
+    fn new(queue: Arc<GenQueue>) -> Self {
+        Self { queue, armed: true }
+    }
+}
+
+impl Drop for GenQueueGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queue.finish_worker();
+        }
+    }
+}
+
+fn wait_until(timeout: std::time::Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while !pred() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
 }
 
 pub struct World {
     dim: DimensionId,
+    min_y: i32,
+    height: i32,
+    logical_height: i32,
+    has_skylight: bool,
     pub chunks: AHashMap<ChunkPos, ChunkSlot>,
     viewer_idx: AHashMap<ChunkPos, AHashMap<usize, usize>>,
     pending: AHashSet<ChunkPos>,
@@ -284,7 +369,9 @@ pub struct World {
     light_tx: Sender<LightDone>,
     light_rx: Receiver<LightDone>,
     light_buf: BytesMut,
-    alive: Arc<std::sync::atomic::AtomicBool>,
+    alive: Arc<AtomicBool>,
+    active_workers: Arc<AtomicUsize>,
+    inhabited_scratch: AHashSet<ChunkPos>,
     next_uid: u64,
 }
 
@@ -323,7 +410,7 @@ fn light_pool() -> &'static rayon::ThreadPool {
 fn io_save_pool() -> &'static rayon::ThreadPool {
     IO_SAVE_POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
+            .num_threads(4)
             .thread_name(|i| format!("io-save-{i}"))
             .build()
             .expect("io-save pool")
@@ -342,6 +429,7 @@ fn enqueue_chunk_save(
     store: Arc<RegionStore>,
     saving: Arc<parking_lot::Mutex<AHashMap<ChunkPos, SavingEntry>>>,
     gen: Arc<Generator>,
+    alive: Arc<AtomicBool>,
 ) {
     let pos = snap.chunk.pos;
     {
@@ -354,6 +442,10 @@ fn enqueue_chunk_save(
         g.insert(pos, SavingEntry { snap, mark_gen_saved });
     }
     io_save_pool().spawn(move || loop {
+        if !alive.load(Ordering::Relaxed) {
+            saving.lock().remove(&pos);
+            return;
+        }
         let (s, mark) = {
             let g = saving.lock();
             let Some(e) = g.get(&pos) else { return };
@@ -480,11 +572,16 @@ impl World {
         overlay: Option<Arc<rine_worldgen::datapack::WorldgenOverlay>>,
     ) -> Self {
         let subpath = stem.storage_subpath();
+        let sky_dim = if dim_type.has_skylight { DimensionId::Overworld } else { DimensionId::Nether };
         let generator = Generator::for_custom_dimension(seed, stem, dim_type, vanilla_vegetation, Some(dir), options, overlay);
-        let mut w = Self::with_generator(generator, dir, DimensionId::Overworld);
-        w.store = Arc::new(RegionStore::open_subpath(dir, &subpath));
+        let mut w = Self::with_generator(generator, dir, sky_dim);
+        w.min_y = dim_type.min_y;
+        w.height = dim_type.height;
+        w.logical_height = dim_type.logical_height;
+        w.has_skylight = dim_type.has_skylight;
+        w.store = Arc::new(RegionStore::open_subpath_with_dim_bounds(dir, &subpath, sky_dim, dim_type.min_y, dim_type.height));
         w.entity_store = Arc::new(rine_world::anvil::AnvilStore::open_subpath(dir, &subpath, "entities"));
-        w.poi = rine_world::PoiManager::open_subpath(dir, &subpath);
+        w.poi = rine_world::PoiManager::open_subpath_with_bounds(dir, &subpath, dim_type.min_y, dim_type.height);
         w
     }
 
@@ -493,7 +590,7 @@ impl World {
         let (light_tx, light_rx) = crossbeam_channel::unbounded();
         let init_cap = if dim == DimensionId::Overworld { 16384 } else { 256 };
         Self {
-            dim, chunks: AHashMap::with_capacity(init_cap), viewer_idx: AHashMap::new(), pending: AHashSet::new(),
+            dim, min_y: dim.min_y(), height: dim.height(), logical_height: dim.logical_height(), has_skylight: dim.has_skylight(), chunks: AHashMap::with_capacity(init_cap), viewer_idx: AHashMap::new(), pending: AHashSet::new(),
             saving: Default::default(), persisting: Default::default(), gen_queue: Default::default(),
             anchors: Vec::new(), anchor_dedup: Vec::new(), prepared_tick: AHashSet::new(), tx, rx,
             generator: Arc::new(generator),
@@ -511,10 +608,17 @@ impl World {
             light_engine: rine_world::light_engine::LevelLightEngine::new(), inc_light_chunks: AHashSet::new(),
             relight: AHashSet::new(), relight_scratch: Vec::new(), light_jobs: AHashSet::new(),
             light_tx, light_rx, light_buf: BytesMut::new(),
-            alive: Arc::new(std::sync::atomic::AtomicBool::new(true)), next_uid: 0,
+            alive: Arc::new(AtomicBool::new(true)),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            inhabited_scratch: AHashSet::new(),
+            next_uid: 0,
         }
     }
 
+    #[inline]
+    pub fn min_y(&self) -> i32 { self.min_y }
+    #[inline]
+    pub fn height(&self) -> i32 { self.height }
     #[inline]
     pub fn has_pending_light(&self) -> bool {
         !self.relight.is_empty() || !self.light_jobs.is_empty() || !self.inc_light_chunks.is_empty()
@@ -585,7 +689,7 @@ impl World {
         border_bounds: (f64, f64, f64, f64),
         tick: u64,
     ) -> Option<BlockPos> {
-        let max_y = (self.dim.min_y() + self.dim.logical_height() - 1).min(self.dim.max_y());
+        let max_y = (self.min_y + self.logical_height - 1).min(self.min_y + self.height - 1);
         for pos in self.poi.sorted_nether_portal_candidates((origin.x, origin.y, origin.z), radius, border_bounds, max_y) {
             let bp = BlockPos::new(pos.0, pos.1, pos.2);
             self.ensure_chunk(ChunkPos::of_block(bp.x, bp.z), tick);
@@ -789,22 +893,22 @@ impl World {
     #[inline]
     pub fn height_motion_blocking(&self, x: i32, z: i32) -> i32 {
         match self.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) {
-            Some(s) => s.chunk.motion_blocking[(x & 15) as usize + (z & 15) as usize * 16] as i32 + self.dim.min_y(),
-            None => self.dim.min_y(),
+            Some(s) => s.chunk.motion_blocking[(x & 15) as usize + (z & 15) as usize * 16] as i32 + self.min_y,
+            None => self.min_y,
         }
     }
 
     #[inline]
     pub fn can_see_sky(&self, p: BlockPos) -> bool {
-        if !self.dim.has_skylight() || p.y < self.dim.min_y() {
+        if !self.has_skylight || p.y < self.min_y {
             return false;
         }
-        if p.y > self.dim.max_y() {
+        if p.y >= self.min_y + self.height {
             return true;
         }
         let Some(slot) = self.chunks.get(&ChunkPos::new(p.x >> 4, p.z >> 4)) else { return false };
         let c = &slot.chunk;
-        let si = ((p.y - self.dim.min_y()) >> 4) as usize;
+        let si = ((p.y - self.min_y) >> 4) as usize;
         let Some(sec) = c.sections.get(si) else { return false };
         let (lx, ly, lz) = ((p.x & 15) as usize, (p.y & 15) as usize, (p.z & 15) as usize);
         match &sec.sky {
@@ -813,15 +917,19 @@ impl World {
                 ((arr[i >> 1] >> ((i & 1) * 4)) & 15) >= 15
             }
             None => {
-                let h = c.motion_blocking[lx + lz * 16] as i32 + self.dim.min_y() - 1;
-                p.y >= h
+                if c.light_complete {
+                    false
+                } else {
+                    let h = c.motion_blocking[lx + lz * 16] as i32 + self.min_y;
+                    p.y >= h
+                }
             }
         }
     }
 
     /// Vanilla `Level.isRainingAt(pos)`: true when rain (not snow) falls at `pos`.
     pub fn is_raining_at(&self, p: BlockPos, global_raining: bool) -> bool {
-        if !global_raining || !self.dim.has_skylight() || !self.can_see_sky(p) || self.height_motion_blocking(p.x, p.z) > p.y {
+        if !global_raining || !self.has_skylight || !self.can_see_sky(p) || self.height_motion_blocking(p.x, p.z) > p.y {
             return false;
         }
         let biome = self.biome_at(p.x, p.y, p.z);
@@ -834,7 +942,7 @@ impl World {
         if self.lightning_rods.is_empty() {
             return None;
         }
-        let min_y = self.dim.min_y();
+        let min_y = self.min_y;
         let mut best: Option<(i64, BlockPos)> = None;
         for rods in self.lightning_rods.values() {
             for &rp in rods {
@@ -937,9 +1045,13 @@ impl World {
         let entity_store = self.entity_store.clone();
         let saving_entities = self.saving_entities.clone();
         let alive = self.alive.clone();
+        let active_workers = self.active_workers.clone();
+        active_workers.fetch_add(1, Ordering::AcqRel);
         gen_pool().spawn(move || {
+            let _worker_guard = WorkerGuard(active_workers);
+            let mut gen_queue_guard = GenQueueGuard::new(gen_queue.clone());
             let mut cancelled = Vec::new();
-            while let Some(pos) = gen_queue.pop_next(&alive, &mut cancelled) {
+            while let Some(pos) = gen_queue.pop_next_guarded(&alive, &mut cancelled, &mut gen_queue_guard) {
                 for cp in cancelled.drain(..) {
                     let _ = tx.send(GenMsg::Cancelled(cp));
                 }
@@ -975,6 +1087,7 @@ impl World {
                                 store.clone(),
                                 saving.clone(),
                                 gen.clone(),
+                                alive.clone(),
                             );
                         }
                         (c, block_ticks, gen_entities, true)
@@ -1160,7 +1273,12 @@ impl World {
         }
         let entity_store = self.entity_store.clone();
         let saving = self.saving_entities.clone();
+        let alive = self.alive.clone();
         io_save_pool().spawn(move || loop {
+            if !alive.load(Ordering::Relaxed) {
+                saving.lock().remove(&pos);
+                return;
+            }
             let Some(cur) = saving.lock().get(&pos).cloned() else { return };
             let tag = super::entity_data::encode_entity_chunk_nbt(pos, (*cur).clone());
             let _ = entity_store.save_raw_nbt(pos, &tag);
@@ -1249,7 +1367,7 @@ impl World {
 
     #[inline]
     pub fn get_block(&self, x: i32, y: i32, z: i32) -> u16 {
-        if y < self.dim.min_y() || y > self.dim.max_y() {
+        if y < self.min_y || y >= self.min_y + self.height {
             return 0;
         }
         match self.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) {
@@ -1264,7 +1382,7 @@ impl World {
 
     /// Set a block and queue the client update. Returns the old state.
     pub fn set_block(&mut self, p: BlockPos, state: u16) -> u16 {
-        if p.y < self.dim.min_y() || p.y > self.dim.max_y() {
+        if p.y < self.min_y || p.y >= self.min_y + self.height {
             return 0;
         }
         let cp = ChunkPos::new(p.x >> 4, p.z >> 4);
@@ -1340,9 +1458,9 @@ impl World {
                     self.light_engine.check_block(p.x, p.y, p.z);
                     let touched = self.light_engine.run_light_updates(
                         &mut SlotMapAccess(&mut self.chunks),
-                        self.dim.min_y(),
-                        self.dim.max_y(),
-                        self.dim.has_skylight(),
+                        self.min_y,
+                        self.min_y + self.height - 1,
+                        self.has_skylight,
                     );
                     for tcp in touched {
                         if let Some(s) = self.chunks.get_mut(&tcp) { s.frame = None; }
@@ -1404,21 +1522,7 @@ impl World {
         outv
     }
 
-    fn pump_light_into(&mut self, outv: &mut Vec<(Bytes, ChunkPos)>) {
-        // Flush synchronous incremental light updates to chunk viewers immediately.
-        if !self.inc_light_chunks.is_empty() {
-            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
-            for cp in self.inc_light_chunks.drain() {
-                let Some(slot) = self.chunks.get(&cp) else { continue };
-                if !slot.viewers.is_empty() {
-                    if self.light_buf.capacity() == 0 { self.light_buf.reserve(8 * 1024); } else { self.light_buf.clear(); }
-                    b_light_update(&mut self.light_buf, &slot.chunk);
-                    outv.push((rine_protocol::frame::encode_frame(&self.light_buf, th).0, cp));
-                }
-            }
-        }
-        // Cap light job submissions per tick so main-thread snapshot work never spikes MSPT.
-        const MAX_LIGHT_JOBS_PER_TICK: usize = 64;
+    fn drain_light_results(&mut self, mut outv: Option<&mut Vec<(Bytes, ChunkPos)>>) {
         // Lighting runs on the dedicated `LIGHT_POOL` from a snapshot of each changed
         // chunk, and also pre-encodes the compressed chunk frame off-tick.
         while let Ok(done) = self.light_rx.try_recv() {
@@ -1447,17 +1551,37 @@ impl World {
             // result must not leave the old light on disk
             slot.chunk.dirty = true;
             slot.frame = done.frame.map(|f| (done.version, f));
-            if !slot.viewers.is_empty() {
-                if self.light_buf.capacity() == 0 {
-                    self.light_buf.reserve(8 * 1024);
-                } else {
-                    self.light_buf.clear();
+            if let Some(outv) = outv.as_deref_mut() {
+                if !slot.viewers.is_empty() {
+                    if self.light_buf.capacity() == 0 {
+                        self.light_buf.reserve(8 * 1024);
+                    } else {
+                        self.light_buf.clear();
+                    }
+                    b_light_update(&mut self.light_buf, &slot.chunk);
+                    let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+                    outv.push((rine_protocol::frame::encode_frame(&self.light_buf, th).0, done.pos));
                 }
-                b_light_update(&mut self.light_buf, &slot.chunk);
-                let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
-                outv.push((rine_protocol::frame::encode_frame(&self.light_buf, th).0, done.pos));
             }
         }
+    }
+
+    fn pump_light_into(&mut self, outv: &mut Vec<(Bytes, ChunkPos)>) {
+        // Flush synchronous incremental light updates to chunk viewers immediately.
+        if !self.inc_light_chunks.is_empty() {
+            let th = out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
+            for cp in self.inc_light_chunks.drain() {
+                let Some(slot) = self.chunks.get(&cp) else { continue };
+                if !slot.viewers.is_empty() {
+                    if self.light_buf.capacity() == 0 { self.light_buf.reserve(8 * 1024); } else { self.light_buf.clear(); }
+                    b_light_update(&mut self.light_buf, &slot.chunk);
+                    outv.push((rine_protocol::frame::encode_frame(&self.light_buf, th).0, cp));
+                }
+            }
+        }
+        // Cap light job submissions per tick so main-thread snapshot work never spikes MSPT.
+        const MAX_LIGHT_JOBS_PER_TICK: usize = 64;
+        self.drain_light_results(Some(outv));
         if !self.relight.is_empty() {
             self.relight_scratch.clear();
             let chunks = &self.chunks;
@@ -1494,8 +1618,11 @@ impl World {
                 self.light_jobs.insert(cp);
                 let tx = self.light_tx.clone();
                 let alive = self.alive.clone();
+                let active_workers = self.active_workers.clone();
+                active_workers.fetch_add(1, Ordering::AcqRel);
                 light_pool().spawn(move || {
-                    if !alive.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _worker_guard = WorkerGuard(active_workers);
+                    if !alive.load(Ordering::Relaxed) {
                         return;
                     }
                     let nb_refs: [Option<&Chunk>; 8] = std::array::from_fn(|j| nb_snaps[j].as_ref());
@@ -1554,7 +1681,7 @@ impl World {
     /// snapshot replaces the entry and that writer writes again, so two writes of one
     /// chunk never overlap and the last one always lands.
     fn queue_save(&self, snap: Arc<PendingChunkSave>) {
-        enqueue_chunk_save(snap, false, self.store.clone(), self.saving.clone(), self.generator.clone());
+        enqueue_chunk_save(snap, false, self.store.clone(), self.saving.clone(), self.generator.clone(), self.alive.clone());
     }
 
     /// Saves the changed chunks, snapshots dirty POIs, and writes the decoration frontier on `IO_SAVE_POOL`.
@@ -1581,22 +1708,20 @@ impl World {
 
     /// `save_all` that returns once everything is on disk (server stop, `save-all flush`).
     pub fn save_all_blocking(&mut self) {
+        const WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        self.gen_queue.drain_cancellable(&mut self.pending);
+        wait_until(WAIT_TIMEOUT, || self.active_workers.load(Ordering::Acquire) == 0);
+        // Drain completed light jobs before snapshotting dirty chunks so fresh light reaches disk.
+        self.drain_light_results(None);
         self.save_chunks();
-        while self.persisting.load(std::sync::atomic::Ordering::Acquire) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        self.generator.persist();
         let saving = self.saving.clone();
-        while !saving.lock().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(WAIT_TIMEOUT, || saving.lock().is_empty());
+        wait_until(WAIT_TIMEOUT, || !self.persisting.load(Ordering::Acquire));
+        self.generator.persist();
+        wait_until(WAIT_TIMEOUT, || !self.persisting.load(Ordering::Acquire));
         let saving_ents = self.saving_entities.clone();
-        while !saving_ents.lock().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        while self.poi_saving.load(std::sync::atomic::Ordering::Acquire) != 0 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_until(WAIT_TIMEOUT, || saving_ents.lock().is_empty());
+        wait_until(WAIT_TIMEOUT, || self.poi_saving.load(Ordering::Acquire) == 0);
         self.store.flush();
         self.entity_store.flush();
         let _ = self.poi.flush_all();
@@ -1663,15 +1788,46 @@ impl World {
         if player_chunks.is_empty() || self.chunks.is_empty() {
             return;
         }
-        for slot in self.chunks.values_mut() {
-            let cp = slot.chunk.pos;
-            if player_chunks.iter().any(|pc| {
-                let dx = cp.x - pc.x;
-                let dz = cp.z - pc.z;
-                dx * dx + dz * dz <= 64
-            }) {
+        let disjoint = player_chunks.len() == 1
+            || (player_chunks.len() <= 16
+                && player_chunks.iter().enumerate().all(|(i, a)| {
+                    player_chunks[i + 1..]
+                        .iter()
+                        .all(|b| (a.x - b.x).abs() > 16 || (a.z - b.z).abs() > 16)
+                }));
+        if disjoint {
+            for &pc in player_chunks {
+                for dz in -8..=8 {
+                    let dz2 = dz * dz;
+                    for dx in -8..=8 {
+                        if dx * dx + dz2 <= 64 {
+                            if let Some(slot) = self.chunks.get_mut(&ChunkPos::new(pc.x + dx, pc.z + dz)) {
+                                slot.chunk.inhabited_time = slot.chunk.inhabited_time.saturating_add(1);
+                                slot.chunk.last_update = game_time;
+                                slot.chunk.dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        self.inhabited_scratch.clear();
+        for &pc in player_chunks {
+            for dz in -8..=8 {
+                let dz2 = dz * dz;
+                for dx in -8..=8 {
+                    if dx * dx + dz2 <= 64 {
+                        self.inhabited_scratch.insert(ChunkPos::new(pc.x + dx, pc.z + dz));
+                    }
+                }
+            }
+        }
+        for cp in &self.inhabited_scratch {
+            if let Some(slot) = self.chunks.get_mut(cp) {
                 slot.chunk.inhabited_time = slot.chunk.inhabited_time.saturating_add(1);
                 slot.chunk.last_update = game_time;
+                slot.chunk.dirty = true;
             }
         }
     }
@@ -1683,6 +1839,16 @@ impl World {
             || !self.changes.is_empty()
             || !self.relight.is_empty()
             || !self.light_jobs.is_empty()
+    }
+
+    pub fn clear_custom_settle_queues(&mut self) {
+        self.rs_events.clear();
+        self.touched.clear();
+        self.fluid_touched.clear();
+        self.wake.clear();
+        self.be_removed.clear();
+        self.be_added.clear();
+        self.sculk_changed.clear();
     }
 }
 

@@ -1,0 +1,11 @@
+name: ModernPaperDemo
+version: 1.0.0
+main: modern.ModernPaperPlugin
+api-version: "26.3"
+provides:
+  - ModernAlias
+dependencies:
+  server:
+    PaperDemo:
+      load: BEFORE
+      required: true

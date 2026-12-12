@@ -356,6 +356,7 @@ impl RegionPool {
 
 pub struct RegionStore {
     dim: DimensionId,
+    min_y: i32,
     root: PathBuf,
     pool: RegionPool,
     anvil: crate::anvil::AnvilStore,
@@ -373,6 +374,7 @@ impl RegionStore {
         };
         Self {
             dim,
+            min_y: dim.min_y(),
             root: root.clone(),
             pool: RegionPool::new(root, "rrg", REGION_MAGIC),
             anvil: crate::anvil::AnvilStore::open_dim(dir, dim),
@@ -381,12 +383,23 @@ impl RegionStore {
 
     /// Opens a region store for an arbitrary custom datapack dimension (`dimensions/<ns>/<path>`).
     pub fn open_subpath(dir: &str, subpath: &str) -> Self {
+        Self::open_subpath_with_bounds(dir, subpath, -64, 384)
+    }
+
+    /// Opens a region store for an arbitrary custom datapack dimension with explicit vertical bounds.
+    pub fn open_subpath_with_bounds(dir: &str, subpath: &str, min_y: i32, height: i32) -> Self {
+        Self::open_subpath_with_dim_bounds(dir, subpath, DimensionId::Overworld, min_y, height)
+    }
+
+    /// Opens a region store for an arbitrary custom datapack dimension with explicit skylight policy (`dim`) and vertical bounds.
+    pub fn open_subpath_with_dim_bounds(dir: &str, subpath: &str, dim: DimensionId, min_y: i32, height: i32) -> Self {
         let root = PathBuf::from(dir).join(subpath).join("chunks");
         Self {
-            dim: DimensionId::Overworld,
+            dim,
+            min_y,
             root: root.clone(),
             pool: RegionPool::new(root, "rrg", REGION_MAGIC),
-            anvil: crate::anvil::AnvilStore::open_subpath(dir, subpath, "region"),
+            anvil: crate::anvil::AnvilStore::open_subpath_with_dim_bounds(dir, subpath, "region", dim, min_y, height),
         }
     }
 
@@ -425,7 +438,7 @@ impl RegionStore {
             if n != raw_len {
                 return None;
             }
-            decode_dim(p, self.dim, &sc.raw)
+            decode_dim_bounds(p, self.dim, self.min_y, &sc.raw)
         });
         if loaded.is_some() {
             return loaded;
@@ -433,7 +446,7 @@ impl RegionStore {
         if let Ok(data) = std::fs::read(self.legacy_path(p)) {
             if data.len() >= 8 && &data[..4] == MAGIC {
                 if let Ok(raw) = lz4_flex::decompress_size_prepended(&data[4..]) {
-                    if let Some(c) = decode_dim(p, self.dim, &raw) {
+                    if let Some(c) = decode_dim_bounds(p, self.dim, self.min_y, &raw) {
                         return Some(c);
                     }
                 }
@@ -481,7 +494,7 @@ fn encode(c: &Chunk) -> Vec<u8> {
 }
 
 fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
-    o.push(c.sections.len() as u8);
+    o.push((c.sections.len() & 0xFF) as u8);
     for s in &c.sections {
         match &s.blocks {
             None => {
@@ -531,40 +544,81 @@ fn encode_into(c: &Chunk, o: &mut Vec<u8>) {
             None => o.push(0),
         }
     }
-    // precomputed light trailer (`LGT3` records `light_complete` flag + deduplicated full-15 sky; legacy `LGT2`/`LGHT` still decode as incomplete)
-    let mut full_sky_mask = 0u32;
-    let mut sky_mask = 0u32;
-    let mut block_mask = 0u32;
-    for (sy, s) in c.sections.iter().enumerate() {
-        if let Some(sky) = &s.sky {
-            let full = is_full_sky_arc(sky)
-                || sky.chunks_exact(8).all(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) == u64::MAX);
-            if full {
-                full_sky_mask |= 1u32 << sy;
-            } else {
-                sky_mask |= 1u32 << sy;
-            }
-        }
-        if s.block_light.is_some() {
-            block_mask |= 1u32 << sy;
-        }
-    }
-    o.extend_from_slice(LIGHT3_MARK);
-    o.push(u8::from(c.light_complete));
-    o.extend_from_slice(&full_sky_mask.to_le_bytes());
-    o.extend_from_slice(&sky_mask.to_le_bytes());
-    o.extend_from_slice(&block_mask.to_le_bytes());
-    for (sy, s) in c.sections.iter().enumerate() {
-        if (sky_mask & (1u32 << sy)) != 0 {
+    // precomputed light trailer (`LGT3` for <=32 sections, `LGT4` with 256-bit masks for >32 sections)
+    if c.sections.len() <= 32 {
+        let mut full_sky_mask = 0u32;
+        let mut sky_mask = 0u32;
+        let mut block_mask = 0u32;
+        for (sy, s) in c.sections.iter().enumerate() {
             if let Some(sky) = &s.sky {
-                o.extend_from_slice(&sky[..]);
+                let full = is_full_sky_arc(sky)
+                    || sky.chunks_exact(8).all(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) == u64::MAX);
+                if full {
+                    full_sky_mask |= 1u32 << sy;
+                } else {
+                    sky_mask |= 1u32 << sy;
+                }
+            }
+            if s.block_light.is_some() {
+                block_mask |= 1u32 << sy;
             }
         }
-    }
-    for (sy, s) in c.sections.iter().enumerate() {
-        if (block_mask & (1u32 << sy)) != 0 {
-            if let Some(bl) = &s.block_light {
-                o.extend_from_slice(&bl[..]);
+        o.extend_from_slice(LIGHT3_MARK);
+        o.push(u8::from(c.light_complete));
+        o.extend_from_slice(&full_sky_mask.to_le_bytes());
+        o.extend_from_slice(&sky_mask.to_le_bytes());
+        o.extend_from_slice(&block_mask.to_le_bytes());
+        for (sy, s) in c.sections.iter().enumerate() {
+            if (sky_mask & (1u32 << sy)) != 0 {
+                if let Some(sky) = &s.sky {
+                    o.extend_from_slice(&sky[..]);
+                }
+            }
+        }
+        for (sy, s) in c.sections.iter().enumerate() {
+            if (block_mask & (1u32 << sy)) != 0 {
+                if let Some(bl) = &s.block_light {
+                    o.extend_from_slice(&bl[..]);
+                }
+            }
+        }
+    } else {
+        let mut full_sky_mask = [0u64; 4];
+        let mut sky_mask = [0u64; 4];
+        let mut block_mask = [0u64; 4];
+        for (sy, s) in c.sections.iter().enumerate() {
+            if let Some(sky) = &s.sky {
+                let full = is_full_sky_arc(sky)
+                    || sky.chunks_exact(8).all(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) == u64::MAX);
+                if full {
+                    bit_set(&mut full_sky_mask, sy);
+                } else {
+                    bit_set(&mut sky_mask, sy);
+                }
+            }
+            if s.block_light.is_some() {
+                bit_set(&mut block_mask, sy);
+            }
+        }
+        o.extend_from_slice(LIGHT4_MARK);
+        o.push(u8::from(c.light_complete));
+        for mask in [&full_sky_mask, &sky_mask, &block_mask] {
+            for &w in mask {
+                o.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for (sy, s) in c.sections.iter().enumerate() {
+            if bit_get(&sky_mask, sy) {
+                if let Some(sky) = &s.sky {
+                    o.extend_from_slice(&sky[..]);
+                }
+            }
+        }
+        for (sy, s) in c.sections.iter().enumerate() {
+            if bit_get(&block_mask, sy) {
+                if let Some(bl) = &s.block_light {
+                    o.extend_from_slice(&bl[..]);
+                }
             }
         }
     }
@@ -594,8 +648,33 @@ const BE_MARK: &[u8; 4] = b"BENT";
 const LIGHT_MARK: &[u8; 4] = b"LGHT";
 const LIGHT2_MARK: &[u8; 4] = b"LGT2";
 const LIGHT3_MARK: &[u8; 4] = b"LGT3";
+const LIGHT4_MARK: &[u8; 4] = b"LGT4";
 const META_MARK: &[u8; 4] = b"META";
 const TICK_MARK: &[u8; 4] = b"TICK";
+
+#[inline]
+fn bit_set(mask: &mut [u64; 4], sy: usize) {
+    if sy < 256 {
+        mask[sy >> 6] |= 1u64 << (sy & 63);
+    }
+}
+
+#[inline]
+fn bit_get(mask: &[u64; 4], sy: usize) -> bool {
+    sy < 256 && ((mask[sy >> 6] >> (sy & 63)) & 1) != 0
+}
+
+#[inline]
+fn read_mask4(d: &[u8]) -> Option<[u64; 4]> {
+    if d.len() < 32 {
+        return None;
+    }
+    let mut out = [0u64; 4];
+    for (i, w) in out.iter_mut().enumerate() {
+        *w = u64::from_le_bytes(d[i * 8..i * 8 + 8].try_into().ok()?);
+    }
+    Some(out)
+}
 
 fn encode_tick_list(list: &[crate::chunk::SavedTick], o: &mut Vec<u8>) {
     o.extend_from_slice(&(list.len() as u32).to_le_bytes());
@@ -681,6 +760,34 @@ fn alloc_nibble_arc(src: &[u8]) -> Arc<[u8; 2048]> {
 
 fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
     let n_sec = c.sections.len();
+    if d.len() >= 101 && &d[..4] == LIGHT4_MARK {
+        let flags = d[4];
+        let full_sky_mask = read_mask4(&d[5..37])?;
+        let sky_mask = read_mask4(&d[37..69])?;
+        let block_mask = read_mask4(&d[69..101])?;
+        let ones = |m: &[u64; 4]| m.iter().map(|w| w.count_ones() as usize).sum::<usize>();
+        let need = 101 + (ones(&sky_mask) + ones(&block_mask)) * 2048;
+        if d.len() < need {
+            return None;
+        }
+        let mut pos = 101usize;
+        for sy in 0..n_sec {
+            if bit_get(&full_sky_mask, sy) {
+                c.sections[sy].sky = Some(full_sky_arc());
+            } else if bit_get(&sky_mask, sy) {
+                c.sections[sy].sky = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
+                pos += 2048;
+            }
+        }
+        for sy in 0..n_sec {
+            if bit_get(&block_mask, sy) {
+                c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
+                pos += 2048;
+            }
+        }
+        c.light_complete = (flags & 1) != 0;
+        return Some(need);
+    }
     if d.len() >= 17 && &d[..4] == LIGHT3_MARK {
         let flags = d[4];
         let full_sky_mask = u32::from_le_bytes(d[5..9].try_into().ok()?);
@@ -691,7 +798,7 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
             return None;
         }
         let mut pos = 17usize;
-        for sy in 0..n_sec {
+        for sy in 0..n_sec.min(32) {
             if (full_sky_mask & (1u32 << sy)) != 0 {
                 c.sections[sy].sky = Some(full_sky_arc());
             } else if (sky_mask & (1u32 << sy)) != 0 {
@@ -699,7 +806,7 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
                 pos += 2048;
             }
         }
-        for sy in 0..n_sec {
+        for sy in 0..n_sec.min(32) {
             if (block_mask & (1u32 << sy)) != 0 {
                 c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
                 pos += 2048;
@@ -717,7 +824,7 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
             return None;
         }
         let mut pos = 16usize;
-        for sy in 0..n_sec {
+        for sy in 0..n_sec.min(32) {
             if (full_sky_mask & (1u32 << sy)) != 0 {
                 c.sections[sy].sky = Some(full_sky_arc());
             } else if (sky_mask & (1u32 << sy)) != 0 {
@@ -725,7 +832,7 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
                 pos += 2048;
             }
         }
-        for sy in 0..n_sec {
+        for sy in 0..n_sec.min(32) {
             if (block_mask & (1u32 << sy)) != 0 {
                 c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
                 pos += 2048;
@@ -744,13 +851,13 @@ fn decode_light(c: &mut Chunk, d: &[u8]) -> Option<usize> {
         return None;
     }
     let mut pos = 12usize;
-    for sy in 0..n_sec {
+    for sy in 0..n_sec.min(32) {
         if (sky_mask & (1u32 << sy)) != 0 {
             c.sections[sy].sky = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
             pos += 2048;
         }
     }
-    for sy in 0..n_sec {
+    for sy in 0..n_sec.min(32) {
         if (block_mask & (1u32 << sy)) != 0 {
             c.sections[sy].block_light = Some(alloc_nibble_arc(&d[pos..pos + 2048]));
             pos += 2048;
@@ -792,18 +899,31 @@ fn decode(p: ChunkPos, d: &[u8]) -> Option<Chunk> {
     decode_dim(p, DimensionId::Overworld, d)
 }
 
+#[cfg(test)]
 fn decode_dim(p: ChunkPos, dim: DimensionId, d: &[u8]) -> Option<Chunk> {
+    decode_dim_bounds(p, dim, dim.min_y(), d)
+}
+
+fn decode_dim_bounds(p: ChunkPos, dim: DimensionId, min_y: i32, d: &[u8]) -> Option<Chunk> {
     let mut c = Chunk::new_for(p, dim);
-    let max_sec = c.sections.len();
     let mut i = 0usize;
     let rd16 = |d: &[u8], i: &mut usize| -> Option<u16> {
         let v = u16::from_le_bytes(d.get(*i..*i + 2)?.try_into().ok()?);
         *i += 2;
         Some(v)
     };
-    let n = *d.get(i)? as usize;
+    let raw_n = *d.get(i)? as usize;
+    if d.len() <= 1 {
+        return None;
+    }
+    let n = if raw_n == 0 { 256 } else { raw_n };
     i += 1;
-    for sy in 0..n.min(max_sec) {
+    c.min_y = min_y;
+    c.sky_light_sources = [(min_y - 1) as i16; 256];
+    if n != c.sections.len() {
+        c.sections.resize(n, Section::default());
+    }
+    for sy in 0..n {
         let kind = *d.get(i)?;
         i += 1;
         let mut s = Section::default();
@@ -1126,5 +1246,80 @@ mod be_tests {
         let legacy = decode(c.pos, &raw[..meta_pos]).unwrap();
         assert_eq!(legacy.sections[4].non_air, real_non_air);
         assert_eq!(legacy.world_surface[0], real_ws0);
+    }
+
+    #[test]
+    fn light4_round_trips_tall_chunk_without_overflow() {
+        rine_data::init();
+        let mut c = Chunk::new(ChunkPos::new(2, -3));
+        // Custom 48-section dimension (min_y = -64, height = 768)
+        c.sections.resize(48, Section::default());
+        let custom_sky = Arc::new([0x5Au8; 2048]);
+        let custom_blk = Arc::new([0x3Cu8; 2048]);
+        c.sections[5].sky = Some(custom_sky.clone());
+        c.sections[5].block_light = Some(custom_blk.clone());
+        c.sections[35].sky = Some(custom_sky.clone());
+        c.sections[40].block_light = Some(custom_blk.clone());
+        c.sections[47].sky = Some(full_sky_arc());
+        c.light_complete = true;
+
+        let raw = encode(&c);
+        assert!(raw.windows(4).any(|w| w == LIGHT4_MARK));
+        let back = decode(c.pos, &raw).expect("48-section chunk decodes");
+        assert_eq!(back.sections.len(), 48);
+        assert_eq!(back.sections[5].sky.as_deref(), Some(&*custom_sky));
+        assert_eq!(back.sections[5].block_light.as_deref(), Some(&*custom_blk));
+        assert_eq!(back.sections[35].sky.as_deref(), Some(&*custom_sky));
+        assert_eq!(back.sections[40].block_light.as_deref(), Some(&*custom_blk));
+        assert!(back.sections[47].sky.as_ref().is_some_and(is_full_sky_arc));
+        assert!(back.light_complete);
+    }
+
+    #[test]
+    fn custom_short_16_section_chunk_preserves_ticks_and_meta() {
+        rine_data::init();
+        let stone = rine_data::get().blocks.parse_state("minecraft:stone").unwrap();
+        let mut c = Chunk::new_with_bounds(ChunkPos::new(4, -5), DimensionId::Overworld, 0, 16);
+        c.set(3, 12, 7, stone);
+        c.inhabited_time = 9876;
+        c.last_update = 12345;
+        c.block_ticks.push(crate::chunk::SavedTick {
+            id: "minecraft:stone".into(),
+            x: 67,
+            y: 12,
+            z: -73,
+            delay: 5,
+            priority: -1,
+        });
+        crate::light::light_chunk(&mut c);
+
+        let raw = encode(&c);
+        let back = decode_dim_bounds(c.pos, DimensionId::Overworld, 0, &raw).expect("16-section chunk decodes");
+        assert_eq!(back.min_y(), 0);
+        assert_eq!(back.sections.len(), 16);
+        assert_eq!(back.get(3, 12, 7), stone);
+        assert_eq!(back.inhabited_time, 9876);
+        assert_eq!(back.last_update, 12345);
+        assert_eq!(back.block_ticks, c.block_ticks);
+    }
+
+    #[test]
+    fn custom_max_256_section_chunk_round_trips_light_in_top_section() {
+        rine_data::init();
+        let mut c = Chunk::new_with_bounds(ChunkPos::new(-2, 7), DimensionId::Overworld, -2048, 256);
+        let custom_sky = Arc::new([0x6Bu8; 2048]);
+        let custom_blk = Arc::new([0x2Eu8; 2048]);
+        c.sections[255].sky = Some(custom_sky.clone());
+        c.sections[255].block_light = Some(custom_blk.clone());
+        c.light_complete = true;
+
+        let raw = encode(&c);
+        assert_eq!(raw[0], 0);
+        let back = decode_dim_bounds(c.pos, DimensionId::Overworld, -2048, &raw).expect("256-section chunk decodes");
+        assert_eq!(back.min_y(), -2048);
+        assert_eq!(back.sections.len(), 256);
+        assert_eq!(back.sections[255].sky.as_deref(), Some(&*custom_sky));
+        assert_eq!(back.sections[255].block_light.as_deref(), Some(&*custom_blk));
+        assert!(back.light_complete);
     }
 }

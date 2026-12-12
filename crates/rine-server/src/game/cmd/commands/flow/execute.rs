@@ -64,12 +64,13 @@ pub fn register(c: &mut Commands) {
     });
     c.modifier("execute positioned over heightmap", false, |x| {
         let p = x.src.pos;
-        let dim = x.src.dim_id();
+        let w = src_world(x.g, &x.src);
+        let (min_y, height) = (w.min_y(), w.height());
         let (bx, bz) = (p[0].floor() as i32, p[2].floor() as i32);
-        if !x.g.dim_world(dim).is_loaded(bx, bz) {
+        if !w.is_loaded(bx, bz) {
             return Err(CmdError::key("argument.pos.unloaded"));
         }
-        let h = height_dim(x.g, dim, x.enum_("heightmap")?, bx, bz);
+        let h = height_world_bounds(w, min_y, min_y + height - 1, x.enum_("heightmap")?, bx, bz);
         Ok(vec![x.src.with_pos([p[0], h as f64, p[2]])])
     });
     c.modifier("execute rotated rot", false, |x| {
@@ -119,7 +120,7 @@ pub fn register(c: &mut Commands) {
     });
     c.modifier("execute in dimension", false, |x| {
         let d = x.id("dimension")?.to_string();
-        match dimension(&d) {
+        match dimension(x.g, &d) {
             Some(dim) => Ok(vec![x.src.with_dim(dim)]),
             None => Err(CmdError::tr("argument.dimension.invalid", vec![lit(&d)])),
         }
@@ -244,13 +245,45 @@ pub fn register(c: &mut Commands) {
     c.modifier("execute store result entity target path int scale", false, store_data);
 }
 
-fn dimension(id: &str) -> Option<&'static str> {
-    match id {
+fn intern_dim_key(key: &str) -> &'static str {
+    static INTERNED: OnceLock<std::sync::Mutex<ahash::AHashSet<&'static str>>> = OnceLock::new();
+    let set = INTERNED.get_or_init(|| std::sync::Mutex::new(ahash::AHashSet::new()));
+    if let Ok(mut guard) = set.lock() {
+        if let Some(&existing) = guard.get(key) {
+            return existing;
+        }
+        let leaked: &'static str = Box::leak(key.to_owned().into_boxed_str());
+        guard.insert(leaked);
+        return leaked;
+    }
+    Box::leak(key.to_owned().into_boxed_str())
+}
+
+fn dimension(g: &Game, id: &str) -> Option<&'static str> {
+    let norm = if id.contains(':') {
+        std::borrow::Cow::Borrowed(id)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{id}"))
+    };
+    match norm.as_ref() {
         "minecraft:overworld" => Some("minecraft:overworld"),
         "minecraft:the_nether" => Some("minecraft:the_nether"),
         "minecraft:the_end" => Some("minecraft:the_end"),
-        _ => None,
+        other => {
+            if g.world_by_key(other).is_some()
+                || g.dim_meta.world_dimensions.get(other).is_some()
+                || g.cs.datapack.has_dynamic_entry("minecraft:dimension", other)
+            {
+                Some(intern_dim_key(other))
+            } else {
+                None
+            }
+        }
     }
+}
+
+fn src_world<'a>(g: &'a Game, src: &Source) -> &'a crate::game::world::World {
+    g.world_by_key(src.dim).unwrap_or_else(|| g.dim_world(src.dim_id()))
 }
 
 fn expected(x: &Ctx) -> bool {
@@ -293,11 +326,17 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
                 Some(Arg::BlockPredicate(p)) => &**p,
                 _ => return Ok(false),
             };
-            Ok(block_test_dim(x.g, dim, pred, pos))
+            Ok(block_test_in_world(
+                src_world(x.g, &x.src),
+                rine_world::DimensionId::from_key(x.src.dim),
+                &x.g.cs.datapack,
+                pred,
+                pos,
+            ))
         }
         "biome" => {
             let pos = x.block_pos("pos")?;
-            let biome = biome_at_dim(x.g, dim, pos);
+            let biome = biome_at_world(src_world(x.g, &x.src), pos);
             Ok(match x.arg("biome")? {
                 Arg::ResourceOrTag(r) if r.tag => x.g.cs.datapack.tag_contains("minecraft:worldgen/biome", &r.id, biome),
                 Arg::ResourceOrTag(r) => r.id == biome,
@@ -307,14 +346,15 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
         "loaded" => {
             // `isChunkLoaded`: the position must be inside the dimension
             let p = x.block_pos_unchecked("pos")?;
-            if !(dim.min_y()..dim.min_y() + dim.height()).contains(&p[1]) {
+            let w = src_world(x.g, &x.src);
+            if !(w.min_y()..w.min_y() + w.height()).contains(&p[1]) {
                 return Err(CmdError::key("argument.pos.outofworld"));
             }
-            Ok(x.g.dim_world(dim).is_loaded(p[0], p[2]))
+            Ok(w.is_loaded(p[0], p[2]))
         }
         "dimension" => {
             let d = x.id("dimension")?;
-            match dimension(d) {
+            match dimension(x.g, d) {
                 Some(dim) => Ok(dim == x.src.dim),
                 None => Err(CmdError::tr("argument.dimension.invalid", vec![lit(d)])),
             }
@@ -324,7 +364,14 @@ fn bool_test(x: &mut Ctx) -> CmdResult<bool> {
             match x.arg("predicate")? {
                 Arg::IdOrInline(IdOrInline::Id(id)) => {
                     let norm = if id.contains(':') { id.clone() } else { format!("minecraft:{id}") };
-                    Ok(x.g.cs.predicates.get(&norm).is_some_and(|cond| {
+                    let cond = x
+                        .g
+                        .cs
+                        .datapack
+                        .predicates
+                        .get(&norm)
+                        .or_else(|| x.g.cs.predicates.get(&norm));
+                    Ok(cond.is_some_and(|cond| {
                         select::eval_predicate(x.g, dim, x.src.pos, x.src.entity, cond)
                     }))
                 }
@@ -442,7 +489,6 @@ fn air_state() -> u16 {
 /// `checkRegions`: matching block count, `None` on the first mismatch.
 fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
     use rine_world::ChunkPos;
-    let dim = x.src.dim_id();
     let skip_air = last(x) == "masked";
     let a = x.block_pos("start")?;
     let b = x.block_pos("end")?;
@@ -455,9 +501,10 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
     }
     let off = [d[0] - min[0], d[1] - min[1], d[2] - min[2]];
     let air = air_state();
-    let min_y = dim.min_y();
-    let max_y = min_y + dim.height();
-    let w = x.g.dim_world(dim);
+    let w = src_world(x.g, &x.src);
+    let (min_y, height) = (w.min_y(), w.height());
+    let max_y = min_y + height;
+    let opt_dim = rine_world::DimensionId::from_key(x.src.dim);
     let mut count = 0;
     for z in min[2]..=max[2] {
         let sz = z >> 4;
@@ -499,8 +546,8 @@ fn check_regions(x: &mut Ctx) -> CmdResult<Option<i32>> {
                     return Ok(None);
                 }
                 if src_slot.is_some_and(|sl| !sl.chunk.block_entities.is_empty()) {
-                    if let Some(be_a) = data::block_entity_nbt_in(x.g, dim, [xx, y, z]) {
-                        let Some(be_b) = data::block_entity_nbt_in(x.g, dim, [qx, dy, z + off[2]]) else { return Ok(None) };
+                    if let Some(be_a) = crate::game::cmd::block_entity_full_nbt(w, opt_dim, [xx, y, z]) {
+                        let Some(be_b) = crate::game::cmd::block_entity_full_nbt(w, opt_dim, [qx, dy, z + off[2]]) else { return Ok(None) };
                         if strip_pos(be_a) != strip_pos(be_b) {
                             return Ok(None);
                         }
@@ -553,10 +600,12 @@ pub fn height(g: &Game, kind: u8, x: i32, z: i32) -> i32 {
 }
 
 pub fn height_dim(g: &Game, dim: rine_world::DimensionId, kind: u8, x: i32, z: i32) -> i32 {
+    height_world_bounds(g.dim_world(dim), dim.min_y(), dim.max_y(), kind, x, z)
+}
+
+fn height_world_bounds(w: &crate::game::world::World, min_y: i32, max_y: i32, kind: u8, x: i32, z: i32) -> i32 {
     use rine_world::ChunkPos;
-    let min_y = dim.min_y();
-    let max_y = dim.max_y();
-    let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(x >> 4, z >> 4)) else { return min_y };
+    let Some(slot) = w.chunks.get(&ChunkPos::new(x >> 4, z >> 4)) else { return min_y };
     let i = ((x & 15) + (z & 15) * 16) as usize;
     let ch = &slot.chunk;
     let v = match kind {
@@ -587,9 +636,9 @@ pub fn height_dim(g: &Game, dim: rine_world::DimensionId, kind: u8, x: i32, z: i
     min_y + i32::from(v)
 }
 
-fn biome_at_dim(g: &Game, dim: rine_world::DimensionId, p: [i32; 3]) -> &'static str {
+fn biome_at_world(w: &crate::game::world::World, p: [i32; 3]) -> &'static str {
     use rine_world::ChunkPos;
-    let Some(slot) = g.dim_world(dim).chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return "" };
+    let Some(slot) = w.chunks.get(&ChunkPos::new(p[0] >> 4, p[2] >> 4)) else { return "" };
     let id = slot.chunk.biome_at(p[0] & 15, p[1], p[2] & 15);
     rine_data::get().registries.synced("minecraft:worldgen/biome").name(u32::from(id)).unwrap_or("")
 }
@@ -610,12 +659,23 @@ pub fn block_test(g: &Game, pred: &BlockPredicate, pos: [i32; 3]) -> bool {
 
 /// `BlockPredicate.test(BlockInWorld)` in `dim`.
 pub fn block_test_dim(g: &Game, dim: rine_world::DimensionId, pred: &BlockPredicate, pos: [i32; 3]) -> bool {
+    block_test_in_world(g.dim_world(dim), Some(dim), &g.cs.datapack, pred, pos)
+}
+
+/// `BlockPredicate.test(BlockInWorld)` on `w` without coupling to `Game`.
+pub fn block_test_in_world(
+    w: &crate::game::world::World,
+    dim: Option<rine_world::DimensionId>,
+    dp: &crate::game::cmd::datapack_store::DatapackStore,
+    pred: &BlockPredicate,
+    pos: [i32; 3],
+) -> bool {
     let blocks = &rine_data::get().blocks;
-    let s = g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
+    let s = w.get_block(pos[0], pos[1], pos[2]);
     let name = blocks.block_of(s).name.as_str();
     let (ok, props, nbt) = match pred {
         BlockPredicate::Block { block, props, nbt } => (id_eq(block, name), props, nbt),
-        BlockPredicate::Tag { tag, props, nbt } => (g.cs.datapack.tag_contains("minecraft:block", tag, name), props, nbt),
+        BlockPredicate::Tag { tag, props, nbt } => (dp.tag_contains("minecraft:block", tag, name), props, nbt),
     };
     if !ok {
         return false;
@@ -625,7 +685,7 @@ pub fn block_test_dim(g: &Game, dim: rine_world::DimensionId, pred: &BlockPredic
     }
     match nbt {
         None => true,
-        Some(t) => data::block_entity_nbt_in(g, dim, pos).is_some_and(|be| data::compare_nbt(t, &be, true)),
+        Some(t) => crate::game::cmd::block_entity_full_nbt(w, dim, pos).is_some_and(|be| data::compare_nbt(t, &be, true)),
     }
 }
 

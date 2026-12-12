@@ -30,11 +30,12 @@ pub fn tick_leashes<H: EffectHost>(h: &mut H) {
             }
             if let Some(pslot) = h.player_slot_of(eid) {
                 if let Some((ppos, _, _)) = h.player_pose_if_alive(pslot) {
-                    // Resolve player's dimension via dimension check (defaults to Overworld).
-                    let dim = [DimensionId::Overworld, DimensionId::Nether, DimensionId::End]
-                        .into_iter()
-                        .find(|&d| h.player_pos_in_dim_if_vulnerable(pslot, d).is_some())
-                        .unwrap_or(DimensionId::Overworld);
+                    let dim = h.player_dim(pslot).unwrap_or_else(|| {
+                        [DimensionId::Overworld, DimensionId::Nether, DimensionId::End]
+                            .into_iter()
+                            .find(|&d| h.player_pos_in_dim_if_vulnerable(pslot, d).is_some())
+                            .unwrap_or(DimensionId::Overworld)
+                    });
                     return Some((dim, ppos, 0.6));
                 }
             }
@@ -410,15 +411,13 @@ mod phase1_2_tests {
         fn rule_int(&self, _name: &str) -> i32 { 24 }
         fn is_invulnerable(&self, _eid: i32) -> bool { false }
         fn register_meta(&mut self, _eid: i32) {}
-        fn world_block(&self, _x: i32, _y: i32, _z: i32) -> u16 { 0 }
         fn set_block(&mut self, _pos: BlockPos, _st: u16) {}
-        fn send_level_event_chunk(&mut self, _ev: i32, _pos: BlockPos, _data: i32) {}
         fn broadcast_entity_damage(&mut self, _eid: i32, _cause: &str, _attacker_eid: Option<i32>) {}
         fn player_slot_of(&self, _eid: i32) -> Option<usize> { None }
         fn player_count(&self) -> usize { 0 }
         fn player_pos_if_vulnerable(&self, _slot: usize) -> Option<[f64; 3]> { None }
         fn player_pose_if_alive(&self, _slot: usize) -> Option<([f64; 3], f32, f32)> { None }
-        fn player_info_for_potion(&self, _slot: usize) -> Option<(i32, [f64; 3], bool)> { None }
+        fn player_info_for_potion(&self, _slot: usize) -> Option<(i32, DimensionId, [f64; 3], bool)> { None }
         fn player_uuid(&self, _slot: usize) -> Option<Uuid> { None }
         fn extinguish_player(&mut self, _slot: usize) {}
         fn heal_player(&mut self, _slot: usize, _amt: f32) {}
@@ -436,7 +435,6 @@ mod phase1_2_tests {
         fn damage_player_from_thorns(&mut self, _slot: usize, _dmg: f32, _s: i32, _p: [f64; 3]) {}
         fn trigger_player_thorns(&mut self, _slot: usize, _attacker_eid: i32) {}
         fn ignite_player_from_attack(&mut self, _slot: usize, _lvl: u8) {}
-        fn spawn_mob_at(&mut self, _ty: u16, _pos: [f64; 3]) -> i32 { 0 }
         fn hurt_mob_idx(&mut self, _midx: usize, _dmg: f32, _cause: &'static str, _o: i32, _fp: Option<[f64; 3]>) -> bool { false }
         fn hurt_mob_eid(&mut self, _eid: i32, _dmg: f32, _cause: &'static str, _a: Option<i32>, _fp: Option<[f64; 3]>) {}
         fn process_blasts(&mut self, _blasts: Vec<[f64; 3]>) {}

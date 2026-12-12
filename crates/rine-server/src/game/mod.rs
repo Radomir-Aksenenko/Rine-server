@@ -405,6 +405,8 @@ impl Game {
 
     pub fn run(mut self) {
         let pdir = self.shared.config.plugins_dir.clone();
+        let port = self.shared.config.bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(25565);
+        plugins::init_snapshot_config(self.shared.config.online_mode, port, self.shared.config.max_players as usize, &self.shared.config.motd);
         self.plugins = plugins::start(&pdir);
         for spec in plugins::command_specs(self.plugins.as_ref()) {
             let aliases: Vec<&str> = spec.aliases.iter().map(String::as_str).collect();
@@ -472,6 +474,7 @@ impl Game {
             }
             self.dim_world_mut(dim).save_all_blocking();
         }
+        for w in self.custom_worlds.values_mut() { w.save_all_blocking(); }
         cmd::commands::scoreboard::save(&self, &self.shared.config.world_dir.clone());
         playerdata::save_level_data(&self, true);
         tracing::info!("world saved");
@@ -759,7 +762,8 @@ impl Game {
                 continue;
             }
             p.flush();
-            if p.outbound.is_closed() || !p.alive.load(std::sync::atomic::Ordering::Relaxed) {
+            let alive = p.alive.load(std::sync::atomic::Ordering::Relaxed);
+            if !alive || (p.outbound.is_closed() && !p.info.is_reconfiguring()) {
                 gone.push(p.slot);
             }
         }
@@ -849,15 +853,31 @@ impl Game {
         dimension::unload_extra_worlds(self);
     }
 
-    fn join(&mut self, mut np: NewPlayer) {
-        // `PlayerList.canPlayerLogin`: bans and whitelist
-        let ip_str = np.addr.ip().to_string();
-        if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &ip_str)
-            .or_else(|| plugins::check_login_hooks(self.plugins.as_ref(), &np.name, np.uuid, &self.shared.config.bind, &ip_str).then(|| Text::plain("Disconnected by plugin")))
-        {
-            tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
-            let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close); return;
+    fn retire_reconfigured_slot(&mut self, np: &mut NewPlayer) -> Option<usize> {
+        let old_slot = self.players.iter().position(|p| p.as_ref().is_some_and(|pl| pl.uuid == np.uuid))?;
+        if let Some(p) = self.players[old_slot].as_ref() {
+            np.saved = Some(playerdata::capture_for_game(self, p));
         }
+        self.leave(old_slot);
+        Some(old_slot)
+    }
+
+    fn admit_or_disconnect(&self, np: &NewPlayer, pending_new: usize, already_counted: bool) -> bool {
+        let ip_str = np.addr.ip().to_string();
+        let has_slot = already_counted || self.players.iter().flatten().any(|p| p.uuid == np.uuid);
+        let full = || !has_slot && self.players.iter().flatten().count() + pending_new >= self.shared.config.max_players as usize && !(cmd::commands::players::bypasses_player_limit_in(self, np.uuid) || self.is_op(&np.name));
+        let reason = cmd::commands::players::check_login(self, &np.name, np.uuid, &ip_str)
+            .or_else(|| full().then(|| Text::key("multiplayer.disconnect.server_full")))
+            .or_else(|| plugins::check_login_hooks(self.plugins.as_ref(), &np.name, np.uuid, &self.shared.config.bind, &ip_str).then(|| Text::plain("Disconnected by plugin")));
+        let Some(reason) = reason else { return true };
+        tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
+        let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close);
+        false
+    }
+
+    fn join(&mut self, mut np: NewPlayer) {
+        if !self.admit_or_disconnect(&np, 0, false) { return; }
+        self.retire_reconfigured_slot(&mut np);
         let slot = match self.players.iter().position(|p| p.is_none()) {
             Some(s) => s,
             None => {
@@ -945,6 +965,7 @@ impl Game {
         p.out.push(tree);
         p.out.push(crate::stonecutter::update_recipes_frame());
         let (rb_s, rb_a) = p.recipe_book.initial_sync_packets(); p.send(rb_s); p.send(rb_a);
+        if let Some(cpk) = self.cs.recipes.custom_join_packet(&self.cs.datapack.recipes, p.uuid) { p.send(cpk); }
         p.send(out::Meta::new(eid).humanoid_arm(15, p.info.main_hand.clamp(0, 1)).byte(16, p.info.skin_parts).finish());
 
         // tab list: everyone to the newcomer (including active chat sessions), newcomer to everyone
@@ -967,7 +988,7 @@ impl Game {
         if !silent_reconfig {
             if let Some(net) = &self.net { net.notify_player_joined(p.uuid, p.name.clone()); }
         }
-        plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
+        plugins::on_player_join(self.plugins.as_ref(), &p);
         if let Some(d) = &saved {
             survival::set_exhaustion(slot, eid, d.exhaustion);
             survival::set_air(slot, eid, i32::from(d.air));
@@ -1031,26 +1052,22 @@ impl Game {
         let f_tp_default = out::frame(out::player_position(1, spawn[0], spawn[1], spawn[2], 0.0, 0.0));
         let mut f_abilities_default: Option<(u8, Bytes)> = None;
 
-        let prev_slots: Vec<usize> = self.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|_| i)).collect();
-        let mut accepted: Vec<(usize, i32, Option<crate::playerdata::PlayerData>)> = Vec::with_capacity(batch.len());
-        let mut joined_frames: Vec<Bytes> = Vec::with_capacity(batch.len());
+        let (mut uniq, mut pending_new): (Vec<NewPlayer>, usize) = (Vec::with_capacity(batch.len()), 0);
+        for np in batch {
+            let dup_i = uniq.iter().position(|u| u.uuid == np.uuid);
+            if !self.admit_or_disconnect(&np, pending_new, dup_i.is_some()) { continue; }
+            if let Some(i) = dup_i {
+                let dup = uniq.remove(i);
+                let _ = dup.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&Text::key("multiplayer.disconnect.duplicate_login")))])); let _ = dup.outbound.send(crate::net::Out::Close);
+            } else if !self.players.iter().flatten().any(|p| p.uuid == np.uuid) { pending_new += 1; }
+            uniq.push(np);
+        }
+        let mut prev_slots: Vec<usize> = self.players.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|_| i)).collect();
+        let mut accepted: Vec<(usize, i32, Option<crate::playerdata::PlayerData>, Option<Bytes>)> = Vec::with_capacity(uniq.len());
         let mut slot_cursor = 0usize;
-
         let enforce_secure = online_mode && self.shared.config.enforce_secure_profile;
-        let mut online_count = prev_slots.len();
-        for mut np in batch {
-            let ip_str = np.addr.ip().to_string();
-            if let Some(reason) = cmd::commands::players::check_login(self, &np.name, np.uuid, &ip_str)
-                .or_else(|| plugins::check_login_hooks(self.plugins.as_ref(), &np.name, np.uuid, &self.shared.config.bind, &ip_str).then(|| Text::plain("Disconnected by plugin")))
-            {
-                tracing::info!("Disconnecting {} ({}): {}", np.name, np.addr, cmd::render_plain(&reason));
-                let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close); continue;
-            }
-            if online_count >= max_players as usize && self.op_level_of(&np.name) == 0 {
-                let reason = Text::key("multiplayer.disconnect.server_full");
-                let _ = np.outbound.send(crate::net::Out::Batch(vec![out::frame(out::disconnect(&reason))])); let _ = np.outbound.send(crate::net::Out::Close); continue;
-            }
-            online_count += 1;
+        for mut np in uniq {
+            if let Some(old) = self.retire_reconfigured_slot(&mut np) { prev_slots.retain(|&s| s != old); }
             let slot = match self.players[slot_cursor..].iter().position(|p| p.is_none()) {
                 Some(rel) => {
                     let s = slot_cursor + rel;
@@ -1160,20 +1177,18 @@ impl Game {
             p.out.push(tree);
             p.out.push(crate::stonecutter::update_recipes_frame());
             let (rb_s, rb_a) = p.recipe_book.initial_sync_packets(); p.send(rb_s); p.send(rb_a);
+            if let Some(cpk) = self.cs.recipes.custom_join_packet(&self.cs.datapack.recipes, p.uuid) { p.send(cpk); }
             p.send(out::Meta::new(eid).humanoid_arm(15, p.info.main_hand.clamp(0, 1)).byte(16, p.info.skin_parts).finish());
 
             let prev_name = crate::usercache::record_login(p.uuid, &p.name);
-            if !p.info.reconfiguring {
-                joined_frames.push(out::frame(out::system_chat(&join_message(&p.name, prev_name), false)));
-                if let Some(net) = &self.net { net.notify_player_joined(p.uuid, p.name.clone()); }
-            }
+            let joined = (!p.info.reconfiguring).then(|| out::frame(out::system_chat(&join_message(&p.name, prev_name), false)));
             if let Some(d) = &saved {
                 let xp_pkt = cmd::commands::experience::restore(self, eid, d.xp_level, d.xp_progress, d.xp_total);
                 p.send(xp_pkt);
             } else {
                 p.send(cmd::commands::experience::restore(self, eid, 0, 0.0, 0));
             }
-            accepted.push((slot, eid, saved));
+            accepted.push((slot, eid, saved, joined));
             self.by_eid.insert(eid, slot);
             self.players[slot] = Some(p);
         }
@@ -1182,13 +1197,13 @@ impl Game {
             return;
         }
 
-        let entries_all: Vec<_> = prev_slots.iter().chain(accepted.iter().map(|(s, _, _)| s))
+        let entries_all: Vec<_> = prev_slots.iter().chain(accepted.iter().map(|(s, _, _, _)| s))
             .filter_map(|&s| self.players[s].as_ref().map(|o| (out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: o.ping_ms }, o.net_session.chat_session_info())))
             .collect();
         let all_info = out::frame(out::info_add_with_chat(&entries_all));
         drop(entries_all);
         let entries_new: Vec<_> = accepted.iter()
-            .filter_map(|(s, _, _)| self.players[*s].as_ref().map(|o| (out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: 0 }, o.net_session.chat_session_info())))
+            .filter_map(|(s, _, _, _)| self.players[*s].as_ref().map(|o| (out::InfoEntry { uuid: o.uuid, name: &o.name, props: &o.props, gamemode: o.gamemode as i32, ping: 0 }, o.net_session.chat_session_info())))
             .collect();
         let newcomers_info = out::frame(out::info_add_with_chat(&entries_new));
         drop(entries_new);
@@ -1196,23 +1211,22 @@ impl Game {
         for &pslot in &prev_slots {
             if let Some(o) = self.players[pslot].as_mut() {
                 o.out.push(newcomers_info.clone());
-                o.out.extend(joined_frames.iter().cloned());
+                o.out.extend(accepted.iter().filter_map(|(_, _, _, j)| j.clone()));
             }
         }
-        for (idx, (slot, _, _)) in accepted.iter().enumerate() {
+        for (idx, (slot, _, _, _)) in accepted.iter().enumerate() {
             if let Some(p) = self.players[*slot].as_mut() {
                 p.out.push(all_info.clone());
-                if idx + 1 < joined_frames.len() {
-                    p.out.extend(joined_frames[idx + 1..].iter().cloned());
-                }
+                p.out.extend(accepted[idx + 1..].iter().filter_map(|(_, _, _, j)| j.clone()));
             }
         }
 
         self.sync_player_snapshot();
         sleep::update_status(self);
-        for (slot, eid, saved) in accepted {
+        for (slot, eid, saved, joined) in accepted {
             if let Some(p) = self.players[slot].as_ref() {
-                plugins::post(self, rine_plugin::Event::Join { name: p.name.clone(), uuid: p.uuid.to_string() });
+                if joined.is_some() { if let Some(net) = &self.net { net.notify_player_joined(p.uuid, p.name.clone()); } }
+                plugins::on_player_join(self.plugins.as_ref(), p);
             }
             if let Some(d) = &saved {
                 survival::set_exhaustion(slot, eid, d.exhaustion);
@@ -1254,7 +1268,7 @@ impl Game {
         crate::advancements::save_for(&self.shared.config.world_dir, p.uuid, &mut p.advancements, false, true, |job| world::spawn_background(job));
         crate::stats::save_for(&self.shared.config.world_dir, p.uuid, &mut p.stats, false, true, |job| world::spawn_background(job));
         tracing::info!("{} left", p.name);
-        plugins::post(self, rine_plugin::Event::Quit { name: p.name.clone() });
+        plugins::on_player_quit(self.plugins.as_ref(), &p.name, p.uuid);
         self.by_eid.remove(&p.eid);
         cmd::commands::effect::on_quit(self, p.eid);
         self.dragon_fight.remove_player(Some(&mut p));
@@ -1450,6 +1464,8 @@ impl Game {
     #[inline]
     pub fn world_by_key(&self, key: &str) -> Option<&World> { rine_world::DimensionId::from_key(key).map(|d| self.dim_world(d)).or_else(|| self.custom_worlds.get(key)) }
     #[inline]
+    pub fn world_by_key_mut(&mut self, key: &str) -> Option<&mut World> { match rine_world::DimensionId::from_key(key) { Some(d) => Some(self.dim_world_mut(d)), None => self.custom_worlds.get_mut(key) } }
+    #[inline]
     pub fn dim_world(&self, dim: rine_world::DimensionId) -> &World {
         match dim {
             rine_world::DimensionId::Overworld => &self.world,
@@ -1534,50 +1550,50 @@ use dimension::{
 };
 
 impl Game {
-    /// Copies block-entity & live container data from `pos` onto `stack`.
-    pub fn add_block_data_to_item(&self, pos: rine_protocol::BlockPos, state: u16, stack: &mut crate::stack::Stack) {
+    /// Copies block-entity & live container data from `pos` onto `stack` in `dim`.
+    pub fn add_block_data_to_item_in(&self, dim: rine_world::DimensionId, pos: rine_protocol::BlockPos, state: u16, stack: &mut crate::stack::Stack) {
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-        let ch = self.world.chunks.get(&cp).map(|s| s.chunk.as_ref());
-        let live = containers::block_items(pos);
-        let timers = containers::furnace_timers(pos);
+        let ch = self.dim_world(dim).chunks.get(&cp).map(|s| s.chunk.as_ref());
+        let live = containers::block_items_in(dim, pos);
+        let timers = containers::furnace_timers_in(dim, pos);
         blockent::add_block_data_to_item(ch, pos, state, live, timers, stack);
     }
 
     /// Applies item data components (`block_state`, `block_entity_data`, `container`,
-    /// `custom_name`, `lock`, `sign_text_*`, `waxed`) onto a freshly placed block.
+    /// `custom_name`, `lock`, `sign_text_*`, `waxed`) onto a freshly placed block in `dim`.
     /// Returns `true` when sign text/waxed was populated (skip blank sign editor).
-    pub fn apply_item_to_placed_block(&mut self, slot: usize, target: rine_protocol::BlockPos, state: u16, stack: &crate::stack::Stack) -> bool {
+    pub fn apply_item_to_placed_block_in(&mut self, dim: rine_world::DimensionId, slot: usize, target: rine_protocol::BlockPos, state: u16, stack: &crate::stack::Stack) -> bool {
         if stack.patch.is_none() {
             return false;
         }
         let is_op = self.players.get(slot).and_then(|o| o.as_ref()).is_some_and(|p| self.op_level_of(&p.name) >= 2);
         let cp = ChunkPos::new(target.x >> 4, target.z >> 4);
         let applied = {
-            let ch = self.world.chunks.get_mut(&cp).map(|s| s.chunk.as_mut());
+            let ch = self.dim_world_mut(dim).chunks.get_mut(&cp).map(|s| s.chunk.as_mut());
             blockent::apply_item_to_placed_block(ch, target, state, stack, is_op)
         };
         if applied.new_state != state {
-            self.world.set_block(target, applied.new_state);
+            self.dim_world_mut(dim).set_block(target, applied.new_state);
         }
         if let Some((bl, bt, ck, ct)) = applied.furnace_timers {
-            containers::set_furnace_timers(target, applied.new_state, bl, bt, ck, ct);
+            containers::set_furnace_timers_in(dim, target, applied.new_state, bl, bt, ck, ct);
         }
         if let Some(items) = applied.live_items {
-            containers::set_block_items(self, target, items);
+            containers::set_block_items_in(self, dim, target, items);
         }
         if let Some(pkt) = applied.be_packet {
             let framed = out::frame(pkt);
-            self.send_chunk_viewers(cp, &framed);
+            self.send_chunk_viewers_dim(dim, cp, &framed);
         }
         applied.skip_sign_editor
     }
 
-    /// Spawns an entity from a spawn egg, checking peaceful difficulty and allocating an entity id.
-    pub fn spawn_from_egg(&mut self, ty: u16, pos: [f64; 3], stack: &crate::stack::Stack, is_op: bool, baby: bool) -> Option<i32> {
+    /// Spawns an entity from a spawn egg in `dim`, checking peaceful difficulty and allocating an entity id.
+    pub fn spawn_from_egg_in(&mut self, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3], stack: &crate::stack::Stack, is_op: bool, baby: bool) -> Option<i32> {
         let peaceful = cmd::commands::world::difficulty(self) == 0;
         let eid = self.alloc_eid();
-        let inhabited = self.world.chunks.get(&rine_world::ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32)).map_or(0, |s| s.chunk.inhabited_time);
-        entity_data::spawn_from_egg_with_inhabited(&mut self.entities, &mut self.ent_meta, eid, self.tick, inhabited, peaceful, ty, pos, stack, is_op, baby)
+        let inhabited = self.dim_world(dim).chunks.get(&rine_world::ChunkPos::of_block(pos[0].floor() as i32, pos[2].floor() as i32)).map_or(0, |s| s.chunk.inhabited_time);
+        entity_data::spawn_from_egg_with_inhabited_in(&mut self.entities, &mut self.ent_meta, eid, self.tick, inhabited, peaceful, dim, ty, pos, stack, is_op, baby)
     }
 
     fn consume_one_slot(&mut self, slot: usize, inv_slot: usize) {
@@ -1599,31 +1615,18 @@ impl Game {
     /// Vanilla `SpawnEggItem.useOn`: right-click on a block or mob spawner.
     pub fn spawn_egg_use_on(&mut self, slot: usize, inv_slot: usize, pos: rine_protocol::BlockPos, face: u8, stack: &crate::stack::Stack) -> bool {
         let Some(ty) = entity_data::spawn_egg_entity_type(stack) else { return false };
-        let Some((gm, is_op)) = self
-            .players
-            .get(slot)
-            .and_then(|o| o.as_ref())
-            .map(|p| (p.gamemode, self.op_level_of(&p.name) >= 2))
-        else {
-            return true;
-        };
-        if gm == 2 || gm == 3 {
-            return true;
-        }
-        let clicked = self.world.get_block(pos.x, pos.y, pos.z);
+        let Some((gm, dim, is_op)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.gamemode, p.dim, self.op_level_of(&p.name) >= 2)) else { return true };
+        if gm == 2 || gm == 3 { return true; }
+        let clicked = self.dim_world(dim).get_block(pos.x, pos.y, pos.z);
         let b = &rine_data::get().blocks;
         if b.block_of(clicked).name == "minecraft:spawner" {
             let Some(ent_info) = rine_data::get().entities.get(ty as u32) else { return true };
             let ent_id = format!("minecraft:{}", ent_info.name);
             let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-            let pkt = self
-                .world
-                .chunks
-                .get_mut(&cp)
-                .and_then(|s| blockent::set_spawner_entity(&mut s.chunk, pos, clicked, ent_id, stack, is_op));
+            let pkt = self.dim_world_mut(dim).chunks.get_mut(&cp).and_then(|s| blockent::set_spawner_entity(&mut s.chunk, pos, clicked, ent_id, stack, is_op));
             if let Some(pkt) = pkt {
                 let framed = out::frame(pkt);
-                self.send_chunk_viewers(cp, &framed);
+                self.send_chunk_viewers_dim(dim, cp, &framed);
                 self.consume_one_slot(slot, inv_slot);
             }
             return true;
@@ -1650,7 +1653,7 @@ impl Game {
             }
         };
         let at = [spawn_pos.x as f64 + 0.5, spawn_pos.y as f64 + y_off, spawn_pos.z as f64 + 0.5];
-        if self.spawn_from_egg(ty, at, stack, is_op, false).is_some() {
+        if self.spawn_from_egg_in(dim, ty, at, stack, is_op, false).is_some() {
             self.consume_one_slot(slot, inv_slot);
         }
         true
@@ -1658,10 +1661,10 @@ impl Game {
 
     /// Vanilla `SpawnEggItem.use`: right-click in air aiming at a water or lava source.
     pub fn spawn_egg_use_air(&mut self, slot: usize, hand: i32) -> bool {
-        let Some((inv_slot, stack, eye, yaw, pitch, reach, is_op)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
+        let Some((inv_slot, stack, dim, eye, yaw, pitch, reach, is_op)) = self.players.get(slot).and_then(|o| o.as_ref()).map(|p| {
             let inv_slot = if hand == 1 { 45 } else { 36 + p.held as usize };
             let reach = if p.gamemode == 1 { 5.0 } else { 4.5 };
-            (inv_slot, p.inv.slots[inv_slot].clone(), p.eye(), p.yaw, p.pitch, reach, self.op_level_of(&p.name) >= 2)
+            (inv_slot, p.inv.slots[inv_slot].clone(), p.dim, p.eye(), p.yaw, p.pitch, reach, self.op_level_of(&p.name) >= 2)
         }) else {
             return false;
         };
@@ -1679,17 +1682,17 @@ impl Game {
                 continue;
             }
             prev = bp;
-            if !self.world.is_loaded(bp.x, bp.z) {
+            if !self.dim_world(dim).is_loaded(bp.x, bp.z) {
                 break;
             }
-            let st = self.world.get_block(bp.x, bp.y, bp.z);
+            let st = self.dim_world(dim).get_block(bp.x, bp.y, bp.z);
             if b.is_air(st) {
                 continue;
             }
             let is_liquid = b.has(st, rine_data::blocks::flag::WATER) || b.has(st, rine_data::blocks::flag::LAVA);
             if is_liquid && b.get_prop(st, "level") == Some("0") {
                 let at = [bp.x as f64 + 0.5, bp.y as f64, bp.z as f64 + 0.5];
-                if self.spawn_from_egg(ty, at, &stack, is_op, false).is_some() {
+                if self.spawn_from_egg_in(dim, ty, at, &stack, is_op, false).is_some() {
                     self.consume_one_slot(slot, inv_slot);
                     return true;
                 }
@@ -1909,7 +1912,7 @@ impl Game {
             (d2 <= reach * reach).then_some((e.ty, e.pos, e.dim, alive, stand))
         }) else { return };
         if let Some(ty) = entity_data::spawn_egg_entity_type(&stack) {
-            if target_alive && target_ty == ty && self.spawn_from_egg(ty, pos, &stack, is_op, true).is_some() { self.consume_one_slot(slot, inv_slot); }
+            if target_alive && target_ty == ty && self.spawn_from_egg_in(target_dim, ty, pos, &stack, is_op, true).is_some() { self.consume_one_slot(slot, inv_slot); }
             return;
         }
         if item_use::kind(stack.item) == Uk::NameTag && (target_alive || is_armor_stand) {
@@ -1990,5 +1993,3 @@ fn record_profile_tick(g: &Game, total: f64, lap: [f64; 8]) {
         if w.n >= 20 { let mut s = w.tot; s.sort_by(|a, b| a.total_cmp(b)); let avg = s.iter().sum::<f64>() / 20.0; let l = w.lap.map(|v| v / 20.0); eprintln!("PROF_1S tick={} pl={} ent={} chk={} tps={:.2} avg={avg:.2} p50={:.2} p90={:.2} p99={:.2} max={:.2} | in={:.2} ent={:.2} cnt={:.2} stm={:.2} trk={:.2} fld={:.2} stl={:.2} fls={:.2} | pmp_n={} pmp_ms={:.2}", g.tick, g.shared.online.load(std::sync::atomic::Ordering::Relaxed), g.entities.list.len(), g.world.chunks.len(), g.tps, s[10], s[18], s[19], s[19], l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], w.pump_n, w.pump_ms); *w = ProfWin { n: 0, tot: [0.0; 20], lap: [0.0; 8], pump_n: 0, pump_ms: 0.0 }; }
     });
 }
-
-

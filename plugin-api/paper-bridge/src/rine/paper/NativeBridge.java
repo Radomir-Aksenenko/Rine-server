@@ -28,6 +28,7 @@ public final class NativeBridge {
     private static native void nativePushAction(String actionJson);
     private static native String nativeQuerySync(String queryJson);
     private static native boolean nativeHasPermission(String subject, boolean isOp, String permission);
+    private static native boolean nativeHasPermissionWithDefault(String subject, boolean isOp, int defaultKind, String permission);
     private static native void nativeSetPacketInterceptMask(int mask);
     private static native void nativeSendRawPacket(String player, byte[] rawPacket);
     private static native void nativeInjectInboundPacket(String player, byte[] rawPacket);
@@ -60,6 +61,18 @@ public final class NativeBridge {
             return nativeHasPermission(subject, isOp, permission);
         }
         return isOp;
+    }
+
+    public static boolean hasPermissionWithDefault(String subject, boolean isOp, int defaultKind, String permission) {
+        if (nativeReady) {
+            return nativeHasPermissionWithDefault(subject, isOp, defaultKind, permission);
+        }
+        return switch (defaultKind) {
+            case 1 -> true;
+            case 2 -> false;
+            case 4 -> !isOp;
+            default -> isOp;
+        };
     }
 
     public static void setPacketInterceptMask(int mask) {

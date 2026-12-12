@@ -476,3 +476,174 @@ fn upgrades_1_16_5_and_1_18_2_and_1_20_4_and_1_21_4_chunks_and_world_layout() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn upgrades_1_12_flattened_items_custom_model_data_active_effects_attributes_and_pre_1_17_entities() {
+    use rine_world::saved::datafix::upgrade_item_stack_nbt;
+
+    // 1. 1.12.2 flattened items (`stone:1`, `skull:3`, `totem`, `spawn_egg`, `banner`, `netherbrick`/`nether_brick`, `grass`)
+    let make_1_12 = |id: &str, dmg: i16| {
+        Tag::compound()
+            .with("id", Tag::String(id.into()))
+            .with("Count", Tag::Byte(1))
+            .with("Damage", Tag::Short(dmg))
+    };
+
+    let cases = [
+        ("minecraft:stone", 1, "minecraft:granite"),
+        ("minecraft:skull", 3, "minecraft:player_head"),
+        ("minecraft:totem", 0, "minecraft:totem_of_undying"),
+        ("minecraft:netherbrick", 0, "minecraft:nether_brick"),
+        ("minecraft:nether_brick", 0, "minecraft:nether_bricks"),
+        ("minecraft:grass", 0, "minecraft:grass_block"),
+        ("minecraft:tallgrass", 1, "minecraft:short_grass"),
+        ("minecraft:banner", 15, "minecraft:white_banner"),
+        ("minecraft:banner", 0, "minecraft:black_banner"),
+        ("minecraft:reeds", 0, "minecraft:sugar_cane"),
+        ("minecraft:melon", 0, "minecraft:melon_slice"),
+        ("minecraft:melon_block", 0, "minecraft:melon"),
+        ("minecraft:speckled_melon", 0, "minecraft:glistering_melon_slice"),
+        ("minecraft:fish", 2, "minecraft:tropical_fish"),
+    ];
+    for (old_id, dmg, expected) in cases {
+        let mut st = make_1_12(old_id, dmg);
+        upgrade_item_stack_nbt(&mut st, 1343);
+        assert_eq!(st.get_str("id"), Some(expected), "failed flattening {old_id}:{dmg}");
+        assert!(st.get("Damage").is_none(), "Damage should be consumed for {old_id}");
+    }
+
+    // `spawn_egg` with `EntityTag.id` -> `minecraft:zombie_spawn_egg`
+    let mut egg = Tag::compound()
+        .with("id", Tag::String("minecraft:spawn_egg".into()))
+        .with("Count", Tag::Byte(1))
+        .with(
+            "tag",
+            Tag::compound().with("EntityTag", Tag::compound().with("id", Tag::String("minecraft:zombie".into()))),
+        );
+    upgrade_item_stack_nbt(&mut egg, 1343);
+    assert_eq!(egg.get_str("id"), Some("minecraft:zombie_spawn_egg"));
+
+    // 1.13-1.20 historical renames (`cactus_green`, `sign`, `grass` -> `short_grass`)
+    let mut dye = Tag::compound().with("id", Tag::String("minecraft:cactus_green".into())).with("Count", Tag::Byte(1));
+    upgrade_item_stack_nbt(&mut dye, 1631);
+    assert_eq!(dye.get_str("id"), Some("minecraft:green_dye"));
+
+    let mut sign = Tag::compound().with("id", Tag::String("minecraft:sign".into())).with("Count", Tag::Byte(1));
+    upgrade_item_stack_nbt(&mut sign, 1631);
+    assert_eq!(sign.get_str("id"), Some("minecraft:oak_sign"));
+
+    // 2. `CustomModelData: Int(42)` -> `components."minecraft:custom_model_data".floats: [42.0]`
+    let mut cmd_legacy = Tag::compound()
+        .with("id", Tag::String("minecraft:paper".into()))
+        .with("Count", Tag::Byte(1))
+        .with("tag", Tag::compound().with("CustomModelData", Tag::Int(42)));
+    upgrade_item_stack_nbt(&mut cmd_legacy, 3700);
+    assert_eq!(
+        cmd_legacy
+            .get_compound("components")
+            .and_then(|c| c.get_compound("minecraft:custom_model_data"))
+            .and_then(|cmd| cmd.get("floats")),
+        Some(&Tag::List(vec![Tag::Float(42.0)]))
+    );
+
+    let mut cmd_1_21_1 = Tag::compound()
+        .with("id", Tag::String("minecraft:paper".into()))
+        .with("count", Tag::Int(1))
+        .with("components", Tag::compound().with("minecraft:custom_model_data", Tag::Int(7)));
+    upgrade_item_stack_nbt(&mut cmd_1_21_1, 3955);
+    assert_eq!(
+        cmd_1_21_1
+            .get_compound("components")
+            .and_then(|c| c.get_compound("minecraft:custom_model_data"))
+            .and_then(|cmd| cmd.get("floats")),
+        Some(&Tag::List(vec![Tag::Float(7.0)]))
+    );
+
+    // 3. Player `ActiveEffects` + `Attributes` migration
+    let mut player = Tag::compound()
+        .with("DataVersion", Tag::Int(3465))
+        .with("Dimension", Tag::Int(-1))
+        .with(
+            "ActiveEffects",
+            Tag::List(vec![Tag::compound()
+                .with("Id", Tag::Byte(1))
+                .with("Amplifier", Tag::Byte(2))
+                .with("Duration", Tag::Int(600))
+                .with("Ambient", Tag::Byte(0))
+                .with("ShowParticles", Tag::Byte(1))
+                .with("ShowIcon", Tag::Byte(1))]),
+        )
+        .with(
+            "Attributes",
+            Tag::List(vec![Tag::compound()
+                .with("Name", Tag::String("generic.maxHealth".into()))
+                .with("Base", Tag::Double(24.0))]),
+        );
+    assert!(DataFixers::upgrade_player_nbt(&mut player));
+    assert_eq!(DataFixers::data_version(&player), DATA_VERSION_26_3);
+    assert_eq!(player.get_str("Dimension"), Some("minecraft:the_nether"));
+    assert!(player.get("ActiveEffects").is_none());
+    let fx = player.get_list("active_effects");
+    assert_eq!(fx.len(), 1);
+    assert_eq!(fx[0].get_str("id"), Some("minecraft:speed"));
+    assert_eq!(fx[0].get_int_or("duration", 0), 600);
+    assert_eq!(fx[0].get_byte_or("amplifier", -1), 2);
+    assert!(player.get("Attributes").is_none());
+    let attrs = player.get_list("attributes");
+    assert_eq!(attrs.len(), 1);
+    assert_eq!(attrs[0].get_str("id"), Some("minecraft:max_health"));
+    assert_eq!(attrs[0].get_double_or("base", 0.0), 24.0);
+
+    // 4. Pre-1.17 chunk-embedded `Entities` -> `entities/r.0.0.mca`
+    let dir = temp_world_dir("pre117-ents");
+    write_gz_nbt(
+        &dir.join("level.dat"),
+        &Tag::compound().with(
+            "Data",
+            Tag::compound()
+                .with("DataVersion", Tag::Int(2586))
+                .with("LevelName", Tag::String("Old116".into()))
+                .with("RandomSeed", Tag::Long(12345)),
+        ),
+    );
+    fs::create_dir_all(dir.join("region")).unwrap();
+    let chunk_1_16 = Tag::compound()
+        .with("DataVersion", Tag::Int(2586))
+        .with(
+            "Level",
+            Tag::compound()
+                .with("xPos", Tag::Int(0))
+                .with("zPos", Tag::Int(0))
+                .with("Status", Tag::String("full".into()))
+                .with(
+                    "Entities",
+                    Tag::List(vec![Tag::compound()
+                        .with("id", Tag::String("minecraft:zombie_pigman".into()))
+                        .with("Pos", Tag::List(vec![Tag::Double(1.0), Tag::Double(64.0), Tag::Double(1.0)]))]),
+                ),
+        );
+    let legacy_reg = AnvilStore::open_region_dir(dir.join("region"));
+    legacy_reg.save_raw_nbt(ChunkPos::new(0, 0), &chunk_1_16).unwrap();
+    legacy_reg.flush();
+    drop(legacy_reg);
+
+    let rep = FileFixerUpper::migrate_world_dir_if_needed(&dir)
+        .expect("migrate pre-1.17")
+        .expect("should migrate");
+    assert_eq!(rep.entity_chunks_upgraded, 1);
+
+    let region_after = AnvilStore::open_dim(&dir.to_string_lossy(), DimensionId::Overworld)
+        .load_raw_nbt(ChunkPos::new(0, 0))
+        .expect("chunk still exists");
+    assert!(region_after.get("Entities").is_none());
+    assert!(region_after.get_compound("Level").and_then(|l| l.get("Entities")).is_none());
+
+    let ent_chunk = AnvilStore::open_entities_dim(&dir.to_string_lossy(), DimensionId::Overworld)
+        .load_raw_nbt(ChunkPos::new(0, 0))
+        .expect("migrated entity chunk");
+    assert_eq!(DataFixers::data_version(&ent_chunk), DATA_VERSION_26_3);
+    assert_eq!(ent_chunk.get("Position"), Some(&Tag::IntArray(vec![0, 0])));
+    assert_eq!(ent_chunk.get_list("Entities")[0].get_str("id"), Some("minecraft:zombified_piglin"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

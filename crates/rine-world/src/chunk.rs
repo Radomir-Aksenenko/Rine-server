@@ -284,6 +284,7 @@ pub struct ChunkStructures {
 pub struct Chunk {
     pub pos: ChunkPos,
     pub dim: DimensionId,
+    pub min_y: i32,
     pub sections: Vec<Section>,
     /// Highest Y+1 of a motion-blocking block per column (x + z*16), as
     /// vanilla heightmap values (0 = nothing, value = y - min_y + 1).
@@ -349,10 +350,16 @@ impl Chunk {
     }
 
     pub fn new_for(pos: ChunkPos, dim: DimensionId) -> Self {
+        Self::new_with_bounds(pos, dim, dim.min_y(), dim.sections())
+    }
+
+    /// Creates an empty chunk with explicit vertical bounds `(min_y, n_sections)`.
+    pub fn new_with_bounds(pos: ChunkPos, dim: DimensionId, min_y: i32, n_sections: usize) -> Self {
         Self {
             pos,
             dim,
-            sections: vec![Section::default(); dim.sections()],
+            min_y,
+            sections: vec![Section::default(); n_sections.max(1)],
             motion_blocking: [0; 256],
             world_surface: [0; 256],
             motion_blocking_no_leaves: [0; 256],
@@ -371,7 +378,7 @@ impl Chunk {
             block_light_above: None,
             sky_light_below: None,
             sky_light_above: None,
-            sky_light_sources: [(dim.min_y() - 1) as i16; 256],
+            sky_light_sources: [(min_y - 1) as i16; 256],
             sky_sources_version: u64::MAX,
             blending_data: None,
             below_zero_retrogen: None,
@@ -388,22 +395,22 @@ impl Chunk {
 
     #[inline]
     pub fn min_y(&self) -> i32 {
-        self.dim.min_y()
+        self.min_y
     }
 
     #[inline]
     pub fn max_y(&self) -> i32 {
-        self.dim.max_y()
+        self.min_y + self.height() - 1
     }
 
     #[inline]
     pub fn height(&self) -> i32 {
-        self.dim.height()
+        (self.sections.len() as i32) * 16
     }
 
     #[inline]
     pub fn min_section_y(&self) -> i32 {
-        self.dim.min_section_y()
+        self.min_y >> 4
     }
 
     /// Local x/z in 0..16, world y in min_y..=max_y.
@@ -570,11 +577,39 @@ impl Chunk {
         bmap: &[u8],
         qh: usize,
     ) -> Self {
+        Self::from_worldgen_blocks_with_bounds(
+            pos,
+            dim,
+            dim.min_y(),
+            dim.sections(),
+            raw_min_y,
+            raw_blocks,
+            pal,
+            raw_biomes,
+            bmap,
+            qh,
+        )
+    }
+
+    /// Builds a chunk directly from `rine-worldgen` flat buffers with explicit chunk bounds `(chunk_min_y, n_sec)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_worldgen_blocks_with_bounds(
+        pos: ChunkPos,
+        dim: DimensionId,
+        chunk_min_y: i32,
+        n_sec: usize,
+        raw_min_y: i32,
+        raw_blocks: &[u16],
+        pal: &[u16],
+        raw_biomes: &[u16],
+        bmap: &[u8],
+        qh: usize,
+    ) -> Self {
         let b = &rine_data::get().blocks;
         let fl = rine_data::blocks::flag::WATER | rine_data::blocks::flag::LAVA;
         let rt = rine_data::blocks::flag::RANDOM_TICK;
-        let n_sec = dim.sections();
-        let sec_offset = (raw_min_y - dim.min_y()) >> 4;
+        let n_sec = n_sec.max(1);
+        let sec_offset = (raw_min_y - chunk_min_y) >> 4;
         let raw_n_sec = raw_blocks.len() / 4096;
         let mut sections = Vec::with_capacity(n_sec);
         let mut top_non_air_sy: Option<usize> = None;
@@ -629,6 +664,7 @@ impl Chunk {
         let mut chunk = Self {
             pos,
             dim,
+            min_y: chunk_min_y,
             sections,
             motion_blocking: [0; 256],
             world_surface: [0; 256],
@@ -648,7 +684,7 @@ impl Chunk {
             block_light_above: None,
             sky_light_below: None,
             sky_light_above: None,
-            sky_light_sources: [(dim.min_y() - 1) as i16; 256],
+            sky_light_sources: [(chunk_min_y - 1) as i16; 256],
             sky_sources_version: u64::MAX,
             blending_data: None,
             below_zero_retrogen: None,
@@ -656,7 +692,7 @@ impl Chunk {
             upgrade_data: None,
         };
         if let Some(top_sy) = top_non_air_sy {
-            let top_y = dim.min_y() + (top_sy as i32) * 16 + 15;
+            let top_y = chunk_min_y + (top_sy as i32) * 16 + 15;
             for lz in 0..16 {
                 for lx in 0..16 {
                     chunk.recalc_column_from(lx, lz, top_y);

@@ -31,16 +31,14 @@ pub trait EffectHost {
     fn rule_int(&self, name: &str) -> i32;
     fn is_invulnerable(&self, eid: i32) -> bool;
     fn register_meta(&mut self, eid: i32);
-    fn world_block(&self, x: i32, y: i32, z: i32) -> u16;
     fn set_block(&mut self, pos: BlockPos, st: u16);
-    fn send_level_event_chunk(&mut self, ev: i32, pos: BlockPos, data: i32);
     fn broadcast_entity_damage(&mut self, eid: i32, cause: &str, attacker_eid: Option<i32>);
     fn on_entity_death(&mut self, _eid: i32, _ty: u16) {}
     fn player_slot_of(&self, eid: i32) -> Option<usize>;
     fn player_count(&self) -> usize;
     fn player_pos_if_vulnerable(&self, slot: usize) -> Option<[f64; 3]>;
     fn player_pose_if_alive(&self, slot: usize) -> Option<([f64; 3], f32, f32)>;
-    fn player_info_for_potion(&self, slot: usize) -> Option<(i32, [f64; 3], bool)>;
+    fn player_info_for_potion(&self, slot: usize) -> Option<(i32, rine_world::DimensionId, [f64; 3], bool)>;
     fn player_uuid(&self, slot: usize) -> Option<Uuid>;
     fn extinguish_player(&mut self, slot: usize);
     fn heal_player(&mut self, slot: usize, amt: f32);
@@ -58,7 +56,6 @@ pub trait EffectHost {
     fn damage_player_from_thorns(&mut self, slot: usize, dmg: f32, source_eid: i32, source_pos: [f64; 3]);
     fn trigger_player_thorns(&mut self, victim_slot: usize, attacker_eid: i32);
     fn ignite_player_from_attack(&mut self, slot: usize, fire_aspect_lvl: u8);
-    fn spawn_mob_at(&mut self, ty: u16, pos: [f64; 3]) -> i32;
     fn hurt_mob_idx(&mut self, midx: usize, dmg: f32, cause: &'static str, owner_eid: i32, from_pos: Option<[f64; 3]>) -> bool;
     fn hurt_mob_eid(&mut self, eid: i32, dmg: f32, cause: &'static str, attacker_eid: Option<i32>, from_pos: Option<[f64; 3]>);
     fn process_blasts(&mut self, blasts: Vec<[f64; 3]>);
@@ -83,6 +80,10 @@ pub trait EffectHost {
     fn apply_lightning_strike_blocks(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], initial_strike: bool, visual_only: bool, fire_sources: Option<usize>, seed: u64);
     fn ignite_player_lightning(&mut self, slot: usize);
     fn player_pos_in_dim_if_vulnerable(&self, slot: usize, dim: rine_world::DimensionId) -> Option<[f64; 3]>;
+    #[inline]
+    fn player_dim(&self, _slot: usize) -> Option<rine_world::DimensionId> {
+        None
+    }
     fn spawn_lightning_bolt(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], visual_only: bool) -> i32;
     fn spawn_mob_in_dim(&mut self, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3]) -> i32;
     fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, target_ty: u16, kind: crate::game::projectile::ArrowKind, dmg: f32);

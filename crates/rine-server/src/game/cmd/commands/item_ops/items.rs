@@ -52,9 +52,9 @@ fn rnd(g: &Game, salt: u64) -> f64 {
 
 /// `Player.playSound(ITEM_PICKUP)` at the player's position.
 fn pickup_sound(g: &mut Game, slot: usize, k: u64) {
-    let Some(pos) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.pos) else { return };
+    let Some((dim, pos)) = g.players.get(slot).and_then(|p| p.as_ref()).map(|p| (p.dim, p.pos)) else { return };
     let pitch = ((rnd(g, k) as f32 - rnd(g, k + 1) as f32) * 0.7 + 1.0) * 2.0;
-    track::sound_near(g, "minecraft:entity.item.pickup", SOUND_PLAYERS, pos, 0.2, pitch, None);
+    track::sound_near_dim(g, dim, "minecraft:entity.item.pickup", SOUND_PLAYERS, pos, 0.2, pitch, None);
 }
 
 /// `createItemStackToDrop(stack, false, false)` followed by

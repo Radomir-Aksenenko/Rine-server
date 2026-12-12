@@ -79,7 +79,7 @@ pub enum EffectKind {
     Resistance,
     FireResistance,
     WaterBreathing,
-    Invisibility,
+    Invisibility, Blindness,
     Hunger,
     Poison,
     Wither,
@@ -92,11 +92,8 @@ pub enum EffectKind {
     SlowFalling,
     ConduitPower,
     BreathOfTheNautilus,
-    InstantHealth,
-    InstantDamage,
-    BadOmen,
-    RaidOmen,
-    TrialOmen,
+    InstantHealth, InstantDamage,
+    BadOmen, RaidOmen, TrialOmen,
 }
 
 impl EffectKind {
@@ -115,6 +112,7 @@ impl EffectKind {
             "fire_resistance" => Self::FireResistance,
             "water_breathing" => Self::WaterBreathing,
             "invisibility" => Self::Invisibility,
+            "blindness" => Self::Blindness,
             "hunger" => Self::Hunger,
             "poison" => Self::Poison,
             "wither" => Self::Wither,

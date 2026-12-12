@@ -842,6 +842,7 @@ pub fn within_edit_range(eye: [f64; 3], pos: BlockPos, creative: bool) -> bool {
     d2 < range * range
 }
 
+static ACTIVE_EDITORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static EDITORS: Mutex<Editors> = Mutex::new(Editors(Vec::new()));
 
 fn editors() -> MutexGuard<'static, Editors> {
@@ -854,6 +855,9 @@ fn chunk_pos(p: BlockPos) -> ChunkPos {
 
 /// The editor of a sign if that player is still online and in range.
 fn editor_of(g: &Game, dim: rine_world::DimensionId, pos: BlockPos) -> Option<Uuid> {
+    if ACTIVE_EDITORS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return None;
+    }
     let u = editors().get_in(dim, pos)?;
     let p = g.players.iter().flatten().find(|p| p.uuid == u && p.dim == dim)?;
     within_edit_range(p.eye(), pos, p.gamemode == 1).then_some(u)
@@ -862,13 +866,18 @@ fn editor_of(g: &Game, dim: rine_world::DimensionId, pos: BlockPos) -> Option<Uu
 /// Drops editors whose player left, walked away, or whose sign is gone.
 /// Runs once per game tick across all dimensions.
 pub fn tick(g: &Game) {
-    editors().retain_in(|dim, pos, uuid| {
+    if ACTIVE_EDITORS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut ed = editors();
+    ed.retain_in(|dim, pos, uuid| {
         kind(g.dim_world(dim).get_block(pos.x, pos.y, pos.z)).is_some()
             && g.players
                 .iter()
                 .flatten()
                 .any(|p| p.uuid == uuid && p.dim == dim && within_edit_range(p.eye(), pos, p.gamemode == 1))
     });
+    ACTIVE_EDITORS.store(ed.0.len(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Client-facing snapshot of the sign at `pos` for `UseCtx::sign`.
@@ -914,7 +923,11 @@ pub fn open_editor(g: &mut Game, slot: usize, pos: BlockPos, front: bool) {
     let Some((dim, uuid)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.uuid)) else { return };
     let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     let Some(p) = g.player(slot) else { return };
-    editors().open_in(dim, pos, uuid);
+    {
+        let mut ed = editors();
+        ed.open_in(dim, pos, uuid);
+        ACTIVE_EDITORS.store(ed.0.len(), std::sync::atomic::Ordering::Relaxed);
+    }
     p.send(crate::out::block_update(pos, st));
     p.send(packet(C_OPEN_SIGN_EDITOR, |b| {
         b.w_i64(pos.pack());
@@ -1005,7 +1018,11 @@ pub fn handle_update(g: &mut Game, slot: usize, pos: BlockPos, lines: Vec<String
             }
             ch.chunk.dirty = true;
         }
-        editors().close_in(dim, pos);
+        {
+            let mut ed = editors();
+            ed.close_in(dim, pos);
+            ACTIVE_EDITORS.store(ed.0.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         broadcast_sign(g, dim, pos, type_id, &nbt);
     }
     // A rejected update only logs in vanilla (`LOGGER.warn`); the CraftBukkit

@@ -309,7 +309,7 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
             p.send(pk);
         }
         g.award_stat(slot, crate::stats::StatKey::used(empty_id), 1);
-        super::track::sound_near(g, "minecraft:ui.cartography_table.take_result", 7, pos, 1.0, 1.0, None);
+        super::track::sound_near_dim(g, dim, "minecraft:ui.cartography_table.take_result", 7, pos, 1.0, 1.0, None);
         super::track::equipment_changed(g, slot);
         if let Some(drop_stack) = overflow {
             super::entity::drop_from_player(g, slot, drop_stack, false);
@@ -404,7 +404,7 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
                     wear += 1;
                 }
                 let sp = if i == 0 { 1.0 } else { 1.0 / (super::entity::rand_f64(seed ^ (i as u64)) as f32 * 0.5 + 1.8) + if (i & 1) == 1 { 0.63 } else { 0.43 } };
-                super::track::sound_near(g, "minecraft:item.crossbow.shoot", SOUND_PLAYERS, eye, 1.0, sp, None);
+                super::track::sound_near_dim(g, pdim, "minecraft:item.crossbow.shoot", SOUND_PLAYERS, eye, 1.0, sp, None);
             }
             super::durability::wear(g, slot, inv_slot, wear.max(1));
             g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
@@ -455,9 +455,12 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
             if !creative { shrink_slot(p, inv_slot); }
         }
         let v = super::projectile::shoot_from_rotation(yaw, pitch, 0.0, 1.5, 1.0, vel, on_ground, seed);
-        super::entity_data::spawn_hurting_proj(&mut g.entities, &mut g.next_eid, super::projectile::HurtingProjKind::WindCharge, eid, eye, v);
+        let proj_eid = super::entity_data::spawn_hurting_proj(&mut g.entities, &mut g.next_eid, super::projectile::HurtingProjKind::WindCharge, eid, eye, v);
+        if let Some(si) = g.entities.slot_of(proj_eid) {
+            g.entities.list[si].dim = pdim;
+        }
         let sp = 0.4 / (super::entity::rand_f64(seed) as f32 * 0.4 + 0.8);
-        super::track::sound_near(g, "minecraft:entity.wind_charge.throw", SOUND_NEUTRAL, eye, 0.5, sp, None);
+        super::track::sound_near_dim(g, pdim, "minecraft:entity.wind_charge.throw", SOUND_NEUTRAL, eye, 0.5, sp, None);
         if !creative { super::track::equipment_changed(g, slot); }
         return;
     }
@@ -497,9 +500,12 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
             }
         }
         let meta_stack = send_meta_item.then(|| stack.with_count(1));
-        super::entity_data::spawn_throwable_with(&mut g.entities, &mut g.next_eid, tkind, eid, eye, yaw, pitch, roll, speed, vel, on_ground, meta_stack.as_ref(), seed);
+        let proj_eid = super::entity_data::spawn_throwable_with(&mut g.entities, &mut g.next_eid, tkind, eid, eye, yaw, pitch, roll, speed, vel, on_ground, meta_stack.as_ref(), seed);
+        if let Some(si) = g.entities.slot_of(proj_eid) {
+            g.entities.list[si].dim = pdim;
+        }
         let sp = 0.4 / (super::entity::rand_f64(seed) as f32 * 0.4 + 0.8);
-        super::track::sound_near(g, sound, SOUND_NEUTRAL, eye, 0.5, sp, None);
+        super::track::sound_near_dim(g, pdim, sound, SOUND_NEUTRAL, eye, 0.5, sp, None);
         if !creative { super::track::equipment_changed(g, slot); }
         return;
     }
@@ -550,14 +556,14 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
             } else if hooked_ty.is_some() {
                 g.check_fishing_ctx_advancements(slot, &stack, &Stack::EMPTY, hooked_ty);
             }
-            super::track::sound_near(g, "minecraft:entity.fishing_bobber.retrieve", SOUND_NEUTRAL, pos, 1.0, sp, None);
+            super::track::sound_near_dim(g, pdim, "minecraft:entity.fishing_bobber.retrieve", SOUND_NEUTRAL, pos, 1.0, sp, None);
         } else {
             let luck = crate::item_use::enchantment_level(&stack, "luck_of_the_sea");
             let lure_speed = (crate::item_use::enchantment_level(&stack, "lure") as u16).saturating_mul(100);
             let beid = super::entity_data::spawn_fishing_bobber(&mut g.entities, &mut g.next_eid, eid, pdim, pos, eye[1], yaw, pitch, luck, lure_speed, seed);
             if let Some(p) = g.player(slot) { p.fishing_bobber = Some(beid); }
             g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
-            super::track::sound_near(g, "minecraft:entity.fishing_bobber.throw", SOUND_NEUTRAL, pos, 0.5, sp, None);
+            super::track::sound_near_dim(g, pdim, "minecraft:entity.fishing_bobber.throw", SOUND_NEUTRAL, pos, 0.5, sp, None);
         }
         return;
     }
@@ -568,7 +574,7 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
         set_living_flags(g, slot, f);
         g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
         g.check_using_item_advancements(slot, &stack);
-        super::track::sound_near(g, "minecraft:item.spyglass.use", SOUND_PLAYERS, eye, 1.0, 1.0, None);
+        super::track::sound_near_dim(g, pdim, "minecraft:item.spyglass.use", SOUND_PLAYERS, eye, 1.0, 1.0, None);
         return;
     }
     if ukind == Uk::GoatHorn {
@@ -580,7 +586,7 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
         let f = begin_use(slot, eid, ActiveUse { kind: UseKind::GoatHorn, inv_slot, item: stack.item, off_hand, start: now, ticks: cd });
         set_living_flags(g, slot, f);
         g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
-        super::track::sound_near(g, sound, 2, eye, vol, 1.0, None);
+        super::track::sound_near_dim(g, pdim, sound, 2, eye, vol, 1.0, None);
         let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
         super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::InstrumentPlay, pos, ev_ctx);
         return;
@@ -588,10 +594,10 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
 
     // Glass Bottle water fill (`BottleItem.use`)
     if ukind == Uk::GlassBottle {
-        if let Some((bp, _, st)) = raycast_any(&g.world, eye, yaw, pitch, if creative { 5.0 } else { 4.5 }) {
+        if let Some((bp, _, st)) = raycast_any(g.dim_world(pdim), eye, yaw, pitch, if creative { 5.0 } else { 4.5 }) {
             if rine_data::get().blocks.has(st, rine_data::blocks::flag::WATER) {
                 g.give_or_drop_slot(slot, inv_slot, crate::item_use::water_potion_stack());
-                super::track::sound_near(g, "minecraft:item.bottle.fill", SOUND_NEUTRAL, eye, 1.0, 1.0, None);
+                super::track::sound_near_dim(g, pdim, "minecraft:item.bottle.fill", SOUND_NEUTRAL, eye, 1.0, 1.0, None);
                 let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, Some(st));
                 super::blocks::sculk::emit_block_event(g, pdim, super::blocks::sculk::GameEvent::FluidPickup, bp, ev_ctx);
             }
@@ -601,10 +607,11 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
 
     // Boat / Raft placement (`BoatItem.use`)
     if let Uk::Boat(boat_ty) = ukind {
-        if let Some((bp, hit, _)) = raycast_any(&g.world, eye, yaw, pitch, 5.0) {
+        if let Some((bp, hit, _)) = raycast_any(g.dim_world(pdim), eye, yaw, pitch, 5.0) {
             let spawn_pos = [hit[0], hit[1].ceil().min(bp.y as f64 + 1.0), hit[2]];
             let new_eid = g.alloc_eid();
             let mut e = super::entity::Ent::new(new_eid, uuid::Uuid::new_v4(), boat_ty, super::entity_data::other_kind(boat_ty), spawn_pos, [0.0; 3]);
+            e.dim = pdim;
             e.rot = [yaw, 0.0];
             e.sent_pos = spawn_pos;
             g.entities.spawn(e);
@@ -726,7 +733,7 @@ pub fn use_item(g: &mut Game, slot: usize, hand: i32, seq: i32) {
         if swapped {
             g.award_stat(slot, crate::stats::StatKey::used(stack.item), 1);
             if !drop_old.is_empty() { super::entity::drop_from_player(g, slot, drop_old, false); }
-            super::track::sound_near(g, &eq_sound, SOUND_PLAYERS, eye, 1.0, 1.0, None);
+            super::track::sound_near_dim(g, pdim, &eq_sound, SOUND_PLAYERS, eye, 1.0, 1.0, None);
             super::track::equipment_changed(g, slot);
             let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
             super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::Equip, pos, ev_ctx);
@@ -774,8 +781,8 @@ pub fn release_use_item(g: &mut Game, slot: usize) {
         return;
     }
     if u.kind == UseKind::Spyglass {
-        if let Some(eye) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.eye()) {
-            super::track::sound_near(g, "minecraft:item.spyglass.stop_using", SOUND_PLAYERS, eye, 1.0, 1.0, None);
+        if let Some((dim, eye)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.eye())) {
+            super::track::sound_near_dim(g, dim, "minecraft:item.spyglass.stop_using", SOUND_PLAYERS, eye, 1.0, 1.0, None);
         }
         return;
     }
@@ -808,7 +815,7 @@ pub fn release_use_item(g: &mut Game, slot: usize) {
                 2 => "minecraft:item.trident.riptide_2",
                 _ => "minecraft:item.trident.riptide_3",
             };
-            super::track::sound_near(g, snd, SOUND_PLAYERS, eye, 1.0, 1.0, None);
+            super::track::sound_near_dim(g, dim, snd, SOUND_PLAYERS, eye, 1.0, 1.0, None);
             return;
         }
         let pdim = g.players.get(slot).and_then(|o| o.as_ref()).map_or(rine_world::DimensionId::Overworld, |p| p.dim);
@@ -848,7 +855,7 @@ pub fn release_use_item(g: &mut Game, slot: usize) {
             if let Some(p) = g.player(slot) { shrink_slot(p, u.inv_slot); }
             super::track::equipment_changed(g, slot);
         }
-        super::track::sound_near(g, "minecraft:item.trident.throw", SOUND_PLAYERS, eye, 1.0, 1.0, None);
+        super::track::sound_near_dim(g, pdim, "minecraft:item.trident.throw", SOUND_PLAYERS, eye, 1.0, 1.0, None);
         let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
         super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::ProjectileShoot, pos, ev_ctx);
         return;
@@ -922,7 +929,7 @@ pub fn release_use_item(g: &mut Game, slot: usize) {
         }
         super::durability::wear(g, slot, u.inv_slot, 1);
         let snd_pitch = 1.0 / (super::entity::rand_f64(seed) as f32 * 0.4 + 1.2) + power * 0.5;
-        super::track::sound_near(g, "minecraft:entity.arrow.shoot", SOUND_PLAYERS, eye, 1.0, snd_pitch, None);
+        super::track::sound_near_dim(g, pdim, "minecraft:entity.arrow.shoot", SOUND_PLAYERS, eye, 1.0, snd_pitch, None);
         let ev_ctx = super::blocks::sculk::EventContext::from_player(g, slot, None);
         super::blocks::sculk::emit_game_event(g, pdim, super::blocks::sculk::GameEvent::ProjectileShoot, eye, ev_ctx);
     }
@@ -1284,7 +1291,7 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
     }
 
     if let Some(snd) = xbow_sound {
-        super::track::sound_near(g, snd, SOUND_PLAYERS, pos, 0.5, 1.0, None);
+        super::track::sound_near_dim(g, dim, snd, SOUND_PLAYERS, pos, 0.5, 1.0, None);
     }
     if let Some(xslot) = xbow_finish {
         let ammo = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| {
@@ -1330,7 +1337,7 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
                 p.send(out::container_slot(0, sid, xslot as i16, &cur));
             }
             let pitch_snd = 1.0 / (super::entity::rand_f64(now ^ (eid as u64)) as f32 * 0.5 + 1.0) + 0.2;
-            super::track::sound_near(g, "minecraft:item.crossbow.loading_end", SOUND_PLAYERS, pos, 1.0, pitch_snd, None);
+            super::track::sound_near_dim(g, dim, "minecraft:item.crossbow.loading_end", SOUND_PLAYERS, pos, 1.0, pitch_snd, None);
             super::track::equipment_changed(g, slot);
         }
         st.using = None;
@@ -1352,8 +1359,8 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
             let p1 = 0.8 + super::entity::rand_f64(seed) as f32 * 0.4;
             let p2 = 0.8 + super::entity::rand_f64(seed ^ 1) as f32 * 0.4;
             super::entity::drop_from_player(g, slot, item, true);
-            super::track::sound_near(g, "minecraft:item.bundle.remove_one", SOUND_PLAYERS, pos, 0.8, p1, Some(slot));
-            super::track::sound_near(g, "minecraft:item.bundle.drop_contents", SOUND_PLAYERS, pos, 0.8, p2, None);
+            super::track::sound_near_dim(g, dim, "minecraft:item.bundle.remove_one", SOUND_PLAYERS, pos, 0.8, p1, Some(slot));
+            super::track::sound_near_dim(g, dim, "minecraft:item.bundle.drop_contents", SOUND_PLAYERS, pos, 0.8, p2, None);
             super::track::equipment_changed(g, slot);
         }
     }
@@ -1369,7 +1376,7 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
         st.using = None;
         set_living_flags(g, slot, 0);
         if finish_spyglass {
-            super::track::sound_near(g, "minecraft:item.spyglass.stop_using", SOUND_PLAYERS, pos, 1.0, 1.0, None);
+            super::track::sound_near_dim(g, dim, "minecraft:item.spyglass.stop_using", SOUND_PLAYERS, pos, 1.0, 1.0, None);
         }
     }
     if finish_consume {
@@ -1574,7 +1581,7 @@ fn tick_player(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
             }
         }
         if extinguished_in_snow {
-            super::track::sound_near(g, "minecraft:entity.generic.extinguish_fire", SOUND_PLAYERS, pos, 0.7, 1.6, None);
+            super::track::sound_near_dim(g, dim, "minecraft:entity.generic.extinguish_fire", SOUND_PLAYERS, pos, 0.7, 1.6, None);
         }
         if fire_flag_changed {
             super::track::flags_changed(g, slot);
@@ -1770,11 +1777,6 @@ fn complete_meal(g: &mut Game, slot: usize, st: &mut PlayerSurvival) {
     }
 }
 
-/// `Player.canCriticalAttack` terrain part (Overworld wrapper for backwards compatibility).
-pub fn crit_terrain_ok(g: &Game, pos: [f64; 3], eye: [f64; 3]) -> bool {
-    crit_terrain_ok_in(g, rine_world::DimensionId::Overworld, pos, eye)
-}
-
 /// `Player.canCriticalAttack` terrain part in `dim`: not in water, not on a climbable block.
 pub fn crit_terrain_ok_in(g: &Game, dim: rine_world::DimensionId, pos: [f64; 3], eye: [f64; 3]) -> bool {
     let probe = probe_at(g, dim, pos, eye);
@@ -1832,7 +1834,7 @@ fn land(g: &mut Game, slot: usize, dim: rine_world::DimensionId, fall: f64, pos:
         }
         LandKind::Slime => {}
         LandKind::Honey => {
-            super::track::sound_near(g, HONEY_SLIDE, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
+            super::track::sound_near_dim(g, dim, HONEY_SLIDE, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
             if let Some(eid) = g.player(slot).map(|p| p.eid) {
                 let pkt = super::out::entity_event(eid, 54);
                 let f = super::out::frame(pkt.clone());
@@ -1843,7 +1845,7 @@ fn land(g: &mut Game, slot: usize, dim: rine_world::DimensionId, fall: f64, pos:
         }
         LandKind::PowderSnow if fall >= 4.0 => {
             let sound = if fall < 7.0 { SMALL_FALL } else { BIG_FALL };
-            super::track::sound_near(g, sound, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
+            super::track::sound_near_dim(g, dim, sound, SOUND_NEUTRAL, pos, 1.0, 1.0, None);
         }
         LandKind::PowderSnow => {}
         LandKind::HalfFall => { cause_fall(g, slot, fall * 0.5, 1.0); }
@@ -1858,7 +1860,16 @@ fn land(g: &mut Game, slot: usize, dim: rine_world::DimensionId, fall: f64, pos:
                     static DIRT_ST: OnceLock<u16> = OnceLock::new();
                     let dirt = *DIRT_ST.get_or_init(|| rine_data::get().blocks.default_state("dirt"));
                     let bp = rine_protocol::BlockPos::new(bx, y, bz);
-                    if dim == rine_world::DimensionId::Overworld { super::redstone::set_block(g, bp, dirt); } else { g.dim_world_mut(dim).set_block(bp, dirt); }
+                    super::redstone::with_engine_dim(g, dim, None, |rs, l| {
+                        super::redstone::engine::set_block(
+                            rs,
+                            l,
+                            bp,
+                            dirt,
+                            super::redstone::core::fl::ALL,
+                            super::redstone::core::UPDATE_LIMIT,
+                        );
+                    });
                 }
             }
         }
@@ -1902,7 +1913,7 @@ fn cause_fall_with(g: &mut Game, slot: usize, distance: f64, modifier: f32, caus
     if dmg <= 0 || !interact::damage(g, slot, dmg as f32, cause) { return false; }
     reset_current_impulse_context(slot, eid);
     let Some(at) = g.player(slot).map(|p| p.pos) else { return true };
-    super::track::sound_near(g, if dmg > 4 { BIG_FALL } else { SMALL_FALL }, SOUND_NEUTRAL, at, 1.0, 1.0, None);
+    super::track::sound_near_dim(g, dim, if dmg > 4 { BIG_FALL } else { SMALL_FALL }, SOUND_NEUTRAL, at, 1.0, 1.0, None);
     true
 }
 

@@ -36,6 +36,7 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 | Фаза 0.2 (стабилизация CI) | 2026-12-06 | **71** (0 новых) | 5 (24 модуля) | 3 (1657 эл.) | 50 | 6 | 3 | 4 |
 | Фаза 3.3 (Волна 2.1 redstone) | 2026-12-06 | **69** (-2) | **4** (-1) | 3 (1656 эл.) | 50 | 6 | 3 | **3** (-1) |
 | Волна 2.2 (`cmd` слои) | 2026-12-11 | **69** (6 -> 2 мод. в `cmd`) | 4 | 3 (1656 эл.) | 50 | 6 | 3 | 3 |
+| Волна 2.3 (`place`, `durability`, `plugins`, `cmd`) | 2026-12-12 | **69** (115 -> 113 мод. в `Game` tangle) | 4 | 3 (**1651** эл., -5) | 50 | 6 | 3 | 3 |
 
 ### Волна 1 (2026-11-29): базовые слои и чистые границы (-29 диагностик)
 
@@ -121,7 +122,16 @@ deslop-please --lang rust --update-allow .deslop-please.allow
   ДО:     {cmdblock, commands, exec, feedback, select, source} (6-модульный цикл)
   ПОСЛЕ:  source ◀── cmdblock ◀── feedback ◀── exec ◀── {commands ◀──▶ select}
   ```
-  `Callback`, `text_from_tag` и форматирование имён (`player_display_name`, `entity_names`, `display_name`) перенесены на базовый слой `cmd::source`; состояние `cmdblock::State` вынесено из `commands::States` в `Game::cmdblock`. Из цикла выведены 4 модуля (`source`, `cmdblock`, `feedback`, `exec`), остался только 2-модульный цикл `commands <-> select`. `.deslop-please.allow` сужен (`--update-allow`).
+  `Callback`, `text_from_tag` и форматирование имён (`player_display_name`, `entity_names`, `display_name`) перенесены на базовый слой `cmd::source`; состояние `cmdblock::State` вынесено из `commands::States` в `Game::cmdblock`. Из цикла выведены 4 модуля (`source`, `cmdblock`, `feedback`, `exec`), а чтения состояния из `select` инвертированы через zero-cost статический трейт `SelectQuery`. `.deslop-please.allow` сужен (`--update-allow`).
+- **Волна 2.3 (2026-12-12): инверсия `durability`, `place`, `cmd` и углубление `plugins` (`Game` tangle 1656 -> 1651, 115 -> 113 модулей)**:
+  ```text
+  ДО:     {durability, place} ◀──(Game, entity, redstone, track, blocks, fluids, world)──▶ Game
+          plugins::{post, check, tab_complete}(&Game) ◀──▶ Game
+  ПОСЛЕ:  track (impl DurabilityHost, PlaceWorld, PlaceHost for Game) ──▶ {durability, place} (чистые leaf-слои)
+          {handle, interact, cmd, mod} ──(Option<&PluginHost>)──▶ plugins::emit (без зависимости от Game)
+  ```
+  - `durability` и `place` переведены на zero-cost статические трейты `DurabilityHost`, `PlaceWorld`, `PlaceHost` (`#[inline]`), полностью выведены из `Game` tangle (-2 модуля в SCC: 115 -> 113); удалён глобальный callback `BE_LOOKUP` в `cmd::commands::misc::compute` в пользу `SelectQuery::sq_block_entity_nbt_in`.
+  - `plugins` углублён выделением `plugins/emit.rs` (чистый leaf-слой на `Option<&PluginHost>` для `post`, `check`, `tab_complete` и всех `emit_*`) и узких доменных обработчиков действий без `&mut Game`; хелперы мульти-измерений в `cmd` переведены с `&Game` на `&World`/`&mut World`, а синхронизация кастомных рецептов перенесена в `RecipeState`. Baseline `.deslop-please.allow` сужен (`--update-allow`).
 
 ### Волна 3: `rine-worldgen` (циклы, tangle и утечки `Region`/`VegTable`)
 

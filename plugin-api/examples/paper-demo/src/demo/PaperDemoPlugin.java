@@ -11,6 +11,7 @@ import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.World;
+import org.bukkit.Tag;
 import org.bukkit.block.Biome;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
@@ -20,6 +21,7 @@ import org.bukkit.boss.BossBar;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
+import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Monster;
 import org.bukkit.entity.Player;
@@ -33,10 +35,13 @@ import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Scoreboard;
 import org.bukkit.scoreboard.Team;
@@ -61,6 +66,25 @@ public final class PaperDemoPlugin extends JavaPlugin implements Listener, Comma
         getServer().getMessenger().registerIncomingPluginChannel(this, "voicechat:secret", (channel, player, msg) -> {
             player.sendPluginMessage(this, channel, msg);
         });
+        // Exercise SLF4J, registries, tags, ItemStack/ItemMeta, Paper schedulers & Inventory APIs
+        getSLF4JLogger().info("PaperDemo enabled: sharp={}, speed={}, oakLogTagged={}",
+            Enchantment.SHARPNESS.getKey(), PotionEffectType.SPEED.getKey(), Tag.LOGS.isTagged(Material.OAK_LOG));
+        ItemStack empty = ItemStack.empty();
+        ItemStack diamond = new ItemStack(Material.DIAMOND);
+        ItemMeta diamondMeta = diamond.getItemMeta();
+        if (diamondMeta != null) {
+            diamondMeta.displayName(Component.text("Shiny Diamond"));
+            diamond.setItemMeta(diamondMeta);
+        }
+        Bukkit.getGlobalRegionScheduler().run(this, task -> {
+            if (!empty.isEmpty()) {
+                getSLF4JLogger().warn("Expected empty ItemStack");
+            }
+        });
+        Bukkit.getAsyncScheduler().runNow(this, task ->
+            getSLF4JLogger().debug("AsyncScheduler task executed for {}", getName()));
+        Inventory startupGui = Bukkit.createInventory(null, 9, Component.text("StartupGUI"));
+        startupGui.setItem(0, diamond);
     }
 
     @EventHandler
@@ -176,7 +200,23 @@ public final class PaperDemoPlugin extends JavaPlugin implements Listener, Comma
             boolean ok5b = off != null && !off.isOnline() && vip
                 && bd.getMaterial() == Material.OAK_STAIRS
                 && "gold".equals(pdcVal) && invOk && sbOk && worldOk && entOk && gsitOk;
-            p.sendMessage(Component.text("Balance=" + bal + ", Block=" + b.getType().name() + ", API5B=" + ok5b));
+            ItemStack emptyStack = ItemStack.empty();
+            ItemStack enchantedSword = new ItemStack(Material.DIAMOND_SWORD, 1);
+            enchantedSword.addUnsafeEnchantment(Enchantment.SHARPNESS, 5);
+            ItemMeta swordMeta = enchantedSword.getItemMeta();
+            Inventory gui = Bukkit.createInventory(p, 9, Component.text("DemoGUI"));
+            gui.setItem(0, enchantedSword);
+            boolean bridgeOk = emptyStack.isEmpty()
+                && swordMeta != null
+                && Enchantment.SHARPNESS.getKey().getKey().equals("sharpness")
+                && PotionEffectType.SPEED.getKey().getKey().equals("speed")
+                && Tag.LOGS.isTagged(Material.OAK_LOG)
+                && Bukkit.getGlobalRegionScheduler() != null
+                && Bukkit.getAsyncScheduler() != null
+                && getSLF4JLogger() != null
+                && gui.getSize() == 9
+                && gui.getItem(0) != null;
+            p.sendMessage(Component.text("Balance=" + bal + ", Block=" + b.getType().name() + ", API5B=" + ok5b + ", Bridge=" + bridgeOk));
         }
         getServer().getScheduler().runTaskLater(this, () ->
             Bukkit.broadcast(Component.text("ScheduledTaskRan")), 1L);

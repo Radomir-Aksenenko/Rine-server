@@ -44,8 +44,9 @@ impl ComputeCtx {
             ContextKind::Block => {
                 let pos = x.block_pos("computePos")?;
                 let dim = x.src.dim_id();
-                let state = x.g.dim_world(dim).get_block(pos[0], pos[1], pos[2]);
-                let be = crate::game::cmd::commands::data::block_entity_nbt_in(x.g, dim, pos);
+                let w = x.g.world_by_key(x.src.dim).unwrap_or_else(|| x.g.dim_world(dim));
+                let state = w.get_block(pos[0], pos[1], pos[2]);
+                let be = crate::game::cmd::block_entity_full_nbt(w, DimensionId::from_key(x.src.dim), pos);
                 (x.src.entity, Some((dim, pos, state, be)))
             }
             ContextKind::Entity => (Some(x.entity("computeTarget")?), None),
@@ -247,16 +248,22 @@ fn eval_provider(g: &Game, c: &mut ComputeCtx, tag: &Tag, int_mode: bool, depth:
         }
         "uniform" => {
             let min_tag = tag.get("min").or_else(|| tag.get("min_inclusive")).ok_or_else(|| "Missing uniform min".to_string())?;
-            let max_tag = tag
-                .get("max")
-                .or_else(|| tag.get("max_inclusive"))
-                .or_else(|| tag.get("max_exclusive"))
-                .ok_or_else(|| "Missing uniform max".to_string())?;
+            let (max_tag, is_exclusive) = if let Some(t) = tag.get("max").or_else(|| tag.get("max_inclusive")) {
+                (t, false)
+            } else if let Some(t) = tag.get("max_exclusive") {
+                (t, true)
+            } else {
+                return Err("Missing uniform max".to_string());
+            };
             let lo = eval_provider(g, c, min_tag, int_mode, depth + 1)?;
             let hi = eval_provider(g, c, max_tag, int_mode, depth + 1)?;
             if int_mode {
                 let lo_i = lo.floor() as i64;
-                let hi_i = hi.floor() as i64;
+                let raw_hi = hi.floor() as i64;
+                let hi_i = if is_exclusive { raw_hi - 1 } else { raw_hi };
+                if is_exclusive && lo_i > hi_i {
+                    return Err(format!("Uniform min {lo_i} exceeds max_exclusive - 1 ({hi_i})"));
+                }
                 if hi_i <= lo_i {
                     Ok(lo_i as f64)
                 } else {
@@ -471,6 +478,33 @@ fn invalid_err(name: Option<&str>, msg: String) -> CmdError {
     match name {
         Some(id) => CmdError::tr("command.compute.result.named.invalid", vec![lit(id), Text::plain(msg)]),
         None => CmdError::tr("command.compute.result.unnamed.invalid", vec![Text::plain(msg)]),
+    }
+}
+
+/// Evaluates a `ContextFloatProvider` or `ContextIntProvider` (`default`, `block`, or `entity`)
+/// for `/data modify ... compute` (`FloatTag` or `IntTag`), matching Vanilla `getFloat`/`getInt` 0 fallback.
+pub fn eval_compute_tag(x: &mut Ctx, ctx_kind: &str, int_mode: bool) -> CmdResult<Tag> {
+    let kind = match ctx_kind {
+        "block" => ContextKind::Block,
+        "entity" => ContextKind::Entity,
+        _ => ContextKind::Default,
+    };
+    let mut ctx = ComputeCtx::from_cmd(x, kind)?;
+    let (_name, tag) = resolve_provider_arg(x, int_mode)?;
+    match eval_provider(x.g, &mut ctx, &tag, int_mode, 0) {
+        Ok(val) if int_mode => {
+            let f = val.floor();
+            if f.is_finite() && f >= i32::MIN as f64 && f <= i32::MAX as f64 {
+                Ok(Tag::Int(f as i32))
+            } else {
+                Ok(Tag::Int(0))
+            }
+        }
+        Ok(val) => {
+            let f = val as f32;
+            Ok(Tag::Float(if f.is_finite() { f } else { 0.0 }))
+        }
+        Err(_) => Ok(if int_mode { Tag::Int(0) } else { Tag::Float(0.0) }),
     }
 }
 

@@ -119,6 +119,9 @@ pub struct DatapackStore {
     /// Per-player granted criteria for custom datapack advancements (`player_uuid -> adv_id -> criteria`).
     pub custom_adv_progress: AHashMap<uuid::Uuid, AHashMap<String, AHashSet<String>>>,
 
+    /// Per-player custom advancement IDs currently synced to that client.
+    pub sent_custom_advs: parking_lot::Mutex<AHashMap<uuid::Uuid, AHashSet<String>>>,
+
     /// Compiled `EnchantmentEffectComponents` registry when any datapack defines/overrides `enchantment/*.json`.
     pub enchant_effects: Option<Arc<crate::components::enchant_effects::DynamicEnchantRegistry>>,
 }
@@ -447,8 +450,56 @@ impl DatapackStore {
         crate::out::update_tags(&payload)
     }
 
+    /// Clears tracked client advancement state for `player_uuid` on join.
+    pub fn clear_sent_custom_advs(&self, player_uuid: uuid::Uuid) {
+        self.sent_custom_advs.lock().remove(&player_uuid);
+    }
+
+    fn is_single_custom_adv_visible(&self, player_uuid: uuid::Uuid, id: &str) -> bool {
+        let Some(def) = self.advancements.get(id) else {
+            return false;
+        };
+        let Some(disp) = def.get("display").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        let hidden = disp
+            .get("hidden")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !hidden {
+            return true;
+        }
+        let has_progress = self
+            .custom_adv_progress
+            .get(&player_uuid)
+            .and_then(|m| m.get(id))
+            .is_some_and(|s| !s.is_empty());
+        has_progress || self.is_custom_adv_done(player_uuid, id) == Some(true)
+    }
+
+    /// Returns `true` if custom advancement `id` and all of its custom ancestors
+    /// have display info and are visible (`!hidden || is_done || has_progress`).
+    pub fn is_custom_adv_visible(&self, player_uuid: uuid::Uuid, id: &str) -> bool {
+        let norm = norm_id(id);
+        let mut cur: Option<String> = Some(norm.into_owned());
+        for _ in 0..32 {
+            let Some(cid) = cur else { break };
+            if !self.is_single_custom_adv_visible(player_uuid, &cid) {
+                return false;
+            }
+            cur = self
+                .advancements
+                .get(&cid)
+                .and_then(|v| v.get("parent"))
+                .and_then(serde_json::Value::as_str)
+                .map(|p| norm_id(p).into_owned())
+                .filter(|p| self.advancements.contains_key(p));
+        }
+        true
+    }
+
     /// Encodes a full reset Play-phase `C_UPDATE_ADVANCEMENTS` packet (`ClientboundUpdateAdvancementsPacket`)
-    /// combining vanilla advancements + player progress with custom datapack advancements for `/reload`.
+    /// combining vanilla advancements + player progress with custom datapack advancements for `/reload` & join.
     pub fn encode_play_update_advancements(
         &self,
         pa: &crate::advancements::PlayerAdvancements,
@@ -459,17 +510,21 @@ impl DatapackStore {
             .defs
             .iter()
             .filter(|def| {
-                def.display.as_ref().is_some_and(|d| !d.hidden || pa.is_done(def.idx))
-                    || pa.has_progress(def.idx)
+                !self.advancements.contains_key(&def.id)
+                    && (def.display.as_ref().is_some_and(|d| !d.hidden || pa.is_done(def.idx))
+                        || pa.has_progress(def.idx))
             })
             .map(|def| def.idx)
             .collect();
-        let mut custom_ids: Vec<&String> = self
+        let mut custom_ids: Vec<String> = self
             .advancements
             .keys()
-            .filter(|id| reg.by_id(id).is_none())
+            .filter(|id| self.is_custom_adv_visible(player_uuid, id))
+            .cloned()
             .collect();
-        custom_ids.sort_unstable();
+        sort_advancements_parents_first(&self.advancements, &mut custom_ids);
+        let sent_set: AHashSet<String> = custom_ids.iter().cloned().collect();
+        self.sent_custom_advs.lock().insert(player_uuid, sent_set);
 
         let vanilla_prog: Vec<u16> = vanilla_visible
             .iter()
@@ -479,7 +534,6 @@ impl DatapackStore {
         let player_custom = self.custom_adv_progress.get(&player_uuid);
         let custom_prog: Vec<&String> = custom_ids
             .iter()
-            .copied()
             .filter(|id| player_custom.and_then(|m| m.get(*id)).is_some_and(|s| !s.is_empty()))
             .collect();
 
@@ -537,86 +591,8 @@ impl DatapackStore {
                 b.w_f32(def.x);
                 b.w_f32(def.y);
             }
-            for &id in &custom_ids {
-                let v = &self.advancements[id];
-                b.w_str(id);
-                match v.get("parent").and_then(serde_json::Value::as_str) {
-                    Some(p) => {
-                        b.w_bool(true);
-                        b.w_str(norm_id(p).as_ref());
-                    }
-                    None => b.w_bool(false),
-                }
-                if let Some(d) = v.get("display").and_then(serde_json::Value::as_object) {
-                    b.w_bool(true);
-                    let title = d.get("title").map(json_to_tag).unwrap_or_else(|| Tag::String(id.clone()));
-                    let desc = d.get("description").map(json_to_tag).unwrap_or_else(|| Tag::String(String::new()));
-                    title.write_network(b);
-                    desc.write_network(b);
-                    let icon = d
-                        .get("icon")
-                        .map(json_to_tag)
-                        .and_then(|t| crate::stack::Stack::from_nbt(&t))
-                        .unwrap_or_else(|| {
-                            let stone = rine_data::get().items.by_name("stone").map_or(1, |i| i.id);
-                            crate::stack::Stack::new(stone, 1)
-                        });
-                    crate::components::write_item_stack_template(b, icon.item, icon.count, icon.damage, icon.patch.as_deref());
-                    let frame = match d.get("frame").and_then(serde_json::Value::as_str) {
-                        Some("challenge") => 1,
-                        Some("goal") => 2,
-                        _ => 0,
-                    };
-                    b.w_varint(frame);
-                    let bg = d.get("background").and_then(serde_json::Value::as_str);
-                    let show_toast = d.get("show_toast").and_then(serde_json::Value::as_bool).unwrap_or(true);
-                    let hidden = d.get("hidden").and_then(serde_json::Value::as_bool).unwrap_or(false);
-                    let mut flags = 0i32;
-                    if bg.is_some() {
-                        flags |= 1;
-                    }
-                    if show_toast {
-                        flags |= 2;
-                    }
-                    if hidden {
-                        flags |= 4;
-                    }
-                    b.w_i32(flags);
-                    if let Some(bg) = bg {
-                        b.w_str(norm_id(bg).as_ref());
-                    }
-                } else {
-                    b.w_bool(false);
-                }
-                let mut crit_names: Vec<&str> = v
-                    .get("criteria")
-                    .and_then(serde_json::Value::as_object)
-                    .map(|m| m.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                crit_names.sort_unstable();
-                if let Some(reqs) = v.get("requirements").and_then(serde_json::Value::as_array) {
-                    b.w_varint(reqs.len() as i32);
-                    for grp in reqs {
-                        let arr = grp.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                        b.w_varint(arr.len() as i32);
-                        for item in arr {
-                            b.w_str(item.as_str().unwrap_or(""));
-                        }
-                    }
-                } else {
-                    b.w_varint(crit_names.len() as i32);
-                    for cname in &crit_names {
-                        b.w_varint(1);
-                        b.w_str(cname);
-                    }
-                }
-                let telemetry = v
-                    .get("sends_telemetry_event")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                b.w_bool(telemetry);
-                b.w_f32(0.0);
-                b.w_f32(0.0);
+            for id in &custom_ids {
+                write_custom_advancement(b, id, &self.advancements[id]);
             }
             // removed (empty when reset = true)
             b.w_varint(0);
@@ -638,26 +614,221 @@ impl DatapackStore {
             }
             for &id in &custom_prog {
                 let obtained = player_custom.and_then(|m| m.get(id));
-                let mut crit_names: Vec<&str> = self.advancements[id]
-                    .get("criteria")
-                    .and_then(serde_json::Value::as_object)
-                    .map(|m| m.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                crit_names.sort_unstable();
-                b.w_str(id);
-                b.w_varint(crit_names.len() as i32);
-                for cname in crit_names {
-                    b.w_str(cname);
-                    if obtained.is_some_and(|s| s.contains(cname)) {
-                        b.w_bool(true);
-                        b.w_i64(1);
-                    } else {
-                        b.w_bool(false);
-                    }
-                }
+                write_custom_advancement_progress(b, id, &self.advancements[id], obtained);
             }
             b.w_bool(false); // show_advancements = false on reload
         })
+    }
+
+    /// Encodes a delta `C_UPDATE_ADVANCEMENTS` packet (`reset = false`) for custom datapack
+    /// advancements so client advancement trees and toasts update incrementally without re-adding
+    /// already-synced nodes.
+    pub fn encode_custom_advancement_delta(
+        &self,
+        player_uuid: uuid::Uuid,
+        changed_ids: &[String],
+        show_advancements: bool,
+    ) -> BytesMut {
+        let player_custom = self.custom_adv_progress.get(&player_uuid);
+        let mut sent_map = self.sent_custom_advs.lock();
+        let sent = sent_map.entry(player_uuid).or_default();
+
+        let mut removed: Vec<String> = sent
+            .iter()
+            .filter(|id| !self.is_custom_adv_visible(player_uuid, id))
+            .cloned()
+            .collect();
+        removed.sort_unstable();
+        for id in &removed {
+            sent.remove(id);
+        }
+
+        let mut added: Vec<String> = self
+            .advancements
+            .keys()
+            .filter(|id| !sent.contains(*id) && self.is_custom_adv_visible(player_uuid, id))
+            .cloned()
+            .collect();
+        sort_advancements_parents_first(&self.advancements, &mut added);
+        for id in &added {
+            sent.insert(id.clone());
+        }
+
+        let mut progress_ids: Vec<String> = Vec::new();
+        let mut seen_prog: AHashSet<String> = AHashSet::new();
+        for id in changed_ids.iter().chain(added.iter()) {
+            let norm = norm_id(id).into_owned();
+            if sent.contains(&norm) && seen_prog.insert(norm.clone()) {
+                progress_ids.push(norm);
+            }
+        }
+        drop(sent_map);
+
+        rine_protocol::frame::packet(rine_protocol::ids::play::C_UPDATE_ADVANCEMENTS, |b| {
+            b.w_bool(false); // reset = false
+            b.w_varint(added.len() as i32);
+            for id in &added {
+                write_custom_advancement(b, id, &self.advancements[id]);
+            }
+            b.w_varint(removed.len() as i32);
+            for rid in &removed {
+                b.w_str(rid);
+            }
+            b.w_varint(progress_ids.len() as i32);
+            for id in &progress_ids {
+                let obtained = player_custom.and_then(|m| m.get(id));
+                write_custom_advancement_progress(b, id, &self.advancements[id], obtained);
+            }
+            b.w_bool(show_advancements);
+        })
+    }
+}
+
+fn sort_advancements_parents_first(
+    advs: &AHashMap<String, serde_json::Value>,
+    ids: &mut Vec<String>,
+) {
+    ids.sort_unstable();
+    ids.dedup();
+    let in_set: AHashSet<String> = ids.iter().cloned().collect();
+    let mut visited: AHashSet<String> = AHashSet::with_capacity(ids.len());
+    let mut ordered: Vec<String> = Vec::with_capacity(ids.len());
+
+    fn visit(
+        id: &str,
+        advs: &AHashMap<String, serde_json::Value>,
+        in_set: &AHashSet<String>,
+        visited: &mut AHashSet<String>,
+        ordered: &mut Vec<String>,
+        depth: u8,
+    ) {
+        if !visited.insert(id.to_string()) {
+            return;
+        }
+        if depth < 32 {
+            if let Some(parent) = advs
+                .get(id)
+                .and_then(|v| v.get("parent"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let pnorm = norm_id(parent);
+                if in_set.contains(pnorm.as_ref()) {
+                    visit(pnorm.as_ref(), advs, in_set, visited, ordered, depth + 1);
+                }
+            }
+        }
+        ordered.push(id.to_string());
+    }
+
+    for id in ids.iter() {
+        visit(id, advs, &in_set, &mut visited, &mut ordered, 0);
+    }
+    *ids = ordered;
+}
+
+fn write_custom_advancement(b: &mut bytes::BytesMut, id: &str, v: &serde_json::Value) {
+    b.w_str(id);
+    match v.get("parent").and_then(serde_json::Value::as_str) {
+        Some(p) => {
+            b.w_bool(true);
+            b.w_str(norm_id(p).as_ref());
+        }
+        None => b.w_bool(false),
+    }
+    if let Some(d) = v.get("display").and_then(serde_json::Value::as_object) {
+        b.w_bool(true);
+        let title = d.get("title").map(json_to_tag).unwrap_or_else(|| Tag::String(id.to_string()));
+        let desc = d.get("description").map(json_to_tag).unwrap_or_else(|| Tag::String(String::new()));
+        title.write_network(b);
+        desc.write_network(b);
+        let icon = d
+            .get("icon")
+            .map(json_to_tag)
+            .and_then(|t| crate::stack::Stack::from_nbt(&t))
+            .unwrap_or_else(|| {
+                let stone = rine_data::get().items.by_name("stone").map_or(1, |i| i.id);
+                crate::stack::Stack::new(stone, 1)
+            });
+        crate::components::write_item_stack_template(b, icon.item, icon.count, icon.damage, icon.patch.as_deref());
+        let frame = match d.get("frame").and_then(serde_json::Value::as_str) {
+            Some("challenge") => 1,
+            Some("goal") => 2,
+            _ => 0,
+        };
+        b.w_varint(frame);
+        let bg = d.get("background").and_then(serde_json::Value::as_str);
+        let show_toast = d.get("show_toast").and_then(serde_json::Value::as_bool).unwrap_or(true);
+        let hidden = d.get("hidden").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let mut flags = 0i32;
+        if bg.is_some() {
+            flags |= 1;
+        }
+        if show_toast {
+            flags |= 2;
+        }
+        if hidden {
+            flags |= 4;
+        }
+        b.w_i32(flags);
+        if let Some(bg) = bg {
+            b.w_str(norm_id(bg).as_ref());
+        }
+    } else {
+        b.w_bool(false);
+    }
+    let mut crit_names: Vec<&str> = v
+        .get("criteria")
+        .and_then(serde_json::Value::as_object)
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    crit_names.sort_unstable();
+    if let Some(reqs) = v.get("requirements").and_then(serde_json::Value::as_array) {
+        b.w_varint(reqs.len() as i32);
+        for grp in reqs {
+            let arr = grp.as_array().map(Vec::as_slice).unwrap_or(&[]);
+            b.w_varint(arr.len() as i32);
+            for item in arr {
+                b.w_str(item.as_str().unwrap_or(""));
+            }
+        }
+    } else {
+        b.w_varint(crit_names.len() as i32);
+        for cname in &crit_names {
+            b.w_varint(1);
+            b.w_str(cname);
+        }
+    }
+    let telemetry = v
+        .get("sends_telemetry_event")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    b.w_bool(telemetry);
+    b.w_f32(0.0);
+    b.w_f32(0.0);
+}
+
+fn write_custom_advancement_progress(
+    b: &mut bytes::BytesMut,
+    id: &str,
+    v: &serde_json::Value,
+    obtained: Option<&AHashSet<String>>,
+) {
+    let mut crit_names: Vec<&str> = v
+        .get("criteria")
+        .and_then(serde_json::Value::as_object)
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    crit_names.sort_unstable();
+    b.w_str(id);
+    b.w_varint(crit_names.len() as i32);
+    for cname in crit_names {
+        b.w_str(cname);
+        if obtained.is_some_and(|s| s.contains(cname)) {
+            b.w_bool(true);
+            b.w_i64(1);
+        } else {
+            b.w_bool(false);
+        }
     }
 }
 

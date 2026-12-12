@@ -46,14 +46,14 @@ fn criteria_for_command(g: &Game, body: &str) -> Vec<String> {
         return Vec::new();
     };
     let canon = if raw_id.contains(':') { raw_id.to_string() } else { format!("minecraft:{raw_id}") };
-    let reg = advancements::registry();
-    if let Some(idx) = reg.by_id(&canon) {
-        return reg.defs[idx as usize].criteria_names.clone();
-    }
     if let Some(dp) = g.cs.datapack.advancements.get(&canon) {
         if let Some(obj) = dp.get("criteria").and_then(|v| v.as_object()) {
             return obj.keys().cloned().collect();
         }
+    }
+    let reg = advancements::registry();
+    if let Some(idx) = reg.by_id(&canon) {
+        return reg.defs[idx as usize].criteria_names.clone();
     }
     Vec::new()
 }
@@ -199,7 +199,12 @@ pub fn complete(g: &Game, slot: usize, command: &str) -> SuggestOut {
     let advancement_criteria: Vec<&str> = adv_criteria_owned.iter().map(String::as_str).collect();
     let attr_modifiers: Vec<&str> = attr_mods_owned.iter().map(String::as_str).collect();
 
-    let completer = |cmd_word: &str, full_line: &str| crate::game::plugins::tab_complete(g, cmd_word, full_line);
+    let sender_name = p.name.as_str();
+    let completer = |cmd_word: &str, full_line: &str| {
+        g.plugins
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.tab_complete_as(sender_name, cmd_word, full_line))
+    };
 
     let env = SuggestEnv {
         players: &players,

@@ -134,7 +134,12 @@ pub fn schedule_tick(g: &mut Game, pos: BlockPos, delay: u32, priority: i8) {
 
 /// Set a block with vanilla `UPDATE_ALL` side effects, run right away.
 pub fn set_block(g: &mut Game, pos: BlockPos, st: u16) {
-    with_engine(g, None, |rs, l| {
+    set_block_dim(g, rine_world::DimensionId::Overworld, pos, st);
+}
+
+/// Dimension-aware `Level.setBlock(..., UPDATE_ALL)`.
+pub fn set_block_dim(g: &mut Game, dim: rine_world::DimensionId, pos: BlockPos, st: u16) {
+    with_engine_dim(g, dim, None, |rs, l| {
         engine::set_block(rs, l, pos, st, fl::ALL, engine::UPDATE_LIMIT);
     });
 }
@@ -347,7 +352,7 @@ pub fn process(g: &mut Game) {
     }
 }
 
-fn process_dim(g: &mut Game, dim: rine_world::DimensionId) {
+pub fn process_dim(g: &mut Game, dim: rine_world::DimensionId) {
     for _ in 0..64 {
         if g.dim_world(dim).rs_events.is_empty() {
             return;

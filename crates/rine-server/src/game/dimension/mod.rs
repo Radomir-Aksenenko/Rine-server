@@ -728,19 +728,46 @@ pub fn poll_worlds(g: &mut Game) {
     }
     for cw in g.custom_worlds.values_mut() {
         let _ = cw.collect_loaded(tick);
-        let _ = cw.pump_light();
+        cw.apply_loaded_entities(&mut g.entities, &mut g.next_eid, &mut g.ent_meta, spawn_mobs, world_seed);
+        let lit = cw.pump_light();
+        send_custom_world_frames(cw, &mut g.players, lit);
     }
 }
 
-/// Settles neighbor updates and drains block change packets for Nether and End.
+fn send_custom_world_frames(
+    cw: &super::world::World,
+    players: &mut [Option<super::player::Player>],
+    frames: Vec<(bytes::Bytes, ChunkPos)>,
+) {
+    for (frame, cp) in frames {
+        if let Some(slot) = cw.chunks.get(&cp) {
+            for &v in &slot.viewers {
+                if let Some(Some(p)) = players.get_mut(v) {
+                    p.out.push(frame.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Settles redstone events, neighbor updates, and drains block change packets for Nether, End, and custom dimensions.
 pub fn settle_extra_worlds(g: &mut Game) {
     for dim in [DimensionId::Nether, DimensionId::End] {
         if g.dim_world(dim).has_settle_work() {
+            super::redstone::process_dim(g, dim);
             super::neighbors::settle_dim(g, dim);
+            super::redstone::process_dim(g, dim);
             let changes = g.dim_world_mut(dim).drain_changes();
             for (frame, cp) in changes {
                 g.send_chunk_viewers_dim(dim, cp, &frame);
             }
+        }
+    }
+    for cw in g.custom_worlds.values_mut() {
+        if cw.has_settle_work() {
+            cw.clear_custom_settle_queues();
+            let changes = cw.drain_changes();
+            send_custom_world_frames(cw, &mut g.players, changes);
         }
     }
 }

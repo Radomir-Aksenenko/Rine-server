@@ -31,6 +31,8 @@ use uuid::Uuid;
 /// Vanilla `ServerCommonPacketListenerImpl.LATENCY_CHECK_INTERVAL = 15000ms`.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_REGISTERED_CHANNELS: usize = 128;
+const MAX_PLUGIN_PAYLOADS: usize = 64;
+const MAX_PLUGIN_PAYLOAD_BYTES: usize = 256 * 1024;
 
 // ---------------------------------------------------------------------------
 // Wall-clock KeepAlive timer
@@ -278,6 +280,7 @@ impl CookieSession {
 pub struct PluginChannels {
     registered: Vec<String>,
     payloads: Vec<(String, Vec<u8>)>,
+    payload_bytes: usize,
 }
 
 impl PluginChannels {
@@ -308,6 +311,13 @@ impl PluginChannels {
     }
 
     pub fn record_payload(&mut self, channel: String, data: Vec<u8>) {
+        let added = channel.len().saturating_add(data.len());
+        if self.payloads.len() >= MAX_PLUGIN_PAYLOADS
+            || self.payload_bytes.saturating_add(added) > MAX_PLUGIN_PAYLOAD_BYTES
+        {
+            return;
+        }
+        self.payload_bytes += added;
         self.payloads.push((channel, data));
     }
 
@@ -315,8 +325,10 @@ impl PluginChannels {
         &self.registered
     }
 
-    pub fn payloads(&self) -> &[(String, Vec<u8>)] {
-        &self.payloads
+    pub fn for_each_payload(&self, mut f: impl FnMut(&str, &[u8])) {
+        for (ch, data) in &self.payloads {
+            f(ch, data);
+        }
     }
 
     pub fn into_parts(self) -> (Vec<String>, Vec<(String, Vec<u8>)>) {

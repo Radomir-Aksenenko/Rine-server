@@ -54,10 +54,10 @@ const LIBJVM_REL: &str = "lib/server/libjvm.dylib";
 const LIBJVM_REL: &str = "lib/server/libjvm.so";
 
 type TabCompleterFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
-type QueryHandlerFn = Arc<dyn Fn(Query) -> QueryResult + Send + Sync>;
-type SectionReaderFn = Arc<dyn Fn(&str, i32, i32, i32) -> Option<Vec<u16>> + Send + Sync>;
-type BlockStateResolverFn = Arc<dyn Fn(&str) -> Option<u16> + Send + Sync>;
-type BlockStateNameFn = Arc<dyn Fn(u16) -> Option<String> + Send + Sync>;
+pub type QueryHandlerFn = Arc<dyn Fn(Query) -> QueryResult + Send + Sync>;
+pub type SectionReaderFn = Arc<dyn Fn(&str, i32, i32, i32) -> Option<Vec<u16>> + Send + Sync>;
+pub type BlockStateResolverFn = Arc<dyn Fn(&str) -> Option<u16> + Send + Sync>;
+pub type BlockStateNameFn = Arc<dyn Fn(u16) -> Option<String> + Send + Sync>;
 
 struct NativeState {
     actions: RwLock<Option<Sender<Action>>>,
@@ -93,17 +93,43 @@ fn native_state() -> &'static NativeState {
     })
 }
 
+impl NativeState {
+    fn reset_packet_filters(&self) {
+        self.packet_intercept_mask.store(0, Ordering::Release);
+        self.inbound_filter_active.store(false, Ordering::Release);
+        self.outbound_filter_active.store(false, Ordering::Release);
+        for b in &self.inbound_packet_bits {
+            b.store(0, Ordering::Release);
+        }
+        for b in &self.outbound_packet_bits {
+            b.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn clear_if_exception(env: &mut Env) {
+    if env.exception_check() {
+        env.exception_clear();
+    }
+}
+
 extern "system" fn jni_push_action<'local>(
     mut env: jni::EnvUnowned<'local>,
     _cls: JClass<'local>,
     action_json: JString<'local>,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
-        let s = action_json.try_to_string(env)?;
-        if let Some(act) = decode_action_wire(&s) {
-            if let Some(tx) = native_state().actions.read().as_ref() {
-                let _ = tx.send(act);
+        let res = (|| -> jni::errors::Result<()> {
+            let s = action_json.try_to_string(env)?;
+            if let Some(act) = decode_action_wire(&s) {
+                if let Some(tx) = native_state().actions.read().as_ref() {
+                    let _ = tx.send(act);
+                }
             }
+            Ok(())
+        })();
+        if res.is_err() {
+            clear_if_exception(env);
         }
         Ok(())
     });
@@ -115,18 +141,32 @@ extern "system" fn jni_query_sync<'local>(
     query_json: JString<'local>,
 ) -> jni::sys::jstring {
     let out = env.with_env(|env| -> jni::errors::Result<jni::sys::jstring> {
-        let s = query_json.try_to_string(env)?;
-        let resp = match serde_json::from_str::<Query>(&s) {
-            Ok(q) => {
-                let res = native_state()
-                    .query_handler
-                    .read()
-                    .as_ref()
-                    .map(|f| f(q))
-                    .unwrap_or(QueryResult::NotFound);
-                serde_json::to_string(&res).unwrap_or_else(|_| r#"{"result":"not_found"}"#.to_string())
+        let fallback = r#"{"result":"not_found"}"#;
+        let resp = if query_json.is_null() {
+            fallback.to_string()
+        } else {
+            let res = (|| -> jni::errors::Result<String> {
+                let s = query_json.try_to_string(env)?;
+                Ok(match serde_json::from_str::<Query>(&s) {
+                    Ok(q) => {
+                        let r = native_state()
+                            .query_handler
+                            .read()
+                            .as_ref()
+                            .map(|f| f(q))
+                            .unwrap_or(QueryResult::NotFound);
+                        serde_json::to_string(&r).unwrap_or_else(|_| fallback.to_string())
+                    }
+                    Err(_) => fallback.to_string(),
+                })
+            })();
+            match res {
+                Ok(r) => r,
+                Err(_) => {
+                    clear_if_exception(env);
+                    fallback.to_string()
+                }
             }
-            Err(_) => r#"{"result":"not_found"}"#.to_string(),
         };
         let js = JString::from_str(env, &resp)?;
         Ok(js.into_raw())
@@ -134,25 +174,64 @@ extern "system" fn jni_query_sync<'local>(
     out.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-extern "system" fn jni_has_permission<'local>(
+fn jni_has_permission_impl<'local>(
     mut env: jni::EnvUnowned<'local>,
+    subject: JString<'local>,
+    is_op: jni::sys::jboolean,
+    default_kind: jni::sys::jint,
+    permission: JString<'local>,
+) -> jni::sys::jboolean {
+    let out = env.with_env(|env| -> jni::errors::Result<bool> {
+        if subject.is_null() || permission.is_null() {
+            return Ok(false);
+        }
+        let kind = u8::try_from(default_kind).unwrap_or(0);
+        let res = (|| -> jni::errors::Result<bool> {
+            let subj = subject.try_to_string(env)?;
+            let perm = permission.try_to_string(env)?;
+            let allowed = native_state()
+                .permissions
+                .read()
+                .as_ref()
+                .map(|p| p.read().has_permission_with_default(&subj, is_op, kind, &perm))
+                .unwrap_or_else(|| match kind {
+                    1 => true,
+                    2 => false,
+                    4 => !is_op,
+                    _ => is_op,
+                });
+            Ok(allowed)
+        })();
+        match res {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                clear_if_exception(env);
+                Ok(false)
+            }
+        }
+    });
+    out.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+extern "system" fn jni_has_permission<'local>(
+    env: jni::EnvUnowned<'local>,
     _cls: JClass<'local>,
     subject: JString<'local>,
     is_op: jni::sys::jboolean,
     permission: JString<'local>,
 ) -> jni::sys::jboolean {
-    let out = env.with_env(|env| -> jni::errors::Result<bool> {
-        let subj = subject.try_to_string(env)?;
-        let perm = permission.try_to_string(env)?;
-        let allowed = native_state()
-            .permissions
-            .read()
-            .as_ref()
-            .map(|p| p.read().has_permission(&subj, is_op, &perm))
-            .unwrap_or(is_op);
-        Ok(allowed)
-    });
-    out.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    jni_has_permission_impl(env, subject, is_op, 0, permission)
+}
+
+extern "system" fn jni_has_permission_with_default<'local>(
+    env: jni::EnvUnowned<'local>,
+    _cls: JClass<'local>,
+    subject: JString<'local>,
+    is_op: jni::sys::jboolean,
+    default_kind: jni::sys::jint,
+    permission: JString<'local>,
+) -> jni::sys::jboolean {
+    jni_has_permission_impl(env, subject, is_op, default_kind, permission)
 }
 
 extern "system" fn jni_set_packet_intercept_mask<'local>(
@@ -172,35 +251,41 @@ extern "system" fn jni_set_packet_intercept_ids<'local>(
     ids_arr: JIntArray<'local>,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
-        let st = native_state();
-        let (active, bits) = if outbound {
-            (&st.outbound_filter_active, &st.outbound_packet_bits)
-        } else {
-            (&st.inbound_filter_active, &st.inbound_packet_bits)
-        };
-        if ids_arr.is_null() {
-            active.store(false, Ordering::Release);
-            for b in bits {
-                b.store(0, Ordering::Release);
+        let res = (|| -> jni::errors::Result<()> {
+            let st = native_state();
+            let (active, bits) = if outbound {
+                (&st.outbound_filter_active, &st.outbound_packet_bits)
+            } else {
+                (&st.inbound_filter_active, &st.inbound_packet_bits)
+            };
+            if ids_arr.is_null() {
+                active.store(false, Ordering::Release);
+                for b in bits {
+                    b.store(0, Ordering::Release);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let n = ids_arr.len(env)?;
-        let mut buf = vec![0i32; n];
-        if n > 0 {
-            ids_arr.get_region(env, 0, &mut buf)?;
-        }
-        let mut words = [0u64; 4];
-        for id in buf {
-            if (0..256).contains(&id) {
-                let u = id as usize;
-                words[u >> 6] |= 1u64 << (u & 63);
+            let n = ids_arr.len(env)?;
+            let mut buf = vec![0i32; n];
+            if n > 0 {
+                ids_arr.get_region(env, 0, &mut buf)?;
             }
+            let mut words = [0u64; 4];
+            for id in buf {
+                if (0..256).contains(&id) {
+                    let u = id as usize;
+                    words[u >> 6] |= 1u64 << (u & 63);
+                }
+            }
+            for i in 0..4 {
+                bits[i].store(words[i], Ordering::Release);
+            }
+            active.store(true, Ordering::Release);
+            Ok(())
+        })();
+        if res.is_err() {
+            clear_if_exception(env);
         }
-        for i in 0..4 {
-            bits[i].store(words[i], Ordering::Release);
-        }
-        active.store(true, Ordering::Release);
         Ok(())
     });
 }
@@ -219,10 +304,19 @@ extern "system" fn jni_send_raw_packet<'local>(
     raw_bytes: JByteArray<'local>,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
-        let player = player.try_to_string(env)?;
-        let data = env.convert_byte_array(&raw_bytes)?;
-        if let Some(tx) = native_state().actions.read().as_ref() {
-            let _ = tx.send(Action::SendRawPacket { player, data });
+        if player.is_null() || raw_bytes.is_null() {
+            return Ok(());
+        }
+        let res = (|| -> jni::errors::Result<()> {
+            let player = player.try_to_string(env)?;
+            let data = env.convert_byte_array(&raw_bytes)?;
+            if let Some(tx) = native_state().actions.read().as_ref() {
+                let _ = tx.send(Action::SendRawPacket { player, data });
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            clear_if_exception(env);
         }
         Ok(())
     });
@@ -235,10 +329,19 @@ extern "system" fn jni_inject_inbound_packet<'local>(
     raw_bytes: JByteArray<'local>,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
-        let player = player.try_to_string(env)?;
-        let data = env.convert_byte_array(&raw_bytes)?;
-        if let Some(tx) = native_state().actions.read().as_ref() {
-            let _ = tx.send(Action::InjectInboundPacket { player, data });
+        if player.is_null() || raw_bytes.is_null() {
+            return Ok(());
+        }
+        let res = (|| -> jni::errors::Result<()> {
+            let player = player.try_to_string(env)?;
+            let data = env.convert_byte_array(&raw_bytes)?;
+            if let Some(tx) = native_state().actions.read().as_ref() {
+                let _ = tx.send(Action::InjectInboundPacket { player, data });
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            clear_if_exception(env);
         }
         Ok(())
     });
@@ -253,19 +356,31 @@ extern "system" fn jni_get_section_blocks<'local>(
     cz: jni::sys::jint,
 ) -> jni::sys::jshortArray {
     let out = env.with_env(|env| -> jni::errors::Result<jni::sys::jshortArray> {
-        let dim = dim.try_to_string(env)?;
-        let states = native_state()
-            .section_reader
-            .read()
-            .as_ref()
-            .and_then(|f| f(&dim, cx, section_y, cz));
-        let Some(states) = states else {
+        if dim.is_null() {
             return Ok(std::ptr::null_mut());
-        };
-        let arr = env.new_short_array(states.len())?;
-        let signed: Vec<i16> = states.into_iter().map(|s| s as i16).collect();
-        arr.set_region(env, 0, &signed)?;
-        Ok(arr.into_raw())
+        }
+        let res = (|| -> jni::errors::Result<jni::sys::jshortArray> {
+            let dim = dim.try_to_string(env)?;
+            let states = native_state()
+                .section_reader
+                .read()
+                .as_ref()
+                .and_then(|f| f(&dim, cx, section_y, cz));
+            let Some(states) = states else {
+                return Ok(std::ptr::null_mut());
+            };
+            let arr = env.new_short_array(states.len())?;
+            let signed: Vec<i16> = states.into_iter().map(|s| s as i16).collect();
+            arr.set_region(env, 0, &signed)?;
+            Ok(arr.into_raw())
+        })();
+        match res {
+            Ok(arr) => Ok(arr),
+            Err(_) => {
+                clear_if_exception(env);
+                Ok(std::ptr::null_mut())
+            }
+        }
     });
     out.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -281,23 +396,32 @@ extern "system" fn jni_set_section_blocks<'local>(
     notify_clients: jni::sys::jboolean,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
-        let dim = dim.try_to_string(env)?;
-        let len = states_arr.len(env)?;
-        if len != 4096 {
+        if dim.is_null() || states_arr.is_null() {
             return Ok(());
         }
-        let mut buf = vec![0i16; 4096];
-        states_arr.get_region(env, 0, &mut buf)?;
-        let states: Vec<u16> = buf.into_iter().map(|s| s as u16).collect();
-        if let Some(tx) = native_state().actions.read().as_ref() {
-            let _ = tx.send(Action::SetChunkSection {
-                dim,
-                cx,
-                section_y,
-                cz,
-                states,
-                notify_clients,
-            });
+        let res = (|| -> jni::errors::Result<()> {
+            let dim = dim.try_to_string(env)?;
+            let len = states_arr.len(env)?;
+            if len != 4096 {
+                return Ok(());
+            }
+            let mut buf = vec![0i16; 4096];
+            states_arr.get_region(env, 0, &mut buf)?;
+            let states: Vec<u16> = buf.into_iter().map(|s| s as u16).collect();
+            if let Some(tx) = native_state().actions.read().as_ref() {
+                let _ = tx.send(Action::SetChunkSection {
+                    dim,
+                    cx,
+                    section_y,
+                    cz,
+                    states,
+                    notify_clients,
+                });
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            clear_if_exception(env);
         }
         Ok(())
     });
@@ -312,27 +436,36 @@ extern "system" fn jni_set_blocks_bulk<'local>(
     notify_clients: jni::sys::jboolean,
 ) {
     let _ = env.with_env(|env| -> jni::errors::Result<()> {
-        let dim = dim.try_to_string(env)?;
-        let n = states_arr.len(env)?;
-        if n == 0 || xyz_arr.len(env)? != n * 3 {
+        if dim.is_null() || xyz_arr.is_null() || states_arr.is_null() {
             return Ok(());
         }
-        let mut xyz = vec![0i32; n * 3];
-        let mut raw_states = vec![0i16; n];
-        xyz_arr.get_region(env, 0, &mut xyz)?;
-        states_arr.get_region(env, 0, &mut raw_states)?;
-        let mut coords = Vec::with_capacity(n);
-        for c in xyz.chunks_exact(3) {
-            coords.push([c[0], c[1], c[2]]);
-        }
-        let states: Vec<u16> = raw_states.into_iter().map(|s| s as u16).collect();
-        if let Some(tx) = native_state().actions.read().as_ref() {
-            let _ = tx.send(Action::SetBlocksBulk {
-                dim,
-                coords,
-                states,
-                notify_clients,
-            });
+        let res = (|| -> jni::errors::Result<()> {
+            let dim = dim.try_to_string(env)?;
+            let n = states_arr.len(env)?;
+            if n == 0 || n.checked_mul(3) != Some(xyz_arr.len(env)?) {
+                return Ok(());
+            }
+            let mut xyz = vec![0i32; n * 3];
+            let mut raw_states = vec![0i16; n];
+            xyz_arr.get_region(env, 0, &mut xyz)?;
+            states_arr.get_region(env, 0, &mut raw_states)?;
+            let mut coords = Vec::with_capacity(n);
+            for c in xyz.chunks_exact(3) {
+                coords.push([c[0], c[1], c[2]]);
+            }
+            let states: Vec<u16> = raw_states.into_iter().map(|s| s as u16).collect();
+            if let Some(tx) = native_state().actions.read().as_ref() {
+                let _ = tx.send(Action::SetBlocksBulk {
+                    dim,
+                    coords,
+                    states,
+                    notify_clients,
+                });
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            clear_if_exception(env);
         }
         Ok(())
     });
@@ -344,15 +477,27 @@ extern "system" fn jni_resolve_block_state_id<'local>(
     spec: JString<'local>,
 ) -> jni::sys::jint {
     let out = env.with_env(|env| -> jni::errors::Result<jni::sys::jint> {
-        let spec = spec.try_to_string(env)?;
-        let id = native_state()
-            .block_state_resolver
-            .read()
-            .as_ref()
-            .and_then(|f| f(&spec))
-            .map(i32::from)
-            .unwrap_or(-1);
-        Ok(id)
+        if spec.is_null() {
+            return Ok(-1);
+        }
+        let res = (|| -> jni::errors::Result<jni::sys::jint> {
+            let spec = spec.try_to_string(env)?;
+            let id = native_state()
+                .block_state_resolver
+                .read()
+                .as_ref()
+                .and_then(|f| f(&spec))
+                .map(i32::from)
+                .unwrap_or(-1);
+            Ok(id)
+        })();
+        match res {
+            Ok(id) => Ok(id),
+            Err(_) => {
+                clear_if_exception(env);
+                Ok(-1)
+            }
+        }
     });
     out.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -376,6 +521,11 @@ extern "system" fn jni_block_state_name<'local>(
 enum Msg {
     Batch(Vec<String>),
     Sync(String, Sender<bool>),
+    TabComplete {
+        sender: String,
+        line: String,
+        reply: Sender<Vec<String>>,
+    },
     InterceptPacket {
         player: String,
         outbound: bool,
@@ -393,11 +543,12 @@ pub struct PluginHost {
     actions: Receiver<Action>,
     mask: Arc<AtomicU64>,
     commands: Arc<RwLock<Vec<String>>>,
-    command_specs: RwLock<AHashMap<String, PluginCommandSpec>>,
+    command_specs: Arc<RwLock<AHashMap<String, PluginCommandSpec>>>,
     tab_completers: RwLock<AHashMap<String, TabCompleterFn>>,
     permissions: Arc<RwLock<PermissionStore>>,
     scheduler: Mutex<PluginScheduler>,
     sync_timeout_ms: AtomicU64,
+    reloading: AtomicBool,
     thread: Option<JoinHandle<()>>,
     done: Receiver<()>,
 }
@@ -408,6 +559,17 @@ impl PluginHost {
     /// Returns `Ok(None)` if `dir` has no jars or no JVM can be found (a warning is logged).
     /// Blocks until plugin loading has finished.
     pub fn start(dir: &Path) -> anyhow::Result<Option<PluginHost>> {
+        Self::start_with_handlers(dir, None, None, None)
+    }
+
+    /// Starts the JVM with optional block-state codec, synchronous query handler, and chunk-section reader
+    /// installed into `NATIVE_STATE` before `Host.init` (`bootstrap`, `onLoad`, `onEnable`) runs.
+    pub fn start_with_handlers(
+        dir: &Path,
+        codec: Option<(BlockStateResolverFn, BlockStateNameFn)>,
+        query_handler: Option<QueryHandlerFn>,
+        section_reader: Option<SectionReaderFn>,
+    ) -> anyhow::Result<Option<PluginHost>> {
         let jars = list_jars(dir)?;
         if jars.is_empty() {
             return Ok(None);
@@ -418,17 +580,27 @@ impl PluginHost {
         let (action_tx, action_rx) = unbounded::<Action>();
         let mask = Arc::new(AtomicU64::new(0));
         let commands = Arc::new(RwLock::new(Vec::new()));
+        let command_specs = Arc::new(RwLock::new(AHashMap::new()));
         let permissions = Arc::new(RwLock::new(PermissionStore::default()));
+        let (resolver, namer) = match codec {
+            Some((r, n)) => (Some(r), Some(n)),
+            None => (None, None),
+        };
         *native_state().actions.write() = Some(action_tx.clone());
         *native_state().permissions.write() = Some(Arc::clone(&permissions));
+        *native_state().block_state_resolver.write() = resolver;
+        *native_state().block_state_namer.write() = namer;
+        *native_state().query_handler.write() = query_handler;
+        *native_state().section_reader.write() = section_reader;
         let (ready_tx, ready_rx) = bounded::<Result<bool, String>>(1);
         let (done_tx, done_rx) = bounded::<()>(1);
 
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("rine-plugin".into())
             .spawn({
                 let mask = Arc::clone(&mask);
                 let commands = Arc::clone(&commands);
+                let command_specs = Arc::clone(&command_specs);
                 move || {
                     run(Startup {
                         jars,
@@ -437,12 +609,23 @@ impl PluginHost {
                         actions: action_tx,
                         mask,
                         commands,
+                        command_specs,
                         ready: ready_tx,
                     });
                     let _ = done_tx.send(());
                 }
-            })
-            .context("spawning rine-plugin thread")?;
+            }) {
+            Ok(t) => t,
+            Err(e) => {
+                *native_state().actions.write() = None;
+                *native_state().permissions.write() = None;
+                *native_state().query_handler.write() = None;
+                *native_state().section_reader.write() = None;
+                *native_state().block_state_resolver.write() = None;
+                *native_state().block_state_namer.write() = None;
+                return Err(e).context("spawning rine-plugin thread");
+            }
+        };
 
         match ready_rx.recv() {
             Ok(Ok(true)) => Ok(Some(PluginHost {
@@ -452,20 +635,43 @@ impl PluginHost {
                 actions: action_rx,
                 mask,
                 commands,
-                command_specs: RwLock::new(AHashMap::new()),
+                command_specs,
                 tab_completers: RwLock::new(AHashMap::new()),
                 permissions,
                 scheduler: Mutex::new(PluginScheduler::default()),
                 sync_timeout_ms: AtomicU64::new(SYNC_TIMEOUT.as_millis() as u64),
+                reloading: AtomicBool::new(false),
                 thread: Some(thread),
                 done: done_rx,
             })),
             Ok(Ok(false)) => {
                 let _ = thread.join();
+                *native_state().actions.write() = None;
+                *native_state().permissions.write() = None;
+                *native_state().query_handler.write() = None;
+                *native_state().section_reader.write() = None;
+                *native_state().block_state_resolver.write() = None;
+                *native_state().block_state_namer.write() = None;
                 Ok(None)
             }
-            Ok(Err(msg)) => Err(anyhow!("plugin JVM failed to start: {msg}")),
-            Err(_) => Err(anyhow!("plugin thread exited before reporting readiness")),
+            Ok(Err(msg)) => {
+                *native_state().actions.write() = None;
+                *native_state().permissions.write() = None;
+                *native_state().query_handler.write() = None;
+                *native_state().section_reader.write() = None;
+                *native_state().block_state_resolver.write() = None;
+                *native_state().block_state_namer.write() = None;
+                Err(anyhow!("plugin JVM failed to start: {msg}"))
+            }
+            Err(_) => {
+                *native_state().actions.write() = None;
+                *native_state().permissions.write() = None;
+                *native_state().query_handler.write() = None;
+                *native_state().section_reader.write() = None;
+                *native_state().block_state_resolver.write() = None;
+                *native_state().block_state_namer.write() = None;
+                Err(anyhow!("plugin thread exited before reporting readiness"))
+            }
         }
     }
 
@@ -512,6 +718,9 @@ impl PluginHost {
 
     /// Delivers `e` to plugins synchronously. Returns true if a plugin cancelled it.
     pub fn sync_cancel(&self, e: &Event) -> bool {
+        if self.reloading.load(Ordering::Acquire) {
+            return false;
+        }
         let (reply_tx, reply_rx) = bounded::<bool>(1);
         if self.tx.send(Msg::Sync(encode_event_for_jvm(e), reply_tx)).is_err() {
             return false;
@@ -532,9 +741,14 @@ impl PluginHost {
     /// Command words registered by plugins. Refreshed after startup and after each batch.
     pub fn commands(&self) -> Vec<String> {
         let mut out = self.commands.read().clone();
-        for name in self.command_specs.read().keys() {
+        for (name, spec) in self.command_specs.read().iter() {
             if !out.iter().any(|c| c.eq_ignore_ascii_case(name)) {
                 out.push(name.clone());
+            }
+            for alias in &spec.aliases {
+                if !out.iter().any(|c| c.eq_ignore_ascii_case(alias)) {
+                    out.push(alias.to_ascii_lowercase());
+                }
             }
         }
         out
@@ -545,12 +759,19 @@ impl PluginHost {
         self.command_specs.write().insert(spec.name.to_ascii_lowercase(), spec);
     }
 
-    /// Looks up rich command metadata (falling back to a default spec if registered via JVM only).
+    /// Looks up rich command metadata by name or alias (falling back to a default spec if registered via JVM only).
     pub fn command_spec(&self, name: &str) -> Option<PluginCommandSpec> {
         let key = name.to_ascii_lowercase();
-        if let Some(s) = self.command_specs.read().get(&key) {
+        let specs = self.command_specs.read();
+        if let Some(s) = specs.get(&key) {
             return Some(s.clone());
         }
+        for spec in specs.values() {
+            if spec.aliases.iter().any(|a| a.eq_ignore_ascii_case(&key)) {
+                return Some(spec.clone());
+            }
+        }
+        drop(specs);
         if self.commands.read().iter().any(|c| c.eq_ignore_ascii_case(name)) {
             return Some(PluginCommandSpec::simple(key));
         }
@@ -565,23 +786,73 @@ impl PluginHost {
         self.tab_completers.write().insert(cmd.into().to_ascii_lowercase(), Arc::new(f));
     }
 
-    /// Invokes any registered `TabCompleter` for `cmd` on `full_line`.
-    pub fn tab_complete(&self, cmd: &str, full_line: &str) -> Vec<String> {
+    /// Invokes any registered `TabCompleter` for `cmd` on `full_line` as `sender`, delegating to JVM
+    /// `SimpleCommandMap.tabComplete` when available and falling back to `spec.subcommands` only on
+    /// the first argument if JVM returns empty.
+    pub fn tab_complete_as(&self, sender: &str, cmd: &str, full_line: &str) -> Vec<String> {
         let key = cmd.to_ascii_lowercase();
         let cb = self.tab_completers.read().get(&key).cloned();
         if let Some(f) = cb {
             return f(full_line);
         }
-        if let Some(spec) = self.command_specs.read().get(&key) {
-            return spec.subcommands.clone();
+        if !self.reloading.load(Ordering::Acquire) {
+            let (reply_tx, reply_rx) = bounded::<Vec<String>>(1);
+            if self
+                .tx
+                .send(Msg::TabComplete {
+                    sender: sender.to_owned(),
+                    line: full_line.to_owned(),
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                if let Ok(list) = reply_rx.recv_timeout(Duration::from_millis(25)) {
+                    if !list.is_empty() {
+                        return list;
+                    }
+                }
+            }
+        }
+        let trimmed = full_line.trim_start_matches('/');
+        let token_slots = trimmed.split_whitespace().count() + usize::from(trimmed.ends_with(' '));
+        if token_slots <= 2 {
+            let specs = self.command_specs.read();
+            let spec = specs.get(&key).or_else(|| {
+                specs
+                    .values()
+                    .find(|s| s.aliases.iter().any(|a| a.eq_ignore_ascii_case(&key)))
+            });
+            if let Some(spec) = spec {
+                if !spec.subcommands.is_empty() {
+                    return spec.subcommands.clone();
+                }
+            }
         }
         Vec::new()
+    }
+
+    /// Invokes any registered `TabCompleter` for `cmd` on `full_line`, delegating to JVM `SimpleCommandMap.tabComplete` when available.
+    pub fn tab_complete(&self, cmd: &str, full_line: &str) -> Vec<String> {
+        self.tab_complete_as("CONSOLE", cmd, full_line)
     }
 
     /// Dynamically reloads all plugin jars from the plugin directory on the existing JVM
     /// (`onDisable` -> `onEnable`), without restarting the process or JVM.
     pub fn reload(&self) -> anyhow::Result<()> {
+        struct ReloadGuard<'a>(&'a AtomicBool);
+        impl Drop for ReloadGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.reloading.store(true, Ordering::Release);
+        let _guard = ReloadGuard(&self.reloading);
+
         let jars = list_jars(&self.dir)?;
+        native_state().reset_packet_filters();
+        self.scheduler.lock().cancel_all();
+        self.command_specs.write().clear();
+        self.tab_completers.write().clear();
         let (reply_tx, reply_rx) = bounded::<Result<(), String>>(1);
         self.tx
             .send(Msg::Reload(jars, reply_tx))
@@ -728,6 +999,9 @@ impl PluginHost {
         dir: PacketDirection,
         raw: &[u8],
     ) -> PacketInterceptResult {
+        if self.reloading.load(Ordering::Acquire) {
+            return PacketInterceptResult::Allow;
+        }
         let (reply_tx, reply_rx) = bounded::<PacketInterceptResult>(1);
         let msg = Msg::InterceptPacket {
             player: player.to_owned(),
@@ -755,7 +1029,16 @@ impl PluginHost {
     pub fn shutdown(mut self) {
         let _ = self.tx.send(Msg::Shutdown);
         let _ = self.done.recv_timeout(Duration::from_secs(2));
-        self.thread.take();
+        native_state().reset_packet_filters();
+        *native_state().actions.write() = None;
+        *native_state().permissions.write() = None;
+        *native_state().query_handler.write() = None;
+        *native_state().section_reader.write() = None;
+        *native_state().block_state_resolver.write() = None;
+        *native_state().block_state_namer.write() = None;
+        if let Some(jh) = self.thread.take() {
+            let _ = jh.join();
+        }
     }
 }
 
@@ -809,6 +1092,7 @@ struct Startup {
     actions: Sender<Action>,
     mask: Arc<AtomicU64>,
     commands: Arc<RwLock<Vec<String>>>,
+    command_specs: Arc<RwLock<AHashMap<String, PluginCommandSpec>>>,
     ready: Sender<Result<bool, String>>,
 }
 
@@ -870,6 +1154,11 @@ fn register_native_bridge(env: &mut Env) {
             fnPtr: jni_has_permission as *mut std::ffi::c_void,
         },
         jni::sys::JNINativeMethod {
+            name: c"nativeHasPermissionWithDefault".as_ptr() as *mut std::ffi::c_char,
+            signature: c"(Ljava/lang/String;ZILjava/lang/String;)Z".as_ptr() as *mut std::ffi::c_char,
+            fnPtr: jni_has_permission_with_default as *mut std::ffi::c_void,
+        },
+        jni::sys::JNINativeMethod {
             name: c"nativeSetPacketInterceptMask".as_ptr() as *mut std::ffi::c_char,
             signature: c"(I)V".as_ptr() as *mut std::ffi::c_char,
             fnPtr: jni_set_packet_intercept_mask as *mut std::ffi::c_void,
@@ -927,6 +1216,7 @@ fn register_native_bridge(env: &mut Env) {
     };
     if rc != 0 {
         tracing::warn!("NativeBridge RegisterNatives failed (rc={rc}; using fallback queue)");
+        clear_if_exception(env);
         return;
     }
     let _ = env.call_static_method(&cls, jni_str!("markNativeReady"), jni_sig!("()V"), &[]);
@@ -966,9 +1256,9 @@ fn run(s: Startup) {
     tracing::info!("JVM loaded from {}", libjvm.display());
 
     let mut ready = Some(s.ready.clone());
-    let Startup { jars, rx, actions, mask, commands, .. } = s;
+    let Startup { jars, rx, actions, mask, commands, command_specs, .. } = s;
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let res = session(env, &jars, &rx, &actions, &mask, &commands, &mut ready);
+        let res = session(env, &jars, &rx, &actions, &mask, &commands, &command_specs, &mut ready);
         if res.is_err() && env.exception_check() {
             env.exception_describe();
             env.exception_clear();
@@ -1007,13 +1297,14 @@ fn session(
     actions: &Sender<Action>,
     mask: &AtomicU64,
     commands: &RwLock<Vec<String>>,
+    command_specs: &RwLock<AHashMap<String, PluginCommandSpec>>,
     ready: &mut Option<Sender<Result<bool, String>>>,
 ) -> jni::errors::Result<()> {
     register_native_bridge(env);
     let host = env.find_class(jni_str!("rine/host/Host"))?;
 
     call_host_init(env, &host, jars)?;
-    after_call(env, &host, actions, mask, commands);
+    after_call(env, &host, actions, mask, commands, command_specs);
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok(true));
     }
@@ -1032,10 +1323,10 @@ fn session(
                     .v()
                 });
                 log_call_error("dispatch", env, result);
-                after_call(env, &host, actions, mask, commands);
+                after_call(env, &host, actions, mask, commands, command_specs);
             }
             Msg::Sync(encoded, reply) => {
-                let result = env.with_local_frame(4, |env| -> jni::errors::Result<bool> {
+                let result = env.with_local_frame(32, |env| -> jni::errors::Result<bool> {
                     let js = JString::from_str(env, &encoded)?;
                     env.call_static_method(
                         &host,
@@ -1053,10 +1344,36 @@ fn session(
                     }
                 };
                 let _ = reply.send(cancelled);
-                after_call(env, &host, actions, mask, commands);
+                after_call(env, &host, actions, mask, commands, command_specs);
+            }
+            Msg::TabComplete { sender, line, reply } => {
+                let result = env.with_local_frame(32, |env| -> jni::errors::Result<Vec<String>> {
+                    let js_sender = JString::from_str(env, &sender)?;
+                    let js_line = JString::from_str(env, &line)?;
+                    let raw = env
+                        .call_static_method(
+                            &host,
+                            jni_str!("tabComplete"),
+                            jni_sig!("(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;"),
+                            &[JValue::Object(&js_sender), JValue::Object(&js_line)],
+                        )?
+                        .l()?;
+                    if raw.is_null() {
+                        return Ok(Vec::new());
+                    }
+                    read_string_array(env, raw)
+                });
+                let out = match result {
+                    Ok(v) => v,
+                    Err(_) => {
+                        clear_if_exception(env);
+                        Vec::new()
+                    }
+                };
+                let _ = reply.send(out);
             }
             Msg::InterceptPacket { player, outbound, raw, reply } => {
-                let result = env.with_local_frame(8, |env| -> jni::errors::Result<PacketInterceptResult> {
+                let result = env.with_local_frame(32, |env| -> jni::errors::Result<PacketInterceptResult> {
                     let jp = JString::from_str(env, &player)?;
                     let jbytes = env.byte_array_from_slice(&raw)?;
                     let ret = env
@@ -1099,8 +1416,8 @@ fn session(
                 let res = call_host_init(env, &host, &new_jars);
                 match res {
                     Ok(()) => {
-                        refresh(env, &host, mask, commands);
-                        after_call(env, &host, actions, mask, commands);
+                        refresh(env, &host, mask, commands, command_specs);
+                        after_call(env, &host, actions, mask, commands, command_specs);
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -1127,20 +1444,33 @@ fn string_array<'local>(
 ) -> jni::errors::Result<JObjectArray<'local, JString<'local>>> {
     let placeholder = JString::from_str(env, "")?;
     let arr = JObjectArray::<JString>::new(env, items.len(), &placeholder)?;
+    env.delete_local_ref(placeholder);
     for (i, s) in items.iter().enumerate() {
         let js = JString::from_str(env, s)?;
         arr.set_element(env, i, &js)?;
+        env.delete_local_ref(js);
     }
     Ok(arr)
 }
 
 fn read_string_array(env: &mut Env, obj: JObject) -> jni::errors::Result<Vec<String>> {
+    if obj.is_null() {
+        return Ok(Vec::new());
+    }
     let arr = JObjectArray::<JString>::cast_local(env, obj)?;
+    if arr.is_null() {
+        return Ok(Vec::new());
+    }
     let len = arr.len(env)?;
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
         let s = arr.get_element(env, i)?;
-        out.push(s.try_to_string(env)?);
+        if s.is_null() {
+            continue;
+        }
+        let val = s.try_to_string(env)?;
+        env.delete_local_ref(s);
+        out.push(val);
     }
     Ok(out)
 }
@@ -1152,6 +1482,7 @@ fn after_call(
     actions: &Sender<Action>,
     mask: &AtomicU64,
     commands: &RwLock<Vec<String>>,
+    command_specs: &RwLock<AHashMap<String, PluginCommandSpec>>,
 ) {
     let result = env.with_local_frame(64, |env| -> jni::errors::Result<()> {
         let raw = env
@@ -1167,24 +1498,54 @@ fn after_call(
         Ok(())
     });
     log_call_error("drainActions", env, result);
-    refresh(env, host, mask, commands);
+    refresh(env, host, mask, commands, command_specs);
 }
 
-/// Re-reads the sync mask and the command list from Java.
-fn refresh(env: &mut Env, host: &JClass, mask: &AtomicU64, commands: &RwLock<Vec<String>>) {
-    let result = env.with_local_frame(64, |env| -> jni::errors::Result<(i64, Vec<String>)> {
+/// Re-reads the sync mask, command names, and rich command specs from Java.
+fn refresh(
+    env: &mut Env,
+    host: &JClass,
+    mask: &AtomicU64,
+    commands: &RwLock<Vec<String>>,
+    command_specs: &RwLock<AHashMap<String, PluginCommandSpec>>,
+) {
+    let result = env.with_local_frame(64, |env| -> jni::errors::Result<(i64, Vec<String>, Vec<String>)> {
         let bits = env
             .call_static_method(host, jni_str!("syncMask"), jni_sig!("()J"), &[])?
             .j()?;
         let raw = env
             .call_static_method(host, jni_str!("commands"), jni_sig!("()[Ljava/lang/String;"), &[])?
             .l()?;
-        Ok((bits, read_string_array(env, raw)?))
+        let names = read_string_array(env, raw)?;
+        let specs_json = match env.call_static_method(
+            host,
+            jni_str!("commandSpecsJson"),
+            jni_sig!("()[Ljava/lang/String;"),
+            &[],
+        ) {
+            Ok(v) => {
+                let obj = v.l()?;
+                if obj.is_null() { Vec::new() } else { read_string_array(env, obj)? }
+            }
+            Err(_) => {
+                clear_if_exception(env);
+                Vec::new()
+            }
+        };
+        Ok((bits, names, specs_json))
     });
     match result {
-        Ok((bits, names)) => {
+        Ok((bits, names, specs_json)) => {
             mask.store(bits as u64, Ordering::Release);
             *commands.write() = names;
+            if !specs_json.is_empty() {
+                let mut guard = command_specs.write();
+                for s in specs_json {
+                    if let Ok(spec) = serde_json::from_str::<PluginCommandSpec>(&s) {
+                        guard.insert(spec.name.to_ascii_lowercase(), spec);
+                    }
+                }
+            }
         }
         Err(e) => log_call_error("refresh", env, Err::<(), _>(e)),
     }

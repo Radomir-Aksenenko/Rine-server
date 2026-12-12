@@ -10,8 +10,6 @@ pub const BLOCK_GLOBAL_BITS: u8 = 16; // ceil(log2(35723))
 pub const BIOME_GLOBAL_BITS: u8 = 7; // ceil(log2(67))
 
 const PACKET_ID: i32 = 46;
-/// Heightmap entries: 256 values, 9 bits each, 7 values per long -> 37 longs.
-const HEIGHTMAP_LONGS: usize = 37;
 
 /// Write the body of ClientboundLevelChunkWithLightPacket (packet id 46) INCLUDING the leading VarInt packet id 46.
 pub fn encode_chunk_packet(chunk: &Chunk, out: &mut BytesMut) {
@@ -20,10 +18,11 @@ pub fn encode_chunk_packet(chunk: &Chunk, out: &mut BytesMut) {
     out.w_i32(chunk.pos.z);
 
     // heightmaps: WORLD_SURFACE (1), MOTION_BLOCKING (4), MOTION_BLOCKING_NO_LEAVES (5)
+    let hm_height = chunk.height();
     out.w_varint(3);
-    write_heightmap(out, 1, &chunk.world_surface);
-    write_heightmap(out, 4, &chunk.motion_blocking);
-    write_heightmap(out, 5, &chunk.motion_blocking_no_leaves);
+    write_heightmap(out, 1, hm_height, &chunk.world_surface);
+    write_heightmap(out, 4, hm_height, &chunk.motion_blocking);
+    write_heightmap(out, 5, hm_height, &chunk.motion_blocking_no_leaves);
 
     // section buffer, length-prefixed (reusing a thread-local scratch buffer)
     thread_local! {
@@ -60,15 +59,20 @@ pub fn encode_chunk_packet(chunk: &Chunk, out: &mut BytesMut) {
     write_light(chunk, out);
 }
 
-fn write_heightmap<W: Writer + ?Sized>(out: &mut W, type_id: i32, map: &[u16; 256]) {
+/// Encodes one Vanilla 26.3 heightmap (`SimpleBitStorage(Mth.ceillog2(chunk.getHeight() + 1), 256)`).
+fn write_heightmap<W: Writer + ?Sized>(out: &mut W, type_id: i32, height: i32, map: &[u16; 256]) {
+    let bits = ceil_log2((height.max(16) as usize) + 1).max(1) as usize;
+    let per_long = 64 / bits;
+    let n_longs = 256usize.div_ceil(per_long);
+    let mask = (1u64 << bits) - 1;
     out.w_varint(type_id);
-    out.w_varint(HEIGHTMAP_LONGS as i32);
-    for j in 0..HEIGHTMAP_LONGS {
+    out.w_varint(n_longs as i32);
+    for j in 0..n_longs {
         let mut v: u64 = 0;
-        for k in 0..7 {
-            let col = j * 7 + k;
+        for k in 0..per_long {
+            let col = j * per_long + k;
             if col < 256 {
-                v |= ((map[col] as u64) & 0x1FF) << (k * 9);
+                v |= (u64::from(map[col]) & mask) << (k * bits);
             }
         }
         out.w_i64(v as i64);
@@ -340,9 +344,13 @@ fn write_biomes(biomes: &[u8; 64], out: &mut Vec<u8>) {
     }
 }
 
-fn write_bitset<W: Writer + ?Sized>(out: &mut W, mask: u32) {
-    let bytes = mask.to_le_bytes();
-    let mut len = 4;
+#[inline]
+fn set_bit(mask: &mut [u8; 33], i: usize) {
+    mask[i >> 3] |= 1u8 << (i & 7);
+}
+
+fn write_bitset_bytes<W: Writer + ?Sized>(out: &mut W, bytes: &[u8; 33]) {
+    let mut len = bytes.len();
     while len > 0 && bytes[len - 1] == 0 {
         len -= 1;
     }
@@ -353,15 +361,19 @@ fn write_bitset<W: Writer + ?Sized>(out: &mut W, mask: u32) {
 /// Light part (ClientboundLightUpdatePacketData) for `chunk.sections.len() + 2` light sections.
 /// Index i is section y = (min_section_y - 1) + i: index 0 is below the world, last index above it.
 pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
-    const MAX_N: usize = SECTIONS + 2;
+    write_light_with_sky(chunk, chunk.dim.has_skylight(), out);
+}
+
+/// Light part (ClientboundLightUpdatePacketData) with an explicit `has_sky` flag.
+pub fn write_light_with_sky(chunk: &Chunk, has_sky: bool, out: &mut impl Writer) {
+    const MAX_N: usize = 256 + 2;
     static FULL: [u8; 2048] = [0xFF; 2048];
     let n = (chunk.sections.len() + 2).min(MAX_N);
-    let has_sky = chunk.dim.has_skylight();
 
-    let mut sky_mask = 0u32;
-    let mut block_mask = 0u32;
-    let mut empty_sky = 0u32;
-    let mut empty_block = 0u32;
+    let mut sky_mask = [0u8; 33];
+    let mut block_mask = [0u8; 33];
+    let mut empty_sky = [0u8; 33];
+    let mut empty_block = [0u8; 33];
     let mut sky_arrays: [&[u8]; MAX_N] = [&[]; MAX_N];
     let mut block_arrays: [&[u8]; MAX_N] = [&[]; MAX_N];
     let mut sky_n = 0usize;
@@ -389,11 +401,11 @@ pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
             };
             match sky {
                 Some(a) => {
-                    sky_mask |= 1 << i;
+                    set_bit(&mut sky_mask, i);
                     sky_arrays[sky_n] = a;
                     sky_n += 1;
                 }
-                None => empty_sky |= 1 << i,
+                None => set_bit(&mut empty_sky, i),
             }
         }
 
@@ -406,18 +418,18 @@ pub fn write_light(chunk: &Chunk, out: &mut impl Writer) {
         };
         match blk {
             Some(a) => {
-                block_mask |= 1 << i;
+                set_bit(&mut block_mask, i);
                 block_arrays[block_n] = a;
                 block_n += 1;
             }
-            None => empty_block |= 1 << i,
+            None => set_bit(&mut empty_block, i),
         }
     }
 
-    write_bitset(out, sky_mask);
-    write_bitset(out, block_mask);
-    write_bitset(out, empty_sky);
-    write_bitset(out, empty_block);
+    write_bitset_bytes(out, &sky_mask);
+    write_bitset_bytes(out, &block_mask);
+    write_bitset_bytes(out, &empty_sky);
+    write_bitset_bytes(out, &empty_block);
     out.w_varint(sky_n as i32);
     for &a in &sky_arrays[..sky_n] {
         out.w_varint(2048);
@@ -642,6 +654,30 @@ mod tests {
             out.windows(sign_msg.len()).any(|w| w == sign_msg.as_bytes()),
             "sign update tag must still be serialized into chunk packets"
         );
+    }
+
+    #[test]
+    fn write_light_encodes_48_section_tall_chunk_bitset() {
+        rine_data::init();
+        let glow = rine_data::get().blocks.default_state("glowstone");
+        let mut chunk = Chunk::new_with_bounds(ChunkPos::new(0, 0), crate::dim::DimensionId::Overworld, -64, 48);
+        chunk.set(8, chunk.max_y(), 8, glow);
+        crate::light::light_chunk(&mut chunk);
+
+        let mut pkt = BytesMut::new();
+        encode_chunk_packet(&chunk, &mut pkt);
+        assert!(!pkt.is_empty());
+
+        let mut out: Vec<u8> = Vec::new();
+        write_light(&chunk, &mut out);
+        let mut r = Reader::new(&out);
+        let sky_len = r.varint().unwrap() as usize;
+        let _ = r.bytes(sky_len).unwrap();
+        let block_len = r.varint().unwrap() as usize;
+        assert!(block_len >= 7, "expected >= 7 bytes for 50-bit block_mask, got {block_len}");
+        let block_bytes = r.bytes(block_len).unwrap();
+        assert_ne!(block_bytes[48 >> 3] & (1u8 << (48 & 7)), 0, "bit 48 (section 47) must be set");
+        assert_ne!(block_bytes[49 >> 3] & (1u8 << (49 & 7)), 0, "bit 49 (above-world) must be set");
     }
 }
 

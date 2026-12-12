@@ -206,25 +206,51 @@ public final class RineScoreboardManager {
             this.board = board;
             this.name = name;
             this.displayName = name;
+            pushTeam(0, null);
+        }
+
+        private void pushTeam(int mode, String entry) {
+            if (entry != null) {
+                NativeBridge.pushAction(RineJson.action("scoreboard_team",
+                    "name", name, "mode", mode,
+                    "display_json", RineJson.componentToJson(Component.text(displayName)),
+                    "prefix_json", RineJson.componentToJson(Component.text(prefix)),
+                    "suffix_json", RineJson.componentToJson(Component.text(suffix)),
+                    "entries", java.util.List.of(entry)));
+            } else {
+                NativeBridge.pushAction(RineJson.action("scoreboard_team",
+                    "name", name, "mode", mode,
+                    "display_json", RineJson.componentToJson(Component.text(displayName)),
+                    "prefix_json", RineJson.componentToJson(Component.text(prefix)),
+                    "suffix_json", RineJson.componentToJson(Component.text(suffix))));
+            }
         }
 
         public String getName() { return name; }
         public String getDisplayName() { return displayName; }
-        public void setDisplayName(String d) { this.displayName = d == null ? "" : d; }
+        public void setDisplayName(String d) { this.displayName = d == null ? "" : d; pushTeam(2, null); }
+        public Component displayName() { return Component.text(displayName); }
+        public void displayName(Component d) { this.displayName = d == null ? "" : RineJson.componentToPlain(d); pushTeam(2, null); }
         public String getPrefix() { return prefix; }
-        public void setPrefix(String p) { this.prefix = p == null ? "" : p; }
+        public void setPrefix(String p) { this.prefix = p == null ? "" : p; pushTeam(2, null); }
         public Component prefix() { return Component.text(prefix); }
-        public void prefix(Component p) { this.prefix = p == null ? "" : RineJson.componentToPlain(p); }
+        public void prefix(Component p) { this.prefix = p == null ? "" : RineJson.componentToPlain(p); pushTeam(2, null); }
         public String getSuffix() { return suffix; }
-        public void setSuffix(String s) { this.suffix = s == null ? "" : s; }
+        public void setSuffix(String s) { this.suffix = s == null ? "" : s; pushTeam(2, null); }
         public Component suffix() { return Component.text(suffix); }
-        public void suffix(Component s) { this.suffix = s == null ? "" : RineJson.componentToPlain(s); }
-        public void addEntry(String entry) { if (entry != null) entries.add(entry); }
-        public boolean removeEntry(String entry) { return entry != null && entries.remove(entry); }
+        public void suffix(Component s) { this.suffix = s == null ? "" : RineJson.componentToPlain(s); pushTeam(2, null); }
+        public void addEntry(String entry) {
+            if (entry != null && entries.add(entry)) pushTeam(3, entry);
+        }
+        public boolean removeEntry(String entry) {
+            boolean removed = entry != null && entries.remove(entry);
+            if (removed) pushTeam(4, entry);
+            return removed;
+        }
         public boolean hasEntry(String entry) { return entry != null && entries.contains(entry); }
         public Set<String> getEntries() { return Collections.unmodifiableSet(entries); }
         public int getSize() { return entries.size(); }
         public Scoreboard getScoreboard() { return board.bukkit; }
-        public void unregister() { board.teams.remove(name); }
+        public void unregister() { board.teams.remove(name); pushTeam(1, null); }
     }
 }

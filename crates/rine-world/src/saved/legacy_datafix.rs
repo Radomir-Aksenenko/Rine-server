@@ -414,7 +414,7 @@ pub fn fix_entity_id_ver(id: &str) -> &str {
         "Ghast" => "minecraft:ghast",
         "Giant" => "minecraft:giant",
         "Guardian" => "minecraft:guardian",
-        "Horse" => "minecraft:horse",
+        "EntityHorse" | "Horse" => "minecraft:horse",
         "Husk" => "minecraft:husk",
         "Item" => "minecraft:item",
         "ItemFrame" => "minecraft:item_frame",
@@ -540,53 +540,495 @@ pub fn legacy_ench_id(id: i32) -> Option<&'static str> {
     })
 }
 
+/// Maps pre-1.11 `spawn_egg` numeric `Damage` values to legacy entity names (`ItemSpawnEggFix`).
+fn legacy_spawn_egg_entity(dmg: i32) -> Option<&'static str> {
+    Some(match dmg & 0xFF {
+        1 => "Item",
+        2 => "XPOrb",
+        7 => "ThrownEgg",
+        8 => "LeashKnot",
+        9 => "Painting",
+        10 => "Arrow",
+        11 => "Snowball",
+        12 => "Fireball",
+        13 => "SmallFireball",
+        14 => "ThrownEnderpearl",
+        15 => "EyeOfEnderSignal",
+        16 => "ThrownPotion",
+        17 => "ThrownExpBottle",
+        18 => "ItemFrame",
+        19 => "WitherSkull",
+        20 => "PrimedTnt",
+        21 => "FallingSand",
+        22 => "FireworksRocketEntity",
+        23 => "TippedArrow",
+        24 => "SpectralArrow",
+        25 => "ShulkerBullet",
+        26 => "DragonFireball",
+        30 => "ArmorStand",
+        40 => "MinecartCommandBlock",
+        41 => "Boat",
+        42 => "MinecartRideable",
+        43 => "MinecartChest",
+        44 => "MinecartFurnace",
+        45 => "MinecartTNT",
+        46 => "MinecartHopper",
+        47 => "MinecartSpawner",
+        50 => "Creeper",
+        51 => "Skeleton",
+        52 => "Spider",
+        53 => "Giant",
+        54 => "Zombie",
+        55 => "Slime",
+        56 => "Ghast",
+        57 => "PigZombie",
+        58 => "Enderman",
+        59 => "CaveSpider",
+        60 => "Silverfish",
+        61 => "Blaze",
+        62 => "LavaSlime",
+        63 => "EnderDragon",
+        64 => "WitherBoss",
+        65 => "Bat",
+        66 => "Witch",
+        67 => "Endermite",
+        68 => "Guardian",
+        69 => "Shulker",
+        90 => "Pig",
+        91 => "Sheep",
+        92 => "Cow",
+        93 => "Chicken",
+        94 => "Squid",
+        95 => "Wolf",
+        96 => "MushroomCow",
+        97 => "SnowMan",
+        98 => "Ozelot",
+        99 => "VillagerGolem",
+        100 => "EntityHorse",
+        101 => "Rabbit",
+        120 => "Villager",
+        200 => "EnderCrystal",
+        _ => return None,
+    })
+}
+
+fn is_legacy_damageable_item(short: &str) -> bool {
+    matches!(
+        short,
+        "bow"
+            | "carrot_on_a_stick"
+            | "chainmail_boots"
+            | "chainmail_chestplate"
+            | "chainmail_helmet"
+            | "chainmail_leggings"
+            | "diamond_axe"
+            | "diamond_boots"
+            | "diamond_chestplate"
+            | "diamond_helmet"
+            | "diamond_hoe"
+            | "diamond_leggings"
+            | "diamond_pickaxe"
+            | "diamond_shovel"
+            | "diamond_sword"
+            | "elytra"
+            | "fishing_rod"
+            | "flint_and_steel"
+            | "golden_axe"
+            | "golden_boots"
+            | "golden_chestplate"
+            | "golden_helmet"
+            | "golden_hoe"
+            | "golden_leggings"
+            | "golden_pickaxe"
+            | "golden_shovel"
+            | "golden_sword"
+            | "iron_axe"
+            | "iron_boots"
+            | "iron_chestplate"
+            | "iron_helmet"
+            | "iron_hoe"
+            | "iron_leggings"
+            | "iron_pickaxe"
+            | "iron_shovel"
+            | "iron_sword"
+            | "leather_boots"
+            | "leather_chestplate"
+            | "leather_helmet"
+            | "leather_leggings"
+            | "shears"
+            | "shield"
+            | "stone_axe"
+            | "stone_hoe"
+            | "stone_pickaxe"
+            | "stone_shovel"
+            | "stone_sword"
+            | "wooden_axe"
+            | "wooden_hoe"
+            | "wooden_pickaxe"
+            | "wooden_shovel"
+            | "wooden_sword"
+    )
+}
+
+#[inline]
+fn color_idx(dmg: i32) -> usize {
+    if (0..=15).contains(&dmg) { dmg as usize } else { 0 }
+}
+
+fn flatten_spawn_egg(fields: &[(String, Tag)], dmg: i32) -> String {
+    let raw_ent = fields
+        .iter()
+        .find(|(k, _)| k == "tag")
+        .and_then(|(_, t)| t.get_compound("EntityTag"))
+        .and_then(|et| et.get_str("id"))
+        .or_else(|| legacy_spawn_egg_entity(dmg));
+    let Some(raw) = raw_ent else {
+        return "minecraft:pig_spawn_egg".into();
+    };
+    let fixed = fix_entity_id_ver(raw);
+    let short = fixed.strip_prefix("minecraft:").unwrap_or(fixed);
+    format!("minecraft:{short}_spawn_egg")
+}
+
 /// Flattens pre-1.13 item `id` + `Damage` metadata and converts `tag.ench` -> `tag.Enchantments`.
-pub fn flatten_legacy_1_12_item(fields: &mut Vec<(String, Tag)>, from_ver: i32) {
+/// Returns `true` when `id` was flattened directly to its canonical 26.3 ID.
+pub fn flatten_legacy_1_12_item(fields: &mut Vec<(String, Tag)>, from_ver: i32) -> bool {
     if from_ver >= DATA_VERSION_1_13 {
-        return;
+        return false;
     }
-    let dmg = fields
+    let has_damage_field = fields.iter().any(|(k, _)| k == "Damage");
+    let mut dmg = fields
         .iter()
         .find(|(k, _)| k == "Damage")
         .and_then(|(_, v)| match v { Tag::Short(s) => Some(*s as i32), Tag::Int(i) => Some(*i), _ => None })
         .unwrap_or(0);
-    let mut consumed_damage = false;
+    let current_short = fields
+        .iter()
+        .find(|(k, _)| k == "id")
+        .and_then(|(_, v)| match v { Tag::String(s) => Some(s.strip_prefix("minecraft:").unwrap_or(s.as_str()).to_string()), _ => None });
+
+    if current_short.as_deref() == Some("banner") && !has_damage_field {
+        if let Some((_, Tag::Compound(tag_fields))) = fields.iter_mut().find(|(k, _)| k == "tag") {
+            if let Some((_, Tag::Compound(be))) = tag_fields.iter_mut().find(|(k, _)| k == "BlockEntityTag") {
+                if let Some(base_pos) = be.iter().position(|(k, _)| k == "Base") {
+                    let base = match be[base_pos].1 {
+                        Tag::Int(i) => i,
+                        Tag::Short(s) => i32::from(s),
+                        Tag::Byte(b) => i32::from(b),
+                        _ => 0,
+                    };
+                    dmg = base & 15;
+                    be.remove(base_pos);
+                }
+            }
+        }
+    }
+
+    let spawn_egg_id = if current_short.as_deref() == Some("spawn_egg") {
+        Some(flatten_spawn_egg(fields, dmg))
+    } else {
+        None
+    };
+
+    let mut shulker_color: Option<usize> = None;
+    if current_short.as_deref() == Some("shulker_box") {
+        if let Some((_, Tag::Compound(tag_fields))) = fields.iter_mut().find(|(k, _)| k == "tag") {
+            if let Some((_, Tag::Compound(be))) = tag_fields.iter_mut().find(|(k, _)| k == "BlockEntityTag") {
+                if let Some(cpos) = be.iter().position(|(k, _)| k == "Color") {
+                    let c = match be[cpos].1 {
+                        Tag::Byte(b) => i32::from(b),
+                        Tag::Short(s) => i32::from(s),
+                        Tag::Int(i) => i,
+                        _ => 0,
+                    };
+                    be.remove(cpos);
+                    shulker_color = Some((c.rem_euclid(16)) as usize);
+                }
+            }
+        }
+    }
+
+    let mut is_damageable = false;
+    let mut is_filled_map = false;
+    let mut flattened_id = false;
     if let Some((_, Tag::String(id))) = fields.iter_mut().find(|(k, _)| k == "id") {
         let short = id.strip_prefix("minecraft:").unwrap_or(id.as_str());
-        let m = (dmg.clamp(0, 15)) as usize;
+        is_damageable = is_legacy_damageable_item(short);
+        is_filled_map = short == "filled_map";
         let replacement: Option<String> = match short {
-            "wool" => Some(format!("minecraft:{}_wool", COLORS[m])),
-            "carpet" => Some(format!("minecraft:{}_carpet", COLORS[m])),
-            "stained_glass" => Some(format!("minecraft:{}_stained_glass", COLORS[m])),
-            "stained_glass_pane" => Some(format!("minecraft:{}_stained_glass_pane", COLORS[m])),
-            "stained_hardened_clay" => Some(format!("minecraft:{}_terracotta", COLORS[m])),
-            "concrete" => Some(format!("minecraft:{}_concrete", COLORS[m])),
-            "concrete_powder" => Some(format!("minecraft:{}_concrete_powder", COLORS[m])),
-            "planks" => Some(format!("minecraft:{}_planks", WOODS_6[m.min(5)])),
-            "log" => Some(format!("minecraft:{}_log", WOODS_4[m & 3])),
-            "log2" => Some(if (m & 1) == 1 { "minecraft:dark_oak_log" } else { "minecraft:acacia_log" }.into()),
-            "sapling" => Some(format!("minecraft:{}_sapling", WOODS_6[m.min(5)])),
-            "coal" if dmg == 1 => Some("minecraft:charcoal".into()),
-            "golden_apple" if dmg == 1 => Some("minecraft:enchanted_golden_apple".into()),
-            "dye" => Some(match m {
-                0 => "minecraft:ink_sac", 1 => "minecraft:red_dye", 2 => "minecraft:green_dye",
-                3 => "minecraft:cocoa_beans", 4 => "minecraft:lapis_lazuli", 5 => "minecraft:purple_dye",
-                6 => "minecraft:cyan_dye", 7 => "minecraft:light_gray_dye", 8 => "minecraft:gray_dye",
-                9 => "minecraft:pink_dye", 10 => "minecraft:lime_dye", 11 => "minecraft:yellow_dye",
-                12 => "minecraft:light_blue_dye", 13 => "minecraft:magenta_dye", 14 => "minecraft:orange_dye",
-                _ => "minecraft:bone_meal",
+            "stone" => Some(match dmg {
+                1 => "minecraft:granite",
+                2 => "minecraft:polished_granite",
+                3 => "minecraft:diorite",
+                4 => "minecraft:polished_diorite",
+                5 => "minecraft:andesite",
+                6 => "minecraft:polished_andesite",
+                _ => "minecraft:stone",
             }.into()),
+            "dirt" => Some(match dmg {
+                1 => "minecraft:coarse_dirt",
+                2 => "minecraft:podzol",
+                _ => "minecraft:dirt",
+            }.into()),
+            "sand" => Some(if dmg == 1 { "minecraft:red_sand" } else { "minecraft:sand" }.into()),
+            "leaves" => Some(format!("minecraft:{}_leaves", WOODS_4[if (0..=3).contains(&dmg) { dmg as usize } else { 0 }])),
+            "leaves2" => Some(if dmg == 1 { "minecraft:dark_oak_leaves" } else { "minecraft:acacia_leaves" }.into()),
+            "log" => Some(format!("minecraft:{}_log", WOODS_4[if (0..=3).contains(&dmg) { dmg as usize } else { 0 }])),
+            "log2" => Some(if dmg == 1 { "minecraft:dark_oak_log" } else { "minecraft:acacia_log" }.into()),
+            "sapling" => Some(format!("minecraft:{}_sapling", WOODS_6[if (0..=5).contains(&dmg) { dmg as usize } else { 0 }])),
+            "planks" => Some(format!("minecraft:{}_planks", WOODS_6[if (0..=5).contains(&dmg) { dmg as usize } else { 0 }])),
+            "quartz_block" => Some(match dmg {
+                1 => "minecraft:chiseled_quartz_block",
+                2 => "minecraft:quartz_pillar",
+                _ => "minecraft:quartz_block",
+            }.into()),
+            "anvil" => Some(match dmg {
+                1 => "minecraft:chipped_anvil",
+                2 => "minecraft:damaged_anvil",
+                _ => "minecraft:anvil",
+            }.into()),
+            "wool" => Some(format!("minecraft:{}_wool", COLORS[color_idx(dmg)])),
+            "carpet" => Some(format!("minecraft:{}_carpet", COLORS[color_idx(dmg)])),
+            "hardened_clay" => Some("minecraft:terracotta".into()),
+            "stained_hardened_clay" => Some(format!("minecraft:{}_terracotta", COLORS[color_idx(dmg)])),
+            "silver_glazed_terracotta" => Some("minecraft:light_gray_glazed_terracotta".into()),
+            "stained_glass" => Some(format!("minecraft:{}_stained_glass", COLORS[color_idx(dmg)])),
+            "stained_glass_pane" => Some(format!("minecraft:{}_stained_glass_pane", COLORS[color_idx(dmg)])),
+            "prismarine" => Some(match dmg {
+                1 => "minecraft:prismarine_bricks",
+                2 => "minecraft:dark_prismarine",
+                _ => "minecraft:prismarine",
+            }.into()),
+            "concrete" => Some(format!("minecraft:{}_concrete", COLORS[color_idx(dmg)])),
+            "concrete_powder" => Some(format!("minecraft:{}_concrete_powder", COLORS[color_idx(dmg)])),
+            "cobblestone_wall" => Some(if dmg == 1 { "minecraft:mossy_cobblestone_wall" } else { "minecraft:cobblestone_wall" }.into()),
+            "sandstone" => Some(match dmg {
+                1 => "minecraft:chiseled_sandstone",
+                2 => "minecraft:cut_sandstone",
+                _ => "minecraft:sandstone",
+            }.into()),
+            "red_sandstone" => Some(match dmg {
+                1 => "minecraft:chiseled_red_sandstone",
+                2 => "minecraft:cut_red_sandstone",
+                _ => "minecraft:red_sandstone",
+            }.into()),
+            "stonebrick" => Some(match dmg {
+                1 => "minecraft:mossy_stone_bricks",
+                2 => "minecraft:cracked_stone_bricks",
+                3 => "minecraft:chiseled_stone_bricks",
+                _ => "minecraft:stone_bricks",
+            }.into()),
+            "monster_egg" => Some(match dmg {
+                1 => "minecraft:infested_cobblestone",
+                2 => "minecraft:infested_stone_bricks",
+                3 => "minecraft:infested_mossy_stone_bricks",
+                4 => "minecraft:infested_cracked_stone_bricks",
+                5 => "minecraft:infested_chiseled_stone_bricks",
+                _ => "minecraft:infested_stone",
+            }.into()),
+            "yellow_flower" => Some("minecraft:dandelion".into()),
+            "red_flower" => Some(match dmg {
+                1 => "minecraft:blue_orchid",
+                2 => "minecraft:allium",
+                3 => "minecraft:azure_bluet",
+                4 => "minecraft:red_tulip",
+                5 => "minecraft:orange_tulip",
+                6 => "minecraft:white_tulip",
+                7 => "minecraft:pink_tulip",
+                8 => "minecraft:oxeye_daisy",
+                _ => "minecraft:poppy",
+            }.into()),
+            "double_plant" => Some(match dmg {
+                1 => "minecraft:lilac",
+                2 => "minecraft:tall_grass",
+                3 => "minecraft:large_fern",
+                4 => "minecraft:rose_bush",
+                5 => "minecraft:peony",
+                _ => "minecraft:sunflower",
+            }.into()),
+            "deadbush" => Some("minecraft:dead_bush".into()),
+            "tallgrass" => Some(match dmg {
+                1 => "minecraft:short_grass",
+                2 => "minecraft:fern",
+                _ => "minecraft:dead_bush",
+            }.into()),
+            "sponge" => Some(if dmg == 1 { "minecraft:wet_sponge" } else { "minecraft:sponge" }.into()),
+            "purpur_slab" => Some("minecraft:purpur_slab".into()),
+            "stone_slab" => Some(match dmg {
+                1 => "minecraft:sandstone_slab",
+                2 => "minecraft:petrified_oak_slab",
+                3 => "minecraft:cobblestone_slab",
+                4 => "minecraft:brick_slab",
+                5 => "minecraft:stone_brick_slab",
+                6 => "minecraft:nether_brick_slab",
+                7 => "minecraft:quartz_slab",
+                _ => "minecraft:smooth_stone_slab",
+            }.into()),
+            "stone_slab2" => Some("minecraft:red_sandstone_slab".into()),
+            "wooden_slab" => Some(format!("minecraft:{}_slab", WOODS_6[if (0..=5).contains(&dmg) { dmg as usize } else { 0 }])),
+            "coal" => Some(if dmg == 1 { "minecraft:charcoal" } else { "minecraft:coal" }.into()),
+            "fish" => Some(match dmg {
+                1 => "minecraft:salmon",
+                2 => "minecraft:tropical_fish",
+                3 => "minecraft:pufferfish",
+                _ => "minecraft:cod",
+            }.into()),
+            "cooked_fish" | "cooked_fished" => Some(if dmg == 1 { "minecraft:cooked_salmon" } else { "minecraft:cooked_cod" }.into()),
+            "skull" => Some(match dmg {
+                1 => "minecraft:wither_skeleton_skull",
+                2 => "minecraft:zombie_head",
+                3 => "minecraft:player_head",
+                4 => "minecraft:creeper_head",
+                5 => "minecraft:dragon_head",
+                _ => "minecraft:skeleton_skull",
+            }.into()),
+            "golden_apple" => Some(if dmg == 1 { "minecraft:enchanted_golden_apple" } else { "minecraft:golden_apple" }.into()),
+            "fireworks" => Some("minecraft:firework_rocket".into()),
+            "firework_charge" => Some("minecraft:firework_star".into()),
+            "dye" => Some(match dmg {
+                1 => "minecraft:red_dye",
+                2 => "minecraft:green_dye",
+                3 => "minecraft:cocoa_beans",
+                4 => "minecraft:lapis_lazuli",
+                5 => "minecraft:purple_dye",
+                6 => "minecraft:cyan_dye",
+                7 => "minecraft:light_gray_dye",
+                8 => "minecraft:gray_dye",
+                9 => "minecraft:pink_dye",
+                10 => "minecraft:lime_dye",
+                11 => "minecraft:yellow_dye",
+                12 => "minecraft:light_blue_dye",
+                13 => "minecraft:magenta_dye",
+                14 => "minecraft:orange_dye",
+                15 => "minecraft:bone_meal",
+                _ => "minecraft:ink_sac",
+            }.into()),
+            "shulker_box" => shulker_color.map(|c| {
+                if c == 10 {
+                    "minecraft:shulker_box".into()
+                } else {
+                    format!("minecraft:{}_shulker_box", COLORS[c])
+                }
+            }),
+            "silver_shulker_box" => Some("minecraft:light_gray_shulker_box".into()),
+            "purple_shulker_box" => Some("minecraft:shulker_box".into()),
+            "fence" => Some("minecraft:oak_fence".into()),
+            "fence_gate" => Some("minecraft:oak_fence_gate".into()),
+            "wooden_door" => Some("minecraft:oak_door".into()),
+            "boat" => Some("minecraft:oak_boat".into()),
+            "lit_pumpkin" => Some("minecraft:jack_o_lantern".into()),
+            "pumpkin" => Some("minecraft:carved_pumpkin".into()),
+            "trapdoor" => Some("minecraft:oak_trapdoor".into()),
+            "nether_brick" => Some("minecraft:nether_bricks".into()),
+            "red_nether_brick" => Some("minecraft:red_nether_bricks".into()),
+            "netherbrick" => Some("minecraft:nether_brick".into()),
+            "wooden_button" => Some("minecraft:oak_button".into()),
+            "wooden_pressure_plate" => Some("minecraft:oak_pressure_plate".into()),
+            "noteblock" => Some("minecraft:note_block".into()),
             "sign" => Some("minecraft:oak_sign".into()),
+            "bed" => Some(format!(
+                "minecraft:{}_bed",
+                COLORS[if from_ver < 1125 && dmg == 0 { 14 } else { color_idx(dmg) }]
+            )),
+            "banner" => Some(format!("minecraft:{}_banner", COLORS[15 - color_idx(dmg)])),
+            "grass" => Some("minecraft:grass_block".into()),
+            "brick_block" => Some("minecraft:bricks".into()),
+            "end_bricks" => Some("minecraft:end_stone_bricks".into()),
+            "golden_rail" => Some("minecraft:powered_rail".into()),
+            "magma" => Some("minecraft:magma_block".into()),
+            "quartz_ore" => Some("minecraft:nether_quartz_ore".into()),
+            "reeds" => Some("minecraft:sugar_cane".into()),
+            "slime" => Some("minecraft:slime_block".into()),
+            "stone_stairs" => Some("minecraft:cobblestone_stairs".into()),
+            "waterlily" => Some("minecraft:lily_pad".into()),
+            "web" => Some("minecraft:cobweb".into()),
+            "snow" => Some("minecraft:snow_block".into()),
+            "snow_layer" => Some("minecraft:snow".into()),
+            "record_11" => Some("minecraft:music_disc_11".into()),
+            "record_13" => Some("minecraft:music_disc_13".into()),
+            "record_blocks" => Some("minecraft:music_disc_blocks".into()),
+            "record_cat" => Some("minecraft:music_disc_cat".into()),
+            "record_chirp" => Some("minecraft:music_disc_chirp".into()),
+            "record_far" => Some("minecraft:music_disc_far".into()),
+            "record_mall" => Some("minecraft:music_disc_mall".into()),
+            "record_mellohi" => Some("minecraft:music_disc_mellohi".into()),
+            "record_stal" => Some("minecraft:music_disc_stal".into()),
+            "record_strad" => Some("minecraft:music_disc_strad".into()),
+            "record_wait" => Some("minecraft:music_disc_wait".into()),
+            "record_ward" => Some("minecraft:music_disc_ward".into()),
+            "totem" => Some("minecraft:totem_of_undying".into()),
+            "melon" => Some("minecraft:melon_slice".into()),
+            "melon_block" => Some("minecraft:melon".into()),
+            "speckled_melon" => Some("minecraft:glistering_melon_slice".into()),
+            "chorus_fruit_popped" => Some("minecraft:popped_chorus_fruit".into()),
+            "clownfish" => Some("minecraft:tropical_fish".into()),
+            "mob_spawner" => Some("minecraft:spawner".into()),
+            "portal" => Some("minecraft:nether_portal".into()),
+            "oak_bark" => Some("minecraft:oak_wood".into()),
+            "spruce_bark" => Some("minecraft:spruce_wood".into()),
+            "birch_bark" => Some("minecraft:birch_wood".into()),
+            "jungle_bark" => Some("minecraft:jungle_wood".into()),
+            "acacia_bark" => Some("minecraft:acacia_wood".into()),
+            "dark_oak_bark" => Some("minecraft:dark_oak_wood".into()),
+            "stripped_oak_bark" => Some("minecraft:stripped_oak_wood".into()),
+            "stripped_spruce_bark" => Some("minecraft:stripped_spruce_wood".into()),
+            "stripped_birch_bark" => Some("minecraft:stripped_birch_wood".into()),
+            "stripped_jungle_bark" => Some("minecraft:stripped_jungle_wood".into()),
+            "stripped_acacia_bark" => Some("minecraft:stripped_acacia_wood".into()),
+            "stripped_dark_oak_bark" => Some("minecraft:stripped_dark_oak_wood".into()),
+            "sea_grass" => Some("minecraft:seagrass".into()),
+            "tall_sea_grass" => Some("minecraft:tall_seagrass".into()),
+            "prismarine_bricks_slab" => Some("minecraft:prismarine_brick_slab".into()),
+            "prismarine_bricks_stairs" => Some("minecraft:prismarine_brick_stairs".into()),
+            "kelp_top" => Some("minecraft:kelp".into()),
+            "flowing_water" => Some("minecraft:water".into()),
+            "flowing_lava" => Some("minecraft:lava".into()),
+            "blue_coral" => Some("minecraft:tube_coral_block".into()),
+            "pink_coral" => Some("minecraft:brain_coral_block".into()),
+            "purple_coral" => Some("minecraft:bubble_coral_block".into()),
+            "red_coral" => Some("minecraft:fire_coral_block".into()),
+            "yellow_coral" => Some("minecraft:horn_coral_block".into()),
+            "blue_coral_plant" => Some("minecraft:tube_coral".into()),
+            "pink_coral_plant" => Some("minecraft:brain_coral".into()),
+            "purple_coral_plant" => Some("minecraft:bubble_coral".into()),
+            "red_coral_plant" => Some("minecraft:fire_coral".into()),
+            "yellow_coral_plant" => Some("minecraft:horn_coral".into()),
+            "blue_coral_fan" => Some("minecraft:tube_coral_fan".into()),
+            "pink_coral_fan" => Some("minecraft:brain_coral_fan".into()),
+            "purple_coral_fan" => Some("minecraft:bubble_coral_fan".into()),
+            "red_coral_fan" => Some("minecraft:fire_coral_fan".into()),
+            "yellow_coral_fan" => Some("minecraft:horn_coral_fan".into()),
+            "blue_dead_coral" => Some("minecraft:dead_tube_coral".into()),
+            "pink_dead_coral" => Some("minecraft:dead_brain_coral".into()),
+            "purple_dead_coral" => Some("minecraft:dead_bubble_coral".into()),
+            "red_dead_coral" => Some("minecraft:dead_fire_coral".into()),
+            "yellow_dead_coral" => Some("minecraft:dead_horn_coral".into()),
+            "spawn_egg" => spawn_egg_id,
             _ => None,
         };
         if let Some(new_id) = replacement {
             *id = new_id;
-            consumed_damage = true;
+            flattened_id = true;
         }
     }
-    if consumed_damage {
-        fields.retain(|(k, _)| k != "Damage");
+    if has_damage_field && is_damageable && dmg != 0 {
+        if let Some((_, Tag::Compound(tag_fields))) = fields.iter_mut().find(|(k, _)| k == "tag") {
+            if !tag_fields.iter().any(|(k, _)| k == "Damage") {
+                tag_fields.push(("Damage".into(), Tag::Int(dmg)));
+            }
+        } else {
+            fields.push(("tag".into(), Tag::compound().with("Damage", Tag::Int(dmg))));
+        }
+    } else if has_damage_field && is_filled_map {
+        if let Some((_, Tag::Compound(tag_fields))) = fields.iter_mut().find(|(k, _)| k == "tag") {
+            if !tag_fields.iter().any(|(k, _)| k == "map") {
+                tag_fields.push(("map".into(), Tag::Int(dmg)));
+            }
+        } else {
+            fields.push(("tag".into(), Tag::compound().with("map", Tag::Int(dmg))));
+        }
     }
+    fields.retain(|(k, _)| k != "Damage");
     // Convert pre-1.13 `tag.ench` numeric list into `tag.Enchantments`.
     if let Some((_, Tag::Compound(tag_fields))) = fields.iter_mut().find(|(k, _)| k == "tag") {
         if let Some(ep) = tag_fields.iter().position(|(k, _)| k == "ench") {
@@ -611,6 +1053,374 @@ pub fn flatten_legacy_1_12_item(fields: &mut Vec<(String, Tag)>, from_ver: i32) 
             }
         }
     }
+    flattened_id
+}
+
+/// Renames pre-26.3 block ids to Vanilla 26.3 canonical ids (1.13–26.3).
+pub fn fix_block_id_ver(id: &str, from_version: i32) -> &str {
+    let mut out: Option<&'static str> = None;
+    let mut cur = id.strip_prefix("minecraft:").unwrap_or(id);
+    macro_rules! step {
+        ($ver:expr, $arm:expr) => {
+            if from_version < $ver {
+                if let Some(next) = $arm(cur) {
+                    out = Some(next);
+                    cur = next.strip_prefix("minecraft:").unwrap_or(next);
+                }
+            }
+        };
+    }
+    step!(1474, |s: &str| match s {
+        "purple_shulker_box" => Some("minecraft:shulker_box"),
+        _ => None,
+    });
+    step!(1475, |s: &str| match s {
+        "flowing_water" => Some("minecraft:water"),
+        "flowing_lava" => Some("minecraft:lava"),
+        _ => None,
+    });
+    step!(1480, fix_coral_id);
+    step!(1484, |s: &str| match s {
+        "sea_grass" => Some("minecraft:seagrass"),
+        "tall_sea_grass" => Some("minecraft:tall_seagrass"),
+        _ => None,
+    });
+    step!(1487, |s: &str| match s {
+        "prismarine_bricks_slab" => Some("minecraft:prismarine_brick_slab"),
+        "prismarine_bricks_stairs" => Some("minecraft:prismarine_brick_stairs"),
+        _ => None,
+    });
+    step!(1488, |s: &str| match s {
+        "kelp_top" => Some("minecraft:kelp"),
+        "kelp" => Some("minecraft:kelp_plant"),
+        _ => None,
+    });
+    step!(1490, |s: &str| match s {
+        "melon_block" => Some("minecraft:melon"),
+        _ => None,
+    });
+    step!(1510, |s: &str| match s {
+        "portal" => Some("minecraft:nether_portal"),
+        "oak_bark" => Some("minecraft:oak_wood"),
+        "spruce_bark" => Some("minecraft:spruce_wood"),
+        "birch_bark" => Some("minecraft:birch_wood"),
+        "jungle_bark" => Some("minecraft:jungle_wood"),
+        "acacia_bark" => Some("minecraft:acacia_wood"),
+        "dark_oak_bark" => Some("minecraft:dark_oak_wood"),
+        "stripped_oak_bark" => Some("minecraft:stripped_oak_wood"),
+        "stripped_spruce_bark" => Some("minecraft:stripped_spruce_wood"),
+        "stripped_birch_bark" => Some("minecraft:stripped_birch_wood"),
+        "stripped_jungle_bark" => Some("minecraft:stripped_jungle_wood"),
+        "stripped_acacia_bark" => Some("minecraft:stripped_acacia_wood"),
+        "stripped_dark_oak_bark" => Some("minecraft:stripped_dark_oak_wood"),
+        "mob_spawner" => Some("minecraft:spawner"),
+        _ => None,
+    });
+    step!(1802, |s: &str| match s {
+        "stone_slab" => Some("minecraft:smooth_stone_slab"),
+        "sign" => Some("minecraft:oak_sign"),
+        "wall_sign" => Some("minecraft:oak_wall_sign"),
+        _ => None,
+    });
+    step!(2209, |s: &str| match s {
+        "bee_hive" => Some("minecraft:beehive"),
+        _ => None,
+    });
+    step!(2508, |s: &str| match s {
+        "warped_fungi" => Some("minecraft:warped_fungus"),
+        "crimson_fungi" => Some("minecraft:crimson_fungus"),
+        _ => None,
+    });
+    step!(2528, |s: &str| match s {
+        "soul_fire_torch" => Some("minecraft:soul_torch"),
+        "soul_fire_wall_torch" => Some("minecraft:soul_wall_torch"),
+        "soul_fire_lantern" => Some("minecraft:soul_lantern"),
+        _ => None,
+    });
+    step!(2680, |s: &str| match s {
+        "grass_path" => Some("minecraft:dirt_path"),
+        _ => None,
+    });
+    step!(2690, fix_copper_2690);
+    step!(2691, fix_copper_2691);
+    step!(2696, fix_grimstone_2696);
+    step!(2700, |s: &str| match s {
+        "cave_vines_head" => Some("minecraft:cave_vines"),
+        "cave_vines_body" => Some("minecraft:cave_vines_plant"),
+        _ => None,
+    });
+    step!(2717, |s: &str| match s {
+        "azalea_leaves_flowers" => Some("minecraft:flowering_azalea_leaves"),
+        _ => None,
+    });
+    step!(3698, |s: &str| match s {
+        "grass" => Some("minecraft:short_grass"),
+        _ => None,
+    });
+    if from_version < 4541 && cur == "chain" {
+        out = Some("minecraft:iron_chain");
+    }
+    out.unwrap_or(id)
+}
+
+/// Renames pre-26.3 item ids to Vanilla 26.3 canonical ids (1.13–26.3).
+pub fn fix_item_id_ver(id: &str, from_version: i32) -> &str {
+    let mut out: Option<&'static str> = None;
+    let mut cur = id.strip_prefix("minecraft:").unwrap_or(id);
+    macro_rules! step {
+        ($ver:expr, $arm:expr) => {
+            if from_version < $ver {
+                if let Some(next) = $arm(cur) {
+                    out = Some(next);
+                    cur = next.strip_prefix("minecraft:").unwrap_or(next);
+                }
+            }
+        };
+    }
+    step!(820, |s: &str| match s {
+        "totem" => Some("minecraft:totem_of_undying"),
+        _ => None,
+    });
+    step!(1474, |s: &str| match s {
+        "purple_shulker_box" => Some("minecraft:shulker_box"),
+        "silver_shulker_box" => Some("minecraft:light_gray_shulker_box"),
+        _ => None,
+    });
+    step!(1480, fix_coral_id);
+    step!(1483, |s: &str| match s {
+        "puffer_fish_spawn_egg" => Some("minecraft:pufferfish_spawn_egg"),
+        _ => None,
+    });
+    step!(1484, |s: &str| match s {
+        "sea_grass" => Some("minecraft:seagrass"),
+        "tall_sea_grass" => Some("minecraft:tall_seagrass"),
+        _ => None,
+    });
+    step!(1486, |s: &str| match s {
+        "salmon_mob_spawn_egg" => Some("minecraft:salmon_spawn_egg"),
+        "cod_mob_spawn_egg" => Some("minecraft:cod_spawn_egg"),
+        _ => None,
+    });
+    step!(1487, |s: &str| match s {
+        "prismarine_bricks_slab" => Some("minecraft:prismarine_brick_slab"),
+        "prismarine_bricks_stairs" => Some("minecraft:prismarine_brick_stairs"),
+        _ => None,
+    });
+    step!(1488, |s: &str| match s {
+        "kelp_top" => Some("minecraft:kelp"),
+        _ => None,
+    });
+    step!(1490, |s: &str| match s {
+        "melon_block" => Some("minecraft:melon"),
+        "melon" => Some("minecraft:melon_slice"),
+        "speckled_melon" => Some("minecraft:glistering_melon_slice"),
+        _ => None,
+    });
+    step!(1510, |s: &str| match s {
+        "portal" => Some("minecraft:nether_portal"),
+        "oak_bark" => Some("minecraft:oak_wood"),
+        "spruce_bark" => Some("minecraft:spruce_wood"),
+        "birch_bark" => Some("minecraft:birch_wood"),
+        "jungle_bark" => Some("minecraft:jungle_wood"),
+        "acacia_bark" => Some("minecraft:acacia_wood"),
+        "dark_oak_bark" => Some("minecraft:dark_oak_wood"),
+        "stripped_oak_bark" => Some("minecraft:stripped_oak_wood"),
+        "stripped_spruce_bark" => Some("minecraft:stripped_spruce_wood"),
+        "stripped_birch_bark" => Some("minecraft:stripped_birch_wood"),
+        "stripped_jungle_bark" => Some("minecraft:stripped_jungle_wood"),
+        "stripped_acacia_bark" => Some("minecraft:stripped_acacia_wood"),
+        "stripped_dark_oak_bark" => Some("minecraft:stripped_dark_oak_wood"),
+        "mob_spawner" => Some("minecraft:spawner"),
+        "clownfish" => Some("minecraft:tropical_fish"),
+        "chorus_fruit_popped" => Some("minecraft:popped_chorus_fruit"),
+        "evocation_illager_spawn_egg" => Some("minecraft:evoker_spawn_egg"),
+        "vindication_illager_spawn_egg" => Some("minecraft:vindicator_spawn_egg"),
+        _ => None,
+    });
+    step!(1800, |s: &str| match s {
+        "cactus_green" => Some("minecraft:green_dye"),
+        "rose_red" => Some("minecraft:red_dye"),
+        "dandelion_yellow" => Some("minecraft:yellow_dye"),
+        _ => None,
+    });
+    step!(1802, |s: &str| match s {
+        "stone_slab" => Some("minecraft:smooth_stone_slab"),
+        "sign" => Some("minecraft:oak_sign"),
+        _ => None,
+    });
+    step!(1928, |s: &str| match s {
+        "illager_beast_spawn_egg" => Some("minecraft:ravager_spawn_egg"),
+        _ => None,
+    });
+    step!(2209, |s: &str| match s {
+        "bee_hive" => Some("minecraft:beehive"),
+        _ => None,
+    });
+    step!(2508, |s: &str| match s {
+        "warped_fungi" => Some("minecraft:warped_fungus"),
+        "crimson_fungi" => Some("minecraft:crimson_fungus"),
+        _ => None,
+    });
+    step!(2509, |s: &str| match s {
+        "zombie_pigman_spawn_egg" => Some("minecraft:zombified_piglin_spawn_egg"),
+        _ => None,
+    });
+    step!(2528, |s: &str| match s {
+        "soul_fire_torch" => Some("minecraft:soul_torch"),
+        "soul_fire_lantern" => Some("minecraft:soul_lantern"),
+        _ => None,
+    });
+    step!(2680, |s: &str| match s {
+        "grass_path" => Some("minecraft:dirt_path"),
+        _ => None,
+    });
+    step!(2690, fix_copper_2690);
+    step!(2691, fix_copper_2691);
+    step!(2696, fix_grimstone_2696);
+    step!(2717, |s: &str| match s {
+        "azalea_leaves_flowers" => Some("minecraft:flowering_azalea_leaves"),
+        _ => None,
+    });
+    step!(3438, |s: &str| match s {
+        "pottery_shard_archer" => Some("minecraft:archer_pottery_shard"),
+        "pottery_shard_prize" => Some("minecraft:prize_pottery_shard"),
+        "pottery_shard_arms_up" => Some("minecraft:arms_up_pottery_shard"),
+        "pottery_shard_skull" => Some("minecraft:skull_pottery_shard"),
+        _ => None,
+    });
+    step!(3447, |s: &str| match s {
+        "angler_pottery_shard" => Some("minecraft:angler_pottery_sherd"),
+        "archer_pottery_shard" => Some("minecraft:archer_pottery_sherd"),
+        "arms_up_pottery_shard" => Some("minecraft:arms_up_pottery_sherd"),
+        "blade_pottery_shard" => Some("minecraft:blade_pottery_sherd"),
+        "brewer_pottery_shard" => Some("minecraft:brewer_pottery_sherd"),
+        "burn_pottery_shard" => Some("minecraft:burn_pottery_sherd"),
+        "danger_pottery_shard" => Some("minecraft:danger_pottery_sherd"),
+        "explorer_pottery_shard" => Some("minecraft:explorer_pottery_sherd"),
+        "friend_pottery_shard" => Some("minecraft:friend_pottery_sherd"),
+        "heart_pottery_shard" => Some("minecraft:heart_pottery_sherd"),
+        "heartbreak_pottery_shard" => Some("minecraft:heartbreak_pottery_sherd"),
+        "howl_pottery_shard" => Some("minecraft:howl_pottery_sherd"),
+        "miner_pottery_shard" => Some("minecraft:miner_pottery_sherd"),
+        "mourner_pottery_shard" => Some("minecraft:mourner_pottery_sherd"),
+        "plenty_pottery_shard" => Some("minecraft:plenty_pottery_sherd"),
+        "prize_pottery_shard" => Some("minecraft:prize_pottery_sherd"),
+        "sheaf_pottery_shard" => Some("minecraft:sheaf_pottery_sherd"),
+        "shelter_pottery_shard" => Some("minecraft:shelter_pottery_sherd"),
+        "skull_pottery_shard" => Some("minecraft:skull_pottery_sherd"),
+        "snort_pottery_shard" => Some("minecraft:snort_pottery_sherd"),
+        _ => None,
+    });
+    step!(3698, |s: &str| match s {
+        "grass" => Some("minecraft:short_grass"),
+        _ => None,
+    });
+    step!(3837, |s: &str| match s {
+        "scute" => Some("minecraft:turtle_scute"),
+        _ => None,
+    });
+    step!(4541, |s: &str| match s {
+        "chain" => Some("minecraft:iron_chain"),
+        _ => None,
+    });
+    if from_version < 5012 {
+        if let Some(next) = match cur {
+            "ocean_explorer_map" => Some("minecraft:ocean_monument_map"),
+            "swamp_explorer_map" => Some("minecraft:swamp_hut_map"),
+            "trial_explorer_map" => Some("minecraft:buried_trial_chambers_map"),
+            "woodland_explorer_map" => Some("minecraft:woodland_mansion_map"),
+            "jungle_explorer_map" => Some("minecraft:jungle_pyramid_map"),
+            _ => None,
+        } {
+            out = Some(next);
+        }
+    }
+    out.unwrap_or(id)
+}
+
+fn fix_coral_id(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "blue_coral" => "minecraft:tube_coral_block",
+        "pink_coral" => "minecraft:brain_coral_block",
+        "purple_coral" => "minecraft:bubble_coral_block",
+        "red_coral" => "minecraft:fire_coral_block",
+        "yellow_coral" => "minecraft:horn_coral_block",
+        "blue_coral_plant" => "minecraft:tube_coral",
+        "pink_coral_plant" => "minecraft:brain_coral",
+        "purple_coral_plant" => "minecraft:bubble_coral",
+        "red_coral_plant" => "minecraft:fire_coral",
+        "yellow_coral_plant" => "minecraft:horn_coral",
+        "blue_coral_fan" => "minecraft:tube_coral_fan",
+        "pink_coral_fan" => "minecraft:brain_coral_fan",
+        "purple_coral_fan" => "minecraft:bubble_coral_fan",
+        "red_coral_fan" => "minecraft:fire_coral_fan",
+        "yellow_coral_fan" => "minecraft:horn_coral_fan",
+        "blue_dead_coral" => "minecraft:dead_tube_coral",
+        "pink_dead_coral" => "minecraft:dead_brain_coral",
+        "purple_dead_coral" => "minecraft:dead_bubble_coral",
+        "red_dead_coral" => "minecraft:dead_fire_coral",
+        "yellow_dead_coral" => "minecraft:dead_horn_coral",
+        _ => return None,
+    })
+}
+
+fn fix_copper_2690(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "weathered_copper_block" => "minecraft:oxidized_copper_block",
+        "semi_weathered_copper_block" => "minecraft:weathered_copper_block",
+        "lightly_weathered_copper_block" => "minecraft:exposed_copper_block",
+        "weathered_cut_copper" => "minecraft:oxidized_cut_copper",
+        "semi_weathered_cut_copper" => "minecraft:weathered_cut_copper",
+        "lightly_weathered_cut_copper" => "minecraft:exposed_cut_copper",
+        "weathered_cut_copper_stairs" => "minecraft:oxidized_cut_copper_stairs",
+        "semi_weathered_cut_copper_stairs" => "minecraft:weathered_cut_copper_stairs",
+        "lightly_weathered_cut_copper_stairs" => "minecraft:exposed_cut_copper_stairs",
+        "weathered_cut_copper_slab" => "minecraft:oxidized_cut_copper_slab",
+        "semi_weathered_cut_copper_slab" => "minecraft:weathered_cut_copper_slab",
+        "lightly_weathered_cut_copper_slab" => "minecraft:exposed_cut_copper_slab",
+        "waxed_semi_weathered_copper" => "minecraft:waxed_weathered_copper",
+        "waxed_lightly_weathered_copper" => "minecraft:waxed_exposed_copper",
+        "waxed_semi_weathered_cut_copper" => "minecraft:waxed_weathered_cut_copper",
+        "waxed_lightly_weathered_cut_copper" => "minecraft:waxed_exposed_cut_copper",
+        "waxed_semi_weathered_cut_copper_stairs" => "minecraft:waxed_weathered_cut_copper_stairs",
+        "waxed_lightly_weathered_cut_copper_stairs" => "minecraft:waxed_exposed_cut_copper_stairs",
+        "waxed_semi_weathered_cut_copper_slab" => "minecraft:waxed_weathered_cut_copper_slab",
+        "waxed_lightly_weathered_cut_copper_slab" => "minecraft:waxed_exposed_cut_copper_slab",
+        _ => return None,
+    })
+}
+
+fn fix_copper_2691(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "waxed_copper" => "minecraft:waxed_copper_block",
+        "oxidized_copper_block" => "minecraft:oxidized_copper",
+        "weathered_copper_block" => "minecraft:weathered_copper",
+        "exposed_copper_block" => "minecraft:exposed_copper",
+        _ => return None,
+    })
+}
+
+fn fix_grimstone_2696(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "grimstone" => "minecraft:deepslate",
+        "grimstone_slab" => "minecraft:cobbled_deepslate_slab",
+        "grimstone_stairs" => "minecraft:cobbled_deepslate_stairs",
+        "grimstone_wall" => "minecraft:cobbled_deepslate_wall",
+        "polished_grimstone" => "minecraft:polished_deepslate",
+        "polished_grimstone_slab" => "minecraft:polished_deepslate_slab",
+        "polished_grimstone_stairs" => "minecraft:polished_deepslate_stairs",
+        "polished_grimstone_wall" => "minecraft:polished_deepslate_wall",
+        "grimstone_tiles" => "minecraft:deepslate_tiles",
+        "grimstone_tile_slab" => "minecraft:deepslate_tile_slab",
+        "grimstone_tile_stairs" => "minecraft:deepslate_tile_stairs",
+        "grimstone_tile_wall" => "minecraft:deepslate_tile_wall",
+        "grimstone_bricks" => "minecraft:deepslate_bricks",
+        "grimstone_brick_slab" => "minecraft:deepslate_brick_slab",
+        "grimstone_brick_stairs" => "minecraft:deepslate_brick_stairs",
+        "grimstone_brick_wall" => "minecraft:deepslate_brick_wall",
+        "chiseled_grimstone" => "minecraft:chiseled_deepslate",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

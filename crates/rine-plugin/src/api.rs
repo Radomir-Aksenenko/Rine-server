@@ -123,6 +123,27 @@ pub enum Event {
     EntityMount { entity_id: i32, vehicle_id: i32, entity_type: String, vehicle_type: String },
     EntityDismount { entity_id: i32, vehicle_id: i32, entity_type: String, vehicle_type: String },
     PlayerSwapHandItems { name: String, main_hand: String, off_hand: String },
+    JoinRich { name: String, uuid: String, addr: String, locale: String, brand: String },
+    BlockBreakIn { name: String, dim: String, x: i32, y: i32, z: i32, block: String },
+    BlockPlaceIn { name: String, dim: String, x: i32, y: i32, z: i32, block: String },
+    InventoryClickRich {
+        name: String,
+        window_id: i32,
+        slot: i16,
+        button: i8,
+        mode: u8,
+        item: String,
+        count: i32,
+        is_virtual: bool,
+    },
+    InventoryDrag {
+        name: String,
+        window_id: i32,
+        slots: Vec<i16>,
+        button: i8,
+        item: String,
+        count: i32,
+    },
 }
 
 /// Plugins -> game actions. Applied by the game at the start of the next tick.
@@ -270,6 +291,46 @@ pub enum Action {
         #[serde(default)]
         value: Option<String>,
     },
+    OpenVirtualInventory {
+        player: String,
+        rows: u8,
+        title_json: String,
+        #[serde(default)]
+        slots: Vec<(usize, String, i32, Option<String>)>,
+    },
+    SetVirtualInventorySlot {
+        player: String,
+        slot: usize,
+        item: String,
+        count: i32,
+        #[serde(default)]
+        components_snbt: Option<String>,
+    },
+    CloseVirtualInventory {
+        player: String,
+    },
+    ScoreboardTeam {
+        #[serde(default)]
+        player: Option<String>,
+        name: String,
+        mode: u8,
+        #[serde(default)]
+        display_json: String,
+        #[serde(default)]
+        prefix_json: String,
+        #[serde(default)]
+        suffix_json: String,
+        #[serde(default)]
+        nametag_visibility: String,
+        #[serde(default)]
+        collision_rule: String,
+        #[serde(default)]
+        color: String,
+        #[serde(default)]
+        friendly_flags: u8,
+        #[serde(default)]
+        members: Vec<String>,
+    },
 }
 
 /// Direction of a Netty-intercepted play packet.
@@ -401,6 +462,14 @@ pub enum QueryResult {
         gamemode: u8,
         op_level: u8,
         held_item: String,
+        #[serde(default)]
+        addr: String,
+        #[serde(default)]
+        ping_ms: i32,
+        #[serde(default)]
+        locale: String,
+        #[serde(default)]
+        brand: String,
     },
     Inventory { slots: Vec<(usize, String, i32)> },
     Entities { entities: Vec<EntitySnapshot> },
@@ -457,14 +526,37 @@ fn pack_legacy(fields: &[&str]) -> String {
 pub fn encode_event_for_jvm(e: &Event) -> String {
     match e {
         Event::Join { name, uuid } => pack_legacy(&["join", name, uuid]),
+        Event::JoinRich { name, uuid, addr, locale, brand } => {
+            pack_legacy(&["join", name, uuid, addr, locale, brand])
+        }
         Event::Quit { name } => pack_legacy(&["quit", name]),
         Event::Chat { name, message } => pack_legacy(&["chat", name, message]),
         Event::Command { name, line } => pack_legacy(&["command", name, line]),
         Event::BlockBreak { name, x, y, z, block } => {
             pack_legacy(&["break", name, &x.to_string(), &y.to_string(), &z.to_string(), block])
         }
+        Event::BlockBreakIn { name, dim, x, y, z, block } => {
+            pack_legacy(&["break", name, &x.to_string(), &y.to_string(), &z.to_string(), block, dim])
+        }
         Event::BlockPlace { name, x, y, z, block } => {
             pack_legacy(&["place", name, &x.to_string(), &y.to_string(), &z.to_string(), block])
+        }
+        Event::BlockPlaceIn { name, dim, x, y, z, block } => {
+            pack_legacy(&["place", name, &x.to_string(), &y.to_string(), &z.to_string(), block, dim])
+        }
+        Event::InventoryClickRich { name, window_id, slot, button, mode, item, count, is_virtual } => {
+            serde_json::json!({
+                "event": "inventory_click",
+                "name": name,
+                "window_id": window_id,
+                "slot": slot,
+                "button": button,
+                "mode": mode,
+                "item": item,
+                "count": count,
+                "is_virtual": is_virtual,
+            })
+            .to_string()
         }
         other => encode_event_json(other),
     }
@@ -597,6 +689,10 @@ impl PluginScheduler {
         self.tasks.retain(|t| t.plugin != plugin);
     }
 
+    pub fn cancel_all(&mut self) {
+        self.tasks.clear();
+    }
+
     pub fn pending_count(&self) -> usize {
         self.tasks.len()
     }
@@ -687,6 +783,16 @@ impl PermissionStore {
     }
 
     pub fn has_permission(&self, subject: &str, is_op: bool, node: &str) -> bool {
+        self.has_permission_with_default(subject, is_op, 0, node)
+    }
+
+    pub fn has_permission_with_default(
+        &self,
+        subject: &str,
+        is_op: bool,
+        default_kind: u8,
+        node: &str,
+    ) -> bool {
         let subj = subject.to_ascii_lowercase();
         let norm = node.to_ascii_lowercase();
         if let Some(map) = self.subject_perms.get(&subj) {
@@ -703,7 +809,17 @@ impl PermissionStore {
                 }
             }
         }
-        match self.defaults.get(&norm).copied().unwrap_or(PermissionDefault::Op) {
+        let def = if let Some(&d) = self.defaults.get(&norm) {
+            d
+        } else {
+            match default_kind {
+                1 => PermissionDefault::True,
+                2 => PermissionDefault::False,
+                4 => PermissionDefault::NotOp,
+                _ => PermissionDefault::Op,
+            }
+        };
+        match def {
             PermissionDefault::True => true,
             PermissionDefault::False => false,
             PermissionDefault::Op => is_op,
@@ -857,6 +973,25 @@ mod tests {
         assert_eq!(cfg.get_str("server.motd"), Some("Rine 26.3"));
         assert_eq!(cfg.get_i64("server.max_players"), Some(42));
         assert_eq!(cfg.get_bool("server.hardcore"), Some(true));
+    }
+
+    #[test]
+    fn has_permission_with_default_precedence() {
+        let mut perms = PermissionStore::default();
+        perms.set_permission("Tester", "paperdemo.use", false);
+        assert!(!perms.has_permission_with_default("Tester", false, 1, "paperdemo.use"));
+        assert!(!perms.has_permission_with_default("Tester", true, 1, "paperdemo.use"));
+
+        perms.register_default("demo.notop", PermissionDefault::NotOp);
+        assert!(perms.has_permission_with_default("Other", false, 4, "demo.notop"));
+        assert!(!perms.has_permission_with_default("Other", true, 4, "demo.notop"));
+
+        assert!(!perms.has_permission_with_default("Other", true, 2, "demo.disabled"));
+        assert!(perms.has_permission_with_default("Other", false, 1, "demo.everyone"));
+        assert!(perms.has_permission_with_default("Other", false, 4, "demo.java_notop"));
+        assert!(!perms.has_permission_with_default("Other", true, 4, "demo.java_notop"));
+        assert!(perms.has_permission_with_default("Other", true, 3, "demo.op_only"));
+        assert!(!perms.has_permission_with_default("Other", false, 3, "demo.op_only"));
     }
 
     #[test]

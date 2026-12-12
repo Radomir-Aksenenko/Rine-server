@@ -364,7 +364,9 @@ impl PlaySession {
     /// Handles `play/S cookie_response`. Returns `false` if unsolicited (caller must kick).
     pub fn on_cookie_response(&mut self, key: &str, payload: Option<Vec<u8>>) -> bool {
         if self.cookies.handle_response(key, payload.clone()) {
-            self.initial_cookies.push((key.to_string(), payload));
+            if self.initial_cookies.len() < 64 {
+                self.initial_cookies.push((key.to_string(), payload));
+            }
             true
         } else {
             false
@@ -404,8 +406,8 @@ impl PlaySession {
         self.channels.registered()
     }
 
-    pub fn received_payloads(&self) -> &[(String, Vec<u8>)] {
-        self.channels.payloads()
+    pub fn for_each_received_payload(&self, f: impl FnMut(&str, &[u8])) {
+        self.channels.for_each_payload(f);
     }
 
     // ---- Ping / Pong ----
@@ -455,7 +457,9 @@ impl PlaySession {
         } else {
             self.pending_packs.get(&id).copied().unwrap_or(server_required)
         };
-        self.pack_statuses.push((id, action));
+        if self.pack_statuses.len() < 64 {
+            self.pack_statuses.push((id, action));
+        }
         action == ResourcePackAction::Declined && pack_required
     }
 
@@ -482,7 +486,9 @@ impl PlaySession {
 
     pub fn on_custom_click_action(&mut self, id: String, payload: Option<Tag>) {
         self.active_dialog = false;
-        self.click_actions.push((id, payload));
+        if self.click_actions.len() < 64 {
+            self.click_actions.push((id, payload));
+        }
     }
 
     pub fn click_actions(&self) -> &[(String, Option<Tag>)] {
@@ -1136,7 +1142,9 @@ mod tests {
         assert_eq!(ps.on_custom_payload("minecraft:unregister", b"mod:a"), None);
         assert_eq!(ps.registered_channels(), &["mod:b"]);
         assert_eq!(ps.on_custom_payload("mod:b", b"hello"), None);
-        assert_eq!(ps.received_payloads(), &[("mod:b".into(), b"hello".to_vec())]);
+        let mut got = Vec::new();
+        ps.for_each_received_payload(|ch, d| got.push((ch.to_string(), d.to_vec())));
+        assert_eq!(got, vec![("mod:b".into(), b"hello".to_vec())]);
 
         // Pings
         let _ = ps.send_ping(77, Instant::now());

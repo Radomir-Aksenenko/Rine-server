@@ -112,16 +112,17 @@ fn apply_pick(g: &mut Game, slot: usize, stack: Stack) {
 /// Serverbound `pick_item_from_block` (middle click / Ctrl+middle click on a block).
 pub fn pick_block(g: &mut Game, slot: usize, pos: BlockPos, include_data: bool) {
     let Some(p) = g.player(slot) else { return };
+    let dim = p.dim;
     let creative = p.gamemode == 1;
     let reach = if creative { BLOCK_REACH_CREATIVE } else { BLOCK_REACH_SURVIVAL };
     let eye = p.eye();
     if dist2_to_block(eye, pos) > reach * reach {
         return;
     }
-    if !g.world.is_loaded(pos.x, pos.z) {
+    if !g.dim_world(dim).is_loaded(pos.x, pos.z) {
         return;
     }
-    let st = g.world.get_block(pos.x, pos.y, pos.z);
+    let st = g.dim_world(dim).get_block(pos.x, pos.y, pos.z);
     let item = rine_data::get().blocks.state(st).item;
     if item == 0 {
         return;
@@ -129,9 +130,9 @@ pub fn pick_block(g: &mut Game, slot: usize, pos: BlockPos, include_data: bool) 
     let mut stack = Stack::new(item, 1);
     if creative && include_data {
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-        let ch = g.world.chunks.get(&cp).map(|s| s.chunk.as_ref());
-        let live = super::containers::block_items(pos);
-        let timers = super::containers::furnace_timers(pos);
+        let ch = g.dim_world(dim).chunks.get(&cp).map(|s| s.chunk.as_ref());
+        let live = super::containers::block_items_in(dim, pos);
+        let timers = super::containers::furnace_timers_in(dim, pos);
         blockent::add_block_data_to_item(ch, pos, st, live, timers, &mut stack);
     }
     apply_pick(g, slot, stack);
@@ -790,10 +791,6 @@ impl Game {
         // 1. Loot table rewards (`AdvancementRewards.grant`)
         if !rewards.loot.is_empty() {
             let luck = self.cs.effect.attr_value(eid, super::cmd::commands::effect::ATTR_LUCK) as f32;
-            let packs = super::cmd::packs::enabled_dirs(
-                &self.shared.config.world_dir,
-                self.cs.world.primary_extras.data_packs.as_ref(),
-            );
             let mut rng = self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64) ^ 0xA0B1_C2D3;
             let ctx = crate::components::loot_cond::LootEvalCtx {
                 luck,
@@ -808,10 +805,11 @@ impl Game {
             let mut inv_changed = false;
             let mut any_picked = false;
             for table_id in &rewards.loot {
-                let dp_compiled = load_datapack_loot_table(&packs, table_id);
                 let cat = crate::components::loot_catalog::catalog();
-                let Some(compiled) = dp_compiled.as_ref().or_else(|| cat.get(table_id)) else { continue };
-                let lookup = |sub: &str| -> Option<&crate::components::loot_eval::CompiledTable> { cat.get(sub) };
+                let Some(compiled) = self.cs.datapack.loot_table(table_id).or_else(|| cat.get(table_id)) else { continue };
+                let lookup = |sub: &str| -> Option<&crate::components::loot_eval::CompiledTable> {
+                    self.cs.datapack.loot_table(sub).or_else(|| cat.get(sub))
+                };
                 let stacks = super::loot::roll_compiled_table(compiled, &ctx, &mut rng, &lookup);
                 for st in stacks {
                     let rem = if let Some(p) = self.player(slot) {
@@ -881,10 +879,15 @@ impl Game {
     }
 
     pub fn on_adv_join(&mut self, slot: usize) {
-        let Some(p) = self.player(slot) else { return };
+        let Some(p) = self.players.get_mut(slot).and_then(Option::as_mut) else { return };
         p.advancements = crate::advancements::PlayerAdvancements::take_preloaded(p.uuid);
         p.stats = crate::stats::PlayerStats::take_preloaded(p.uuid);
-        if let Some(pkt) = p.advancements.flush_packet(false) {
+        self.cs.datapack.clear_sent_custom_advs(p.uuid);
+        if !self.cs.datapack.advancements.is_empty() {
+            let _ = p.advancements.flush_packet(false);
+            let pkt = self.cs.datapack.encode_play_update_advancements(&p.advancements, p.uuid);
+            p.send(pkt);
+        } else if let Some(pkt) = p.advancements.flush_packet(false) {
             p.send(pkt);
         }
     }
@@ -1564,20 +1567,6 @@ impl Game {
     }
 }
 
-/// Loads and compiles a datapack loot table JSON (`data/<ns>/loot_table/<path>.json`) for advancement rewards.
-fn load_datapack_loot_table(packs: &[std::path::PathBuf], id: &str) -> Option<crate::components::loot_eval::CompiledTable> {
-    let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
-    for pack in packs.iter().rev() {
-        let p = pack.join("data").join(ns).join("loot_table").join(format!("{path}.json"));
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                return Some(crate::components::loot_eval::CompiledTable::parse(&val));
-            }
-        }
-    }
-    None
-}
-
 /// Handles `S_INTERACT` on Boats, Minecarts, and Cushions (furnace fuel, container open, or mount).
 pub fn interact_vehicle(g: &mut Game, slot: usize, inv_slot: usize, eid: i32, eye: [f64; 3], reach: f64, stack: &Stack) -> bool {
     use super::entity::ai::misc_ent::UtilityKind;
@@ -1973,6 +1962,7 @@ mod tests {
         );
 
         // 3. L132: AdvancementRewards (loot + recipes + function)
+        super::super::cmd::commands::function::reload(&mut g);
         let rw = crate::advancements::AdvancementRewards {
             experience: 10,
             loot: vec!["test:bonus".to_string()],

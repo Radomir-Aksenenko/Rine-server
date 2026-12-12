@@ -32,22 +32,27 @@ public final class CorePlayPackets {
 
     public static final class ClientboundSetEntityMotionPacket implements Packet<Object> {
         private final int entityId;
-        private short xa, ya, za;
+        private double vx, vy, vz;
+        public ClientboundSetEntityMotionPacket(int entityId, double vx, double vy, double vz) {
+            this.entityId = entityId; this.vx = vx; this.vy = vy; this.vz = vz;
+        }
         public ClientboundSetEntityMotionPacket(int entityId, short xa, short ya, short za) {
-            this.entityId = entityId; this.xa = xa; this.ya = ya; this.za = za;
+            this(entityId, xa / 8000.0, ya / 8000.0, za / 8000.0);
         }
         public int getId() { return entityId; }
-        public short getXa() { return xa; }
-        public short getYa() { return ya; }
-        public short getZa() { return za; }
-        public void setVelocity(short xa, short ya, short za) { this.xa = xa; this.ya = ya; this.za = za; }
+        public double getVx() { return vx; }
+        public double getVy() { return vy; }
+        public double getVz() { return vz; }
+        public short getXa() { return (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(vx * 8000.0))); }
+        public short getYa() { return (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(vy * 8000.0))); }
+        public short getZa() { return (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(vz * 8000.0))); }
+        public void setVelocity(short xa, short ya, short za) { this.vx = xa / 8000.0; this.vy = ya / 8000.0; this.vz = za / 8000.0; }
+        public void setMovement(double vx, double vy, double vz) { this.vx = vx; this.vy = vy; this.vz = vz; }
         @Override public int packetId() { return PacketIds.C_SET_ENTITY_MOTION; }
         public PacketFlow flow() { return PacketFlow.CLIENTBOUND; }
         @Override public void write(FriendlyByteBuf buf) {
             buf.writeVarInt(entityId);
-            buf.writeShort(xa);
-            buf.writeShort(ya);
-            buf.writeShort(za);
+            buf.writeLpVec3(vx, vy, vz);
         }
     }
 
@@ -72,21 +77,31 @@ public final class CorePlayPackets {
     }
 
     public static final class ClientboundSetTimePacket implements Packet<Object> {
-        private long gameTime;
-        private long dayTime;
-        private boolean tickDayTime;
+        public record ClockUpdate(int clockId, long totalTicks, float partialTick, float rate) {}
+        private final long gameTime;
+        private final java.util.List<ClockUpdate> clocks;
+        public ClientboundSetTimePacket(long gameTime, java.util.List<ClockUpdate> clocks) {
+            this.gameTime = gameTime;
+            this.clocks = clocks == null ? java.util.List.of() : java.util.List.copyOf(clocks);
+        }
         public ClientboundSetTimePacket(long gameTime, long dayTime, boolean tickDayTime) {
-            this.gameTime = gameTime; this.dayTime = dayTime; this.tickDayTime = tickDayTime;
+            this(gameTime, java.util.List.of(new ClockUpdate(0, Math.abs(dayTime), 0.0f, tickDayTime ? 1.0f : 0.0f)));
         }
         public long getGameTime() { return gameTime; }
-        public long getDayTime() { return dayTime; }
-        public boolean isTickDayTime() { return tickDayTime; }
+        public long getDayTime() { return clocks.isEmpty() ? 0L : clocks.get(0).totalTicks(); }
+        public boolean isTickDayTime() { return !clocks.isEmpty() && clocks.get(0).rate() != 0.0f; }
+        public java.util.List<ClockUpdate> getClocks() { return clocks; }
         @Override public int packetId() { return PacketIds.C_SET_TIME; }
         public PacketFlow flow() { return PacketFlow.CLIENTBOUND; }
         @Override public void write(FriendlyByteBuf buf) {
             buf.writeLong(gameTime);
-            buf.writeLong(dayTime);
-            buf.writeBoolean(tickDayTime);
+            buf.writeVarInt(clocks.size());
+            for (ClockUpdate c : clocks) {
+                buf.writeVarInt(c.clockId());
+                buf.writeVarLong(c.totalTicks());
+                buf.writeFloat(c.partialTick());
+                buf.writeFloat(c.rate());
+            }
         }
     }
 

@@ -228,26 +228,41 @@ fn create(x: &mut Ctx) -> CmdResult<i32> {
     if !portable(&id) {
         return Err(CmdError::tr("commands.datapack.create.invalid_full_name", vec![lit(&id)]));
     }
+    let pack_id = format!("file/{id}");
+    if !x.g.cs.datapack.packs_cached {
+        x.g.cs.datapack.available_packs = packs::available(&x.g.shared.config.world_dir);
+        x.g.cs.datapack.selected_packs = packs::selected(&x.g.shared.config.world_dir, x.g.cs.world.primary_extras.data_packs.as_ref());
+        x.g.cs.datapack.packs_cached = true;
+    }
     let root = datapacks_dir(x.g);
     let dir = root.join(&id);
-    if dir.exists() {
+    if dir.exists() || x.g.cs.datapack.available_packs.iter().any(|p| p.id == pack_id) {
         return Err(CmdError::tr("commands.datapack.create.already_exists", vec![lit(&id)]));
     }
     let meta = serde_json::json!({
         "pack": { "description": desc_value(&desc), "min_format": DATA_FORMAT, "max_format": DATA_FORMAT }
     });
-    let written = (|| -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(&meta).map_err(|e| {
+        CmdError::tr("commands.datapack.create.metadata_encode_failure", vec![lit(&id), Text::plain(e.to_string())])
+    })?;
+    if let Err(e) = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&root)?;
         std::fs::create_dir(&dir)?;
         std::fs::create_dir(dir.join("data"))?;
-        let text = serde_json::to_string_pretty(&meta).unwrap_or_default();
         std::fs::write(dir.join("pack.mcmeta"), text)
-    })();
-    if written.is_err() {
+    })() {
+        tracing::warn!("Failed to create pack at {}: {e}", dir.display());
         return Err(CmdError::tr("commands.datapack.create.io_failure", vec![lit(&id)]));
     }
-    // Invalidate pack cache so `/datapack list available` immediately discovers the new pack.
-    x.g.cs.datapack.packs_cached = false;
+    x.g.cs.datapack.available_packs.push(Pack {
+        id: pack_id,
+        title: Text::plain(id.clone()),
+        desc,
+        built_in: false,
+        compatibility: crate::game::cmd::packs::PackCompatibility::Compatible,
+        feature_pack: false,
+    });
+    x.g.cs.datapack.available_packs.sort_by(|a, b| a.id.cmp(&b.id));
     x.success(Text::tr("commands.datapack.create.success", vec![lit(&id)]), true);
     Ok(1)
 }
@@ -256,8 +271,10 @@ fn create(x: &mut Ctx) -> CmdResult<i32> {
 /// predicates, item modifiers, providers, slot sources, advancements, recipes, and
 /// dynamic registries, then broadcasts `C_UPDATE_TAGS` when ready.
 fn reload_cmd(x: &mut Ctx) -> CmdResult<i32> {
+    x.g.cs.datapack.packs_cached = false;
     let sel = selected(x.g);
     persist(x.g, &sel);
+    let _ = crate::game::plugins::reload(x.g);
     x.success(Text::key("commands.reload.success"), true);
     super::function::reload_async(x.g);
     Ok(0)

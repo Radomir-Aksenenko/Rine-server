@@ -31,6 +31,20 @@ public final class RineMessenger {
         return bukkitMessenger;
     }
 
+    public static String normalizeChannel(String channel) {
+        if (channel == null) return null;
+        if ("BungeeCord".equalsIgnoreCase(channel)) return "bungeecord:main";
+        return channel;
+    }
+
+    private static java.util.List<String> channelVariants(String channel) {
+        if (channel == null) return Collections.emptyList();
+        if ("BungeeCord".equalsIgnoreCase(channel) || "bungeecord:main".equalsIgnoreCase(channel)) {
+            return java.util.List.of("BungeeCord", "bungeecord:main");
+        }
+        return java.util.List.of(channel);
+    }
+
     public boolean isReservedChannel(String channel) {
         return "minecraft:register".equals(channel) || "minecraft:unregister".equals(channel)
             || "REGISTER".equals(channel) || "UNREGISTER".equals(channel);
@@ -38,8 +52,10 @@ public final class RineMessenger {
 
     public void registerOutgoingPluginChannel(Plugin plugin, String channel) {
         if (plugin == null || channel == null || channel.isEmpty()) return;
-        outgoingByChannel.computeIfAbsent(channel, k -> ConcurrentHashMap.newKeySet()).add(plugin);
-        outgoingByPlugin.computeIfAbsent(plugin, k -> ConcurrentHashMap.newKeySet()).add(channel);
+        for (String ch : channelVariants(channel)) {
+            outgoingByChannel.computeIfAbsent(ch, k -> ConcurrentHashMap.newKeySet()).add(plugin);
+            outgoingByPlugin.computeIfAbsent(plugin, k -> ConcurrentHashMap.newKeySet()).add(ch);
+        }
     }
 
     public void unregisterOutgoingPluginChannel(Plugin plugin, String channel) {
@@ -165,13 +181,15 @@ public final class RineMessenger {
 
     public void dispatchIncomingMessage(Player source, String channel, byte[] message) {
         if (source == null || channel == null || message == null) return;
-        Set<PluginMessageListenerRegistration> regs = incomingByChannel.get(channel);
-        if (regs == null || regs.isEmpty()) return;
-        for (PluginMessageListenerRegistration r : regs) {
-            try {
-                r.getListener().onPluginMessageReceived(channel, source, message);
-            } catch (Throwable t) {
-                rine.api.Log.error("plugin message listener threw on channel " + channel, t);
+        for (String variant : channelVariants(channel)) {
+            Set<PluginMessageListenerRegistration> regs = incomingByChannel.get(variant);
+            if (regs == null || regs.isEmpty()) continue;
+            for (PluginMessageListenerRegistration r : regs) {
+                try {
+                    r.getListener().onPluginMessageReceived(variant, source, message);
+                } catch (Throwable t) {
+                    rine.api.Log.error("plugin message listener threw on channel " + variant, t);
+                }
             }
         }
     }

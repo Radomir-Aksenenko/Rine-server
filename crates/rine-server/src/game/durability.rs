@@ -11,12 +11,25 @@
 //! players never wear their items.
 
 use super::items;
-use crate::stack::Stack;
-use super::Game;
+use super::player::Player;
 use crate::out;
+use crate::stack::Stack;
+use bytes::Bytes;
 use rine_protocol::nbt::Tag;
 use rine_protocol::{ProtoError, Reader};
+use rine_world::DimensionId;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Zero-cost host boundary decoupling item durability wear/mending from `Game` and `track`.
+pub trait DurabilityHost {
+    fn tick(&self) -> u64;
+    fn player_mut(&mut self, slot: usize) -> Option<&mut Player>;
+    fn send_to_trackers(&mut self, eid: i32, frame: &Bytes);
+    fn send_near_dim(&mut self, dim: DimensionId, pos: [f64; 3], range: f64, except: Option<usize>, frame: &Bytes);
+    fn award_broken_stat(&mut self, slot: usize, item: u32);
+    fn check_durability_advancements(&mut self, slot: usize, worn_snapshot: &Stack, total: i32, delta: i32);
+    fn equipment_changed(&mut self, slot: usize);
+}
 
 static WEAR_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -261,12 +274,12 @@ pub fn apply_unbreaking(amount: i32, level: i32, armor: bool, seed: u64) -> i32 
 /// adventure players wear items. Breaking empties the slot and sends the
 /// equipment break entity event (47 main hand, 48 off hand, 49-52 head,
 /// chest, legs, feet) to the player and its trackers before the slot update.
-pub fn wear(g: &mut Game, slot: usize, idx: usize, amount: i32) {
+pub fn wear<H: DurabilityHost>(g: &mut H, slot: usize, idx: usize, amount: i32) {
     if amount <= 0 {
         return;
     }
-    let now = g.tick;
-    let Some(p) = g.player(slot) else { return };
+    let now = g.tick();
+    let Some(p) = g.player_mut(slot) else { return };
     if !(p.gamemode == 0 || p.gamemode == 2) {
         return;
     }
@@ -298,43 +311,48 @@ pub fn wear(g: &mut Game, slot: usize, idx: usize, amount: i32) {
     let broken_item = s.item;
     let total = s.damage as i32 + effective;
     let mut broke = false;
-    let mut worn_snapshot = s.clone();
-    worn_snapshot.damage = total.min(max) as u16;
-    let custom_break_sound: Option<String> = s
-        .component_nbt(crate::components::ids().break_sound)
-        .and_then(|t| match t {
-            rine_protocol::nbt::Tag::String(n) => Some(n.clone()),
-            rine_protocol::nbt::Tag::Compound(_) => t.get_str("sound_id").map(str::to_string),
-            _ => None,
-        });
     let p_dim = p.dim;
     let p_pos = p.pos;
-    if total >= max {
-        p.inv.slots[idx] = Stack::EMPTY;
+    let worn_snapshot = if total >= max {
+        let custom_break_sound: Option<String> = s
+            .component_nbt(crate::components::ids().break_sound)
+            .and_then(|t| match t {
+                rine_protocol::nbt::Tag::String(n) => Some(n.clone()),
+                rine_protocol::nbt::Tag::Compound(_) => t.get_str("sound_id").map(str::to_string),
+                _ => None,
+            });
+        let mut snap = std::mem::replace(&mut p.inv.slots[idx], Stack::EMPTY);
+        snap.damage = max as u16;
         let ev = out::frame(out::entity_event(eid, break_event(idx)));
         p.out.push(ev.clone());
-        super::track::send_to_trackers(g, eid, &ev);
+        g.send_to_trackers(eid, &ev);
         if let Some(ref snd) = custom_break_sound {
             if let Some(sid_ev) = rine_data::get().registries.reg("minecraft:sound_event").id_with_default_ns(snd) {
                 let sf = out::frame(out::sound(sid_ev, 7, p_pos[0], p_pos[1], p_pos[2], 0.8, 1.0, now as i64));
-                if let Some(p) = g.player(slot) {
+                if let Some(p) = g.player_mut(slot) {
                     p.out.push(sf.clone());
                 }
-                super::track::send_near_dim(g, p_dim, p_pos, 16.0, Some(slot), &sf);
+                g.send_near_dim(p_dim, p_pos, 16.0, Some(slot), &sf);
             }
         }
         broke = true;
+        snap
     } else {
+        let actual = total - s.damage as i32;
+        if actual <= 0 {
+            return;
+        }
         p.inv.slots[idx].damage = total as u16;
-    }
+        p.inv.slots[idx].clone()
+    };
     if broke {
-        g.award_stat(slot, crate::stats::StatKey::broken(broken_item), 1);
+        g.award_broken_stat(slot, broken_item);
     }
-    g.check_item_durability_changed_advancements(slot, &worn_snapshot, total, -effective);
-    let Some(p) = g.player(slot) else { return };
-    let it = p.inv.slots[idx].clone();
-    p.send(out::container_slot(0, sid, idx as i16, &it));
-    super::track::equipment_changed(g, slot);
+    g.check_durability_advancements(slot, &worn_snapshot, total, -effective);
+    let Some(p) = g.player_mut(slot) else { return };
+    let pkt = out::container_slot(0, sid, idx as i16, &p.inv.slots[idx]);
+    p.send(pkt);
+    g.equipment_changed(slot);
 }
 
 /// Equipment break event for an inventory slot (`EntityEvent.*_BREAK`).
@@ -350,16 +368,16 @@ fn break_event(idx: usize) -> i8 {
 }
 
 /// A block was broken by `slot` with the held item (survival or adventure).
-pub fn on_mine(g: &mut Game, slot: usize, block: &str, hardness: f32) {
-    let Some(p) = g.player(slot) else { return };
+pub fn on_mine<H: DurabilityHost>(g: &mut H, slot: usize, block: &str, hardness: f32) {
+    let Some(p) = g.player_mut(slot) else { return };
     let idx = 36 + p.held as usize;
     let n = stack_mine_wear(&p.inv.slots[idx], block, hardness);
     wear(g, slot, idx, n);
 }
 
 /// A melee hit landed with the held item.
-pub fn on_attack(g: &mut Game, slot: usize) {
-    let Some(p) = g.player(slot) else { return };
+pub fn on_attack<H: DurabilityHost>(g: &mut H, slot: usize) {
+    let Some(p) = g.player_mut(slot) else { return };
     let idx = 36 + p.held as usize;
     let n = stack_attack_wear(&p.inv.slots[idx]);
     wear(g, slot, idx, n);
@@ -369,16 +387,16 @@ pub fn on_attack(g: &mut Game, slot: usize) {
 /// randomly selects a damaged equipped item (mainhand, offhand, armor 5..=8) with `mending`,
 /// repairs `min(amount * 2, damage)` durability, recurses with remaining XP, syncs modified
 /// slots, and returns leftover XP for the player.
-pub fn mending_repair_player(g: &mut Game, slot: usize, mut amount: i32) -> i32 {
+pub fn mending_repair_player<H: DurabilityHost>(g: &mut H, slot: usize, mut amount: i32) -> i32 {
     if amount <= 0 {
         return amount;
     }
     let mut synced_mask = 0u8;
     let mut seed = g
-        .tick
+        .tick()
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ WEAR_NONCE.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x517C_C1B7_2722_0A95);
-    let Some(p) = g.player(slot) else { return amount };
+    let Some(p) = g.player_mut(slot) else { return amount };
     let equip_slots = [36 + p.held as usize, 45, 5, 6, 7, 8];
     let sid = p.inv.state_id;
 
@@ -428,19 +446,19 @@ pub fn mending_repair_player(g: &mut Game, slot: usize, mut amount: i32) -> i32 
                 p.send(out::container_slot(0, sid, sidx as i16, &it));
             }
         }
-        super::track::equipment_changed(g, slot);
+        g.equipment_changed(slot);
     }
     amount.max(0)
 }
 
 /// `LivingEntity.doHurtEquipment`: each worn armor piece with `equippable.damage_on_hurt`
 /// takes `max(1, damage / 4)`. Callers skip damage that bypasses armor.
-pub fn hurt_armor(g: &mut Game, slot: usize, damage: f32) {
+pub fn hurt_armor<H: DurabilityHost>(g: &mut H, slot: usize, damage: f32) {
     if damage <= 0.0 {
         return;
     }
     let n = (damage / 4.0).max(1.0) as i32;
-    let Some(p) = g.player(slot) else { return };
+    let Some(p) = g.player_mut(slot) else { return };
     let mut worn = [0usize; 4];
     let mut wn = 0usize;
     for i in [5usize, 6, 7, 8] {

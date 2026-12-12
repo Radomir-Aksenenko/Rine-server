@@ -1262,18 +1262,19 @@ pub fn spawn_from_egg(
     is_op: bool,
     baby: bool,
 ) -> Option<i32> {
-    spawn_from_egg_with_inhabited(entities, ent_meta, eid, tick, 0, peaceful, ty, pos, stack, is_op, baby)
+    spawn_from_egg_with_inhabited_in(entities, ent_meta, eid, tick, 0, peaceful, rine_world::DimensionId::Overworld, ty, pos, stack, is_op, baby)
 }
 
-/// Variant of [`spawn_from_egg`] that forwards the chunk's `inhabited_time` to `DifficultyInstance`.
+/// Dimension-aware variant of [`spawn_from_egg`] that forwards the chunk's `inhabited_time` to `DifficultyInstance`.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_from_egg_with_inhabited(
+pub fn spawn_from_egg_with_inhabited_in(
     entities: &mut Entities,
     ent_meta: &mut AHashMap<i32, EntMeta>,
     eid: i32,
     tick: u64,
     inhabited_time: i64,
     peaceful: bool,
+    dim: rine_world::DimensionId,
     ty: u16,
     pos: [f64; 3],
     stack: &Stack,
@@ -1288,6 +1289,7 @@ pub fn spawn_from_egg_with_inhabited(
     let seed = tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (eid as u64);
     let yaw = (super::entity::rand_f64(seed) as f32) * 360.0 - 180.0;
     let mut e = Ent::new(eid, uuid::Uuid::new_v4(), ty, kind, pos, [0.0; 3]);
+    e.dim = dim;
     e.rot = [yaw, 0.0];
     let mut meta = EntMeta::default();
 

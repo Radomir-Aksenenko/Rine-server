@@ -19,6 +19,7 @@ import org.bukkit.Statistic;
 import org.bukkit.attribute.Attributable;
 import org.bukkit.block.Biome;
 import org.bukkit.command.CommandSender;
+import org.bukkit.craftbukkit.inventory.CraftItemStack;
 import org.bukkit.damage.DamageEffect;
 import org.bukkit.damage.DamageSource;
 import org.bukkit.damage.DamageType;
@@ -33,9 +34,13 @@ import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import rine.paper.Proxies;
+import rine.paper.RineLifecycleEventManager;
 
 import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -43,6 +48,16 @@ import java.util.function.Predicate;
 /** ServiceLoader SPI for `io.papermc.paper.InternalAPIBridge` required by `JavaPlugin.<init>()`. */
 @SuppressWarnings({"deprecation", "removal", "unchecked"})
 public final class RineInternalAPIBridge implements InternalAPIBridge {
+    private static final Map<JavaPlugin, RineLifecycleEventManager<Plugin>> PLUGIN_LIFECYCLE_MANAGERS =
+        Collections.synchronizedMap(new IdentityHashMap<>());
+
+    public static RineLifecycleEventManager<Plugin> getLifecycleManager(JavaPlugin plugin) {
+        return plugin == null ? null : PLUGIN_LIFECYCLE_MANAGERS.get(plugin);
+    }
+
+    public static void removeLifecycleManager(JavaPlugin plugin) {
+        if (plugin != null) PLUGIN_LIFECYCLE_MANAGERS.remove(plugin);
+    }
     @Override public Biome constructLegacyCustomBiome() { return null; }
     @Override public CombatEntry createCombatEntry(LivingEntity entity, DamageSource damageSource, float damage) { return null; }
     @Override public CombatEntry createCombatEntry(DamageSource damageSource, float damage, FallLocationType fallLocationType, float fallDistance) { return null; }
@@ -83,14 +98,37 @@ public final class RineInternalAPIBridge implements InternalAPIBridge {
     @Override public DamageEffect getDamageEffect(String key) { return null; }
     @Override public String getTranslationKey(EntityType entityType) { return "entity.minecraft." + entityType.name().toLowerCase(); }
     @Override public SpawnCategory getSpawnCategory(EntityType entityType) { return SpawnCategory.MISC; }
-    @Override public ItemStack deserializeItem(byte[] data) { return new ItemStack(Material.AIR); }
+    @Override public ItemStack deserializeItem(byte[] data) {
+        if (data == null || data.length < 5) return CraftItemStack.emptyStack();
+        try (java.io.DataInputStream dis = new java.io.DataInputStream(new java.io.ByteArrayInputStream(data))) {
+            if (dis.readByte() == 'R' && dis.readByte() == 'I' && dis.readByte() == 1) {
+                String matName = dis.readUTF();
+                int amt = dis.readInt();
+                boolean hasSnbt = dis.readBoolean();
+                String snbt = hasSnbt ? dis.readUTF() : null;
+                Material mat = Material.matchMaterial(matName);
+                if (mat == null || mat.isAir() || !mat.isItem() || amt <= 0) return CraftItemStack.emptyStack();
+                ItemStack stack = CraftItemStack.asCraftMirror(
+                    new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Item.byId("minecraft:" + mat.name().toLowerCase()), amt)
+                );
+                if (snbt != null && !snbt.isEmpty()) {
+                    stack.setItemMeta(rine.paper.RineServer.SimpleItemMeta.fromComponentsSnbt(mat, snbt).asBukkit());
+                }
+                return stack;
+            }
+        } catch (Throwable ignored) {}
+        return CraftItemStack.emptyStack();
+    }
     @Override public boolean hasDefaultEntityAttributes(NamespacedKey entityKey) { return false; }
     @Override public Attributable getDefaultEntityAttributes(NamespacedKey entityKey) { return null; }
     @Override public String getStatisticCriteriaKey(Statistic statistic) { return statistic.name().toLowerCase(); }
     @Override public LifecycleEventManager<Plugin> createPluginLifecycleEventManager(JavaPlugin plugin, BooleanSupplier check) {
-        return Proxies.implement(LifecycleEventManager.class, null);
+        String name = (plugin != null && plugin.getPluginMeta() != null) ? plugin.getPluginMeta().getName() : "paper";
+        RineLifecycleEventManager<Plugin> mgr = new RineLifecycleEventManager<>(plugin, name);
+        if (plugin != null) PLUGIN_LIFECYCLE_MANAGERS.put(plugin, mgr);
+        return mgr;
     }
-    @Override public ItemStack createEmptyStack() { return new ItemStack(Material.AIR, 0); }
+    @Override public ItemStack createEmptyStack() { return CraftItemStack.emptyStack(); }
     @Override public Component resolveWithContext(Component component, CommandSender context, Entity scoreboardSubject, boolean bypass) { return component; }
     @Override public ComponentFlattener componentFlattener() { return ComponentFlattener.basic(); }
     @Override public <C> PersistentDataKey<C> createPersistentDataKey(Key key, PersistentDataType<?, C> type) { return null; }

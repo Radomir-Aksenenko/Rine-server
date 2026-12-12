@@ -13,13 +13,23 @@ public class ClientboundAddEntityPacket implements Packet<Object> {
     private final double x, y, z;
     private final byte xRot, yRot, yHeadRot;
     private final int data;
-    private final short xa, ya, za;
+    private final double vx, vy, vz;
 
     public ClientboundAddEntityPacket(
         int id, UUID uuid, int typeId,
         double x, double y, double z,
         float xRot, float yRot, float yHeadRot,
         int data
+    ) {
+        this(id, uuid, typeId, x, y, z, xRot, yRot, yHeadRot, data, 0.0, 0.0, 0.0);
+    }
+
+    public ClientboundAddEntityPacket(
+        int id, UUID uuid, int typeId,
+        double x, double y, double z,
+        float xRot, float yRot, float yHeadRot,
+        int data,
+        double vx, double vy, double vz
     ) {
         this.id = id;
         this.uuid = uuid;
@@ -29,7 +39,7 @@ public class ClientboundAddEntityPacket implements Packet<Object> {
         this.yRot = (byte) Math.floor(yRot * 256.0f / 360.0f);
         this.yHeadRot = (byte) Math.floor(yHeadRot * 256.0f / 360.0f);
         this.data = data;
-        this.xa = 0; this.ya = 0; this.za = 0;
+        this.vx = vx; this.vy = vy; this.vz = vz;
     }
 
     @Override public int packetId() { return PacketIds.C_ADD_ENTITY; }
@@ -48,12 +58,10 @@ public class ClientboundAddEntityPacket implements Packet<Object> {
         buf.writeDouble(x);
         buf.writeDouble(y);
         buf.writeDouble(z);
+        buf.writeLpVec3(vx, vy, vz);
         buf.writeByte(xRot);
         buf.writeByte(yRot);
         buf.writeByte(yHeadRot);
         buf.writeVarInt(data);
-        buf.writeShort(xa);
-        buf.writeShort(ya);
-        buf.writeShort(za);
     }
 }

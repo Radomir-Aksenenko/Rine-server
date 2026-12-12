@@ -2,7 +2,7 @@
 //! entity display names as vanilla builds them.
 
 use super::source::{Output, Source};
-pub use super::source::{display_name, entity_names, entity_plain_name, entity_type_id, item_description_id, player_display_name};
+pub use super::source::{display_name, entity_type_id, item_description_id, player_display_name};
 use crate::game::Game;
 use rine_protocol::text::Text;
 

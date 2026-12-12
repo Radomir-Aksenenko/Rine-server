@@ -4,6 +4,7 @@
 #   plugin-api/rine-api.jar             embedded into crates/rine-plugin with include_bytes!
 #   plugin-api/examples/hello.jar       classic Bukkit-style plugin
 #   plugin-api/examples/paper-demo.jar  full Paper 26.3 plugin (MiniMessage, YamlConfig, ServicesManager, Scheduler)
+#   plugin-api/examples/modern-paper-demo.jar paper-plugin.yml example (LifecycleEvents, Folia, Virtual GUI, Teams)
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -109,3 +110,18 @@ $nmsJar = Join-Path $root 'examples\nms-demo.jar'
 if (Test-Path $nmsJar) { Remove-Item -Force $nmsJar }
 Invoke-Checked $jar @('--create', '--file', $nmsJar, '-C', $nmsOut, '.')
 Write-Host "built $nmsJar"
+
+# 5. modern-paper-demo example plugin (paper-plugin.yml ONLY, LifecycleEvents.COMMANDS, Paper registries, Virtual GUI)
+$modernDir = Join-Path $root 'examples\modern-paper-demo'
+$modernOut = Join-Path $modernDir 'out'
+if (Test-Path $modernOut) { Remove-Item -Recurse -Force $modernOut }
+New-Item -ItemType Directory -Force $modernOut | Out-Null
+
+$modernSources = @(Get-ChildItem -Path (Join-Path $modernDir 'src') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-cp', $fullCp, '-d', $modernOut) + $modernSources)
+Copy-Item (Join-Path $modernDir 'paper-plugin.yml') $modernOut
+
+$modernJar = Join-Path $root 'examples\modern-paper-demo.jar'
+if (Test-Path $modernJar) { Remove-Item -Force $modernJar }
+Invoke-Checked $jar @('--create', '--file', $modernJar, '-C', $modernOut, '.')
+Write-Host "built $modernJar"

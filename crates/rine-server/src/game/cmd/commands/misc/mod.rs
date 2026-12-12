@@ -4,8 +4,7 @@
 //! `/debugpath`, `/debugmobspawning`, `/warden_spawn_tracker`,
 //! `/spawn_armor_trims`, `/serverpack`, `/debugconfig`).
 
-use crate::game::cmd::{Commands, Ctx};
-use rine_command::CmdError;
+use crate::game::cmd::Commands;
 use rine_protocol::text::Text;
 
 pub mod advancement;
@@ -34,15 +33,6 @@ pub fn register(c: &mut Commands) {
     gametest::register(c);
 }
 
-/// Error for a command path whose feature Rine does not have yet.
-pub fn stub(x: &Ctx) -> CmdError {
-    if let Some(id) = x.g.cmds.tree.find(x.path()) {
-        crate::game::cmd::unimplemented_error(&*x.g, id)
-    } else {
-        CmdError::new(Text::key("command.failed"))
-    }
-}
-
 /// Colour as `#RRGGBB` (the form the chat colour field takes).
 pub fn hex_rgb(rgb: i32) -> String {
     format!("#{:06X}", rgb & 0xFF_FFFF)
@@ -59,6 +49,6 @@ pub fn lit(v: impl rine_protocol::text::IntoTextArg) -> Text {
 }
 
 /// UUID of the player in a slot.
-pub fn uuid_of(x: &Ctx, slot: usize) -> Option<uuid::Uuid> {
+pub fn uuid_of(x: &crate::game::cmd::Ctx, slot: usize) -> Option<uuid::Uuid> {
     x.g.players.get(slot).and_then(|p| p.as_ref()).map(|p| p.uuid)
 }

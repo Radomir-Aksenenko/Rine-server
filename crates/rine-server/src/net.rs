@@ -81,6 +81,8 @@ pub struct ClientInfo {
     /// `true` when this connection re-entered Play via `S_CONFIGURATION_ACKNOWLEDGED`
     /// reconfiguration (suppresses fake `"joined the game"` broadcasts).
     pub reconfiguring: bool,
+    /// Shared flag set by `writer_task` as soon as `C_START_CONFIGURATION` is queued to the socket.
+    pub reconfig_flag: Arc<AtomicBool>,
     /// Shared flag set by `net::handle` right before clearing `alive` when transitioning
     /// from Play to Configuration via `S_CONFIGURATION_ACKNOWLEDGED` (suppresses fake `"left the game"`).
     pub reconfig_active: Arc<AtomicBool>,
@@ -89,7 +91,7 @@ pub struct ClientInfo {
 impl ClientInfo {
     #[inline]
     pub fn is_reconfiguring(&self) -> bool {
-        self.reconfig_active.load(Ordering::Acquire)
+        self.reconfig_flag.load(Ordering::Acquire) || self.reconfig_active.load(Ordering::Acquire)
     }
 }
 
@@ -115,6 +117,7 @@ impl Default for ClientInfo {
             login_query_answers: Vec::new(),
             config_click_actions: Vec::new(),
             reconfiguring: false,
+            reconfig_flag: Arc::new(AtomicBool::new(false)),
             reconfig_active: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -775,14 +778,17 @@ impl Conn {
     }
 
     async fn write_raw(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        if let Some(c) = &mut self.enc {
+        let slice = if let Some(c) = &mut self.enc {
             self.wr_buf.clear();
             self.wr_buf.extend_from_slice(data);
             c.encrypt(&mut self.wr_buf);
-            self.wr.write_all(&self.wr_buf).await?;
+            self.wr_buf.as_slice()
         } else {
-            self.wr.write_all(data).await?;
-        }
+            data
+        };
+        tokio::time::timeout(Duration::from_secs(30), self.wr.write_all(slice))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))??;
         Ok(())
     }
 
@@ -944,7 +950,7 @@ async fn handle(&self, sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -
         shared.online.fetch_add(1, Ordering::Relaxed);
         let Conn { mut rd, wr, mut dec, enc, mut dec_cipher, threshold, mut buf, .. } = c;
         let alive = Arc::new(AtomicBool::new(true));
-        let reconfig_flag = Arc::new(AtomicBool::new(false));
+        let reconfig_flag = info.reconfig_flag.clone();
         let world_dir = shared.config.world_dir.clone();
         let uuid = profile.uuid;
         let saved = tokio::task::spawn_blocking(move || {
@@ -1036,7 +1042,35 @@ async fn handle(&self, sock: TcpStream, addr: SocketAddr, shared: Arc<Shared>) -
                 if queued {
                     let _ = shared.wake.try_send(());
                 }
-                let n = rd.read(&mut buf).await?;
+                let wait_closed = !out_tx.is_closed() && !reconfig_flag.load(Ordering::Acquire);
+                let n = tokio::select! {
+                    _ = out_tx.closed(), if wait_closed => {
+                        if reconfig_flag.load(Ordering::Acquire) {
+                            match tokio::time::timeout(Duration::from_secs(30), rd.read(&mut buf)).await {
+                                Ok(Ok(n)) => n,
+                                Ok(Err(e)) => return Err(e.into()),
+                                Err(_) => return Ok(()),
+                            }
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(30), rd.read(&mut buf)) => match res {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(e)) => return Err(e.into()),
+                        Err(_) => {
+                            if !reconfig_flag.load(Ordering::Acquire) {
+                                let disc = encode_frame(
+                                    &packet(play::C_DISCONNECT, |b| Text::key("disconnect.timeout").write_network_nbt(b)),
+                                    threshold,
+                                ).0;
+                                let _ = out_tx.send(Out::Batch(vec![disc]));
+                                let _ = out_tx.send(Out::Close);
+                            }
+                            return Ok(());
+                        }
+                    }
+                };
                 if n == 0 {
                     return Ok(());
                 }
@@ -1598,7 +1632,9 @@ async fn run_configuration(
             }
             cfg::S_CUSTOM_CLICK_ACTION => {
                 let (action_id, payload) = crate::out::read_custom_click_action(&mut r)?;
-                info.config_click_actions.push((action_id, payload));
+                if info.config_click_actions.len() < 64 {
+                    info.config_click_actions.push((action_id, payload));
+                }
             }
             cfg::S_FINISH => {
                 if stage != ConfigStage::WaitingFinish {
@@ -1706,16 +1742,20 @@ async fn writer_task(
     start_cfg_frame: Bytes,
 ) -> Option<(OwnedWriteHalf, Option<AesCfb8Enc>)> {
     let mut scratch = BytesMut::with_capacity(32 * 1024);
-    let push = |o: Out, scratch: &mut BytesMut, reconfig: &AtomicBool, scf: &Bytes| match o {
+    let push = |o: Out, scratch: &mut BytesMut, drained: &mut usize, reconfig: &AtomicBool, scf: &Bytes| match o {
         Out::Batch(v) => {
             let mut stop = WriterStop::Continue;
             for f in v {
-                let is_reconf = f.len() == scf.len() && f.as_ref() == scf.as_ref();
-                scratch.extend_from_slice(&f);
-                if is_reconf {
-                    reconfig.store(true, Ordering::Release);
-                    stop = WriterStop::Reconfigure;
-                    break;
+                // `Player::flush` added all frames in `v` to `backlog`; keep it balanced even if
+                // trailing frames after `start_cfg_frame` are dropped.
+                *drained += f.len();
+                if stop == WriterStop::Continue {
+                    let is_reconf = f.len() == scf.len() && f.as_ref() == scf.as_ref();
+                    scratch.extend_from_slice(&f);
+                    if is_reconf {
+                        reconfig.store(true, Ordering::Release);
+                        stop = WriterStop::Reconfigure;
+                    }
                 }
             }
             stop
@@ -1737,8 +1777,9 @@ async fn writer_task(
                 {
                     if let Some(Out::Batch(v)) = pending.take() {
                         let n = v[0].len();
-                        if wr.write_all(&v[0]).await.is_err() {
-                            return None;
+                        match tokio::time::timeout(std::time::Duration::from_secs(30), wr.write_all(&v[0])).await {
+                            Ok(Ok(())) => {}
+                            _ => return None,
                         }
                         let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(n)));
                         continue;
@@ -1746,30 +1787,33 @@ async fn writer_task(
                 }
             }
         }
+        let mut drained = 0usize;
         let mut stop = pending
             .take()
-            .map_or(WriterStop::Continue, |f| push(f, &mut scratch, &reconfig_flag, &start_cfg_frame));
+            .map_or(WriterStop::Continue, |f| push(f, &mut scratch, &mut drained, &reconfig_flag, &start_cfg_frame));
         // Coalesce everything already queued into one encrypted write unless stopping/reconfiguring.
         while stop == WriterStop::Continue && scratch.len() <= (1 << 20) {
             match rx.try_recv() {
-                Ok(o) => stop = push(o, &mut scratch, &reconfig_flag, &start_cfg_frame),
+                Ok(o) => stop = push(o, &mut scratch, &mut drained, &reconfig_flag, &start_cfg_frame),
                 Err(_) => break,
             }
         }
         if !scratch.is_empty() {
-            let n = scratch.len();
             if let Some(enc) = &mut cipher {
                 enc.encrypt(&mut scratch);
             }
-            if wr.write_all(&scratch).await.is_err() {
-                return None;
+            match tokio::time::timeout(std::time::Duration::from_secs(30), wr.write_all(&scratch)).await {
+                Ok(Ok(())) => {}
+                _ => return None,
             }
-            let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
             if scratch.capacity() > 128 * 1024 {
                 scratch = BytesMut::with_capacity(32 * 1024);
             } else {
                 scratch.clear();
             }
+        }
+        if drained > 0 {
+            let _ = backlog.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(drained)));
         }
         match stop {
             WriterStop::Continue => {}

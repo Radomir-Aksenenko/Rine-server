@@ -85,16 +85,37 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     if g.plugins.is_some() {
         let pname = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone());
         if let Some(pname) = pname {
-            let item_name = if let Some(s) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| p.inv.slots.get(sslot as usize)) {
-                if s.is_empty() {
-                    "minecraft:air".to_string()
+            let is_virtual = matches!(src, Src::Virtual(_));
+            let (item_name, item_count) = if sslot >= 0 && (sslot as usize) < lay.size() {
+                if let Some(p_ref) = g.players.get(slot).and_then(|o| o.as_ref()) {
+                    let cont = container_items(&st, lay, src, &grid);
+                    let win = load(&p_ref.inv, lay, &cont);
+                    let s = &win[sslot as usize];
+                    if s.is_empty() {
+                        ("minecraft:air".to_string(), 0)
+                    } else {
+                        (
+                            rine_data::get().items.get(s.item).map(|i| i.name.clone()).unwrap_or_else(|| "minecraft:air".to_string()),
+                            s.count,
+                        )
+                    }
                 } else {
-                    rine_data::get().items.get(s.item).map(|i| i.name.clone()).unwrap_or_else(|| "minecraft:air".to_string())
+                    ("minecraft:air".to_string(), 0)
                 }
             } else {
-                "minecraft:air".to_string()
+                ("minecraft:air".to_string(), 0)
             };
-            if super::plugins::emit_inventory_click(g.plugins.as_ref(), &pname, window, sslot as i16, button as i8, &item_name) {
+            if super::plugins::emit_inventory_click_rich(
+                g.plugins.as_ref(),
+                &pname,
+                window,
+                sslot as i16,
+                button as i8,
+                mode as u8,
+                &item_name,
+                item_count,
+                is_virtual,
+            ) {
                 resync(g, slot, &mut st);
                 return Ok(());
             }
@@ -375,13 +396,13 @@ pub fn click(g: &mut Game, slot: usize, r: &mut Reader) -> Result<(), ProtoError
     }
     if let Some(bs) = fx.sound {
         let tick = g.tick;
-        if let Some((pos, seed)) = g.player(slot).map(|p| (p.pos, tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p.eid as u64))) {
+        if let Some((pos, pdim, seed)) = g.player(slot).map(|p| (p.pos, p.dim, tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p.eid as u64))) {
             let (snd, vol, pitch) = match bs {
                 crate::item_use::bundle::BundleSound::Insert => ("minecraft:item.bundle.insert", 0.8f32, 0.8 + super::entity::rand_f64(seed) as f32 * 0.4),
                 crate::item_use::bundle::BundleSound::InsertFail => ("minecraft:item.bundle.insert_fail", 1.0, 1.0),
                 crate::item_use::bundle::BundleSound::RemoveOne => ("minecraft:item.bundle.remove_one", 0.8, 0.8 + super::entity::rand_f64(seed) as f32 * 0.4),
             };
-            super::track::sound_near(g, snd, 7, pos, vol, pitch, Some(slot));
+            super::track::sound_near_dim(g, pdim, snd, 7, pos, vol, pitch, Some(slot));
         }
     }
     Ok(())
@@ -494,7 +515,7 @@ pub fn open_virtual_store(g: &mut Game, slot: usize, rows: u8, title: rine_proto
     let mut st = lock_state();
     sweep(&mut st, g);
     if st.open.contains_key(&slot) {
-        close_open(g, slot, &mut st, false);
+        close_open_inner(g, slot, &mut st, false, false);
     }
     st.next_window = st.next_window % 100 + 1;
     let window = st.next_window;
@@ -531,6 +552,36 @@ pub fn open_virtual_store(g: &mut Game, slot: usize, rows: u8, title: rine_proto
     }
     st.open.insert(slot, o);
     true
+}
+
+/// Updates one slot in an open virtual plugin GUI (`Src::Virtual(slot)`) and sends `C_CONTAINER_SET_SLOT`.
+pub fn set_virtual_slot(g: &mut Game, slot: usize, idx: usize, stack: Stack) -> bool {
+    let mut st = lock_state();
+    let Some(o) = st.open.get_mut(&slot) else { return false };
+    if o.src != Src::Virtual(slot) {
+        return false;
+    }
+    let (window, state_id) = {
+        o.state_id = bump(o.state_id);
+        (o.window, o.state_id)
+    };
+    let Some(vec) = st.virtual_stores.get_mut(&slot) else { return false };
+    if idx >= vec.len() {
+        return false;
+    }
+    vec[idx] = stack.clone();
+    if let Some(p) = g.players.get_mut(slot).and_then(|o| o.as_mut()) {
+        p.send(out::container_slot(window, state_id, idx as i16, &stack));
+    }
+    true
+}
+
+/// Closes an open virtual plugin GUI (`Src::Virtual(slot)`) and notifies the client.
+pub fn close_virtual_store(g: &mut Game, slot: usize) {
+    let mut st = lock_state();
+    if st.open.get(&slot).is_some_and(|o| matches!(o.src, Src::Virtual(_))) {
+        close_open_inner(g, slot, &mut st, true, false);
+    }
 }
 
 /// Right-click on a block that opens a window. Return true if handled
@@ -1212,8 +1263,32 @@ pub fn interact_campfire(
     false
 }
 
+fn menu_entity_valid(g: &Game, o: &Open, meid: i32) -> bool {
+    let Some(e) = g.entities.get(meid) else { return false };
+    if e.removed || e.dim != o.dim {
+        return false;
+    }
+    if let entity::Kind::Mob(m) = &e.kind {
+        if m.dead || m.health <= 0.0 {
+            return false;
+        }
+    }
+    if let Some(&pslot) = g.by_eid.get(&o.eid) {
+        if let Some(p) = g.players.get(pslot).and_then(|p| p.as_ref()) {
+            let (dx, dy, dz) = (p.pos[0] - e.pos[0], p.pos[1] - e.pos[1], p.pos[2] - e.pos[2]);
+            if dx * dx + dy * dy + dz * dz > 64.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Checks whether the block at `(o.dim, o.pos)` still matches the open menu's block type (`stillValid`).
 fn menu_block_valid(g: &Game, o: &Open) -> bool {
+    if let Src::Entity(meid) = o.src {
+        return menu_entity_valid(g, o, meid);
+    }
     let state = g.dim_world(o.dim).get_block(o.pos.x, o.pos.y, o.pos.z);
     let b = &rine_data::get().blocks;
     let short = b.block_of(state).name.strip_prefix("minecraft:").unwrap_or("");
@@ -3024,10 +3099,14 @@ fn return_to_player(g: &mut Game, slot: usize, mut items: Vec<Stack>, extra: Vec
 }
 
 fn close_open(g: &mut Game, slot: usize, st: &mut State, notify: bool) {
+    close_open_inner(g, slot, st, notify, true);
+}
+
+fn close_open_inner(g: &mut Game, slot: usize, st: &mut State, notify: bool, emit_plugin_close: bool) {
     let lids = st.open.get(&slot).map(|o| blockinv::lid_blocks((o.dim, o.pos), o.src)).unwrap_or_default();
     let before: Vec<usize> = lids.iter().map(|b| openers(&st.open, *b)).collect();
     let Some(o) = st.open.remove(&slot) else { return };
-    if g.plugins.is_some() {
+    if emit_plugin_close && g.plugins.is_some() {
         if let Some(pname) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()) {
             super::plugins::emit_inventory_close(g.plugins.as_ref(), &pname, "");
         }
@@ -4532,13 +4611,20 @@ pub fn open_merchant(g: &mut Game, slot: usize, meid: i32) -> bool {
     let custom_name = g.ent_meta.get(&meid).and_then(|em| em.custom_name.clone());
 
     let Some(si) = g.entities.slot_of(meid) else { return false };
-    let (offers_snap, level, xp, show_progress, can_restock, title) = {
-        let world = &g.world;
-        let e = &mut g.entities.list[si];
+    let (dim, pos) = {
+        let e = &g.entities.list[si];
         if e.removed {
             return false;
         }
-        let (dim, pos) = (e.dim, e.pos);
+        (e.dim, e.pos)
+    };
+    let (offers_snap, level, xp, show_progress, can_restock, title) = {
+        let world = match dim {
+            rine_world::DimensionId::Overworld => &g.world,
+            rine_world::DimensionId::Nether => &g.extra_worlds[0],
+            rine_world::DimensionId::End => &g.extra_worlds[1],
+        };
+        let e = &mut g.entities.list[si];
         let entity::Kind::Mob(mob) = &mut e.kind else { return false };
         if mob.is_baby || mob.health <= 0.0 || mob.dead {
             return false;
@@ -4547,7 +4633,7 @@ pub fn open_merchant(g: &mut Game, slot: usize, meid: i32) -> bool {
         if m.trading_player.is_some() {
             return false;
         }
-        crate::trading::ensure_offers(m, &mut mob.rng, Some(&|q| (dim == rine_world::DimensionId::Overworld).then(|| world.locate_structure_2d(pos, q)).flatten()));
+        crate::trading::ensure_offers(m, &mut mob.rng, Some(&|q| world.locate_structure_2d(pos, q)));
         if m.offers.as_ref().is_none_or(Vec::is_empty) {
             return false;
         }
@@ -4909,7 +4995,11 @@ fn click_merchant(
         let mut total_pop_xp = 0i32;
         let mut leveled_up = false;
         let (offers_snap, level, xp, show_progress, can_restock, meta_pkt, xp_seed, mty) = {
-            let world = &g.world;
+            let world = match mdim {
+                rine_world::DimensionId::Overworld => &g.world,
+                rine_world::DimensionId::Nether => &g.extra_worlds[0],
+                rine_world::DimensionId::End => &g.extra_worlds[1],
+            };
             let e = &mut g.entities.list[si];
             let mty = e.ty;
             let entity::Kind::Mob(mob) = &mut e.kind else { return };
@@ -4921,7 +5011,7 @@ fn click_merchant(
             let mut cr = false;
             if let Some(m) = mob.merchant.as_deref_mut() {
                 for oidx in executed_trades {
-                    let tout = crate::trading::apply_trade(m, oidx, puuid, &mut mob.rng, Some(&|q| (mdim == rine_world::DimensionId::Overworld).then(|| world.locate_structure_2d(mpos, q)).flatten()));
+                    let tout = crate::trading::apply_trade(m, oidx, puuid, &mut mob.rng, Some(&|q| world.locate_structure_2d(mpos, q)));
                     total_pop_xp += tout.pop_xp;
                     leveled_up |= tout.leveled_up;
                 }
@@ -4963,13 +5053,13 @@ fn click_merchant(
     }
     if let Some(bs) = fx.sound {
         let tick = g.tick;
-        if let Some((pos, seed)) = g.player(slot).map(|p| (p.pos, tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p.eid as u64))) {
+        if let Some((pos, pdim, seed)) = g.player(slot).map(|p| (p.pos, p.dim, tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p.eid as u64))) {
             let (snd, vol, pitch) = match bs {
                 crate::item_use::bundle::BundleSound::Insert => ("minecraft:item.bundle.insert", 0.8f32, 0.8 + super::entity::rand_f64(seed) as f32 * 0.4),
                 crate::item_use::bundle::BundleSound::InsertFail => ("minecraft:item.bundle.insert_fail", 1.0, 1.0),
                 crate::item_use::bundle::BundleSound::RemoveOne => ("minecraft:item.bundle.remove_one", 0.8, 0.8 + super::entity::rand_f64(seed) as f32 * 0.4),
             };
-            super::track::sound_near(g, snd, 7, pos, vol, pitch, Some(slot));
+            super::track::sound_near_dim(g, pdim, snd, 7, pos, vol, pitch, Some(slot));
         }
     }
 }
@@ -5171,12 +5261,12 @@ fn apply_anvil_use_effect(g: &mut Game, dim: rine_world::DimensionId, pos: Block
             None => {
                 g.dim_world_mut(dim).set_block(pos, 0);
                 let ev = out::frame(out::level_event(super::blocks::anvil::SOUND_ANVIL_BROKEN, pos, 0));
-                g.send_chunk_viewers(cp, &ev);
+                g.send_chunk_viewers_dim(dim, cp, &ev);
                 let mut st = lock_state();
                 let to_close: Vec<usize> = st
                     .open
                     .iter()
-                    .filter(|(_, o)| o.lay == Lay::Anvil && o.pos == pos)
+                    .filter(|(_, o)| o.lay == Lay::Anvil && o.dim == dim && o.pos == pos)
                     .map(|(&ps, _)| ps)
                     .collect();
                 for ps in to_close {
@@ -5186,12 +5276,12 @@ fn apply_anvil_use_effect(g: &mut Game, dim: rine_world::DimensionId, pos: Block
             Some(next) => {
                 g.dim_world_mut(dim).set_block(pos, next);
                 let ev = out::frame(out::level_event(super::blocks::anvil::SOUND_ANVIL_USED, pos, 0));
-                g.send_chunk_viewers(cp, &ev);
+                g.send_chunk_viewers_dim(dim, cp, &ev);
             }
         }
     } else {
         let ev = out::frame(out::level_event(super::blocks::anvil::SOUND_ANVIL_USED, pos, 0));
-        g.send_chunk_viewers(cp, &ev);
+        g.send_chunk_viewers_dim(dim, cp, &ev);
     }
 }
 
@@ -5946,8 +6036,9 @@ fn click_cartography(
     drop(st);
 
     if play_sound {
-        super::track::sound_near(
+        super::track::sound_near_dim(
             g,
+            dim,
             "minecraft:ui.cartography_table.take_result",
             4,
             [table_pos.x as f64 + 0.5, table_pos.y as f64 + 0.5, table_pos.z as f64 + 0.5],
@@ -6862,6 +6953,7 @@ pub(super) fn craft_3x3_remainders(grid: &[Stack; 9]) -> (Stack, [Stack; 9]) {
     (result, rem)
 }
 
+#[cfg(test)]
 pub fn block_items(pos: BlockPos) -> Option<Vec<Stack>> {
     block_items_in(DimensionId::Overworld, pos)
 }
@@ -6881,6 +6973,7 @@ pub fn block_items_in(dim: DimensionId, pos: BlockPos) -> Option<Vec<Stack>> {
     st.furnaces.get(&dp).map(|f| f.items.to_vec())
 }
 
+#[cfg(test)]
 /// Replaces the slots of the container block at `pos` in Overworld.
 pub fn set_block_items(g: &mut Game, pos: BlockPos, items: Vec<Stack>) {
     set_block_items_in(g, DimensionId::Overworld, pos, items);
@@ -7048,20 +7141,12 @@ pub fn set_bookshelf_last_slot_in(g: &mut Game, dim: DimensionId, pos: BlockPos,
 }
 
 /// Live furnace timers `(lit_time_remaining, lit_total_time, cooking_time_spent, cooking_total_time)`.
-pub fn furnace_timers(pos: BlockPos) -> Option<(i32, i32, i32, i32)> {
-    furnace_timers_in(DimensionId::Overworld, pos)
-}
-
 pub fn furnace_timers_in(dim: DimensionId, pos: BlockPos) -> Option<(i32, i32, i32, i32)> {
     let st = lock_state();
     st.furnaces.get(&(dim, pos)).map(|f| (f.burn_left, f.burn_total, f.cook, f.cook_total))
 }
 
 /// Loads furnace timers when a furnace is placed with `minecraft:block_entity_data`.
-pub fn set_furnace_timers(pos: BlockPos, state: u16, burn_left: i32, burn_total: i32, cook: i32, cook_total: i32) {
-    set_furnace_timers_in(DimensionId::Overworld, pos, state, burn_left, burn_total, cook, cook_total);
-}
-
 pub fn set_furnace_timers_in(dim: DimensionId, pos: BlockPos, state: u16, burn_left: i32, burn_total: i32, cook: i32, cook_total: i32) {
     let Some(fk) = furnace_kind(state) else { return };
     let dp = (dim, pos);

@@ -104,8 +104,8 @@ pub fn apply_consume_effects(
                 teleport_randomly(g, slot, *diameter as f64, seed.wrapping_add(base_k));
             }
             ConsumeEffectSpec::PlaySound(snd) => {
-                if let Some(at) = g.player(slot).map(|p| p.pos) {
-                    super::track::sound_near(g, snd, super::survival::SOUND_PLAYERS, at, 1.0, 1.0, None);
+                if let Some((dim, at)) = g.player(slot).map(|p| (p.dim, p.pos)) {
+                    super::track::sound_near_dim(g, dim, snd, super::survival::SOUND_PLAYERS, at, 1.0, 1.0, None);
                 }
             }
         }
@@ -115,27 +115,27 @@ pub fn apply_consume_effects(
 /// `TeleportRandomlyConsumeEffect.apply`: 16 attempts within `diameter`, resets fall distance.
 pub fn teleport_randomly(g: &mut Game, slot: usize, diameter: f64, seed: u64) {
     let rnd = |k: u64| super::entity::rand_f64(seed.wrapping_add(k));
-    let Some((orig, yaw, pitch)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.pos, p.yaw, p.pitch)) else {
-        return;
-    };
+    let Some((dim, orig, yaw, pitch)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.pos, p.yaw, p.pitch)) else { return };
+    let (min_y, max_y) = (dim.min_y(), dim.min_y() + dim.logical_height() - 1);
     let b = &rine_data::get().blocks;
+    let w = g.dim_world(dim);
     let mut dest = None;
     for attempt in 0..16u64 {
         let tx = orig[0] + (rnd(100 + attempt * 3) - 0.5) * diameter;
         let mut ty = (orig[1] + (rnd(101 + attempt * 3) - 0.5) * diameter)
-            .clamp(rine_world::MIN_Y as f64 + 1.0, rine_world::MAX_Y as f64 - 2.0);
+            .clamp(min_y as f64 + 1.0, (max_y - 1) as f64);
         let tz = orig[2] + (rnd(102 + attempt * 3) - 0.5) * diameter;
         let (bx, bz) = (tx.floor() as i32, tz.floor() as i32);
-        if !g.world.is_loaded(bx, bz) {
+        if !w.is_loaded(bx, bz) {
             continue;
         }
         let mut by = ty.floor() as i32;
-        while by > rine_world::MIN_Y && b.has(g.world.get_block(bx, by - 1, bz), rine_data::blocks::flag::NO_COLLISION) {
+        while by > min_y && b.has(w.get_block(bx, by - 1, bz), rine_data::blocks::flag::NO_COLLISION) {
             by -= 1;
         }
-        let below = g.world.get_block(bx, by - 1, bz);
-        let feet = g.world.get_block(bx, by, bz);
-        let head = g.world.get_block(bx, by + 1, bz);
+        let below = w.get_block(bx, by - 1, bz);
+        let feet = w.get_block(bx, by, bz);
+        let head = w.get_block(bx, by + 1, bz);
         if !b.has(below, rine_data::blocks::flag::NO_COLLISION)
             && !b.has(below, rine_data::blocks::flag::WATER)
             && !b.has(below, rine_data::blocks::flag::LAVA)
@@ -150,12 +150,12 @@ pub fn teleport_randomly(g: &mut Game, slot: usize, diameter: f64, seed: u64) {
         }
     }
     if let Some(d) = dest {
-        super::track::sound_near(g, "minecraft:item.chorus_fruit.teleport", super::survival::SOUND_PLAYERS, orig, 1.0, 1.0, None);
+        super::track::sound_near_dim(g, dim, "minecraft:item.chorus_fruit.teleport", super::survival::SOUND_PLAYERS, orig, 1.0, 1.0, None);
         if let Some(p) = g.player(slot) {
             p.fall_distance = 0.0;
             p.teleport(d[0], d[1], d[2], yaw, pitch);
         }
-        super::track::sound_near(g, "minecraft:item.chorus_fruit.teleport", super::survival::SOUND_PLAYERS, d, 1.0, 1.0, None);
+        super::track::sound_near_dim(g, dim, "minecraft:item.chorus_fruit.teleport", super::survival::SOUND_PLAYERS, d, 1.0, 1.0, None);
     }
 }
 
@@ -173,7 +173,7 @@ pub fn try_block_attack(
     let Some(shield_slot) = super::survival::is_blocking(slot, eid, g.tick) else {
         return (amount, false);
     };
-    let Some(shield_stack) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.inv.slots[shield_slot].clone()) else {
+    let Some((dim, shield_stack)) = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| (p.dim, p.inv.slots[shield_slot].clone())) else {
         return (amount, false);
     };
     let ba_ov = blocks_attacks_override(shield_stack.patch.as_deref());
@@ -214,7 +214,7 @@ pub fn try_block_attack(
         ComponentOverride::Removed => None,
     };
     if let Some(snd) = block_snd {
-        super::track::sound_near(g, snd, super::survival::SOUND_NEUTRAL, ppos, 1.0, 0.9, None);
+        super::track::sound_near_dim(g, dim, snd, super::survival::SOUND_NEUTRAL, ppos, 1.0, 0.9, None);
     }
     g.award_custom_stat(slot, crate::stats::custom::DAMAGE_BLOCKED_BY_SHIELD, (blocked_dmg * 10.0).round() as i32);
     g.award_stat(slot, crate::stats::StatKey::used(shield_stack.item), 1);
@@ -275,7 +275,7 @@ pub fn try_block_attack(
                     ComponentOverride::Default => Some(super::survival::SHIELD_DISABLE_SOUND),
                     ComponentOverride::Removed => None,
                 };
-                if let Some(snd) = dis_snd { super::track::sound_near(g, snd, 7, ppos, 0.8, 0.9, None); }
+                if let Some(snd) = dis_snd { super::track::sound_near_dim(g, dim, snd, 7, ppos, 0.8, 0.9, None); }
             }
         }
     }
@@ -594,29 +594,29 @@ pub fn finish_consume_stack(
         ComponentOverride::Removed => {}
     }
 
-    let Some(at) = g.player(slot).map(|p| p.pos) else { return };
+    let Some((dim, at)) = g.player(slot).map(|p| (p.dim, p.pos)) else { return };
     match &cons_ov {
         ComponentOverride::Custom(spec) => {
             if spec.animation == ConsumeAnim::Drink {
-                super::track::sound_near(g, &spec.sound, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
+                super::track::sound_near_dim(g, dim, &spec.sound, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
             } else {
                 let vol = if rnd(1) < 0.5 { 0.5 } else { 1.0 };
-                super::track::sound_near(g, &spec.sound, super::survival::SOUND_NEUTRAL, at, vol, (1.0 + 0.2 * (rnd(2) - rnd(3))) as f32, None);
+                super::track::sound_near_dim(g, dim, &spec.sound, super::survival::SOUND_NEUTRAL, at, vol, (1.0 + 0.2 * (rnd(2) - rnd(3))) as f32, None);
             }
             if resolved_food.is_some() {
-                super::track::sound_near(g, &spec.sound, super::survival::SOUND_NEUTRAL, at, 1.0, (1.0 + 0.4 * (rnd(4) - rnd(5))) as f32, None);
-                super::track::sound_near(g, BURP_SOUND, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
+                super::track::sound_near_dim(g, dim, &spec.sound, super::survival::SOUND_NEUTRAL, at, 1.0, (1.0 + 0.4 * (rnd(4) - rnd(5))) as f32, None);
+                super::track::sound_near_dim(g, dim, BURP_SOUND, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
             }
         }
         _ => {
             if is_potion_drink || consume_spec.is_some_and(|c| c.is_drink) {
                 let snd = consume_spec.filter(|c| c.is_drink).map_or("minecraft:entity.generic.drink", |c| c.drink_sound);
-                super::track::sound_near(g, snd, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
+                super::track::sound_near_dim(g, dim, snd, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
             } else {
                 let vol = if rnd(1) < 0.5 { 0.5 } else { 1.0 };
-                super::track::sound_near(g, EAT_SOUND, super::survival::SOUND_NEUTRAL, at, vol, (1.0 + 0.2 * (rnd(2) - rnd(3))) as f32, None);
-                super::track::sound_near(g, EAT_SOUND, super::survival::SOUND_NEUTRAL, at, 1.0, (1.0 + 0.4 * (rnd(4) - rnd(5))) as f32, None);
-                super::track::sound_near(g, BURP_SOUND, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
+                super::track::sound_near_dim(g, dim, EAT_SOUND, super::survival::SOUND_NEUTRAL, at, vol, (1.0 + 0.2 * (rnd(2) - rnd(3))) as f32, None);
+                super::track::sound_near_dim(g, dim, EAT_SOUND, super::survival::SOUND_NEUTRAL, at, 1.0, (1.0 + 0.4 * (rnd(4) - rnd(5))) as f32, None);
+                super::track::sound_near_dim(g, dim, BURP_SOUND, super::survival::SOUND_PLAYERS, at, 0.5, (0.9 + 0.1 * rnd(6)) as f32, None);
             }
         }
     }
@@ -877,13 +877,12 @@ pub fn try_custom_compost(
         let new_level = (i32::from(level) + add).clamp(0, 7) as u8;
         let changed = new_level != level;
         if changed {
-            let ns = blocks
-                .with_prop(state, "level", &new_level.to_string())
-                .unwrap_or(state);
-            g.dim_world_mut(dim).set_block(pos, ns);
-            super::redstone::container_changed(g.dim_world_mut(dim), pos);
-            if new_level == 7 && dim == rine_world::DimensionId::Overworld {
-                super::redstone::schedule_tick(g, pos, 20, 0);
+            let ns = blocks.with_prop(state, "level", &new_level.to_string()).unwrap_or(state);
+            let w = g.dim_world_mut(dim);
+            w.set_block(pos, ns);
+            super::redstone::container_changed(w, pos);
+            if new_level == 7 && (dim.min_y()..=dim.max_y()).contains(&pos.y) && w.is_loaded(pos.x, pos.z) {
+                w.redstone.schedule_at(pos, blocks.state(ns).block, w.rs_time + 20, super::redstone::core::prio::NORMAL);
             }
         }
         let f = out::frame(out::level_event(1500, pos, i32::from(changed)));

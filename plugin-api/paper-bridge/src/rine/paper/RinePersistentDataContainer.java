@@ -77,6 +77,10 @@ public final class RinePersistentDataContainer {
         return bukkit;
     }
 
+    public Map<NamespacedKey, Object> rawEntries() {
+        return Collections.unmodifiableMap(raw);
+    }
+
     public <P, C> void set(NamespacedKey key, PersistentDataType<P, C> type, C value) {
         if (key == null || type == null || value == null) return;
         P prim = type.toPrimitive(value, adapterContext);

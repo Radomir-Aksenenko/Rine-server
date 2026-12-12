@@ -16,7 +16,7 @@ public class Connection {
     public Channel channel;
     private final PacketFlow receiving;
     private final RineNettyChannel rineChannel;
-    private final SocketAddress address = new InetSocketAddress("127.0.0.1", 0);
+    private volatile SocketAddress address = new InetSocketAddress("127.0.0.1", 0);
     private boolean connected = true;
 
     public Connection(PacketFlow receiving, String playerName) {
@@ -28,6 +28,7 @@ public class Connection {
     public RineNettyChannel rineChannel() { return rineChannel; }
     public PacketFlow getReceiving() { return receiving; }
     public SocketAddress getRemoteAddress() { return address; }
+    public void setRemoteAddress(InetSocketAddress addr) { if (addr != null) this.address = addr; }
     public boolean isConnected() { return connected && channel != null && channel.isOpen(); }
 
     public void send(Packet<?> packet) {

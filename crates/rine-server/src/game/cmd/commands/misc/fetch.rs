@@ -119,7 +119,7 @@ fn by_name(x: &mut Ctx) -> CmdResult<i32> {
 fn by_id(x: &mut Ctx) -> CmdResult<i32> {
     let id = match x.arg("id")? {
         Arg::Uuid(v) => Uuid::from_u128(*v),
-        _ => return Err(super::stub(x)),
+        _ => return Err(CmdError::key("command.unknown.argument")),
     };
     let target_slot = x.src.entity.and_then(|eid| x.g.by_eid.get(&eid).copied());
     if !x.g.request_profile_lookup(target_slot, ProfileQuery::Uuid(id)) {

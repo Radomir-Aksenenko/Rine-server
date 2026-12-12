@@ -17,6 +17,8 @@ use std::path::Path;
 
 /// Vanilla 26.1+ `FileFixerUpper.FILE_FIXER_INTRODUCTION_VERSION`.
 pub const FILE_FIXER_INTRODUCTION_VERSION: i32 = 4772;
+/// DataVersion for Minecraft 1.18 (`ChunkHeightAndBiomeFix`).
+pub const DATA_VERSION_1_18: i32 = 2860;
 /// DataVersion for Minecraft 1.20.3 (`grass` -> `short_grass`).
 pub const DATA_VERSION_1_20_3: i32 = 3698;
 /// DataVersion for Minecraft 1.20.5 (Item `tag` -> `components`, `scute` -> `turtle_scute`).
@@ -113,6 +115,10 @@ impl DataFixers {
         }
         let Tag::Compound(entries) = root else { return false };
         let mut migrated_equipment: Vec<(String, Tag)> = Vec::new();
+        let mut migrated_effects: Option<Vec<Tag>> = None;
+        let mut migrated_attrs: Option<Vec<Tag>> = None;
+        let has_active_effects = entries.iter().any(|(k, _)| k == "active_effects");
+        let has_attributes = entries.iter().any(|(k, _)| k == "attributes");
         for (k, v) in entries.iter_mut() {
             if k == "Dimension" {
                 if let Tag::Int(dim_i) = *v {
@@ -159,7 +165,35 @@ impl DataFixers {
                         upgrade_entity_nbt(ent, from_ver, 0);
                     }
                 }
+            } else if k == "ActiveEffects" && !has_active_effects {
+                if let Tag::List(list) = v {
+                    migrated_effects = Some(list.iter().map(|e| upgrade_mob_effect_instance(e, 0)).collect());
+                }
+            } else if k == "active_effects" {
+                if let Tag::List(list) = v {
+                    for e in list.iter_mut() {
+                        *e = upgrade_mob_effect_instance(e, 0);
+                    }
+                }
+            } else if k == "Attributes" && !has_attributes {
+                if let Tag::List(list) = v {
+                    migrated_attrs = Some(list.iter().map(upgrade_attribute_entry).collect());
+                }
+            } else if k == "attributes" {
+                if let Tag::List(list) = v {
+                    for a in list.iter_mut() {
+                        *a = upgrade_attribute_entry(a);
+                    }
+                }
             }
+        }
+        if let Some(fx) = migrated_effects {
+            entries.retain(|(k, _)| k != "ActiveEffects");
+            entries.push(("active_effects".to_string(), Tag::List(fx)));
+        }
+        if let Some(attrs) = migrated_attrs {
+            entries.retain(|(k, _)| k != "Attributes");
+            entries.push(("attributes".to_string(), Tag::List(attrs)));
         }
         if !migrated_equipment.is_empty() {
             if let Some((_, Tag::Compound(eq_fields))) = entries.iter_mut().find(|(k, _)| k == "equipment") {
@@ -283,6 +317,224 @@ fn upgrade_entity_nbt(ent: &mut Tag, from_ver: i32, depth: u8) {
     if consumed_boat_type {
         ef.retain(|(k, _)| k != "Type");
     }
+    if let Some((_, Tag::List(list))) = ef.iter_mut().find(|(k, _)| k == "active_effects") {
+        for e in list.iter_mut() {
+            *e = upgrade_mob_effect_instance(e, 0);
+        }
+    } else if let Some(pos) = ef.iter().position(|(k, _)| k == "ActiveEffects") {
+        if let (_, Tag::List(list)) = ef.remove(pos) {
+            let converted = list.iter().map(|e| upgrade_mob_effect_instance(e, 0)).collect();
+            ef.push(("active_effects".to_string(), Tag::List(converted)));
+        }
+    }
+    if let Some((_, Tag::List(list))) = ef.iter_mut().find(|(k, _)| k == "attributes") {
+        for a in list.iter_mut() {
+            *a = upgrade_attribute_entry(a);
+        }
+    } else if let Some(pos) = ef.iter().position(|(k, _)| k == "Attributes") {
+        if let (_, Tag::List(list)) = ef.remove(pos) {
+            let converted = list.iter().map(upgrade_attribute_entry).collect();
+            ef.push(("attributes".to_string(), Tag::List(converted)));
+        }
+    }
+}
+
+/// Maps pre-1.20.2 numeric mob effect IDs (`MobEffectIdFix`) to canonical 26.3 IDs.
+fn legacy_mob_effect_id(id: i32) -> Option<&'static str> {
+    Some(match id {
+        1 => "minecraft:speed",
+        2 => "minecraft:slowness",
+        3 => "minecraft:haste",
+        4 => "minecraft:mining_fatigue",
+        5 => "minecraft:strength",
+        6 => "minecraft:instant_health",
+        7 => "minecraft:instant_damage",
+        8 => "minecraft:jump_boost",
+        9 => "minecraft:nausea",
+        10 => "minecraft:regeneration",
+        11 => "minecraft:resistance",
+        12 => "minecraft:fire_resistance",
+        13 => "minecraft:water_breathing",
+        14 => "minecraft:invisibility",
+        15 => "minecraft:blindness",
+        16 => "minecraft:night_vision",
+        17 => "minecraft:hunger",
+        18 => "minecraft:weakness",
+        19 => "minecraft:poison",
+        20 => "minecraft:wither",
+        21 => "minecraft:health_boost",
+        22 => "minecraft:absorption",
+        23 => "minecraft:saturation",
+        24 => "minecraft:glowing",
+        25 => "minecraft:levitation",
+        26 => "minecraft:luck",
+        27 => "minecraft:unluck",
+        28 => "minecraft:slow_falling",
+        29 => "minecraft:conduit_power",
+        30 => "minecraft:dolphins_grace",
+        31 => "minecraft:bad_omen",
+        32 => "minecraft:hero_of_the_village",
+        33 => "minecraft:darkness",
+        _ => return None,
+    })
+}
+
+fn upgrade_mob_effect_instance(tag: &Tag, depth: u8) -> Tag {
+    let Tag::Compound(fields) = tag else { return tag.clone() };
+    let mut out = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        match k.as_str() {
+            "Id" | "id" => {
+                let mapped = match v {
+                    Tag::Byte(b) => legacy_mob_effect_id(i32::from(*b)).map(|s| Tag::String(s.to_string())),
+                    Tag::Short(s) => legacy_mob_effect_id(i32::from(*s)).map(|s| Tag::String(s.to_string())),
+                    Tag::Int(i) => legacy_mob_effect_id(*i).map(|s| Tag::String(s.to_string())),
+                    Tag::Long(l) => legacy_mob_effect_id(*l as i32).map(|s| Tag::String(s.to_string())),
+                    Tag::String(s) => Some(Tag::String(if s.contains(':') { s.clone() } else { format!("minecraft:{s}") })),
+                    _ => None,
+                };
+                if let Some(nv) = mapped {
+                    out.push(("id".to_string(), nv));
+                }
+            }
+            "Ambient" | "ambient" => out.push(("ambient".to_string(), v.clone())),
+            "Amplifier" | "amplifier" => out.push(("amplifier".to_string(), v.clone())),
+            "Duration" | "duration" => out.push(("duration".to_string(), v.clone())),
+            "ShowParticles" | "show_particles" => out.push(("show_particles".to_string(), v.clone())),
+            "ShowIcon" | "show_icon" => out.push(("show_icon".to_string(), v.clone())),
+            "HiddenEffect" | "hidden_effect" if depth < 16 => {
+                out.push(("hidden_effect".to_string(), upgrade_mob_effect_instance(v, depth + 1)));
+            }
+            _ => out.push((k.clone(), v.clone())),
+        }
+    }
+    Tag::Compound(out)
+}
+
+fn normalize_attribute_id(raw: &str) -> String {
+    let legacy_mapped = match raw {
+        "generic.maxHealth" | "Max Health" => "minecraft:generic.max_health",
+        "zombie.spawnReinforcements" | "Spawn Reinforcements Chance" => "minecraft:zombie.spawn_reinforcements",
+        "horse.jumpStrength" | "Jump Strength" => "minecraft:horse.jump_strength",
+        "generic.followRange" | "Follow Range" => "minecraft:generic.follow_range",
+        "generic.knockbackResistance" | "Knockback Resistance" => "minecraft:generic.knockback_resistance",
+        "generic.movementSpeed" | "Movement Speed" => "minecraft:generic.movement_speed",
+        "generic.flyingSpeed" | "Flying Speed" => "minecraft:generic.flying_speed",
+        "generic.attackDamage" => "minecraft:generic.attack_damage",
+        "generic.attackKnockback" => "minecraft:generic.attack_knockback",
+        "generic.attackSpeed" => "minecraft:generic.attack_speed",
+        "generic.armorToughness" => "minecraft:generic.armor_toughness",
+        other => other,
+    };
+    let namespaced = if legacy_mapped.contains(':') {
+        legacy_mapped
+    } else {
+        return strip_attr_prefix(&format!("minecraft:{legacy_mapped}"));
+    };
+    strip_attr_prefix(namespaced)
+}
+
+fn strip_attr_prefix(namespaced: &str) -> String {
+    for prefix in ["minecraft:generic.", "minecraft:horse.", "minecraft:player.", "minecraft:zombie."] {
+        if let Some(rest) = namespaced.strip_prefix(prefix) {
+            return format!("minecraft:{rest}");
+        }
+    }
+    namespaced.to_string()
+}
+
+fn upgrade_attribute_modifier(tag: &Tag) -> Tag {
+    let Tag::Compound(fields) = tag else { return tag.clone() };
+    let mut id_val = fields.iter().find(|(k, _)| k == "id").and_then(|(_, v)| match v {
+        Tag::String(s) => Some(s.clone()),
+        _ => None,
+    });
+    if id_val.is_none() {
+        let name = fields.iter().find(|(k, _)| k == "Name" || k == "name").and_then(|(_, v)| match v {
+            Tag::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let uuid_hex = fields
+            .iter()
+            .find(|(k, _)| k == "UUID" || k == "uuid")
+            .and_then(|(_, v)| match v {
+                Tag::IntArray(a) if a.len() == 4 => {
+                    let hi = ((a[0] as u32 as u64) << 32) | (a[1] as u32 as u64);
+                    let lo = ((a[2] as u32 as u64) << 32) | (a[3] as u32 as u64);
+                    Some((hi, lo))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                let hi = fields.iter().find(|(k, _)| k == "UUIDMost").and_then(|(_, v)| match v { Tag::Long(l) => Some(*l as u64), _ => None })?;
+                let lo = fields.iter().find(|(k, _)| k == "UUIDLeast").and_then(|(_, v)| match v { Tag::Long(l) => Some(*l as u64), _ => None })?;
+                Some((hi, lo))
+            })
+            .map(|(hi, lo)| {
+                format!(
+                    "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                    (hi >> 32) as u32,
+                    ((hi >> 16) & 0xFFFF) as u16,
+                    (hi & 0xFFFF) as u16,
+                    (lo >> 48) as u16,
+                    lo & 0xFFFF_FFFF_FFFF,
+                )
+            });
+        let mapped = match name {
+            Some("Random spawn bonus") => Some("minecraft:random_spawn_bonus".to_string()),
+            Some("Random zombie-spawn bonus") => Some("minecraft:zombie_random_spawn_bonus".to_string()),
+            Some("Leader zombie bonus") => Some("minecraft:leader_zombie_bonus".to_string()),
+            _ => uuid_hex.map(|u| format!("minecraft:{u}")),
+        };
+        id_val = mapped;
+    }
+    let mut out = Vec::with_capacity(fields.len());
+    if let Some(id) = id_val {
+        out.push(("id".to_string(), Tag::String(id)));
+    }
+    for (k, v) in fields {
+        match k.as_str() {
+            "id" | "Name" | "name" | "UUID" | "uuid" | "UUIDMost" | "UUIDLeast" => {}
+            "Amount" | "amount" => out.push(("amount".to_string(), v.clone())),
+            "Operation" | "operation" => {
+                let op = match v {
+                    Tag::Int(0) | Tag::Byte(0) | Tag::Short(0) => Tag::String("add_value".into()),
+                    Tag::Int(1) | Tag::Byte(1) | Tag::Short(1) => Tag::String("add_multiplied_base".into()),
+                    Tag::Int(2) | Tag::Byte(2) | Tag::Short(2) => Tag::String("add_multiplied_total".into()),
+                    other => other.clone(),
+                };
+                out.push(("operation".to_string(), op));
+            }
+            _ => out.push((k.clone(), v.clone())),
+        }
+    }
+    Tag::Compound(out)
+}
+
+fn upgrade_attribute_entry(tag: &Tag) -> Tag {
+    let Tag::Compound(fields) = tag else { return tag.clone() };
+    let mut out = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        match k.as_str() {
+            "Name" | "id" => {
+                if let Tag::String(s) = v {
+                    out.push(("id".to_string(), Tag::String(normalize_attribute_id(s))));
+                } else {
+                    out.push(("id".to_string(), v.clone()));
+                }
+            }
+            "Base" | "base" => out.push(("base".to_string(), v.clone())),
+            "Modifiers" | "modifiers" => {
+                if let Tag::List(mods) = v {
+                    out.push(("modifiers".to_string(), Tag::List(mods.iter().map(upgrade_attribute_modifier).collect())));
+                } else {
+                    out.push(("modifiers".to_string(), v.clone()));
+                }
+            }
+            _ => out.push((k.clone(), v.clone())),
+        }
+    }
+    Tag::Compound(out)
 }
 
 fn set_int_field(entries: &mut Vec<(String, Tag)>, key: &str, val: i32) {
@@ -438,8 +690,95 @@ impl FileFixerUpper {
             saved.save_sync(&wdir_s)?;
             report.saved_data_extracted = true;
         }
+        // 4. Pre-1.17 chunk-embedded `Entities` -> `entities/r.x.z.mca` (`DataVersion = 5023`).
+        if report.source_version < DATA_VERSION_1_18 {
+            migrate_pre_1_17_chunk_entities(world_dir, report.source_version, &mut report)?;
+        }
         Ok(report)
     }
+}
+
+fn has_nonempty_chunk_entities(root: &Tag) -> bool {
+    let Tag::Compound(entries) = root else { return false };
+    if entries.iter().any(|(k, v)| k == "Entities" && matches!(v, Tag::List(l) if !l.is_empty())) {
+        return true;
+    }
+    entries
+        .iter()
+        .find(|(k, _)| k == "Level")
+        .and_then(|(_, v)| match v { Tag::Compound(lf) => Some(lf), _ => None })
+        .is_some_and(|lf| lf.iter().any(|(k, v)| k == "Entities" && matches!(v, Tag::List(l) if !l.is_empty())))
+}
+
+fn take_nonempty_chunk_entities(root: &mut Tag) -> Option<Vec<Tag>> {
+    let Tag::Compound(entries) = root else { return None };
+    if let Some(pos) = entries.iter().position(|(k, v)| k == "Entities" && matches!(v, Tag::List(l) if !l.is_empty())) {
+        if let (_, Tag::List(list)) = entries.remove(pos) {
+            return Some(list);
+        }
+    }
+    if let Some((_, Tag::Compound(lf))) = entries.iter_mut().find(|(k, _)| k == "Level") {
+        if let Some(pos) = lf.iter().position(|(k, v)| k == "Entities" && matches!(v, Tag::List(l) if !l.is_empty())) {
+            if let (_, Tag::List(list)) = lf.remove(pos) {
+                return Some(list);
+            }
+        }
+    }
+    None
+}
+
+fn migrate_pre_1_17_chunk_entities(
+    world_dir: &Path,
+    default_ver: i32,
+    report: &mut UpgradeReport,
+) -> std::io::Result<()> {
+    let wdir_s = world_dir.to_string_lossy().into_owned();
+    for dim in DimensionId::ALL {
+        let region_dir = world_dir.join(dim.storage_subpath()).join("region");
+        let Ok(rd) = fs::read_dir(&region_dir) else { continue };
+        let mcas: Vec<(i32, i32)> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(parse_mca_coords))
+            .collect();
+        if mcas.is_empty() {
+            continue;
+        }
+        let chunk_store = AnvilStore::open_dim(&wdir_s, dim);
+        let ent_store = AnvilStore::open_entities_dim(&wdir_s, dim);
+        let mut wrote_any = false;
+        for (rx, rz) in mcas {
+            for lz in 0..32i32 {
+                for lx in 0..32i32 {
+                    let cp = ChunkPos::new(rx * 32 + lx, rz * 32 + lz);
+                    let Some(mut chunk_tag) = chunk_store.load_raw_nbt(cp) else { continue };
+                    if !has_nonempty_chunk_entities(&chunk_tag) || ent_store.load_raw_nbt(cp).is_some() {
+                        continue;
+                    }
+                    let Some(mut entities) = take_nonempty_chunk_entities(&mut chunk_tag) else { continue };
+                    let chunk_ver = match DataFixers::data_version(&chunk_tag) {
+                        0 => default_ver,
+                        v => v,
+                    };
+                    for ent in &mut entities {
+                        upgrade_entity_nbt(ent, chunk_ver, 0);
+                    }
+                    chunk_store.save_raw_nbt(cp, &chunk_tag)?;
+                    let ent_chunk = Tag::compound()
+                        .with("DataVersion", Tag::Int(DATA_VERSION_26_3))
+                        .with("Position", Tag::IntArray(vec![cp.x, cp.z]))
+                        .with("Entities", Tag::List(entities));
+                    ent_store.save_raw_nbt(cp, &ent_chunk)?;
+                    report.entity_chunks_upgraded += 1;
+                    wrote_any = true;
+                }
+            }
+        }
+        if wrote_any {
+            chunk_store.flush();
+            ent_store.flush();
+        }
+    }
+    Ok(())
 }
 
 /// Vanilla 26.3 `WorldUpgrader`: runs `FileFixerUpper` + upgrades all `.mca` region,

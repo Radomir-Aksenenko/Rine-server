@@ -122,6 +122,64 @@ public class FriendlyByteBuf {
         return BlockPos.of(source.readLong());
     }
 
+    public double[] readLpVec3() {
+        int lowest = source.readUnsignedByte();
+        if (lowest == 0) {
+            return new double[] { 0.0, 0.0, 0.0 };
+        }
+        int middle = source.readUnsignedByte();
+        long highest = source.readUnsignedInt();
+        long buffer = (highest << 16) | ((long) middle << 8) | (long) lowest;
+        long scale = lowest & 3L;
+        if ((lowest & 4) == 4) {
+            scale |= ((long) readVarInt() & 0xFFFFFFFFL) << 2;
+        }
+        return new double[] {
+            lpUnpack(buffer >> 3) * scale,
+            lpUnpack(buffer >> 18) * scale,
+            lpUnpack(buffer >> 33) * scale
+        };
+    }
+
+    public FriendlyByteBuf writeLpVec3(double x, double y, double z) {
+        double sx = lpSanitize(x);
+        double sy = lpSanitize(y);
+        double sz = lpSanitize(z);
+        double max = Math.max(Math.abs(sx), Math.max(Math.abs(sy), Math.abs(sz)));
+        if (max < 3.051944088384301E-5) {
+            source.writeByte(0);
+            return this;
+        }
+        long scale = (long) Math.ceil(max);
+        if ((double) scale < max) scale++;
+        boolean partial = (scale & 3L) != scale;
+        long markers = partial ? ((scale & 3L) | 4L) : scale;
+        long xn = lpPack(sx / (double) scale) << 3;
+        long yn = lpPack(sy / (double) scale) << 18;
+        long zn = lpPack(sz / (double) scale) << 33;
+        long buffer = markers | xn | yn | zn;
+        source.writeByte((byte) buffer);
+        source.writeByte((byte) (buffer >> 8));
+        source.writeInt((int) (buffer >> 16));
+        if (partial) {
+            writeVarInt((int) (scale >> 2));
+        }
+        return this;
+    }
+
+    private static double lpSanitize(double v) {
+        if (Double.isNaN(v)) return 0.0;
+        return Math.max(-1.7179869183E10, Math.min(1.7179869183E10, v));
+    }
+
+    private static long lpPack(double v) {
+        return Math.round((v * 0.5 + 0.5) * 32766.0);
+    }
+
+    private static double lpUnpack(long v) {
+        return Math.min(v & 32767L, 32766.0) * 2.0 / 32766.0 - 1.0;
+    }
+
     public byte[] toByteArray() {
         byte[] out = new byte[source.readableBytes()];
         source.getBytes(source.readerIndex(), out);

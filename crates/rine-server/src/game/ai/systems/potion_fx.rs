@@ -293,8 +293,8 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
             }
         }
         for pslot in 0..h.player_count() {
-            if let Some((_, ppos, on_fire)) = h.player_info_for_potion(pslot) {
-                if on_fire && dist_sq(ppos, hit.hit_pos) < 16.0 {
+            if let Some((_, pdim, ppos, on_fire)) = h.player_info_for_potion(pslot) {
+                if pdim == dim && on_fire && dist_sq(ppos, hit.hit_pos) < 16.0 {
                     h.extinguish_player(pslot);
                 }
             }
@@ -305,7 +305,9 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
     if contents.has_effects() {
         if is_lingering {
             let spawn_pos = if let Some(pslot) = hit.hit_player {
-                h.player_info_for_potion(pslot).map_or(hit.hit_pos, |(_, p, _)| p)
+                h.player_info_for_potion(pslot)
+                    .filter(|&(_, pdim, _, _)| pdim == dim)
+                    .map_or(hit.hit_pos, |(_, _, p, _)| p)
             } else if let Some(midx) = hit.hit_mob {
                 h.entities().list.get(midx).map_or(hit.hit_pos, |e| e.pos)
             } else {
@@ -328,7 +330,10 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
             contents.collect_scaled(1.0, &mut effects_buf);
 
             for pslot in 0..h.player_count() {
-                if let Some((_, ppos, _)) = h.player_info_for_potion(pslot) {
+                if let Some((_, pdim, ppos, _)) = h.player_info_for_potion(pslot) {
+                    if pdim != dim {
+                        continue;
+                    }
                     let ebb = inflate_aabb(player_aabb(ppos), margin, margin, margin);
                     let d2 = aabb_distance_sq(potion_aabb, ebb);
                     if d2 < 16.0 {
@@ -369,11 +374,11 @@ pub(super) fn apply_thrown_potion<H: EffectHost>(
     );
     let color = contents.color();
     if contents.has_instant_effects() {
-        h.send_level_event_chunk(2007, bp, color);
-        h.send_level_event_chunk(1054, bp, 0);
+        h.send_level_event_chunk_in(dim, 2007, bp, color);
+        h.send_level_event_chunk_in(dim, 1054, bp, 0);
     } else {
-        h.send_level_event_chunk(2002, bp, color);
-        h.send_level_event_chunk(1053, bp, 0);
+        h.send_level_event_chunk_in(dim, 2002, bp, color);
+        h.send_level_event_chunk_in(dim, 1053, bp, 0);
     }
 }
 
@@ -428,7 +433,10 @@ pub(super) fn apply_area_cloud_pulse<H: EffectHost>(h: &mut H, pulse: AreaCloudP
 
     // Players
     for pslot in 0..h.player_count() {
-        let Some((peid, ppos, _)) = h.player_info_for_potion(pslot) else { continue };
+        let Some((peid, pdim, ppos, _)) = h.player_info_for_potion(pslot) else { continue };
+        if pdim != dim {
+            continue;
+        }
         let already = h
             .entities()
             .get(pulse.eid)

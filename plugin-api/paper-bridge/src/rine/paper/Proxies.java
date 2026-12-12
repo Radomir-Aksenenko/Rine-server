@@ -91,7 +91,9 @@ public final class Proxies {
             }
             return defaultValue(method.getReturnType());
         };
-        return (T) Proxy.newProxyInstance(iface.getClassLoader(), ifaces, handler);
+        ClassLoader cl = (extraIfaces.length > 0 && delegate != null) ? delegate.getClass().getClassLoader() : iface.getClassLoader();
+        if (cl == null) cl = Proxies.class.getClassLoader();
+        return (T) Proxy.newProxyInstance(cl, ifaces, handler);
     }
 
     public static Object defaultValue(Class<?> rt) {

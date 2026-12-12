@@ -27,6 +27,108 @@ use std::sync::OnceLock;
 
 /// Entities a client may track at once. Nearest chunks are chosen first.
 pub const MAX_TRACKED: usize = 2000;
+
+impl super::durability::DurabilityHost for Game {
+    #[inline]
+    fn tick(&self) -> u64 {
+        self.tick
+    }
+    #[inline]
+    fn player_mut(&mut self, slot: usize) -> Option<&mut Player> {
+        self.player(slot)
+    }
+    #[inline]
+    fn send_to_trackers(&mut self, eid: i32, frame: &Bytes) {
+        send_to_trackers(self, eid, frame);
+    }
+    #[inline]
+    fn send_near_dim(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], range: f64, except: Option<usize>, frame: &Bytes) {
+        send_near_dim(self, dim, pos, range, except, frame);
+    }
+    #[inline]
+    fn award_broken_stat(&mut self, slot: usize, item: u32) {
+        self.award_stat(slot, crate::stats::StatKey::broken(item), 1);
+    }
+    #[inline]
+    fn check_durability_advancements(&mut self, slot: usize, worn_snapshot: &Stack, total: i32, delta: i32) {
+        self.check_item_durability_changed_advancements(slot, worn_snapshot, total, delta);
+    }
+    #[inline]
+    fn equipment_changed(&mut self, slot: usize) {
+        equipment_changed(self, slot);
+    }
+}
+
+impl super::place::PlaceWorld for super::world::World {
+    #[inline]
+    fn block_at_in(&self, _dim: rine_world::DimensionId, pos: rine_protocol::BlockPos) -> u16 {
+        self.get_block(pos.x, pos.y, pos.z)
+    }
+}
+
+impl super::place::PlaceWorld for Game {
+    #[inline]
+    fn block_at_in(&self, dim: rine_world::DimensionId, pos: rine_protocol::BlockPos) -> u16 {
+        self.dim_world(dim).get_block(pos.x, pos.y, pos.z)
+    }
+}
+
+impl super::place::PlaceHost for Game {
+    #[inline]
+    fn set_block_in(&mut self, dim: rine_world::DimensionId, pos: rine_protocol::BlockPos, state: u16) {
+        self.dim_world_mut(dim).set_block(pos, state);
+    }
+    #[inline]
+    fn use_redstone_block(&mut self, slot: usize, pos: rine_protocol::BlockPos, state: u16) -> bool {
+        super::redstone::use_block(self, slot, pos, state)
+    }
+    #[inline]
+    fn tnt_explodes(&self) -> bool {
+        self.rules.bool_at(super::cmd::rules::IDX_TNT_EXPLODES)
+    }
+    #[inline]
+    fn player_dim(&self, slot: usize) -> rine_world::DimensionId {
+        self.players.get(slot).and_then(|o| o.as_ref()).map_or(rine_world::DimensionId::Overworld, |p| p.dim)
+    }
+    #[inline]
+    fn notify_tnt_disabled(&mut self, slot: usize) {
+        if let Some(p) = self.player(slot) {
+            p.send(out::action_bar(&rine_protocol::text::Text::key("block.minecraft.tnt.disabled")));
+        }
+    }
+    #[inline]
+    fn wear_flint_and_steel(&mut self, slot: usize, inv_slot: usize) {
+        super::durability::wear(self, slot, inv_slot, 1);
+    }
+    #[inline]
+    fn consume_fire_charge(&mut self, slot: usize, inv_slot: usize) {
+        if let Some(p) = self.player(slot) {
+            if p.gamemode != 1 {
+                let s = &mut p.inv.slots[inv_slot];
+                s.count -= 1;
+                if s.count <= 0 {
+                    *s = Stack::EMPTY;
+                }
+                let (sid, it) = (p.inv.state_id, p.inv.slots[inv_slot].clone());
+                p.send(out::container_slot(0, sid, inv_slot as i16, &it));
+                equipment_changed(self, slot);
+            }
+        }
+    }
+    #[inline]
+    fn spawn_primed_tnt(&mut self, dim: rine_world::DimensionId, pos: rine_protocol::BlockPos) {
+        let at = [pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5];
+        entity::spawn_tnt_in(self, dim, at, 80);
+        sound_near_dim(self, dim, "minecraft:entity.tnt.primed", 4, at, 1.0, 1.0, None);
+        super::blocks::sculk::emit_block_event(
+            self,
+            dim,
+            super::blocks::sculk::GameEvent::PrimeFuse,
+            pos,
+            super::blocks::sculk::EventContext::default(),
+        );
+    }
+}
 /// Entity spawns (each one or two packets) sent to one client per tick.
 pub const SPAWN_PER_TICK: u32 = 200;
 /// Entities checked per between-tick spawn pass; the rest of a bulk spawn

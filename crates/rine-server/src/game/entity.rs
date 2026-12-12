@@ -385,8 +385,8 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn difficulty(&self) -> u8 { super::cmd::commands::world::difficulty(self) }
     #[inline] fn rule_bool(&self, name: &str) -> bool { self.rules.bool(name) }
     #[inline] fn rule_int(&self, name: &str) -> i32 { self.rules.int(name) }
-    #[inline] fn player_info_for_potion(&self, slot: usize) -> Option<(i32, [f64; 3], bool)> {
-        self.players.get(slot)?.as_ref().and_then(|p| (!p.dead && p.gamemode != 3).then_some((p.eid, p.pos, p.fire_ticks > 0)))
+    #[inline] fn player_info_for_potion(&self, slot: usize) -> Option<(i32, rine_world::DimensionId, [f64; 3], bool)> {
+        self.players.get(slot)?.as_ref().and_then(|p| (!p.dead && p.gamemode != 3).then_some((p.eid, p.dim, p.pos, p.fire_ticks > 0)))
     }
     #[inline] fn player_uuid(&self, slot: usize) -> Option<Uuid> {
         self.players.get(slot)?.as_ref().map(|p| p.uuid)
@@ -414,12 +414,7 @@ impl ai::effects::EffectHost for Game {
     }
     #[inline] fn is_invulnerable(&self, eid: i32) -> bool { self.ent_meta.get(&eid).is_some_and(|m| m.invulnerable) }
     #[inline] fn register_meta(&mut self, eid: i32) { self.ent_meta.entry(eid).or_default(); }
-    #[inline] fn world_block(&self, x: i32, y: i32, z: i32) -> u16 { self.world.get_block(x, y, z) }
     #[inline] fn set_block(&mut self, pos: BlockPos, st: u16) { super::redstone::set_block(self, pos, st); }
-    #[inline] fn send_level_event_chunk(&mut self, ev: i32, pos: BlockPos, data: i32) {
-        let f = out::frame(out::level_event(ev, pos, data));
-        self.send_chunk_viewers(ChunkPos::new(pos.x >> 4, pos.z >> 4), &f);
-    }
     #[inline] fn broadcast_entity_damage(&mut self, eid: i32, cause: &str, attacker_eid: Option<i32>) {
         super::interact::broadcast_entity_damage(self, eid, cause, attacker_eid);
     }
@@ -446,7 +441,6 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn damage_player_from_thorns(&mut self, slot: usize, dmg: f32, source_eid: i32, source_pos: [f64; 3]) { super::interact::damage_from_thorns(self, slot, dmg, source_eid, source_pos); }
     #[inline] fn trigger_player_thorns(&mut self, victim_slot: usize, attacker_eid: i32) { super::interact::trigger_player_thorns(self, victim_slot, attacker_eid); }
     #[inline] fn ignite_player_from_attack(&mut self, slot: usize, fire_aspect_lvl: u8) { super::interact::ignite_player_from_attack(self, slot, fire_aspect_lvl); }
-    #[inline] fn spawn_mob_at(&mut self, ty: u16, pos: [f64; 3]) -> i32 { spawn_mob(self, ty, pos) }
     #[inline] fn hurt_mob_idx(&mut self, midx: usize, dmg: f32, cause: &'static str, owner_eid: i32, from_pos: Option<[f64; 3]>) -> bool {
         ai::systems::effects::hurt_mob_by_idx(self, midx, dmg, cause, owner_eid, from_pos)
     }
@@ -483,13 +477,14 @@ impl ai::effects::EffectHost for Game {
     #[inline] fn notify_comparators(&mut self, dim: rine_world::DimensionId, pos: BlockPos) { super::redstone::container_changed(self.dim_world_mut(dim), pos); }
     #[inline] fn day_time(&self) -> i64 { self.day_time }
     #[inline] fn world_block_in(&self, dim: rine_world::DimensionId, x: i32, y: i32, z: i32) -> u16 { self.dim_world(dim).get_block(x, y, z) }
-    #[inline] fn set_block_in(&mut self, dim: rine_world::DimensionId, pos: BlockPos, st: u16) { if dim == rine_world::DimensionId::Overworld { super::redstone::set_block(self, pos, st); } else { self.dim_world_mut(dim).set_block(pos, st); self.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::block_update(pos, st))); } }
+    #[inline] fn set_block_in(&mut self, dim: rine_world::DimensionId, pos: BlockPos, st: u16) { super::redstone::set_block_dim(self, dim, pos, st); }
     #[inline] fn send_level_event_chunk_in(&mut self, dim: rine_world::DimensionId, ev: i32, pos: BlockPos, data: i32) { self.send_chunk_viewers_dim(dim, ChunkPos::new(pos.x >> 4, pos.z >> 4), &out::frame(out::level_event(ev, pos, data))); }
-    #[inline] fn locate_structure_2d(&self, dim: rine_world::DimensionId, origin: [f64; 3], query: &str) -> Option<(i32, i32)> { (dim == rine_world::DimensionId::Overworld).then(|| self.world.locate_structure_2d(origin, query)).flatten() }
+    #[inline] fn locate_structure_2d(&self, dim: rine_world::DimensionId, origin: [f64; 3], query: &str) -> Option<(i32, i32)> { self.dim_world(dim).locate_structure_2d(origin, query) }
     #[inline] fn refresh_merchant_offers(&mut self, eid: i32) { super::containers::refresh_merchant_offers(self, eid); }
     #[inline] fn apply_lightning_strike_blocks(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], initial_strike: bool, visual_only: bool, fire_sources: Option<usize>, seed: u64) { super::redstone::on_lightning_strike_blocks(self, dim, pos, initial_strike, visual_only, fire_sources, seed); }
     #[inline] fn ignite_player_lightning(&mut self, slot: usize) { super::interact::ignite_player_lightning(self, slot); }
     #[inline] fn player_pos_in_dim_if_vulnerable(&self, slot: usize, dim: rine_world::DimensionId) -> Option<[f64; 3]> { self.players.get(slot)?.as_ref().and_then(|p| (p.dim == dim && !p.dead && p.gamemode != 1 && p.gamemode != 3).then_some(p.pos)) }
+    #[inline] fn player_dim(&self, slot: usize) -> Option<rine_world::DimensionId> { self.players.get(slot)?.as_ref().map(|p| p.dim) }
     #[inline] fn spawn_lightning_bolt(&mut self, dim: rine_world::DimensionId, pos: [f64; 3], visual_only: bool) -> i32 { super::cmd::commands::world::spawn_lightning_bolt(self, dim, pos, visual_only) }
     #[inline] fn spawn_mob_in_dim(&mut self, dim: rine_world::DimensionId, ty: u16, pos: [f64; 3]) -> i32 { spawn_mob_in(self, dim, ty, pos) }
     #[inline] fn on_player_hurt_mob_proj(&mut self, owner_eid: i32, target_ty: u16, kind: super::projectile::ArrowKind, dmg: f32) { self.check_proj_hurt_mob_advancements(owner_eid, target_ty, kind, dmg); }
@@ -1019,8 +1014,9 @@ pub(super) fn push_framed(dst: &mut BytesMut, payload: &[u8]) {
 pub fn tick(g: &mut Game) {
     g.sync_world_anchors();
     for dim in rine_world::DimensionId::ALL { g.dim_world_mut(dim).flush_tickets(); }
+    let profile_on = std::env::var_os("RINE_PROFILE").is_some();
     let mut pt = Instant::now();
-    let mut pf: Vec<(&'static str, f64)> = Vec::new();
+    let mut pf: Vec<(&'static str, f64)> = if profile_on { Vec::with_capacity(12) } else { Vec::new() };
     // Blocks changed since the last entity tick. A sleeping TNT wakes when the
     // block it rests on (cell below) or the cell it is in changed.
     let mut wakes = std::mem::take(&mut g.entities.wakes_scratch);
@@ -1030,7 +1026,7 @@ pub fn tick(g: &mut Game) {
             wakes.insert([p.x, p.y, p.z]);
         }
     }
-    pf.push(("wake", lap_ms(&mut pt)));
+    if profile_on { pf.push(("wake", lap_ms(&mut pt))); }
 
     // ---- parallel mob-mob pushing and max_entity_cramming (EntityTicking chunks only)
     if g.entities.mob_total > 0 {
@@ -1952,7 +1948,7 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
 
     // `ExperienceOrb.playerTouch`: takeXpDelay = 2, take packet, award XP, pickup sound
     for (slot, orb_eid, val) in xp_picks {
-        let Some((peid, ppos)) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| (!p.dead && p.gamemode != 3 && p.xp_pickup_cooldown == 0).then_some((p.eid, p.pos))) else { continue };
+        let Some((peid, ppos, pdim)) = g.players.get(slot).and_then(|o| o.as_ref()).and_then(|p| (!p.dead && p.gamemode != 3 && p.xp_pickup_cooldown == 0).then_some((p.eid, p.pos, p.dim))) else { continue };
         let Some(orb_idx) = g.entities.slot_of(orb_eid) else { continue };
         {
             let e = &mut g.entities.list[orb_idx];
@@ -1975,10 +1971,10 @@ fn pickup(g: &mut Game, idx: &ItemIndex<'_>) {
             if let Some(pkt) = xp_pkt { p.send(pkt); }
         }
         let pitch = 0.55 + (rand_f64(g.tick ^ (orb_eid as u64)) as f32) * 0.7;
-        super::track::sound_near(g, "minecraft:entity.experience_orb.pickup", 7, ppos, 0.1, pitch, None);
+        super::track::sound_near_dim(g, pdim, "minecraft:entity.experience_orb.pickup", 7, ppos, 0.1, pitch, None);
         for lvl in level_sounds {
             let vol = if lvl > 30 { 1.0 } else { lvl as f32 / 30.0 };
-            super::track::sound_near(g, "minecraft:entity.player.levelup", 7, ppos, vol * 0.75, 1.0, None);
+            super::track::sound_near_dim(g, pdim, "minecraft:entity.player.levelup", 7, ppos, vol * 0.75, 1.0, None);
         }
     }
     let mob_pickups = ai::equip::tick_mob_item_pickup(&mut g.entities, &mut g.next_eid, g.rules.bool("mob_griefing"));

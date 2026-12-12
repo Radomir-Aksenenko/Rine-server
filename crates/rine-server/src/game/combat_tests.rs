@@ -1819,3 +1819,115 @@ fn item_behavior_components_consumable_totem_shield_equippable() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nether_shulker_box_break_preserves_contents_and_spawn_egg_uses_dim() {
+    use rine_world::{Chunk, ChunkPos, DimensionId};
+
+    let (mut g, s0, _s1, _rxs, _txs, dir) = make_game("nether_shulker_egg");
+    let (b, items) = (&rine_data::get().blocks, &rine_data::get().items);
+    let cp = ChunkPos::new(0, 0);
+    g.dim_world_mut(DimensionId::Nether).chunks.insert(cp, crate::game::world::ChunkSlot {
+        chunk: Box::new(Chunk::new_for(cp, DimensionId::Nether)),
+        frame: None, forget_frame: None, viewers: Vec::new(), idle_since: 0, uid: 100,
+    });
+    let spos = BlockPos::new(4, 64, 4);
+    let shulker_st = b.default_state("minecraft:shulker_box");
+    let shulker_item = b.state(shulker_st).item;
+    let diamond_id = items.by_name("diamond").unwrap().id;
+    g.dim_world_mut(DimensionId::Nether).set_block(spos, shulker_st);
+    super::super::containers::set_block_items_in(&mut g, DimensionId::Nether, spos, vec![Stack::new(diamond_id, 3)]);
+    { let p = g.player(s0).unwrap(); p.dim = DimensionId::Nether; p.gamemode = 0; p.pos = [4.5, 64.0, 5.5]; }
+
+    let ent_before = g.entities.list.len();
+    super::break_block(&mut g, s0, spos, true);
+    assert!(b.is_air(g.dim_world(DimensionId::Nether).get_block(spos.x, spos.y, spos.z)));
+    let dropped = g.entities.list[ent_before..].iter().find_map(|e| match &e.kind {
+        entity::Kind::Item { stack, .. } if e.dim == DimensionId::Nether && stack.item == shulker_item => Some(stack),
+        _ => None,
+    }).expect("shulker box item entity must drop in Nether");
+    assert!(dropped.has_components(), "dropped shulker box must preserve contents");
+    let contents = dropped.container_items(27).expect("dropped shulker must have container items");
+    assert_eq!((contents[0].item, contents[0].count), (diamond_id, 3));
+
+    let pig_ty = rine_data::get().entities.id("pig").unwrap() as u16;
+    let pig_egg = Stack::new(items.by_name("pig_spawn_egg").unwrap().id, 1);
+    let mob_eid = g.spawn_from_egg_in(DimensionId::Nether, pig_ty, [4.5, 64.0, 4.5], &pig_egg, false, false)
+        .expect("spawn_from_egg_in must spawn mob in Nether");
+    assert_eq!(g.entities.get(mob_eid).unwrap().dim, DimensionId::Nether);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn end_chorus_fruit_teleports_against_end_world_and_virtual_gui_lifecycle() {
+    use rine_protocol::ids::play::{C_CONTAINER_CLOSE, C_CONTAINER_SET_CONTENT, C_CONTAINER_SET_SLOT, C_OPEN_SCREEN};
+    use rine_protocol::Reader;
+    use rine_world::{Chunk, ChunkPos, DimensionId};
+
+    let (mut g, s0, _s1, _rxs, _txs, dir) = make_game("end_chorus_virtual");
+    let (b, items) = (&rine_data::get().blocks, &rine_data::get().items);
+    let end_stone = b.default_state("minecraft:end_stone");
+    for cx in 12..=13 {
+        for cz in 12..=13 {
+            let cp = ChunkPos::new(cx, cz);
+            let mut ch = Chunk::new_for(cp, DimensionId::End);
+            for lx in 0..16 { for lz in 0..16 { ch.set_raw(lx, 0, lz, end_stone); } }
+            g.dim_world_mut(DimensionId::End).chunks.insert(cp, crate::game::world::ChunkSlot {
+                chunk: Box::new(ch), frame: None, forget_frame: None, viewers: Vec::new(), idle_since: 0,
+                uid: 200 + (cx as u64) * 2 + (cz as u64),
+            });
+        }
+    }
+    let chorus_id = items.by_name("chorus_fruit").unwrap().id;
+    { let p = g.player(s0).unwrap(); p.dim = DimensionId::End; p.pos = [208.5, 1.0, 208.5]; p.on_ground = true; p.held = 0; p.inv.slots[36] = Stack::new(chorus_id, 1); }
+    super::super::item_behavior::finish_consume_stack(
+        &mut g, s0, 36, chorus_id,
+        Some(crate::components::item_behavior::FoodSpec { nutrition: 4, saturation: 2.4, can_always_eat: true }),
+    );
+    {
+        let p = g.player(s0).unwrap();
+        assert_eq!(p.dim, DimensionId::End);
+        assert!(p.inv.slots[36].is_empty());
+        assert!((p.pos[0] - 208.5).abs() > 1e-4 || (p.pos[2] - 208.5).abs() > 1e-4, "chorus_fruit must teleport in End");
+        assert!((p.pos[1] - 1.0).abs() < 1e-4, "player must land on End platform at y=1");
+        p.out.clear();
+    }
+
+    let diamond_id = items.by_name("diamond").unwrap().id;
+    assert!(super::super::containers::open_virtual_store(&mut g, s0, 3, rine_protocol::text::Text::plain("VStore"), vec![Stack::EMPTY; 27]));
+    assert!(super::super::containers::set_virtual_slot(&mut g, s0, 4, Stack::new(diamond_id, 5)));
+    super::super::containers::close_virtual_store(&mut g, s0);
+    assert!(!super::super::containers::set_virtual_slot(&mut g, s0, 4, Stack::new(diamond_id, 1)), "closed virtual store must reject updates");
+
+    let pkts = g.player(s0).map(|p| std::mem::take(&mut p.out)).unwrap_or_default();
+    let mut dec = rine_protocol::frame::FrameDecoder::default();
+    dec.set_compression(crate::out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed));
+    let (mut open_win, mut content_ok, mut slot4_ok, mut closed_win) = (None, false, false, None);
+    let menu_9x3 = rine_data::get().registries.id("minecraft:menu", "minecraft:generic_9x3").unwrap() as i32;
+    for frame in &pkts {
+        dec.feed(frame);
+        while let Ok(Some(payload)) = dec.next() {
+            let mut r = Reader::new(&payload);
+            match r.varint().unwrap() {
+                id if id == C_OPEN_SCREEN => {
+                    let w = r.varint().unwrap();
+                    assert_eq!(r.varint().unwrap(), menu_9x3);
+                    open_win = Some(w);
+                }
+                id if id == C_CONTAINER_SET_CONTENT => {
+                    let (w, _sid, len) = (r.varint().unwrap(), r.varint().unwrap(), r.varint().unwrap());
+                    if open_win == Some(w) && len == 63 { content_ok = true; }
+                }
+                id if id == C_CONTAINER_SET_SLOT => {
+                    let (w, _sid, slot, cnt) = (r.varint().unwrap(), r.varint().unwrap(), r.i16().unwrap(), r.varint().unwrap());
+                    let it = if cnt > 0 { r.varint().unwrap() } else { 0 };
+                    if open_win == Some(w) && slot == 4 && cnt == 5 && it == diamond_id as i32 { slot4_ok = true; }
+                }
+                id if id == C_CONTAINER_CLOSE => closed_win = Some(r.varint().unwrap()),
+                _ => {}
+            }
+        }
+    }
+    assert!(open_win.is_some() && content_ok && slot4_ok && closed_win == open_win, "virtual GUI lifecycle packets failed");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -111,6 +111,7 @@ enum Backend {
 
 pub struct Generator {
     dim: DimensionId,
+    chunk_bounds: Option<(i32, i32)>,
     options: presets::WorldOptions,
     backend: Backend,
 }
@@ -202,6 +203,7 @@ impl Generator {
         let fl = presets::FlatLevelSource::with_seed(settings, seed);
         Self {
             dim,
+            chunk_bounds: None,
             options,
             backend: Backend::Flat(Box::new(fl)),
         }
@@ -231,6 +233,7 @@ impl Generator {
         let (vanilla_pal, vanilla_bmap) = resolve_pipeline_tables(&pipeline);
         Ok(Self {
             dim,
+            chunk_bounds: None,
             options,
             backend: Backend::FlatPipeline(Box::new(FlatPipelineGen {
                 dim,
@@ -247,6 +250,7 @@ impl Generator {
     pub fn debug() -> Self {
         Self {
             dim: DimensionId::Overworld,
+            chunk_bounds: None,
             options: presets::WorldOptions { generate_structures: false, bonus_chest: false },
             backend: Backend::Debug(Box::new(presets::DebugLevelSource::new())),
         }
@@ -330,6 +334,7 @@ impl Generator {
         overlay: Option<Arc<rine_worldgen::datapack::WorldgenOverlay>>,
     ) -> Self {
         let disk_dir = world_dir.filter(|d| !d.is_empty());
+        let sky_dim = if dim_type.has_skylight { DimensionId::Overworld } else { DimensionId::Nether };
         if let Some(ref raw) = stem.raw_json {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
                 match rine_worldgen::datapack::parse_generator_spec(
@@ -339,23 +344,33 @@ impl Generator {
                     overlay.as_deref(),
                 ) {
                     Ok(spec) => {
-                        if let Ok(gen) = Self::from_datapack_spec(
+                        match Self::from_datapack_spec(
                             seed,
-                            DimensionId::Overworld,
+                            sky_dim,
                             spec,
                             vanilla_vegetation,
                             disk_dir,
                             overlay.clone(),
                             options,
                         ) {
-                            return gen;
+                            Ok(mut gen) => {
+                                gen.chunk_bounds = Some((dim_type.min_y, dim_type.height));
+                                return gen;
+                            }
+                            Err(e) => eprintln!("worldgen: custom dimension {} failed ({e}), falling back to default", stem.key),
                         }
                     }
                     Err(e) => eprintln!("worldgen: invalid custom dimension {} ({e}), falling back to default", stem.key),
                 }
             }
         }
-        Self::build(seed, vanilla_vegetation, disk_dir, rine_worldgen::WorldPreset::Normal, stem.fixed_biome.as_deref(), options, overlay)
+        let mut gen = Self::build(seed, vanilla_vegetation, disk_dir, rine_worldgen::WorldPreset::Normal, stem.fixed_biome.as_deref(), options, overlay);
+        gen.dim = sky_dim;
+        if let Backend::Noise(ow) = &mut gen.backend {
+            ow.dim = sky_dim;
+        }
+        gen.chunk_bounds = Some((dim_type.min_y, dim_type.height));
+        gen
     }
 
     /// Builds a generator for any parsed Vanilla 26.3 / datapack `GeneratorSpec` (`noise`, `flat`, or `debug`).
@@ -378,6 +393,7 @@ impl Generator {
             }
             rine_worldgen::datapack::GeneratorSpec::Debug { .. } => Ok(Self {
                 dim,
+                chunk_bounds: None,
                 options: presets::WorldOptions { generate_structures: false, bonus_chest: false },
                 backend: Backend::Debug(Box::new(presets::DebugLevelSource::new())),
             }),
@@ -524,6 +540,7 @@ impl Generator {
 
         Self {
             dim,
+            chunk_bounds: None,
             options,
             backend: Backend::Noise(Box::new(OverworldGen {
                 dim,
@@ -746,13 +763,27 @@ impl Generator {
                 if let Some(c) = ow.reserved.lock().remove(&pos) {
                     return c;
                 }
-                Self::generate_overworld_fresh(ow, pos)
+                Self::generate_overworld_fresh(ow, pos, self.chunk_bounds)
             }
             Backend::FlatPipeline(fp) => {
-                build_chunk_from_pipeline(fp.dim, pos, &fp.pipeline, &fp.vanilla_pal, &fp.vanilla_bmap)
+                build_chunk_from_pipeline(fp.dim, self.chunk_bounds, pos, &fp.pipeline, &fp.vanilla_pal, &fp.vanilla_bmap)
             }
-            Backend::Flat(fl) => (fl.generate(pos), Vec::new(), Vec::new()),
-            Backend::Debug(dbg) => (dbg.generate(pos), Vec::new(), Vec::new()),
+            Backend::Flat(fl) => {
+                let mut c = fl.generate(pos);
+                c.dim = self.dim;
+                if let Some((c_min_y, c_height)) = self.chunk_bounds {
+                    reframe_chunk_bounds(&mut c, c_min_y, c_height);
+                }
+                (c, Vec::new(), Vec::new())
+            }
+            Backend::Debug(dbg) => {
+                let mut c = dbg.generate(pos);
+                c.dim = self.dim;
+                if let Some((c_min_y, c_height)) = self.chunk_bounds {
+                    reframe_chunk_bounds(&mut c, c_min_y, c_height);
+                }
+                (c, Vec::new(), Vec::new())
+            }
         }
     }
 
@@ -832,9 +863,10 @@ impl Generator {
     fn generate_overworld_fresh(
         ow: &OverworldGen,
         pos: ChunkPos,
+        chunk_bounds: Option<(i32, i32)>,
     ) -> (Chunk, Vec<(rine_protocol::BlockPos, u16)>, Vec<rine_protocol::nbt::Tag>) {
         if let Some(pipeline) = ow.vegetation.as_ref() {
-            return build_chunk_from_pipeline(ow.dim, pos, pipeline, &ow.vanilla_pal, &ow.vanilla_bmap);
+            return build_chunk_from_pipeline(ow.dim, chunk_bounds, pos, pipeline, &ow.vanilla_pal, &ow.vanilla_bmap);
         }
 
         let b = &rine_data::get().blocks;
@@ -874,6 +906,7 @@ impl Generator {
 
         let sec_offset = (raw.min_y - MIN_Y) >> 4;
         let mut chunk = Chunk::new(pos);
+        chunk.dim = ow.dim;
         for sy in 0..SECTIONS {
             let slice = &grid.data[sy * 4096..(sy + 1) * 4096];
             let first = slice[0];
@@ -900,6 +933,9 @@ impl Generator {
         }
         chunk.finish_bulk();
         post_process_bubble_columns(&mut chunk);
+        if let Some((c_min_y, c_height)) = chunk_bounds {
+            reframe_chunk_bounds(&mut chunk, c_min_y, c_height);
+        }
         (chunk, Vec::new(), Vec::new())
     }
 
@@ -925,7 +961,7 @@ impl Generator {
                 return c.clone();
             }
             drop(reserved);
-            let (chunk, ticks, ents) = Self::generate_overworld_fresh(ow, pos);
+            let (chunk, ticks, ents) = Self::generate_overworld_fresh(ow, pos, self.chunk_bounds);
             if self.saves_generated() {
                 reserved = ow.reserved.lock();
                 reserved.insert(pos, (chunk.clone(), ticks, ents));
@@ -1090,9 +1126,37 @@ fn resolve_pipeline_tables(p: &rine_worldgen::pipeline::Pipeline) -> (Vec<u16>, 
     (pal, bmap)
 }
 
+/// Reframes a chunk returned by a fixed-bounds generator (`Flat`/`Debug`/non-pipeline) to custom `(min_y, height)`.
+fn reframe_chunk_bounds(chunk: &mut Chunk, c_min_y: i32, c_height: i32) {
+    let target_n_sec = (c_height.max(16) / 16) as usize;
+    if chunk.min_y == c_min_y && chunk.sections.len() == target_n_sec {
+        return;
+    }
+    let old_min_sec = chunk.min_section_y();
+    let old_n_sec = chunk.sections.len();
+    let target_min_sec = c_min_y >> 4;
+    let mut old_sections = std::mem::take(&mut chunk.sections).into_iter().map(Some).collect::<Vec<_>>();
+    let mut new_sections = Vec::with_capacity(target_n_sec);
+    for new_sy in 0..target_n_sec {
+        let old_sy_i = target_min_sec + new_sy as i32 - old_min_sec;
+        let sec = if old_sy_i >= 0 && (old_sy_i as usize) < old_n_sec {
+            old_sections[old_sy_i as usize].take().unwrap_or_default()
+        } else {
+            crate::chunk::Section::default()
+        };
+        new_sections.push(sec);
+    }
+    chunk.min_y = c_min_y;
+    chunk.sections = new_sections;
+    chunk.sky_light_sources = [(c_min_y - 1) as i16; 256];
+    chunk.sky_sources_version = u64::MAX;
+    chunk.recalc_heightmaps();
+}
+
 /// Generates one full decorated chunk from a `rine_worldgen::pipeline::Pipeline` for any dimension.
 fn build_chunk_from_pipeline(
     dim: DimensionId,
+    chunk_bounds: Option<(i32, i32)>,
     pos: ChunkPos,
     pipeline: &rine_worldgen::pipeline::Pipeline,
     pal: &[u16],
@@ -1102,16 +1166,30 @@ fn build_chunk_from_pipeline(
     let generated = pipeline.full_chunk(pos.x, pos.z);
     let cb = &generated.blocks;
     let qh = (cb.height / 4) as usize;
-    let mut chunk = Chunk::from_worldgen_blocks_with_min_y(
-        pos,
-        dim,
-        cb.min_y,
-        &cb.blocks,
-        pal,
-        &cb.biomes,
-        bmap,
-        qh,
-    );
+    let mut chunk = match chunk_bounds {
+        Some((c_min_y, c_height)) => Chunk::from_worldgen_blocks_with_bounds(
+            pos,
+            dim,
+            c_min_y,
+            (c_height.max(16) / 16) as usize,
+            cb.min_y,
+            &cb.blocks,
+            pal,
+            &cb.biomes,
+            bmap,
+            qh,
+        ),
+        None => Chunk::from_worldgen_blocks_with_min_y(
+            pos,
+            dim,
+            cb.min_y,
+            &cb.blocks,
+            pal,
+            &cb.biomes,
+            bmap,
+            qh,
+        ),
+    };
     let overlapping = pipeline.starts_overlapping_chunk(pos.x, pos.z);
     if !overlapping.is_empty() {
         record_chunk_structures(&mut chunk, &overlapping);

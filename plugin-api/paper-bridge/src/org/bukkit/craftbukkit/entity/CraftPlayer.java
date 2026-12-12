@@ -5,10 +5,10 @@ import net.minecraft.server.level.ServerPlayer;
 import org.bukkit.entity.Player;
 
 /**
- * Genuine `org.bukkit.craftbukkit.entity.CraftPlayer` exposing `getHandle()` -> `ServerPlayer`
- * and `getProfile()` -> `GameProfile` for ProtocolLib, GrimAC, PacketEvents, and Citizens.
+ * Genuine `org.bukkit.craftbukkit.entity.CraftPlayer` extending `CraftHumanEntity` and exposing
+ * `getHandle()` -> `ServerPlayer` and `getProfile()` -> `GameProfile` for ProtocolLib, GrimAC, PacketEvents, Citizens, and LuckPerms.
  */
-public class CraftPlayer extends CraftPlayerBase {
+public class CraftPlayer extends CraftHumanEntity {
     private final ServerPlayer entity;
 
     public CraftPlayer(Player delegate, ServerPlayer entity) {

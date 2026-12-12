@@ -131,10 +131,11 @@ pub(crate) fn intersects_player(p: &Player, scale: f64, b: BlockPos) -> bool {
 
 #[inline]
 pub(crate) fn has_blindness(g: &Game, eid: i32) -> bool {
+    use crate::game::cmd::commands::effect::EffectKind;
     g.cs.effect
         .active_effects(eid)
         .iter()
-        .any(|e| e.id == "minecraft:blindness" || e.id == "blindness")
+        .any(|e| e.kind == EffectKind::Blindness)
 }
 
 #[inline]
@@ -164,30 +165,16 @@ fn is_eye_in_water(g: &Game, dim: rine_world::DimensionId, eye: [f64; 3]) -> boo
     let by = eye[1].floor() as i32;
     let bz = eye[2].floor() as i32;
     let st = g.dim_world(dim).get_block(bx, by, bz);
-    let b = &rine_data::get().blocks;
-    if b.is_air(st) {
+    if st == 0 {
         return false;
     }
-    let name = b.block_of(st).name.as_str();
-    let is_water = matches!(
-        name,
-        "minecraft:water"
-            | "minecraft:bubble_column"
-            | "minecraft:kelp"
-            | "minecraft:kelp_plant"
-            | "minecraft:seagrass"
-            | "minecraft:tall_seagrass"
-    ) || b.get_prop(st, "waterlogged") == Some("true");
-    if !is_water {
+    let Some(f) = crate::game::fluids::fluid_of(st) else {
+        return false;
+    };
+    if f.kind != crate::game::fluids::Kind::Water {
         return false;
     }
-    if name == "minecraft:water" {
-        let lvl: i32 = b.get_prop(st, "level").and_then(|s| s.parse().ok()).unwrap_or(0);
-        let h = if lvl >= 8 { 8.0 / 9.0 } else { (8 - lvl.clamp(0, 7)) as f64 / 9.0 };
-        eye[1] < by as f64 + h
-    } else {
-        true
-    }
+    eye[1] < by as f64 + (f.amount as f64 / 9.0)
 }
 
 /// Builds Vanilla `Player.getDestroySpeed` context for `p`.

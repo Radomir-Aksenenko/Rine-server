@@ -34,8 +34,8 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
     if b.is_air(st) || b.state(st).hardness < 0.0 { return; }
     let eid = g.player(slot).map(|p| p.eid).unwrap_or(0);
     let name = g.player(slot).map(|p| p.name.clone()).unwrap_or_default();
-    let ev = rine_plugin::Event::BlockBreak { name, x: pos.x, y: pos.y, z: pos.z, block: super::plugins::block_name(st) };
-    if super::plugins::check(g, rine_plugin::SyncKind::BlockBreak, ev) {
+    let ev = rine_plugin::Event::BlockBreakIn { name, dim: dim.key().to_string(), x: pos.x, y: pos.y, z: pos.z, block: super::plugins::block_name(st) };
+    if super::plugins::check(g.plugins.as_ref(), rine_plugin::SyncKind::BlockBreak, ev) {
         if let Some(p) = g.player(slot) { p.send(out::block_update(pos, st)); }
         return;
     }
@@ -44,9 +44,7 @@ pub fn break_block(g: &mut Game, slot: usize, pos: BlockPos, drops: bool) {
     let shulker_drop = if is_shulker {
         let item = b.state(st).item;
         let mut s = Stack::new(item, 1);
-        if dim == rine_world::DimensionId::Overworld {
-            g.add_block_data_to_item(pos, st, &mut s);
-        }
+        g.add_block_data_to_item_in(dim, pos, st, &mut s);
         let has_data = s.has_components();
         // Drop in survival always (when block_drops is true); drop in creative only if non-empty/named.
         if (drops && g.rules.bool("block_drops")) || (!drops && has_data) {
@@ -451,8 +449,8 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
         return;
     }
     let pname = g.player(slot).map(|p| p.name.clone()).unwrap_or_default();
-    let ev = rine_plugin::Event::BlockPlace { name: pname, x: target.x, y: target.y, z: target.z, block: super::plugins::block_name(st) };
-    if super::plugins::check(g, rine_plugin::SyncKind::BlockPlace, ev) {
+    let ev = rine_plugin::Event::BlockPlaceIn { name: pname, dim: dim.key().to_string(), x: target.x, y: target.y, z: target.z, block: super::plugins::block_name(st) };
+    if super::plugins::check(g.plugins.as_ref(), rine_plugin::SyncKind::BlockPlace, ev) {
         resync(g, slot, target, seq);
         return;
     }
@@ -469,11 +467,7 @@ pub fn use_item_on(g: &mut Game, slot: usize, hand: i32, pos: BlockPos, face: u8
     {
         super::dimension::portal::try_light_nether_portal(g.dim_world_mut(dim), target);
     }
-    let skip_sign_editor = if dim == rine_world::DimensionId::Overworld {
-        g.apply_item_to_placed_block(slot, target, st, &stack)
-    } else {
-        true
-    };
+    let skip_sign_editor = g.apply_item_to_placed_block_in(dim, slot, target, st, &stack);
     if !skip_sign_editor {
         super::blocks::signs::on_placed(g, slot, target);
     }
@@ -1507,9 +1501,9 @@ pub fn attack(g: &mut Game, slot: usize, target: i32) {
             }
             if res.squirt_ink {
                 let (snd, pkt) = squid_ink_fx(mty, m_pos_exact);
-                super::track::sound_near(g, snd, 6, m_pos_exact, 0.4, 1.0, None);
+                super::track::sound_near_dim(g, adim, snd, 6, m_pos_exact, 0.4, 1.0, None);
                 if let Some(pkt) = pkt {
-                    super::track::send_near(g, m_pos_exact, 32.0, None, &pkt);
+                    super::track::send_near_dim(g, adim, m_pos_exact, 32.0, None, &pkt);
                 }
             }
             if res.infested_silverfish > 0 {

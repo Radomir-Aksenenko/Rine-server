@@ -203,7 +203,7 @@ fn set_team_color(x: &mut Ctx) -> CmdResult<i32> {
     let (eid, dim, uuid) = waypoint(x)?;
     let idx = match x.arg("color")? {
         Arg::Color(v) => *v as usize,
-        _ => return Err(super::stub(x)),
+        _ => return Err(CmdError::key("command.unknown.argument")),
     };
     let (name, rgb) = TEAM_COLORS[idx.min(15)];
     apply(x, eid, dim, uuid, |i| i.color = Some(rgb));
@@ -215,7 +215,7 @@ fn set_hex_color(x: &mut Ctx) -> CmdResult<i32> {
     let (eid, dim, uuid) = waypoint(x)?;
     let rgb = match x.arg("color")? {
         Arg::HexColor(v) => *v & 0xFF_FFFF,
-        _ => return Err(super::stub(x)),
+        _ => return Err(CmdError::key("command.unknown.argument")),
     };
     apply(x, eid, dim, uuid, |i| i.color = Some(rgb));
     let digits = format!("{rgb:06X}");

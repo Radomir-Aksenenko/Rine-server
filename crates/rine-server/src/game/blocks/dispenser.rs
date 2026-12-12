@@ -473,12 +473,7 @@ pub fn dispense_item(
             };
             let at = [target.x as f64 + 0.5, target.y as f64, target.z as f64 + 0.5];
             let spawned = g
-                .spawn_from_egg(ty, at, &stack, false, false)
-                .map(|eid| {
-                    if let Some(si) = g.entities.slot_of(eid) {
-                        g.entities.list[si].dim = dim;
-                    }
-                })
+                .spawn_from_egg_in(dim, ty, at, &stack, false, false)
                 .is_some();
             play_dispense_fx(g, dim, pos, dir, spawned, None);
             if spawned {

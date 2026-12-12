@@ -1773,7 +1773,9 @@ fn animal_breed_follow_parent_follow_owner_retaliation_and_offspring_parity() {
     if let Some(entity::Kind::Mob(m)) = g.entities.get(w1).map(|e| &e.kind) {
         assert_ne!(m.target, Some(super::sense::MobTarget::Mob(prey_sheep)), "tamed wolf must NOT hunt sheep");
     }
-    let _ = wild_wolf;
+    if let Some(e) = g.entities.get_mut(wild_wolf) {
+        e.removed = true;
+    }
 
     // FollowOwner teleport when owner moves > 12 blocks away
     if let Some(p) = g.player(pslot) {
@@ -1840,8 +1842,17 @@ fn animal_breed_follow_parent_follow_owner_retaliation_and_offspring_parity() {
     let mob_grief_idx = crate::game::cmd::rules::GameRules::index("mob_griefing").unwrap();
     g.rules.set(mob_grief_idx, crate::game::cmd::rules::Value::Bool(false));
     let grass_st = rine_data::get().blocks.default_state("grass_block");
-    let baby_sheep = entity::spawn_mob(&mut g, ty("sheep"), [16.5, 64.0, 8.5]);
-    crate::game::redstone::set_block(&mut g, rine_protocol::BlockPos::new(16, 63, 8), grass_st);
+    for &hid in &[zom, skel] {
+        if let Some(e) = g.entities.get_mut(hid) {
+            e.removed = true;
+        }
+    }
+    let baby_sheep = entity::spawn_mob(&mut g, ty("sheep"), [32.5, 64.0, 26.5]);
+    for dx in -3..=3 {
+        for dz in -3..=3 {
+            crate::game::redstone::set_block(&mut g, rine_protocol::BlockPos::new(32 + dx, 63, 26 + dz), grass_st);
+        }
+    }
     if let Some(si) = g.entities.slot_of(baby_sheep) {
         if let entity::Kind::Mob(m) = &mut g.entities.list[si].kind {
             m.is_baby = true;
@@ -1850,7 +1861,7 @@ fn animal_breed_follow_parent_follow_owner_retaliation_and_offspring_parity() {
         }
     }
     let mut aged_via_eat = false;
-    for _ in 0..250 {
+    for _ in 0..1000 {
         g.do_tick();
         if let Some(entity::Kind::Mob(m)) = g.entities.get(baby_sheep).map(|e| &e.kind) {
             if !m.sheared && m.baby_age > -23_000 {

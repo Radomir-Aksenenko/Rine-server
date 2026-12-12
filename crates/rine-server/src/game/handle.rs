@@ -39,11 +39,17 @@ pub fn process_inbound(g: &mut Game, slot: usize) {
     let intercept = g.plugins.as_ref().is_some_and(|h| h.wants_inbound_packets());
     for _ in 0..MAX_PACKETS_PER_TICK {
         let Some(p) = g.player(slot) else { return };
+        if p.kick.is_some() {
+            return;
+        }
         if let Some(pk) = p.pop_injected_inbound() {
             if let Err(e) = handle(g, slot, &pk) {
                 if let Some(p) = g.player(slot) {
                     tracing::debug!("{}: bad plugin-injected packet: {e}", p.name);
                 }
+            }
+            if g.player(slot).is_some_and(|p| p.kick.is_some()) {
+                return;
             }
             continue;
         }
@@ -66,6 +72,9 @@ pub fn process_inbound(g: &mut Game, slot: usize) {
                 tracing::debug!("{}: bad packet: {e}", p.name);
                 p.kick = Some(format!("Ошибка протокола: {e}"));
             }
+            return;
+        }
+        if g.player(slot).is_some_and(|p| p.kick.is_some()) {
             return;
         }
     }
@@ -176,7 +185,7 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 return Ok(());
             }
             let sender_name = g.players.get(slot).and_then(|o| o.as_ref()).map(|p| p.name.clone()).unwrap_or_default();
-            if super::plugins::check(g, rine_plugin::SyncKind::Chat, rine_plugin::Event::Chat { name: sender_name.clone(), message: clean.clone() }) {
+            if super::plugins::check(g.plugins.as_ref(), rine_plugin::SyncKind::Chat, rine_plugin::Event::Chat { name: sender_name.clone(), message: clean.clone() }) {
                 return Ok(());
             }
             if let Some(tf) = g.net.as_ref().and_then(|n| n.text_filter()) {
@@ -734,10 +743,12 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
                 let _ = p.net_session.on_player_input(flags);
             }
             super::survival::anticheat::handle_player_input(g, slot, flags);
-            if let Some(prev) = prev_sneak {
-                if let Some((pname, now_sneak)) = g.player(slot).map(|p| (p.name.clone(), p.sneaking)) {
-                    if prev != now_sneak {
-                        let _ = super::plugins::emit_player_toggle_sneak(g.plugins.as_ref(), &pname, now_sneak);
+            if g.plugins.is_some() {
+                if let Some(prev) = prev_sneak {
+                    if let Some((pname, now_sneak)) = g.player(slot).map(|p| (p.name.clone(), p.sneaking)) {
+                        if prev != now_sneak {
+                            let _ = super::plugins::emit_player_toggle_sneak(g.plugins.as_ref(), &pname, now_sneak);
+                        }
                     }
                 }
             }
@@ -1198,11 +1209,16 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_RECIPE_BOOK_SEEN_RECIPE => {
             let pkt = crate::net::packets::ParsedRecipeBookSeenRecipe::read(&mut r)?;
+            let mut puuid = None;
             if let Some(p) = g.player(slot) {
                 p.net_session.on_recipe_book_seen_recipe(pkt);
                 if pkt.recipe_display_id >= 0 {
                     p.recipe_book.mark_seen(pkt.recipe_display_id as u32);
                 }
+                puuid = Some(p.uuid);
+            }
+            if let Some(uuid) = puuid {
+                g.cs.recipes.on_seen_with_custom(&g.cs.datapack.recipes, uuid, pkt.recipe_display_id);
             }
         }
         S_SET_COMMAND_MINECART => {
@@ -1287,7 +1303,7 @@ fn on_move(
         };
         if let Some((pname, pdim)) = pname_for_plugin {
             let cancelled = super::plugins::check(
-                g,
+                g.plugins.as_ref(),
                 rine_plugin::SyncKind::Move,
                 rine_plugin::Event::Move {
                     name: pname,
@@ -1598,10 +1614,9 @@ mod tests {
         handle(&mut g, slot, &custom).unwrap();
         send_custom_payload(&mut g, slot, "mod:chan2", b"pong");
         assert_eq!(g.player(slot).unwrap().net_session.registered_channels(), &["mod:chan2"]);
-        assert_eq!(
-            g.player(slot).unwrap().net_session.received_payloads(),
-            &[("mod:chan2".into(), b"ping".to_vec())]
-        );
+        let mut got = Vec::new();
+        g.player(slot).unwrap().net_session.for_each_received_payload(|ch, d| got.push((ch.to_string(), d.to_vec())));
+        assert_eq!(got, vec![("mod:chan2".into(), b"ping".to_vec())]);
 
         // 3. Ping / Pong in Play
         send_ping(&mut g, slot, 1234);

@@ -11,11 +11,11 @@ import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.EnumSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
  * Bukkit `BossBar` / `KeyedBossBar` wired directly to Rust's `show_boss_bar` / `hide_boss_bar` actions.
@@ -23,13 +23,13 @@ import java.util.UUID;
 public final class RineBossBar {
     private final String id;
     private final NamespacedKey key;
-    private String title;
-    private BarColor color;
-    private BarStyle style;
-    private double progress = 1.0;
-    private boolean visible = true;
-    private final EnumSet<BarFlag> flags = EnumSet.noneOf(BarFlag.class);
-    private final Set<Player> viewers = new LinkedHashSet<>();
+    private volatile String title;
+    private volatile BarColor color;
+    private volatile BarStyle style;
+    private volatile double progress = 1.0;
+    private volatile boolean visible = true;
+    private final Set<BarFlag> flags = new CopyOnWriteArraySet<>();
+    private final Set<Player> viewers = ConcurrentHashMap.newKeySet();
     private final KeyedBossBar bukkitBar;
 
     public RineBossBar(NamespacedKey key, String title, BarColor color, BarStyle style, BarFlag... initialFlags) {

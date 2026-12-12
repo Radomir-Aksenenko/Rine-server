@@ -19,6 +19,8 @@ import rine.paper.NativeBridge;
 
 import java.lang.reflect.Proxy;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,19 +43,21 @@ public final class RineNettyChannel extends EmbeddedChannel {
     private static final byte[] ALLOW_UNCHANGED = new byte[0];
     private static final Set<RineNettyChannel> ALL_CHANNELS = ConcurrentHashMap.newKeySet();
 
+    private static final class CaptureState {
+        boolean interceptingInbound = false;
+        Packet<?> originalInboundPacket = null;
+        Object capturedInbound = null;
+
+        boolean interceptingOutbound = false;
+        Packet<?> originalOutboundPacket = null;
+        byte[] capturedOutboundBytes = null;
+        boolean outboundModified = false;
+    }
+
     private final String playerName;
     private volatile boolean initialized = false;
     private volatile ChannelPipeline watchedPipeline;
-
-    // Single-threaded per-call capture slots (runs on the rine-plugin thread)
-    private boolean interceptingInbound = false;
-    private Packet<?> originalInboundPacket = null;
-    private Object capturedInbound = null;
-
-    private boolean interceptingOutbound = false;
-    private Packet<?> originalOutboundPacket = null;
-    private byte[] capturedOutboundBytes = null;
-    private boolean outboundModified = false;
+    private final ThreadLocal<CaptureState> capture = ThreadLocal.withInitial(CaptureState::new);
 
     public RineNettyChannel(String playerName) {
         super();
@@ -84,7 +88,13 @@ public final class RineNettyChannel extends EmbeddedChannel {
                 ChannelPipeline.class.getClassLoader(),
                 new Class<?>[]{ChannelPipeline.class},
                 (proxy, method, args) -> {
-                    Object res = method.invoke(raw, args);
+                    Object res;
+                    try {
+                        res = method.invoke(raw, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        Throwable cause = ite.getTargetException();
+                        throw cause != null ? cause : ite;
+                    }
                     String n = method.getName();
                     if (n.startsWith("add") || n.startsWith("remove") || n.startsWith("replace")) {
                         recomputeGlobalInterceptMask();
@@ -105,7 +115,30 @@ public final class RineNettyChannel extends EmbeddedChannel {
         recomputeGlobalInterceptMask();
     }
 
-    public static void recomputeGlobalInterceptMask() {
+    private ChannelPipeline rawPipeline() {
+        return super.pipeline();
+    }
+
+    public static void clearPluginHandlersAll() {
+        for (RineNettyChannel ch : ALL_CHANNELS) {
+            if (!ch.initialized) continue;
+            ChannelPipeline raw = ch.rawPipeline();
+            List<String> toRemove = new ArrayList<>();
+            for (Map.Entry<String, ChannelHandler> e : raw) {
+                if (!BUILTIN_HANDLERS.contains(e.getKey())) {
+                    toRemove.add(e.getKey());
+                }
+            }
+            for (String name : toRemove) {
+                try {
+                    raw.remove(name);
+                } catch (Throwable ignored) {}
+            }
+        }
+        NativeBridge.setPacketInterceptMask(0);
+    }
+
+    public static synchronized void recomputeGlobalInterceptMask() {
         int mask = 0;
         for (RineNettyChannel ch : ALL_CHANNELS) {
             if (!ch.initialized) continue;
@@ -125,26 +158,27 @@ public final class RineNettyChannel extends EmbeddedChannel {
      * Returns `null` if cancelled, `byte[0]` if allowed unchanged, or modified bytes if mutated.
      */
     public byte[] fireRustInbound(byte[] raw) {
-        interceptingInbound = true;
-        originalInboundPacket = null;
-        capturedInbound = null;
+        CaptureState st = capture.get();
+        st.interceptingInbound = true;
+        st.originalInboundPacket = null;
+        st.capturedInbound = null;
         try {
             ByteBuf buf = Unpooled.wrappedBuffer(raw);
             pipeline().fireChannelRead(buf);
             pipeline().fireChannelReadComplete();
-            if (capturedInbound == null) {
+            if (st.capturedInbound == null) {
                 return null; // cancelled by a plugin handler
             }
-            if (capturedInbound == originalInboundPacket) {
-                if (originalInboundPacket instanceof RawPacket rp && !rp.isModified()) {
+            if (st.capturedInbound == st.originalInboundPacket) {
+                if (st.originalInboundPacket instanceof RawPacket rp && !rp.isModified()) {
                     return ALLOW_UNCHANGED;
                 }
             }
-            if (capturedInbound instanceof Packet<?> pkt) {
+            if (st.capturedInbound instanceof Packet<?> pkt) {
                 byte[] out = pkt.encodeFull();
                 return java.util.Arrays.equals(out, raw) ? ALLOW_UNCHANGED : out;
             }
-            if (capturedInbound instanceof ByteBuf bb) {
+            if (st.capturedInbound instanceof ByteBuf bb) {
                 byte[] out = new byte[bb.readableBytes()];
                 bb.getBytes(bb.readerIndex(), out);
                 bb.release();
@@ -152,9 +186,9 @@ public final class RineNettyChannel extends EmbeddedChannel {
             }
             return ALLOW_UNCHANGED;
         } finally {
-            interceptingInbound = false;
-            originalInboundPacket = null;
-            capturedInbound = null;
+            st.interceptingInbound = false;
+            st.originalInboundPacket = null;
+            st.capturedInbound = null;
         }
     }
 
@@ -163,32 +197,40 @@ public final class RineNettyChannel extends EmbeddedChannel {
      * Returns `null` if cancelled, `byte[0]` if allowed unchanged, or modified bytes if mutated.
      */
     public byte[] fireRustOutbound(byte[] raw) {
-        interceptingOutbound = true;
-        capturedOutboundBytes = null;
-        outboundModified = false;
+        CaptureState st = capture.get();
+        st.interceptingOutbound = true;
+        st.capturedOutboundBytes = null;
+        st.outboundModified = false;
         try {
             Packet<?> decoded = PacketCodec.decode(PacketFlow.CLIENTBOUND, raw);
-            originalOutboundPacket = decoded;
+            st.originalOutboundPacket = decoded;
             writeAndFlush(decoded);
-            if (capturedOutboundBytes == null) {
+            if (st.capturedOutboundBytes == null) {
                 return null; // cancelled by a plugin handler
             }
-            if (!outboundModified || java.util.Arrays.equals(capturedOutboundBytes, raw)) {
+            if (!st.outboundModified || java.util.Arrays.equals(st.capturedOutboundBytes, raw)) {
                 return ALLOW_UNCHANGED;
             }
-            return capturedOutboundBytes;
+            return st.capturedOutboundBytes;
         } finally {
-            interceptingOutbound = false;
-            originalOutboundPacket = null;
-            capturedOutboundBytes = null;
-            outboundModified = false;
+            st.interceptingOutbound = false;
+            st.originalOutboundPacket = null;
+            st.capturedOutboundBytes = null;
+            st.outboundModified = false;
         }
     }
 
     /** Sends a synthetic NMS packet from a plugin (ProtocolLib, Citizens, GrimAC) straight to Rust. */
     public void sendPluginPacket(Packet<?> packet) {
         if (packet == null) return;
-        writeAndFlush(packet);
+        CaptureState st = capture.get();
+        boolean prev = st.interceptingOutbound;
+        st.interceptingOutbound = false;
+        try {
+            writeAndFlush(packet);
+        } finally {
+            st.interceptingOutbound = prev;
+        }
     }
 
     private final class InboundDecoder extends ChannelInboundHandlerAdapter {
@@ -197,8 +239,9 @@ public final class RineNettyChannel extends EmbeddedChannel {
             if (msg instanceof ByteBuf bb) {
                 try {
                     Packet<?> pkt = PacketCodec.decode(PacketFlow.SERVERBOUND, bb);
-                    if (interceptingInbound) {
-                        originalInboundPacket = pkt;
+                    CaptureState st = capture.get();
+                    if (st.interceptingInbound) {
+                        st.originalInboundPacket = pkt;
                     }
                     ctx.fireChannelRead(pkt);
                 } finally {
@@ -213,8 +256,9 @@ public final class RineNettyChannel extends EmbeddedChannel {
     private final class PacketHandlerTerminal extends ChannelInboundHandlerAdapter {
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) {
-            if (interceptingInbound) {
-                capturedInbound = msg;
+            CaptureState st = capture.get();
+            if (st.interceptingInbound) {
+                st.capturedInbound = msg;
             } else if (msg instanceof Packet<?> pkt) {
                 // Synthetic inbound packet injected by plugin (e.g. ProtocolLib.receiveClientPacket)
                 NativeBridge.injectInboundPacket(playerName, pkt.encodeFull());
@@ -230,16 +274,17 @@ public final class RineNettyChannel extends EmbeddedChannel {
     private final class OutboundEncoder extends ChannelOutboundHandlerAdapter {
         @Override
         public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+            CaptureState st = capture.get();
             if (msg instanceof Packet<?> pkt) {
-                if (interceptingOutbound) {
-                    if (pkt != originalOutboundPacket || !(pkt instanceof RawPacket rp && !rp.isModified())) {
-                        outboundModified = true;
+                if (st.interceptingOutbound) {
+                    if (pkt != st.originalOutboundPacket || !(pkt instanceof RawPacket rp && !rp.isModified())) {
+                        st.outboundModified = true;
                     }
                 }
                 byte[] encoded = pkt.encodeFull();
                 ctx.write(Unpooled.wrappedBuffer(encoded), promise);
             } else if (msg instanceof ByteBuf bb) {
-                if (interceptingOutbound) outboundModified = true;
+                if (st.interceptingOutbound) st.outboundModified = true;
                 ctx.write(bb, promise);
             } else {
                 ctx.write(msg, promise);
@@ -254,8 +299,9 @@ public final class RineNettyChannel extends EmbeddedChannel {
                 byte[] out = new byte[bb.readableBytes()];
                 bb.readBytes(out);
                 bb.release();
-                if (interceptingOutbound) {
-                    capturedOutboundBytes = out;
+                CaptureState st = capture.get();
+                if (st.interceptingOutbound) {
+                    st.capturedOutboundBytes = out;
                 } else {
                     NativeBridge.sendRawPacket(playerName, out);
                 }

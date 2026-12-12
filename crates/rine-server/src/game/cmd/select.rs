@@ -121,7 +121,7 @@ pub fn plain_name(g: &Game, eid: i32) -> String {
     if let Some(&slot) = g.by_eid.get(&eid) {
         return g.players[slot].as_ref().map(|p| p.name.clone()).unwrap_or_default();
     }
-    rine_command::lang::plain(&super::feedback::entity_plain_name(g, eid))
+    rine_command::lang::plain(&super::source::entity_plain_name(g, eid))
 }
 
 fn wrap_degrees(v: f32) -> f32 {
@@ -145,11 +145,39 @@ fn type_name_matches(ty: &str, id: &str) -> bool {
 }
 
 fn type_matches(g: &Game, eid: i32, id: &str) -> bool {
-    let ty = super::feedback::entity_type_id(g, eid);
+    let ty = super::source::entity_type_id(g, eid);
     if let Some(tag) = id.strip_prefix('#') {
-        return g.cs.datapack.tag_contains("minecraft:entity_type", tag, ty);
+        return g.sq_datapack_tag_contains("minecraft:entity_type", tag, ty);
     }
     type_name_matches(ty, id)
+}
+
+/// Zero-cost read-only query boundary breaking the `cmd::commands <-> cmd::select` cycle.
+pub trait SelectQuery {
+    fn sq_team_of(&self, holder: &str) -> Option<String>;
+    fn sq_level_of(&self, eid: i32) -> i32;
+    fn sq_score(&self, holder: &str, objective: &str) -> Option<i32>;
+    fn sq_format_score(&self, holder: &str, objective: &str) -> Text;
+    fn sq_entity_nbt(&self, eid: i32) -> Tag;
+    fn sq_compare_nbt(&self, expected: &Tag, actual: &Tag, partial_lists: bool) -> bool;
+    fn sq_block_entity_nbt_in(&self, dim: rine_world::DimensionId, pos: [i32; 3]) -> Option<Tag>;
+    fn sq_cached_profile(&self, name: &str) -> Option<(String, uuid::Uuid)>;
+    fn sq_resolve_nbt_component(
+        &self,
+        src: &Source,
+        fields: &[(String, Tag)],
+        entity: Option<i32>,
+        depth: u32,
+    ) -> CmdResult<Text>;
+    fn sq_datapack_tag_contains(&self, registry: &str, tag: &str, entry: &str) -> bool;
+    fn sq_is_custom_adv_done(&self, uuid: uuid::Uuid, adv_id: &str) -> Option<bool>;
+    fn sq_has_custom_advancement(&self, adv_id: &str) -> bool;
+    fn sq_has_custom_criterion(&self, uuid: uuid::Uuid, adv_id: &str, crit: &str) -> Option<bool>;
+    fn sq_predicate(&self, name: &str) -> Option<&crate::components::loot_cond::CompiledCondition>;
+    fn sq_objective_names(&self) -> Vec<String>;
+    fn sq_storage(&self, id: &str) -> Option<Tag>;
+    fn sq_weather(&self) -> (bool, bool);
+    fn sq_next_world_u32(&self) -> u32;
 }
 
 /// Entity type tag membership (`#minecraft:skeletons`).
@@ -189,7 +217,7 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
         }
         Filter::Team { team, negated } => {
             let has = with_scoreboard_name(g, player, eid, |sn| {
-                let cur = super::commands::scoreboard::team_of(g, sn);
+                let cur = g.sq_team_of(sn);
                 if team.is_empty() {
                     cur.is_none()
                 } else {
@@ -203,20 +231,20 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
             None => false,
         },
         Filter::Level(r) => match player {
-            Some(_) => r.matches(super::commands::experience::level_of(g, eid)),
+            Some(_) => r.matches(g.sq_level_of(eid)),
             None => false,
         },
         Filter::XRot(r) => rot_matches(r, entity_rot(g, eid)[0]),
         Filter::YRot(r) => rot_matches(r, entity_rot(g, eid)[1]),
         Filter::Scores(list) => with_scoreboard_name(g, player, eid, |sn| {
-            list.iter().all(|(obj, r)| match super::commands::scoreboard::score(g, sn, obj) {
+            list.iter().all(|(obj, r)| match g.sq_score(sn, obj) {
                 Some(v) => r.matches(v),
                 None => false,
             })
         }),
         Filter::Nbt { tag, negated } => {
-            let data = super::commands::data::entity_nbt(g, eid);
-            super::commands::data::compare_nbt(tag, &data, true) != *negated
+            let data = g.sq_entity_nbt(eid);
+            g.sq_compare_nbt(tag, &data, true) != *negated
         }
         Filter::Advancements(checks) => {
             let Some(p) = player else { return false };
@@ -238,28 +266,21 @@ fn filter_ok(g: &Game, eid: i32, f: &Filter) -> bool {
                 }
                 match check {
                     rine_command::args::selector::AdvancementCheck::Done(expected) => {
-                        g.cs.datapack.is_custom_adv_done(p.uuid, adv_id) == Some(*expected)
+                        g.sq_is_custom_adv_done(p.uuid, adv_id) == Some(*expected)
                     }
                     rine_command::args::selector::AdvancementCheck::Criteria(crits) => {
-                        if !g.cs.datapack.has_custom_advancement(adv_id) {
+                        if !g.sq_has_custom_advancement(adv_id) {
                             return false;
                         }
                         crits.iter().all(|(cname, expected)| {
-                            g.cs.datapack.has_custom_criterion(p.uuid, adv_id, cname) == Some(*expected)
+                            g.sq_has_custom_criterion(p.uuid, adv_id, cname) == Some(*expected)
                         })
                     }
                 }
             })
         }
         Filter::Predicate { id, negated } => {
-            let norm = if id.contains(':') { std::borrow::Cow::Borrowed(id.as_str()) } else { std::borrow::Cow::Owned(format!("minecraft:{id}")) };
-            let cond = g
-                .cs
-                .datapack
-                .predicates
-                .get(norm.as_ref())
-                .or_else(|| g.cs.predicates.get(norm.as_ref()));
-            let matched = cond.is_some_and(|cond| {
+            let matched = g.sq_predicate(id).is_some_and(|cond| {
                 let dim = entity_dim(g, eid);
                 let pos = entity_pos(g, eid).unwrap_or([0.0; 3]);
                 eval_predicate(g, dim, pos, Some(eid), cond)
@@ -331,7 +352,7 @@ fn eval_predicate_depth(
         let bid = s.chunk.biome_at(bp[0] & 15, bp[1], bp[2] & 15);
         rine_data::get().registries.synced("minecraft:worldgen/biome").name(u32::from(bid))
     });
-    let block_entity_nbt = super::commands::data::block_entity_nbt_in(g, dim, bp);
+    let block_entity_nbt = g.sq_block_entity_nbt_in(dim, bp);
     let mut entity_name: Option<String> = None;
     let mut entity_custom_name: Option<Tag> = None;
     let mut entity_on_fire = false;
@@ -341,9 +362,9 @@ fn eval_predicate_depth(
     let mut score_pairs: Vec<(String, i32)> = Vec::new();
     if let Some(id) = eid {
         let holder = scoreboard_name(g, id);
-        for obj in g.cs.scoreboard.objective_names() {
-            if let Some(v) = super::commands::scoreboard::score(g, &holder, obj) {
-                score_pairs.push((obj.to_string(), v));
+        for obj in g.sq_objective_names() {
+            if let Some(v) = g.sq_score(&holder, &obj) {
+                score_pairs.push((obj, v));
             }
         }
         if let Some(&slot) = g.by_eid.get(&id) {
@@ -375,32 +396,16 @@ fn eval_predicate_depth(
     }
     let score_refs: Vec<(&str, i32)> = score_pairs.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let player_profile = player_prof_owned.as_ref().map(|(n, u)| (n.as_str(), *u));
-    let pred_lookup = |name: &str| {
-        if let Some(c) = g.cs.datapack.predicates.get(name).or_else(|| g.cs.predicates.get(name)) {
-            return Some(c);
-        }
-        if !name.contains(':') {
-            let full = format!("minecraft:{name}");
-            return g.cs.datapack.predicates.get(&full).or_else(|| g.cs.predicates.get(&full));
-        }
-        None
-    };
-    let storage_lookup = |id: &str| {
-        if let Some(t) = g.cs.storage.get(id) {
-            return Some(t.clone());
-        }
-        if !id.contains(':') {
-            return g.cs.storage.get(&format!("minecraft:{id}")).cloned();
-        }
-        None
-    };
+    let pred_lookup = |name: &str| g.sq_predicate(name);
+    let storage_lookup = |id: &str| g.sq_storage(id);
+    let (is_raining, is_thundering) = g.sq_weather();
     let ctx = crate::components::loot_cond::LootEvalCtx {
         tool: tool_tpl.as_ref(),
         block_state,
         block_entity_nbt: block_entity_nbt.as_ref(),
         time_of_day: g.day_time,
-        is_raining: g.cs.world.weather.is_raining(),
-        is_thundering: g.cs.world.weather.is_thundering(),
+        is_raining,
+        is_thundering,
         biome: biome_name,
         dimension: Some(dim.key()),
         pos: Some(bp),
@@ -414,7 +419,7 @@ fn eval_predicate_depth(
         predicate_lookup: Some(&pred_lookup),
         ..Default::default()
     };
-    let mut rng = g.cs.random.next_world_u32(g.world_seed, g.tick) as u64 ^ (bp[0] as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (bp[2] as u64);
+    let mut rng = g.sq_next_world_u32() as u64 ^ (bp[0] as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (bp[2] as u64);
     cond.eval(&ctx, &mut rng)
 }
 
@@ -541,7 +546,7 @@ fn sort_and_limit(g: &Game, sel: &EntitySelector, pos: [f64; 3], v: Vec<i32>) ->
             let p = entity_pos(g, e).unwrap_or(pos);
             (p[0] - pos[0]).powi(2) + (p[1] - pos[1]).powi(2) + (p[2] - pos[2]).powi(2)
         },
-        || g.cs.random.next_world_u32(g.world_seed, g.tick),
+        || g.sq_next_world_u32(),
     )
 }
 
@@ -726,7 +731,7 @@ pub fn resolve_profiles(g: &Game, src: &Source, arg: &ProfileArg) -> CmdResult<V
             if let Some(p) = g.find_player(name).and_then(|s| g.players[s].as_ref()) {
                 return Ok(vec![(p.name.clone(), p.uuid)]);
             }
-            match super::commands::players::cached_profile(g, name) {
+            match g.sq_cached_profile(name) {
                 Some(p) => Ok(vec![p]),
                 None => Err(CmdError::key("argument.player.unknown")),
             }
@@ -738,7 +743,7 @@ pub fn resolve_profiles(g: &Game, src: &Source, arg: &ProfileArg) -> CmdResult<V
 pub fn join_names(g: &Game, eids: &[i32], sep: Option<Text>) -> Text {
     match eids.len() {
         0 => Text::empty(),
-        1 => super::feedback::display_name(g, eids[0]),
+        1 => super::source::display_name(g, eids[0]),
         _ => {
             let sep = sep.unwrap_or_else(|| Text::plain(", ").color("gray"));
             let mut t = Text::empty();
@@ -746,7 +751,7 @@ pub fn join_names(g: &Game, eids: &[i32], sep: Option<Text>) -> Text {
                 if i > 0 {
                     t = t.push(sep.clone());
                 }
-                t = t.push(super::feedback::display_name(g, *e));
+                t = t.push(super::source::display_name(g, *e));
             }
             t
         }
@@ -868,10 +873,10 @@ fn resolve_raw(g: &Game, src: &Source, fields: &[(String, Tag)], entity: Option<
         } else {
             name
         };
-        return Ok(super::commands::scoreboard::format_score(g, &holder, &obj));
+        return Ok(g.sq_format_score(&holder, &obj));
     }
     if get("nbt").is_some() {
-        return super::commands::data::resolve_nbt_component(g, src, fields, entity, depth);
+        return g.sq_resolve_nbt_component(src, fields, entity, depth);
     }
     // `ObjectContents.resolve`: resolve `player` profile from online players / user cache
     // and resolve optional `fallback` component recursively.
@@ -949,7 +954,7 @@ fn resolve_player_profile_tag(g: &Game, tag: &Tag) -> Tag {
     }
     // 2. Check cached offline profiles (`usercache.json`)
     if let Some(name) = lookup_name {
-        if let Some((resolved_name, uuid)) = super::commands::players::cached_profile(g, name) {
+        if let Some((resolved_name, uuid)) = g.sq_cached_profile(name) {
             let mut comp = match tag {
                 Tag::Compound(_) => tag.clone(),
                 _ => Tag::compound(),
@@ -1009,41 +1014,5 @@ mod tests {
         assert_eq!(sort_keyed_and_limit(ids.clone(), Sort::Arbitrary, 2, dist, &mut rng), vec![10, 20]);
         let rand_res = sort_keyed_and_limit(ids, Sort::Random, 3, dist, &mut rng);
         assert_eq!(rand_res.len(), 3);
-    }
-
-    #[test]
-    fn recursive_reference_predicates_and_datapack_advancements_in_selectors() {
-        use crate::components::loot_cond::CompiledCondition;
-        let mut g = crate::game::redstone::game_tests::setup("select-dp-pred-adv");
-        g.cs.datapack.predicates.insert(
-            "demo:is_rain".into(),
-            CompiledCondition::parse(&serde_json::json!({
-                "condition": "minecraft:weather_check",
-                "raining": true
-            })),
-        );
-        g.cs.datapack.predicates.insert(
-            "demo:outer_ref".into(),
-            CompiledCondition::parse(&serde_json::json!({
-                "condition": "minecraft:reference",
-                "name": "demo:is_rain"
-            })),
-        );
-        let outer = g.cs.datapack.predicates.get("demo:outer_ref").unwrap().clone();
-        g.cs.world.weather.rain_level = 0.0;
-        assert!(!eval_predicate(&g, rine_world::DimensionId::Overworld, [0.0, 64.0, 0.0], None, &outer));
-        g.cs.world.weather.rain_level = 1.0;
-        assert!(eval_predicate(&g, rine_world::DimensionId::Overworld, [0.0, 64.0, 0.0], None, &outer));
-
-        // Custom datapack advancement check via DatapackStore
-        let uid = uuid::Uuid::new_v4();
-        g.cs.datapack.advancements.insert(
-            "demo:custom_root".into(),
-            serde_json::json!({ "criteria": { "step": { "trigger": "minecraft:tick" } } }),
-        );
-        assert_eq!(g.cs.datapack.is_custom_adv_done(uid, "demo:custom_root"), Some(false));
-        assert!(g.cs.datapack.grant_custom_criterion(uid, "demo:custom_root", "step"));
-        assert_eq!(g.cs.datapack.is_custom_adv_done(uid, "demo:custom_root"), Some(true));
-        assert_eq!(g.cs.datapack.has_custom_criterion(uid, "demo:custom_root", "step"), Some(true));
     }
 }

@@ -31,6 +31,111 @@ use std::sync::Arc;
 
 pub use rine_command::error::lit;
 
+/// `BlockEntity.saveWithFullMetadata` of the block entity at `pos` in `w`
+/// (`dim` is `Some` for vanilla Overworld/Nether/End so live container tables merge in).
+pub fn block_entity_full_nbt(
+    w: &crate::game::world::World,
+    dim: Option<rine_world::DimensionId>,
+    pos: [i32; 3],
+) -> Option<Tag> {
+    let slot = w.chunks.get(&rine_world::ChunkPos::new(pos[0] >> 4, pos[2] >> 4))?;
+    let be = slot
+        .chunk
+        .block_entities
+        .iter()
+        .find(|b| i32::from(b.x) == (pos[0] & 15) && i32::from(b.z) == (pos[2] & 15) && i32::from(b.y) == pos[1])?;
+    let mut t = be.nbt.clone().unwrap_or_else(Tag::compound);
+    let ty = crate::game::blockent::type_name_str(be.type_id);
+    if let Tag::Compound(v) = &mut t {
+        let comps = v.iter().find(|(k, _)| k == "components").map(|(_, c)| c.clone()).unwrap_or_else(Tag::compound);
+        v.retain(|(k, _)| !matches!(k.as_str(), "x" | "y" | "z" | "id" | "components"));
+        v.insert(0, ("components".into(), comps));
+        if let Some(dim) = dim {
+            let bp = rine_protocol::buf::BlockPos::new(pos[0], pos[1], pos[2]);
+            if let Some(items) = crate::game::containers::block_items_in(dim, bp) {
+                v.retain(|(k, _)| k != "Items");
+                v.push(("Items".into(), crate::game::blockent::items_tag(&items)));
+            }
+            if let Some(last) = crate::game::containers::bookshelf_last_slot_in(dim, bp) {
+                v.retain(|(k, _)| k != "last_interacted_slot");
+                v.push(("last_interacted_slot".into(), Tag::Int(last)));
+            }
+            if let Some((disabled, trig, ticks)) = crate::game::containers::crafter_data_in(dim, bp) {
+                v.retain(|(k, _)| !matches!(k.as_str(), "disabled_slots" | "triggered" | "crafting_ticks_remaining"));
+                v.push(("crafting_ticks_remaining".into(), Tag::Int(ticks)));
+                v.push(("disabled_slots".into(), Tag::IntArray(disabled)));
+                v.push(("triggered".into(), Tag::Int(trig)));
+            }
+            if let Some((book_tag, page)) = crate::game::containers::lectern_data_in(dim, bp) {
+                v.retain(|(k, _)| k != "Book" && k != "Page");
+                if let Some(bt) = book_tag {
+                    v.push(("Book".into(), bt));
+                    v.push(("Page".into(), Tag::Int(page)));
+                }
+            }
+            if let Some((levels, primary, secondary)) = crate::game::containers::beacon_data_in(dim, bp) {
+                v.retain(|(k, _)| !matches!(k.as_str(), "Levels" | "primary_effect" | "secondary_effect"));
+                v.push(("Levels".into(), Tag::Int(levels)));
+                if let Some(p) = primary {
+                    v.push(("primary_effect".into(), Tag::String(p.to_string())));
+                }
+                if let Some(s) = secondary {
+                    v.push(("secondary_effect".into(), Tag::String(s.to_string())));
+                }
+            }
+        }
+        let short = ty.strip_prefix("minecraft:").unwrap_or(ty);
+        let defaults: &[(&str, fn() -> Tag)] = match short {
+            "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper" => &[("Items", || Tag::List(Vec::new()))],
+            "crafter" => &[
+                ("crafting_ticks_remaining", || Tag::Int(0)),
+                ("Items", || Tag::List(Vec::new())),
+                ("disabled_slots", || Tag::IntArray(Vec::new())),
+                ("triggered", || Tag::Int(0)),
+            ],
+            "hopper" => &[("TransferCooldown", || Tag::Int(-1)), ("Items", || Tag::List(Vec::new()))],
+            "furnace" | "smoker" | "blast_furnace" => &[
+                ("lit_total_time", || Tag::Int(0)),
+                ("cooking_time_spent", || Tag::Int(0)),
+                ("speed_multiplier", || Tag::Float(1.0)),
+                ("cooking_total_time", || Tag::Int(0)),
+                ("Items", || Tag::List(Vec::new())),
+                ("lit_time_remaining", || Tag::Int(0)),
+                ("RecipesUsed", Tag::compound),
+            ],
+            "sign" | "hanging_sign" => &[
+                ("front_text", crate::game::blocks::signs::fresh_side_tag),
+                ("back_text", crate::game::blocks::signs::fresh_side_tag),
+                ("is_waxed", || Tag::Byte(0)),
+            ],
+            "chiseled_bookshelf" => &[
+                ("Items", || Tag::List(Vec::new())),
+                ("last_interacted_slot", || Tag::Int(-1)),
+            ],
+            "brewing_stand" => &[
+                ("Fuel", || Tag::Int(0)),
+                ("speed_multiplier", || Tag::Float(1.0)),
+                ("Items", || Tag::List(Vec::new())),
+                ("BrewTime", || Tag::Int(0)),
+                ("total_brew_time", || Tag::Int(0)),
+                ("total_fuel", || Tag::Int(0)),
+            ],
+            "beacon" => &[("Levels", || Tag::Int(0))],
+            _ => &[],
+        };
+        for (k, f) in defaults {
+            if !v.iter().any(|(n, _)| n == k) {
+                v.push((k.to_string(), f()));
+            }
+        }
+        v.push(("id".into(), Tag::String(ty.to_string())));
+        v.push(("x".into(), Tag::Int(pos[0])));
+        v.push(("y".into(), Tag::Int(pos[1])));
+        v.push(("z".into(), Tag::Int(pos[2])));
+    }
+    Some(t)
+}
+
 pub type SimpleFn = fn(&mut Ctx) -> CmdResult<i32>;
 /// `CustomCommandExecutor`: runs with access to the queue and frame.
 pub type CustomExecFn = fn(&mut Game, Source, Arc<Chain>, Mods, Frame);
@@ -484,11 +589,12 @@ impl<'a> Ctx<'a> {
     /// `getLoadedBlockPos`: loaded chunk and inside build height of the source dimension.
     pub fn block_pos(&self, n: &str) -> CmdResult<[i32; 3]> {
         let p = self.block_pos_unchecked(n)?;
-        let dim = self.src.dim_id();
-        if !self.g.dim_world(dim).is_loaded(p[0], p[2]) {
+        let w = self.g.world_by_key(self.src.dim).unwrap_or_else(|| self.g.dim_world(self.src.dim_id()));
+        if !w.is_loaded(p[0], p[2]) {
             return Err(CmdError::key("argument.pos.unloaded"));
         }
-        if !(dim.min_y()..dim.min_y() + dim.height()).contains(&p[1]) {
+        let (min_y, height) = (w.min_y(), w.height());
+        if !(min_y..min_y + height).contains(&p[1]) {
             return Err(CmdError::key("argument.pos.outofworld"));
         }
         Ok(p)

@@ -73,6 +73,7 @@ public final class RineEntity {
     private final List<Entity> passengers = new CopyOnWriteArrayList<>();
     private ProjectileSource shooter;
     private final RinePersistentDataContainer pdc = new RinePersistentDataContainer();
+    private final io.papermc.paper.threadedregions.scheduler.EntityScheduler entityScheduler;
     private final Entity bukkitEntity;
 
     private RineEntity(RineWorld world, int entityId, EntityType type, String rawName, double x, double y, double z) {
@@ -84,6 +85,7 @@ public final class RineEntity {
         this.x = x;
         this.y = y;
         this.z = z;
+        this.entityScheduler = RineServer.get().paperSchedulersImpl().entityScheduler(() -> !dead);
         Class<? extends Entity> iface = classify(this.type);
         this.bukkitEntity = Proxies.implement(iface, this);
     }
@@ -117,6 +119,7 @@ public final class RineEntity {
     }
 
     public Entity asBukkit() { return bukkitEntity; }
+    public io.papermc.paper.threadedregions.scheduler.EntityScheduler getScheduler() { return entityScheduler; }
     public int getEntityId() { return entityId; }
     public UUID getUniqueId() { return uuid; }
     public EntityType getType() { return type; }

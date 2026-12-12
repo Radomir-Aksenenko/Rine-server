@@ -1218,6 +1218,7 @@ mod tests {
 
     #[test]
     fn recipe_book_chunks_biomes_and_sound_entity_direct_match_vanilla_26_3() {
+        rine_data::init();
         // sound_entity_direct (Holder direct: 0 + location + optional fixed range)
         let sed = sound_entity_direct("minecraft:entity.wolf.ambient", Some(32.0), 6, 42, 0.8, 1.1, 777);
         let mut r = Reader::new(&sed);

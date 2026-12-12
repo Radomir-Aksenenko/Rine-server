@@ -229,7 +229,7 @@ fn send_xp(g: &mut Game, slot: usize, xp: Xp) {
 /// send the new state. Returns what `f` returned.
 fn modify(g: &mut Game, slot: usize, f: impl FnOnce(&mut Xp, &mut Vec<i32>, i64) -> bool) -> bool {
     let Some(p) = g.players.get(slot).and_then(|p| p.as_ref()) else { return false };
-    let (eid, pos) = (p.eid, p.pos);
+    let (eid, dim, pos) = (p.eid, p.dim, p.pos);
     let tick = g.tick as i64;
     let mut sounds = Vec::new();
     let (ok, xp) = with_mut(g, eid, |xp| {
@@ -238,7 +238,7 @@ fn modify(g: &mut Game, slot: usize, f: impl FnOnce(&mut Xp, &mut Vec<i32>, i64)
     });
     for level in sounds {
         let vol = if level > 30 { 1.0 } else { level as f32 / 30.0 };
-        track::sound_near(g, "minecraft:entity.player.levelup", 7, pos, vol * 0.75, 1.0, None);
+        track::sound_near_dim(g, dim, "minecraft:entity.player.levelup", 7, pos, vol * 0.75, 1.0, None);
     }
     send_xp(g, slot, xp);
     ok

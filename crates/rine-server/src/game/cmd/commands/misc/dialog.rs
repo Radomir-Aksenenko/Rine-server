@@ -44,7 +44,7 @@ fn show(x: &mut Ctx) -> CmdResult<i32> {
     let slots = x.players("targets")?;
     let holder = match x.arg("dialog")? {
         Arg::IdOrInline(v) => v.clone(),
-        _ => return Err(super::stub(x)),
+        _ => return Err(CmdError::key("command.unknown.argument")),
     };
     let body = show_packet(x.g, &holder)?;
     let mut t = Tracker::new();
@@ -112,9 +112,9 @@ pub fn handle_custom_click_action(g: &mut Game, slot: usize, action_id: &str, pa
         payload: payload.clone(),
         tick: g.tick,
     });
-    let payload_snbt = payload.as_ref().map(crate::game::cmd::commands::data::to_snbt);
+    let payload_snbt = payload.as_ref().map(rine_command::args::snbt::to_snbt);
     crate::game::plugins::check(
-        g,
+        g.plugins.as_ref(),
         rine_plugin::SyncKind::CustomClickAction,
         rine_plugin::Event::CustomClickAction {
             name,
@@ -145,7 +145,7 @@ mod tests {
         assert!(show_packet(&g, &IdOrInline::Id("minecraft:welcome".into())).is_ok());
 
         let payload = Tag::compound().with("choice", Tag::String("yes".into())).with("n", Tag::Int(3));
-        let snbt = crate::game::cmd::commands::data::to_snbt(&payload);
+        let snbt = rine_command::args::snbt::to_snbt(&payload);
         assert!(snbt.contains("choice:\"yes\"") && snbt.contains("n:3"));
         assert!(!snbt.contains("Compound"));
     }

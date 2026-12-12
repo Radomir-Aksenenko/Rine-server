@@ -7,8 +7,25 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rine_plugin::{
-    Action, Event, PacketDirection, PacketInterceptResult, PluginHost, Query, QueryResult, SyncKind,
+    Action, CommandSender, Event, PacketDirection, PacketInterceptResult, PluginHost, Query,
+    QueryResult, SyncKind,
 };
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) & 0x3F] as char);
+        out.push(TABLE[(triple >> 12) & 0x3F] as char);
+        out.push(if chunk.len() > 1 { TABLE[(triple >> 6) & 0x3F] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[triple & 0x3F] as char } else { '=' });
+    }
+    out
+}
 
 fn encode_varint(mut v: i32, out: &mut Vec<u8>) {
     loop {
@@ -46,6 +63,7 @@ fn wait_for_actions(
         if ready(&out) || Instant::now() >= deadline {
             return out;
         }
+        host.post(Event::ServerTick { tick: 0 });
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -55,9 +73,11 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
     let hello_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/hello.jar");
     let demo_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/paper-demo.jar");
     let nms_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/nms-demo.jar");
+    let modern_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/modern-paper-demo.jar");
     assert!(hello_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", hello_jar.display());
     assert!(demo_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", demo_jar.display());
     assert!(nms_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", nms_jar.display());
+    assert!(modern_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", modern_jar.display());
 
     let dir = std::env::temp_dir().join(format!("rine-plugin-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -65,6 +85,7 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
     std::fs::copy(&hello_jar, dir.join("hello.jar")).expect("copy hello.jar");
     std::fs::copy(&demo_jar, dir.join("paper-demo.jar")).expect("copy paper-demo.jar");
     std::fs::copy(&nms_jar, dir.join("nms-demo.jar")).expect("copy nms-demo.jar");
+    std::fs::copy(&modern_jar, dir.join("modern-paper-demo.jar")).expect("copy modern-paper-demo.jar");
 
     let host = match PluginHost::start(&dir) {
         Ok(Some(host)) => host,
@@ -102,10 +123,22 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
     assert!(!host.wants_inbound_packets());
     assert!(!host.wants_outbound_packets());
 
-    // 1. Join: hello.jar emits Broadcast; paper-demo.jar emits MiniMessage + YamlConfiguration BroadcastComponent!
-    host.post(Event::Join {
+    // 1. PlayerLoginEvent -> JoinRich: preserves the same Player / CraftHumanEntity.perm across login -> join;
+    //    hello.jar emits Broadcast; paper-demo.jar emits MiniMessage + YamlConfiguration BroadcastComponent;
+    //    modern-paper-demo.jar checks CraftHumanEntity.perm reflection, hasPermission(null), and Window 0 slots!
+    assert!(host.wants_sync(SyncKind::PlayerLogin));
+    assert!(!host.sync_cancel(&Event::PlayerLogin {
         name: "Tester".into(),
         uuid: "00000000-0000-0000-0000-000000000001".into(),
+        hostname: "localhost".into(),
+        address: "127.0.0.1".into(),
+    }));
+    host.post(Event::JoinRich {
+        name: "Tester".into(),
+        uuid: "00000000-0000-0000-0000-000000000001".into(),
+        addr: "127.0.0.1:25560".into(),
+        locale: "ru_ru".into(),
+        brand: "fabric".into(),
     });
     let actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
         a.iter().any(|x| matches!(x, Action::Broadcast(_)))
@@ -283,11 +316,12 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
         block_count: 10,
     }));
 
-    // 5. Commands registered by all plugins.
+    // 5. Commands registered by all plugins (including paper-plugin.yml LifecycleEvents.COMMANDS).
     let cmds = host.commands();
     assert!(cmds.iter().any(|c| c == "hello"), "commands() should contain hello, got {cmds:?}");
     assert!(cmds.iter().any(|c| c == "demo"), "commands() should contain demo, got {cmds:?}");
     assert!(cmds.iter().any(|c| c == "nmsdemo"), "commands() should contain nmsdemo, got {cmds:?}");
+    assert!(cmds.iter().any(|c| c == "moderncmd"), "commands() should contain moderncmd, got {cmds:?}");
 
     // 6. ProtocolLib / GrimAC Netty pipeline interception (injected on PlayerJoinEvent)
     assert!(host.wants_inbound_packets(), "NmsDemoPlugin should have enabled inbound Netty interception");
@@ -398,6 +432,144 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
     assert!(
         raw_ids.contains(&71) && raw_ids.contains(&1) && raw_ids.contains(&85),
         "expected Citizens NPC packets C_PLAYER_INFO_UPDATE(71), C_ADD_ENTITY(1), C_ROTATE_HEAD(85), got {raw_ids:?}"
+    );
+
+    // 8. ModernPaperDemo (`paper-plugin.yml`, Voice channels, Console dispatch, Folia, Virtual GUI, Teams)
+    host.post(Event::ServerTick { tick: 1 });
+    host.post(Event::PluginMessage {
+        player: "Tester".into(),
+        channel: "minecraft:register".into(),
+        payload_b64: encode_base64(b"voicechat:secret\0plasmo:voice/v2"),
+    });
+    host.post(Event::Command {
+        name: "Tester".into(),
+        line: "/moderncmd voice".into(),
+    });
+    let voice_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Message { player, text } if player == "Tester" && text.starts_with("VOICE_META")))
+    });
+    assert!(
+        voice_actions.iter().any(|a| matches!(
+            a,
+            Action::Message { player, text }
+                if player == "Tester"
+                && text.contains("addr=true")
+                && text.contains("locale=ru_ru")
+                && text.contains("brand=fabric")
+                && text.contains("chans=true")
+                && text.contains("port=")
+        )),
+        "expected ModernPaperDemo VOICE_META message, got {voice_actions:?}"
+    );
+
+    // 8b. Console command dispatch via CommandFrom does not pollute onlineCount (onlineCount=1, only Tester)
+    host.post(Event::CommandFrom {
+        sender: CommandSender::Console,
+        line: "/moderncmd".into(),
+    });
+    let console_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Broadcast(t) if t.contains("MODERN_OK")))
+    });
+    assert!(
+        console_actions.iter().any(|a| matches!(
+            a,
+            Action::Broadcast(t)
+                if t.contains("MODERN_OK console=true onlineCount=1")
+                && t.contains("probe=true")
+                && t.contains("reg=true")
+                && t.contains("foliaGlobal=true")
+                && t.contains("foliaAsync=true")
+                && t.contains("perm=true")
+                && t.contains("win0=true")
+                && t.contains("dep=true")
+                && t.contains("alias=true")
+        )),
+        "expected MODERN_OK console=true onlineCount=1 broadcast, got {console_actions:?}"
+    );
+
+    // 8c. Virtual GUI + ItemMeta SNBT + GiveWithComponents + ScoreboardTeam + InventoryClickRich sync cancel
+    host.post(Event::Command {
+        name: "Tester".into(),
+        line: "/moderncmd gui".into(),
+    });
+    let gui_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::OpenVirtualInventory { .. }))
+            && a.iter().any(|x| matches!(x, Action::GiveWithComponents { .. }))
+            && a.iter().any(|x| matches!(x, Action::ScoreboardTeam { name, .. } if name == "red"))
+    });
+    assert!(
+        gui_actions.iter().any(|a| matches!(
+            a,
+            Action::OpenVirtualInventory { player, rows, title_json, slots }
+                if player == "Tester"
+                && *rows == 3
+                && title_json.contains("ModernShop")
+                && slots.iter().any(|(slot, item, count, snbt)| {
+                    *slot == 13
+                        && item == "minecraft:diamond_sword"
+                        && *count == 1
+                        && snbt.as_deref().is_some_and(|s| s.contains("Excalibur") && s.contains("sharpness"))
+                })
+        )),
+        "expected OpenVirtualInventory(rows=3, ModernShop, slot 13 Excalibur sword), got {gui_actions:?}"
+    );
+    assert!(
+        gui_actions.iter().any(|a| matches!(
+            a,
+            Action::GiveWithComponents { player, item, count, components_snbt }
+                if player == "Tester"
+                && item == "minecraft:diamond_sword"
+                && *count == 1
+                && components_snbt.as_deref().is_some_and(|s| s.contains("Excalibur") && s.contains("sharpness"))
+        )),
+        "expected GiveWithComponents diamond_sword with Excalibur+sharpness SNBT, got {gui_actions:?}"
+    );
+    assert!(
+        gui_actions.iter().any(|a| matches!(
+            a,
+            Action::ScoreboardTeam { name, prefix_json, .. }
+                if name == "red" && prefix_json.contains("[RED]")
+        )),
+        "expected ScoreboardTeam(name=red, prefix=[RED]), got {gui_actions:?}"
+    );
+    assert!(host.wants_sync(SyncKind::InventoryClick));
+    assert!(host.sync_cancel(&Event::InventoryClickRich {
+        name: "Tester".into(),
+        window_id: 1,
+        slot: 13,
+        button: 0,
+        mode: 0,
+        item: "minecraft:diamond_sword".into(),
+        count: 1,
+        is_virtual: true,
+    }));
+    let click_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Message { player, text } if player == "Tester" && text.contains("GUI_CLICK_CANCELLED")))
+    });
+    assert!(
+        click_actions.iter().any(|a| matches!(
+            a,
+            Action::Message { player, text }
+                if player == "Tester" && text.contains("GUI_CLICK_CANCELLED slot=13")
+        )),
+        "expected GUI_CLICK_CANCELLED slot=13 message, got {click_actions:?}"
+    );
+
+    // 8d. Virtual GUI A -> B transition leaves top=guiB and fires InventoryCloseEvent(GuiA, OPEN_NEW)
+    host.post(Event::Command {
+        name: "Tester".into(),
+        line: "/moderncmd guiswitch".into(),
+    });
+    let switch_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Message { player, text } if player == "Tester" && text.starts_with("GUI_SWITCH")))
+    });
+    assert!(
+        switch_actions.iter().any(|a| matches!(
+            a,
+            Action::Message { player, text }
+                if player == "Tester" && text.contains("GUI_SWITCH topIsB=true closedTitle=GuiA reason=OPEN_NEW")
+        )),
+        "expected GUI_SWITCH topIsB=true closedTitle=GuiA reason=OPEN_NEW, got {switch_actions:?}"
     );
 
     host.shutdown();
