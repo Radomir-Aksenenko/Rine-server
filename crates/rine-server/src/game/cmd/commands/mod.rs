@@ -73,7 +73,6 @@ pub struct States {
     pub effect: effect::State,
     pub experience: experience::State,
     pub scoreboard: scoreboard::State,
-    pub cmdblock: crate::game::cmd::cmdblock::State,
     pub players: parking_lot::Mutex<Option<players::State>>,
     pub postfx: ahash::AHashMap<uuid::Uuid, Vec<String>>,
     pub waypoint: ahash::AHashMap<uuid::Uuid, WaypointIcon>,

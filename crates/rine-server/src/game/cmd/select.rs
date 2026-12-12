@@ -775,99 +775,8 @@ pub fn resolve_message(g: &Game, src: &Source, m: &MessageArg) -> CmdResult<Text
     Ok(out)
 }
 
-/// Decode an NBT text component (string, list, or compound).
-pub fn text_from_tag(t: &Tag) -> Text {
-    match t {
-        Tag::String(s) => Text::plain(s.clone()),
-        // heterogeneous-list wrapper {"": value}
-        Tag::Compound(f) if f.len() == 1 && f[0].0.is_empty() => text_from_tag(&f[0].1),
-        Tag::List(items) => {
-            let mut it = items.iter();
-            let Some(first) = it.next() else { return Text::empty() };
-            let mut base = text_from_tag(first);
-            for e in it {
-                base.extra.push(text_from_tag(e));
-            }
-            base
-        }
-        Tag::Compound(_) => {
-            let gs = |k: &str| match t.get(k) {
-                Some(Tag::String(s)) => Some(s.clone()),
-                _ => None,
-            };
-            let gb = |k: &str| match t.get(k) {
-                Some(Tag::Byte(b)) => Some(*b != 0),
-                _ => None,
-            };
-            let mut out = Text::empty();
-            if let Some(s) = gs("text") {
-                out.text = s;
-            } else if let Some(k) = gs("translate") {
-                let with = match t.get("with") {
-                    Some(Tag::List(l)) => l.iter().map(text_from_tag).collect(),
-                    _ => Vec::new(),
-                };
-                out.content = Content::Translate { key: k.into(), fallback: gs("fallback"), with };
-            } else if let Some(k) = gs("keybind") {
-                out.content = Content::Keybind(k);
-            } else {
-                // selector / score / nbt / object: kept raw until resolved
-                const STYLE: &[&str] = &[
-                    "color", "bold", "italic", "underlined", "strikethrough", "obfuscated", "font", "insertion", "shadow_color",
-                    "click_event", "hover_event", "extra", "type",
-                ];
-                if let Tag::Compound(fields) = t {
-                    let raw: Vec<(String, Tag)> = fields.iter().filter(|(k, _)| !STYLE.contains(&k.as_str())).cloned().collect();
-                    if !raw.is_empty() {
-                        out.content = Content::Raw(raw);
-                    }
-                }
-            }
-            out.color = gs("color").map(Into::into);
-            out.bold = gb("bold");
-            out.italic = gb("italic");
-            out.underlined = gb("underlined");
-            out.strikethrough = gb("strikethrough");
-            out.obfuscated = gb("obfuscated");
-            out.font = gs("font");
-            out.insertion = gs("insertion");
-            out.shadow_color = match t.get("shadow_color") {
-                Some(Tag::Int(v)) => Some(*v),
-                Some(Tag::List(items)) if items.len() == 4 => {
-                    let ch = |idx: usize| -> Option<u32> {
-                        let f = match &items[idx] {
-                            Tag::Float(v) => f64::from(*v),
-                            Tag::Double(v) => *v,
-                            Tag::Int(v) => f64::from(*v),
-                            Tag::Byte(v) => f64::from(*v),
-                            _ => return None,
-                        };
-                        Some((f.clamp(0.0, 1.0) * 255.0).floor() as u32 & 0xFF)
-                    };
-                    if let (Some(r), Some(g), Some(b), Some(a)) = (ch(0), ch(1), ch(2), ch(3)) {
-                        Some(((a << 24) | (r << 16) | (g << 8) | b) as i32)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            out.click = t.get("click_event").cloned().map(Box::new);
-            out.hover = t.get("hover_event").cloned().map(Box::new);
-            if let Some(Tag::List(l)) = t.get("extra") {
-                out.extra = l.iter().map(text_from_tag).collect();
-            }
-            out
-        }
-        Tag::Byte(v) => Text::plain(v.to_string()),
-        Tag::Short(v) => Text::plain(v.to_string()),
-        Tag::Int(v) => Text::plain(v.to_string()),
-        Tag::Long(v) => Text::plain(v.to_string()),
-        Tag::Float(v) => Text::plain(rine_command::error::java_float(*v)),
-        Tag::Double(v) => Text::plain(rine_command::error::java_double(*v)),
-        _ => Text::empty(),
-    }
-}
+/// Decode an NBT text component (defined in `source` so lower modules do not depend on `select`).
+pub use super::source::text_from_tag;
 
 const DEPTH_LIMIT: u32 = 100;
 
@@ -891,6 +800,7 @@ pub fn resolve_text(g: &Game, src: &Source, t: &Text, entity: Option<i32>, depth
         }
         Content::Text => Text::plain(t.text.clone()),
         Content::Keybind(k) => Text { content: Content::Keybind(k.clone()), ..Text::empty() },
+        Content::Primitive(p) => Text::primitive(*p),
     };
     for e in &t.extra {
         base.extra.push(resolve_text(g, src, e, entity, depth + 1)?);

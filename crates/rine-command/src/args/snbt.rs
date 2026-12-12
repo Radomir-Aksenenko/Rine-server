@@ -1687,99 +1687,82 @@ fn pretty(t: &Tag, depth: u32, out: &mut Vec<Text>) {
             out.push(Text::plain(inner).color("green"));
             out.push(Text::plain(q.to_string()));
         }
-        Tag::ByteArray(v) => {
-            array_open(out, "B");
-            for (i, b) in v.iter().take(128).enumerate() {
-                out.push(Text::plain(" "));
-                out.push(num(b.to_string()));
-                out.push(suffix("b"));
-                if i + 1 != v.len() {
-                    out.push(Text::plain(","));
-                }
-            }
-            if v.len() > 128 {
-                out.push(folded());
-            }
-            out.push(Text::plain("]"));
+        Tag::ByteArray(v) => pretty_array(out, "B", v.len(), v.iter().take(128).map(|b| (b.to_string(), Some("b")))),
+        Tag::IntArray(v) => pretty_array(out, "I", v.len(), v.iter().take(128).map(|x| (x.to_string(), None))),
+        Tag::LongArray(v) => pretty_array(out, "L", v.len(), v.iter().take(128).map(|x| (x.to_string(), Some("L")))),
+        Tag::List(l) if l.is_empty() => {
+            out.extend([Text::plain("["), Text::plain("]")]);
         }
-        Tag::IntArray(v) => {
-            array_open(out, "I");
-            for (i, x) in v.iter().take(128).enumerate() {
-                out.push(Text::plain(" "));
-                out.push(num(x.to_string()));
-                if i + 1 != v.len() {
-                    out.push(Text::plain(","));
-                }
-            }
-            if v.len() > 128 {
-                out.push(folded());
-            }
-            out.push(Text::plain("]"));
+        Tag::List(_) if depth >= 64 => {
+            out.extend([Text::plain("["), folded(), Text::plain("]")]);
         }
-        Tag::LongArray(v) => {
-            array_open(out, "L");
-            for (i, x) in v.iter().take(128).enumerate() {
-                out.push(Text::plain(" "));
-                out.push(num(x.to_string()));
-                out.push(suffix("L"));
-                if i + 1 != v.len() {
-                    out.push(Text::plain(","));
+        Tag::List(l) if !should_wrap_list_elements(l) => {
+            out.push(Text::plain("["));
+            for (i, e) in l.iter().enumerate() {
+                if i != 0 {
+                    out.extend([Text::plain(","), Text::plain(" ")]);
                 }
-            }
-            if v.len() > 128 {
-                out.push(folded());
+                pretty(e, depth + 1, out);
             }
             out.push(Text::plain("]"));
         }
         Tag::List(l) => {
-            if l.is_empty() {
-                out.push(Text::plain("[]"));
-            } else if depth >= 64 {
-                out.push(Text::plain("["));
-                out.push(folded());
-                out.push(Text::plain("]"));
-            } else {
-                out.push(Text::plain("["));
-                for (i, e) in l.iter().enumerate() {
-                    if i > 0 {
-                        out.push(Text::plain(", "));
-                    }
-                    pretty(e, depth + 1, out);
+            out.push(Text::plain("["));
+            for (i, e) in l.iter().take(128).enumerate() {
+                out.push(Text::plain(""));
+                pretty(e, depth + 1, out);
+                if i + 1 != l.len() {
+                    out.extend([Text::plain(","), Text::plain(" ")]);
                 }
-                out.push(Text::plain("]"));
             }
+            if l.len() > 128 {
+                out.extend([Text::plain(""), folded()]);
+            }
+            out.push(Text::plain("]"));
+        }
+        Tag::Compound(c) if c.is_empty() => {
+            out.extend([Text::plain("{"), Text::plain("}")]);
+        }
+        Tag::Compound(_) if depth >= 64 => {
+            out.extend([Text::plain("{"), folded(), Text::plain("}")]);
         }
         Tag::Compound(c) => {
-            if c.is_empty() {
-                out.push(Text::plain("{}"));
-            } else if depth >= 64 {
-                out.push(Text::plain("{"));
-                out.push(folded());
-                out.push(Text::plain("}"));
-            } else {
-                out.push(Text::plain("{"));
-                for (i, &j) in java_hash_order(c).iter().enumerate() {
-                    let (k, v) = &c[j];
-                    if i > 0 {
-                        out.push(Text::plain(", "));
-                    }
-                    out.push(pretty_key(k));
-                    out.push(Text::plain(":"));
-                    out.push(Text::plain(" "));
-                    pretty(v, depth + 1, out);
+            out.push(Text::plain("{"));
+            let order = java_hash_order(c);
+            for (i, &j) in order.iter().enumerate() {
+                let (k, v) = &c[j];
+                out.extend([Text::plain(""), pretty_key(k), Text::plain(":"), Text::plain(" ")]);
+                pretty(v, depth + 1, out);
+                if i + 1 != order.len() {
+                    out.extend([Text::plain(","), Text::plain(" ")]);
                 }
-                out.push(Text::plain("}"));
             }
+            out.push(Text::plain("}"));
         }
     }
 }
 
+fn should_wrap_list_elements(l: &[Tag]) -> bool {
+    l.len() < 8 && l.iter().any(|e| !matches!(e, Tag::Byte(_) | Tag::Short(_) | Tag::Int(_) | Tag::Long(_) | Tag::Float(_) | Tag::Double(_)))
+}
+
 pub use rine_protocol::nbt::java_hash_order;
 
-fn array_open(out: &mut Vec<Text>, prefix: &'static str) {
-    out.push(Text::plain("["));
-    out.push(suffix(prefix));
-    out.push(Text::plain(";"));
+fn pretty_array(out: &mut Vec<Text>, prefix: &'static str, total: usize, items: impl Iterator<Item = (String, Option<&'static str>)>) {
+    out.extend([Text::plain("["), suffix(prefix), Text::plain(";")]);
+    for (i, (val, suf)) in items.enumerate() {
+        out.extend([Text::plain(" "), num(val)]);
+        if let Some(s) = suf {
+            out.push(suffix(s));
+        }
+        if i + 1 != total {
+            out.push(Text::plain(","));
+        }
+    }
+    if total > 128 {
+        out.push(folded());
+    }
+    out.push(Text::plain("]"));
 }
 
 /// `handleEscapePretty`: plain `[A-Za-z0-9._+-]+` keys are aqua, others quoted.
@@ -1987,5 +1970,15 @@ mod tests {
         assert_eq!(to_pretty_text(&Tag::IntArray(vec![])).plain_string(), "[I;]");
         assert_eq!(to_pretty_text(&Tag::List(vec![Tag::Int(1), Tag::Int(2)])).plain_string(), "[1, 2]");
         assert_eq!(to_pretty_text(&Tag::Compound(vec![("a b".into(), Tag::Int(1))])).plain_string(), "{\"a b\": 1}");
+        assert_eq!(to_pretty_text(&Tag::List(vec![])).extra, vec![Text::plain("["), Text::plain("]")]);
+        assert_eq!(to_pretty_text(&Tag::Compound(vec![])).extra, vec![Text::plain("{"), Text::plain("}")]);
+        assert_eq!(
+            to_pretty_text(&Tag::List(vec![Tag::Int(1), Tag::Int(2)])).extra,
+            vec![Text::plain("["), Text::plain("1").color("gold"), Text::plain(","), Text::plain(" "), Text::plain("2").color("gold"), Text::plain("]")]
+        );
+        assert_eq!(
+            to_pretty_text(&Tag::Compound(vec![("a".into(), Tag::Int(1))])).extra,
+            vec![Text::plain("{"), Text::plain(""), Text::plain("a").color("aqua"), Text::plain(":"), Text::plain(" "), Text::plain("1").color("gold"), Text::plain("}")]
+        );
     }
 }

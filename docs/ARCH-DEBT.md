@@ -35,6 +35,7 @@ deslop-please --lang rust --update-allow .deslop-please.allow
 | Волна 1.5 (26.3 паритет) | 2026-12-03 | **71** (-5) | 5 | **3** (-1) | **50** (-2) | 6 | **3** (-1) | **4** (-1) |
 | Фаза 0.2 (стабилизация CI) | 2026-12-06 | **71** (0 новых) | 5 (24 модуля) | 3 (1657 эл.) | 50 | 6 | 3 | 4 |
 | Фаза 3.3 (Волна 2.1 redstone) | 2026-12-06 | **69** (-2) | **4** (-1) | 3 (1656 эл.) | 50 | 6 | 3 | **3** (-1) |
+| Волна 2.2 (`cmd` слои) | 2026-12-11 | **69** (6 -> 2 мод. в `cmd`) | 4 | 3 (1656 эл.) | 50 | 6 | 3 | 3 |
 
 ### Волна 1 (2026-11-29): базовые слои и чистые границы (-29 диагностик)
 
@@ -115,9 +116,12 @@ deslop-please --lang rust --update-allow .deslop-please.allow
           engine ───────────────────────────────────────────────────────▶ core
   ```
   Базовые типы (`Lvl`, `Rs`, `fl`, `prio`, `Moving`, `Scratch`, сигналы, очереди тиков/обновлений) и zero-cost статический трейт `EngineOps` вынесены в нижний слой `redstone::core`; `piston` и `rails` параметризованы по `E: EngineOps` (нулевой оверхед, точный ванильный порядок `CollectingNeighborUpdater` и `LevelTicks`). Одновременно `redstone/engine.rs` сократился с 3122 до 1979 строк (ниже порога 2000), `Game` tangle сузился с 1657 до 1656 элементов, `.deslop-please.allow` сужен (-2 записи).
-- **`module-cycle` в `rine_server::game::cmd` (`cmdblock, commands, exec, feedback, select, source`)**:
-  - `source` и `cmdblock` зависят от `exec::Callback`, а `exec` от `feedback`.
-  - План: вынести `Callback` и `Source` на базовый уровень `cmd`, оставить `exec` и `commands` верхним слоем.
+- **`module-cycle` в `rine_server::game::cmd` (`cmdblock, commands, exec, feedback, select, source`) — ЧАСТИЧНО ЗАКРЫТО (2026-12-11, 6 -> 2 модуля)**:
+  ```text
+  ДО:     {cmdblock, commands, exec, feedback, select, source} (6-модульный цикл)
+  ПОСЛЕ:  source ◀── cmdblock ◀── feedback ◀── exec ◀── {commands ◀──▶ select}
+  ```
+  `Callback`, `text_from_tag` и форматирование имён (`player_display_name`, `entity_names`, `display_name`) перенесены на базовый слой `cmd::source`; состояние `cmdblock::State` вынесено из `commands::States` в `Game::cmdblock`. Из цикла выведены 4 модуля (`source`, `cmdblock`, `feedback`, `exec`), остался только 2-модульный цикл `commands <-> select`. `.deslop-please.allow` сужен (`--update-allow`).
 
 ### Волна 3: `rine-worldgen` (циклы, tangle и утечки `Region`/`VegTable`)
 

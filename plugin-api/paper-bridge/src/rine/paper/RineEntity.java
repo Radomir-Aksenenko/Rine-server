@@ -6,14 +6,19 @@ import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Monster;
+import org.bukkit.entity.Pose;
 import org.bukkit.entity.Projectile;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.projectiles.ProjectileSource;
+import org.bukkit.util.BoundingBox;
 import org.bukkit.util.Vector;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Entity / LivingEntity / Monster / Projectile hierarchy proxy for Rine plugins.
@@ -57,6 +62,15 @@ public final class RineEntity {
     private double maxHealth = 20.0;
     private Vector velocity = new Vector(0, 0, 0);
     private boolean dead = false;
+    private boolean gravity = true;
+    private boolean invisible = false;
+    private boolean invulnerable = false;
+    private boolean silent = false;
+    private boolean persistent = true;
+    private String customName = null;
+    private boolean customNameVisible = false;
+    private Entity vehicle = null;
+    private final List<Entity> passengers = new CopyOnWriteArrayList<>();
     private ProjectileSource shooter;
     private final RinePersistentDataContainer pdc = new RinePersistentDataContainer();
     private final Entity bukkitEntity;
@@ -133,4 +147,84 @@ public final class RineEntity {
     public ProjectileSource getShooter() { return shooter; }
     public void setShooter(ProjectileSource source) { this.shooter = source; }
     public PersistentDataContainer getPersistentDataContainer() { return pdc.asBukkit(); }
+
+    public boolean hasGravity() { return gravity; }
+    public void setGravity(boolean gravity) {
+        this.gravity = gravity;
+        NativeBridge.pushAction(RineJson.action("set_entity_flags", "entity_id", entityId, "no_gravity", !gravity));
+    }
+    public boolean isInvisible() { return invisible; }
+    public void setInvisible(boolean invisible) {
+        this.invisible = invisible;
+        NativeBridge.pushAction(RineJson.action("set_entity_flags", "entity_id", entityId, "invisible", invisible));
+    }
+    public boolean isInvulnerable() { return invulnerable; }
+    public void setInvulnerable(boolean invulnerable) {
+        this.invulnerable = invulnerable;
+        NativeBridge.pushAction(RineJson.action("set_entity_flags", "entity_id", entityId, "invulnerable", invulnerable));
+    }
+    public boolean isSilent() { return silent; }
+    public void setSilent(boolean silent) {
+        this.silent = silent;
+        NativeBridge.pushAction(RineJson.action("set_entity_flags", "entity_id", entityId, "silent", silent));
+    }
+    public boolean isPersistent() { return persistent; }
+    public void setPersistent(boolean persistent) { this.persistent = persistent; }
+    public String getCustomName() { return customName; }
+    public void setCustomName(String name) {
+        this.customName = name;
+        NativeBridge.pushAction(RineJson.action("set_entity_flags", "entity_id", entityId,
+            "custom_name", name == null ? "" : name));
+    }
+    public boolean isCustomNameVisible() { return customNameVisible; }
+    public void setCustomNameVisible(boolean flag) {
+        this.customNameVisible = flag;
+        NativeBridge.pushAction(RineJson.action("set_entity_flags", "entity_id", entityId, "custom_name_visible", flag));
+    }
+    public Pose getPose() { return Pose.STANDING; }
+    public BoundingBox getBoundingBox() {
+        return new BoundingBox(x - 0.3, y, z - 0.3, x + 0.3, y + 1.8, z + 0.3);
+    }
+    public List<Entity> getPassengers() { return Collections.unmodifiableList(passengers); }
+    public boolean addPassenger(Entity passenger) {
+        if (passenger == null) return false;
+        passengers.add(passenger);
+        if (passenger instanceof org.bukkit.entity.Player pl) {
+            RinePlayer rp = RineServer.get().getOnlinePlayerImpl(pl.getName());
+            if (rp != null) rp.setVehicleInternal(bukkitEntity);
+        }
+        NativeBridge.pushAction(RineJson.action("add_passenger", "vehicle_id", entityId, "passenger_id", passenger.getEntityId()));
+        return true;
+    }
+    public boolean removePassenger(Entity passenger) {
+        if (passenger == null) return false;
+        passengers.remove(passenger);
+        if (passenger instanceof org.bukkit.entity.Player pl) {
+            RinePlayer rp = RineServer.get().getOnlinePlayerImpl(pl.getName());
+            if (rp != null && rp.getVehicle() == bukkitEntity) rp.setVehicleInternal(null);
+        }
+        NativeBridge.pushAction(RineJson.action("remove_passenger", "vehicle_id", entityId, "passenger_id", passenger.getEntityId()));
+        return true;
+    }
+    public boolean eject() {
+        if (passengers.isEmpty()) return false;
+        for (Entity p : passengers) {
+            if (p instanceof org.bukkit.entity.Player pl) {
+                RinePlayer rp = RineServer.get().getOnlinePlayerImpl(pl.getName());
+                if (rp != null && rp.getVehicle() == bukkitEntity) rp.setVehicleInternal(null);
+            }
+        }
+        passengers.clear();
+        NativeBridge.pushAction(RineJson.action("eject_passengers", "entity_id", entityId));
+        return true;
+    }
+    public boolean isInsideVehicle() { return vehicle != null; }
+    public Entity getVehicle() { return vehicle; }
+    public boolean leaveVehicle() {
+        if (vehicle == null) return false;
+        int vid = vehicle.getEntityId();
+        vehicle = null;
+        NativeBridge.pushAction(RineJson.action("remove_passenger", "vehicle_id", vid, "passenger_id", entityId));
+        return true;
+    }
 }

@@ -56,6 +56,18 @@ public final class PaperDemoPlugin extends JavaPlugin implements Listener, Comma
         }
         // Vault-style ServicesManager registration
         getServer().getServicesManager().register(DemoEconomy.class, name -> 500, this, ServicePriority.Normal);
+        // VoiceChat / Bungee Messenger channel registration
+        getServer().getMessenger().registerOutgoingPluginChannel(this, "voicechat:secret");
+        getServer().getMessenger().registerIncomingPluginChannel(this, "voicechat:secret", (channel, player, msg) -> {
+            player.sendPluginMessage(this, channel, msg);
+        });
+    }
+
+    @EventHandler
+    public void onSneak(org.bukkit.event.player.PlayerToggleSneakEvent event) {
+        if (event.isSneaking() && event.getPlayer().isInsideVehicle()) {
+            event.getPlayer().leaveVehicle();
+        }
     }
 
     @EventHandler
@@ -152,9 +164,18 @@ public final class PaperDemoPlugin extends JavaPlugin implements Listener, Comma
                 && snap != null && "world".equals(snap.getWorldName());
             boolean entOk = w.spawnEntity(new Location(w, 1, 64, 1), EntityType.ZOMBIE) instanceof Monster
                 && w.spawnEntity(new Location(w, 1, 64, 1), EntityType.ARROW) instanceof Projectile;
+            org.bukkit.entity.Entity seat = w.spawnEntity(new Location(w, 2, 64, 2), EntityType.ARMOR_STAND);
+            seat.setGravity(false);
+            seat.setInvisible(true);
+            seat.addPassenger(p);
+            boolean gsitOk = seat.getEntityId() < 0
+                && bd instanceof org.bukkit.block.data.type.Stairs st
+                && st.getFacing() == org.bukkit.block.BlockFace.NORTH
+                && p.isInsideVehicle()
+                && Bukkit.getVersion().contains("(MC: 26.3)");
             boolean ok5b = off != null && !off.isOnline() && vip
                 && bd.getMaterial() == Material.OAK_STAIRS
-                && "gold".equals(pdcVal) && invOk && sbOk && worldOk && entOk;
+                && "gold".equals(pdcVal) && invOk && sbOk && worldOk && entOk && gsitOk;
             p.sendMessage(Component.text("Balance=" + bal + ", Block=" + b.getType().name() + ", API5B=" + ok5b));
         }
         getServer().getScheduler().runTaskLater(this, () ->

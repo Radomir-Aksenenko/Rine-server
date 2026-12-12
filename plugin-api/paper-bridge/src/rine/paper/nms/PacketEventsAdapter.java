@@ -7,6 +7,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
+import rine.paper.NativeBridge;
 
 /**
  * Clean PacketEvents-compatible Netty interception adapter over `RineNettyChannel`.
@@ -43,8 +44,24 @@ public final class PacketEventsAdapter {
     }
 
     public static boolean attach(Player player, String handlerName, PacketListener listener) {
+        return attachFiltered(player, handlerName, null, null, listener);
+    }
+
+    /**
+     * Attaches a `PacketListener` with optional Rust-side packet-ID filters (`inboundIds`, `outboundIds`).
+     * Non-matching packet IDs bypass JNI completely in Rust at zero overhead.
+     */
+    public static boolean attachFiltered(
+        Player player,
+        String handlerName,
+        int[] inboundIds,
+        int[] outboundIds,
+        PacketListener listener
+    ) {
         RineNettyChannel ch = channelOf(player);
         if (ch == null || listener == null || handlerName == null) return false;
+        if (inboundIds != null) NativeBridge.setPacketInterceptIds(false, inboundIds);
+        if (outboundIds != null) NativeBridge.setPacketInterceptIds(true, outboundIds);
         if (ch.pipeline().get(handlerName) != null) {
             ch.pipeline().remove(handlerName);
         }
@@ -80,7 +97,13 @@ public final class PacketEventsAdapter {
         RineNettyChannel ch = channelOf(player);
         if (ch == null || handlerName == null || ch.pipeline().get(handlerName) == null) return false;
         ch.pipeline().remove(handlerName);
+        NativeBridge.setPacketInterceptIds(false, null);
+        NativeBridge.setPacketInterceptIds(true, null);
         return true;
+    }
+
+    public static void setFilterIds(boolean outbound, int[] packetIds) {
+        NativeBridge.setPacketInterceptIds(outbound, packetIds);
     }
 
     private static RineNettyChannel channelOf(Player player) {

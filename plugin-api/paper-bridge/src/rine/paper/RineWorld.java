@@ -199,11 +199,86 @@ public final class RineWorld {
     }
 
     public Entity spawnEntity(Location loc, EntityType type) {
+        int eid = NativeBridge.allocEntityId();
         String et = "minecraft:" + type.name().toLowerCase();
         NativeBridge.pushAction(RineJson.action("spawn_entity",
-            "entity_type", et, "dim", dimKey, "x", loc.getX(), "y", loc.getY(), "z", loc.getZ()));
-        return RineEntity.create(this, 0, et, loc.getX(), loc.getY(), loc.getZ());
+            "entity_id", eid, "entity_type", et, "dim", dimKey, "x", loc.getX(), "y", loc.getY(), "z", loc.getZ()));
+        return RineEntity.create(this, eid, et, loc.getX(), loc.getY(), loc.getZ());
     }
+
+    @SuppressWarnings("unchecked")
+    public <T extends Entity> T spawn(Location loc, Class<T> clazz) {
+        return spawn(loc, clazz, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T extends Entity> T spawn(Location loc, Class<T> clazz, java.util.function.Consumer<? super T> function) {
+        EntityType et = EntityType.ARMOR_STAND;
+        if (clazz != null) {
+            for (EntityType candidate : EntityType.values()) {
+                if (candidate.getEntityClass() != null && clazz.isAssignableFrom(candidate.getEntityClass())) {
+                    et = candidate;
+                    break;
+                }
+            }
+        }
+        Entity spawned = spawnEntity(loc, et);
+        T typed = (clazz != null && clazz.isInstance(spawned))
+            ? clazz.cast(spawned)
+            : (clazz != null ? Proxies.implement(clazz, spawned) : (T) spawned);
+        if (function != null) function.accept(typed);
+        return typed;
+    }
+
+    public java.util.List<org.bukkit.entity.Player> getPlayers() {
+        java.util.List<org.bukkit.entity.Player> out = new java.util.ArrayList<>();
+        for (org.bukkit.entity.Player p : RineServer.get().getOnlinePlayers()) {
+            if (p.getWorld() == bukkitWorld) out.add(p);
+        }
+        return out;
+    }
+
+    public java.util.Collection<Entity> getNearbyEntities(Location loc, double dx, double dy, double dz) {
+        double r = Math.max(dx, Math.max(dy, dz));
+        JsonObject res = RineJson.parseObject(NativeBridge.querySync(
+            RineJson.query("entities_in_radius", "dim", dimKey, "x", loc.getX(), "y", loc.getY(), "z", loc.getZ(), "radius", r)));
+        java.util.List<Entity> out = new java.util.ArrayList<>();
+        if (res.has("entities") && res.get("entities").isJsonArray()) {
+            for (com.google.gson.JsonElement el : res.getAsJsonArray("entities")) {
+                if (!el.isJsonObject()) continue;
+                JsonObject eo = el.getAsJsonObject();
+                int eid = eo.has("entity_id") ? eo.get("entity_id").getAsInt() : 0;
+                String et = eo.has("entity_type") ? eo.get("entity_type").getAsString() : "minecraft:pig";
+                com.google.gson.JsonArray pos = eo.getAsJsonArray("pos");
+                double ex = pos != null && pos.size() >= 3 ? pos.get(0).getAsDouble() : loc.getX();
+                double ey = pos != null && pos.size() >= 3 ? pos.get(1).getAsDouble() : loc.getY();
+                double ez = pos != null && pos.size() >= 3 ? pos.get(2).getAsDouble() : loc.getZ();
+                out.add(RineEntity.create(this, eid, et, ex, ey, ez));
+            }
+        }
+        return out;
+    }
+
+    public void playSound(Location loc, org.bukkit.Sound sound, float volume, float pitch) {
+        if (loc == null || sound == null) return;
+        playSound(loc, sound.getKey().toString(), volume, pitch);
+    }
+
+    public void playSound(Location loc, String sound, float volume, float pitch) {
+        if (loc == null || sound == null) return;
+        NativeBridge.pushAction(RineJson.action("play_sound",
+            "dim", dimKey, "sound", sound, "x", loc.getX(), "y", loc.getY(), "z", loc.getZ(), "volume", volume, "pitch", pitch));
+    }
+
+    public void spawnParticle(org.bukkit.Particle particle, Location loc, int count, double dx, double dy, double dz, double speed) {
+        if (particle == null || loc == null) return;
+        NativeBridge.pushAction(RineJson.action("spawn_particle",
+            "dim", dimKey, "particle", "minecraft:" + particle.name().toLowerCase(),
+            "x", loc.getX(), "y", loc.getY(), "z", loc.getZ(),
+            "count", count, "dx", (float) dx, "dy", (float) dy, "dz", (float) dz, "speed", (float) speed));
+    }
+
+    public org.bukkit.Difficulty getDifficulty() { return org.bukkit.Difficulty.NORMAL; }
 
     public static Material materialFromState(String state) {
         if (state == null || state.isEmpty()) return Material.AIR;

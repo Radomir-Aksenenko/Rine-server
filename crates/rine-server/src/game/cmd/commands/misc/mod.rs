@@ -53,8 +53,8 @@ pub fn brackets(t: Text) -> Text {
     Text::tr("chat.square_brackets", vec![t])
 }
 
-/// Number as a text argument.
-pub fn lit(v: impl ToString) -> Text {
+/// Argument for `Text::tr` (`TranslatableContents.with`).
+pub fn lit(v: impl rine_protocol::text::IntoTextArg) -> Text {
     rine_command::error::lit(v)
 }
 

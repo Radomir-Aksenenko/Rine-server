@@ -58,6 +58,16 @@ struct PluginSnapshot {
     tps: f32,
     mspt: f32,
     max_players: usize,
+    online_mode: bool,
+    port: u16,
+    motd: String,
+    pdc: AHashMap<String, AHashMap<String, String>>,
+    eid_aliases: AHashMap<i32, i32>,
+}
+
+#[inline]
+fn resolve_eid(id: i32) -> i32 {
+    if id < 0 { shared_snapshot().read().eid_aliases.get(&id).copied().unwrap_or(id) } else { id }
 }
 
 fn shared_snapshot() -> &'static Arc<parking_lot::RwLock<PluginSnapshot>> {
@@ -86,8 +96,17 @@ fn sync_snapshot_parts(
     tps: f32,
     mspt: f32,
     max_players: usize,
+    online_mode: bool,
+    port: u16,
+    motd: &str,
 ) {
     let mut snap = shared_snapshot().write();
+    snap.online_mode = online_mode;
+    snap.port = port;
+    if snap.motd != motd {
+        snap.motd.clear();
+        snap.motd.push_str(motd);
+    }
     for (di, w) in worlds.iter().enumerate() {
         let map = &mut snap.worlds[di];
         if map.len() > w.chunks.len() {
@@ -230,6 +249,7 @@ fn query_from_snapshot(snap: &PluginSnapshot, q: Query) -> QueryResult {
                 return QueryResult::NotFound;
             };
             QueryResult::Player {
+                eid: p.eid,
                 name: p.name.clone(),
                 uuid: p.uuid.clone(),
                 dim: p.dim.key().to_string(),
@@ -303,6 +323,17 @@ fn query_from_snapshot(snap: &PluginSnapshot, q: Query) -> QueryResult {
             max_players: snap.max_players,
             tick: snap.tick,
         },
+        Query::ServerInfo => QueryResult::ServerInfo {
+            online_mode: snap.online_mode,
+            port: snap.port,
+            motd: snap.motd.clone(),
+            max_players: snap.max_players,
+            tps: snap.tps,
+            mspt: snap.mspt,
+        },
+        Query::GetPdc { scope } => QueryResult::Pdc {
+            entries: snap.pdc.get(&scope).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default(),
+        },
     }
 }
 
@@ -346,6 +377,18 @@ pub fn start(dir: &str) -> Option<PluginHost> {
     }
 }
 
+#[inline]
+fn peek_packet_id(raw: &[u8]) -> Option<u32> {
+    let mut v = 0u32;
+    let mut shift = 0u32;
+    for &b in raw.iter().take(5) {
+        v |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 { return Some(v); }
+        shift += 7;
+    }
+    None
+}
+
 /// Zero-overhead inbound Netty packet interceptor. Returns `Allow` without JNI when inactive.
 #[inline]
 pub fn intercept_inbound(
@@ -358,6 +401,11 @@ pub fn intercept_inbound(
     };
     if !h.wants_inbound_packets() {
         return rine_plugin::PacketInterceptResult::Allow;
+    }
+    if let Some(pid) = peek_packet_id(raw) {
+        if !h.wants_inbound_packet_id(pid) {
+            return rine_plugin::PacketInterceptResult::Allow;
+        }
     }
     h.intercept_packet(player_name, rine_plugin::PacketDirection::Inbound, raw)
 }
@@ -390,18 +438,21 @@ pub fn intercept_outbound_frames(
     for frame in frames.drain(..) {
         decoder.feed(&frame);
         match decoder.next() {
-            Ok(Some(raw)) => match h.intercept_packet(
-                player_name,
-                rine_plugin::PacketDirection::Outbound,
-                &raw,
-            ) {
-                rine_plugin::PacketInterceptResult::Allow => kept.push(frame),
-                rine_plugin::PacketInterceptResult::Cancel => {}
-                rine_plugin::PacketInterceptResult::Replace(modified) => {
-                    let bm = bytes::BytesMut::from(&modified[..]);
-                    kept.push(crate::out::frame(bm));
+            Ok(Some(raw)) => {
+                if let Some(pid) = peek_packet_id(&raw) {
+                    if !h.wants_outbound_packet_id(pid) {
+                        kept.push(frame);
+                        continue;
+                    }
                 }
-            },
+                match h.intercept_packet(player_name, rine_plugin::PacketDirection::Outbound, &raw) {
+                    rine_plugin::PacketInterceptResult::Allow => kept.push(frame),
+                    rine_plugin::PacketInterceptResult::Cancel => {}
+                    rine_plugin::PacketInterceptResult::Replace(modified) => {
+                        kept.push(crate::out::frame(bytes::BytesMut::from(&modified[..])));
+                    }
+                }
+            }
             _ => kept.push(frame),
         }
     }
@@ -510,6 +561,7 @@ pub fn query(g: &Game, q: Query) -> QueryResult {
                     .unwrap_or_else(|| "minecraft:air".to_string())
             };
             QueryResult::Player {
+                eid: p.eid,
                 name: p.name.clone(),
                 uuid: p.uuid.to_string(),
                 dim: p.dim.key().to_string(),
@@ -637,6 +689,15 @@ pub fn query(g: &Game, q: Query) -> QueryResult {
                 });
             QueryResult::Biome { name }
         }
+        Query::ServerInfo => QueryResult::ServerInfo {
+            online_mode: g.shared.config.online_mode,
+            port: g.shared.config.bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(25565),
+            motd: g.shared.config.motd.clone(),
+            max_players: g.shared.config.max_players as usize,
+            tps: g.tps as f32,
+            mspt: g.mspt as f32,
+        },
+        Query::GetPdc { scope } => query_from_snapshot(&shared_snapshot().read(), Query::GetPdc { scope }),
     }
 }
 
@@ -658,6 +719,9 @@ pub fn tick(g: &mut Game) {
         g.tps as f32,
         g.mspt as f32,
         g.shared.config.max_players as usize,
+        g.shared.config.online_mode,
+        g.shared.config.bind.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(25565),
+        &g.shared.config.motd,
     );
     let actions = match &g.plugins {
         Some(h) => {
@@ -747,6 +811,7 @@ pub fn apply_action(g: &mut Game, a: Action) {
             super::cmd::console_command(g, line.trim_start_matches('/'));
         }
         Action::DamageEntity { entity_id, amount, cause } => {
+            let entity_id = resolve_eid(entity_id);
             let short_cause = cause.strip_prefix("minecraft:").unwrap_or(&cause);
             if let Some(&slot) = g.by_eid.get(&entity_id) {
                 super::interact::damage(g, slot, amount, short_cause);
@@ -782,14 +847,18 @@ pub fn apply_action(g: &mut Game, a: Action) {
                 super::track::sound_near_dim(g, d, &sound, 0, [x, y, z], volume, pitch, None);
             }
         }
-        Action::SpawnEntity { entity_type, dim, x, y, z, nbt_snbt } => {
+        Action::SpawnEntity { entity_id, entity_type, dim, x, y, z, nbt_snbt } => {
             let mut src = super::cmd::source::Source::console(g);
             src.dim = parse_dim(&dim).key();
             let nbt = nbt_snbt
                 .as_deref()
                 .and_then(|s| rine_command::args::snbt::parse_compound(&mut rine_command::Reader::new(s)).ok())
                 .unwrap_or_else(rine_protocol::nbt::Tag::compound);
-            let _ = super::cmd::commands::summon::create_entity(g, &src, &entity_type, [x, y, z], &nbt, false);
+            if let Ok(real_eid) = super::cmd::commands::summon::create_entity(g, &src, &entity_type, [x, y, z], &nbt, false) {
+                if let Some(virt_id) = entity_id {
+                    if virt_id < 0 { shared_snapshot().write().eid_aliases.insert(virt_id, real_eid); }
+                }
+            }
         }
         Action::SetScore { holder, objective, score } => {
             if super::cmd::commands::scoreboard::objective_exists(g, &objective) {
@@ -856,6 +925,7 @@ pub fn apply_action(g: &mut Game, a: Action) {
                 if slot < p.inv.slots.len() {
                     if let Some(def) = rine_data::get().items.by_name(&item) {
                         p.inv.slots[slot] = Stack::new(def.id, count.clamp(0, 64));
+                        let pkt = p.inventory_packet(); p.send(pkt);
                     }
                 }
             }
@@ -891,11 +961,12 @@ pub fn apply_action(g: &mut Game, a: Action) {
             }
         }
         Action::RemoveEntity { entity_id } => {
-            if let Some(e) = g.entities.get_mut(entity_id) {
-                e.removed = true;
-            }
+            let real_id = resolve_eid(entity_id);
+            if entity_id < 0 { shared_snapshot().write().eid_aliases.remove(&entity_id); }
+            if let Some(e) = g.entities.get_mut(real_id) { e.removed = true; }
         }
         Action::SetEntityVelocity { entity_id, vx, vy, vz } => {
+            let entity_id = resolve_eid(entity_id);
             if let Some(&slot) = g.by_eid.get(&entity_id) {
                 if let Some(p) = g.player(slot) {
                     p.send(crate::out::entity_motion(entity_id, vx, vy, vz));
@@ -1019,7 +1090,137 @@ pub fn apply_action(g: &mut Game, a: Action) {
             };
             resend_chunk_to_viewers(w, &mut g.players, d, rine_world::ChunkPos::new(cx, cz));
         }
+        Action::AddPassenger { vehicle_id, passenger_id } => {
+            let (vid, pid) = (resolve_eid(vehicle_id), resolve_eid(passenger_id));
+            if vid != pid {
+                let plist = { let v = g.entities.passengers.entry(vid).or_default(); if !v.contains(&pid) { v.push(pid); } v.clone() };
+                if let Some(e) = g.entities.get_mut(pid) { e.vehicle_eid = vid; }
+                broadcast_passengers(&mut g.players, vid, &plist);
+            }
+        }
+        Action::RemovePassenger { vehicle_id, passenger_id } => {
+            let (vid, pid) = (resolve_eid(vehicle_id), resolve_eid(passenger_id));
+            if let Some(plist) = g.entities.passengers.get_mut(&vid).map(|v| { v.retain(|&id| id != pid); v.clone() }) {
+                if let Some(e) = g.entities.get_mut(pid) { e.vehicle_eid = 0; }
+                broadcast_passengers(&mut g.players, vid, &plist);
+            }
+        }
+        Action::EjectPassengers { entity_id } => {
+            let eid = resolve_eid(entity_id);
+            if let Some(plist) = g.entities.passengers.remove(&eid) {
+                for &pe in &plist { if let Some(e) = g.entities.get_mut(pe) { e.vehicle_eid = 0; } }
+                broadcast_passengers(&mut g.players, eid, &[]);
+            }
+        }
+        Action::SetEntityFlags { entity_id, no_gravity, invisible, invulnerable: _, silent, custom_name, custom_name_visible } => {
+            let entity_id = resolve_eid(entity_id);
+            if let Some(e) = g.entities.get_mut(entity_id) {
+                if let Some(ng) = no_gravity { e.no_gravity = ng; }
+                let mut m = crate::out::Meta::new(entity_id);
+                if let Some(inv) = invisible { m = m.byte(0, if inv { 0x20 } else { 0 }); }
+                if let Some(cn) = custom_name {
+                    let t = (!cn.is_empty()).then(|| parse_component_text(&cn));
+                    m = m.opt_text(2, t.as_ref());
+                }
+                if let Some(cnv) = custom_name_visible { m = m.boolean(3, cnv); }
+                if let Some(s) = silent { m = m.boolean(4, s); }
+                if let Some(ng) = no_gravity { m = m.boolean(5, ng); }
+                let frame = crate::out::frame(m.finish());
+                let dim = e.dim;
+                for p in g.players.iter_mut().flatten() { if p.dim == dim { p.send_frame(frame.clone()); } }
+            }
+        }
+        Action::SendBlockChange { player, x, y, z, block } => {
+            if let Some(st) = rine_data::get().blocks.parse_state(&block) {
+                if let Some(s) = g.find_player(&player) {
+                    if let Some(p) = g.player(s) { p.send(crate::out::block_update(rine_protocol::BlockPos::new(x, y, z), st)); }
+                }
+            }
+        }
+        Action::SpawnParticle { player, dim, particle, x, y, z, count, dx, dy, dz, speed } => {
+            let pid = rine_data::get().registries.synced("minecraft:particle_type").id(&particle).unwrap_or(0);
+            let frame = crate::out::frame(crate::out::level_particles(pid, false, [x, y, z], [dx, dy, dz], speed, count.max(0)));
+            if let Some(pn) = player {
+                if let Some(s) = g.find_player(&pn) { if let Some(p) = g.player(s) { p.send_frame(frame); } }
+            } else {
+                let d = parse_dim(&dim);
+                for p in g.players.iter_mut().flatten() { if p.dim == d { p.send_frame(frame.clone()); } }
+            }
+        }
+        Action::ScoreboardObjective { player, name, mode, display_json, display_slot } => {
+            let disp = parse_component_text(&display_json);
+            let obj_frame = crate::out::frame(packet(rine_protocol::ids::play::C_SET_OBJECTIVE, |b| {
+                b.w_str(&name); b.w_u8(mode);
+                if mode == 0 || mode == 2 { crate::out::write_text(b, &disp); b.w_varint(0); b.w_bool(false); }
+            }));
+            let slot_frame = display_slot.map(|sl| crate::out::frame(packet(rine_protocol::ids::play::C_SET_DISPLAY_OBJECTIVE, |b| {
+                b.w_varint(sl); b.w_str(if mode == 1 { "" } else { &name });
+            })));
+            if let Some(pn) = player {
+                if let Some(s) = g.find_player(&pn) {
+                    if let Some(p) = g.player(s) {
+                        p.send_frame(obj_frame);
+                        if let Some(sf) = slot_frame { p.send_frame(sf); }
+                    }
+                }
+            } else {
+                for p in g.players.iter_mut().flatten() {
+                    p.send_frame(obj_frame.clone());
+                    if let Some(ref sf) = slot_frame { p.send_frame(sf.clone()); }
+                }
+            }
+        }
+        Action::ScoreboardScore { player, holder, objective, score } => {
+            let frame = match score {
+                Some(v) => crate::out::frame(packet(rine_protocol::ids::play::C_SET_SCORE, |b| {
+                    b.w_str(&holder); b.w_str(&objective); b.w_varint(v); b.w_bool(false); b.w_bool(false);
+                })),
+                None => crate::out::frame(packet(rine_protocol::ids::play::C_RESET_SCORE, |b| {
+                    b.w_str(&holder); b.w_bool(true); b.w_str(&objective);
+                })),
+            };
+            if let Some(pn) = player {
+                if let Some(s) = g.find_player(&pn) { if let Some(p) = g.player(s) { p.send_frame(frame); } }
+            } else {
+                for p in g.players.iter_mut().flatten() { p.send_frame(frame.clone()); }
+            }
+        }
+        Action::SetInventorySlotComponents { player, slot, item, count, components_snbt } => {
+            if let Some(p) = g.players.iter_mut().flatten().find(|p| p.name.eq_ignore_ascii_case(&player)) {
+                if slot < p.inv.slots.len() {
+                    let spec = match components_snbt.as_deref() {
+                        Some(c) if !c.is_empty() => format!("{item}[{c}]"),
+                        _ => item.clone(),
+                    };
+                    if let Ok(parsed) = rine_command::args::item::parse_item_stack(&mut rine_command::Reader::new(&spec)) {
+                        if let Some(id) = super::items::id(&parsed.item) {
+                            let (dmg, patch) = crate::components::patch_from_cmd_args(&parsed.components).unwrap_or((0, None));
+                            p.inv.slots[slot] = Stack::with_patch(id, count.clamp(0, 64), dmg, patch);
+                            let pkt = p.inventory_packet(); p.send(pkt);
+                        }
+                    } else if let Some(def) = rine_data::get().items.by_name(&item) {
+                        p.inv.slots[slot] = Stack::new(def.id, count.clamp(0, 64));
+                        let pkt = p.inventory_packet(); p.send(pkt);
+                    }
+                }
+            }
+        }
+        Action::SetPdcEntry { scope, key, value } => {
+            let mut snap = shared_snapshot().write();
+            match value {
+                Some(v) => { snap.pdc.entry(scope).or_default().insert(key, v); }
+                None => { if let Some(m) = snap.pdc.get_mut(&scope) { m.remove(&key); } }
+            }
+        }
     }
+}
+
+fn broadcast_passengers(players: &mut [Option<super::player::Player>], vid: i32, plist: &[i32]) {
+    let frame = crate::out::frame(packet(rine_protocol::ids::play::C_SET_PASSENGERS, |b| {
+        b.w_varint(vid); b.w_varint(plist.len() as i32);
+        for &pe in plist { b.w_varint(pe); }
+    }));
+    for p in players.iter_mut().flatten() { p.send_frame(frame.clone()); }
 }
 
 fn bossbar_uuid_from_id(id: &str) -> u128 {
@@ -1576,16 +1777,22 @@ pub fn emit_inventory_open(plugins: Option<&PluginHost>, name: &str, title: &str
 /// Emits [`Event::InventoryClose`].
 #[inline]
 pub fn emit_inventory_close(plugins: Option<&PluginHost>, name: &str, title: &str) {
-    if plugins.is_none() {
-        return;
-    }
-    post_host(
-        plugins,
-        Event::InventoryClose {
-            name: name.to_string(),
-            title: title.to_string(),
-        },
-    );
+    if plugins.is_none() { return; }
+    post_host(plugins, Event::InventoryClose { name: name.to_string(), title: title.to_string() });
+}
+
+/// Emits [`Event::PluginMessage`] for inbound `S_CUSTOM_PAYLOAD`.
+#[inline]
+pub fn emit_plugin_message(plugins: Option<&PluginHost>, player: &str, channel: &str, data: &[u8]) {
+    if plugins.is_none() { return; }
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    post_host(plugins, Event::PluginMessage { player: player.to_string(), channel: channel.to_string(), payload_b64 });
+}
+
+/// Emits [`Event::PlayerToggleSneak`].
+#[inline]
+pub fn emit_player_toggle_sneak(plugins: Option<&PluginHost>, name: &str, sneaking: bool) -> bool {
+    check_host(plugins, SyncKind::PlayerToggleSneak, Event::PlayerToggleSneak { name: name.to_string(), sneaking })
 }
 
 #[cfg(test)]
@@ -1633,6 +1840,9 @@ mod tests {
             20.0,
             1.0,
             100,
+            true,
+            25565,
+            "Test MOTD",
         );
         let snap = shared_snapshot().read();
         assert_eq!(

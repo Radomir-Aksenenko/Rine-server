@@ -4,10 +4,12 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scheduler.BukkitTask;
 
-import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -81,19 +83,69 @@ public final class RineScheduler {
         long d = Math.max(0L, delay);
         TaskEntry entry = new TaskEntry(id, plugin, task, true, currentTick + d, -1L);
         syncTasks.add(entry);
-        // Also schedule a wall-clock fallback so tests without ServerTick events still run tasks promptly.
-        asyncPool.schedule(() -> {
-            if (!entry.cancelled) {
-                entry.cancelled = true;
-                syncTasks.remove(entry);
-                try {
-                    task.run();
-                } catch (Throwable t) {
-                    rine.api.Log.error("scheduled task " + id + " threw", t);
+        // Wall-clock fallback ONLY when no ServerTick loop is driving tick() (e.g. headless unit tests).
+        // When the server tick loop is active (currentTick > 0), sync tasks run strictly on the sync thread.
+        if (currentTick == 0) {
+            asyncPool.schedule(() -> {
+                if (currentTick == 0 && !entry.cancelled) {
+                    entry.cancelled = true;
+                    syncTasks.remove(entry);
+                    try {
+                        task.run();
+                    } catch (Throwable t) {
+                        rine.api.Log.error("scheduled task " + id + " threw", t);
+                    }
                 }
-            }
-        }, Math.max(1L, d) * 50L, TimeUnit.MILLISECONDS);
+            }, Math.max(1L, d) * 50L, TimeUnit.MILLISECONDS);
+        }
         return wrapTask(entry);
+    }
+
+    public int scheduleSyncDelayedTask(Plugin plugin, Runnable task) {
+        return runTask(plugin, task).getTaskId();
+    }
+
+    public int scheduleSyncDelayedTask(Plugin plugin, Runnable task, long delay) {
+        return runTaskLater(plugin, task, delay).getTaskId();
+    }
+
+    public int scheduleSyncRepeatingTask(Plugin plugin, Runnable task, long delay, long period) {
+        return runTaskTimer(plugin, task, delay, period).getTaskId();
+    }
+
+    public int scheduleAsyncDelayedTask(Plugin plugin, Runnable task) {
+        return runTaskAsynchronously(plugin, task).getTaskId();
+    }
+
+    public int scheduleAsyncDelayedTask(Plugin plugin, Runnable task, long delay) {
+        return runTaskLaterAsynchronously(plugin, task, delay).getTaskId();
+    }
+
+    public int scheduleAsyncRepeatingTask(Plugin plugin, Runnable task, long delay, long period) {
+        return runTaskTimerAsynchronously(plugin, task, delay, period).getTaskId();
+    }
+
+    public <T> Future<T> callSyncMethod(Plugin plugin, Callable<T> task) {
+        CompletableFuture<T> fut = new CompletableFuture<>();
+        runTask(plugin, () -> {
+            try {
+                fut.complete(task.call());
+            } catch (Throwable t) {
+                fut.completeExceptionally(t);
+            }
+        });
+        return fut;
+    }
+
+    public boolean isQueued(int taskId) {
+        for (TaskEntry e : syncTasks) {
+            if (e.id == taskId && !e.cancelled) return true;
+        }
+        return false;
+    }
+
+    public boolean isCurrentlyRunning(int taskId) {
+        return false;
     }
 
     public BukkitTask runTaskTimer(Plugin plugin, Runnable task, long delay, long period) {

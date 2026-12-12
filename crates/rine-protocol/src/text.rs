@@ -9,11 +9,82 @@ use crate::buf::Writer;
 use crate::nbt::{self, Tag};
 use std::borrow::Cow;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PrimitiveArg {
+    Bool(bool),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+}
+
+impl PrimitiveArg {
+    #[inline]
+    fn tag_id(self) -> u8 {
+        match self {
+            Self::Bool(_) => nbt::BYTE,
+            Self::Int(_) => nbt::INT,
+            Self::Long(_) => nbt::LONG,
+            Self::Float(_) => nbt::FLOAT,
+            Self::Double(_) => nbt::DOUBLE,
+        }
+    }
+
+    #[inline]
+    fn to_nbt(self) -> Tag {
+        match self {
+            Self::Bool(v) => Tag::Byte(i8::from(v)),
+            Self::Int(v) => Tag::Int(v),
+            Self::Long(v) => Tag::Long(v),
+            Self::Float(v) => Tag::Float(v),
+            Self::Double(v) => Tag::Double(v),
+        }
+    }
+
+    #[inline]
+    fn write_payload<W: Writer + ?Sized>(self, w: &mut W) {
+        match self {
+            Self::Bool(v) => w.w_i8(i8::from(v)),
+            Self::Int(v) => w.w_i32(v),
+            Self::Long(v) => w.w_i64(v),
+            Self::Float(v) => w.w_f32(v),
+            Self::Double(v) => w.w_f64(v),
+        }
+    }
+
+    pub fn write_plain(self, out: &mut String) {
+        use std::fmt::Write;
+        match self {
+            Self::Bool(v) => out.push_str(if v { "true" } else { "false" }),
+            Self::Int(v) => {
+                let _ = write!(out, "{v}");
+            }
+            Self::Long(v) => {
+                let _ = write!(out, "{v}");
+            }
+            Self::Float(v) => {
+                let _ = write!(out, "{v}");
+            }
+            Self::Double(v) => {
+                let _ = write!(out, "{v}");
+            }
+        }
+    }
+
+    fn to_plain_string(self) -> String {
+        let mut s = String::new();
+        self.write_plain(&mut s);
+        s
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Content {
     Text,
     Translate { key: Cow<'static, str>, fallback: Option<String>, with: Vec<Text> },
     Keybind(String),
+    /// Primitive argument for `TranslatableContents.with` (`Number | Boolean` in Vanilla 26.3).
+    Primitive(PrimitiveArg),
     /// Content fields copied verbatim (object/sprite, unresolved nbt...).
     Raw(Vec<(String, Tag)>),
 }
@@ -47,6 +118,9 @@ pub struct Text {
 impl Text {
     pub fn plain(s: impl Into<String>) -> Self {
         Self { text: s.into(), ..Default::default() }
+    }
+    pub fn primitive(p: PrimitiveArg) -> Self {
+        Self { content: Content::Primitive(p), ..Default::default() }
     }
     pub fn empty() -> Self {
         Self::default()
@@ -128,6 +202,7 @@ impl Text {
                 }
             }
             Content::Keybind(k) => s.push_str(k),
+            Content::Primitive(p) => p.write_plain(s),
             Content::Raw(_) => {}
         }
         for e in &self.extra {
@@ -155,6 +230,16 @@ impl Text {
     }
 
     #[inline]
+    fn bare_primitive(&self) -> Option<PrimitiveArg> {
+        if !self.has_style() && self.extra.is_empty() {
+            if let Content::Primitive(p) = self.content {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[inline]
     fn is_raw_empty_key_wrapper(&self) -> bool {
         matches!(&self.content, Content::Raw(fields) if fields.len() == 1 && fields[0].0.is_empty())
             && !self.has_style()
@@ -166,6 +251,9 @@ impl Text {
         if self.is_plain_string() {
             w.w_u8(nbt::STRING);
             nbt::write_mutf8(w, &self.text);
+        } else if let Some(p) = self.bare_primitive() {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, &p.to_plain_string());
         } else {
             w.w_u8(nbt::COMPOUND);
             self.write_compound_payload(w);
@@ -191,13 +279,18 @@ impl Text {
                 if !with.is_empty() {
                     w.w_u8(nbt::LIST);
                     nbt::write_mutf8(w, "with");
-                    write_component_list_payload(w, with);
+                    write_with_list_payload(w, with);
                 }
             }
             Content::Keybind(k) => {
                 w.w_u8(nbt::STRING);
                 nbt::write_mutf8(w, "keybind");
                 nbt::write_mutf8(w, k);
+            }
+            Content::Primitive(p) => {
+                w.w_u8(nbt::STRING);
+                nbt::write_mutf8(w, "text");
+                nbt::write_mutf8(w, &p.to_plain_string());
             }
             Content::Raw(fields) => {
                 for (k, v) in fields {
@@ -263,6 +356,9 @@ impl Text {
         if matches!(self.content, Content::Text) && !self.has_style() && self.extra.is_empty() {
             return Tag::String(self.text.clone());
         }
+        if let Some(p) = self.bare_primitive() {
+            return Tag::String(p.to_plain_string());
+        }
         let mut c: Vec<(String, Tag)> = Vec::new();
         match &self.content {
             Content::Text => c.push(("text".into(), Tag::String(self.text.clone()))),
@@ -272,10 +368,11 @@ impl Text {
                     c.push(("fallback".into(), Tag::String(f.clone())));
                 }
                 if !with.is_empty() {
-                    c.push(("with".into(), component_list(with)));
+                    c.push(("with".into(), with_component_list(with)));
                 }
             }
             Content::Keybind(k) => c.push(("keybind".into(), Tag::String(k.clone()))),
+            Content::Primitive(p) => c.push(("text".into(), Tag::String(p.to_plain_string()))),
             Content::Raw(fields) => c.extend(fields.iter().cloned()),
         }
         if let Some(col) = &self.color {
@@ -344,7 +441,11 @@ impl Text {
                         if i > 0 {
                             s.push(',');
                         }
-                        s.push_str(&w.to_json());
+                        if let Some(p) = w.bare_primitive() {
+                            write_tag_json(&mut s, &p.to_nbt());
+                        } else {
+                            s.push_str(&w.to_json());
+                        }
                     }
                     s.push(']');
                 }
@@ -352,6 +453,10 @@ impl Text {
             Content::Keybind(k) => {
                 push_key(&mut s, &mut first, "keybind");
                 s.push_str(&json_str(k));
+            }
+            Content::Primitive(p) => {
+                push_key(&mut s, &mut first, "text");
+                s.push_str(&json_str(&p.to_plain_string()));
             }
             Content::Raw(fields) => {
                 for (k, v) in fields {
@@ -423,6 +528,166 @@ impl From<String> for Text {
         Text::plain(s)
     }
 }
+
+/// Converts a value into a `TranslatableContents.with` argument, preserving
+/// numbers and booleans as raw NBT primitives (matching Vanilla 26.3
+/// `TranslatableContents.PRIMITIVE_ARG_CODEC`).
+pub trait IntoTextArg {
+    fn into_text_arg(self) -> Text;
+}
+
+impl IntoTextArg for Text {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        self
+    }
+}
+impl IntoTextArg for &str {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self)
+    }
+}
+impl IntoTextArg for String {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self)
+    }
+}
+impl IntoTextArg for &String {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self.as_str())
+    }
+}
+impl IntoTextArg for Cow<'_, str> {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self.into_owned())
+    }
+}
+impl IntoTextArg for &Cow<'_, str> {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self.as_ref())
+    }
+}
+impl IntoTextArg for char {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self.to_string())
+    }
+}
+impl IntoTextArg for bool {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Bool(self))
+    }
+}
+impl IntoTextArg for i8 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Int(self as i32))
+    }
+}
+impl IntoTextArg for i16 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Int(self as i32))
+    }
+}
+impl IntoTextArg for i32 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Int(self))
+    }
+}
+impl IntoTextArg for i64 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Long(self))
+    }
+}
+impl IntoTextArg for isize {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        match i32::try_from(self) {
+            Ok(v) => Text::primitive(PrimitiveArg::Int(v)),
+            Err(_) => Text::primitive(PrimitiveArg::Long(self as i64)),
+        }
+    }
+}
+impl IntoTextArg for u8 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Int(self as i32))
+    }
+}
+impl IntoTextArg for u16 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Int(self as i32))
+    }
+}
+impl IntoTextArg for u32 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        match i32::try_from(self) {
+            Ok(v) => Text::primitive(PrimitiveArg::Int(v)),
+            Err(_) => Text::primitive(PrimitiveArg::Long(self as i64)),
+        }
+    }
+}
+impl IntoTextArg for u64 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Long(self as i64))
+    }
+}
+impl IntoTextArg for usize {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        match i32::try_from(self) {
+            Ok(v) => Text::primitive(PrimitiveArg::Int(v)),
+            Err(_) => Text::primitive(PrimitiveArg::Long(self as i64)),
+        }
+    }
+}
+impl IntoTextArg for f32 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Float(self))
+    }
+}
+impl IntoTextArg for f64 {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::primitive(PrimitiveArg::Double(self))
+    }
+}
+impl IntoTextArg for std::fmt::Arguments<'_> {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self.to_string())
+    }
+}
+macro_rules! impl_copy_ref {
+    ($($t:ty),*) => {$(
+        impl IntoTextArg for &$t {
+            #[inline]
+            fn into_text_arg(self) -> Text {
+                (*self).into_text_arg()
+            }
+        }
+    )*};
+}
+impl IntoTextArg for uuid::Uuid {
+    #[inline]
+    fn into_text_arg(self) -> Text {
+        Text::plain(self.to_string())
+    }
+}
+impl_copy_ref!(&str, char, bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64, uuid::Uuid);
 
 /// `click_event` builders (26.3 NBT shape).
 pub fn click_suggest(cmd: impl Into<String>) -> Tag {
@@ -573,9 +838,67 @@ fn component_list(items: &[Text]) -> Tag {
     Tag::List(items.iter().map(Text::to_nbt).collect())
 }
 
+/// `TranslatableContents.with` list: bare `Primitive` items stay raw NBT
+/// numbers/booleans (`PRIMITIVE_ARG_CODEC`), while other items encode as components.
+fn with_component_list(items: &[Text]) -> Tag {
+    Tag::List(
+        items
+            .iter()
+            .map(|it| match it.bare_primitive() {
+                Some(p) => p.to_nbt(),
+                None => it.to_nbt(),
+            })
+            .collect(),
+    )
+}
+
+#[inline]
+fn with_item_tag_id(it: &Text) -> u8 {
+    if it.is_plain_string() {
+        nbt::STRING
+    } else if let Some(p) = it.bare_primitive() {
+        p.tag_id()
+    } else {
+        nbt::COMPOUND
+    }
+}
+
+fn write_with_list_payload<W: Writer + ?Sized>(w: &mut W, items: &[Text]) {
+    let first = items.first().map(with_item_tag_id).unwrap_or(nbt::END);
+    let ty = if items.iter().all(|it| with_item_tag_id(it) == first) { first } else { nbt::COMPOUND };
+    w.w_u8(ty);
+    w.w_i32(items.len() as i32);
+    for it in items {
+        if ty == nbt::STRING {
+            nbt::write_mutf8(w, &it.text);
+        } else if ty != nbt::COMPOUND {
+            if let Some(p) = it.bare_primitive() {
+                p.write_payload(w);
+            }
+        } else if it.is_plain_string() {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, "");
+            nbt::write_mutf8(w, &it.text);
+            w.w_u8(nbt::END);
+        } else if let Some(p) = it.bare_primitive() {
+            w.w_u8(p.tag_id());
+            nbt::write_mutf8(w, "");
+            p.write_payload(w);
+            w.w_u8(nbt::END);
+        } else if it.is_raw_empty_key_wrapper() {
+            w.w_u8(nbt::COMPOUND);
+            nbt::write_mutf8(w, "");
+            it.write_compound_payload(w);
+            w.w_u8(nbt::END);
+        } else {
+            it.write_compound_payload(w);
+        }
+    }
+}
+
 fn write_component_list_payload<W: Writer + ?Sized>(w: &mut W, items: &[Text]) {
-    let first = items.first().map(|it| if it.is_plain_string() { nbt::STRING } else { nbt::COMPOUND }).unwrap_or(nbt::END);
-    let ty = if items.iter().all(|it| (if it.is_plain_string() { nbt::STRING } else { nbt::COMPOUND }) == first) {
+    let first = items.first().map(|it| if it.is_plain_string() || it.bare_primitive().is_some() { nbt::STRING } else { nbt::COMPOUND }).unwrap_or(nbt::END);
+    let ty = if items.iter().all(|it| (if it.is_plain_string() || it.bare_primitive().is_some() { nbt::STRING } else { nbt::COMPOUND }) == first) {
         first
     } else {
         nbt::COMPOUND
@@ -584,11 +907,20 @@ fn write_component_list_payload<W: Writer + ?Sized>(w: &mut W, items: &[Text]) {
     w.w_i32(items.len() as i32);
     for it in items {
         if ty == nbt::STRING {
-            nbt::write_mutf8(w, &it.text);
+            if let Some(p) = it.bare_primitive() {
+                nbt::write_mutf8(w, &p.to_plain_string());
+            } else {
+                nbt::write_mutf8(w, &it.text);
+            }
         } else if it.is_plain_string() {
             w.w_u8(nbt::STRING);
             nbt::write_mutf8(w, "");
             nbt::write_mutf8(w, &it.text);
+            w.w_u8(nbt::END);
+        } else if let Some(p) = it.bare_primitive() {
+            w.w_u8(nbt::STRING);
+            nbt::write_mutf8(w, "");
+            nbt::write_mutf8(w, &p.to_plain_string());
             w.w_u8(nbt::END);
         } else if it.is_raw_empty_key_wrapper() {
             w.w_u8(nbt::COMPOUND);
@@ -654,6 +986,23 @@ mod tests {
             content: Content::Raw(vec![("score".into(), Tag::compound().with("name", Tag::String("Steve".into())))]),
             ..Default::default()
         });
+
+        // Primitive translate.with args: homogeneous Int list and mixed [Int, Int, Int, Compound].
+        let tr_ints = Text::tr("commands.time.query", vec![42i32.into_text_arg()]);
+        assert_matches_to_nbt(&tr_ints);
+        assert_eq!(tr_ints.to_nbt().get("with"), Some(&Tag::List(vec![Tag::Int(42)])));
+        let tr_mixed = Text::tr(
+            "commands.data.block.query",
+            vec![1i32.into_text_arg(), 64i32.into_text_arg(), (-3i32).into_text_arg(), Text::plain("x").color("gold")],
+        );
+        assert_matches_to_nbt(&tr_mixed);
+        assert_eq!(tr_mixed.plain_string(), "commands.data.block.query[1, 64, -3, x]");
+        let tr_types = Text::tr(
+            "k",
+            vec![true.into_text_arg(), 9i64.into_text_arg(), 1.5f32.into_text_arg(), 2.25f64.into_text_arg()],
+        );
+        assert_matches_to_nbt(&tr_types);
+        assert_eq!(tr_types.to_json(), r#"{"translate":"k","with":[true,9,1.5,2.25]}"#);
     }
 
     #[test]

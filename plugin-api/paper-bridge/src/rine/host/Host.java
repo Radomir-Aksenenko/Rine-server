@@ -125,6 +125,7 @@ public final class Host {
     public static final long MASK_PLAYER_PRE_LOGIN = 1L << 18;
     public static final long MASK_PLAYER_LOGIN = 1L << 19;
     public static final long MASK_INTERACT_ENTITY = 1L << 20;
+    public static final long MASK_PLAYER_TOGGLE_SNEAK = 1L << 21;
 
     private static final List<JavaPlugin> PAPER_PLUGINS = new ArrayList<>();
     private static final List<Lifecycle> RINE_PLUGINS = new ArrayList<>();
@@ -343,6 +344,9 @@ public final class Host {
         if (hasPaperListeners(PlayerInteractEntityEvent.getHandlerList())) {
             mask |= MASK_INTERACT_ENTITY;
         }
+        if (hasPaperListeners(org.bukkit.event.player.PlayerToggleSneakEvent.getHandlerList())) {
+            mask |= MASK_PLAYER_TOGGLE_SNEAK;
+        }
         return mask;
     }
 
@@ -355,6 +359,7 @@ public final class Host {
             try { jp.onDisable(); } catch (Throwable t) { Log.error("onDisable failed for " + jp.getName(), t); }
         }
         PAPER_PLUGINS.clear();
+        RineServer.get().messengerImpl().clear();
         for (Lifecycle lc : RINE_PLUGINS) {
             try { lc.disable(); } catch (Throwable t) { Log.error("onDisable failed", t); }
         }
@@ -637,6 +642,23 @@ public final class Host {
                     public String getTitle() { return title; }
                 });
                 yield callPaper(new InventoryCloseEvent(view));
+            }
+            case "plugin_message" -> {
+                String player = obj.get("player").getAsString();
+                String channel = obj.get("channel").getAsString();
+                String b64 = obj.has("payload_b64") ? obj.get("payload_b64").getAsString() : "";
+                byte[] data = java.util.Base64.getDecoder().decode(b64);
+                RinePlayer rp = srv.getOrCreatePlayer(player);
+                srv.messengerImpl().dispatchIncomingMessage(rp.asBukkit(), channel, data);
+                yield false;
+            }
+            case "player_toggle_sneak" -> {
+                String name = obj.get("name").getAsString();
+                boolean sneaking = obj.has("sneaking") && obj.get("sneaking").getAsBoolean();
+                RinePlayer rp = srv.getOrCreatePlayer(name);
+                rp.setSneaking(sneaking);
+                if (!hasPaperListeners(org.bukkit.event.player.PlayerToggleSneakEvent.getHandlerList())) yield false;
+                yield callPaper(new org.bukkit.event.player.PlayerToggleSneakEvent(rp.asBukkit(), sneaking));
             }
             default -> false;
         };

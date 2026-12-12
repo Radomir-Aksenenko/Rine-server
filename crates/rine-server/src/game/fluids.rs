@@ -133,11 +133,25 @@ struct Tables {
     soul_soil_block: u16,
     blue_ice_block: u16,
     bubble_column_block: u16,
+    water_block: u16,
+    lava_block: u16,
 }
 
 fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(build_tables)
+}
+
+#[inline]
+pub fn fluid_kind_of_block(block: u16) -> Option<Kind> {
+    let t = tables();
+    if block == t.water_block {
+        Some(Kind::Water)
+    } else if block == t.lava_block {
+        Some(Kind::Lava)
+    } else {
+        None
+    }
 }
 
 fn build_tables() -> Tables {
@@ -179,6 +193,8 @@ fn build_tables() -> Tables {
         soul_soil_block: b.block("minecraft:soul_soil").map_or(u16::MAX, |bi| bi.id as u16),
         blue_ice_block: b.block("minecraft:blue_ice").map_or(u16::MAX, |bi| bi.id as u16),
         bubble_column_block: b.block("minecraft:bubble_column").map_or(u16::MAX, |bi| bi.id as u16),
+        water_block: water as u16,
+        lava_block: lava as u16,
     };
     for s in 0..n {
         let st = s as u16;

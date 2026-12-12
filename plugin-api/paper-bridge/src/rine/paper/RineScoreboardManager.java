@@ -124,18 +124,53 @@ public final class RineScoreboardManager {
             this.name = name;
             this.criteria = criteria == null ? "dummy" : criteria;
             this.displayName = displayName == null ? name : displayName;
+            pushObjective(0);
+        }
+
+        private Integer slotId(DisplaySlot slot) {
+            if (slot == null) return null;
+            return switch (slot) {
+                case PLAYER_LIST -> 0;
+                case SIDEBAR -> 1;
+                case BELOW_NAME -> 2;
+                default -> 1;
+            };
+        }
+
+        private void pushObjective(int mode) {
+            String dj = RineJson.componentToJson(Component.text(displayName));
+            Integer sl = slotId(displaySlot);
+            if (sl != null) {
+                NativeBridge.pushAction(RineJson.action("scoreboard_objective",
+                    "name", name, "mode", mode, "display_json", dj, "display_slot", sl));
+            } else {
+                NativeBridge.pushAction(RineJson.action("scoreboard_objective",
+                    "name", name, "mode", mode, "display_json", dj));
+            }
         }
 
         public String getName() { return name; }
         public String getDisplayName() { return displayName; }
-        public void setDisplayName(String displayName) { this.displayName = displayName == null ? "" : displayName; }
+        public void setDisplayName(String displayName) {
+            this.displayName = displayName == null ? "" : displayName;
+            pushObjective(2);
+        }
         public Component displayName() { return Component.text(displayName); }
-        public void displayName(Component c) { this.displayName = c == null ? "" : RineJson.componentToPlain(c); }
+        public void displayName(Component c) {
+            this.displayName = c == null ? "" : RineJson.componentToPlain(c);
+            pushObjective(2);
+        }
         public String getCriteria() { return criteria; }
         public Scoreboard getScoreboard() { return board.bukkit; }
         public DisplaySlot getDisplaySlot() { return displaySlot; }
-        public void setDisplaySlot(DisplaySlot slot) { this.displaySlot = slot; }
-        public void unregister() { board.objectives.remove(name); }
+        public void setDisplaySlot(DisplaySlot slot) {
+            this.displaySlot = slot;
+            pushObjective(2);
+        }
+        public void unregister() {
+            board.objectives.remove(name);
+            pushObjective(1);
+        }
 
         public Score getScore(String entry) {
             return Proxies.implement(Score.class, new Object() {
@@ -143,9 +178,17 @@ public final class RineScoreboardManager {
                 public Objective getObjective() { return bukkit; }
                 public Scoreboard getScoreboard() { return board.bukkit; }
                 public int getScore() { return scores.getOrDefault(entry, 0); }
-                public void setScore(int score) { scores.put(entry, score); }
+                public void setScore(int score) {
+                    scores.put(entry, score);
+                    NativeBridge.pushAction(RineJson.action("scoreboard_score",
+                        "holder", entry, "objective", name, "score", score));
+                }
                 public boolean isScoreSet() { return scores.containsKey(entry); }
-                public void resetScore() { scores.remove(entry); }
+                public void resetScore() {
+                    scores.remove(entry);
+                    NativeBridge.pushAction(RineJson.action("scoreboard_score",
+                        "holder", entry, "objective", name));
+                }
             });
         }
     }

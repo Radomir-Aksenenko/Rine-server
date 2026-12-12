@@ -121,7 +121,7 @@ impl Data {
     /// `getName()`: custom name or "@".
     fn name(&self) -> Text {
         match &self.custom_name {
-            Some(t) => super::select::text_from_tag(t),
+            Some(t) => super::source::text_from_tag(t),
             None => Text::plain("@"),
         }
     }
@@ -276,12 +276,12 @@ pub fn write(g: &mut Game, pos: [i32; 3], d: &Data) {
 
 impl Game {
     fn cs_cmdblock(&mut self) -> &mut State {
-        &mut self.cs.cmdblock
+        &mut self.cmdblock
     }
 }
 
 fn locate_dim(g: &Game, pos: [i32; 3]) -> Option<DimensionId> {
-    if let Some(d) = g.cs.cmdblock.active_dim {
+    if let Some(d) = g.cmdblock.active_dim {
         if block_kind_in(g, d, pos).is_some() {
             return Some(d);
         }
@@ -492,7 +492,7 @@ fn perform_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], d: &mut Data) -> bo
         write_in(g, dim, pos, d);
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let c2 = counter.clone();
-        let cb: super::exec::Callback = Some(std::sync::Arc::new(move |_g: &mut Game, ok, _v| {
+        let cb: super::source::Callback = Some(std::sync::Arc::new(move |_g: &mut Game, ok, _v| {
             if ok {
                 c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -500,9 +500,9 @@ fn perform_in(g: &mut Game, dim: DimensionId, pos: [i32; 3], d: &mut Data) -> bo
         let name = d.name();
         let mut src = super::source::Source::command_block(pos, &super::render_plain(&name), name).with_callback(cb);
         src.dim = dim.key();
-        let prev_dim = g.cs.cmdblock.active_dim.replace(dim);
+        let prev_dim = g.cmdblock.active_dim.replace(dim);
         super::perform(g, src, &d.command);
-        g.cs.cmdblock.active_dim = prev_dim;
+        g.cmdblock.active_dim = prev_dim;
         // re-read: the command may have changed this block (output, data)
         if let Some(cur) = read_in(g, dim, pos) {
             d.last_output = cur.last_output;
@@ -654,7 +654,7 @@ fn scan(g: &mut Game) {
             for be in &slot.chunk.block_entities {
                 if be.type_id == ty {
                     let pos = [cp.x * 16 + be.x as i32, be.y as i32, cp.z * 16 + be.z as i32];
-                    if !g.cs.cmdblock.known.contains(&(dim, pos)) {
+                    if !g.cmdblock.known.contains(&(dim, pos)) {
                         found.push((dim, pos));
                     }
                 }
@@ -663,7 +663,7 @@ fn scan(g: &mut Game) {
     }
     for (dim, pos) in found {
         let Some((kind, _)) = block_kind_in(g, dim, pos) else { continue };
-        g.cs.cmdblock.known.insert((dim, pos));
+        g.cmdblock.known.insert((dim, pos));
         if let Some(d) = read_in(g, dim, pos) {
             if (d.auto || d.powered) && mode_of(kind) != Mode::Sequence {
                 schedule_in(g, dim, pos, 1);
@@ -825,7 +825,7 @@ pub fn sync_minecart_metadata(g: &mut Game, eid: i32, d: &Data) {
     let last_out = d
         .last_output
         .as_ref()
-        .map(super::select::text_from_tag)
+        .map(super::source::text_from_tag)
         .unwrap_or_else(Text::empty);
     let pkt = rine_protocol::frame::packet(rine_protocol::ids::play::C_SET_ENTITY_DATA, |b| {
         use rine_protocol::buf::Writer;
@@ -846,14 +846,14 @@ pub fn sync_minecart_metadata(g: &mut Game, eid: i32, d: &Data) {
 /// `MinecartCommandBlock.activateMinecart`: runs the cart's command on a powered
 /// activator rail with Vanilla's 4-tick cooldown (`ACTIVATION_DELAY = 4`).
 pub fn activate_minecart(g: &mut Game, eid: i32) {
-    let last = g.cs.cmdblock.minecart_last_act.get(&eid).copied().unwrap_or(0);
+    let last = g.cmdblock.minecart_last_act.get(&eid).copied().unwrap_or(0);
     if last > 0 && g.tick.saturating_sub(last) < MINECART_ACTIVATION_DELAY {
         return;
     }
     let Some((pos, rot, dim)) = g.entities.get(eid).filter(|e| !e.removed).map(|e| (e.pos, [e.rot[1], e.rot[0]], e.dim)) else {
         return;
     };
-    g.cs.cmdblock.minecart_last_act.insert(eid, g.tick);
+    g.cmdblock.minecart_last_act.insert(eid, g.tick);
     let mut d = read_minecart(g, eid);
     let now = g.tick as i64;
     if now == d.last_execution {
@@ -875,7 +875,7 @@ pub fn activate_minecart(g: &mut Game, eid: i32) {
         write_minecart(g, eid, &d);
         let counter = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
         let c2 = counter.clone();
-        let cb: super::exec::Callback = Some(std::sync::Arc::new(move |_g: &mut Game, ok, _v| {
+        let cb: super::source::Callback = Some(std::sync::Arc::new(move |_g: &mut Game, ok, _v| {
             if ok {
                 c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }

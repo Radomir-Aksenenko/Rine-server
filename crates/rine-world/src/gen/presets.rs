@@ -960,7 +960,9 @@ mod tests {
         assert!(!gen.world_options().generate_structures);
         assert!(gen.world_options().bonus_chest);
         let (c, ticks, ents) = gen.generate_full(ChunkPos::new(0, 0));
-        assert!(ticks.is_empty() && ents.is_empty());
+        let lava = rine_data::get().blocks.block("minecraft:lava").unwrap().id as u16;
+        assert!(ents.is_empty() && c.structures.starts.is_empty());
+        assert!(ticks.iter().all(|&(_, b)| b == lava), "only Nether lava spring ticks expected when structures are off");
         assert_eq!(c.dim, crate::DimensionId::Nether);
 
         // Verify Anvil NBT roundtrip for `blending_data` and `below_zero_retrogen`.

@@ -29,8 +29,8 @@ fn is_direct_exec(g: &Game, chain: &Chain) -> bool {
         && chain.executable.command.is_none_or(|n| !matches!(g.cmds.executor(n), Some(Executor::Custom(_))))
 }
 
-/// `CommandResultCallback`.
-pub type Callback = Option<Arc<dyn Fn(&mut Game, bool, i32) + Send + Sync>>;
+/// `CommandResultCallback` (defined in `source` so `Source` stays at the base layer).
+pub use super::source::Callback;
 
 pub fn chain_cb(first: &Callback, second: &Callback) -> Callback {
     match (first, second) {

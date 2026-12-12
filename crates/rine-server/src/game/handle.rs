@@ -729,10 +729,18 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
         }
         S_PLAYER_INPUT => {
             let flags = r.u8()?;
+            let prev_sneak = g.player(slot).map(|p| p.sneaking);
             if let Some(p) = g.player(slot) {
                 let _ = p.net_session.on_player_input(flags);
             }
             super::survival::anticheat::handle_player_input(g, slot, flags);
+            if let Some(prev) = prev_sneak {
+                if let Some((pname, now_sneak)) = g.player(slot).map(|p| (p.name.clone(), p.sneaking)) {
+                    if prev != now_sneak {
+                        let _ = super::plugins::emit_player_toggle_sneak(g.plugins.as_ref(), &pname, now_sneak);
+                    }
+                }
+            }
         }
         S_MOVE_VEHICLE => {
             // `ServerboundMoveVehiclePacket`: `PositionAndRotation` (3*f64 + 2*f32) + `on_ground: bool`
@@ -908,10 +916,14 @@ fn handle(g: &mut Game, slot: usize, data: &[u8]) -> Result<(), ProtoError> {
             // `ServerCommonPacketListenerImpl.handleCustomPayload`
             let channel = r.string(32767)?;
             let data = r.rest();
+            let pname = g.player(slot).map(|p| p.name.clone());
             if let Some(p) = g.player(slot) {
                 if let Some(brand) = p.net_session.on_custom_payload(channel, data) {
                     p.info.brand = brand;
                 }
+            }
+            if let Some(pn) = pname {
+                super::plugins::emit_plugin_message(g.plugins.as_ref(), &pn, channel, data);
             }
         }
         S_RESOURCE_PACK => {

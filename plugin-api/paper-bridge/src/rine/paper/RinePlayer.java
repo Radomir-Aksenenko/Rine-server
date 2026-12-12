@@ -8,11 +8,17 @@ import net.minecraft.server.level.ServerPlayer;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Particle;
+import org.bukkit.Sound;
 import org.bukkit.World;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.entity.Pose;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.permissions.PermissibleBase;
 import org.bukkit.permissions.Permission;
 import org.bukkit.permissions.PermissionAttachment;
@@ -56,6 +62,12 @@ public final class RinePlayer {
     private Vector velocity = new Vector(0, 0, 0);
     private int expLevel = 0;
     private float expProgress = 0.0f;
+    private boolean sneaking = false;
+    private boolean sprinting = false;
+    private boolean onGround = true;
+    private boolean eidSynced = false;
+    private Entity vehicle = null;
+    private final java.util.List<Entity> passengers = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     public RinePlayer(String name, String uuidStr, RineWorld world, MinecraftServer nmsServer) {
         this.name = name;
@@ -69,6 +81,7 @@ public final class RinePlayer {
         }
         this.uuid = parsed;
         this.world = world;
+        this.pdc.bindScope("player:" + parsed);
         this.inventory = Proxies.implement(PlayerInventory.class, new InvDelegate());
         GameProfile profile = new GameProfile(parsed, name);
         this.nmsPlayer = new ServerPlayer(nmsServer, world.nmsLevel(), profile, this);
@@ -86,6 +99,109 @@ public final class RinePlayer {
     public void setOnline(boolean online) { this.online = online; }
     public World getWorld() { return world.asBukkit(); }
     public Location getLocation() { return new Location(world.asBukkit(), x, y, z, yaw, pitch); }
+    public Location getEyeLocation() { return new Location(world.asBukkit(), x, y + (sneaking ? 1.27 : 1.62), z, yaw, pitch); }
+    public int getEntityId() {
+        if (!eidSynced && NativeBridge.isNativeReady()) {
+            eidSynced = true;
+            try {
+                com.google.gson.JsonObject res = RineJson.parseObject(
+                    NativeBridge.querySync(RineJson.query("player_state", "name", name))
+                );
+                if (res.has("eid")) {
+                    int realEid = res.get("eid").getAsInt();
+                    if (realEid > 0) nmsPlayer.setId(realEid);
+                }
+            } catch (Throwable ignored) {}
+        }
+        return nmsPlayer.getId();
+    }
+    public boolean isSneaking() { return sneaking; }
+    public void setSneaking(boolean sneaking) { this.sneaking = sneaking; }
+    public boolean isSprinting() { return sprinting; }
+    public void setSprinting(boolean sprinting) { this.sprinting = sprinting; }
+    public boolean isOnGround() { return onGround; }
+    public int getPing() { return 1; }
+    public java.net.InetSocketAddress getAddress() { return new java.net.InetSocketAddress("127.0.0.1", 0); }
+    public Pose getPose() { return sneaking ? Pose.SNEAKING : Pose.STANDING; }
+
+    public void sendPluginMessage(Plugin source, String channel, byte[] message) {
+        if (channel == null || message == null) return;
+        String b64 = java.util.Base64.getEncoder().encodeToString(message);
+        NativeBridge.pushAction(RineJson.action("send_plugin_message",
+            "player", name, "channel", channel, "payload_b64", b64));
+    }
+
+    public Set<String> getListeningPluginChannels() {
+        return RineServer.get().messengerImpl().getIncomingChannels();
+    }
+
+    public void playSound(Location loc, Sound sound, float volume, float pitch) {
+        if (loc == null || sound == null) return;
+        playSound(loc, sound.getKey().toString(), volume, pitch);
+    }
+
+    public void playSound(Location loc, String sound, float volume, float pitch) {
+        if (loc == null || sound == null) return;
+        NativeBridge.pushAction(RineJson.action("play_sound",
+            "player", name, "dim", world.getDimKey(), "sound", sound,
+            "x", loc.getX(), "y", loc.getY(), "z", loc.getZ(), "volume", volume, "pitch", pitch));
+    }
+
+    public void spawnParticle(Particle particle, Location loc, int count) {
+        if (loc != null) spawnParticle(particle, loc.getX(), loc.getY(), loc.getZ(), count, 0, 0, 0, 0);
+    }
+
+    public void spawnParticle(Particle particle, Location loc, int count, double dx, double dy, double dz, double speed) {
+        if (loc != null) spawnParticle(particle, loc.getX(), loc.getY(), loc.getZ(), count, dx, dy, dz, speed);
+    }
+
+    public void spawnParticle(Particle particle, double x, double y, double z, int count, double dx, double dy, double dz, double speed) {
+        if (particle == null) return;
+        NativeBridge.pushAction(RineJson.action("spawn_particle",
+            "player", name, "dim", world.getDimKey(), "particle", "minecraft:" + particle.name().toLowerCase(),
+            "x", x, "y", y, "z", z, "count", count, "dx", (float) dx, "dy", (float) dy, "dz", (float) dz, "speed", (float) speed));
+    }
+
+    public void sendBlockChange(Location loc, BlockData block) {
+        if (loc == null || block == null) return;
+        NativeBridge.pushAction(RineJson.action("send_block_change",
+            "player", name, "x", loc.getBlockX(), "y", loc.getBlockY(), "z", loc.getBlockZ(), "block", block.getAsString()));
+    }
+
+    public void sendBlockChange(Location loc, Material material, byte data) {
+        if (loc == null || material == null) return;
+        sendBlockChange(loc, RineBlockData.of(material));
+    }
+
+    public boolean isInsideVehicle() { return vehicle != null; }
+    public Entity getVehicle() { return vehicle; }
+    public void setVehicleInternal(Entity v) { this.vehicle = v; }
+    public boolean leaveVehicle() {
+        if (vehicle == null) return false;
+        int vid = vehicle.getEntityId();
+        vehicle = null;
+        NativeBridge.pushAction(RineJson.action("remove_passenger", "vehicle_id", vid, "passenger_id", getEntityId()));
+        return true;
+    }
+    public java.util.List<Entity> getPassengers() { return java.util.Collections.unmodifiableList(passengers); }
+    public boolean addPassenger(Entity passenger) {
+        if (passenger == null) return false;
+        passengers.add(passenger);
+        NativeBridge.pushAction(RineJson.action("add_passenger", "vehicle_id", getEntityId(), "passenger_id", passenger.getEntityId()));
+        return true;
+    }
+    public boolean removePassenger(Entity passenger) {
+        if (passenger == null) return false;
+        passengers.remove(passenger);
+        NativeBridge.pushAction(RineJson.action("remove_passenger", "vehicle_id", getEntityId(), "passenger_id", passenger.getEntityId()));
+        return true;
+    }
+    public boolean eject() {
+        if (passengers.isEmpty()) return false;
+        passengers.clear();
+        NativeBridge.pushAction(RineJson.action("eject_passengers", "entity_id", getEntityId()));
+        return true;
+    }
 
     public void updatePos(RineWorld w, double x, double y, double z, float yaw, float pitch) {
         if (w != null) this.world = w;
@@ -261,7 +377,28 @@ public final class RinePlayer {
             slots[index] = item;
             String itemId = item == null ? "minecraft:air" : "minecraft:" + item.getType().name().toLowerCase();
             int count = item == null ? 0 : item.getAmount();
-            NativeBridge.pushAction(RineJson.action("set_inventory_slot", "player", name, "slot", index, "item", itemId, "count", count));
+            ItemMeta meta = null;
+            try {
+                if (item != null && item.hasItemMeta()) meta = item.getItemMeta();
+            } catch (Throwable ignored) {}
+            if (meta != null && (meta.hasDisplayName() || meta.hasCustomModelData() || meta.isUnbreakable())) {
+                StringBuilder snbt = new StringBuilder("{");
+                boolean first = true;
+                if (meta.hasDisplayName()) {
+                    String dn = meta.getDisplayName().replace("\\", "\\\\").replace("\"", "\\\"");
+                    snbt.append("\"minecraft:custom_name\":'{\"text\":\"").append(dn).append("\"}'");
+                    first = false;
+                }
+                if (meta.isUnbreakable()) {
+                    if (!first) snbt.append(',');
+                    snbt.append("\"minecraft:unbreakable\":{}");
+                }
+                snbt.append('}');
+                NativeBridge.pushAction(RineJson.action("set_inventory_slot_components",
+                    "player", name, "slot", index, "item", itemId, "count", count, "components_snbt", snbt.toString()));
+            } else {
+                NativeBridge.pushAction(RineJson.action("set_inventory_slot", "player", name, "slot", index, "item", itemId, "count", count));
+            }
         }
         public ItemStack[] getContents() { return slots.clone(); }
         public void setContents(ItemStack[] items) {

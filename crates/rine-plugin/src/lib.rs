@@ -22,7 +22,7 @@ pub use api::{
 };
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -67,6 +67,11 @@ struct NativeState {
     block_state_resolver: RwLock<Option<BlockStateResolverFn>>,
     block_state_namer: RwLock<Option<BlockStateNameFn>>,
     packet_intercept_mask: AtomicU8,
+    inbound_filter_active: AtomicBool,
+    outbound_filter_active: AtomicBool,
+    inbound_packet_bits: [AtomicU64; 4],
+    outbound_packet_bits: [AtomicU64; 4],
+    next_plugin_eid: AtomicI32,
 }
 
 static NATIVE_STATE: std::sync::OnceLock<NativeState> = std::sync::OnceLock::new();
@@ -80,6 +85,11 @@ fn native_state() -> &'static NativeState {
         block_state_resolver: RwLock::new(None),
         block_state_namer: RwLock::new(None),
         packet_intercept_mask: AtomicU8::new(0),
+        inbound_filter_active: AtomicBool::new(false),
+        outbound_filter_active: AtomicBool::new(false),
+        inbound_packet_bits: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+        outbound_packet_bits: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+        next_plugin_eid: AtomicI32::new(-1),
     })
 }
 
@@ -153,6 +163,53 @@ extern "system" fn jni_set_packet_intercept_mask<'local>(
     native_state()
         .packet_intercept_mask
         .store((mask & 0xFF) as u8, Ordering::Release);
+}
+
+extern "system" fn jni_set_packet_intercept_ids<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _cls: JClass<'local>,
+    outbound: jni::sys::jboolean,
+    ids_arr: JIntArray<'local>,
+) {
+    let _ = env.with_env(|env| -> jni::errors::Result<()> {
+        let st = native_state();
+        let (active, bits) = if outbound {
+            (&st.outbound_filter_active, &st.outbound_packet_bits)
+        } else {
+            (&st.inbound_filter_active, &st.inbound_packet_bits)
+        };
+        if ids_arr.is_null() {
+            active.store(false, Ordering::Release);
+            for b in bits {
+                b.store(0, Ordering::Release);
+            }
+            return Ok(());
+        }
+        let n = ids_arr.len(env)?;
+        let mut buf = vec![0i32; n];
+        if n > 0 {
+            ids_arr.get_region(env, 0, &mut buf)?;
+        }
+        let mut words = [0u64; 4];
+        for id in buf {
+            if (0..256).contains(&id) {
+                let u = id as usize;
+                words[u >> 6] |= 1u64 << (u & 63);
+            }
+        }
+        for i in 0..4 {
+            bits[i].store(words[i], Ordering::Release);
+        }
+        active.store(true, Ordering::Release);
+        Ok(())
+    });
+}
+
+extern "system" fn jni_alloc_entity_id<'local>(
+    _env: jni::EnvUnowned<'local>,
+    _cls: JClass<'local>,
+) -> jni::sys::jint {
+    native_state().next_plugin_eid.fetch_sub(1, Ordering::Relaxed)
 }
 
 extern "system" fn jni_send_raw_packet<'local>(
@@ -630,6 +687,40 @@ impl PluginHost {
         (native_state().packet_intercept_mask.load(Ordering::Relaxed) & 2) != 0
     }
 
+    /// Zero-overhead per-packet-ID check for inbound Netty interception.
+    #[inline]
+    pub fn wants_inbound_packet_id(&self, packet_id: u32) -> bool {
+        let st = native_state();
+        if (st.packet_intercept_mask.load(Ordering::Relaxed) & 1) == 0 {
+            return false;
+        }
+        if !st.inbound_filter_active.load(Ordering::Acquire) {
+            return true;
+        }
+        if packet_id >= 256 {
+            return true;
+        }
+        let u = packet_id as usize;
+        (st.inbound_packet_bits[u >> 6].load(Ordering::Relaxed) & (1u64 << (u & 63))) != 0
+    }
+
+    /// Zero-overhead per-packet-ID check for outbound Netty interception.
+    #[inline]
+    pub fn wants_outbound_packet_id(&self, packet_id: u32) -> bool {
+        let st = native_state();
+        if (st.packet_intercept_mask.load(Ordering::Relaxed) & 2) == 0 {
+            return false;
+        }
+        if !st.outbound_filter_active.load(Ordering::Acquire) {
+            return true;
+        }
+        if packet_id >= 256 {
+            return true;
+        }
+        let u = packet_id as usize;
+        (st.outbound_packet_bits[u >> 6].load(Ordering::Relaxed) & (1u64 << (u & 63))) != 0
+    }
+
     /// Passes a raw uncompressed play packet (`[varint id][payload]`) through the player's virtual Netty pipeline.
     pub fn intercept_packet(
         &self,
@@ -817,6 +908,16 @@ fn register_native_bridge(env: &mut Env) {
             name: c"nativeBlockStateName".as_ptr() as *mut std::ffi::c_char,
             signature: c"(I)Ljava/lang/String;".as_ptr() as *mut std::ffi::c_char,
             fnPtr: jni_block_state_name as *mut std::ffi::c_void,
+        },
+        jni::sys::JNINativeMethod {
+            name: c"nativeSetPacketInterceptIds".as_ptr() as *mut std::ffi::c_char,
+            signature: c"(Z[I)V".as_ptr() as *mut std::ffi::c_char,
+            fnPtr: jni_set_packet_intercept_ids as *mut std::ffi::c_void,
+        },
+        jni::sys::JNINativeMethod {
+            name: c"nativeAllocEntityId".as_ptr() as *mut std::ffi::c_char,
+            signature: c"()I".as_ptr() as *mut std::ffi::c_char,
+            fnPtr: jni_alloc_entity_id as *mut std::ffi::c_void,
         },
     ];
     let rc = unsafe {

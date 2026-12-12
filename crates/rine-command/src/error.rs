@@ -42,10 +42,11 @@ impl CmdError {
     }
 }
 
-/// `translatableEscape` argument: numbers, strings and booleans are shown
-/// verbatim; this builds the literal component for them.
-pub fn lit(v: impl ToString) -> Text {
-    Text::plain(v.to_string())
+/// `translatableEscape` argument: numbers and booleans stay raw NBT primitives
+/// in `translate.with` (`TranslatableContents.PRIMITIVE_ARG_CODEC`); strings
+/// become plain literal components.
+pub fn lit(v: impl rine_protocol::text::IntoTextArg) -> Text {
+    v.into_text_arg()
 }
 
 /// Java `String.valueOf(float)` / `Double.toString` formatting: shortest

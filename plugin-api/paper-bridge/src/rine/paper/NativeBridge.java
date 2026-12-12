@@ -12,6 +12,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 public final class NativeBridge {
     private static volatile boolean nativeReady = false;
     private static final ConcurrentLinkedQueue<String> FALLBACK_ACTIONS = new ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger FALLBACK_EID =
+        new java.util.concurrent.atomic.AtomicInteger(-1);
 
     private NativeBridge() {}
 
@@ -34,6 +36,8 @@ public final class NativeBridge {
     private static native void nativeSetBlocksBulk(String dim, int[] xyz, short[] states, boolean notifyClients);
     private static native int nativeResolveBlockStateId(String spec);
     private static native String nativeBlockStateName(int stateId);
+    private static native void nativeSetPacketInterceptIds(boolean outbound, int[] packetIds);
+    private static native int nativeAllocEntityId();
 
     public static void pushAction(String actionJson) {
         if (nativeReady) {
@@ -62,6 +66,19 @@ public final class NativeBridge {
         if (nativeReady) {
             nativeSetPacketInterceptMask(mask);
         }
+    }
+
+    public static void setPacketInterceptIds(boolean outbound, int[] packetIds) {
+        if (nativeReady) {
+            nativeSetPacketInterceptIds(outbound, packetIds);
+        }
+    }
+
+    public static int allocEntityId() {
+        if (nativeReady) {
+            return nativeAllocEntityId();
+        }
+        return FALLBACK_EID.getAndDecrement();
     }
 
     public static void sendRawPacket(String player, byte[] rawPacket) {

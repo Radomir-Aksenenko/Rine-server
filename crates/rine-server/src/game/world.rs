@@ -752,9 +752,7 @@ impl World {
         }
         self.redstone.chunk_loaded(pos.x, pos.z, self.rs_time);
         self.restore_saved_ticks(&mut chunk);
-        for (p, block) in block_ticks {
-            self.redstone.schedule_at(p, block, self.rs_time + 1, super::redstone::engine::prio::NORMAL);
-        }
+        self.schedule_generated_ticks(block_ticks);
         if !scan.bubbles.is_empty() {
             let water_block = super::blocks::bubble::water_block_id();
             let due = self.rs_time + super::blocks::bubble::BUBBLE_COLUMN_CHECK_DELAY;
@@ -900,6 +898,18 @@ impl World {
         self.update_player_anchors(anchors);
     }
 
+    /// Routes ticks scheduled during worldgen (`SpringFeature`, `NetherFortress`, `SimpleBlock`)
+    /// to either the fluid scheduler (delay 0, vanilla `SpringFeature.java`) or the block scheduler.
+    fn schedule_generated_ticks(&mut self, ticks: Vec<(BlockPos, u16)>) {
+        for (p, block) in ticks {
+            if let Some(kind) = super::fluids::fluid_kind_of_block(block) {
+                self.fluids.schedule_at(p, kind, self.rs_time);
+            } else {
+                self.redstone.schedule_at(p, block, self.rs_time + 1, super::redstone::engine::prio::NORMAL);
+            }
+        }
+    }
+
     /// Ask for a chunk to be loaded or generated on the priority `GEN_POOL`.
     /// Explicit requests are never cancelled as stale (used for spawn preload, forceload, tests).
     pub fn request(&mut self, pos: ChunkPos) {
@@ -1020,9 +1030,7 @@ impl World {
             }
             self.redstone.chunk_loaded(pos.x, pos.z, self.rs_time);
             self.restore_saved_ticks(&mut chunk);
-            for (p, block) in l.block_ticks {
-                self.redstone.schedule_at(p, block, self.rs_time + 1, super::redstone::engine::prio::NORMAL);
-            }
+            self.schedule_generated_ticks(l.block_ticks);
             if !l.bubble_scan.is_empty() {
                 let water_block = super::blocks::bubble::water_block_id();
                 let due = self.rs_time + super::blocks::bubble::BUBBLE_COLUMN_CHECK_DELAY;

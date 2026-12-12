@@ -1,8 +1,6 @@
 //! `SpringFeature` (vanilla 26.3, `levelgen/feature/SpringFeature`): a fluid source in a rock pocket with
 //! exactly `rock_count` solid neighbours (of the six faces) and `hole_count` empty ones. No random draws.
-//!
-//! Not modelled: `level.scheduleTick(origin, fluid, 0)`. The scheduled fluid tick is server state, not
-//! block data, so a decoration golden with frozen ticking cannot see it; a live server must schedule it.
+//! Records `level.scheduleTick(origin, fluid, 0)` on the `Region` so a live server flows the spring.
 
 use super::predicate::BlockPredicate;
 use super::region::Region;
@@ -61,6 +59,7 @@ impl Spring {
                     }
                     if rock == self.rock_count && hole == self.hole_count {
                         region.set_block(x, y, z, self.state);
+                        region.schedule((x, y, z), self.state);
                         return true;
                     }
                     return false;
@@ -92,6 +91,7 @@ impl Spring {
         }
         if rock == self.rock_count && hole == self.hole_count {
             region.set_block(x, y, z, self.state);
+            region.schedule((x, y, z), self.state);
             return true;
         }
         false

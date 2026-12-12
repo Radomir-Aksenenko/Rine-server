@@ -38,6 +38,7 @@ fn render(t: &Text, out: &mut String) {
             format_into(fmt, with, out);
         }
         Content::Keybind(k) => out.push_str(k),
+        Content::Primitive(p) => p.write_plain(out),
         Content::Raw(_) => {}
     }
     for e in &t.extra {

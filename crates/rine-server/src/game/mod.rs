@@ -96,6 +96,7 @@ pub struct Game {
     pub ent_meta: AHashMap<i32, cmd::EntMeta>,
     /// State of command subsystems (scoreboard, bossbars, storage...).
     pub cs: cmd::commands::States,
+    pub(crate) cmdblock: cmd::cmdblock::State,
     /// Server default game mode (`/defaultgamemode`).
     pub default_gamemode: u8,
     /// Console lines from stdin.
@@ -221,6 +222,7 @@ impl Game {
             rules,
             ent_meta: AHashMap::new(),
             cs: Default::default(),
+            cmdblock: Default::default(),
             default_gamemode,
             console_rx: None,
             blocks: Default::default(),

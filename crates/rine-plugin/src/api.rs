@@ -120,6 +120,9 @@ pub enum Event {
     AsyncPlayerPreLogin { name: String, uuid: String, address: String },
     PlayerLogin { name: String, uuid: String, hostname: String, address: String },
     PlayerInteractEntity { name: String, entity_id: i32, entity_type: String, hand: String },
+    EntityMount { entity_id: i32, vehicle_id: i32, entity_type: String, vehicle_type: String },
+    EntityDismount { entity_id: i32, vehicle_id: i32, entity_type: String, vehicle_type: String },
+    PlayerSwapHandItems { name: String, main_hand: String, off_hand: String },
 }
 
 /// Plugins -> game actions. Applied by the game at the start of the next tick.
@@ -167,6 +170,8 @@ pub enum Action {
         pitch: f32,
     },
     SpawnEntity {
+        #[serde(default)]
+        entity_id: Option<i32>,
         entity_type: String,
         dim: String,
         x: f64,
@@ -200,6 +205,71 @@ pub enum Action {
     SetBlocksBulk { dim: String, coords: Vec<[i32; 3]>, states: Vec<u16>, notify_clients: bool },
     /// Forces a chunk resend to viewers after NMS direct section edits.
     RefreshChunk { dim: String, cx: i32, cz: i32 },
+    AddPassenger { vehicle_id: i32, passenger_id: i32 },
+    RemovePassenger { vehicle_id: i32, passenger_id: i32 },
+    EjectPassengers { entity_id: i32 },
+    SetEntityFlags {
+        entity_id: i32,
+        #[serde(default)]
+        no_gravity: Option<bool>,
+        #[serde(default)]
+        invisible: Option<bool>,
+        #[serde(default)]
+        invulnerable: Option<bool>,
+        #[serde(default)]
+        silent: Option<bool>,
+        #[serde(default)]
+        custom_name: Option<String>,
+        #[serde(default)]
+        custom_name_visible: Option<bool>,
+    },
+    SendBlockChange { player: String, x: i32, y: i32, z: i32, block: String },
+    SpawnParticle {
+        #[serde(default)]
+        player: Option<String>,
+        dim: String,
+        particle: String,
+        x: f64,
+        y: f64,
+        z: f64,
+        count: i32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        speed: f32,
+    },
+    ScoreboardObjective {
+        #[serde(default)]
+        player: Option<String>,
+        name: String,
+        mode: u8,
+        #[serde(default)]
+        display_json: String,
+        #[serde(default)]
+        display_slot: Option<i32>,
+    },
+    ScoreboardScore {
+        #[serde(default)]
+        player: Option<String>,
+        holder: String,
+        objective: String,
+        #[serde(default)]
+        score: Option<i32>,
+    },
+    SetInventorySlotComponents {
+        player: String,
+        slot: usize,
+        item: String,
+        count: i32,
+        #[serde(default)]
+        components_snbt: Option<String>,
+    },
+    SetPdcEntry {
+        scope: String,
+        key: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
 }
 
 /// Direction of a Netty-intercepted play packet.
@@ -244,6 +314,10 @@ pub enum SyncKind {
     PlayerPreLogin,
     PlayerLogin,
     InteractEntity,
+    PlayerToggleSneak,
+    EntityMount,
+    EntityDismount,
+    PlayerSwapHandItems,
 }
 
 impl SyncKind {
@@ -272,6 +346,10 @@ impl SyncKind {
             SyncKind::PlayerPreLogin => 1 << 18,
             SyncKind::PlayerLogin => 1 << 19,
             SyncKind::InteractEntity => 1 << 20,
+            SyncKind::PlayerToggleSneak => 1 << 21,
+            SyncKind::EntityMount => 1 << 22,
+            SyncKind::EntityDismount => 1 << 23,
+            SyncKind::PlayerSwapHandItems => 1 << 24,
         }
     }
 }
@@ -290,6 +368,8 @@ pub enum Query {
     ServerStats,
     ChunkLoaded { dim: String, cx: i32, cz: i32 },
     BiomeAt { dim: String, x: i32, y: i32, z: i32 },
+    ServerInfo,
+    GetPdc { scope: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,6 +388,8 @@ pub enum QueryResult {
     NotFound,
     Block { state: String },
     Player {
+        #[serde(default)]
+        eid: i32,
         name: String,
         uuid: String,
         dim: String,
@@ -334,6 +416,8 @@ pub enum QueryResult {
     Bool { value: bool },
     Biome { name: String },
     ServerStats { tps: f32, mspt: f32, online: usize, max_players: usize, tick: u64 },
+    ServerInfo { online_mode: bool, port: u16, motd: String, max_players: usize, tps: f32, mspt: f32 },
+    Pdc { entries: Vec<(String, String)> },
 }
 
 // ---------------------------------------------------------------------------

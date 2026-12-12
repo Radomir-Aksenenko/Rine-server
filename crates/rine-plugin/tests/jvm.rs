@@ -175,6 +175,43 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
         )),
         "expected BukkitScheduler runTaskLater BroadcastComponent, got {actions:?}"
     );
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::AddPassenger { vehicle_id, .. } if *vehicle_id < 0)),
+        "expected GSit-style AddPassenger with allocated virtual entity_id, got {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::ScoreboardObjective { name, .. } if name == "pts"))
+            && actions.iter().any(|a| matches!(a, Action::ScoreboardScore { objective, score: Some(42), .. } if objective == "pts")),
+        "expected live ScoreboardObjective + ScoreboardScore actions, got {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::SetPdcEntry { key, .. } if key.ends_with(":rank"))),
+        "expected live SetPdcEntry action for PDC, got {actions:?}"
+    );
+
+    // 3b. VoiceChat / Bungee Messenger roundtrip + PlayerToggleSneakEvent dismount
+    host.post(Event::PluginMessage {
+        player: "Tester".into(),
+        channel: "voicechat:secret".into(),
+        payload_b64: "cGluZw==".into(), // "ping"
+    });
+    assert!(host.wants_sync(SyncKind::PlayerToggleSneak));
+    assert!(!host.sync_cancel(&Event::PlayerToggleSneak {
+        name: "Tester".into(),
+        sneaking: true,
+    }));
+    let msg_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::SendPluginMessage { channel, payload_b64, .. } if channel == "voicechat:secret" && payload_b64 == "cGluZw=="))
+            && a.iter().any(|x| matches!(x, Action::RemovePassenger { .. }))
+    });
+    assert!(
+        msg_actions.iter().any(|a| matches!(a, Action::SendPluginMessage { channel, payload_b64, .. } if channel == "voicechat:secret" && payload_b64 == "cGluZw==")),
+        "expected Messenger echo SendPluginMessage, got {msg_actions:?}"
+    );
+    assert!(
+        msg_actions.iter().any(|a| matches!(a, Action::RemovePassenger { .. })),
+        "expected PlayerToggleSneakEvent -> leaveVehicle() RemovePassenger, got {msg_actions:?}"
+    );
 
     // 4. Sync BlockBreakEvent & Paper AsyncChatEvent via real Paper HandlerList.
     assert!(host.wants_sync(SyncKind::BlockBreak), "plugin should register a BlockBreak listener");

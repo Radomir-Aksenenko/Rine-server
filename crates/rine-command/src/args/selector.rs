@@ -1159,7 +1159,7 @@ mod tests {
     fn describe(e: &CmdError) -> String {
         match &e.msg.content {
             Content::Translate { key, with, .. } => {
-                let args: Vec<String> = with.iter().map(|t| t.text.clone()).collect();
+                let args: Vec<String> = with.iter().map(Text::plain_string).collect();
                 format!("{key} {args:?} @{}", e.cursor)
             }
             _ => "?".into(),

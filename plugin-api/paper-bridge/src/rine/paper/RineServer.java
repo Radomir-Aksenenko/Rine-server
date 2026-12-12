@@ -20,17 +20,24 @@ import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.command.SimpleCommandMap;
 import org.bukkit.craftbukkit.CraftServer;
+import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemFactory;
+import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BookMeta;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.inventory.meta.LeatherArmorMeta;
+import org.bukkit.inventory.meta.PotionMeta;
+import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.ServicesManager;
 import org.bukkit.plugin.SimplePluginManager;
 import org.bukkit.plugin.SimpleServicesManager;
+import org.bukkit.plugin.messaging.Messenger;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scoreboard.ScoreboardManager;
 
@@ -60,9 +67,17 @@ public final class RineServer {
     private final Logger logger = Logger.getLogger("Rine");
     private final SimpleCommandMap commandMap;
     private final RinePluginManager pluginManager = new RinePluginManager();
+    private final RineMessenger messenger = new RineMessenger();
     private final SimpleServicesManager servicesManager = new SimpleServicesManager();
     private final RineScheduler scheduler = new RineScheduler();
     private final RineScoreboardManager scoreboardManager = new RineScoreboardManager();
+    private volatile long lastStatsMs = 0L;
+    private volatile double cachedTps = 20.0;
+    private volatile double cachedMspt = 1.0;
+    private volatile boolean cachedOnlineMode = true;
+    private volatile int cachedPort = 25565;
+    private volatile int cachedMaxPlayers = 100;
+    private volatile String cachedMotd = "A Rine Minecraft Server";
     private final ConsoleCommandSender consoleSender;
     private final ItemFactory itemFactory;
     private final UnsafeValues unsafeValues;
@@ -91,7 +106,16 @@ public final class RineServer {
         });
         this.itemFactory = Proxies.implement(ItemFactory.class, new Object() {
             public ItemMeta getItemMeta(Material material) {
-                return Proxies.implement(ItemMeta.class, new SimpleItemMeta());
+                SimpleItemMeta delegate = new SimpleItemMeta();
+                Class<? extends ItemMeta> iface = ItemMeta.class;
+                if (material != null) {
+                    String mn = material.name();
+                    if (mn.equals("PLAYER_HEAD") || mn.equals("PLAYER_WALL_HEAD")) iface = SkullMeta.class;
+                    else if (mn.equals("POTION") || mn.equals("SPLASH_POTION") || mn.equals("LINGERING_POTION") || mn.equals("TIPPED_ARROW")) iface = PotionMeta.class;
+                    else if (mn.equals("WRITABLE_BOOK") || mn.equals("WRITTEN_BOOK")) iface = BookMeta.class;
+                    else if (mn.startsWith("LEATHER_")) iface = LeatherArmorMeta.class;
+                }
+                return Proxies.implement(iface, delegate);
             }
             public boolean isApplicable(ItemMeta meta, ItemStack stack) { return true; }
             public boolean isApplicable(ItemMeta meta, Material material) { return true; }
@@ -133,6 +157,22 @@ public final class RineServer {
     public RineScheduler schedulerImpl() { return scheduler; }
     public SimpleCommandMap commandMapImpl() { return commandMap; }
     public RinePluginManager pluginManagerImpl() { return pluginManager; }
+    public RineMessenger messengerImpl() { return messenger; }
+
+    private void refreshServerInfoIfStale() {
+        long now = System.currentTimeMillis();
+        if (now - lastStatsMs < 1000L || !NativeBridge.isNativeReady()) return;
+        lastStatsMs = now;
+        try {
+            com.google.gson.JsonObject res = RineJson.parseObject(NativeBridge.querySync("{\"query\":\"server_info\"}"));
+            if (res.has("tps")) cachedTps = res.get("tps").getAsDouble();
+            if (res.has("mspt")) cachedMspt = res.get("mspt").getAsDouble();
+            if (res.has("online_mode")) cachedOnlineMode = res.get("online_mode").getAsBoolean();
+            if (res.has("port")) cachedPort = res.get("port").getAsInt();
+            if (res.has("max_players")) cachedMaxPlayers = res.get("max_players").getAsInt();
+            if (res.has("motd")) cachedMotd = res.get("motd").getAsString();
+        } catch (Throwable ignored) {}
+    }
 
     public RineWorld registerWorld(String name, String dimKey) {
         RineWorld w = new RineWorld(name, dimKey);
@@ -180,11 +220,12 @@ public final class RineServer {
 
     // ---- org.bukkit.Server methods ----
     public String getName() { return "Rine"; }
-    public String getVersion() { return "Rine-26.3"; }
+    public String getVersion() { return "git-Rine-26.3 (MC: 26.3)"; }
     public String getBukkitVersion() { return "26.3-R0.1-SNAPSHOT"; }
     public String getMinecraftVersion() { return "26.3"; }
     public Logger getLogger() { return logger; }
     public PluginManager getPluginManager() { return pluginManager.asBukkit(); }
+    public Messenger getMessenger() { return messenger.asBukkit(); }
     public ServicesManager getServicesManager() { return servicesManager; }
     public SimpleCommandMap getCommandMap() { return commandMap; }
     public BukkitScheduler getScheduler() { return scheduler.asBukkit(); }
@@ -192,8 +233,30 @@ public final class RineServer {
     public ItemFactory getItemFactory() { return itemFactory; }
     public UnsafeValues getUnsafe() { return unsafeValues; }
     public boolean isPrimaryThread() { return Thread.currentThread() == primaryThread; }
-    public double[] getTPS() { return new double[]{20.0, 20.0, 20.0}; }
-    public double getAverageTickTime() { return 1.0; }
+    public double[] getTPS() {
+        refreshServerInfoIfStale();
+        double t = cachedTps > 0.0 ? cachedTps : 20.0;
+        return new double[]{t, t, t};
+    }
+    public double getAverageTickTime() {
+        refreshServerInfoIfStale();
+        return cachedMspt;
+    }
+    public boolean getOnlineMode() { refreshServerInfoIfStale(); return cachedOnlineMode; }
+    public int getPort() { refreshServerInfoIfStale(); return cachedPort; }
+    public String getIp() { return ""; }
+    public int getMaxPlayers() { refreshServerInfoIfStale(); return cachedMaxPlayers; }
+    public String getMotd() { refreshServerInfoIfStale(); return cachedMotd; }
+    public Component motd() { return Component.text(getMotd()); }
+    public java.util.Set<OfflinePlayer> getOperators() {
+        java.util.Set<OfflinePlayer> ops = new java.util.LinkedHashSet<>();
+        for (RinePlayer p : playersByName.values()) {
+            if (p.isOp()) ops.add(p.asBukkit());
+        }
+        return ops;
+    }
+    public java.util.Set<OfflinePlayer> getWhitelistedPlayers() { return java.util.Collections.emptySet(); }
+    public boolean hasWhitelist() { return false; }
     public File getPluginsFolder() { return new File("plugins"); }
     public File getWorldContainer() { return new File("."); }
 
@@ -391,6 +454,8 @@ public final class RineServer {
         private List<String> lore = new ArrayList<>();
         private Integer customModelData;
         private boolean unbreakable;
+        private final Map<Enchantment, Integer> enchants = new java.util.LinkedHashMap<>();
+        private final java.util.Set<ItemFlag> itemFlags = new java.util.LinkedHashSet<>();
         private final RinePersistentDataContainer pdc = new RinePersistentDataContainer();
         public boolean hasDisplayName() { return displayName != null || adventureName != null; }
         public String getDisplayName() { return displayName != null ? displayName : RineJson.componentToPlain(adventureName); }
@@ -405,7 +470,32 @@ public final class RineServer {
         public void setCustomModelData(Integer d) { this.customModelData = d; }
         public boolean isUnbreakable() { return unbreakable; }
         public void setUnbreakable(boolean u) { this.unbreakable = u; }
+        public boolean hasEnchants() { return !enchants.isEmpty(); }
+        public boolean hasEnchant(Enchantment ench) { return ench != null && enchants.containsKey(ench); }
+        public int getEnchantLevel(Enchantment ench) { return ench == null ? 0 : enchants.getOrDefault(ench, 0); }
+        public Map<Enchantment, Integer> getEnchants() { return Collections.unmodifiableMap(new java.util.LinkedHashMap<>(enchants)); }
+        public boolean addEnchant(Enchantment ench, int level, boolean ignoreLevelRestriction) {
+            if (ench == null) return false;
+            enchants.put(ench, level);
+            return true;
+        }
+        public boolean removeEnchant(Enchantment ench) { return ench != null && enchants.remove(ench) != null; }
+        public boolean hasConflictingEnchant(Enchantment ench) { return false; }
+        public void addItemFlags(ItemFlag... flags) { if (flags != null) Collections.addAll(itemFlags, flags); }
+        public void removeItemFlags(ItemFlag... flags) { if (flags != null) for (ItemFlag f : flags) itemFlags.remove(f); }
+        public java.util.Set<ItemFlag> getItemFlags() { return Collections.unmodifiableSet(new java.util.LinkedHashSet<>(itemFlags)); }
+        public boolean hasItemFlag(ItemFlag flag) { return flag != null && itemFlags.contains(flag); }
         public PersistentDataContainer getPersistentDataContainer() { return pdc.asBukkit(); }
-        public ItemMeta clone() { return Proxies.implement(ItemMeta.class, this); }
+        public ItemMeta clone() {
+            SimpleItemMeta copy = new SimpleItemMeta();
+            copy.displayName = this.displayName;
+            copy.adventureName = this.adventureName;
+            copy.lore = new ArrayList<>(this.lore);
+            copy.customModelData = this.customModelData;
+            copy.unbreakable = this.unbreakable;
+            copy.enchants.putAll(this.enchants);
+            copy.itemFlags.addAll(this.itemFlags);
+            return Proxies.implement(ItemMeta.class, copy);
+        }
     }
 }

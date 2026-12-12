@@ -18,10 +18,59 @@ public final class RinePersistentDataContainer {
     private final Map<NamespacedKey, Object> raw = new ConcurrentHashMap<>();
     private final PersistentDataAdapterContext adapterContext;
     private final PersistentDataContainer bukkit;
+    private volatile String scope;
 
     public RinePersistentDataContainer() {
         this.adapterContext = () -> new RinePersistentDataContainer().asBukkit();
         this.bukkit = Proxies.implement(PersistentDataContainer.class, this);
+    }
+
+    public void bindScope(String scope) {
+        this.scope = scope;
+        if (scope == null || !NativeBridge.isNativeReady()) return;
+        try {
+            com.google.gson.JsonObject res = RineJson.parseObject(
+                NativeBridge.querySync(RineJson.query("get_pdc", "scope", scope))
+            );
+            if (res.has("entries") && res.get("entries").isJsonArray()) {
+                for (com.google.gson.JsonElement el : res.getAsJsonArray("entries")) {
+                    if (!el.isJsonArray() || el.getAsJsonArray().size() < 2) continue;
+                    String k = el.getAsJsonArray().get(0).getAsString();
+                    String v = el.getAsJsonArray().get(1).getAsString();
+                    NamespacedKey nk = NamespacedKey.fromString(k);
+                    if (nk != null) raw.putIfAbsent(nk, decodePrimitive(v));
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String encodePrimitive(Object p) {
+        if (p instanceof String s) return "s:" + s;
+        if (p instanceof Integer i) return "i:" + i;
+        if (p instanceof Long l) return "l:" + l;
+        if (p instanceof Double d) return "d:" + d;
+        if (p instanceof Float f) return "f:" + f;
+        if (p instanceof Byte b) return "b:" + b;
+        if (p instanceof Short s) return "h:" + s;
+        return "s:" + p;
+    }
+
+    private static Object decodePrimitive(String enc) {
+        if (enc == null || enc.length() < 2 || enc.charAt(1) != ':') return enc;
+        String v = enc.substring(2);
+        try {
+            return switch (enc.charAt(0)) {
+                case 'i' -> Integer.parseInt(v);
+                case 'l' -> Long.parseLong(v);
+                case 'd' -> Double.parseDouble(v);
+                case 'f' -> Float.parseFloat(v);
+                case 'b' -> Byte.parseByte(v);
+                case 'h' -> Short.parseShort(v);
+                default -> v;
+            };
+        } catch (NumberFormatException e) {
+            return v;
+        }
     }
 
     public PersistentDataContainer asBukkit() {
@@ -30,7 +79,13 @@ public final class RinePersistentDataContainer {
 
     public <P, C> void set(NamespacedKey key, PersistentDataType<P, C> type, C value) {
         if (key == null || type == null || value == null) return;
-        raw.put(key, type.toPrimitive(value, adapterContext));
+        P prim = type.toPrimitive(value, adapterContext);
+        raw.put(key, prim);
+        String sc = this.scope;
+        if (sc != null) {
+            NativeBridge.pushAction(RineJson.action("set_pdc_entry",
+                "scope", sc, "key", key.toString(), "value", encodePrimitive(prim)));
+        }
     }
 
     public <P, C> boolean has(NamespacedKey key, PersistentDataType<P, C> type) {
@@ -61,7 +116,12 @@ public final class RinePersistentDataContainer {
     }
 
     public void remove(NamespacedKey key) {
-        if (key != null) raw.remove(key);
+        if (key == null) return;
+        raw.remove(key);
+        String sc = this.scope;
+        if (sc != null) {
+            NativeBridge.pushAction(RineJson.action("set_pdc_entry", "scope", sc, "key", key.toString()));
+        }
     }
 
     public boolean isEmpty() {
