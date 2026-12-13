@@ -160,6 +160,8 @@ pub struct Player {
     pub alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Frames queued during this tick, flushed once at tick end.
     pub out: Vec<Bytes>,
+    /// Indices into `out` already emitted by the plugin Netty outbound sink (skip re-interception).
+    out_post_netty: Vec<usize>,
 
     pub pos: [f64; 3],
     pub dim: rine_world::DimensionId,
@@ -348,6 +350,7 @@ impl Player {
             outbound: np.outbound,
             alive: np.alive,
             out: Vec::with_capacity(32),
+            out_post_netty: Vec::new(),
             pos: spawn,
             dim: rine_world::DimensionId::Overworld,
             yaw: 0.0,
@@ -471,6 +474,18 @@ impl Player {
         self.out.push(crate::out::frame(p));
     }
 
+    #[inline]
+    pub fn send_post_netty(&mut self, p: BytesMut) {
+        let idx = self.out.len();
+        self.out.push(crate::out::frame(p));
+        self.out_post_netty.push(idx);
+    }
+
+    #[inline]
+    pub fn out_and_post_netty(&mut self) -> (&str, &mut Vec<Bytes>, &[usize]) {
+        (&self.name, &mut self.out, &self.out_post_netty)
+    }
+
     /// Queue a block_changed_ack; sent after this tick's block updates.
     pub fn ack(&mut self, seq: i32) {
         self.ack_seq = self.ack_seq.max(seq);
@@ -482,6 +497,7 @@ impl Player {
     }
 
     pub fn flush(&mut self) {
+        self.out_post_netty.clear();
         if !self.out.is_empty() {
             let v = std::mem::take(&mut self.out);
             let n: usize = v.iter().map(|b| b.len()).sum();

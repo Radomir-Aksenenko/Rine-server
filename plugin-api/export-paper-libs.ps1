@@ -86,7 +86,12 @@ foreach ($jar in $jars) {
 Remove-Item -Force -ErrorAction SilentlyContinue $manifestFile
 
 # Copy paper-api runtime dependencies from local Gradle cache.
-$gradleCache = Join-Path $env:USERPROFILE '.gradle\caches\modules-2\files-2.1'
+$gradleRoots = @()
+if ($env:GRADLE_USER_HOME) { $gradleRoots += (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1') }
+$gradleRoots += (Join-Path $env:USERPROFILE '.gradle\caches\modules-2\files-2.1')
+if (Test-Path 'E:\PC-Storage\Development\gradle-home\caches\modules-2\files-2.1') {
+    $gradleRoots += 'E:\PC-Storage\Development\gradle-home\caches\modules-2\files-2.1'
+}
 $deps = @(
     'com.google.guava\guava\33.6.0-jre',
     'com.google.guava\failureaccess',
@@ -97,6 +102,9 @@ $deps = @(
     'org.apache.logging.log4j\log4j-api\2.26.0',
     'org.slf4j\slf4j-api\2.0.17',
     'com.mojang\brigadier\1.3.11',
+    'com.mojang\datafixerupper\10.0.21',
+    'org.xerial\sqlite-jdbc',
+    'com.mysql\mysql-connector-j',
     'net.md-5\bungeecord-chat',
     'net.kyori\adventure-api\5.2.0',
     'net.kyori\adventure-key\5.2.0',
@@ -123,12 +131,16 @@ $deps = @(
     'io.netty\netty-transport\4.2.16.Final'
 )
 foreach ($rel in $deps) {
-    $dir = Join-Path $gradleCache $rel
-    if (-not (Test-Path $dir)) { continue }
-    $jarFile = Get-ChildItem -Path $dir -Recurse -Filter '*.jar' |
-        Where-Object { $_.Name -notmatch '-(sources|javadoc)\.jar$' } |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
+    $jarFile = $null
+    foreach ($gradleCache in $gradleRoots) {
+        $dir = Join-Path $gradleCache $rel
+        if (-not (Test-Path $dir)) { continue }
+        $jarFile = Get-ChildItem -Path $dir -Recurse -Filter '*.jar' |
+            Where-Object { $_.Name -notmatch '-(sources|javadoc)\.jar$' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($jarFile) { break }
+    }
     if ($jarFile) {
         Copy-Item $jarFile.FullName (Join-Path $libsOut $jarFile.Name) -Force
         $count++

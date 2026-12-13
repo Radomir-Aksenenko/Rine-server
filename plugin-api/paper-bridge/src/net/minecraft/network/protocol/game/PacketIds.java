@@ -49,6 +49,7 @@ public final class PacketIds {
     public static final int C_SET_EXPERIENCE = 105;
     public static final int C_SET_HEALTH = 106;
     public static final int C_SET_HELD_SLOT = 107;
+    public static final int C_SET_PASSENGERS = 109;
     public static final int C_SET_SUBTITLE_TEXT = 114;
     public static final int C_SET_TIME = 115;
     public static final int C_SET_TITLE_TEXT = 116;
@@ -58,6 +59,7 @@ public final class PacketIds {
     public static final int C_SYSTEM_CHAT = 124;
     public static final int C_TAB_LIST = 125;
     public static final int C_TELEPORT_ENTITY = 128;
+    public static final int C_UPDATE_ATTRIBUTES = 134;
     public static final int C_UPDATE_MOB_EFFECT = 135;
 
     // Serverbound Play (0..68)

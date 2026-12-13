@@ -3,16 +3,23 @@ package rine.paper;
 import com.mojang.authlib.GameProfile;
 import io.papermc.paper.connection.PlayerGameConnection;
 import io.papermc.paper.threadedregions.scheduler.EntityScheduler;
+import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.title.Title;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import org.bukkit.FluidCollisionMode;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
 import org.bukkit.World;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.attribute.AttributeModifier;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Entity;
@@ -27,6 +34,7 @@ import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.metadata.MetadataValue;
 import org.bukkit.permissions.PermissibleBase;
 import org.bukkit.permissions.Permission;
 import org.bukkit.permissions.PermissionAttachment;
@@ -36,18 +44,25 @@ import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.scoreboard.Scoreboard;
+import org.bukkit.util.BoundingBox;
+import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -92,6 +107,21 @@ public final class RinePlayer {
     private final List<Entity> passengers = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private final Set<String> listeningChannels = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> hiddenEntities = ConcurrentHashMap.newKeySet();
+    private volatile String displayName;
+    private volatile Component adventureDisplayName;
+    private final Map<String, AttributeInstance> attributes = new ConcurrentHashMap<>();
+    private volatile float fallDistance = 0.0f;
+    private volatile boolean gliding = false;
+    private volatile boolean sleeping = false;
+    private volatile boolean sleepingIgnored = false;
+    private volatile boolean swimming = false;
+    private final Set<String> scoreboardTags = ConcurrentHashMap.newKeySet();
+    private final Map<String, List<MetadataValue>> metadata = new ConcurrentHashMap<>();
+    private static volatile Method channelSetRemoteAddressMethod;
+    private static volatile boolean channelSetRemoteAddressChecked = false;
+    private static volatile Field connectionAddressField;
+    private static volatile boolean connectionAddressFieldChecked = false;
     private volatile InetSocketAddress address = new InetSocketAddress("127.0.0.1", 0);
     private volatile int ping = 1;
     private volatile String localeStr = "en_us";
@@ -104,7 +134,14 @@ public final class RinePlayer {
     private volatile long lastVirtualOpenMs = 0L;
 
     public RinePlayer(String name, String uuidStr, RineWorld world, MinecraftServer nmsServer) {
+        this(name, uuidStr, world, nmsServer, null);
+    }
+
+    public RinePlayer(String name, String uuidStr, RineWorld world, MinecraftServer nmsServer, InetSocketAddress initialAddr) {
         this.name = name;
+        if (initialAddr != null) {
+            this.address = initialAddr;
+        }
         UUID parsed;
         try {
             parsed = (uuidStr != null && !uuidStr.isEmpty())
@@ -118,7 +155,12 @@ public final class RinePlayer {
         this.pdc.bindScope("player:" + parsed);
         this.inventory = Proxies.implement(PlayerInventory.class, new InvDelegate());
         GameProfile profile = new GameProfile(parsed, name);
-        this.nmsPlayer = new ServerPlayer(nmsServer, world.nmsLevel(), profile, this);
+        this.nmsPlayer = new ServerPlayer(nmsServer, world.nmsLevel(), profile, this, this.address);
+        if (this.nmsPlayer.connection != null
+            && this.nmsPlayer.connection.connection != null
+            && this.nmsPlayer.connection.connection.rineChannel() != null) {
+            this.nmsPlayer.connection.connection.rineChannel().setRemoteAddress(this.address);
+        }
         Player proxy = Proxies.implement(Player.class, this);
         this.bukkitPlayer = new CraftPlayer(proxy, nmsPlayer);
         this.scoreboard = RineServer.get().getScoreboardManager().getMainScoreboard();
@@ -154,6 +196,7 @@ public final class RinePlayer {
     }
 
     public Player asBukkit() { return bukkitPlayer; }
+    public org.bukkit.Server getServer() { return RineServer.get().asBukkit(); }
     public ServerPlayer nmsHandle() { return nmsPlayer; }
     public String getName() { return name; }
     public UUID getUniqueId() { return uuid; }
@@ -244,10 +287,55 @@ public final class RinePlayer {
         if (addr != null) {
             this.address = addr;
             if (nmsPlayer.connection != null && nmsPlayer.connection.connection != null) {
-                nmsPlayer.connection.connection.setRemoteAddress(addr);
+                var conn = nmsPlayer.connection.connection;
+                conn.setRemoteAddress(addr);
+                syncConnectionAddressField(conn, addr);
+                var ch = conn.rineChannel();
+                if (ch != null) {
+                    syncChannelRemoteAddress(ch, addr);
+                }
             }
         }
     }
+
+    private static void syncConnectionAddressField(Object conn, InetSocketAddress addr) {
+        if (!connectionAddressFieldChecked) {
+            try {
+                connectionAddressField = conn.getClass().getField("address");
+            } catch (NoSuchFieldException ignored) {
+            } finally {
+                connectionAddressFieldChecked = true;
+            }
+        }
+        Field f = connectionAddressField;
+        if (f != null) {
+            try {
+                f.set(conn, addr);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void syncChannelRemoteAddress(Object ch, InetSocketAddress addr) {
+        if (!channelSetRemoteAddressChecked) {
+            Method found = null;
+            try {
+                found = ch.getClass().getMethod("setRemoteAddress", InetSocketAddress.class);
+            } catch (NoSuchMethodException ignored) {
+                try {
+                    found = ch.getClass().getMethod("setRemoteAddress", SocketAddress.class);
+                } catch (NoSuchMethodException ignored2) {}
+            }
+            channelSetRemoteAddressMethod = found;
+            channelSetRemoteAddressChecked = true;
+        }
+        Method m = channelSetRemoteAddressMethod;
+        if (m != null) {
+            try {
+                m.invoke(ch, addr);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     public String getLocale() { return localeStr; }
     public Locale locale() {
         return Locale.forLanguageTag(localeStr.replace('_', '-'));
@@ -259,14 +347,305 @@ public final class RinePlayer {
     public void setClientBrandName(String brand) {
         if (brand != null && !brand.isBlank()) this.clientBrandName = brand.trim();
     }
-    public Pose getPose() { return sneaking ? Pose.SNEAKING : Pose.STANDING; }
-
-    public void addListeningChannel(String channel) {
-        if (channel != null && !channel.isBlank()) listeningChannels.add(channel);
+    public Pose getPose() {
+        if (gliding) return Pose.FALL_FLYING;
+        if (swimming) return Pose.SWIMMING;
+        return sneaking ? Pose.SNEAKING : Pose.STANDING;
     }
 
-    public void removeListeningChannel(String channel) {
-        if (channel != null) listeningChannels.remove(channel);
+    public boolean canSee(Player other) {
+        return other != null && !hiddenEntities.contains(other.getUniqueId());
+    }
+
+    public boolean canSee(Entity entity) {
+        return entity != null && !hiddenEntities.contains(entity.getUniqueId());
+    }
+
+    public void hidePlayer(Plugin plugin, Player target) {
+        if (target != null) hiddenEntities.add(target.getUniqueId());
+    }
+
+    public void hidePlayer(Player target) {
+        if (target != null) hiddenEntities.add(target.getUniqueId());
+    }
+
+    public void showPlayer(Plugin plugin, Player target) {
+        if (target != null) hiddenEntities.remove(target.getUniqueId());
+    }
+
+    public void showPlayer(Player target) {
+        if (target != null) hiddenEntities.remove(target.getUniqueId());
+    }
+
+    public void hideEntity(Plugin plugin, Entity target) {
+        if (target != null) hiddenEntities.add(target.getUniqueId());
+    }
+
+    public void showEntity(Plugin plugin, Entity target) {
+        if (target != null) hiddenEntities.remove(target.getUniqueId());
+    }
+
+    public String getDisplayName() {
+        return displayName != null && !displayName.isEmpty() ? displayName : name;
+    }
+
+    public void setDisplayName(String name) {
+        this.displayName = name;
+        this.adventureDisplayName = name != null ? Component.text(name) : null;
+    }
+
+    public Component displayName() {
+        return adventureDisplayName != null ? adventureDisplayName : Component.text(getDisplayName());
+    }
+
+    public void displayName(Component displayName) {
+        this.adventureDisplayName = displayName;
+        this.displayName = displayName != null ? RineJson.componentToPlain(displayName) : null;
+    }
+
+    public AttributeInstance getAttribute(Attribute attribute) {
+        if (attribute == null) return null;
+        String key = attribute.getKey().getKey();
+        return attributes.computeIfAbsent(key, k -> createAttributeInstance(attribute, defaultAttributeValue(k)));
+    }
+
+    private static double defaultAttributeValue(String key) {
+        return switch (key) {
+            case "block_interaction_range" -> 4.5;
+            case "entity_interaction_range" -> 3.0;
+            case "max_health" -> 20.0;
+            case "movement_speed" -> 0.1;
+            case "attack_damage" -> 1.0;
+            case "attack_speed" -> 4.0;
+            case "scale" -> 1.0;
+            case "step_height" -> 0.6;
+            case "gravity" -> 0.08;
+            case "jump_strength" -> 0.42;
+            default -> 1.0;
+        };
+    }
+
+    private static AttributeInstance createAttributeInstance(Attribute attribute, double defaultVal) {
+        return Proxies.implement(AttributeInstance.class, new Object() {
+            private final List<AttributeModifier> modifiers = new ArrayList<>();
+            private double baseValue = defaultVal;
+
+            public Attribute getAttribute() { return attribute; }
+            public double getDefaultValue() { return defaultVal; }
+            public synchronized double getBaseValue() { return baseValue; }
+            public synchronized void setBaseValue(double value) { this.baseValue = value; }
+
+            public synchronized Collection<AttributeModifier> getModifiers() {
+                return Collections.unmodifiableList(new ArrayList<>(modifiers));
+            }
+
+            public synchronized AttributeModifier getModifier(Key key) {
+                if (key == null) return null;
+                String target = key.asString();
+                for (AttributeModifier m : modifiers) {
+                    if (m.getKey() != null && target.equals(m.getKey().asString())) return m;
+                }
+                return null;
+            }
+
+            public synchronized AttributeModifier getModifier(UUID uuid) {
+                if (uuid == null) return null;
+                for (AttributeModifier m : modifiers) {
+                    if (uuid.equals(m.getUniqueId())) return m;
+                }
+                return null;
+            }
+
+            public synchronized void addModifier(AttributeModifier modifier) {
+                if (modifier == null) return;
+                removeModifier(modifier);
+                modifiers.add(modifier);
+            }
+
+            public synchronized void addTransientModifier(AttributeModifier modifier) {
+                addModifier(modifier);
+            }
+
+            public synchronized void removeModifier(AttributeModifier modifier) {
+                if (modifier == null) return;
+                modifiers.removeIf(m -> m.equals(modifier)
+                    || Objects.equals(m.getKey(), modifier.getKey())
+                    || Objects.equals(m.getUniqueId(), modifier.getUniqueId()));
+            }
+
+            public synchronized void removeModifier(Key key) {
+                if (key == null) return;
+                String target = key.asString();
+                modifiers.removeIf(m -> m.getKey() != null && target.equals(m.getKey().asString()));
+            }
+
+            public synchronized void removeModifier(UUID uuid) {
+                if (uuid == null) return;
+                modifiers.removeIf(m -> uuid.equals(m.getUniqueId()));
+            }
+
+            public synchronized double getValue() {
+                double val = baseValue;
+                for (AttributeModifier m : modifiers) {
+                    if (m.getOperation() == AttributeModifier.Operation.ADD_NUMBER) {
+                        val += m.getAmount();
+                    }
+                }
+                double scalarSum = 0.0;
+                for (AttributeModifier m : modifiers) {
+                    if (m.getOperation() == AttributeModifier.Operation.ADD_SCALAR) {
+                        scalarSum += m.getAmount();
+                    }
+                }
+                double total = val * (1.0 + scalarSum);
+                for (AttributeModifier m : modifiers) {
+                    if (m.getOperation() == AttributeModifier.Operation.MULTIPLY_SCALAR_1) {
+                        total *= (1.0 + m.getAmount());
+                    }
+                }
+                return total;
+            }
+        });
+    }
+
+    public double getWidth() { return 0.6; }
+    public double getHeight() { return (swimming || gliding) ? 0.6 : (sneaking ? 1.5 : 1.8); }
+
+    public BoundingBox getBoundingBox() {
+        Location loc = getLocation();
+        double h = getHeight();
+        return BoundingBox.of(loc, 0.3, h / 2.0, 0.3).shift(0.0, h / 2.0, 0.0);
+    }
+
+    public float getFallDistance() { return fallDistance; }
+    public void setFallDistance(float fallDistance) { this.fallDistance = Math.max(0.0f, fallDistance); }
+    public long getPlayerTime() { return world.getTime(); }
+    public long getPlayerTimeOffset() { return 0L; }
+    public boolean isGliding() { return gliding; }
+    public void setGliding(boolean gliding) { this.gliding = gliding; }
+    public boolean isSleeping() { return sleeping; }
+    public boolean isSleepingIgnored() { return sleepingIgnored; }
+    public void setSleepingIgnored(boolean isSleeping) { this.sleepingIgnored = isSleeping; }
+    public boolean isSwimming() { return swimming; }
+    public void setSwimming(boolean swimming) { this.swimming = swimming; }
+
+    public RayTraceResult rayTraceBlocks(double maxDistance) {
+        return rayTraceBlocks(maxDistance, FluidCollisionMode.NEVER);
+    }
+
+    public RayTraceResult rayTraceBlocks(double maxDistance, FluidCollisionMode fluidMode) {
+        if (maxDistance <= 0.0 || Double.isNaN(maxDistance)) return null;
+        Location eye = getEyeLocation();
+        Vector dir = eye.getDirection();
+        double lenSq = dir.lengthSquared();
+        if (lenSq <= 1e-12) return null;
+        if (Math.abs(lenSq - 1.0) > 1e-6) dir = dir.clone().normalize();
+
+        double ox = eye.getX(), oy = eye.getY(), oz = eye.getZ();
+        double dx = dir.getX(), dy = dir.getY(), dz = dir.getZ();
+        int bx = (int) Math.floor(ox), by = (int) Math.floor(oy), bz = (int) Math.floor(oz);
+        int stepX = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+        int stepY = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
+        int stepZ = dz > 0 ? 1 : (dz < 0 ? -1 : 0);
+        double tDeltaX = dx == 0.0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dx);
+        double tDeltaY = dy == 0.0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dy);
+        double tDeltaZ = dz == 0.0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / dz);
+        double tMaxX = dx > 0 ? ((bx + 1.0 - ox) / dx) : (dx < 0 ? ((ox - bx) / -dx) : Double.POSITIVE_INFINITY);
+        double tMaxY = dy > 0 ? ((by + 1.0 - oy) / dy) : (dy < 0 ? ((oy - by) / -dy) : Double.POSITIVE_INFINITY);
+        double tMaxZ = dz > 0 ? ((bz + 1.0 - oz) / dz) : (dz < 0 ? ((oz - bz) / -dz) : Double.POSITIVE_INFINITY);
+
+        World bw = eye.getWorld();
+        Vector originVec = eye.toVector();
+        BlockFace hitFace = BlockFace.SELF;
+        double t = 0.0;
+        int minH = world.getMinHeight();
+        int maxH = world.getMaxHeight();
+
+        while (t <= maxDistance) {
+            if (by >= minH && by < maxH) {
+                Block block = bw.getBlockAt(bx, by, bz);
+                if (fluidMode == FluidCollisionMode.ALWAYS && block.isLiquid()) {
+                    return new RayTraceResult(new Vector(ox + dx * t, oy + dy * t, oz + dz * t), block, hitFace);
+                }
+                if (fluidMode == FluidCollisionMode.SOURCE_ONLY && block.isLiquid()) {
+                    String spec = block.getBlockData().getAsString();
+                    if (!spec.contains("level=") || spec.contains("level=0")) {
+                        return new RayTraceResult(new Vector(ox + dx * t, oy + dy * t, oz + dz * t), block, hitFace);
+                    }
+                }
+                if (!block.isPassable()) {
+                    RayTraceResult bbHit = block.getBoundingBox().rayTrace(originVec, dir, maxDistance);
+                    if (bbHit != null) {
+                        BlockFace face = bbHit.getHitBlockFace() != null ? bbHit.getHitBlockFace() : hitFace;
+                        return new RayTraceResult(bbHit.getHitPosition(), block, face);
+                    }
+                }
+            }
+            if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+                t = tMaxX;
+                tMaxX += tDeltaX;
+                bx += stepX;
+                hitFace = stepX > 0 ? BlockFace.WEST : BlockFace.EAST;
+            } else if (tMaxY <= tMaxZ) {
+                t = tMaxY;
+                tMaxY += tDeltaY;
+                by += stepY;
+                hitFace = stepY > 0 ? BlockFace.DOWN : BlockFace.UP;
+            } else {
+                t = tMaxZ;
+                tMaxZ += tDeltaZ;
+                bz += stepZ;
+                hitFace = stepZ > 0 ? BlockFace.NORTH : BlockFace.SOUTH;
+            }
+        }
+        return null;
+    }
+
+    public Set<String> getScoreboardTags() {
+        return Collections.unmodifiableSet(scoreboardTags);
+    }
+
+    public boolean addScoreboardTag(String tag) {
+        return tag != null && scoreboardTags.size() < 1024 && scoreboardTags.add(tag);
+    }
+
+    public boolean removeScoreboardTag(String tag) {
+        return tag != null && scoreboardTags.remove(tag);
+    }
+
+    public void setMetadata(String metadataKey, MetadataValue newMetadataValue) {
+        RineEntity.setMetadata(metadata, metadataKey, newMetadataValue);
+    }
+
+    public List<MetadataValue> getMetadata(String metadataKey) {
+        return RineEntity.getMetadata(metadata, metadataKey);
+    }
+
+    public boolean hasMetadata(String metadataKey) {
+        return RineEntity.hasMetadata(metadata, metadataKey);
+    }
+
+    public void removeMetadata(String metadataKey, Plugin owningPlugin) {
+        RineEntity.removeMetadata(metadata, metadataKey, owningPlugin);
+    }
+
+    public void clearPluginData() {
+        hiddenEntities.clear();
+        synchronized (metadata) {
+            metadata.clear();
+        }
+    }
+
+    public void clearHiddenEntities() {
+        hiddenEntities.clear();
+    }
+
+    public boolean addListeningChannel(String channel) {
+        return channel != null && !channel.isBlank() && listeningChannels.add(channel);
+    }
+
+    public boolean removeListeningChannel(String channel) {
+        return channel != null && listeningChannels.remove(channel);
     }
 
     public void sendPluginMessage(Plugin source, String channel, byte[] message) {

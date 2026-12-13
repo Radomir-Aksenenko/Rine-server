@@ -245,7 +245,16 @@ public final class Host {
     ) throws Exception {
         RineServer srv = RineServer.get();
         File pluginsDir = jarFile.getParentFile();
-        File dataFolder = new File(pluginsDir, desc.getName());
+        File rawDataFolder = new File(pluginsDir, desc.getName());
+        File relDataFolder = rawDataFolder;
+        try {
+            Path cwd = Path.of(System.getProperty("user.dir", ".")).toAbsolutePath().normalize();
+            Path absData = rawDataFolder.toPath().toAbsolutePath().normalize();
+            if (absData.startsWith(cwd) && !absData.equals(cwd)) {
+                relDataFolder = cwd.relativize(absData).toFile();
+            }
+        } catch (Throwable ignored) {}
+        final File dataFolder = relDataFolder;
         List<URL> libUrls = new ArrayList<>(RineLibraryResolver.resolve(libraries, pluginsDir));
 
         if (loaderClass != null && !loaderClass.isBlank()) {
@@ -327,9 +336,21 @@ public final class Host {
                 Method setEnabled = JavaPlugin.class.getDeclaredMethod("setEnabled", boolean.class);
                 setEnabled.setAccessible(true);
                 setEnabled.invoke(jp, true);
-                if (mgr != null) mgr.fireCommands(ReloadableRegistrarEvent.Cause.INITIAL);
-                srv.pluginManagerImpl().callEvent(new PluginEnableEvent(jp));
-                Log.info("enabled Paper plugin " + desc.getName() + " v" + desc.getVersion());
+                if (!jp.isEnabled()) {
+                    PAPER_PLUGINS.remove(jp);
+                    try {
+                        srv.getServicesManager().unregisterAll(jp);
+                    } catch (Throwable ignored) {}
+                    try {
+                        srv.schedulerImpl().cancelTasks(jp);
+                    } catch (Throwable ignored) {}
+                    RineInternalAPIBridge.removeLifecycleManager(jp);
+                    Log.warn("Paper plugin " + desc.getName() + " disabled itself during onEnable");
+                } else {
+                    if (mgr != null) mgr.fireCommands(ReloadableRegistrarEvent.Cause.INITIAL);
+                    srv.pluginManagerImpl().callEvent(new PluginEnableEvent(jp));
+                    Log.info("enabled Paper plugin " + desc.getName() + " v" + desc.getVersion());
+                }
             } catch (Throwable t) {
                 Log.error("onEnable failed for " + desc.getName(), t);
                 PAPER_PLUGINS.remove(jp);
@@ -441,6 +462,7 @@ public final class Host {
 
     public static String[] drainActions() {
         RineServer.get().schedulerImpl().pollHeadlessSyncFallback();
+        rine.paper.nms.RineNettyChannel.recomputeGlobalInterceptMask();
         List<String> out = new ArrayList<>();
         Collections.addAll(out, rine.api.Server.get().drainActions());
         out.addAll(NativeBridge.drainFallbackActions());
@@ -627,6 +649,7 @@ public final class Host {
         srv.paperSchedulersImpl().shutdown();
         RineNettyChannel.clearPluginHandlersAll();
         srv.clearPluginState();
+        rine.paper.spi.RineLog4jProvider.clearFiltersAll();
         RineClassLoaderStorage.closeAllLoaders();
         for (URLClassLoader cl : RINE_LOADERS) {
             try { cl.close(); } catch (Throwable ignored) {}
@@ -719,6 +742,11 @@ public final class Host {
             case "server_tick" -> {
                 long tick = obj.has("tick") ? obj.get("tick").getAsLong() : 0L;
                 srv.nmsServer().setTickCount((int) tick);
+                try {
+                    srv.nmsServer().tickEntities();
+                } catch (Throwable t) {
+                    Log.error("nmsServer.tickEntities failed", t);
+                }
                 srv.schedulerImpl().tick(tick);
                 yield false;
             }
@@ -981,10 +1009,11 @@ public final class Host {
                 yield callPaper(new ChunkLoadEvent(w.getChunkAt(cx, cz), isNew));
             }
             case "chunk_unload" -> {
-                if (!hasPaperListeners(ChunkUnloadEvent.getHandlerList())) yield false;
                 RineWorld w = worldFromEvent(srv, obj, null);
                 int cx = obj.has("cx") ? obj.get("cx").getAsInt() : 0;
                 int cz = obj.has("cz") ? obj.get("cz").getAsInt() : 0;
+                w.nmsLevel().evictChunk(cx, cz);
+                if (!hasPaperListeners(ChunkUnloadEvent.getHandlerList())) yield false;
                 yield callPaper(new ChunkUnloadEvent(w.getChunkAt(cx, cz)));
             }
             case "async_player_pre_login" -> {
@@ -1004,11 +1033,15 @@ public final class Host {
                 String uuidStr = obj.has("uuid") ? obj.get("uuid").getAsString() : "";
                 String host = obj.has("hostname") ? obj.get("hostname").getAsString() : "localhost";
                 String addrStr = obj.has("address") ? obj.get("address").getAsString() : "127.0.0.1";
-                RinePlayer rp = srv.trackJoin(name, uuidStr);
-                PlayerLoginEvent ev = new PlayerLoginEvent(rp.asBukkit(), host, parseAddr(addrStr));
+                InetAddress addr = parseAddr(addrStr);
+                boolean wasOnline = srv.getOnlinePlayerImpl(name) != null;
+                RinePlayer rp = srv.trackJoin(name, uuidStr, new InetSocketAddress(addr, 0));
+                PlayerLoginEvent ev = new PlayerLoginEvent(rp.asBukkit(), host, addr);
                 srv.pluginManagerImpl().callEvent(ev);
                 if (ev.getResult() != PlayerLoginEvent.Result.ALLOWED) {
-                    srv.trackQuit(name);
+                    if (!wasOnline) {
+                        srv.trackQuit(name);
+                    }
                     yield true;
                 }
                 yield false;
@@ -1264,7 +1297,7 @@ public final class Host {
                 String et = obj.has("entity_type") ? obj.get("entity_type").getAsString() : "minecraft:player";
                 String vt = obj.has("vehicle_type") ? obj.get("vehicle_type").getAsString() : "minecraft:boat";
                 RineWorld w = worldFromEvent(srv, obj, null);
-                yield callPaper(new EntityMountEvent(RineEntity.create(w, eid, et, 0, 64, 0), RineEntity.create(w, vid, vt, 0, 64, 0)));
+                yield callPaper(new EntityMountEvent(resolveEventEntity(srv, w, eid, et), resolveEventEntity(srv, w, vid, vt)));
             }
             case "entity_dismount" -> {
                 if (!hasPaperListeners(EntityDismountEvent.getHandlerList())) yield false;
@@ -1273,7 +1306,7 @@ public final class Host {
                 String et = obj.has("entity_type") ? obj.get("entity_type").getAsString() : "minecraft:player";
                 String vt = obj.has("vehicle_type") ? obj.get("vehicle_type").getAsString() : "minecraft:boat";
                 RineWorld w = worldFromEvent(srv, obj, null);
-                yield callPaper(new EntityDismountEvent(RineEntity.create(w, eid, et, 0, 64, 0), RineEntity.create(w, vid, vt, 0, 64, 0)));
+                yield callPaper(new EntityDismountEvent(resolveEventEntity(srv, w, eid, et), resolveEventEntity(srv, w, vid, vt)));
             }
             case "custom_click_action" -> {
                 if (!hasPaperListeners(PlayerCustomClickEvent.getHandlerList())) yield false;
@@ -1291,6 +1324,25 @@ public final class Host {
             }
             default -> false;
         };
+    }
+
+    private static Entity resolveEventEntity(RineServer srv, RineWorld w, int eid, String entityType) {
+        if (eid > 0) {
+            RinePlayer p = srv.findOnlinePlayerByEid(eid);
+            if (p != null) return p.asBukkit();
+            net.minecraft.world.entity.Entity nmsEnt = w.nmsLevel().getEntity(eid);
+            if (nmsEnt == null) {
+                for (net.minecraft.server.level.ServerLevel lvl : srv.nmsServer().getAllLevels()) {
+                    nmsEnt = lvl.getEntity(eid);
+                    if (nmsEnt != null) break;
+                }
+            }
+            if (nmsEnt != null) {
+                Entity bukkitEnt = nmsEnt.getBukkitEntity();
+                if (bukkitEnt != null) return bukkitEnt;
+            }
+        }
+        return RineEntity.create(w, eid, entityType, 0, 64, 0);
     }
 
     private static Item createItemEntity(RineWorld w, int eid, ItemStack stack, Location loc) {
@@ -1413,9 +1465,9 @@ public final class Host {
             case "join" -> {
                 String name = f[1];
                 String uuid = f.length > 2 ? f[2] : "";
+                InetSocketAddress parsedAddr = (f.length > 3 && !f[3].isBlank()) ? parseSocketAddr(f[3]) : null;
                 rine.api.Server.get().trackJoin(name);
-                RinePlayer rp = srv.trackJoin(name, uuid);
-                if (f.length > 3 && !f[3].isBlank()) rp.setAddress(parseSocketAddr(f[3]));
+                RinePlayer rp = srv.trackJoin(name, uuid, parsedAddr);
                 if (f.length > 4 && !f[4].isBlank()) rp.setLocale(f[4]);
                 if (f.length > 5 && !f[5].isBlank()) rp.setClientBrandName(f[5]);
                 boolean c = false;

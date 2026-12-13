@@ -849,7 +849,7 @@ fn send_plugin_payload(players: &mut [Option<super::player::Player>], player: &s
 fn send_raw_packet(players: &mut [Option<super::player::Player>], player: &str, data: &[u8]) {
     if !data.is_empty() {
         if let Some(p) = find_player_mut(players, player) {
-            p.send(bytes::BytesMut::from(data));
+            p.send_post_netty(bytes::BytesMut::from(data));
         }
     }
 }

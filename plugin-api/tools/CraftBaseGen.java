@@ -25,14 +25,19 @@ import java.util.Set;
 public final class CraftBaseGen {
     public static void main(String[] args) throws Exception {
         File outDir = new File(args[0]);
-        generate(outDir, "org.bukkit.craftbukkit", "CraftServerBase", org.bukkit.Server.class);
-        generate(outDir, "org.bukkit.craftbukkit", "CraftWorldBase", org.bukkit.World.class);
-        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftPlayerBase", org.bukkit.entity.Player.class);
-        generate(outDir, "org.bukkit.craftbukkit", "CraftChunkBase", org.bukkit.Chunk.class);
-        generate(outDir, "org.bukkit.craftbukkit.block", "CraftBlockBase", org.bukkit.block.Block.class);
+        generate(outDir, "org.bukkit.craftbukkit", "CraftServerBase", org.bukkit.Server.class, null);
+        generate(outDir, "org.bukkit.craftbukkit", "CraftWorldBase", org.bukkit.World.class, null);
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftEntityBase", org.bukkit.entity.Entity.class, null);
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftLivingEntityBase", org.bukkit.entity.LivingEntity.class, "org.bukkit.craftbukkit.entity.CraftEntity");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftArmorStandBase", org.bukkit.entity.ArmorStand.class, "org.bukkit.craftbukkit.entity.CraftLivingEntity");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftShulkerBase", org.bukkit.entity.Shulker.class, "org.bukkit.craftbukkit.entity.CraftLivingEntity");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftAreaEffectCloudBase", org.bukkit.entity.AreaEffectCloud.class, "org.bukkit.craftbukkit.entity.CraftEntity");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftPlayerBase", org.bukkit.entity.Player.class, "org.bukkit.craftbukkit.entity.CraftLivingEntity");
+        generate(outDir, "org.bukkit.craftbukkit", "CraftChunkBase", org.bukkit.Chunk.class, null);
+        generate(outDir, "org.bukkit.craftbukkit.block", "CraftBlockBase", org.bukkit.block.Block.class, null);
     }
 
-    private static void generate(File outDir, String pkg, String clsName, Class<?> iface) throws Exception {
+    private static void generate(File outDir, String pkg, String clsName, Class<?> iface, String superClass) throws Exception {
         // Deduplicate methods by erased signature, preferring most specific return type
         Map<String, Method> methods = new LinkedHashMap<>();
         List<Method> all = new ArrayList<>();
@@ -53,11 +58,25 @@ public final class CraftBaseGen {
         StringBuilder sb = new StringBuilder();
         sb.append("package ").append(pkg).append(";\n\n");
         sb.append("@SuppressWarnings({\"all\", \"deprecation\", \"unchecked\", \"rawtypes\"})\n");
-        sb.append("public abstract class ").append(clsName).append(" implements ").append(iface.getCanonicalName()).append(" {\n");
-        sb.append("    protected final ").append(iface.getCanonicalName()).append(" delegate;\n\n");
-        sb.append("    protected ").append(clsName).append("(").append(iface.getCanonicalName()).append(" delegate) {\n");
-        sb.append("        this.delegate = delegate;\n");
-        sb.append("    }\n\n");
+        sb.append("public abstract class ").append(clsName);
+        if (superClass != null) {
+            sb.append(" extends ").append(superClass);
+        }
+        sb.append(" implements ").append(iface.getCanonicalName()).append(" {\n");
+        String delegateField = (superClass != null)
+            ? Character.toLowerCase(clsName.charAt(0)) + clsName.substring(1) + "Delegate"
+            : "delegate";
+        sb.append("    protected final ").append(iface.getCanonicalName()).append(" ").append(delegateField).append(";\n\n");
+        if (superClass != null) {
+            sb.append("    protected ").append(clsName).append("(").append(iface.getCanonicalName()).append(" delegate, net.minecraft.world.entity.Entity entity) {\n");
+            sb.append("        super(delegate, entity);\n");
+            sb.append("        this.").append(delegateField).append(" = delegate;\n");
+            sb.append("    }\n\n");
+        } else {
+            sb.append("    protected ").append(clsName).append("(").append(iface.getCanonicalName()).append(" delegate) {\n");
+            sb.append("        this.").append(delegateField).append(" = delegate;\n");
+            sb.append("    }\n\n");
+        }
 
         for (Method m : methods.values()) {
             // Type parameters
@@ -105,7 +124,7 @@ public final class CraftBaseGen {
             }
             sb.append(" { ");
             if (m.getReturnType() != void.class) sb.append("return ");
-            sb.append("delegate.").append(m.getName()).append("(");
+            sb.append(delegateField).append(".").append(m.getName()).append("(");
             for (int i = 0; i < pts.length; i++) {
                 if (i > 0) sb.append(", ");
                 sb.append("p").append(i);

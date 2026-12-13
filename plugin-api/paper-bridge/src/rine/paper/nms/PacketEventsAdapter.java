@@ -90,6 +90,7 @@ public final class PacketEventsAdapter {
                 super.write(ctx, msg, promise);
             }
         });
+        RineNettyChannel.recomputeGlobalInterceptMask();
         return true;
     }
 
@@ -97,8 +98,11 @@ public final class PacketEventsAdapter {
         RineNettyChannel ch = channelOf(player);
         if (ch == null || handlerName == null || ch.pipeline().get(handlerName) == null) return false;
         ch.pipeline().remove(handlerName);
-        NativeBridge.setPacketInterceptIds(false, null);
-        NativeBridge.setPacketInterceptIds(true, null);
+        RineNettyChannel.recomputeGlobalInterceptMask();
+        if (RineNettyChannel.currentInterceptMask() == 0) {
+            NativeBridge.setPacketInterceptIds(false, null);
+            NativeBridge.setPacketInterceptIds(true, null);
+        }
         return true;
     }
 

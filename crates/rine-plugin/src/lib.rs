@@ -1104,9 +1104,14 @@ fn find_paper_libs() -> Option<PathBuf> {
             return Some(pb);
         }
     }
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
     let candidates = [
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("paper-libs"))),
-        std::env::current_dir().ok().map(|d| d.join("plugin-api").join("paper-libs")),
+        exe_dir.as_ref().map(|d| d.join("paper-libs")),
+        exe_dir.as_ref().and_then(|d| d.parent()).and_then(|d| d.parent()).map(|d| d.join("plugin-api").join("paper-libs")),
+        cwd.as_ref().map(|d| d.join("paper-libs")),
+        cwd.as_ref().map(|d| d.join("plugin-api").join("paper-libs")),
+        cwd.as_ref().and_then(|d| d.parent()).map(|d| d.join("plugin-api").join("paper-libs")),
         Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/paper-libs")),
     ];
     candidates.into_iter().flatten().find(|d| d.is_dir())
@@ -1235,6 +1240,15 @@ fn run(s: Startup) {
     let init_args = match InitArgsBuilder::new()
         .version(JNIVersion::V1_8)
         .option(format!("-Djava.class.path={classpath}"))
+        .option("--enable-native-access=ALL-UNNAMED")
+        .option("--add-opens=java.base/java.lang=ALL-UNNAMED")
+        .option("--add-opens=java.base/java.lang.reflect=ALL-UNNAMED")
+        .option("--add-opens=java.base/java.lang.invoke=ALL-UNNAMED")
+        .option("--add-opens=java.base/java.net=ALL-UNNAMED")
+        .option("--add-opens=java.base/java.io=ALL-UNNAMED")
+        .option("--add-opens=java.base/java.nio=ALL-UNNAMED")
+        .option("--add-opens=java.base/java.util=ALL-UNNAMED")
+        .option("--add-opens=java.base/sun.nio.ch=ALL-UNNAMED")
         .build()
     {
         Ok(args) => args,

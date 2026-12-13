@@ -1,5 +1,6 @@
 package net.minecraft.server;
 
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.ServerConnectionListener;
 import net.minecraft.server.players.PlayerList;
@@ -42,6 +43,8 @@ public class MinecraftServer {
     public void setTickCount(int tick) { this.tickCount = tick; }
     public String getServerVersion() { return "26.3"; }
     public int getProtocolVersion() { return 777; }
+    public boolean isDebugging() { return false; }
+    public RegistryAccess.Frozen registryAccess() { return RegistryAccess.EMPTY; }
 
     public ServerLevel getOrCreateLevel(RineWorld world) {
         return levels.computeIfAbsent(world.getDimKey(), k -> new ServerLevel(this, world));
@@ -53,5 +56,18 @@ public class MinecraftServer {
 
     public Collection<ServerLevel> getAllLevels() {
         return Collections.unmodifiableCollection(levels.values());
+    }
+
+    public void tickEntities() {
+        for (ServerLevel level : levels.values()) {
+            level.tickEntities();
+        }
+    }
+
+    public void clearPluginState() {
+        connection.clearPluginHandlers();
+        for (ServerLevel lvl : levels.values()) {
+            lvl.clearPluginState();
+        }
     }
 }

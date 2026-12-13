@@ -2,9 +2,9 @@ package rine.paper.spi;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.Marker;
+import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.message.Message;
 import org.apache.logging.log4j.message.MessageFactory;
-import org.apache.logging.log4j.spi.AbstractLogger;
 import org.apache.logging.log4j.spi.ExtendedLogger;
 import org.apache.logging.log4j.spi.LoggerContext;
 import org.apache.logging.log4j.spi.LoggerContextFactory;
@@ -25,8 +25,16 @@ public final class RineLog4jProvider extends Provider {
         super(10, "2.6.0", RineLoggerContextFactory.class);
     }
 
+    public static void clearFiltersAll() {
+        for (ExtendedLogger logger : RineLoggerContextFactory.CONTEXT.loggers.values()) {
+            if (logger instanceof Logger coreLogger) {
+                coreLogger.clearFilters();
+            }
+        }
+    }
+
     public static final class RineLoggerContextFactory implements LoggerContextFactory {
-        private static final LoggerContext CONTEXT = new RineLoggerContext();
+        private static final RineLoggerContext CONTEXT = new RineLoggerContext();
 
         @Override
         public LoggerContext getContext(String fqcn, ClassLoader loader, Object externalContext, boolean currentContext) {
@@ -63,19 +71,23 @@ public final class RineLog4jProvider extends Provider {
             return loggers.computeIfAbsent(key, k -> new RineLog4jLogger(k, messageFactory));
         }
 
-        @Override public boolean hasLogger(String name) { return name != null && loggers.containsKey(name); }
+        @Override public boolean hasLogger(String name) {
+            String key = (name == null || name.isEmpty()) ? "Rine" : name;
+            return loggers.containsKey(key);
+        }
         @Override public boolean hasLogger(String name, MessageFactory messageFactory) { return hasLogger(name); }
         @Override public boolean hasLogger(String name, Class<? extends MessageFactory> messageFactoryClass) { return hasLogger(name); }
     }
 
-    private static final class RineLog4jLogger extends AbstractLogger {
+    private static final class RineLog4jLogger extends Logger {
         RineLog4jLogger(String name, MessageFactory mf) {
             super(name, mf);
         }
 
         @Override
         public Level getLevel() {
-            return Proxies.isDebug() ? Level.DEBUG : Level.INFO;
+            Level explicit = configuredLevel();
+            return explicit != null ? explicit : (Proxies.isDebug() ? Level.DEBUG : Level.INFO);
         }
 
         @Override
@@ -158,14 +170,18 @@ public final class RineLog4jProvider extends Provider {
             return isLevelEnabled(level);
         }
 
-        private static boolean isLevelEnabled(Level level) {
+        private boolean isLevelEnabled(Level level) {
             if (level == null || level == Level.OFF) return false;
-            if (level.isMoreSpecificThan(Level.INFO)) return true;
-            return Proxies.isDebug();
+            Level configured = configuredLevel();
+            Level threshold = configured != null ? configured : getLevel();
+            return level.isMoreSpecificThan(threshold);
         }
 
         @Override
         public void logMessage(String fqcn, Level level, Marker marker, Message message, Throwable t) {
+            if (isFilteredOut(level, marker, message, t)) {
+                return;
+            }
             String msg = "[" + getName() + "] " + (message != null ? message.getFormattedMessage() : "");
             if (level == Level.FATAL || level == Level.ERROR) {
                 Log.error(msg, t);
@@ -173,7 +189,7 @@ public final class RineLog4jProvider extends Provider {
                 Log.warn(t != null ? msg + ": " + t : msg);
             } else if (level == Level.INFO) {
                 Log.info(msg);
-            } else if (Proxies.isDebug()) {
+            } else if (isLevelEnabled(level)) {
                 Log.info("[" + level.name() + "] " + msg);
             }
         }

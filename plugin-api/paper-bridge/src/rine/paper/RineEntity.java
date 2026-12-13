@@ -8,16 +8,22 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Monster;
 import org.bukkit.entity.Pose;
 import org.bukkit.entity.Projectile;
+import org.bukkit.metadata.MetadataValue;
 import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.projectiles.ProjectileSource;
 import org.bukkit.util.BoundingBox;
 import org.bukkit.util.Vector;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -73,13 +79,17 @@ public final class RineEntity {
     private final List<Entity> passengers = new CopyOnWriteArrayList<>();
     private ProjectileSource shooter;
     private final RinePersistentDataContainer pdc = new RinePersistentDataContainer();
+    private final Set<String> scoreboardTags = ConcurrentHashMap.newKeySet();
+    private final Map<String, List<MetadataValue>> metadata = new ConcurrentHashMap<>();
     private final io.papermc.paper.threadedregions.scheduler.EntityScheduler entityScheduler;
     private final Entity bukkitEntity;
 
-    private RineEntity(RineWorld world, int entityId, EntityType type, String rawName, double x, double y, double z) {
+    private RineEntity(RineWorld world, int entityId, UUID explicitUuid, EntityType type, String rawName, double x, double y, double z) {
         this.world = world;
         this.entityId = entityId;
-        this.uuid = UUID.nameUUIDFromBytes(("rine:entity:" + entityId + ":" + rawName).getBytes(StandardCharsets.UTF_8));
+        this.uuid = explicitUuid != null
+            ? explicitUuid
+            : UUID.nameUUIDFromBytes(("rine:entity:" + entityId + ":" + rawName).getBytes(StandardCharsets.UTF_8));
         this.type = type != null ? type : EntityType.UNKNOWN;
         this.rawName = rawName != null ? rawName : this.type.name().toLowerCase();
         this.x = x;
@@ -99,12 +109,20 @@ public final class RineEntity {
 
     public static Entity create(RineWorld world, int entityId, String entityType, double x, double y, double z) {
         EntityType et = parseEntityType(entityType);
-        return new RineEntity(world, entityId, et, entityType, x, y, z).asBukkit();
+        return new RineEntity(world, entityId, null, et, entityType, x, y, z).asBukkit();
+    }
+
+    public static Entity create(int entityId, UUID uuid, String entityType, World bukkitWorld) {
+        RineWorld rw = bukkitWorld != null
+            ? RineServer.get().worldForDim(bukkitWorld.getName())
+            : RineServer.get().worldForDim("minecraft:overworld");
+        EntityType et = parseEntityType(entityType);
+        return new RineEntity(rw, entityId, uuid, et, entityType, 0.0, 64.0, 0.0).asBukkit();
     }
 
     public static LivingEntity createLiving(RineWorld world, int entityId, String entityType, double x, double y, double z) {
         EntityType et = parseEntityType(entityType);
-        RineEntity ent = new RineEntity(world, entityId, et, entityType, x, y, z);
+        RineEntity ent = new RineEntity(world, entityId, null, et, entityType, x, y, z);
         if (ent.bukkitEntity instanceof LivingEntity le) return le;
         return Proxies.implement(LivingEntity.class, ent);
     }
@@ -119,6 +137,7 @@ public final class RineEntity {
     }
 
     public Entity asBukkit() { return bukkitEntity; }
+    public org.bukkit.Server getServer() { return RineServer.get().asBukkit(); }
     public io.papermc.paper.threadedregions.scheduler.EntityScheduler getScheduler() { return entityScheduler; }
     public int getEntityId() { return entityId; }
     public UUID getUniqueId() { return uuid; }
@@ -185,8 +204,74 @@ public final class RineEntity {
         NativeBridge.pushAction(RineJson.action("set_entity_flags", "entity_id", entityId, "custom_name_visible", flag));
     }
     public Pose getPose() { return Pose.STANDING; }
+    public double getWidth() { return 0.6; }
+    public double getHeight() { return 1.8; }
     public BoundingBox getBoundingBox() {
         return new BoundingBox(x - 0.3, y, z - 0.3, x + 0.3, y + 1.8, z + 0.3);
+    }
+
+    public Set<String> getScoreboardTags() {
+        return Collections.unmodifiableSet(scoreboardTags);
+    }
+
+    public boolean addScoreboardTag(String tag) {
+        return tag != null && scoreboardTags.size() < 1024 && scoreboardTags.add(tag);
+    }
+
+    public boolean removeScoreboardTag(String tag) {
+        return tag != null && scoreboardTags.remove(tag);
+    }
+
+    public void setMetadata(String metadataKey, MetadataValue newMetadataValue) {
+        setMetadata(metadata, metadataKey, newMetadataValue);
+    }
+
+    public List<MetadataValue> getMetadata(String metadataKey) {
+        return getMetadata(metadata, metadataKey);
+    }
+
+    public boolean hasMetadata(String metadataKey) {
+        return hasMetadata(metadata, metadataKey);
+    }
+
+    public void removeMetadata(String metadataKey, Plugin owningPlugin) {
+        removeMetadata(metadata, metadataKey, owningPlugin);
+    }
+
+    static void setMetadata(Map<String, List<MetadataValue>> store, String key, MetadataValue value) {
+        if (key == null || value == null) return;
+        synchronized (store) {
+            List<MetadataValue> list = store.computeIfAbsent(key, k -> new CopyOnWriteArrayList<>());
+            Plugin owner = value.getOwningPlugin();
+            list.removeIf(existing -> Objects.equals(existing.getOwningPlugin(), owner));
+            list.add(value);
+        }
+    }
+
+    static List<MetadataValue> getMetadata(Map<String, List<MetadataValue>> store, String key) {
+        if (key == null) return Collections.emptyList();
+        synchronized (store) {
+            List<MetadataValue> list = store.get(key);
+            return (list == null || list.isEmpty()) ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(list));
+        }
+    }
+
+    static boolean hasMetadata(Map<String, List<MetadataValue>> store, String key) {
+        if (key == null) return false;
+        synchronized (store) {
+            List<MetadataValue> list = store.get(key);
+            return list != null && !list.isEmpty();
+        }
+    }
+
+    static void removeMetadata(Map<String, List<MetadataValue>> store, String key, Plugin owningPlugin) {
+        if (key == null || owningPlugin == null) return;
+        synchronized (store) {
+            List<MetadataValue> list = store.get(key);
+            if (list == null) return;
+            list.removeIf(existing -> Objects.equals(existing.getOwningPlugin(), owningPlugin));
+            if (list.isEmpty()) store.remove(key, list);
+        }
     }
     public List<Entity> getPassengers() { return Collections.unmodifiableList(passengers); }
     public boolean addPassenger(Entity passenger) {

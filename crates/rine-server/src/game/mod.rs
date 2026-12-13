@@ -375,16 +375,6 @@ impl Game {
     pub fn run_with_net(mut self, rx: crossbeam_channel::Receiver<String>, net: crate::net::NetHandles) {
         self.console_rx = Some(rx);
         self.net = Some(net);
-        let hb = crate::net::watchdog::WatchdogHeartbeat::new();
-        self.watchdog = Some(hb.clone());
-        let (wd_shared, hb_stats) = (self.shared.clone(), hb.clone());
-        let wd_cfg = crate::net::watchdog::WatchdogConfig::from_max_tick_time(self.shared.config.max_tick_time, std::path::Path::new("."));
-        let _watchdog = crate::net::watchdog::spawn_watchdog(hb, self.running.clone(), wd_cfg, move || crate::net::watchdog::WatchdogStats {
-            server_version: rine_protocol::VERSION_NAME.into(),
-            online_players: wd_shared.online.load(std::sync::atomic::Ordering::Relaxed),
-            last_tick: hb_stats.last_tick(),
-            target_mspt: 50.0,
-        });
         self.run();
     }
 
@@ -422,7 +412,19 @@ impl Game {
                 self.world.request(ChunkPos::new(sc.x + dx, sc.z + dz));
             }
         }
-        if let Some(net) = &self.net { net.notify_server_started(); }
+        let _watchdog = self.net.as_ref().and_then(|net| {
+            net.notify_server_started();
+            let hb = crate::net::watchdog::WatchdogHeartbeat::new();
+            hb.beat(self.tick);
+            self.watchdog = Some(hb.clone());
+            let (wd_shared, hb_stats) = (self.shared.clone(), hb.clone());
+            let wd_cfg = crate::net::watchdog::WatchdogConfig::from_max_tick_time(self.shared.config.max_tick_time, std::path::Path::new("."));
+            crate::net::watchdog::spawn_watchdog(hb, self.running.clone(), wd_cfg, move || crate::net::watchdog::WatchdogStats {
+                server_version: rine_protocol::VERSION_NAME.into(),
+                online_players: wd_shared.online.load(std::sync::atomic::Ordering::Relaxed),
+                last_tick: hb_stats.last_tick(), target_mspt: 50.0,
+            })
+        });
         let mut next = Instant::now();
         let mut window = std::collections::VecDeque::with_capacity(100);
         while self.running.load(std::sync::atomic::Ordering::Relaxed) {
@@ -749,10 +751,6 @@ impl Game {
         let bc = if with_broadcast { std::mem::take(&mut self.broadcast) } else { Vec::new() };
         let mut gone = Vec::new();
         for p in self.players.iter_mut().flatten() {
-            if !bc.is_empty() {
-                p.out.extend(bc.iter().cloned());
-            }
-            plugins::maybe_intercept_outbound(self.plugins.as_ref(), &p.name, &mut p.out);
             if let Some(reason) = p.kick.take() {
                 let pk = out::disconnect(&Text::plain(reason));
                 p.send(pk);
@@ -761,6 +759,11 @@ impl Game {
                 gone.push(p.slot);
                 continue;
             }
+            if !bc.is_empty() {
+                p.out.extend(bc.iter().cloned());
+            }
+            let (pname, out_frames, skip) = p.out_and_post_netty();
+            plugins::maybe_intercept_outbound(self.plugins.as_ref(), pname, out_frames, skip);
             p.flush();
             let alive = p.alive.load(std::sync::atomic::Ordering::Relaxed);
             if !alive || (p.outbound.is_closed() && !p.info.is_reconfiguring()) {

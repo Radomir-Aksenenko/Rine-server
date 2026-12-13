@@ -2,7 +2,7 @@ package net.minecraft.resources;
 
 import java.util.Objects;
 
-/** Vanilla-compatible `net.minecraft.resources.ResourceLocation`. */
+/** Vanilla-compatible `net.minecraft.resources.ResourceLocation` (interoperable with `Identifier`). */
 public final class ResourceLocation implements Comparable<ResourceLocation> {
     public static final String DEFAULT_NAMESPACE = "minecraft";
     private final String namespace;
@@ -30,6 +30,14 @@ public final class ResourceLocation implements Comparable<ResourceLocation> {
 
     public static ResourceLocation tryParse(String raw) {
         return raw == null || raw.isEmpty() ? null : parse(raw);
+    }
+
+    public static ResourceLocation fromIdentifier(Identifier id) {
+        return id == null ? null : new ResourceLocation(id.getNamespace(), id.getPath());
+    }
+
+    public Identifier toIdentifier() {
+        return new Identifier(namespace, path);
     }
 
     public String getNamespace() { return namespace; }

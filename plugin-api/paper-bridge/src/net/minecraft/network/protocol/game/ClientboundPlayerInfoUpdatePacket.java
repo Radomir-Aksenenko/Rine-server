@@ -3,8 +3,11 @@ package net.minecraft.network.protocol.game;
 import com.mojang.authlib.GameProfile;
 import com.mojang.authlib.properties.Property;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.RemoteChatSession;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.GameType;
 
 import java.util.Collection;
 import java.util.EnumSet;
@@ -30,22 +33,55 @@ public class ClientboundPlayerInfoUpdatePacket implements Packet<Object> {
     private final EnumSet<Action> actions;
     private final List<Entry> entries;
 
-    public record Entry(UUID profileId, GameProfile profile, boolean listed, int latency, int gameMode) {}
+    public record Entry(
+        UUID profileId,
+        GameProfile profile,
+        boolean listed,
+        int latency,
+        GameType gameMode,
+        Component displayName,
+        boolean showHat,
+        int listOrder,
+        RemoteChatSession.Data chatSession
+    ) {
+        public Entry(UUID profileId, GameProfile profile, boolean listed, int latency, int gameMode) {
+            this(profileId, profile, listed, latency, GameType.byId(gameMode), null, true, 0, null);
+        }
+
+        public Entry(UUID profileId, GameProfile profile, boolean listed, int latency, GameType gameMode) {
+            this(profileId, profile, listed, latency, gameMode != null ? gameMode : GameType.DEFAULT_MODE, null, true, 0, null);
+        }
+    }
 
     public ClientboundPlayerInfoUpdatePacket(Action action, ServerPlayer player) {
         this(EnumSet.of(action), List.of(new Entry(
-            player.getUUID(), player.getGameProfile(), true, 0, 0
+            player.getUUID(), player.getGameProfile(), true, 0, GameType.DEFAULT_MODE, null, true, 0, null
         )));
     }
 
-    public ClientboundPlayerInfoUpdatePacket(EnumSet<Action> actions, Collection<Entry> entries) {
+    public ClientboundPlayerInfoUpdatePacket(EnumSet<Action> actions, Collection<?> items) {
         this.actions = EnumSet.copyOf(actions);
-        this.entries = List.copyOf(entries);
+        java.util.List<Entry> list = new java.util.ArrayList<>();
+        if (items != null) {
+            for (Object o : items) {
+                if (o instanceof Entry e) {
+                    list.add(e);
+                } else if (o instanceof ServerPlayer sp) {
+                    list.add(new Entry(sp.getUUID(), sp.getGameProfile(), true, 0, GameType.DEFAULT_MODE, null, true, 0, null));
+                }
+            }
+        }
+        this.entries = List.copyOf(list);
+    }
+
+    public ClientboundPlayerInfoUpdatePacket(EnumSet<Action> actions, Entry entry) {
+        this(actions, List.of(entry));
     }
 
     @Override public int packetId() { return PacketIds.C_PLAYER_INFO_UPDATE; }
     public EnumSet<Action> actions() { return actions; }
     public List<Entry> entries() { return entries; }
+    public List<Entry> newEntries() { return actions.contains(Action.ADD_PLAYER) ? entries : List.of(); }
 
     @Override
     public void write(FriendlyByteBuf buf) {
@@ -67,13 +103,32 @@ public class ClientboundPlayerInfoUpdatePacket implements Packet<Object> {
                     if (p.hasSignature()) buf.writeUtf(p.signature());
                 }
             }
-            if (actions.contains(Action.INITIALIZE_CHAT)) buf.writeBoolean(false);
-            if (actions.contains(Action.UPDATE_GAME_MODE)) buf.writeVarInt(e.gameMode());
-            if (actions.contains(Action.UPDATE_LISTED)) buf.writeBoolean(e.listed());
-            if (actions.contains(Action.UPDATE_LATENCY)) buf.writeVarInt(e.latency());
-            if (actions.contains(Action.UPDATE_DISPLAY_NAME)) buf.writeBoolean(false);
-            if (actions.contains(Action.UPDATE_LIST_ORDER)) buf.writeVarInt(0);
-            if (actions.contains(Action.UPDATE_HAT)) buf.writeBoolean(true);
+            if (actions.contains(Action.INITIALIZE_CHAT)) {
+                buf.writeBoolean(false);
+            }
+            if (actions.contains(Action.UPDATE_GAME_MODE)) {
+                buf.writeVarInt(e.gameMode() != null ? e.gameMode().getId() : 0);
+            }
+            if (actions.contains(Action.UPDATE_LISTED)) {
+                buf.writeBoolean(e.listed());
+            }
+            if (actions.contains(Action.UPDATE_LATENCY)) {
+                buf.writeVarInt(e.latency());
+            }
+            if (actions.contains(Action.UPDATE_DISPLAY_NAME)) {
+                if (e.displayName() != null) {
+                    buf.writeBoolean(true);
+                    buf.writeNetworkNbt(e.displayName().toNbt());
+                } else {
+                    buf.writeBoolean(false);
+                }
+            }
+            if (actions.contains(Action.UPDATE_LIST_ORDER)) {
+                buf.writeVarInt(e.listOrder());
+            }
+            if (actions.contains(Action.UPDATE_HAT)) {
+                buf.writeBoolean(e.showHat());
+            }
         }
     }
 }

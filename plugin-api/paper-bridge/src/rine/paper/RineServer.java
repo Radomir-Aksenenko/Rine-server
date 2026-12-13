@@ -2,7 +2,7 @@ package rine.paper;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
-import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.dedicated.DedicatedServer;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -59,6 +59,7 @@ import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scoreboard.ScoreboardManager;
 
 import java.io.File;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -84,7 +85,7 @@ public final class RineServer {
     private static volatile RineServer INSTANCE;
 
     private final Server bukkitServer;
-    private final MinecraftServer nmsServer;
+    private final DedicatedServer nmsServer;
     private final Logger logger = Logger.getLogger("Rine");
     private final SimpleCommandMap commandMap;
     private final RinePluginManager pluginManager = new RinePluginManager();
@@ -104,6 +105,7 @@ public final class RineServer {
     private final ItemFactory itemFactory;
     private final UnsafeValues unsafeValues;
     private final Thread primaryThread;
+    private final io.papermc.paper.datapack.DatapackManager datapackManager;
     private final Server.Spigot spigotServer = new Server.Spigot() {
         private final org.bukkit.configuration.file.YamlConfiguration emptyCfg =
             new org.bukkit.configuration.file.YamlConfiguration();
@@ -131,9 +133,15 @@ public final class RineServer {
 
     private RineServer() {
         this.primaryThread = Thread.currentThread();
-        this.nmsServer = new MinecraftServer(this);
+        this.nmsServer = new DedicatedServer(this);
         Server proxy = Proxies.implement(Server.class, this);
         this.bukkitServer = new CraftServer(proxy, this, nmsServer);
+        this.datapackManager = Proxies.implement(io.papermc.paper.datapack.DatapackManager.class, new Object() {
+            public void refreshPacks() {}
+            public io.papermc.paper.datapack.Datapack getPack(String name) { return null; }
+            public Collection<io.papermc.paper.datapack.Datapack> getPacks() { return Collections.emptyList(); }
+            public Collection<io.papermc.paper.datapack.Datapack> getEnabledPacks() { return Collections.emptyList(); }
+        });
         this.commandMap = new SimpleCommandMap(bukkitServer, new java.util.HashMap<>());
         this.consoleSender = Proxies.implement(ConsoleCommandSender.class, new Object() {
             private final CommandSender.Spigot consoleSpigot = new CommandSender.Spigot() {
@@ -273,7 +281,7 @@ public final class RineServer {
     }
 
     public Server asBukkit() { return bukkitServer; }
-    public MinecraftServer nmsServer() { return nmsServer; }
+    public DedicatedServer nmsServer() { return nmsServer; }
     public RineScheduler schedulerImpl() { return scheduler; }
     public RinePaperSchedulers paperSchedulersImpl() { return paperSchedulers; }
     public SimpleCommandMap commandMapImpl() { return commandMap; }
@@ -311,11 +319,18 @@ public final class RineServer {
     }
 
     public RinePlayer trackJoin(String name, String uuid) {
+        return trackJoin(name, uuid, null);
+    }
+
+    public RinePlayer trackJoin(String name, String uuid, InetSocketAddress addr) {
         String key = name.toLowerCase();
         RinePlayer existing = playersByName.get(key);
         if (existing != null) {
             if (uuid == null || uuid.isEmpty() || existing.getUniqueId().toString().equalsIgnoreCase(uuid)) {
                 existing.setOnline(true);
+                if (addr != null) {
+                    existing.setAddress(addr);
+                }
                 playersByUuid.put(existing.getUniqueId(), existing);
                 return existing;
             }
@@ -324,9 +339,12 @@ public final class RineServer {
             nmsServer.getPlayerList().removePlayer(existing.nmsHandle());
             existing.nmsHandle().disconnect();
         }
-        RinePlayer p = new RinePlayer(name, uuid, worldsByName.get("world"), nmsServer);
+        RinePlayer p = new RinePlayer(name, uuid, worldsByName.get("world"), nmsServer, addr);
         playersByName.put(key, p);
         playersByUuid.put(p.getUniqueId(), p);
+        if (offlineByUuid.size() >= 4096) {
+            offlineByUuid.clear();
+        }
         offlineByUuid.put(p.getUniqueId(), createOfflinePlayer(p.getUniqueId(), name));
         nmsServer.getPlayerList().addPlayer(p.nmsHandle());
         return p;
@@ -369,6 +387,7 @@ public final class RineServer {
         if (p != null) {
             p.setOnline(false);
             p.clearActiveInventoryView();
+            p.clearHiddenEntities();
             playersByUuid.remove(p.getUniqueId());
             nmsServer.getPlayerList().removePlayer(p.nmsHandle());
             p.nmsHandle().disconnect();
@@ -385,7 +404,10 @@ public final class RineServer {
         keyedBossBars.clear();
         for (RinePlayer p : playersByName.values()) {
             p.clearActiveInventoryView();
+            p.clearPluginData();
         }
+        nmsServer.clearPluginState();
+        rine.paper.spi.RineLog4jProvider.clearFiltersAll();
     }
 
     // ---- org.bukkit.Server methods ----
@@ -408,6 +430,10 @@ public final class RineServer {
     public boolean isOwnedByCurrentRegion(org.bukkit.World world, int chunkX, int chunkZ, int squareRadiusChunks) { return isPrimaryThread(); }
     public boolean isOwnedByCurrentRegion(org.bukkit.entity.Entity entity) { return isPrimaryThread(); }
     public boolean isGlobalTickThread() { return isPrimaryThread(); }
+    public io.papermc.paper.datapack.DatapackManager getDatapackManager() { return datapackManager; }
+    public void shutdown() {
+        NativeBridge.pushAction(RineJson.action("run_console_command", "line", "stop"));
+    }
     public Server.Spigot spigot() { return spigotServer; }
     public ConsoleCommandSender getConsoleSender() { return consoleSender; }
     public ItemFactory getItemFactory() { return itemFactory; }
@@ -462,7 +488,9 @@ public final class RineServer {
         if (id == null) return null;
         RinePlayer online = playersByUuid.get(id);
         if (online != null) return online.asBukkit();
-        return offlineByUuid.computeIfAbsent(id, uid -> createOfflinePlayer(uid, uid.toString().substring(0, 8)));
+        OfflinePlayer cached = offlineByUuid.get(id);
+        if (cached != null) return cached;
+        return createOfflinePlayer(id, null, false);
     }
 
     public OfflinePlayer getOfflinePlayer(String name) {
@@ -470,7 +498,8 @@ public final class RineServer {
         RinePlayer online = playersByName.get(name.toLowerCase());
         if (online != null) return online.asBukkit();
         UUID uid = UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
-        return offlineByUuid.computeIfAbsent(uid, u -> createOfflinePlayer(u, name));
+        OfflinePlayer cached = offlineByUuid.get(uid);
+        return cached != null ? cached : createOfflinePlayer(uid, name, false);
     }
 
     public OfflinePlayer[] getOfflinePlayers() {
@@ -483,15 +512,22 @@ public final class RineServer {
     }
 
     private OfflinePlayer createOfflinePlayer(UUID uid, String name) {
+        return createOfflinePlayer(uid, name, true);
+    }
+
+    private OfflinePlayer createOfflinePlayer(UUID uid, String name, boolean playedBefore) {
         return Proxies.implement(OfflinePlayer.class, new Object() {
             private boolean op = false;
             public boolean isOnline() { return playersByUuid.containsKey(uid); }
-            public String getName() { return name; }
+            public String getName() {
+                RinePlayer on = playersByUuid.get(uid);
+                return on != null ? on.getName() : name;
+            }
             public UUID getUniqueId() { return uid; }
             public Player getPlayer() { return RineServer.this.getPlayer(uid); }
             public boolean isOp() { return op; }
             public void setOp(boolean v) { op = v; }
-            public boolean hasPlayedBefore() { return true; }
+            public boolean hasPlayedBefore() { return playedBefore || playersByUuid.containsKey(uid); }
             public boolean isBanned() { return false; }
             public boolean isWhitelisted() { return true; }
         });

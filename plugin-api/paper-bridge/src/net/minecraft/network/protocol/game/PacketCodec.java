@@ -3,7 +3,9 @@ package net.minecraft.network.protocol.game;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.RawPacket;
@@ -65,6 +67,10 @@ public final class PacketCodec {
                     }
                     case PacketIds.C_ROTATE_HEAD ->
                         decoded = new ClientboundRotateHeadPacket(fbuf.readVarInt(), fbuf.readByte());
+                    case PacketIds.C_SET_ENTITY_DATA ->
+                        decoded = ClientboundSetEntityDataPacket.decode(
+                            new RegistryFriendlyByteBuf(in, RegistryAccess.EMPTY)
+                        );
                     case PacketIds.C_SET_ENTITY_MOTION -> {
                         int eid = fbuf.readVarInt();
                         double[] mv = fbuf.readLpVec3();
@@ -85,6 +91,8 @@ public final class PacketCodec {
                         }
                         decoded = new CorePlayPackets.ClientboundSetTimePacket(gameTime, clocks);
                     }
+                    case PacketIds.C_SYSTEM_CHAT ->
+                        decoded = ClientboundSystemChatPacket.decode(fbuf);
                     default -> {}
                 }
             }

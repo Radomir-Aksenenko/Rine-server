@@ -14,6 +14,7 @@ import org.bukkit.Registry;
 import org.bukkit.World;
 import org.bukkit.block.Biome;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.Chest;
 import org.bukkit.block.Container;
 import org.bukkit.block.Sign;
@@ -25,8 +26,13 @@ import org.bukkit.craftbukkit.block.CraftBlock;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.util.BoundingBox;
+import org.bukkit.util.VoxelShape;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 
 /** Live Bukkit World + Block backed by Rine's NativeBridge. */
@@ -74,6 +80,10 @@ public final class RineWorld {
     public int getMaxHeight() {
         return "minecraft:overworld".equals(dimKey) ? 320 : 256;
     }
+
+    public int getSimulationDistance() { return 8; }
+    public int getViewDistance() { return 10; }
+    public int getSendViewDistance() { return 10; }
 
     public int getLogicalHeight() {
         return "minecraft:the_nether".equals(dimKey) ? 128 : getMaxHeight();
@@ -334,7 +344,76 @@ public final class RineWorld {
                 "dim", world.dimKey, "x", x, "y", y, "z", z, "block", blockId));
         }
 
-        public boolean isEmpty() { return getType() == Material.AIR; }
+        public boolean isEmpty() { return getType().isAir(); }
+
+        public boolean isLiquid() {
+            Material t = getType();
+            return t == Material.WATER || t == Material.LAVA;
+        }
+
+        public boolean isSolid() {
+            return getType().isSolid();
+        }
+
+        public boolean isPassable() {
+            Material t = getType();
+            return t.isAir() || t == Material.WATER || t == Material.LAVA || !t.isCollidable();
+        }
+
+        public Block getRelative(int modX, int modY, int modZ) {
+            return world.getBlockAt(x + modX, y + modY, z + modZ);
+        }
+
+        public Block getRelative(BlockFace face) {
+            return face == null
+                ? world.getBlockAt(x, y, z)
+                : getRelative(face.getModX(), face.getModY(), face.getModZ());
+        }
+
+        public Block getRelative(BlockFace face, int distance) {
+            return face == null
+                ? world.getBlockAt(x, y, z)
+                : getRelative(face.getModX() * distance, face.getModY() * distance, face.getModZ() * distance);
+        }
+
+        public BoundingBox getBoundingBox() {
+            if (isPassable()) {
+                return new BoundingBox(x, y, z, x, y, z);
+            }
+            if (cachedState != null && cachedState.contains("type=bottom")) {
+                return new BoundingBox(x, y, z, x + 1.0, y + 0.5, z + 1.0);
+            }
+            if (cachedState != null && cachedState.contains("type=top")) {
+                return new BoundingBox(x, y + 0.5, z, x + 1.0, y + 1.0, z + 1.0);
+            }
+            return new BoundingBox(x, y, z, x + 1.0, y + 1.0, z + 1.0);
+        }
+
+        public VoxelShape getCollisionShape() {
+            final List<BoundingBox> boxes;
+            if (isPassable()) {
+                boxes = Collections.emptyList();
+            } else if (cachedState != null && cachedState.contains("type=bottom")) {
+                boxes = List.of(new BoundingBox(0.0, 0.0, 0.0, 1.0, 0.5, 1.0));
+            } else if (cachedState != null && cachedState.contains("type=top")) {
+                boxes = List.of(new BoundingBox(0.0, 0.5, 0.0, 1.0, 1.0, 1.0));
+            } else {
+                boxes = List.of(new BoundingBox(0.0, 0.0, 0.0, 1.0, 1.0, 1.0));
+            }
+            return Proxies.implement(VoxelShape.class, new Object() {
+                public Collection<BoundingBox> getBoundingBoxes() {
+                    return boxes;
+                }
+
+                public boolean overlaps(BoundingBox other) {
+                    if (other == null) return false;
+                    for (BoundingBox b : boxes) {
+                        if (b.overlaps(other)) return true;
+                    }
+                    return false;
+                }
+            });
+        }
 
         public BlockData getBlockData() {
             getType();

@@ -110,51 +110,19 @@ public final class RineLifecycleEventManager<O extends LifecycleEventOwner> impl
         }
     }
 
-    public static CommandSourceStack createSourceStack(CommandSender sender) {
+    public static net.minecraft.commands.CommandSourceStack createSourceStack(CommandSender sender) {
         CommandSender resolved = sender != null ? sender : RineServer.get().getConsoleSender();
         Entity exec = resolved instanceof Entity e ? e : null;
         Location loc = exec != null ? exec.getLocation()
             : new Location(RineServer.get().worldForDim("minecraft:overworld").asBukkit(), 0, 64, 0);
-        return createSourceStack(resolved, exec, loc);
-    }
-
-    private static CommandSourceStack createSourceStack(CommandSender sender, Entity executor, Location loc) {
-        return Proxies.implement(CommandSourceStack.class, new Object() {
-            public Location getLocation() { return loc.clone(); }
-            public CommandSender getSender() { return sender; }
-            public Entity getExecutor() { return executor; }
-            public Player getPlayerOrThrow() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
-                if (executor instanceof Player p) return p;
-                if (sender instanceof Player p) return p;
-                throw new com.mojang.brigadier.exceptions.SimpleCommandExceptionType(() -> "Not a player").create();
-            }
-            public Entity getEntityOrThrow() throws com.mojang.brigadier.exceptions.CommandSyntaxException {
-                if (executor != null) return executor;
-                if (sender instanceof Entity e) return e;
-                throw new com.mojang.brigadier.exceptions.SimpleCommandExceptionType(() -> "Not an entity").create();
-            }
-            public CommandSourceStack withLocation(Location l) {
-                return createSourceStack(sender, executor, l != null ? l : loc);
-            }
-            public CommandSourceStack withExecutor(Entity e) {
-                return createSourceStack(sender, e, e != null ? e.getLocation() : loc);
-            }
-            public void sendReply(ComponentLike msg) {
-                if (msg != null) sender.sendMessage(msg.asComponent());
-            }
-            public void sendSuccess(ComponentLike msg, boolean broadcastToOps) {
-                if (msg != null) sender.sendMessage(msg.asComponent());
-            }
-            public void sendFailure(ComponentLike msg) {
-                if (msg != null) sender.sendMessage(msg.asComponent());
-            }
-        });
+        return new net.minecraft.commands.CommandSourceStack(resolved, exec, loc);
     }
 
     public static final class RineCommands implements Commands {
         private final LifecycleEventOwner owner;
         private final String fallbackPrefix;
         private final CommandDispatcher<CommandSourceStack> dispatcher = new CommandDispatcher<>();
+        private boolean invalid = false;
 
         public RineCommands(LifecycleEventOwner owner, String fallbackPrefix) {
             this.owner = owner;

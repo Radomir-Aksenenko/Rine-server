@@ -2,10 +2,12 @@ package net.minecraft.network.protocol.game;
 
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.UUID;
 
-/** Protocol 777 `ClientboundAddEntityPacket` (`C_ADD_ENTITY = 1`), used by Citizens & hologram plugins. */
+/** Protocol 777 `ClientboundAddEntityPacket` (`C_ADD_ENTITY = 1`), used by Citizens, GSit, & hologram plugins. */
 public class ClientboundAddEntityPacket implements Packet<Object> {
     private final int id;
     private final UUID uuid;
@@ -14,6 +16,25 @@ public class ClientboundAddEntityPacket implements Packet<Object> {
     private final byte xRot, yRot, yHeadRot;
     private final int data;
     private final double vx, vy, vz;
+
+    public ClientboundAddEntityPacket(
+        int id, UUID uuid,
+        double x, double y, double z,
+        float xRot, float yRot,
+        EntityType<?> type, int data,
+        Vec3 movement, double yHeadRot
+    ) {
+        this(
+            id, uuid,
+            type != null ? type.getId() : 0,
+            x, y, z,
+            xRot, yRot, (float) yHeadRot,
+            data,
+            movement != null ? movement.x : 0.0,
+            movement != null ? movement.y : 0.0,
+            movement != null ? movement.z : 0.0
+        );
+    }
 
     public ClientboundAddEntityPacket(
         int id, UUID uuid, int typeId,

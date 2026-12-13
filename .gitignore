@@ -2,10 +2,10 @@
 Paper-26.3/
 vanilla-data/
 *.log
-world/
+/world/
 /run/
 /stress-suite/
-logs/
+/logs/
 tools/cmdtree/golden-out/
 tools/noise-golden/build/
 __pycache__/

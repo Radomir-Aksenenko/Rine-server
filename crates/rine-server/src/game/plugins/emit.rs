@@ -46,12 +46,18 @@ pub fn maybe_intercept_outbound(
     plugins: Option<&PluginHost>,
     player_name: &str,
     frames: &mut Vec<bytes::Bytes>,
+    skip_indices: &[usize],
 ) {
     let Some(h) = plugins else { return };
-    if frames.is_empty() || !h.wants_outbound_packets() {
+    if frames.is_empty() || skip_indices.len() >= frames.len() || !h.wants_outbound_packets() {
         return;
     }
-    intercept_outbound_frames(h, player_name, frames);
+    intercept_outbound_frames(h, player_name, frames, skip_indices);
+}
+
+thread_local! {
+    static OUT_DECODER: std::cell::RefCell<(i32, rine_protocol::FrameDecoder)> =
+        std::cell::RefCell::new((-2, rine_protocol::FrameDecoder::default()));
 }
 
 /// Filters/rewrites framed outbound packets through a player's virtual Netty pipeline.
@@ -60,33 +66,75 @@ fn intercept_outbound_frames(
     h: &PluginHost,
     player_name: &str,
     frames: &mut Vec<bytes::Bytes>,
+    skip_indices: &[usize],
 ) {
     let threshold = crate::out::THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
-    let mut decoder = rine_protocol::FrameDecoder::default();
-    decoder.set_compression(threshold);
-    let mut kept = Vec::with_capacity(frames.len());
-    for frame in frames.drain(..) {
-        decoder.feed(&frame);
-        match decoder.next() {
-            Ok(Some(raw)) => {
-                if let Some(pid) = peek_packet_id(&raw) {
-                    if !h.wants_outbound_packet_id(pid) {
-                        kept.push(frame);
-                        continue;
+    OUT_DECODER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != threshold {
+            guard.1 = rine_protocol::FrameDecoder::default();
+            guard.1.set_compression(threshold);
+            guard.0 = threshold;
+        }
+        let decoder = &mut guard.1;
+        let mut write_idx = 0usize;
+        let mut skip_cur = 0usize;
+        let len = frames.len();
+        for idx in 0..len {
+            if skip_cur < skip_indices.len() && skip_indices[skip_cur] == idx {
+                skip_cur += 1;
+                if write_idx != idx {
+                    frames.swap(write_idx, idx);
+                }
+                write_idx += 1;
+                continue;
+            }
+            decoder.feed(&frames[idx]);
+            match decoder.next() {
+                Ok(Some(raw)) => {
+                    if let Some(pid) = peek_packet_id(&raw) {
+                        if !h.wants_outbound_packet_id(pid) {
+                            if write_idx != idx {
+                                frames.swap(write_idx, idx);
+                            }
+                            write_idx += 1;
+                            continue;
+                        }
+                    }
+                    match h.intercept_packet(player_name, rine_plugin::PacketDirection::Outbound, &raw) {
+                        rine_plugin::PacketInterceptResult::Allow => {
+                            if write_idx != idx {
+                                frames.swap(write_idx, idx);
+                            }
+                            write_idx += 1;
+                        }
+                        rine_plugin::PacketInterceptResult::Cancel => {}
+                        rine_plugin::PacketInterceptResult::Replace(modified) => {
+                            frames[write_idx] = crate::out::frame(bytes::BytesMut::from(&modified[..]));
+                            write_idx += 1;
+                        }
                     }
                 }
-                match h.intercept_packet(player_name, rine_plugin::PacketDirection::Outbound, &raw) {
-                    rine_plugin::PacketInterceptResult::Allow => kept.push(frame),
-                    rine_plugin::PacketInterceptResult::Cancel => {}
-                    rine_plugin::PacketInterceptResult::Replace(modified) => {
-                        kept.push(crate::out::frame(bytes::BytesMut::from(&modified[..])));
+                Err(_) => {
+                    *decoder = rine_protocol::FrameDecoder::default();
+                    decoder.set_compression(threshold);
+                    if write_idx != idx {
+                        frames.swap(write_idx, idx);
                     }
+                    write_idx += 1;
+                }
+                Ok(None) => {
+                    *decoder = rine_protocol::FrameDecoder::default();
+                    decoder.set_compression(threshold);
+                    if write_idx != idx {
+                        frames.swap(write_idx, idx);
+                    }
+                    write_idx += 1;
                 }
             }
-            _ => kept.push(frame),
         }
-    }
-    *frames = kept;
+        frames.truncate(write_idx);
+    });
 }
 
 /// Emits enriched `JoinRich` (with IP:port, locale, client brand) and forwards any Configuration-phase

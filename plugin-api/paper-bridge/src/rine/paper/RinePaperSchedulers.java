@@ -125,7 +125,7 @@ public final class RinePaperSchedulers {
         }
     }
 
-    private final class RineGlobalRegionScheduler implements GlobalRegionScheduler {
+    public final class RineGlobalRegionScheduler implements GlobalRegionScheduler {
         @Override
         public void execute(Plugin plugin, Runnable run) {
             scheduler.runTask(plugin, run);
@@ -200,7 +200,7 @@ public final class RinePaperSchedulers {
         }
     }
 
-    private final class RineRegionScheduler implements RegionScheduler {
+    public final class RineRegionScheduler implements RegionScheduler {
         @Override
         public void execute(Plugin plugin, World world, int chunkX, int chunkZ, Runnable run) {
             scheduler.runTask(plugin, run);
@@ -228,7 +228,7 @@ public final class RinePaperSchedulers {
         }
     }
 
-    private final class RineAsyncScheduler implements AsyncScheduler {
+    public final class RineAsyncScheduler implements AsyncScheduler {
         @Override
         public ScheduledTask runNow(Plugin plugin, Consumer<ScheduledTask> task) {
             return runDelayed(plugin, task, 0L, TimeUnit.MILLISECONDS);
@@ -298,7 +298,7 @@ public final class RinePaperSchedulers {
         }
     }
 
-    private final class RineEntityScheduler implements EntityScheduler {
+    public final class RineEntityScheduler implements EntityScheduler {
         private final BooleanSupplier isValid;
 
         RineEntityScheduler(BooleanSupplier isValid) {
