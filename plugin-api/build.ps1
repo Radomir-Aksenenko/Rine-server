@@ -27,6 +27,30 @@ $paperLibs = Join-Path $root 'paper-libs'
 if (-not (Test-Path (Join-Path $paperLibs 'paper-api-26.3.jar'))) {
     & (Join-Path $root 'export-paper-libs.ps1')
 }
+foreach ($asmPkg in @(
+    @{ name = 'asm-9.9.1.jar'; rel = 'org.ow2.asm\asm\9.9.1' },
+    @{ name = 'asm-commons-9.9.1.jar'; rel = 'org.ow2.asm\asm-commons\9.9.1' },
+    @{ name = 'asm-tree-9.9.1.jar'; rel = 'org.ow2.asm\asm-tree\9.9.1' }
+)) {
+    $dest = Join-Path $paperLibs $asmPkg.name
+    if (-not (Test-Path $dest)) {
+        $roots = @()
+        if ($env:GRADLE_USER_HOME) { $roots += (Join-Path $env:GRADLE_USER_HOME 'caches\modules-2\files-2.1') }
+        $roots += (Join-Path $env:USERPROFILE '.gradle\caches\modules-2\files-2.1')
+        if (Test-Path 'E:\PC-Storage\Development\gradle-home\caches\modules-2\files-2.1') {
+            $roots += 'E:\PC-Storage\Development\gradle-home\caches\modules-2\files-2.1'
+        }
+        foreach ($r in $roots) {
+            $dir = Join-Path $r $asmPkg.rel
+            if (-not (Test-Path $dir)) { continue }
+            $hit = Get-ChildItem -Path $dir -Recurse -Filter $asmPkg.name | Select-Object -First 1
+            if ($hit) {
+                Copy-Item $hit.FullName $dest -Force
+                break
+            }
+        }
+    }
+}
 $paperCp = (Get-ChildItem -Path $paperLibs -Filter '*.jar' | ForEach-Object { $_.FullName }) -join [IO.Path]::PathSeparator
 
 # 1. Generate CraftBukkit forwarding base classes from official paper-api-26.3.jar
@@ -51,7 +75,14 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $rineApiSources = @(Get-ChildItem -Path (Join-Path $root 'src\rine\api') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
 $genSources = @(Get-ChildItem -Path $genDir -Recurse -Filter *.java | ForEach-Object { $_.FullName })
 $bridgeSources = @(Get-ChildItem -Path (Join-Path $root 'paper-bridge\src') -Recurse -Filter *.java | ForEach-Object { $_.FullName })
-Invoke-Checked $javac (@('-encoding', 'UTF-8', '--release', '21', '-Xlint:-options', '-cp', $paperCp, '-d', $out) + $rineApiSources + $genSources + $bridgeSources)
+$argFile = Join-Path $root 'out-sources.txt'
+$allSources = ($rineApiSources + $genSources + $bridgeSources) | ForEach-Object { '"' + $_.Replace('\', '\\') + '"' }
+[System.IO.File]::WriteAllLines($argFile, $allSources, [System.Text.UTF8Encoding]::new($false))
+try {
+    Invoke-Checked $javac @('-encoding', 'UTF-8', '--release', '21', '-Xlint:-options', '-cp', $paperCp, '-d', $out, "@$argFile")
+} finally {
+    Remove-Item -Force -ErrorAction SilentlyContinue $argFile
+}
 
 $resDir = Join-Path $root 'paper-bridge\resources'
 if (Test-Path $resDir) {
@@ -125,3 +156,14 @@ $modernJar = Join-Path $root 'examples\modern-paper-demo.jar'
 if (Test-Path $modernJar) { Remove-Item -Force $modernJar }
 Invoke-Checked $jar @('--create', '--file', $modernJar, '-C', $modernOut, '.')
 Write-Host "built $modernJar"
+
+# 6. legacy-nms-demo example plugin (ASM-generated v1_20_R3 / v1_16_R3 / InventoryView / Material.GRASS bytecode)
+$legacyOut = Join-Path $root 'out-legacy-tool'
+if (Test-Path $legacyOut) { Remove-Item -Recurse -Force $legacyOut }
+New-Item -ItemType Directory -Force $legacyOut | Out-Null
+Invoke-Checked $javac @('-encoding', 'UTF-8', '--release', '21', '-cp', $paperCp, '-d', $legacyOut, (Join-Path $root 'tools\LegacyDemoGen.java'))
+$legacyJar = Join-Path $root 'examples\legacy-nms-demo.jar'
+if (Test-Path $legacyJar) { Remove-Item -Force $legacyJar }
+Invoke-Checked $javaExe @('-cp', "$legacyOut$([IO.Path]::PathSeparator)$paperCp", 'LegacyDemoGen', $legacyJar)
+Remove-Item -Recurse -Force $legacyOut
+Write-Host "built $legacyJar"

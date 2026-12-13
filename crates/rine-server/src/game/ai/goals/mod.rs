@@ -217,7 +217,7 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
                 continue;
             }
             let flags = slot.kind.flags();
-            let flag_locked_elsewhere = (0..4).any(|b| (flags & (1 << b)) != 0 && sel.locked_flags[b] != i as u8);
+            let flag_locked_elsewhere = (flags & sel.disabled_flags) != 0 || (0..4).any(|b| (flags & (1 << b)) != 0 && sel.locked_flags[b] != i as u8);
             if flag_locked_elsewhere || !can_continue(&mut slot.kind, mob, lookup, players, mobs, tick, is_day) {
                 stop_goal(&mut slot.kind, mob);
                 slot.running = false;
@@ -234,7 +234,7 @@ pub fn tick_selector<const N: usize, L: BlockLookup>(
                 Some(s) => (s.kind.flags(), s.priority, s.running),
                 None => continue,
             };
-            if already || !sel.can_replace_all_flags(i, flags, prio) {
+            if already || (flags & sel.disabled_flags) != 0 || !sel.can_replace_all_flags(i, flags, prio) {
                 continue;
             }
             let can = match sel.slots[i].as_mut() {

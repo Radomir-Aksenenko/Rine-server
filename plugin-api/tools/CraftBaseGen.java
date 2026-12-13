@@ -32,6 +32,16 @@ public final class CraftBaseGen {
         generate(outDir, "org.bukkit.craftbukkit.entity", "CraftArmorStandBase", org.bukkit.entity.ArmorStand.class, "org.bukkit.craftbukkit.entity.CraftLivingEntity");
         generate(outDir, "org.bukkit.craftbukkit.entity", "CraftShulkerBase", org.bukkit.entity.Shulker.class, "org.bukkit.craftbukkit.entity.CraftLivingEntity");
         generate(outDir, "org.bukkit.craftbukkit.entity", "CraftAreaEffectCloudBase", org.bukkit.entity.AreaEffectCloud.class, "org.bukkit.craftbukkit.entity.CraftEntity");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftProjectileBase", org.bukkit.entity.Projectile.class, "org.bukkit.craftbukkit.entity.CraftEntity");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftMobBase", org.bukkit.entity.Mob.class, "org.bukkit.craftbukkit.entity.CraftLivingEntity");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftCreatureBase", org.bukkit.entity.Creature.class, "org.bukkit.craftbukkit.entity.CraftMob");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftMonsterBase", org.bukkit.entity.Monster.class, "org.bukkit.craftbukkit.entity.CraftCreature");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftAgeableBase", org.bukkit.entity.Ageable.class, "org.bukkit.craftbukkit.entity.CraftCreature");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftAnimalsBase", org.bukkit.entity.Animals.class, "org.bukkit.craftbukkit.entity.CraftAgeable");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftVillagerBase", org.bukkit.entity.Villager.class, "org.bukkit.craftbukkit.entity.CraftAgeable");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftZombieBase", org.bukkit.entity.Zombie.class, "org.bukkit.craftbukkit.entity.CraftMonster");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftSkeletonBase", org.bukkit.entity.Skeleton.class, "org.bukkit.craftbukkit.entity.CraftMonster");
+        generate(outDir, "org.bukkit.craftbukkit.entity", "CraftCreeperBase", org.bukkit.entity.Creeper.class, "org.bukkit.craftbukkit.entity.CraftMonster");
         generate(outDir, "org.bukkit.craftbukkit.entity", "CraftPlayerBase", org.bukkit.entity.Player.class, "org.bukkit.craftbukkit.entity.CraftLivingEntity");
         generate(outDir, "org.bukkit.craftbukkit", "CraftChunkBase", org.bukkit.Chunk.class, null);
         generate(outDir, "org.bukkit.craftbukkit.block", "CraftBlockBase", org.bukkit.block.Block.class, null);

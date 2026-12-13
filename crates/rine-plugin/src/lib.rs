@@ -13,12 +13,17 @@
 //!   while staying backwards-compatible with legacy `U+0001` frames from existing jars.
 
 pub mod api;
+mod jni_nms;
 
 pub use api::{
     decode_action_wire, decode_event_json, encode_action_json, encode_event_for_jvm,
-    encode_event_json, Action, CommandSender, EntitySnapshot, Event, PacketDirection,
+    encode_event_json, Action, CommandSender, EntitySnapshot, Event, MobGoalOp, PacketDirection,
     PacketInterceptResult, PermissionDefault, PermissionStore, PluginCommandSpec, PluginConfig,
     PluginScheduler, Query, QueryResult, SyncKind,
+};
+pub use jni_nms::{
+    BiomeNameFn, BiomeReaderFn, BiomeResolverFn, HeightmapReaderFn, LightReaderFn,
+    LoadedChunksReaderFn, NmsWorldCallbacks,
 };
 
 use std::path::{Path, PathBuf};
@@ -66,6 +71,7 @@ struct NativeState {
     section_reader: RwLock<Option<SectionReaderFn>>,
     block_state_resolver: RwLock<Option<BlockStateResolverFn>>,
     block_state_namer: RwLock<Option<BlockStateNameFn>>,
+    nms_world: jni_nms::NmsWorldState,
     packet_intercept_mask: AtomicU8,
     inbound_filter_active: AtomicBool,
     outbound_filter_active: AtomicBool,
@@ -84,6 +90,7 @@ fn native_state() -> &'static NativeState {
         section_reader: RwLock::new(None),
         block_state_resolver: RwLock::new(None),
         block_state_namer: RwLock::new(None),
+        nms_world: jni_nms::NmsWorldState::new(),
         packet_intercept_mask: AtomicU8::new(0),
         inbound_filter_active: AtomicBool::new(false),
         outbound_filter_active: AtomicBool::new(false),
@@ -945,6 +952,11 @@ impl PluginHost {
         *native_state().block_state_namer.write() = Some(Arc::new(name));
     }
 
+    /// Installs low-level NMS world/biome/light/heightmap callbacks for `NativeBridge`.
+    pub fn set_nms_world_callbacks(&self, callbacks: NmsWorldCallbacks) {
+        *native_state().nms_world.callbacks.write() = callbacks;
+    }
+
     /// True if any plugin injected an inbound Netty handler (ProtocolLib, GrimAC, PacketEvents).
     /// Zero-cost single atomic load when no Netty handler is active.
     #[inline]
@@ -1036,6 +1048,7 @@ impl PluginHost {
         *native_state().section_reader.write() = None;
         *native_state().block_state_resolver.write() = None;
         *native_state().block_state_namer.write() = None;
+        native_state().nms_world.clear();
         if let Some(jh) = self.thread.take() {
             let _ = jh.join();
         }
@@ -1142,7 +1155,7 @@ fn register_native_bridge(env: &mut Env) {
     let Ok(cls) = env.find_class(jni_str!("rine/paper/NativeBridge")) else {
         return;
     };
-    let methods = [
+    let mut methods = vec![
         jni::sys::JNINativeMethod {
             name: c"nativePushAction".as_ptr() as *mut std::ffi::c_char,
             signature: c"(Ljava/lang/String;)V".as_ptr() as *mut std::ffi::c_char,
@@ -1214,6 +1227,7 @@ fn register_native_bridge(env: &mut Env) {
             fnPtr: jni_alloc_entity_id as *mut std::ffi::c_void,
         },
     ];
+    methods.extend(jni_nms::native_methods());
     let rc = unsafe {
         let raw = env.get_raw();
         let reg = (**raw).v1_2.RegisterNatives;

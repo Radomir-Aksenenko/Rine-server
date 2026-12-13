@@ -1,13 +1,28 @@
 package rine.paper;
 
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.entity.monster.*;
 import org.bukkit.Location;
 import org.bukkit.World;
+import org.bukkit.craftbukkit.entity.*;
+import org.bukkit.entity.Ageable;
+import org.bukkit.entity.Animals;
+import org.bukkit.entity.AreaEffectCloud;
+import org.bukkit.entity.Creature;
+import org.bukkit.entity.Creeper;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Mob;
 import org.bukkit.entity.Monster;
 import org.bukkit.entity.Pose;
 import org.bukkit.entity.Projectile;
+import org.bukkit.entity.Shulker;
+import org.bukkit.entity.Skeleton;
+import org.bukkit.entity.Villager;
+import org.bukkit.entity.Zombie;
 import org.bukkit.metadata.MetadataValue;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.plugin.Plugin;
@@ -82,6 +97,7 @@ public final class RineEntity {
     private final Set<String> scoreboardTags = ConcurrentHashMap.newKeySet();
     private final Map<String, List<MetadataValue>> metadata = new ConcurrentHashMap<>();
     private final io.papermc.paper.threadedregions.scheduler.EntityScheduler entityScheduler;
+    private final Entity rawProxy;
     private final Entity bukkitEntity;
 
     private RineEntity(RineWorld world, int entityId, UUID explicitUuid, EntityType type, String rawName, double x, double y, double z) {
@@ -97,14 +113,146 @@ public final class RineEntity {
         this.z = z;
         this.entityScheduler = RineServer.get().paperSchedulersImpl().entityScheduler(() -> !dead);
         Class<? extends Entity> iface = classify(this.type);
-        this.bukkitEntity = Proxies.implement(iface, this);
+        this.rawProxy = Proxies.implement(iface, this);
+        this.bukkitEntity = wrapCraftEntity(world, entityId, this.uuid, this.rawName, this.type, x, y, z, this.rawProxy);
     }
 
     private static Class<? extends Entity> classify(EntityType type) {
+        if (type == EntityType.ZOMBIE || type == EntityType.HUSK || type == EntityType.DROWNED) return Zombie.class;
+        if (type == EntityType.SKELETON || type == EntityType.STRAY || type == EntityType.WITHER_SKELETON || type == EntityType.BOGGED) return Skeleton.class;
+        if (type == EntityType.CREEPER) return Creeper.class;
+        if (type == EntityType.VILLAGER) return org.bukkit.entity.Villager.class;
+        if (type == EntityType.ARMOR_STAND) return org.bukkit.entity.ArmorStand.class;
+        if (type == EntityType.SHULKER) return Shulker.class;
+        if (type == EntityType.AREA_EFFECT_CLOUD) return AreaEffectCloud.class;
         if (PROJECTILE_TYPES.contains(type)) return Projectile.class;
         if (MONSTER_TYPES.contains(type)) return Monster.class;
+        if (type == EntityType.COW || type == EntityType.PIG || type == EntityType.SHEEP || type == EntityType.CHICKEN
+            || type == EntityType.WOLF || type == EntityType.CAT || type == EntityType.BEE || type == EntityType.FOX
+            || type == EntityType.RABBIT || type == EntityType.HORSE) return Animals.class;
+        if (type == EntityType.IRON_GOLEM || type == EntityType.SNOW_GOLEM) return Creature.class;
         if (NON_LIVING_TYPES.contains(type)) return Entity.class;
-        return LivingEntity.class;
+        return Mob.class;
+    }
+
+    private static Entity wrapCraftEntity(
+        RineWorld world,
+        int entityId,
+        UUID uuid,
+        String rawName,
+        EntityType type,
+        double x,
+        double y,
+        double z,
+        Entity proxy
+    ) {
+        ServerLevel level = world != null ? world.nmsLevel() : null;
+        net.minecraft.world.entity.Entity nms = level != null ? level.getEntity(entityId) : null;
+        if (nms == null) {
+            nms = instantiateNms(type, rawName, level);
+            nms.setId(entityId);
+            nms.valid = true;
+            if (level != null) {
+                level.registerPluginEntity(nms);
+            }
+        }
+        nms.setPosRaw(x, y, z);
+        if (proxy instanceof Zombie zom && nms instanceof net.minecraft.world.entity.monster.Zombie nz) {
+            return new CraftZombie(zom, nz);
+        }
+        if (proxy instanceof Skeleton sk && nms instanceof AbstractSkeleton nsk) {
+            return new CraftSkeleton(sk, nsk);
+        }
+        if (proxy instanceof Creeper cr && nms instanceof net.minecraft.world.entity.monster.Creeper ncr) {
+            return new CraftCreeper(cr, ncr);
+        }
+        if (proxy instanceof org.bukkit.entity.Villager vil && nms instanceof net.minecraft.world.entity.npc.Villager nvil) {
+            return new CraftVillager(vil, nvil);
+        }
+        if (proxy instanceof org.bukkit.entity.ArmorStand as && nms instanceof ArmorStand nas) {
+            return new CraftArmorStand(as, nas);
+        }
+        if (proxy instanceof Shulker sh && nms instanceof net.minecraft.world.entity.monster.Shulker nsh) {
+            return new CraftShulker(sh, nsh);
+        }
+        if (proxy instanceof AreaEffectCloud aec && nms instanceof net.minecraft.world.entity.AreaEffectCloud naec) {
+            return new CraftAreaEffectCloud(aec, naec);
+        }
+        if (proxy instanceof Projectile proj) {
+            return new CraftProjectile(proj, nms);
+        }
+        if (proxy instanceof Monster mon && nms instanceof net.minecraft.world.entity.monster.Monster nmon) {
+            return new CraftMonster(mon, nmon);
+        }
+        if (proxy instanceof Animals ani && nms instanceof net.minecraft.world.entity.animal.Animal nani) {
+            return new CraftAnimals(ani, nani);
+        }
+        if (proxy instanceof Ageable age && nms instanceof net.minecraft.world.entity.AgeableMob nage) {
+            return new CraftAgeable(age, nage);
+        }
+        if (proxy instanceof Creature cre && nms instanceof net.minecraft.world.entity.PathfinderMob ncre) {
+            return new CraftCreature(cre, ncre);
+        }
+        if (proxy instanceof Mob mob && nms instanceof net.minecraft.world.entity.Mob nmob) {
+            return new CraftMob(mob, nmob);
+        }
+        if (proxy instanceof LivingEntity le && nms instanceof net.minecraft.world.entity.LivingEntity nle) {
+            return new CraftLivingEntity(le, nle);
+        }
+        return new CraftEntity(proxy, nms);
+    }
+
+    private static net.minecraft.world.entity.Entity instantiateNms(EntityType type, String rawName, ServerLevel level) {
+        return switch (type) {
+            case ZOMBIE -> new net.minecraft.world.entity.monster.Zombie(level);
+            case HUSK -> new Husk(level);
+            case DROWNED -> new Drowned(level);
+            case ZOMBIFIED_PIGLIN -> new ZombifiedPiglin(level);
+            case SKELETON -> new net.minecraft.world.entity.monster.Skeleton(level);
+            case WITHER_SKELETON -> new WitherSkeleton(level);
+            case STRAY -> new Stray(level);
+            case BOGGED -> new Bogged(level);
+            case CREEPER -> new net.minecraft.world.entity.monster.Creeper(level);
+            case SPIDER -> new Spider(level);
+            case CAVE_SPIDER -> new CaveSpider(level);
+            case ENDERMAN -> new EnderMan(level);
+            case PILLAGER -> new Pillager(level);
+            case VILLAGER -> new net.minecraft.world.entity.npc.Villager(level);
+            case COW -> new net.minecraft.world.entity.animal.Cow(level);
+            case PIG -> new net.minecraft.world.entity.animal.Pig(level);
+            case SHEEP -> new net.minecraft.world.entity.animal.Sheep(level);
+            case CHICKEN -> new net.minecraft.world.entity.animal.Chicken(level);
+            case WOLF -> new net.minecraft.world.entity.animal.Wolf(level);
+            case CAT -> new net.minecraft.world.entity.animal.Cat(level);
+            case IRON_GOLEM -> new net.minecraft.world.entity.animal.IronGolem(level);
+            case SNOW_GOLEM -> new net.minecraft.world.entity.animal.SnowGolem(level);
+            case ARMOR_STAND -> new ArmorStand(level, 0.0, 64.0, 0.0);
+            case SHULKER -> new net.minecraft.world.entity.monster.Shulker(EntityTypes.SHULKER, level);
+            case AREA_EFFECT_CLOUD -> new net.minecraft.world.entity.AreaEffectCloud(level, 0.0, 64.0, 0.0);
+            default -> {
+                if (MONSTER_TYPES.contains(type)) {
+                    yield new net.minecraft.world.entity.monster.Monster(
+                        (net.minecraft.world.entity.EntityType<net.minecraft.world.entity.monster.Monster>) EntityTypes.byKey(rawName),
+                        level
+                    );
+                }
+                if (NON_LIVING_TYPES.contains(type)) {
+                    yield new net.minecraft.world.entity.Entity(EntityTypes.byKey(rawName), level);
+                }
+                yield new net.minecraft.world.entity.Mob(
+                    (net.minecraft.world.entity.EntityType<net.minecraft.world.entity.Mob>) EntityTypes.byKey(rawName),
+                    level
+                );
+            }
+        };
+    }
+
+    public static Entity createDelegate(int entityId, UUID uuid, String entityType, World bukkitWorld) {
+        RineWorld rw = bukkitWorld != null
+            ? RineServer.get().worldForDim(bukkitWorld.getName())
+            : RineServer.get().worldForDim("minecraft:overworld");
+        EntityType et = parseEntityType(entityType);
+        return new RineEntity(rw, entityId, uuid, et, entityType, 0.0, 64.0, 0.0).rawProxy;
     }
 
     public static Entity create(RineWorld world, int entityId, String entityType, double x, double y, double z) {

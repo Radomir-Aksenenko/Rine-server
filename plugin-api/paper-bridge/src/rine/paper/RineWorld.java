@@ -60,7 +60,7 @@ public final class RineWorld {
         this.name = name;
         this.dimKey = dimKey;
         this.uid = UUID.nameUUIDFromBytes(("rine:world:" + dimKey).getBytes(StandardCharsets.UTF_8));
-        this.nmsLevel = new ServerLevel(MinecraftServer.getServer(), this);
+        this.nmsLevel = MinecraftServer.getServer().getOrCreateLevel(this);
         World proxy = Proxies.implement(World.class, this);
         this.bukkitWorld = new CraftWorld(proxy, nmsLevel);
     }

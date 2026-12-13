@@ -25,6 +25,14 @@ public final class RineJson {
         return GSON.toJson(m);
     }
 
+    public static String obj(Object... kv) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) {
+            m.put(String.valueOf(kv[i]), kv[i + 1]);
+        }
+        return GSON.toJson(m);
+    }
+
     public static String query(String queryName, Object... kv) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("query", queryName);

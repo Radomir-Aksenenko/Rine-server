@@ -6,9 +6,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
 use rine_plugin::{
-    Action, CommandSender, Event, PacketDirection, PacketInterceptResult, PluginHost, Query,
-    QueryResult, SyncKind,
+    Action, CommandSender, Event, MobGoalOp, NmsWorldCallbacks, PacketDirection,
+    PacketInterceptResult, PluginHost, Query, QueryResult, SyncKind,
 };
 
 fn encode_base64(input: &[u8]) -> String {
@@ -74,10 +75,12 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
     let demo_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/paper-demo.jar");
     let nms_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/nms-demo.jar");
     let modern_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/modern-paper-demo.jar");
+    let legacy_jar = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-api/examples/legacy-nms-demo.jar");
     assert!(hello_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", hello_jar.display());
     assert!(demo_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", demo_jar.display());
     assert!(nms_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", nms_jar.display());
     assert!(modern_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", modern_jar.display());
+    assert!(legacy_jar.is_file(), "missing {} - run plugin-api/build.ps1 first", legacy_jar.display());
 
     let dir = std::env::temp_dir().join(format!("rine-plugin-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -86,6 +89,7 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
     std::fs::copy(&demo_jar, dir.join("paper-demo.jar")).expect("copy paper-demo.jar");
     std::fs::copy(&nms_jar, dir.join("nms-demo.jar")).expect("copy nms-demo.jar");
     std::fs::copy(&modern_jar, dir.join("modern-paper-demo.jar")).expect("copy modern-paper-demo.jar");
+    std::fs::copy(&legacy_jar, dir.join("legacy-nms-demo.jar")).expect("copy legacy-nms-demo.jar");
 
     let host = match PluginHost::start(&dir) {
         Ok(Some(host)) => host,
@@ -105,7 +109,28 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
         Query::BlockAt { x: 0, y: 64, z: 0, .. } => QueryResult::Block {
             state: "minecraft:emerald_block".into(),
         },
+        Query::BiomeAt { dim, .. } => QueryResult::Biome {
+            name: match dim.as_str() {
+                "minecraft:the_nether" => "minecraft:nether_wastes".into(),
+                "minecraft:the_end" => "minecraft:the_end".into(),
+                _ => "minecraft:plains".into(),
+            },
+        },
         _ => QueryResult::NotFound,
+    });
+    host.set_nms_world_callbacks(NmsWorldCallbacks {
+        biome_reader: Some(Arc::new(|_, _, _, _| Some([3u8; 64]))),
+        light_reader: Some(Arc::new(|_, _, _, _, _| Some(vec![0x55u8; 2048]))),
+        heightmap_reader: Some(Arc::new(|_, _, _, _| Some([70i32; 256]))),
+        loaded_chunks_reader: Some(Arc::new(|_| vec![0i64])),
+        biome_resolver: Some(Arc::new(|k| match k {
+            "minecraft:desert" => Some(5),
+            _ => Some(0),
+        })),
+        biome_namer: Some(Arc::new(|id| match id {
+            5 => Some("minecraft:desert".into()),
+            _ => Some("minecraft:plains".into()),
+        })),
     });
     host.set_block_state_codec(
         |spec| match spec {
@@ -410,9 +435,87 @@ fn paper_26_3_and_hello_plugins_end_to_end() {
         nms_actions.iter().any(|a| matches!(
             a,
             Action::Message { player, text }
-                if player == "Tester" && text.contains("NMS_OK pkg=org.bukkit.craftbukkit ver=5023 tag=ok")
+                if player == "Tester"
+                && text.contains("NMS_OK pkg=org.bukkit.craftbukkit ver=5023 tag=ok")
+                && text.contains("hm=70 biome=minecraft:plains")
         )),
         "expected CraftBukkit NMS_OK message, got {nms_actions:?}"
+    );
+    assert!(
+        nms_actions.iter().any(|a| matches!(
+            a,
+            Action::SetChunkBiomes { dim, cx: 0, section_y: 4, cz: 0, biomes, .. }
+                if dim == "minecraft:overworld" && biomes.len() == 64 && biomes[0] == 5
+        )),
+        "expected LevelChunkSection SetChunkBiomes with desert (5), got {nms_actions:?}"
+    );
+    assert!(
+        nms_actions.iter().any(|a| matches!(
+            a,
+            Action::SetSectionLight { dim, cx: 0, section_y: 4, cz: 0, sky: false, data, .. }
+                if dim == "minecraft:overworld" && data.len() == 2048 && data[0] == 0xFFu8
+        )),
+        "expected ThreadedLevelLightEngine SetSectionLight, got {nms_actions:?}"
+    );
+    assert!(
+        nms_actions.iter().any(|a| matches!(
+            a,
+            Action::RelightChunks { dim, chunks, .. }
+                if dim == "minecraft:overworld" && chunks == &vec![[0, 0]]
+        )),
+        "expected ThreadedLevelLightEngine RelightChunks, got {nms_actions:?}"
+    );
+    assert!(
+        nms_actions.iter().any(|a| matches!(a, Action::MutateMobGoals { op: MobGoalOp::Clear, .. })),
+        "expected GoalSelector Clear, got {nms_actions:?}"
+    );
+    assert!(
+        nms_actions.iter().any(|a| matches!(
+            a,
+            Action::MutateMobGoals { op: MobGoalOp::AddKind { priority: 1, kind, .. }, .. }
+                if kind == "look_at_player"
+        )),
+        "expected GoalSelector AddKind look_at_player, got {nms_actions:?}"
+    );
+    assert!(
+        nms_actions.iter().any(|a| matches!(
+            a,
+            Action::SetMobAiState { no_ai: Some(false), .. }
+        )),
+        "expected SetMobAiState no_ai=false, got {nms_actions:?}"
+    );
+
+    // 7b. ServerTick triggers custom Java Goal -> Zombie.getNavigation().moveTo(12, 64, 12, 1.25)
+    let mut goal_tick_actions = nms_actions.clone();
+    if !goal_tick_actions.iter().any(|x| matches!(x, Action::MobControl { move_to: Some(_), .. })) {
+        host.post(Event::ServerTick { tick: 1 });
+        goal_tick_actions.extend(wait_for_actions(&host, Duration::from_secs(5), |a| {
+            a.iter().any(|x| matches!(x, Action::MobControl { move_to: Some(_), .. }))
+        }));
+    }
+    assert!(
+        goal_tick_actions.iter().any(|a| matches!(
+            a,
+            Action::MobControl { move_to: Some([x, y, z, spd]), .. }
+                if (*x - 12.0).abs() < 1e-6 && (*y - 64.0).abs() < 1e-6 && (*z - 12.0).abs() < 1e-6 && (*spd - 1.25).abs() < 1e-6
+        )),
+        "expected custom Java Goal MobControl move_to=(12,64,12,1.25), got {goal_tick_actions:?}"
+    );
+
+    // 7c. Legacy NMS / CraftBukkit / InventoryView / Material.GRASS / Class.forName remapper test
+    host.post(Event::Command {
+        name: "Tester".into(),
+        line: "/legacynms".into(),
+    });
+    let legacy_actions = wait_for_actions(&host, Duration::from_secs(5), |a| {
+        a.iter().any(|x| matches!(x, Action::Message { player, text } if player == "Tester" && text.contains("LEGACY_NMS_OK")))
+    });
+    assert!(
+        legacy_actions.iter().any(|a| matches!(
+            a,
+            Action::Message { player, text } if player == "Tester" && text.contains("LEGACY_NMS_OK")
+        )),
+        "expected LegacyNmsDemo LEGACY_NMS_OK message, got {legacy_actions:?}"
     );
     assert!(
         nms_actions.iter().any(|a| matches!(

@@ -8,6 +8,7 @@
 //! `PermissionStore`, and dynamic hot-reload.
 
 mod emit;
+mod nms;
 pub use emit::*;
 
 use super::Game;
@@ -28,9 +29,13 @@ const C_SET_TITLES_ANIMATION: i32 = 117;
 
 struct ChunkSnap {
     version: u64,
+    min_y: i32,
     min_section_y: i32,
     sections: Vec<(u16, Option<Arc<[u16; 4096]>>)>,
     biomes: Vec<[u8; 64]>,
+    sky: Vec<Option<Arc<[u8; 2048]>>>,
+    block_light: Vec<Option<Arc<[u8; 2048]>>>,
+    heightmaps: Box<[[u16; 256]; 4]>,
 }
 
 struct PlayerSnap {
@@ -142,18 +147,33 @@ fn sync_snapshot_parts(
             let min_sy = slot.chunk.min_section_y();
             let entry = map.entry(cp).or_insert_with(|| ChunkSnap {
                 version: ver,
+                min_y: slot.chunk.min_y(),
                 min_section_y: min_sy,
                 sections: Vec::with_capacity(slot.chunk.sections.len()),
                 biomes: Vec::with_capacity(slot.chunk.sections.len()),
+                sky: Vec::with_capacity(slot.chunk.sections.len()),
+                block_light: Vec::with_capacity(slot.chunk.sections.len()),
+                heightmaps: Box::new([[0u16; 256]; 4]),
             });
             entry.version = ver;
+            entry.min_y = slot.chunk.min_y();
             entry.min_section_y = min_sy;
             entry.sections.clear();
             entry.biomes.clear();
+            entry.sky.clear();
+            entry.block_light.clear();
             for sec in &slot.chunk.sections {
                 entry.sections.push((sec.single, sec.blocks.clone()));
                 entry.biomes.push(sec.biomes);
+                entry.sky.push(sec.sky.clone());
+                entry.block_light.push(sec.block_light.clone());
             }
+            *entry.heightmaps = [
+                slot.chunk.world_surface,
+                slot.chunk.motion_blocking,
+                slot.chunk.motion_blocking_no_leaves,
+                slot.chunk.ocean_floor,
+            ];
         }
     }
     snap.tick = tick;
@@ -417,7 +437,8 @@ pub fn start(dir: &str) -> Option<PluginHost> {
         section_reader,
     ) {
         Ok(h) => {
-            if h.is_some() {
+            if let Some(ref host) = h {
+                host.set_nms_world_callbacks(nms::build_nms_world_callbacks(Arc::clone(shared_snapshot())));
                 tracing::info!("plugins: JVM started");
             }
             h
@@ -1442,6 +1463,40 @@ pub fn apply_action(g: &mut Game, a: Action) {
                 &members,
             );
             send_frame_target(&mut g.players, player.as_deref(), frame);
+        }
+        Action::SetChunkBiomes { dim, cx, section_y, cz, biomes, notify_clients } => {
+            let opt_d = parse_known_dim(&dim);
+            let pkt = resolve_world_mut(g, &dim)
+                .and_then(|world| nms::apply_set_chunk_biomes(world, opt_d, cx, section_y, cz, &biomes, notify_clients));
+            if let Some((d, frame, viewers)) = pkt {
+                deliver_chunk_frame(&mut g.players, d, frame, &viewers);
+            }
+        }
+        Action::SetSectionLight { dim, cx, section_y, cz, sky, data, notify_clients } => {
+            let opt_d = parse_known_dim(&dim);
+            let pkt = resolve_world_mut(g, &dim)
+                .and_then(|world| nms::apply_set_section_light(world, opt_d, cx, section_y, cz, sky, &data, notify_clients));
+            if let Some((d, frame, viewers)) = pkt {
+                deliver_chunk_frame(&mut g.players, d, frame, &viewers);
+            }
+        }
+        Action::RelightChunks { dim, chunks, notify_clients } => {
+            let opt_d = parse_known_dim(&dim);
+            let pkts = resolve_world_mut(g, &dim)
+                .map(|world| nms::apply_relight_chunks(world, opt_d, &chunks, notify_clients))
+                .unwrap_or_default();
+            for (d, frame, viewers) in pkts {
+                deliver_chunk_frame(&mut g.players, d, frame, &viewers);
+            }
+        }
+        Action::SetMobAiState { entity_id, no_ai, persistent, aware, target_eid } => {
+            nms::apply_set_mob_ai_state(&mut g.entities, &mut g.players, &g.by_eid, entity_id, no_ai, persistent, aware, target_eid);
+        }
+        Action::MutateMobGoals { entity_id, target_selector, op } => {
+            nms::apply_mutate_mob_goals(&mut g.entities, entity_id, target_selector, op);
+        }
+        Action::MobControl { entity_id, move_to, look_at, jump, stop_nav } => {
+            nms::apply_mob_control(&mut g.entities, entity_id, move_to, look_at, jump, stop_nav);
         }
     }
 }

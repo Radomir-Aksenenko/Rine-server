@@ -41,9 +41,9 @@ public final class EntityTypes {
     }
 
     public static EntityType<?> byKey(String key) {
-        if (key == null) return ARMOR_STAND;
+        if (key == null || key.isEmpty()) return ARMOR_STAND;
         String norm = key.contains(":") ? key : "minecraft:" + key;
-        return BY_KEY.getOrDefault(norm, ARMOR_STAND);
+        return BY_KEY.computeIfAbsent(norm, k -> new EntityType<>(k, 0, 0.6f, 1.8f));
     }
 
     private EntityTypes() {}

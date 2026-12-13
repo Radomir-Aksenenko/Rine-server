@@ -331,6 +331,71 @@ pub enum Action {
         #[serde(default)]
         members: Vec<String>,
     },
+    /// Fast bulk 4x4x4 biome write (`[u8; 64]`, `(qy << 4) | (qz << 2) | qx`) from NMS `LevelChunkSection`.
+    SetChunkBiomes {
+        dim: String,
+        cx: i32,
+        section_y: i32,
+        cz: i32,
+        biomes: Vec<u8>,
+        notify_clients: bool,
+    },
+    /// Fast bulk 2048-byte nibble light write from NMS `LevelLightEngine` / `DataLayer`.
+    SetSectionLight {
+        dim: String,
+        cx: i32,
+        section_y: i32,
+        cz: i32,
+        sky: bool,
+        data: Vec<u8>,
+        notify_clients: bool,
+    },
+    /// Triggers native Rust chunk relighting for a batch of `[cx, cz]` coordinates.
+    RelightChunks {
+        dim: String,
+        chunks: Vec<[i32; 2]>,
+        notify_clients: bool,
+    },
+    /// Updates live Rust `MobState` AI flags and target entity from NMS `Mob`.
+    SetMobAiState {
+        entity_id: i32,
+        #[serde(default)]
+        no_ai: Option<bool>,
+        #[serde(default)]
+        persistent: Option<bool>,
+        #[serde(default)]
+        aware: Option<bool>,
+        #[serde(default)]
+        target_eid: Option<i32>,
+    },
+    /// Mutates live Rust `MobState` `goals` or `targets` `GoalSelector`.
+    MutateMobGoals {
+        entity_id: i32,
+        target_selector: bool,
+        op: MobGoalOp,
+    },
+    /// Drives live Rust `MobState` `PathNavigation`, `MoveControl`, `LookControl`, and jump state.
+    MobControl {
+        entity_id: i32,
+        #[serde(default)]
+        move_to: Option<[f64; 4]>,
+        #[serde(default)]
+        look_at: Option<[f64; 3]>,
+        #[serde(default)]
+        jump: bool,
+        #[serde(default)]
+        stop_nav: bool,
+    },
+}
+
+/// Mutation operation on a mob's `GoalSelector` / `targetSelector`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MobGoalOp {
+    Clear,
+    RemoveKind { kind: String },
+    AddKind { priority: u8, kind: String, #[serde(default)] speed: Option<f64> },
+    SetDisabledFlags { mask: u8 },
 }
 
 /// Direction of a Netty-intercepted play packet.

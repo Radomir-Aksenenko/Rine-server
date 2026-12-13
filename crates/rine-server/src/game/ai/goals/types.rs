@@ -304,6 +304,135 @@ impl GoalKind {
         }
     }
 
+    pub fn plugin_key(&self) -> &'static str {
+        match self {
+            GoalKind::Float => "float",
+            GoalKind::MeleeAttack { .. } => "melee_attack",
+            GoalKind::Panic { .. } => "panic",
+            GoalKind::WaterAvoidingRandomStroll { .. } => "water_avoiding_random_stroll",
+            GoalKind::SwimRandom { .. } => "swim_random",
+            GoalKind::FlyRandom { .. } => "fly_random",
+            GoalKind::LookAtPlayer { .. } => "look_at_player",
+            GoalKind::RandomLookAround { .. } => "random_look_around",
+            GoalKind::Tempt { .. } => "tempt",
+            GoalKind::Breed { .. } => "breed",
+            GoalKind::FollowParent { .. } => "follow_parent",
+            GoalKind::AvoidEntity { .. } => "avoid_entity",
+            GoalKind::LeapAtTarget { .. } => "leap_at_target",
+            GoalKind::Swell => "swell",
+            GoalKind::RangedBowAttack { .. } => "ranged_bow_attack",
+            GoalKind::RangedCrossbowAttack { .. } => "ranged_crossbow_attack",
+            GoalKind::SpearUse { .. } => "spear_use",
+            GoalKind::RangedSpecialAttack { .. } => "ranged_attack",
+            GoalKind::SitWhenOrderedTo => "sit_when_ordered_to",
+            GoalKind::FollowOwner { .. } => "follow_owner",
+            GoalKind::EatBlock { .. } => "eat_block",
+            GoalKind::BreakDoor { .. } => "break_door",
+            GoalKind::OpenDoor { .. } => "open_door",
+            GoalKind::FleeSun { .. } => "flee_sun",
+            GoalKind::RestrictSun => "restrict_sun",
+            GoalKind::OfferFlower { .. } => "offer_flower",
+            GoalKind::HurtByTarget { .. } => "hurt_by_target",
+            GoalKind::NearestAttackablePlayer { .. } | GoalKind::NearestAttackableMob { .. } => "nearest_attackable_target",
+            GoalKind::OwnerHurtByTarget { .. } => "owner_hurt_by_target",
+            GoalKind::OwnerHurtTarget { .. } => "owner_hurt_target",
+            GoalKind::SlimeHop { .. } => "slime_hop",
+            GoalKind::SquidRandom => "squid_random",
+            GoalKind::SquidFlee { .. } => "squid_flee",
+            GoalKind::FollowFlockLeader { .. } => "follow_flock_leader",
+            GoalKind::FollowCaravan { .. } => "follow_caravan",
+            GoalKind::BreathAir => "breath_air",
+            GoalKind::TrampleTurtleEgg { .. } => "trample_turtle_egg",
+            GoalKind::RaidGarden { .. } => "raid_garden",
+            GoalKind::Beg { .. } => "beg",
+            GoalKind::CatLieOnBed { .. } => "cat_lie_on_bed",
+            GoalKind::CatSitOnBlock { .. } => "cat_sit_on_block",
+            GoalKind::DolphinSwimWithPlayer { .. } => "dolphin_swim_with_player",
+            GoalKind::WaterStroll { .. } => "water_stroll",
+        }
+    }
+
+    pub fn from_plugin_key(key: &str, speed: Option<f64>) -> Option<Self> {
+        let spd = speed.unwrap_or(1.0);
+        Some(match key {
+            "float" => GoalKind::Float,
+            "melee_attack" => GoalKind::MeleeAttack {
+                speed_mod: spd,
+                following_even_if_not_seen: true,
+                pathed_pos: [0.0; 3],
+                ticks_until_repath: 0,
+                ticks_until_attack: 0,
+            },
+            "panic" => GoalKind::Panic { speed_mod: speed.unwrap_or(1.25), pos: [0; 3], active: false },
+            "avoid_entity" => GoalKind::AvoidEntity {
+                req_mask: 0,
+                avoid_players: true,
+                require_untamed: false,
+                max_dist: 6.0,
+                walk_speed: spd,
+                sprint_speed: spd * 1.2,
+                threat_pos: [0.0; 3],
+                dest: [0; 3],
+                active: false,
+            },
+            "tempt" => GoalKind::Tempt { speed_mod: spd, food_mask: u32::MAX, target_slot: None, calm_down: 0 },
+            "random_stroll" | "water_avoiding_random_stroll" => GoalKind::WaterAvoidingRandomStroll {
+                speed_mod: spd,
+                interval: 120,
+                wanted: [0; 3],
+            },
+            "look_at_player" => GoalKind::LookAtPlayer {
+                look_distance: 8.0,
+                probability: 0.02,
+                target_slot: None,
+                look_time: 0,
+            },
+            "random_look_around" => GoalKind::RandomLookAround { rel_x: 0.0, rel_z: 0.0, look_time: 0 },
+            "breed" => GoalKind::Breed { speed_mod: spd, partner_eid: None, love_time: 0 },
+            "follow_parent" => GoalKind::FollowParent { speed_mod: speed.unwrap_or(1.1), parent_eid: None, recalc_ticks: 0 },
+            "leap_at_target" => GoalKind::LeapAtTarget { yd: 0.4 },
+            "swell" => GoalKind::Swell,
+            "ranged_attack" => GoalKind::RangedSpecialAttack { kind: SpecialRangedKind::SnowGolem, cooldown: 20, step: 0, charge: 0 },
+            "ranged_bow_attack" => GoalKind::RangedBowAttack {
+                speed_mod: spd,
+                attack_radius_sq: 225.0,
+                attack_time: -1,
+                see_time: 0,
+                strafing_cw: false,
+                strafing_back: false,
+                strafing_time: -1,
+                pull_ticks: 0,
+            },
+            "ranged_crossbow_attack" => GoalKind::RangedCrossbowAttack {
+                speed_mod: spd,
+                attack_radius_sq: 256.0,
+                state: CrossbowState::Uncharged,
+                charge_ticks: 0,
+                attack_delay: 0,
+                see_time: 0,
+            },
+            "sit_when_ordered_to" => GoalKind::SitWhenOrderedTo,
+            "follow_owner" => GoalKind::FollowOwner { speed_mod: spd, start_dist_sq: 100.0, stop_dist_sq: 4.0, recalc_ticks: 0 },
+            "eat_block" => GoalKind::EatBlock { eat_ticks: 0 },
+            "break_door" => GoalKind::BreakDoor { break_time: 0, max_break_time: 240, door_pos: None, min_difficulty: 3 },
+            "open_door" => GoalKind::OpenDoor { close_door: true, forget_time: 0, door_pos: None },
+            "flee_sun" => GoalKind::FleeSun { speed_mod: spd, pos: [0; 3] },
+            "restrict_sun" => GoalKind::RestrictSun,
+            "offer_flower" => GoalKind::OfferFlower { tick: 0, target_eid: None },
+            "hurt_by_target" => GoalKind::HurtByTarget { last_timestamp: 0, alert_mask: 0 },
+            "nearest_attackable_target" => GoalKind::NearestAttackablePlayer {
+                random_interval: 10,
+                must_see: true,
+                unseen_ticks: 0,
+                spider_day_check: false,
+                stare_only: false,
+            },
+            "owner_hurt_by_target" => GoalKind::OwnerHurtByTarget { timestamp: 0 },
+            "owner_hurt_target" => GoalKind::OwnerHurtTarget { timestamp: 0 },
+            _ => return None,
+        })
+    }
+
     #[inline]
     pub const fn requires_update_every_tick(&self) -> bool {
         matches!(
@@ -339,6 +468,7 @@ pub struct GoalSelector<const N: usize> {
     pub slots: [Option<GoalSlot>; N],
     pub len: usize,
     pub locked_flags: [u8; 4],
+    pub disabled_flags: u8,
 }
 
 impl<const N: usize> Default for GoalSelector<N> {
@@ -347,6 +477,7 @@ impl<const N: usize> Default for GoalSelector<N> {
             slots: std::array::from_fn(|_| None),
             len: 0,
             locked_flags: [u8::MAX; 4],
+            disabled_flags: 0,
         }
     }
 }
@@ -356,6 +487,46 @@ impl<const N: usize> GoalSelector<N> {
         if self.len < N {
             self.slots[self.len] = Some(GoalSlot { priority, running: false, kind });
             self.len += 1;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for s in &mut self.slots {
+            *s = None;
+        }
+        self.len = 0;
+        self.locked_flags = [u8::MAX; 4];
+    }
+
+    pub fn remove_by_key(&mut self, key: &str) {
+        let mut write = 0usize;
+        let mut remap = [u8::MAX; N];
+        for read in 0..self.len {
+            let matches = self.slots[read].as_ref().is_some_and(|s| s.kind.plugin_key() == key);
+            if matches {
+                self.slots[read] = None;
+            } else {
+                if write != read {
+                    self.slots[write] = self.slots[read].take();
+                }
+                remap[read] = write as u8;
+                write += 1;
+            }
+        }
+        self.len = write;
+        for owner in &mut self.locked_flags {
+            if *owner != u8::MAX && (*owner as usize) < N {
+                *owner = remap[*owner as usize];
+            }
+        }
+    }
+
+    pub fn add_from_key(&mut self, priority: u8, key: &str, speed: Option<f64>) -> bool {
+        if let Some(kind) = GoalKind::from_plugin_key(key, speed) {
+            self.add(priority, kind);
+            true
+        } else {
+            false
         }
     }
 

@@ -288,7 +288,7 @@ public class Entity implements EntityAccess {
     }
 
     protected final org.bukkit.entity.Entity createRineDelegate() {
-        return RineEntity.create(
+        return RineEntity.createDelegate(
             getId(),
             getUUID(),
             getTypeKey(),

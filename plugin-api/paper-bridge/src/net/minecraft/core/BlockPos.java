@@ -16,6 +16,10 @@ public class BlockPos {
         this.z = z;
     }
 
+    public static BlockPos containing(double x, double y, double z) {
+        return new BlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+    }
+
     public int getX() { return x; }
     public int getY() { return y; }
     public int getZ() { return z; }

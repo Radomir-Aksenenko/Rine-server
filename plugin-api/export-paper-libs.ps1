@@ -128,7 +128,10 @@ $deps = @(
     'io.netty\netty-common\4.2.16.Final',
     'io.netty\netty-handler\4.2.16.Final',
     'io.netty\netty-resolver\4.2.16.Final',
-    'io.netty\netty-transport\4.2.16.Final'
+    'io.netty\netty-transport\4.2.16.Final',
+    'org.ow2.asm\asm\9.9.1',
+    'org.ow2.asm\asm-commons\9.9.1',
+    'org.ow2.asm\asm-tree\9.9.1'
 )
 foreach ($rel in $deps) {
     $jarFile = $null

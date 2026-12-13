@@ -94,6 +94,7 @@ public final class RineServer {
     private final RineScheduler scheduler = new RineScheduler();
     private final RinePaperSchedulers paperSchedulers = new RinePaperSchedulers(scheduler);
     private final RineScoreboardManager scoreboardManager = new RineScoreboardManager();
+    private final RineMobGoals mobGoals = new RineMobGoals();
     private volatile long lastStatsMs = 0L;
     private volatile double cachedTps = 20.0;
     private volatile double cachedMspt = 1.0;
@@ -279,6 +280,8 @@ public final class RineServer {
     public static RineServer get() {
         return initIfNeeded();
     }
+
+    public com.destroystokyo.paper.entity.ai.MobGoals getMobGoals() { return mobGoals; }
 
     public Server asBukkit() { return bukkitServer; }
     public DedicatedServer nmsServer() { return nmsServer; }

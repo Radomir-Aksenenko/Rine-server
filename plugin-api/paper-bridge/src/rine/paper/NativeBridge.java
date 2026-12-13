@@ -39,6 +39,15 @@ public final class NativeBridge {
     private static native String nativeBlockStateName(int stateId);
     private static native void nativeSetPacketInterceptIds(boolean outbound, int[] packetIds);
     private static native int nativeAllocEntityId();
+    private static native byte[] nativeGetSectionBiomes(String dim, int cx, int sectionY, int cz);
+    private static native void nativeSetSectionBiomes(String dim, int cx, int sectionY, int cz, byte[] biomes, boolean notifyClients);
+    private static native byte[] nativeGetSectionLight(String dim, int cx, int sectionY, int cz, boolean sky);
+    private static native void nativeSetSectionLight(String dim, int cx, int sectionY, int cz, boolean sky, byte[] data, boolean notifyClients);
+    private static native void nativeRelightChunks(String dim, long[] packedPos, boolean notifyClients);
+    private static native int[] nativeGetHeightmap(String dim, int cx, int cz, int kind);
+    private static native long[] nativeGetLoadedChunks(String dim);
+    private static native int nativeResolveBiomeId(String key);
+    private static native String nativeBiomeName(int id);
 
     public static void pushAction(String actionJson) {
         if (nativeReady) {
@@ -138,6 +147,68 @@ public final class NativeBridge {
             return s != null ? s : "minecraft:air";
         }
         return stateId == 0 ? "minecraft:air" : "minecraft:stone";
+    }
+
+    public static byte[] getSectionBiomes(String dim, int cx, int sectionY, int cz) {
+        if (nativeReady) {
+            return nativeGetSectionBiomes(dim, cx, sectionY, cz);
+        }
+        return null;
+    }
+
+    public static void setSectionBiomes(String dim, int cx, int sectionY, int cz, byte[] biomes, boolean notifyClients) {
+        if (nativeReady && biomes != null && biomes.length == 64) {
+            nativeSetSectionBiomes(dim, cx, sectionY, cz, biomes, notifyClients);
+        }
+    }
+
+    public static byte[] getSectionLight(String dim, int cx, int sectionY, int cz, boolean sky) {
+        if (nativeReady) {
+            return nativeGetSectionLight(dim, cx, sectionY, cz, sky);
+        }
+        return null;
+    }
+
+    public static void setSectionLight(String dim, int cx, int sectionY, int cz, boolean sky, byte[] data, boolean notifyClients) {
+        if (nativeReady && data != null && data.length == 2048) {
+            nativeSetSectionLight(dim, cx, sectionY, cz, sky, data, notifyClients);
+        }
+    }
+
+    public static void relightChunks(String dim, long[] packedPos, boolean notifyClients) {
+        if (nativeReady && packedPos != null && packedPos.length > 0) {
+            nativeRelightChunks(dim, packedPos, notifyClients);
+        }
+    }
+
+    public static int[] getHeightmap(String dim, int cx, int cz, int kind) {
+        if (nativeReady) {
+            return nativeGetHeightmap(dim, cx, cz, kind);
+        }
+        return null;
+    }
+
+    public static long[] getLoadedChunks(String dim) {
+        if (nativeReady) {
+            long[] res = nativeGetLoadedChunks(dim);
+            return res != null ? res : new long[0];
+        }
+        return new long[0];
+    }
+
+    public static int resolveBiomeId(String key) {
+        if (nativeReady && key != null) {
+            return nativeResolveBiomeId(key);
+        }
+        return "minecraft:plains".equals(key) ? 0 : -1;
+    }
+
+    public static String biomeName(int id) {
+        if (nativeReady) {
+            String s = nativeBiomeName(id);
+            return s != null ? s : "minecraft:plains";
+        }
+        return "minecraft:plains";
     }
 
     public static List<String> drainFallbackActions() {

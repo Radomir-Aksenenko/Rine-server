@@ -5,7 +5,9 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.entity.LevelEntityGetter;
@@ -25,11 +27,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * Exposes chunk sections (`LevelChunk` / `LevelChunkSection`) for FAWE,
  * `entityManager` (`PersistentEntitySectionManager`) for GSit/Citizens, and direct Rust NativeBridge bulk mutations.
  */
-public class ServerLevel extends Level {
+public class ServerLevel extends Level implements WorldGenLevel {
     private static final int MAX_CHUNK_CACHE_SIZE = 256;
 
     private final MinecraftServer server;
     private final RineWorld rineWorld;
+    private final ServerChunkCache chunkSource;
     private final Map<Long, LevelChunk> chunkCache = new ConcurrentHashMap<>();
     private final Map<Integer, Entity> entities = new ConcurrentHashMap<>();
     private final PersistentEntitySectionManager<Entity> entityManager = new PersistentEntitySectionManager<>(this::registerEntityDirect);
@@ -39,10 +42,26 @@ public class ServerLevel extends Level {
         super(rineWorld != null ? rineWorld.getDimKey() : "minecraft:overworld");
         this.server = server;
         this.rineWorld = rineWorld;
+        ChunkGenerator gen = new ChunkGenerator(
+            dimensionKey(),
+            dimensionType().minY(),
+            dimensionType().height(),
+            dimensionKey().equals("minecraft:the_nether") ? 32 : 63
+        );
+        this.chunkSource = new ServerChunkCache(this, gen);
     }
 
     public MinecraftServer getServer() { return server; }
     public String dimensionKey() { return rineWorld.getDimKey(); }
+
+    @Override
+    public ServerLevel getLevel() { return this; }
+
+    @Override
+    public long getSeed() { return 0L; }
+
+    @Override
+    public ServerChunkCache getChunkSource() { return chunkSource; }
 
     @Override
     public CraftWorld getWorld() {
@@ -75,6 +94,7 @@ public class ServerLevel extends Level {
         chunkCache.remove(ChunkPos.asLong(cx, cz));
     }
 
+    @Override
     public LevelChunk getChunk(int cx, int cz, ChunkStatus status, boolean load) {
         return getChunk(cx, cz);
     }
@@ -83,10 +103,12 @@ public class ServerLevel extends Level {
         return getChunk(pos.getX() >> 4, pos.getZ() >> 4);
     }
 
+    @Override
     public BlockState getBlockState(BlockPos pos) {
         return getChunkAt(pos).getBlockState(pos);
     }
 
+    @Override
     public boolean setBlock(BlockPos pos, BlockState state, int flags) {
         getChunkAt(pos).setBlockState(pos, state, false);
         NativeBridge.pushAction(RineJson.action(
@@ -110,8 +132,16 @@ public class ServerLevel extends Level {
         return true;
     }
 
+    @Override
     public boolean addFreshEntity(Entity entity) {
         return entityManager.addNewEntity(entity);
+    }
+
+    public Entity registerPluginEntity(Entity entity) {
+        if (entity != null) {
+            entities.put(entity.getId(), entity);
+        }
+        return entity;
     }
 
     @Override
